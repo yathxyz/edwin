@@ -45,6 +45,32 @@ test('resolving a definition row without visiting it does not admit a rename tar
   assert.equal(Ed.host.files.read(bFile), 'b');
 });
 
+test('a grep background visit is not authority for a server edit until the person visits the file', async () => {
+  const a = await open(put('initiator.js', 'a')), file = put('grep-target.js', 'b'), files = Ed.host.files;
+  const revision = files.diskState(file), read = files.readForVisit;
+  const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => Edwin };
+  const ctx = { origin: a, check() {}, onCancel() {} };
+  let b;
+  try {
+    files.readForVisit = (name: string) => {
+      const { text, diskRevision, ...format } = files.readWithRevision(name);
+      return { rope: new Rope(text), diskRevision, format, revision: diskRevision.content };
+    };
+    const source = await Ed.prepareLocalGrepSource({ file, files, revision,
+      guard: { root: dir, rootIdentity: dir, revision: revision.content } }, ctx);
+    b = (await source.visit(() => {})).visitor;
+  } finally { files.readForVisit = read; }
+  assert.equal(E.sel.buffer, a);
+  answer('rename', { changes: { [Ed.lsp.uri(file)]: [{ range, newText: 'B' }] } });
+  await assert.rejects(async () => apply(await request(a, 'rename', ['B'])), /not synced|local buffer|visit/i);
+  assert.equal(b.text, 'b');
+  assert.equal(await open(file), b);
+  Ed.setWindowBuffer(a);
+  apply(await request(a, 'rename', ['B']));
+  assert.equal(b.text, 'B');
+  assert.equal(files.read(file), 'b');
+});
+
 test('a polling stamp alone does not grant writes when the host cannot verify the direct entry', async () => {
   const b = await open(put('unchecked.js', 'u')), files = Ed.host.files, direct = files.entryIdentity;
   answer('rename', { changes: { [Ed.lsp.uri(b.file)]: [{ range, newText: 'u' }] } });

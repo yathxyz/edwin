@@ -1208,8 +1208,45 @@ C-c C-k aborts the rebase."
 (define-key vc-conflict-mode-map "C-c ^ d l" 'vc-conflict-diff3-keep-theirs)
 (define-key vc-conflict-mode-map "C-c ^ d a" 'vc-conflict-diff3-keep-both)
 
-;; *grep* (src/compile.ts), out of Evil and in Emacs state: C-c C-p makes it editable once its grep has ended;
-;; then C-c C-c or C-x C-s write its rows, C-c C-k gives them up
+;; An editable grep draft has private row identities. The lifecycle question
+;; authorizes editing the visiting buffers, never saving them.
+(define-minor-mode grep-edit-mode
+  "Toggle editing of checked grep results. Delete whole result rows to skip them, or edit the text after their prefixes. Turning this mode off discards the draft."
+  :lighter " Edit"
+  (%grep-edit-set! grep-edit-enabled))
+
+(define-command (grep-change-to-grep-edit-mode)
+  "Edit checked grep results. C-c C-c reviews the change; C-c C-k discards it."
+  (interactive)
+  (grep-edit-mode 1)
+  (message "Editing ~a: C-c C-c reviews the changes, C-c C-k discards them" (buffer-name (current-buffer)))
+  #f)
+
+(define-command (grep-edit-finish)
+  "Review and apply changed grep rows to their visiting buffers without saving. All sources must still match the held search."
+  (interactive)
+  (%buffer-lifecycle-then
+   (buffer-lifecycle--run (current-buffer) 'grep-edit #f)
+   (lambda (result)
+     (when result
+       (let ((lines (vector-ref result 0)) (buffers (vector-ref result 1)))
+         (if (zero? lines)
+             (message "(No source changes to apply)")
+             (message "Edited ~a line~a in ~a buffer~a; use ordinary save commands to write them to disk"
+                      lines (if (= lines 1) "" "s")
+                      buffers (if (= buffers 1) "" "s")))))
+     #f)))
+
+(define-command (grep-edit-abort)
+  "Discard this grep draft and restore the original read-only search results."
+  (interactive)
+  (%grep-edit-abort!)
+  (message "Grep edits discarded")
+  #f)
+
+(set-command-cooperative! 'grep-edit-finish)
+(for-each (lambda (command) (put command 'evil-repeat 'abort))
+          '(grep-change-to-grep-edit-mode grep-edit-finish grep-edit-abort))
 (define-key grep-mode-map "C-c C-p" 'grep-change-to-grep-edit-mode)
 (define-key grep-edit-mode-map "C-c C-c" 'grep-edit-finish)
 (define-key grep-edit-mode-map "C-x C-s" 'grep-edit-finish)
@@ -1224,15 +1261,17 @@ y saves it, n skips it, ! saves it and the remaining sources, and q stops."
 (defvar-local excerpt-list--search-page #f)
 (defvar excerpt-list--draft '())
 
+(define (excerpt-list--display view grep-page offset search-page)
+  (with-current-buffer view
+    (excerpt-list-mode)
+    (setq-local excerpt-list--grep-page grep-page)
+    (setq-local excerpt-list--search-page search-page))
+  (switch-to-buffer view)
+  (goto-char (+ (point-min) offset))
+  view)
+
 (define (excerpt-list--show name pieces grep-page offset #!optional search-page)
-  (let ((view (compose-excerpts name pieces)))
-    (with-current-buffer view
-      (excerpt-list-mode)
-      (setq-local excerpt-list--grep-page grep-page)
-      (setq-local excerpt-list--search-page search-page))
-    (switch-to-buffer view)
-    (goto-char (+ (point-min) offset))
-    view))
+  (excerpt-list--display (compose-excerpts name pieces) grep-page offset search-page))
 
 (define-command (excerpt-list-go-to-origin)
   "Visit the live source character at point. Labels, separators and unavailable ranges have no origin."
@@ -1255,12 +1294,9 @@ y saves it, n skips it, ! saves it and the remaining sources, and q stops."
                          "No recorded hits. C-c C-r reruns grep.\n"
                          (format "Hits ~a-~a of ~a. RET visits a hit; C-c C-r reruns grep.\n"
                                  (+ start 1) end total)))
-             (hits (%grep-excerpt-pieces page))
-             (pieces (cons header (if (< end total)
-                                      (append hits (list "\nC-c C-l loads the next page.\n"))
-                                      hits)))
-             (view (excerpt-list--show "*Grep Excerpts*" pieces (vector search end total)
-                                       (if (= total 0) 0 (string-length header)))))
+             (view (%grep-excerpt-compose page "*Grep Excerpts*" header
+                                          (and (< end total) "\nC-c C-l loads the next page.\n"))))
+        (excerpt-list--display view (vector search end total) (if (= total 0) 0 (string-length header)) #f)
         (when replace? (kill-buffer from))
         view))))
 

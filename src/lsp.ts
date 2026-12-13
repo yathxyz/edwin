@@ -844,7 +844,7 @@ function indexedFile(path: string) {
 function previewBuffer(path: string) { const b = indexedFile(path); return b?.fileFormat?.binary ? undefined : b; }
 const prevVisit = H.visited, prevKill = H.bufferKilled;
 H.visited = (b, name, fresh, displayed) => {
-  if (fresh && navigating) navigationOnly.set(b, null);
+  if (fresh && (navigating || displayed === false)) navigationOnly.set(b, null);
   else if (!navigating && displayed && E.sel?.buffer === b && navigationOnly.delete(b)) ensure(b);
   trackPreview(b); prevVisit?.(b, name, fresh, displayed);
 };

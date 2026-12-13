@@ -8,9 +8,8 @@
    records; other shell commands supply navigation rows FILE:LINE:[COLUMN:]TEXT but cannot write back. The
    shell's standard input is /dev/null: rg given no path searches a pipe on its input instead of the directory.
 
-   Once a structured grep has ended, its buffer can be edited (grep-edit-mode, C-c C-p). C-c C-c writes the
-   changed lines back from those match records, one whole write per file. A file is written only when its stamp
-   and the exact text of its matches are as the search saw them; otherwise it is left alone.
+   Finished, checked grep results can be edited. Their private row extents and search receipts, not the
+   displayed paths, feed a buffer lifecycle plan. Scheme owns the entry, confirmation and abort commands.
 
    The shell commands (M-!, M-&, M-|, :! and the ! operator) run here too, the last part of this file: M-& is a
    third kind of run, into *Async Shell Command*; the others wait for their child and show its output, or filter
@@ -57,6 +56,7 @@ function dropExcerpt(lease: ExcerptLease) { if (lease.leases.delete(lease)) drop
 const excerptPins = new FinalizationRegistry<ExcerptLease>(dropExcerpt);
 const grepRecipes = new WeakMap<SchemeValue[], AuxRecipe & { output: WeakRef<EdBuffer>; frame: WeakRef<EdFrameState> }>();
 interface GrepStream {
+  inventory: GrepInventory | null;
   cmd: GrepCommand; rows: EdGrepRow[]; stamps: Map<string, string | null>; carry: string; err: string;
   hits: GrepHitLine[]; hitCount: number;
   nextLine: number; skipping: boolean; invalid: boolean; summary: boolean;
@@ -73,7 +73,7 @@ const ownedOutput = new WeakMap<EdBuffer, { name: string; ver: number }>();
 const outputBuffers = new Map<string, EdBuffer>();
 function chooseOutput(name: string) {
   const b = outputBuffers.get(name);
-  return b && reusableOutput(b) && !b.grepEdit?.writing ? b : Ed.freshBuffer(name);
+  return b && reusableOutput(b) ? b : Ed.freshBuffer(name);
 }
 function publishOutput(name: string, b: EdBuffer) {
   if (!Ed.bufferLive(b)) Ed.registerBuffer(b);
@@ -84,7 +84,7 @@ function outputBuffer(name: string) {
   return publishOutput(name, chooseOutput(name));
 }
 function reusableOutput(b: EdBuffer) {
-  return !b.modified && !b.file && !b.shared && ownedOutput.get(b)?.ver === b.ver && E.buffers.includes(b);
+  return !grepDrafts.has(b) && !b.modified && !b.file && !b.shared && ownedOutput.get(b)?.ver === b.ver && E.buffers.includes(b);
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -462,7 +462,8 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
     if (!Number.isSafeInteger(start) || start < 0 || start >= Number.MAX_SAFE_INTEGER) { g.invalid = true; break; }
     const col = g.cmd.columns ? start + 1 : null;
     const prefix = `${label}:${n}:${col === null ? '' : `${col}:`}`;
-    if (!r.cut && !g.invalid && editable) g.rows.push({ line: g.nextLine, prefix, file, n, text, eol });
+    if (!r.cut && !g.invalid && editable) g.rows.push({ line: g.nextLine, prefix, file, n, text, eol, raw: true,
+      proof: g.inventory && legacyProof(r.pin, g.inventory, file) || undefined });
     const visitCol = col !== null && n === 1 && rawText?.startsWith('\ufeff') ? Math.max(1, col - 3) : col;
     if (r.parse.found < MAX_ERRORS) { found.push([file, n, visitCol, msg, col === null || latin ? null : 'byte']); r.parse.found++; }
     emit(prefix + shown);
@@ -513,7 +514,7 @@ const current = (r: Run) => published(r.kind, r.frame) === r;
 function ownedAuxiliary(kind: Kind, b: EdBuffer, frame = Ed.frameContext()) {
   const r = published(kind, frame);
   return r && r.buffer === b && b.name === r.name && reusableOutput(b) && b.mode === kind.mode && b.readOnly &&
-    !b.grepEdit && !b.restriction && !b.directory && !b.excerpt && !b.excerptList &&
+    !b.restriction && !b.directory && !b.excerpt && !b.excerptList &&
     b.compile?.dir === r.dir && b.compile.command === r.command ? r : undefined;
 }
 const live = (r: Run) => ownedAuxiliary(r.kind, r.buffer, r.frame) === r;
@@ -635,7 +636,12 @@ function finish(r: Run, x: EdProcExit) {
   const g = r.grep;
   append(b, `${out}\n${why} at ${stamp(now)}, duration ${((now - r.started) / 1000).toFixed(2)} s${x.error ? ` (${x.error})` : ''}\n`);
   if (g && !g.invalid && !r.cut && !x.truncated && x.stdoutComplete !== false && !x.error && !x.signal && (x.code === 0 || x.code === 1)) {
-    b.grepRows = { rows: g.rows, stamps: g.stamps, ver: b.ver };
+    const files = g.inventory?.files;
+    holdGrepRows(b, r.frame, g.rows, () => {
+      if (!current(r) || !r.ended || auxBuffers.get(b) !== r || r.pin.backend !== Ed.host.proc || !r.pin.cwd.valid())
+        signal('user-error', 'This grep result or its search directory is stale');
+      if (files && Ed.host.files !== files) signal('user-error', 'The grep file backend changed');
+    });
     const token: SchemeValue[] = [], output = new WeakRef(b);
     grepExcerpts.set(b, { output, token, ver: b.ver, lines: g.hits, count: g.hitCount, stamps: g.stamps });
   }
@@ -1257,10 +1263,7 @@ location.gen = function* ([s, i, current]) {
 };
 D('%compilation-control-kind', '', 'Check the current output identity before dispatching a process control.', () => {
   const b = cur(), kind = kindOf(b);
-  if (kind && !ownedAuxiliary(kind, b)) {
-    if (b.grepEdit?.writing) return signal('user-error', WRITING);
-    return signal('user-error', 'Not an unchanged owned output buffer');
-  }
+  if (kind && !ownedAuxiliary(kind, b)) return signal('user-error', 'Not an unchanged owned output buffer');
   if (!kind && (b.compile || b.mode === COMPILATION.mode || b.mode === GREP_KIND.mode || b.mode === ASYNC.mode) &&
       (frameOutputs.get(E.frame ?? E.implicit)?.deref() !== b || !reportBuffer(b)))
     return signal('user-error', 'Not an owned compilation output buffer');
@@ -1315,6 +1318,48 @@ function checkPin(pin: AuxPin) {
   checkLocalDirectory(pin.cwd.path);
   if (pin.backend !== Ed.host.proc || !pin.cwd.valid()) signal('process-error', 'The command directory changed');
 }
+interface GrepInventory {
+  files: EdHostFiles; root: string; rootIdentity: string;
+  revisions: Map<string, string>; proofs: Map<string, EdGrepEditProof>;
+  visitors: Map<string, { buffer: EdBuffer; version: number }>;
+}
+const MAX_GREP_INVENTORY = 5000;
+async function grepInventory(pin: AuxPin, register: EdRegisterCancel): Promise<GrepInventory | null> {
+  const files = Ed.host.files, root = pin.cwd.path;
+  if (!files?.projectFiles || !files.readForVisit) return null;
+  const visitors: GrepInventory['visitors'] = new Map(), revisions = new Map<string, string>();
+  for (const b of E.buffers) if (b.file?.startsWith(root.endsWith('/') ? root : root + '/') && !b.shared)
+    visitors.set(b.file, { buffer: b, version: b.ver });
+  let observed = 0, incomplete = false;
+  let status: EdProjectInventory | void;
+  try {
+    status = await files.projectFiles(root, (names, _, guards) => {
+      observed += names.length;
+      if (incomplete || observed > MAX_GREP_INVENTORY || guards?.length !== names.length) { incomplete = true; return; }
+      for (let i = 0; i < names.length; i++) revisions.set(names[i], guards[i]);
+    }, register, false, true);
+  } catch {
+    // The command can still produce navigation output; an unavailable inventory gives no write authority.
+    return null;
+  }
+  if (!status || incomplete || status.truncated || status.root !== root || !status.rootIdentity || Ed.host.files !== files) return null;
+  return { files, root, rootIdentity: status.rootIdentity, revisions, proofs: new Map(), visitors };
+}
+function legacyProof(pin: AuxPin, inventory: GrepInventory, file: string): EdGrepEditProof | null {
+  const { root, rootIdentity, files, revisions, proofs, visitors } = inventory, revision = revisions.get(file);
+  if (!revision || !file.startsWith(root.endsWith('/') ? root : root + '/')) return null;
+  let proof = proofs.get(file);
+  if (!proof) {
+    const visitor = visitors.get(file) ?? null;
+    proof = { prepare(ctx) {
+      if (pin.backend !== Ed.host.proc || !pin.cwd.valid() || Ed.host.files !== files)
+        return signal('user-error', 'The grep search directory or file backend changed');
+      return Ed.prepareLocalGrepSource({ file, files, guard: { root, rootIdentity, revision }, visitor, diskSearch: true }, ctx);
+    } };
+    proofs.set(file, proof);
+  }
+  return proof;
+}
 async function start(kind: Kind, command: string, dir?: string | null, origin = auxOrigin(kind), borrowed?: AuxPin): Promise<EdCompilation> {
   if (typeof command !== 'string') return signal('wrong-type-argument', 'expected a string, got', command);
   if (!command.trim()) return signal('user-error', 'No command to run');
@@ -1337,11 +1382,16 @@ async function start(kind: Kind, command: string, dir?: string | null, origin = 
     const env = await Ed.withCommandFrame(origin.frame, () => Ed.jobs.waitFor(
       Ed.proc.envFor(checked.cwd.path, { checkedCwd: checked.cwd, cancel }),
       () => { cancel.cancelled = true; cancel.onCancel?.(); }));
+    const rg = kind === GREP_KIND ? structuredGrep(command) : null;
+    const inventory = rg && await Ed.withCommandFrame(origin.frame, () => {
+      let cancel: (() => void) | undefined;
+      return Ed.jobs.waitFor(grepInventory(checked, stop => { cancel = stop; }), () => cancel?.());
+    });
     return Ed.withCommandFrame(origin.frame, () => {
       origin.check();
       const { prior, frame } = origin, b = prior && live(prior) ? prior.buffer : Ed.freshBuffer(kind.buffer);
       origin.check(); checkPin(checked);
-      const { api, owner } = launchAux(kind, command, where, checked, frame, b, env, prior);
+      const { api, owner } = launchAux(kind, command, where, checked, frame, b, env, rg, inventory, prior);
       installed = true; // The publication now owns this pin even if a presentation hook refuses.
       if (kind.errors) try { L.call('next-error-set-list!', [L.list(), owner]); } catch (e) { Ed.reportError(e); }
       Ed.withCommandFrame(frame, () => show(b));
@@ -1349,16 +1399,16 @@ async function start(kind: Kind, command: string, dir?: string | null, origin = 
     });
   } finally { if (!installed) dropPin(pin); }
 }
-function launchAux(kind: Kind, command: string, where: string | null, pin: AuxPin, frame: EdFrameState, b: EdBuffer, env: Record<string, string | null>, prior?: Run) {
+function launchAux(kind: Kind, command: string, where: string | null, pin: AuxPin, frame: EdFrameState, b: EdBuffer,
+                   env: Record<string, string | null>, rg: GrepCommand | null, inventory: GrepInventory | null, prior?: Run) {
   const header = !kind.header ? '' : `-*- mode: ${kind.word}; default-directory: ${JSON.stringify(where ? abbr(where).replace(/\/?$/, '/') : './')} -*-\n${kind.label} started at ${stamp(Date.now())}\n\n${command}\n`;
-  const rg = kind === GREP_KIND ? structuredGrep(command) : null;
-  const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), hits: [], hitCount: 0, carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
-  const r: Run = { kind, frame, buffer: b, name: b.name, command, dir: where, pin, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
+  const grep: GrepStream | null = rg && { cmd: rg, inventory, rows: [], stamps: new Map(), hits: [], hitCount: 0, carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
+  const r: Run = { kind, frame, buffer: b, name: b.name, command, dir: where, pin, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(rg ? pin.cwd.path : where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
   const p = startChild(kind, command, pin.cwd, env, rg, s => take(r, s), s => take(r, s, true));
   try { p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
   if (prior) retireAux(prior);
   if (!Ed.bufferLive(b)) Ed.registerBuffer(b);
-  delete b.grepRows; grepExcerpts.delete(b);
+  grepReports.delete(b); grepExcerpts.delete(b);
   b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
   Ed.resetLocalText(b, new globalThis.Rope(header)); b.pt = 0; b.modified = false;
   ownedOutput.set(b, { name: kind.buffer, ver: b.ver });
@@ -1378,6 +1428,7 @@ function show(b: EdBuffer) {
   const w = Ed.popToBuffer(b);
   if (w !== E.sel) { w.pt = 0; w.start = 0; }
   Ed.scheduleRender();
+  return w;
 }
 
 /* Repeat the authorized auxiliary run, not a mutable buffer's claimed command/cwd. */
@@ -1438,6 +1489,7 @@ L.set('grep-mode-map', new Ed.Keymap('grep-mode-map'));
 const priorKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const r = auxBuffers.get(b); if (r) retireAux(r);
+  discardGrepDraft(b); grepReports.delete(b);
   const name = ownedOutput.get(b)?.name;
   if (name && outputBuffers.get(name) === b) outputBuffers.delete(name);
   priorKilled?.(b);
@@ -1451,218 +1503,181 @@ Ed.onFrameEvent(({ type, frame }) => {
   }
 });
 
-/* ---- Editing *grep* (grep-edit-mode) ----
-
-   Once a structured search ends, C-c C-p makes its rows editable, C-c C-c writes the changed rows and C-c C-k
-   gives edits up. Rows keep file identities and raw line text from rg separately from the rendered
-   FILE:LINE:[COLUMN:]TEXT. Only the row's text may change. A changed non-row line is put back; an altered
-   prefix refuses its file; a different line count refuses the entire write.
-
-   A file is written in one write (the native host's is atomic: a file renamed over it), and only when
-   - its stamp, before and after it is read, is the one taken during the search, where the host gives stamps;
-   - every editable row of it has the exact text and line ending found by the search;
-   - no buffer visiting it has unsaved changes, and it is not edwind's;
-   - none of its rows' prefixes changed, and rows of one line (rg --vimgrep gives one per match) were not
-     changed to different texts.
-   Otherwise nothing of that file is written, the others are, and the echo area names each file left and why.
-   The editing then goes on with the written rows taken as the search's, so a second C-c C-c writes the rest once
-   their files are right, and C-c C-k gives back the refused rows' text. A buffer visiting a written file, not
-   modified, takes its new text through the line diff, as a revert would. */
+/* ---- Private row identity and lifecycle writeback ---- */
 const EDIT_VAR = 'grep-edit-enabled';
-/* A C-c C-c's writes run in slices of this many ms, one per turn of the event loop (a background slice's). */
-const WRITE_SLICE_MS = 5;
-const WRITING = 'The rows of *grep* are being written: wait for it to end';
-const canStamp = () => !!(Ed.host.files && Ed.host.files.stamp);
-function stampOf(f: string) { if (H.remoteFiles?.isPath(f)) return null; try { return Ed.host.files!.stamp!(f); } catch (e) { return null; } }
-function editMode(b: EdBuffer, on: boolean) { Ed.makeLocal(b, EDIT_VAR); b.locals!.set(EDIT_VAR, on); }
-/* Back to a read-only *grep*, its text as it is now. */
-function editDone(b: EdBuffer) {
-  if (!b.grepEdit) return;
-  delete b.grepEdit; editMode(b, false);
-  b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion'; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
-  ownedOutput.get(b)!.ver = b.ver;
-  if (b.grepRows) b.grepRows.ver = b.ver;
+const canStamp = () => !!Ed.host.files?.stamp;
+function stampOf(f: string) { if (H.remoteFiles?.isPath(f)) return null; try { return Ed.host.files!.stamp!(f); } catch { return null; } }
+interface GrepReport {
+  frame: EdFrameState; name: string; ver: number; definition: EdBuffer['compile'];
+  rows: EdGrepRow[]; checkOwner?(): void;
 }
+interface GrepDraft { report: GrepReport; text: string; starts: EdMarker[] }
+const grepReports = new WeakMap<EdBuffer, GrepReport>();
+const grepDrafts = new WeakMap<EdBuffer, GrepDraft>();
+function holdGrepRows(b: EdBuffer, frame: EdFrameState, rows: EdGrepRow[], checkOwner?: () => void) {
+  grepReports.set(b, { frame, name: b.name, ver: b.ver, definition: b.compile, rows, checkOwner });
+}
+function discardGrepDraft(b: EdBuffer) {
+  const draft = grepDrafts.get(b);
+  if (!draft) return;
+  for (const start of draft.starts) start.set(null, null);
+  grepDrafts.delete(b);
+}
+function checkGrepReport(b: EdBuffer, report: GrepReport) {
+  if (grepReports.get(b) !== report || !Ed.bufferLive(b) || report.frame !== Ed.frameContext() ||
+      b.name !== report.name || b.mode !== GREP_KIND.mode || b.compile !== report.definition ||
+      b.file || b.shared || b.restriction || b.directory || b.excerpt || b.excerptList)
+    return signal('user-error', 'This grep result is no longer the owned report');
+}
+function editMode(b: EdBuffer, on: boolean) { Ed.makeLocal(b, EDIT_VAR); b.locals!.set(EDIT_VAR, on); }
 function editBegin(b: EdBuffer) {
-  if (b.grepEdit) return;
+  if (grepDrafts.has(b)) return;
   const r = auxBuffers.get(b);
-  if (r?.proc && !r.ended) signal('user-error', 'The grep is still running: its rows can be edited once it has ended');
-  if (b.mode !== GREP_KIND.mode || ownedOutput.get(b)?.name !== GREP_KIND.buffer) signal('user-error', 'Not a grep\'s output: grep-edit-mode edits *grep* once its grep has ended');
-  const g = b.grepRows;
-  if (!g || b.modified || b.file || b.shared || b.ver !== g.ver) signal('user-error', 'This grep is read-only: only complete, unchanged results from a supported ripgrep command can be edited');
-  if (!Ed.host.files) signal('user-error', 'No files here: grep-edit-mode writes files in the desktop program');
-  if (!g!.rows.length) signal('user-error', 'No editable rows in this grep');
-  const text = b.text;
-  b.grepEdit = { text, lines: text.split('\n'), rows: g!.rows };
-  b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = false; Ed.clearUndo(b);
-  Ed.message('Editing *grep*: C-c C-c writes the changed rows to their files, C-c C-k gives the edits up');
+  if (r?.proc && !r.ended) return signal('user-error', 'The grep is still running: its rows can be edited once it has ended');
+  if (b.mode !== GREP_KIND.mode || !ownedOutput.has(b)) return signal('user-error', "Not a grep's output");
+  const report = grepReports.get(b);
+  if (!report || b.modified || !b.readOnly || b.ver !== report.ver)
+    return signal('user-error', 'This grep is read-only: only complete, unchanged search results can be edited');
+  checkGrepReport(b, report);
+  report.checkOwner?.();
+  if (!report.rows.length) return signal('user-error', 'No editable rows in this grep');
+  if (!report.rows.some(row => row.proof))
+    return signal('user-error', 'This grep is read-only: no row has a checked source from the search');
+  const text = b.text, starts = [b.marker(0)];
+  // Each original line owns the half-open interval up to the next start. A
+  // whole-line deletion collapses it; it cannot reassign the following row.
+  for (let nl = text.indexOf('\n'); nl !== -1; nl = text.indexOf('\n', nl + 1)) starts.push(b.marker(nl + 1));
+  grepDrafts.set(b, { report, text, starts });
+  b.readOnly = false;
+  if (b.evilState !== 'emacs') b.evilState = 'normal';
+  Ed.clearUndo(b); Ed.scheduleRender();
+}
+function editDone(b: EdBuffer, draft: GrepDraft, text: string, applied: boolean) {
+  discardGrepDraft(b); editMode(b, false);
+  if (b.text !== text) {
+    const inhibit = E.inhibitModHooks;
+    E.inhibitModHooks = true;
+    try { Ed.applyLineDiff(b, text); }
+    finally { E.inhibitModHooks = inhibit; }
+  }
+  b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion';
+  b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
+  ownedOutput.get(b)!.ver = b.ver;
+  if (applied) {
+    // The displayed postimages are useful to read, but are not a new search receipt.
+    grepReports.delete(b); grepExcerpts.delete(b);
+  } else {
+    draft.report.ver = b.ver;
+    const excerpts = grepExcerpts.get(b); if (excerpts) excerpts.ver = b.ver;
+  }
   Ed.scheduleRender();
 }
 function editAbort(b: EdBuffer) {
-  const e = b.grepEdit;
-  if (!e) signal('user-error', 'Not editing *grep*');
-  if (e!.writing) signal('user-error', WRITING);
-  if (b.text !== e!.text) Ed.applyLineDiff(b, e!.text);
-  editDone(b);
-  Ed.message('Edits in *grep* given up');
-  Ed.scheduleRender();
+  const draft = grepDrafts.get(b);
+  if (!draft) return signal('user-error', 'Not editing grep results');
+  checkGrepReport(b, draft.report);
+  editDone(b, draft, draft.text, false);
 }
-/* The rows of one file, and the new text of each of its lines that changed. BAD: why none of it may be written
-   (a row's prefix changed, or a line was given two texts). */
-interface FileEdit { rows: EdGrepRow[]; to: Map<number, string>; bad: string | null }
-function editFinish(b: EdBuffer) {
+interface GrepFileDraft {
+  proof?: EdGrepEditProof; lines: Map<number, EdGrepLineChange>; changed: boolean;
+}
+async function prepareGrepEdit(b: EdBuffer, ctx: EdLifecycleContext): Promise<EdLifecycleAction> {
   if (globalThis.EdCursors?.replaying()) return signal('user-error', 'Grep writeback cannot run during multiple-cursor replay');
-  const e = b.grepEdit!;
-  if (!e) signal('user-error', 'Not editing *grep*: C-c C-p there begins');
-  if (e.writing) signal('user-error', WRITING);
-  const lines = b.text.split('\n');
-  if (lines.length !== e.lines.length) signal('user-error', 'Lines were added to *grep* or taken from it: only the text of its rows can change (C-c C-k gives the edits up)');
-  const rowAt = new Set(e.rows.map(row => row.line));
-  /* A changed line that is no row reaches no file: it is put back. */
-  let back = 0;
-  for (let i = 0; i < lines.length; i++) if (lines[i] !== e.lines[i] && !rowAt.has(i)) { lines[i] = e.lines[i]; back++; }
-  const files = new Map<string, FileEdit>();
-  for (const row of e.rows) {
+  const draft = grepDrafts.get(b);
+  if (!draft) return signal('user-error', 'Not editing grep results: C-c C-p begins');
+  const { report, starts } = draft, version = b.ver;
+  const checkDraft = () => {
+    checkGrepReport(b, report); report.checkOwner?.();
+    if (b.ver !== version || grepDrafts.get(b) !== draft || b.readOnly)
+      signal('user-error', 'The grep draft changed since preparation');
+  };
+  const checked = { ...ctx,
+    check() { ctx.check(); checkDraft(); },
+    checkBinding() { ctx.checkBinding(); checkDraft(); },
+  };
+  if (ctx.checkTransaction) checked.checkTransaction = () => { ctx.checkTransaction!(); checkDraft(); };
+  checked.check();
+  if (b.rope.length > MAX_CHARS * 2) return signal('user-error', 'The grep draft is too large');
+  const text = b.text;
+  const refuseShape = () => signal('user-error', 'Result rows were inserted, split or joined; delete only whole rows or edit their text');
+  const files = new Map<string, GrepFileDraft>();
+  let at = 0;
+  for (let i = 0; i < starts.length; i++) {
+    const from = starts[i].pos!, to = i + 1 < starts.length ? starts[i + 1].pos! : text.length;
+    if (from > to || (from !== to && (i + 1 < starts.length
+      ? text.indexOf('\n', from) !== to - 1
+      : text.indexOf('\n', from) !== -1))) return refuseShape();
+    const row = report.rows[at];
+    if (!row || row.line !== i) continue;
+    at++;
     let f = files.get(row.file);
-    if (!f) files.set(row.file, f = { rows: [], to: new Map(), bad: null });
-    f.rows.push(row);
-    const line = lines[row.line];
-    if (line === e.lines[row.line]) continue;
-    if (!line.startsWith(row.prefix)) { f.bad = f.bad || `its row on line ${row.line + 1} of *grep* had its ${row.prefix} changed`; continue; }
-    const now = undisplayGrep(line.slice(row.prefix.length));
-    if (now === null) { f.bad = f.bad || `its row on line ${row.line + 1} of *grep* contains an invalid display escape`; continue; }
-    if (now === row.text) continue;
-    const was = f.to.get(row.n);
-    if (was !== undefined && was !== now) f.bad = f.bad || `two rows of its line ${row.n} were changed to different texts`; else f.to.set(row.n, now);
+    if (!f) files.set(row.file, f = { proof: row.proof, lines: new Map(), changed: false });
+    const line = f.lines.get(row.n) ?? { n: row.n, text: row.text, eol: row.eol, raw: row.raw };
+    if (f.proof !== row.proof || line.text !== row.text || line.eol !== row.eol || line.raw !== row.raw)
+      return signal('user-error', `${row.prefix} conflicting search preimages`);
+    f.lines.set(row.n, line);
+    if (from === to) continue; // Removing a result row never removes a source line.
+    if (!text.startsWith(row.prefix, from) || from + row.prefix.length > to - 1)
+      return signal('user-error', `${row.prefix} result row prefix changed`);
+    const replacement = undisplayGrep(text.slice(from + row.prefix.length, to - 1));
+    if (replacement === null) return signal('user-error', `${row.prefix} invalid display escape`);
+    if (replacement === row.text) continue;
+    if (!f.proof) return signal('user-error', `${row.prefix} has no checked source from the search`);
+    if (line.replacement !== undefined && line.replacement !== replacement)
+      return signal('user-error', `${row.prefix} two rows of its line ${row.n} were changed to different texts`);
+    line.replacement = replacement; f.changed = true;
   }
-  const stamps = b.grepRows!.stamps, left: string[] = [];
-  /* The buffers visiting files: by name, taken afresh each slice (a buffer may open or die between slices); by
-     true name on demand, each buffer's true name looked up once per C-c C-c, not once per file. */
-  const fh = Ed.host.files!, truename = (n: string) => { try { return fh.truename(n); } catch (e) { return n; } };
-  const trueOf = new Map<string, string>();
-  let byName = new Map<string, EdBuffer>(), byTrue: Map<string, EdBuffer> | null = null;
-  const refresh = () => { byName = new Map(); byTrue = null; for (const x of E.buffers) if (x.file && !H.remoteFiles?.isPath(x.file) && !byName.has(x.file)) byName.set(x.file, x); };
-  const visitor = (file: string) => {
-    const v = byName.get(file);
-    if (v) return v;
-    if (!byTrue) {
-      byTrue = new Map();
-      for (const [n, x] of byName) { let t = trueOf.get(n); if (t === undefined) trueOf.set(n, t = truename(n)); if (!byTrue.has(t)) byTrue.set(t, x); }
-    }
-    return byTrue.get(truename(file));
-  };
-  const queue = [...files].filter(([, f]) => f.to.size || f.bad), asked = queue.length;
-  let wrote = 0, changed = 0;
-  /* The writes run in slices of WRITE_SLICE_MS, one per turn of the event loop, each file still its own fsync'd
-     write: thousands of files do not hold the frame for seconds. *grep* is read-only until the last slice, and no
-     second C-c C-c or C-c C-k gets in. A slice that finds the buffer killed writes no more. */
-  const finish = () => {
-    const shown = lines.join('\n');
-    if (shown !== b.text) Ed.applyLineDiff(b, shown);
-    e.text = e.lines.join('\n'); e.writing = false;
-    const put = back ? `; ${back} changed line${back === 1 ? '' : 's'} that ${back === 1 ? 'is' : 'are'} no row put back` : '';
-    const said = `Wrote ${changed} line${changed === 1 ? '' : 's'} in ${wrote} file${wrote === 1 ? '' : 's'}${put}`;
-    if (!asked) { editDone(b); Ed.message(`(No changes to write${put})`); }
-    else if (!left.length) { editDone(b); Ed.message(said); }
-    else { b.readOnly = false; if (b.evilState !== 'emacs') b.evilState = 'normal'; b.modified = true; Ed.clearUndo(b); Ed.message(`${said}; not written: ${left.join('; ')}`); }
-    Ed.scheduleRender();
-  };
-  const slice = () => {
-    if (b.grepEdit !== e || !E.buffers.includes(b)) return;
-    refresh();
-    const t0 = performance.now();
-    while (queue.length && performance.now() - t0 < WRITE_SLICE_MS) {
-      const [file, f] = queue.shift()!;
-      let why: string | null;
-      /* What writeRows throws (its host calls are caught there) ends this file, not the write of the rest. */
-      try { why = writeRows(file, f, stamps, visitor); } catch (x) { why = thrown(x); }
-      if (why) { left.push(`${displayGrep(Ed.fileLabel(file))}: ${why}`); continue; }
-      wrote++; changed += f.to.size;
-      /* The written rows are the search's now; a row of a written line left as it was shows the new text too. */
-      for (const row of f.rows) {
-        const t = f.to.get(row.n);
-        if (t !== undefined) { row.text = t; lines[row.line] = e.lines[row.line] = row.prefix + displayGrep(t); }
-      }
-    }
-    if (!queue.length) { finish(); return; }
-    E.echo = `Writing the rows of ${b.name}: ${asked - queue.length} of ${asked} files`;
-    setTimeout(() => Ed.runCallback(slice), 0);
-  };
-  e.writing = true; b.readOnly = true; if (b.evilState !== 'emacs') b.evilState = 'motion';
-  slice();
+  const changes: EdGrepEditFile[] = [];
+  for (const [file, f] of files) if (f.changed) {
+    const lines = [...f.lines.values()].sort((a, b) => a.n - b.n);
+    changes.push({ file, proof: f.proof!, lines });
+  }
+  if (!changes.length) return { commit() { checked.check(); editDone(b, draft, draft.text, false); return [0, 0]; } };
+  const shown = draft.text.split('\n');
+  for (const row of report.rows) {
+    const replacement = files.get(row.file)!.lines.get(row.n)!.replacement;
+    if (replacement !== undefined) shown[row.line] = row.prefix + displayGrep(replacement);
+  }
+  return Ed.prepareGrepPublication(b, changes, checked, () => editDone(b, draft, shown.join('\n'), true));
 }
-/* What a host file call threw: its message, as the host gives it (not a non-UTF-8 file's stack on the console). */
-const thrown = (e: unknown) => String(e && (e as Error).message ? (e as Error).message : e);
-/* FILE's changed lines into it, in one write; null when written, else why not (and nothing of it is written). */
-function writeRows(file: string, f: FileEdit, stamps: Map<string, string | null>, visitor: (file: string) => EdBuffer | undefined): string | null {
-  if (f.bad) return f.bad;
-  if (H.remoteFiles?.isPath(file)) return 'it is on SSH: edit it there';
-  if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(file)) return 'it is edwind\'s: edit it there';
-  const v = visitor(file);
-  if (v && v.shared) return 'it is edwind\'s: edit it there';
-  if (v && v.modified) return `${v.name} has unsaved changes to it`;
-  const stamped = canStamp(), s = stamped ? stampOf(file) : null;
-  if (stamped && (s === null || s !== stamps.get(file))) return s === null ? 'it is gone' : 'it changed since the search';
-  const fh = Ed.host.files!;
-  let disk: EdDecodedFile | null;
-  try {
-    if (fh.readDisk) disk = fh.readDisk(file);
-    else {
-      const text = Ed.Store.get(file);
-      disk = text === null ? null : { ...EdFileCodec.withCoding(undefined, 'utf-8'), text };
-    }
-  } catch (e) { return `it cannot be read (${thrown(e)})`; }
-  if (disk === null) return 'it is gone';
-  if (disk.binary || disk.encoding === 'utf-16be' || disk.encoding === 'utf-16le') return 'its encoding does not match the raw search';
-  if (v?.fileFormat && (v.fileFormat.encoding !== disk.encoding || v.fileFormat.bom !== disk.bom))
-    return `${v.name} uses a different file coding`;
-  if (stamped && stampOf(file) !== s) return 'it changed since the search';
-  const fl = disk.text.split('\n');
-  const cr = new Set<number>();
-  for (const row of f.rows) {
-    const hasNL = row.n < fl.length;
-    let line = fl[row.n - 1];
-    if (line === undefined) return `its line ${row.n} is not what the search found`;
-    const crlf = hasNL && (disk.eol === 'crlf' || line.endsWith('\r'));
-    if (crlf && disk.eol !== 'crlf') { line = line.slice(0, -1); cr.add(row.n); }
-    if (row.n === 1 && disk.bom) line = '\ufeff' + line;
-    if (line !== row.text || row.eol !== (crlf ? '\r\n' : hasNL ? '\n' : '')) return `its line ${row.n} is not what the search found`;
+function publishProjectGrep(frame: EdFrameState, dir: string | null, hits: readonly EdGrepProjectRow[]) {
+  if (frame !== Ed.frameContext() || (frame !== E.implicit && !Ed.frameLive(frame)))
+    return signal('user-error', 'The project grep is no longer in its owning frame');
+  if (!hits.length || hits.length > MAX_LINES) return signal('user-error', 'No results or too many results for editable project grep');
+  const command = 'Project grep', name = '*Project Grep*';
+  const rows: EdGrepRow[] = [], text = [`${command}${dir ? ': ' + displayGrep(dir) : ''}`, ''];
+  let units = text[0].length + 2;
+  for (const { file, label, n, col, text: found, eol, raw, proof } of hits) {
+    if (!Number.isSafeInteger(n) || n < 1 || (col !== null && (!Number.isSafeInteger(col) || col < 1)) || found.includes('\n'))
+      return signal('user-error', 'Project grep returned an invalid source row');
+    const prefix = `${displayGrep(label)}:${n}:${col === null ? '' : `${col}:`}`, line = prefix + displayGrep(found);
+    units += line.length + 1;
+    if (units > MAX_CHARS) return signal('user-error', 'Too much output for editable project grep');
+    rows.push({ line: text.length, prefix, file, n, text: found, eol, raw, proof });
+    text.push(line);
   }
-  if (disk.bom && f.to.has(1) && !f.to.get(1)!.startsWith('\ufeff')) return 'its byte order mark cannot be edited';
-  for (const [n, to] of f.to) fl[n - 1] = (n === 1 && disk.bom ? to.slice(1) : to) + (cr.has(n) ? '\r' : '');
-  const out = fl.join('\n');
-  try { Ed.Store.set(file, out, disk); }
-  catch (e) { return `it could not be written (${thrown(e)})`; }
-  const now = stamped ? stampOf(file) : null;
-  if (stamped) stamps.set(file, now);
-  if (v) {
-    if (v.text !== out) {
-      Ed.flushPendingUndo(v);
-      const before = Ed.snap(v), pin = v.pin;
-      // Keep every part of the line diff available until the undo group owns it.
-      v.pin = Math.min(pin, before.ver);
-      try {
-        Ed.applyLineDiff(v, out, 'disk');
-        v.modified = true;
-        Ed.recordUndo(v, before, false);
-      } finally { v.pin = pin; }
-    }
-    Ed.markSaved(v);
-    if (v.fileFormat) v.fileFormat = { encoding: disk.encoding, bom: disk.bom, eol: disk.eol, binary: false };
-    if (v.disk && now !== null) Ed.noteDisk(v, now);
-  }
-  return null;
+  text.push('');
+  const b = Ed.freshBuffer(name);
+  Ed.registerBuffer(b);
+  b.mode = GREP_KIND.mode; b.readOnly = true; b.evilState = 'motion'; b.compile = { dir, command };
+  Ed.resetLocalText(b, new globalThis.Rope(text.join('\n')));
+  ownedOutput.set(b, { name, ver: b.ver });
+  holdGrepRows(b, frame, rows);
+  Ed.selectWindow(show(b));
+  return b;
 }
-Ed.defineMinorMode({ name: 'grep-edit-mode', variable: EDIT_VAR, lighter: ' Edit', keymap: new Ed.Keymap('grep-edit-mode-map'),
-  doc: 'Toggle editing of a complete, structured ripgrep result: C-c C-c writes its edited rows to their files. The displayed escapes for controls and backslashes are reversible. Turning this mode off gives edits up.',
-  body: (on: boolean, b: EdBuffer) => {
-    if (!on) { if (b.grepEdit) editAbort(b); return; }
-    try { editBegin(b); } catch (e) { editMode(b, false); throw e; }
-  } });
-CMD('grep-change-to-grep-edit-mode', '', '', 'Make *grep* editable, once its grep has ended (C-c C-p): change the text of its rows, then C-c C-c writes them to their files, C-c C-k gives the edits up.', () => { L.call('grep-edit-mode', [1]); return false; });
-CMD('grep-edit-finish', '', '', 'Write each changed row of *grep* to its file and leave grep-edit-mode (C-c C-c, C-x C-s, ZZ). A file changed since the search, or one whose row lines are no longer what it found, is not written.', () => { editFinish(cur()); return false; });
-CMD('grep-edit-abort', '', '', 'Give up the edits in *grep* not yet written and leave grep-edit-mode (C-c C-k, ZQ).', () => { editAbort(cur()); return false; });
-for (const n of ['grep-change-to-grep-edit-mode', 'grep-edit-finish', 'grep-edit-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
+Ed.grepEdits = { prepare: prepareGrepEdit, publish: publishProjectGrep };
+Ed.lifecycleOps['grep-edit'] = (b, options, ctx) => {
+  if (options !== false) return signal('user-error', 'Grep finish does not take paths, rows or receipts');
+  return Ed.grepEdits.prepare(b, ctx);
+};
+D('%grep-edit-set!', 'ON?', 'Enter the owned grep draft, or discard it when turning off the mode.', ([on]: SchemeValue[]) => {
+  const b = cur();
+  try { if (on === true) editBegin(b); else if (grepDrafts.has(b)) editAbort(b); }
+  finally { editMode(b, grepDrafts.has(b)); }
+  return false;
+});
+D('%grep-edit-abort!', '', 'Restore the checked grep report, without editing its sources.', () => { editAbort(cur()); return false; });
 
 /* ---- Raw matches for read-only grep excerpts ---- */
 function checkedGrepOutput(b: EdBuffer | undefined) {
@@ -1727,10 +1742,10 @@ Ed.blockingEditorPrimitive('%grep-excerpt-fetch', 'SEARCH FROM COUNT', 'Prepare 
       visitors.set(file, 'file changed, missing, or not verifiable'); continue;
     }
     try {
-      const b = await Ed.openLocalFile(file, false);
-      visitors.set(file, b || 'file is unavailable');
+      const source = Ed.openLocalFile(file, false);
+      visitors.set(file, (source instanceof Promise ? await source : source) || 'file is unavailable');
     } catch (e) {
-      visitors.set(file, `cannot visit file: ${displayGrep(clip(thrown(e)))}`);
+      visitors.set(file, `cannot visit file: ${displayGrep(clip(Ed.errorText(e)))}`);
     }
   }
   const page: SchemeValue[] = [to, search.count];
@@ -1773,14 +1788,19 @@ function verifiedHitLine(b: EdBuffer, { row, latin }: GrepHitLine): { start: num
   return { start, bom };
 }
 
-D('%grep-excerpt-pieces', 'PAGE', 'Revalidate PAGE just before composing it; return checked source ranges and literal labels or unavailable rows.', ([ticket]: SchemeValue[]) => {
+D('%grep-excerpt-compose', 'PAGE NAME HEADER FOOTER', 'Revalidate PAGE and compose the checked ranges without a suspension. HEADER and FOOTER are literal text.', ([ticket, name, header, footer]: SchemeValue[]) => {
   const page = Array.isArray(ticket) ? grepPages.get(ticket) : undefined;
   if (!page || !Array.isArray(ticket)) return signal('user-error', 'Not a prepared grep excerpt page');
   grepPages.delete(ticket);
+  if (typeof name !== 'string' || typeof header !== 'string' || (footer !== false && typeof footer !== 'string'))
+    return signal('wrong-type-argument', 'Expected literal grep excerpt labels');
+  if (!globalThis.EdExcerptLists) return signal('user-error', 'Excerpt lists are not available in this host');
   const { search, from, to, first, visitors } = page;
   if (checkedGrepOutput(search.output.deref()) !== search) return signal('user-error', 'These grep results have changed; refresh the live excerpts');
   for (const [file, b] of visitors) visitors.set(file, verifiedVisitor(search, file, b));
-  const pieces: SchemeValue[] = [];
+  // No suspension or Scheme callback between verifying the visitors and
+  // constructing the checked source ranges.
+  const pieces: EdExcerptPiece[] = [header];
   for (let i = first; i < search.lines.length && search.lines[i].first < to; i++) {
     const hit = search.lines[i], { row, label, first, ranges } = hit;
     const visitor = visitors.get(row.file)!;
@@ -1795,13 +1815,14 @@ D('%grep-excerpt-pieces', 'PAGE', 'Revalidate PAGE just before composing it; ret
         const start = loc.start + a - loc.bom, end = loc.start + z - loc.bom;
         const rest = visitor.restriction;
         if (rest && (start < rest.s || end > rest.e)) why = 'match is outside source narrowing';
-        else pieces.push([visitor, start + 1, end + 1, Ed.excerptSourceToken(visitor)]);
+        else pieces.push({ source: visitor, start, end });
       }
       if (why) pieces.push(`[Unavailable: ${why}]`);
       pieces.push(`   — ${label}:${row.n}\n`);
     }
   }
-  return listOf(pieces);
+  if (typeof footer === 'string') pieces.push(footer);
+  return Ed.makeExcerptList(name, pieces);
 });
 
 Ed.blockingEditorPrimitive('%grep-excerpt-refresh', 'SEARCH', 'Run the exact search again in its original directory, and wait for complete results.', async ([token]) => {

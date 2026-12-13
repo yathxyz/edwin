@@ -95,7 +95,7 @@ wrote; this adds only a text comparison and does not change clipboard grants.
 
 `(buffer-lifecycle-prepare buffer op options)` asks the owning backend for a
 plan. `buffer` must be a live buffer object; a name is not an identity. `op`
-is `save`, `revert`, `rename`, `close` or `visit`. A visit needs a resolved
+is `save`, `revert`, `rename`, `close`, `visit` or `grep-edit`. A visit needs a resolved
 entry, not a path to guess from a buffer name. Preparation does not publish
 anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 
@@ -106,6 +106,7 @@ anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 | `save` | `#f` for the owning destination; `#(file path)` for a first save; `#(write-file path)` to save as; `at-point` for a whole source in an excerpt list. An interactive path must match the host filename reader. |
 | `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. A native revert checks the visited file identity and rechecks the live parent and leaf after reading. |
 | `visit` | A file selection from the checked directory backend. Paths, labels and Scheme procedures are not selections. |
+| `grep-edit` | `#f`, on the issuing editable grep report only. Paths, replacements and revision tokens are not accepted as options. The question counts unopened targets. After consent, the host visits them without displaying them, rechecks all sources against the search and applies one unsaved, linked undo step. A failed visit, stale source or ambiguous row refuses the whole plan. The decision never authorizes a disk write. |
 
 `(buffer-lifecycle-commit! plan decision)` consumes the plan even on refusal.
 Use `'apply` when no question is required, or `#f` to discard the plan.
@@ -313,6 +314,10 @@ resolves a fresh one. The name is not an action capability.
 another search root. The nonblank pattern is at most 4,096 UTF-16 units.
 Use `%project-grep-visit!` with the stream and the issued id and revision;
 the editable display fields are not used to resolve the target.
+`#(project-grep pattern editable)` explicitly requests complete, checked
+matches for a local or SSH results buffer. `(%project-grep-edit-results! stream)`
+publishes the retained rows and closes the stream. It accepts neither rows
+returned to Scheme nor a read-only navigation stream as edit authority.
 
 `#(compile command)` requires a local source buffer and the native compile
 backend. The command is nonblank, NUL-free and at most 16,384 UTF-16 units.

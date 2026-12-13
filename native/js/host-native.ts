@@ -238,11 +238,11 @@ async function encodeFile(immutable: Rope, selected: EdFileFormat | undefined, c
   else await Promise.all(Array.from({ length: lanes }, encode));
   return parts;
 }
-async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel) {
+async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel, strict = false) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
   return fileIo<EdDiskRevision>((done, fail) => N.diskStateAsync(path, (...[value, error]) =>
-    error === null ? done(value) : fail(error), agentCredential, baseline), register);
+    error === null ? done(value) : fail(error), agentCredential, baseline, strict), register);
 }
 async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
   expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {

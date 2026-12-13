@@ -1499,6 +1499,10 @@ Asked 2026-11-16 (the Emacs-to-Edwin plan, package `proc-grep`, absorbing ui-gre
 
 ## Editing *grep* and writing it back (done)
 
+The section below records the original implementation. Editable grep now
+uses the [checked lifecycle protocol](scheme-standard.md#buffer-lifecycle)
+instead of publishing files independently; see [the current moves](scheme-moves.md).
+
 Asked 2026-11-16 (the Emacs-to-Edwin plan, package `ui-grep-edit`): a `*grep*` buffer can be made editable;
 applying writes each changed line to its file, refusing files changed since the search. Risk named: data loss if
 line numbers drift, so the original line text is checked before writing. The owner's Emacs had wgrep.

@@ -4,6 +4,8 @@ import type { BigIntStats, PathLike } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 
+export type CheckedProjectFile = { root: string; rootIdentity: string; revision: string };
+
 const id = (s: BigIntStats) => `${s.dev}:${s.ino}`;
 // Match the test backend's polling and opened-file stamps without synchronous path lookups.
 export function diagnosticProbe(stamp: (s: BigIntStats) => string, revision = stamp) {

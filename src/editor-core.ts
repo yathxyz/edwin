@@ -83,12 +83,32 @@ class Buffer {
   private label = '';
   private path: string | null = null;
   private baseline?: EdBuffer['disk'];
+  private diskIdentity: string | null = null;
+  private visitIdentityOverride: string | null = null;
+  get fileVisitIdentity() { return this.visitIdentityOverride ?? this.diskIdentity; }
+  setFileVisitIdentity(identity: string | null) {
+    const previous = this.fileVisitIdentity;
+    this.visitIdentityOverride = identity;
+    fileVisitIndex(this, this.path, previous, this.path, this.fileVisitIdentity);
+  }
   get name() { return this.label; }
   set name(next: string) { reindex(this, byLabel, this.label, next); this.label = next; }
   get file() { return this.path; }
-  set file(next: string | null) { reindex(this, byPath, this.path, next); this.path = next; }
+  set file(next: string | null) {
+    if (next === this.path) return;
+    reindex(this, byPath, this.path, next);
+    fileVisitIndex(this, this.path, this.fileVisitIdentity, next, null);
+    this.diskIdentity = this.visitIdentityOverride = null;
+    this.path = next;
+  }
   get disk() { return this.baseline; }
-  set disk(next: EdBuffer['disk']) { reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent); this.baseline = next; }
+  set disk(next: EdBuffer['disk']) {
+    reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent);
+    const previous = this.fileVisitIdentity;
+    this.baseline = next;
+    this.diskIdentity = next?.revision?.kind === 'file' ? next.revision.identity : null;
+    fileVisitIndex(this, this.path, previous, this.path, this.fileVisitIdentity);
+  }
   get modified() { return this.dirty; }
   set modified(value: boolean) { if (value !== this.dirty) { this.dirty = value; this.dirtyGeneration++; } }
   declare private pointRows?: WeakMap<EdWindow, PointRow>;
@@ -235,6 +255,25 @@ const bufferOrder: EdBuffer[] = [], liveBuffers = new Set<EdBuffer>();
 const bufferLive = (b: EdBuffer) => liveBuffers.has(b);
 type Owners = Map<string, Set<EdBuffer>>;
 const byLabel: Owners = new Map(), byPath: Owners = new Map(), byLocation: Owners = new Map();
+const byFileIdentity: Owners = new Map(), uncheckedVisits = new Set<EdBuffer>();
+let uncheckedVisitGeneration = 0;
+function fileVisitIndex(b: EdBuffer, oldFile: string | null, old: string | null,
+    file: string | null, identity: string | null) {
+  if (!bufferLive(b)) return;
+  const before = oldFile && old, after = file && identity;
+  reindex(b, byFileIdentity, before, after);
+  const unchecked = !!file && after === null;
+  if (unchecked !== uncheckedVisits.has(b) || (unchecked && oldFile !== file)) {
+    if (unchecked) uncheckedVisits.add(b); else uncheckedVisits.delete(b);
+    uncheckedVisitGeneration++;
+  }
+}
+function fileVisitConflict(path: string, identity: string, except: EdBuffer | null) {
+  const named = byPath.get(path), physical = byFileIdentity.get(identity);
+  if (named) for (const b of named) if (b !== except) return true;
+  if (physical) for (const b of physical) if (b !== except) return true;
+  return false;
+}
 function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: string | null) {
   if (before === after || !bufferLive(b)) return;
   if (before != null) {
@@ -249,6 +288,9 @@ function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: str
 function membership(b: EdBuffer, add: boolean) {
   const member = (index: Owners, key?: string | null) => reindex(b, index, add ? null : key, add ? key : null);
   member(byLabel, b.name); member(byPath, b.file); member(byLocation, b.disk?.revision?.parent);
+  const identity = (b as Buffer).fileVisitIdentity;
+  if (add) fileVisitIndex(b, null, null, b.file, identity);
+  else fileVisitIndex(b, b.file, identity, null, null);
 }
 function bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string) {
   const match = (group?: Set<EdBuffer>) => {
@@ -265,6 +307,7 @@ function unregisterBuffer(b: EdBuffer) {
 }
 function resetBuffers(next: EdBuffer[]) {
   bufferOrder.length = 0; liveBuffers.clear(); byLabel.clear(); byPath.clear(); byLocation.clear();
+  byFileIdentity.clear(); uncheckedVisits.clear(); uncheckedVisitGeneration++;
   for (const b of next) registerBuffer(b);
 }
 
@@ -3440,6 +3483,27 @@ function prepareChecked(f: (tx: LocalTextTransaction) => void, tx = new LocalTex
   finally { checkedTransaction = undefined; }
   return tx;
 }
+// Check the normal visit observers synchronously, never across file I/O.
+// The installer binds the clean disk image before entering the guard; a hook
+// must not edit another target just because its file is visited later.
+function checkedVisitInstallation<T extends EdBuffer | null>(install: (protectHooks: () => void) => T): T {
+  if (checkedTransaction) checkedTransaction.refuse('Cannot start a checked visit inside a change hook');
+  const tx = new LocalTextTransaction();
+  let live = true;
+  try {
+    const b = install(() => {
+      if (!live) signal('user-error', 'Checked file visit already finished');
+      checkedTransaction = tx;
+    });
+    for (const effect of tx.effects) notifyPublication(effect);
+    tx.check(); // Includes refusals swallowed by a visit hook.
+    return b;
+  } catch (e) {
+    checkedTransaction = undefined;
+    tx.rollback();
+    throw e;
+  } finally { live = false; checkedTransaction = undefined; }
+}
 function takeValidation(c: EcExcerptCommand | EcListCommand) {
   const tx = c.validation; c.validation = undefined; return tx;
 }
@@ -3710,10 +3774,13 @@ function applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: numbe
 }
 
 /* Install an already-built disk snapshot. The old deltas don't describe the new revision. */
-function resetLocalText(b: EdBuffer, rope: Rope) {
+function resetLocalText(b: EdBuffer, rope: Rope, beforeNotify?: () => void) {
   checkReplayWrite(b);
   if (b.excerptList) refuseListWrite();
-  releaseRawExcerpts(b);
+  // An initial checked installation has no old projections to detach. Its
+  // baseline observers must not see the buffer before the visit owns it.
+  if (beforeNotify) checkedTransaction?.refuse('Cannot install a source inside a checked change hook');
+  else releaseRawExcerpts(b);
   if (b.excerpt) denyExcerpt(b, 'Cannot install a text snapshot in a fence view');
   forgetBufferJumps(b);
   globalThis.EdPool?.release(b);
@@ -3724,13 +3791,14 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
-  globalThis.EdCursors?.edited(b);
   if (b._ownerFolds || b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+  if (beforeNotify) beforeNotify();
+  globalThis.EdCursors?.edited(b);
   hooks.edited?.(b, null);
   hooks.excerptChanged?.(b, null);
   scheduleRender();
 }
-function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot) {
+function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void) {
   if (b.excerptList) refuseListWrite();
   if (b.excerpt) denyExcerpt(b, 'Cannot install a file in a fence view');
   const format = 'rope' in file ? file.format : { encoding: file.encoding, bom: file.bom, eol: file.eol, binary: file.binary };
@@ -3738,8 +3806,11 @@ function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot)
   if (format.binary) b.mode = 'fundamental-mode';
   else if (b.fileFormat?.binary && b.file) b.mode = modeFor(b.file);
   b.fileFormat = format;
-  resetLocalText(b, 'rope' in file ? file.rope : new globalThis.Rope(file.text));
-  markSaved(b);
+  resetLocalText(b, 'rope' in file ? file.rope : new globalThis.Rope(file.text), beforeNotify && (() => {
+    markSaved(b);
+    beforeNotify();
+  }));
+  if (!beforeNotify) markSaved(b);
 }
 const fileNotice = (b: EdBuffer) => b.fileFormat?.binary ? 'Binary file opened read-only (byte view)' : null;
 /* Redisplay in the next frame, once for any number of changes. */
@@ -8999,7 +9070,7 @@ globalThis.Ed = {
   isolateYanks, yankState,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
-  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   checkSequencedOps, installSequencedOps, notifySequencedOps,
   applyCheckedExcerptOps, checkDocumentRange, joinDocumentOps,
   applyCursorEdits,
@@ -9011,6 +9082,8 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
+  setFileVisitIdentity: (b, identity) => (b as Buffer).setFileVisitIdentity(identity),
+  fileVisitConflict, uncheckedFileVisitGeneration: () => uncheckedVisitGeneration, uncheckedFileVisits: () => uncheckedVisits,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,

@@ -46,7 +46,7 @@ impl AsRef<[u8]> for Chunk {
 pub(super) struct ImageCache(Arc<Mutex<sys::PublishedImage<Chunk>>>);
 
 enum Op {
-    State(Option<sys::DiskFileRevision>),
+    State(Option<sys::DiskFileRevision>, bool),
     Write { expected: Expected, chunks: Vec<Chunk>, allow_read_only: bool, cache: ImageCache },
 }
 
@@ -58,8 +58,8 @@ impl Work {
 
     pub(super) fn run(self, cancelled: &std::sync::atomic::AtomicBool) -> io::Result<Receipt> {
         match self.op {
-            Op::State(baseline) => sys::editor_disk_state(&self.path, self.excluded.as_deref(), baseline.as_ref(),
-                MAX_FILE_BYTES, || super::check_read_cancelled(cancelled)).map(Receipt::State),
+            Op::State(baseline, for_export) => sys::editor_disk_state(&self.path, self.excluded.as_deref(), baseline.as_ref(),
+                MAX_FILE_BYTES, for_export, || super::check_read_cancelled(cancelled)).map(Receipt::State),
             Op::Write { chunks, expected, allow_read_only, cache } => {
                 // Charge backing stores, not views: a tiny subarray can pin a large
                 // buffer. Bound bookkeeping for many small/empty buffers as well.
@@ -146,7 +146,8 @@ pub(super) fn state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
             None => return,
         }
     };
-    queue_file(scope, args.get(1), rv, FileWork::Save(Work { path: path.into(), excluded, op: Op::State(baseline) }));
+    let op = Op::State(baseline, args.get(4).is_true());
+    queue_file(scope, args.get(1), rv, FileWork::Save(Work { path: path.into(), excluded, op }));
 }
 
 pub(super) fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
@@ -207,7 +208,7 @@ mod tests {
                     if (error === null) return ok(value);
                     fail(value === null && error instanceof Error ? error : Error('bad failure callback'));
                 }));
-                const state = (path, secret, hint) => call(cb => __n.diskStateAsync(path, cb, secret, hint));
+                const state = (path, secret, hint, strict = false) => call(cb => __n.diskStateAsync(path, cb, secret, hint, strict));
                 const save = (path, bytes, expected, override = false, secret) =>
                     call(cb => __n.writeCheckedDiskAsync(path, bytes, expected, override, cb, secret));
                 const refused = async (work, reason) => {
@@ -269,7 +270,7 @@ mod tests {
         };
         let save_io = |op| FileWork::Save(Work { path: path.clone(), excluded: None, op });
         let FileReply::Save(Ok(Receipt::State(sys::DiskRead::File { disk, .. }))) =
-            receive(save_io(Op::State(None)), "save preflight")
+            receive(save_io(Op::State(None, false)), "save preflight")
         else { panic!("no save preflight receipt") };
         let write = Op::Write {
             expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, cache: ImageCache::default(),
@@ -285,7 +286,7 @@ mod tests {
         assert_eq!(data, b"revert to this");
         let expected_content = disk.content.clone();
         let FileReply::Save(Ok(Receipt::State(sys::DiskRead::File { disk: verified, .. }))) =
-            receive(save_io(Op::State(Some(disk))), "revert recheck")
+            receive(save_io(Op::State(Some(disk), false)), "revert recheck")
         else { panic!("no revert recheck receipt") };
         assert_eq!(verified.content, expected_content);
         fs::remove_dir_all(dir).unwrap();
@@ -340,6 +341,21 @@ mod tests {
         assert_eq!(result, "ok");
         assert_eq!(bytes.unwrap(), [0, 255, 2, b'x']);
         assert!(!new_exists);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_async_state_rechecks_spelling() {
+        let dir = directory("strict-spelling");
+        let result = exercise(&dir, r#"
+            const file = dir + '/note';
+            await save(file, Uint8Array.of(7), await state(file));
+            const expected = await state(file, undefined, undefined, true);
+            __n.writeFile(dir + '/NOTE', 'other');
+            await refused(state(file, undefined, expected, true), /case variant/);
+        "#, |_| {});
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, "ok");
     }
 
     #[cfg(unix)]

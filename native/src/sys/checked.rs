@@ -640,20 +640,29 @@ fn check_private_identity(excluded: Option<&Path>, identity: &str) -> io::Result
 /// A matching metadata observation can reuse the visitor's digest as a *hint*. The
 /// checked writer still compares actual on-disk bytes immediately before publication.
 pub(crate) fn editor_disk_state(path: &Path, excluded: Option<&Path>, baseline: Option<&DiskFileRevision>,
-    max_bytes: u64, check: impl Fn() -> io::Result<()>) -> io::Result<DiskRead<()>> {
+    max_bytes: u64, for_export: bool, check: impl Fn() -> io::Result<()>) -> io::Result<DiskRead<()>> {
+    let inspect = |state: DiskRead<()>| {
+        if for_export {
+            if let DiskRead::File { disk, .. } = &state {
+                preflight_export_metadata(path, &disk.parent, &disk.identity)?;
+            }
+        }
+        Ok(state)
+    };
     if let Some(known) = baseline {
         check()?;
-        let state = read_checked_target(Target::pin(path, false)?, true, None, excluded, |file| {
+        let state = read_checked_target(Target::pin(path, for_export)?, !for_export, None, excluded, |file| {
             if file.metadata()?.len() > max_bytes {
                 return Err(Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes")));
             }
             Ok(((), known.content.clone()))
         })?;
-        if !matches!(&state, DiskRead::File { disk, .. } if disk != known) { return Ok(state) }
+        if !matches!(&state, DiskRead::File { disk, .. } if disk != known) { return inspect(state) }
+        if for_export { return Err(changed()) }
     }
     check()?;
-    read_checked_target(Target::pin(path, false)?, true, None, excluded,
-        |file| Ok(((), digest_checked(file, max_bytes, &mut io::sink(), check)?)))
+    inspect(read_checked_target(Target::pin(path, for_export)?, !for_export, None, excluded,
+        |file| Ok(((), digest_checked(file, max_bytes, &mut io::sink(), check)?)))?)
 }
 
 pub(crate) struct DiagnosticIdentity {

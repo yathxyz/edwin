@@ -1882,8 +1882,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 ;; *Async Shell Command* (M-&): C-c C-k interrupts its command; q and SPC come from special-mode.
 (evil-define-key 'motion 'async-shell-command-mode "C-c C-k" 'kill-compilation)
 
-;; *grep* can be edited once its grep has ended, as wgrep (C-c C-p) does it: C-c C-c,
-;; C-x C-s or ZZ write the changed rows to their files, C-c C-k or ZQ give the edits up.
+;; In a grep draft C-c C-c, C-x C-s and ZZ apply to the source buffers without
+;; saving them. C-c C-k and ZQ discard the draft.
 (evil-define-key 'motion 'grep-mode
   "C-c C-p" 'grep-change-to-grep-edit-mode
   "C-c C-l" 'grep-open-live-excerpts)

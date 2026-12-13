@@ -169,9 +169,28 @@ def receipt(path, target, st, digest):
     return dict(token=token, route=route, identity=json.dumps(inode(st)) if st else None, digest=digest if st else None,
                 links=st.st_nlink if st else 0, readOnly=read_only, permissionProof=permission_proof)
 
+def edit_match(args):
+    if len(args) != 1 or not isinstance(args[0], dict) or 'root' not in args[0]:
+        return None
+    guard = args[0]
+    if (set(guard) != {'root', 'key', 'token', 'digest', 'route'} or
+            any(not isinstance(s, str) or not s for s in guard.values()) or not guard['root'].startswith('/') or
+            any(not re.fullmatch(r'[0-9a-f]{64}', guard[k]) for k in ('digest', 'route'))):
+        raise ValueError('Invalid editable SSH grep receipt')
+    return guard
+
+def check_match_receipt(guard, rev):
+    if any(guard[k] != rev[k] for k in ('token', 'route', 'digest')):
+        raise ValueError('Project match is stale; run project search again')
+
+def file_location(path, args, edit):
+    if edit:
+        return locate_match(path, edit['root'], edit['key'])
+    return locate_match(path, *args[:2]) if len(args) == 3 else locate(path)
+
 def probe(path, args):
-    match = len(args) == 3
-    with (locate_match(path, *args[:2]) if match else locate(path)) as target:
+    edit = edit_match(args)
+    with file_location(path, args, edit) as target:
         st = target.info()
         if st is None:
             if args:
@@ -179,8 +198,12 @@ def probe(path, args):
             return receipt(path, target, None, None)
         with target.regular() as stream:
             opened = os.fstat(stream.fileno())
+            if edit and target.token(opened) != edit['token']:
+                raise ValueError('Project match is stale; run project search again')
             rev = receipt(path, target, opened, file_hash(stream))
-            if match:
+            if edit:
+                check_match_receipt(edit, rev)
+            elif len(args) == 3:
                 if rev['token'] != args[2]:
                     raise ValueError('Project match is stale; run project search again')
             elif args:
@@ -657,7 +680,7 @@ def still_listed(location, revision):
     with location as entry:
         return entry.token(entry.info()) == revision
 
-def grep_file(entry, relative, rx, revision, root, location):
+def grep_file(entry, relative, rx, revision, root, location, edit_path=None):
     with entry.regular(buffering=0) as f:
         before = os.fstat(f.fileno())
         size = before.st_size
@@ -669,9 +692,11 @@ def grep_file(entry, relative, rx, revision, root, location):
         if revision != entry.token(os.fstat(f.fileno())):
             return
     text = search_text(data)
-    del data
     if text is None:
         return
+    proof = None
+    if not edit_path:
+        data = None
     start, line = 0, 1
     while start < len(text):
         end = text.find('\n', start)
@@ -681,7 +706,18 @@ def grep_file(entry, relative, rx, revision, root, location):
         m = rx.search(excerpt)
         if m:
             col = m.start() if excerpt.isascii() else len(excerpt[:m.start()].encode('utf-16-le')) // 2
-            yield dict(name=relative, line=line, col=col, text=excerpt[:200], revision=revision, root=root)
+            hit = dict(name=relative, line=line, col=col, text=excerpt[:200], revision=revision, root=root)
+            if edit_path and len(excerpt) <= 200:
+                if data is not None:
+                    try:
+                        proof = dict(route=path_proof(edit_path, entry, has_access_metadata()),
+                                     digest=hashlib.sha256(data).hexdigest())
+                    except (OSError, ValueError):
+                        pass  # Keep the navigation row without issuing editing authority.
+                    data = None
+                if proof is not None:
+                    hit['edit'] = proof
+            yield hit
         start, line = end + 1, line + 1
 
 @contextmanager
@@ -869,7 +905,7 @@ def directory_page():
     finally:
         os.close(fd)
 
-def grep(path, pattern, status):
+def grep(path, pattern, status, edit_root=None):
     try:
         rx = re.compile(pattern, re.I if pattern == pattern.lower() else 0)
     except re.error:
@@ -883,11 +919,12 @@ def grep(path, pattern, status):
                 st = ent.stat(follow_symlinks=False)
                 if ent.inode() == st.st_ino and stat.S_ISREG(st.st_mode):
                     target = Entry(fd, ent.name)
-                    yield from grep_file(target, rel, rx, target.token(st), key, project_child(root_fd, rel))
+                    yield from grep_file(target, rel, rx, target.token(st), key, project_child(root_fd, rel),
+                                         os.path.join(edit_root, rel) if edit_root else None)
             except (OSError, ValueError):
                 continue
 
-def write_search(path, pattern=None):
+def write_search(path, pattern=None, editable=False):
     frames = SearchFrames(PROJECT_LIMIT)
     if pattern is None:
         with closing(project_entries(path, frames.status)) as entries:
@@ -897,7 +934,7 @@ def write_search(path, pattern=None):
     else:
         # Pin the aliased directory itself; emit only names relative to that directory.
         os.chdir(path)
-        with closing(grep('.', pattern, frames.status)) as rows:
+        with closing(grep('.', pattern, frames.status, path if editable else None)) as rows:
             for hit in rows:
                 if not frames.add(hit):
                     break
@@ -957,17 +994,18 @@ signal.signal(signal.SIGTERM, interrupted)
 def main():
     if op == 'read':
         match = len(args) == 3
-        listed = len(args) == 1 and isinstance(args[0], dict)
-        limit = args[0] if args and not match and not listed else None
+        edit = edit_match(args)
+        listed = not edit and len(args) == 1 and isinstance(args[0], dict)
+        limit = args[0] if args and not match and not listed and not edit else None
         if limit is not None and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
             raise ValueError('Invalid layout read limit')
         def location():
-            return locate_match(path, *args[:2]) if match else locate(path)
+            return file_location(path, args, edit)
         with location() as target:
             try:
                 f = target.regular()
             except FileNotFoundError:
-                if match or listed:
+                if match or listed or edit:
                     raise ValueError('File changed before visit')
                 reply(dict(receipt=receipt(path, target, None, None), size=0))
                 return
@@ -978,11 +1016,13 @@ def main():
                 if st.st_size > GREP_FILE_BYTES:
                     raise ValueError('Remote file exceeds the 64 MiB read limit')
                 before = target.token(st)
-                if match and (before != args[2] or st.st_size > GREP_FILE_BYTES or not still_listed(location(), before)):
+                if (match or edit) and (before != (edit['token'] if edit else args[2]) or not still_listed(location(), before)):
                     raise ValueError('Project match is stale; run project search again')
                 if listed:
                     check_listed(path, args[0], st)
                 rev = receipt(path, target, st, file_hash(f))
+                if edit:
+                    check_match_receipt(edit, rev)
                 reply(dict(receipt=rev, size=st.st_size))
                 sent = hashlib.sha256()
                 remaining = st.st_size
@@ -1039,8 +1079,10 @@ def main():
                 set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly', 'permissionProof'} or
                 args[0] != args[2]['token']):
             raise ValueError('Missing or inconsistent SSH write receipt')
-        reply(replace(path, args[0], args[1], permit=args[2],
-                      exclude=args[3] if len(args) == 4 else None))
+        exclude = args[3] if len(args) == 4 else None
+        if exclude is not None and not isinstance(exclude, str):
+            raise ValueError('Invalid SSH write authority')
+        reply(replace(path, args[0], args[1], permit=args[2], exclude=exclude))
     elif op == 'auto-save':
         result = replace(path, args[0], False, auto=True)
         if 'conflict' in result:
@@ -1142,7 +1184,7 @@ def main():
             os.fsync(target.fd)
         reply(dst)
     elif op == 'grep':
-        supervise_search(lambda: write_search(path, args[0]))
+        supervise_search(lambda: write_search(path, args[0], len(args) == 2 and args[1] is True))
     elif op == 'project-files':
         supervise_search(lambda: write_search(path))
     else:

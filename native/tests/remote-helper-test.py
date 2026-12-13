@@ -534,6 +534,83 @@ supervise_search(busy, 0.5)
             self.assertNotEqual(stale.returncode, 0)
             self.assertEqual(stale.stdout, b'')
 
+    def test_editable_grep_receipt_authorizes_read_but_not_write(self):
+        project = self.root / 'project'
+        project.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(project, target_is_directory=True)
+        item = project / 'item'
+        item.write_bytes(b'needle original\r\n')
+        name = str(alias / item.name)
+        script = "__name__ = 'test'\n" + source + "\nsupervise_search = lambda fn: fn()\nmain_args()\nmain()\n"
+
+        def run(op, path, *args, data=b''):
+            cmd = json.dumps(['test', op, str(path), *args])
+            return subprocess.run([sys.executable, '-c', script, cmd, str(len(data))], input=data, capture_output=True)
+
+        search = run('grep', alias, 'needle', True)
+        self.assertEqual(search.returncode, 0, search.stderr)
+        hit, = json.loads(search.stdout.splitlines()[0])[2]
+        guard = dict(root=str(alias), key=hit['root'], token=hit['revision'], **hit['edit'])
+        accepted = run('file-receipt', name, guard)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        permit = json.loads(accepted.stdout)[2]
+        visited = run('read', name, guard)
+        self.assertEqual(visited.returncode, 0, visited.stderr)
+        self.assertEqual(visited.stdout.split(b'\n', 1)[1], b'needle original\r\n')
+        rejected = run('write', name, permit['token'], False, permit, guard, data=b'new')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'Invalid SSH write authority', rejected.stderr)
+        self.assertEqual(rejected.stdout, b'')
+        for field in ('key', 'token', 'digest', 'route'):
+            wrong = dict(guard, **{field: '0' * 64})
+            refused = run('read', name, wrong)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, b'')
+        # A fresh symlink to the very same root still changed the route.
+        alias.unlink()
+        alias.symlink_to('./project', target_is_directory=True)
+        refused = run('file-receipt', name, guard)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, b'')
+        self.assertEqual(item.read_bytes(), b'needle original\r\n')
+
+    def test_editable_grep_refuses_changed_parent_leaf_or_symlink(self):
+        project = self.root / 'project'
+        folder = project / 'folder'
+        folder.mkdir(parents=True)
+        item = folder / 'item'
+        root = str(project)
+        item.write_bytes(b'needle original')
+
+        def proof():
+            hit = next(self.helper['grep'](root, 'needle', {}, root))
+            return dict(root=root, key=hit['root'], token=hit['revision'], **hit['edit'])
+
+        stale = proof()
+        moved = folder.rename(project / 'old-folder')
+        folder.mkdir()
+        (moved / item.name).rename(item)
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        stale = proof()
+        item.rename(moved / item.name)
+        item.write_bytes(b'needle original')
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        stale = proof()
+        item.unlink()
+        item.symlink_to(moved / item.name)
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        item.unlink()
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+        self.assertEqual((moved / item.name).read_bytes(), b'needle original')
+
     def test_inventory_identity_is_checked_before_search_reads(self):
         self.path.write_bytes(b'fixture needle')
         fstat = os.fstat

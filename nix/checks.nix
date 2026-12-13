@@ -449,12 +449,13 @@ in
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
   edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" "compile-review.test.mts" "compile-diagnostic.test.mts" ];
 
-  # Editing *grep* (src/compile.ts, grep-edit-mode) with a real rg over a throwaway tree: changed rows of three
-  # files written back, a file changed since the search refused with nothing of it written, a drifted line, a
-  # visiting buffer with unsaved changes, added lines refused, a changed prefix refusing its file, a :%s over the
-  # whole buffer (the command line put back), Emacs keys, one true-name map per write, mixed line ends and a byte
-  # order mark, --vimgrep rows of one line.
-  edit-grep = suiteWith [ pkgs.ripgrep ] "grep-edit" [ "grep-edit.test.mts" ];
+  # Checked result rows, native/SSH background visits and linked, unsaved buffer edits.
+  edit-grep = pkgs.runCommand "edwin-grep-edit" { nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep pkgs.python3 ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/{grep-edit,grep-publication,grep-edit-local,grep-edit-ssh}.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/grep-edit.test.mts
+    touch $out
+  '';
 
   # The shell commands (src/compile.ts; the ! operator in src/evil-ex.ts) with host.proc stood in by
   # test/fake-proc.mts: M-! in the echo area or *Shell Command Output*, C-u M-! at point, M-& into *Async Shell
