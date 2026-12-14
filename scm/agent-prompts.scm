@@ -1,5 +1,5 @@
 ;;; Agent prompt drafts: compose, open, leave, preview, send, destinations, resources and named prompts. The host
-;;; keeps the draft store, the send with its fresh y, and the receipts. Scheme holds DRAFT handles and targets a draft
+;;; keeps the draft store, the send with its fresh-input check, and the receipts. Scheme holds DRAFT handles and targets a draft
 ;;; only at a transcript VIEW or a session list ROW handle; it keeps the window configuration a draft view returns to.
 
 ;; A record: #(DRAFT KEY NAME TARGETS POSSIBLY-SENT PENDING), the lists destination labels.
@@ -126,7 +126,8 @@
   #f)
 (when (bound? 'agent-draft-send)
   (define-command (agent-prompt-send #!optional draft)
-    "Send the draft to its destinations after a fresh y, then leave its view (C-c C-c). Any failure retains the draft;
+    "Send the draft to its destinations, then leave its view (C-c C-c). Pressed on the device it sends at once; reached
+any other way it asks a fresh y. Any failure retains the draft;
 successful destinations are removed from it durably."
     (interactive)
     (let* ((draft (agent-prompt--draft draft)) (entry (agent-prompt--entry draft))

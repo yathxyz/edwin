@@ -22,9 +22,7 @@ fn open(t: &mut Pty, name: &str, marker: &[u8]) {
 
 fn quick_prompt(t: &mut Pty, body: &str, marker: &[u8]) {
     t.keys_until("\x1bxagent-session-quick-prompt\r", b"Prompt alpha:");
-    // Typed text is not fresh input: the send asks for a key.
-    t.keys_until(&format!("{body}\r"), b"(y or n)");
-    t.keys_until("y", marker);
+    t.keys_until(&format!("{body}\r"), marker);
 }
 
 fn stats(t: &mut Pty, dir: &Path, check: impl Fn(&Value) -> bool) -> Value {

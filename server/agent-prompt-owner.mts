@@ -138,8 +138,11 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     return id;
   }
   function update(d: Draft) { host.updateMeta(open(d)); }
-  async function snapshot(d: Draft): Promise<Preview> {
-    const id = open(d), body = await host.snapshot(id, s => save(d, s));
+  async function snapshot(d: Draft, confirmed?: string): Promise<Preview> {
+    const id = open(d), body = await host.snapshot(id, s => {
+      if (confirmed !== undefined && s !== confirmed) fail('The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
+      return save(d, s);
+    });
     let blocks = d.blocks;
     // Recalled blocks are immutable until the editable text actually changes. Resource order stays intact.
     if (body !== d.baseText) {
@@ -275,9 +278,11 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
         if (confirmed.length !== d.targets.length || confirmed.some((t, i) => !same(t, d.targets[i])))
           fail('The destinations changed since you confirmed; nothing was sent');
       }
+      // The text the user confirmed: an edit that reached the draft since then refuses the send.
+      const confirmedText = args[2] === undefined ? undefined : typeof args[2] === 'string' ? args[2] : fail('Confirmed prompt text must be a string');
       sending.add(d.key);
       try {
-        const p = await snapshot(d), sent: string[] = [];
+        const p = await snapshot(d, confirmedText), sent: string[] = [];
         if (!p.targets.length) fail(`This draft has no remaining destinations.${uncertain(d)}`);
         if (!d.intents.length && empty(p.blocks)) fail('This prompt is empty');
         await requireIdempotency();

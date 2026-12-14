@@ -28,21 +28,25 @@ async function setup(mode: 'direct' | 'gen', store?: Map<string, string>, journa
     throw new Error(`expected ${what}; prompt ${frame().prompt}; echo ${E.echo}`);
   };
   const show = (b: Core) => { Ed.setWindowBuffer(b); E.current = b; };
+  // Every question a send asks, by its prompt.
+  const asked: string[] = [], yesOrNo = Ed.yesOrNo;
+  Ed.yesOrNo = (prompt: string, ...rest: unknown[]) => { asked.push(prompt); return yesOrNo(prompt, ...rest); };
   const compose = async () => {
     show(transcript); Ed.feedKey('<cmd:agent-prompt-compose>', true);
     await until(() => E.current.meta?.locals?.agentPrompt, 'a draft'); return E.current;
   };
   const key = (b: Core) => String(b.id).slice(20, -1);
-  // C-c C-c, then KEY at the fresh y-or-n prompt.
+  // C-c C-c not from the device, then KEY at the fresh y-or-n prompt.
   const send = async (answer = 'y') => {
     await keys('C-c C-c'); await until(() => /y or n/.test(frame().prompt ?? ''), 'the send confirmation');
-    const asked = frame().prompt; await keys(answer); return asked;
+    const question = frame().prompt; await keys(answer, true); return question;
   };
-  return { ...f, sid, session, run, transcript, keys, until, show, compose, key, send, echo: () => String(E.echo ?? '') };
+  const target = { sid, epoch: session.createdAt };
+  return { ...f, sid, session, target, run, transcript, keys, until, show, compose, key, send, asked, frame, echo: () => String(E.echo ?? '') };
 }
 
 for (const mode of ['direct', 'gen'] as const) {
-  test(`compose, type, preview, send after a fresh y and leave back to the transcript (${mode})`, async () => {
+  test(`compose, type, preview; C-c C-c from the device sends once with no question and leaves back to the transcript (${mode})`, async () => {
     const s = await setup(mode), { Ed, E } = s;
     const draft = await s.compose();
     assert.match(s.echo(), /C-c C-c sends; C-c C-k leaves this durable draft/);
@@ -50,11 +54,88 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.keys('C-c C-p');
     assert.equal(JSON.parse(Ed.getBuffer('*Agent Prompt Preview*').text).blocks[0].text, 'hi');
     s.show(draft); const before = posts().length;
+    // Not from the device: asked, and n sends nothing.
     assert.match(await s.send('n'), new RegExp(`Send this prompt to ${s.sid}@${s.session.createdAt}\\?`));
     assert.equal(posts().length, before, 'n sends nothing'); assert.match(s.echo(), /Prompt not sent/);
-    await s.send();
+    const questions = s.asked.length;
+    await s.keys('C-c C-c', true);
+    await s.until(() => E.current === s.transcript, 'the send to leave the draft');
+    assert.equal(s.asked.length, questions, 'no question'); assert.doesNotMatch(s.frame().prompt ?? '', /y or n/);
     assert.equal(posts().length, before + 1); assert.equal(posts().at(-1)!.body!.blocks[0].text, 'hi');
-    assert.equal(E.current, s.transcript, 'the send left the draft view'); assert.match(s.echo(), /Prompt sent to s.*; draft retained/);
+    assert.match(s.echo(), /Prompt sent to s.*; draft retained/);
+    await s.stop();
+  });
+
+  test(`only a device key sends unasked: a macro, a timer, a command started otherwise and injected keys are asked (${mode})`, async () => {
+    const s = await setup(mode), { E, L } = s, draft = await s.compose();
+    await s.keys('h i ESC', true);
+    const ways: [string, () => Promise<unknown>][] = [
+      ['injected keys', () => s.keys('C-c C-c')],
+      ['a command not started by a device key', () => s.run('(agent-prompt-send)').catch(e => e)],
+      ['a timer', async () => { L.evalText(`(run-with-timer 0 #f (lambda () (call-interactively 'agent-prompt-send)))`); await s.settle(); }],
+      ['a keyboard macro', () => s.keys('@ a', true)],
+    ];
+    // Recording the macro sends once, from the device.
+    const before = posts().length;
+    await s.keys('q a C-c C-c', true); await s.until(() => E.current === s.transcript, 'the recorded send');
+    s.show(draft); await s.keys('q', true); // In the transcript q quits its window.
+    assert.equal(posts().length, before + 1);
+    for (const [way, act] of ways) {
+      // A destination already sent to is never sent to again; each way gets a new one.
+      const next = fake.add(`w${mode}${Date.now()}${way.length}`);
+      await s.call('agent-prompt-targets', [draft.id, [{ sid: next.sid, epoch: next.createdAt }]]);
+      s.show(draft); await s.keys('ESC', true);
+      await s.until(() => E.current.meta?.locals?.agentPrompt?.targets?.length, 'the destination back');
+      // Each is asked for a fresh y; a macro's own replay cannot even answer it, and the question ends unanswered.
+      const questions = s.asked.length, sending = act();
+      await s.until(() => s.asked.length > questions, `${way}: the question`);
+      if (way !== 'a keyboard macro') { await s.until(() => /y or n/.test(s.frame().prompt ?? ''), `${way}: the prompt`); await s.keys('n', true); }
+      await sending; await s.settle();
+      assert.equal(s.asked.length, questions + 1, way); assert.equal(posts().length, before + 1, `${way} sent nothing`);
+    }
+    await s.stop();
+  });
+
+  test(`a redefined send on another device key sends to the confirmed destinations; one that retargets first is asked (${mode})`, async () => {
+    const s = await setup(mode), { E, L } = s, other = fake.add(`x${mode}${Date.now()}`), draft = await s.compose(), k = s.key(draft);
+    const otherView = await s.Ed.agentSessions.open(other.sid); await s.settle();
+    L.evalText(`(define-command (test-send) (interactive) (agent-draft-send (test--draft "${k}")))
+      (define-command (test-retarget-send) (interactive)
+        (let ((d (test--draft "${k}")))
+          (agent-draft-targets d (list (vector-ref (agent-view (get-buffer "${otherView.name}")) 0)))
+          (agent-draft-send d)))
+      (set-command-cooperative! 'test-send) (set-command-cooperative! 'test-retarget-send)
+      (define-key agent-prompt-mode-map "C-c s" 'test-send) (define-key agent-prompt-mode-map "C-c r" 'test-retarget-send)`);
+    s.show(draft); await s.keys('o k ESC', true);
+    const before = posts().length, questions = s.asked.length;
+    await s.keys('C-c s', true); await s.until(() => posts().length > before, 'the send');
+    assert.equal(s.asked.length, questions, 'no question');
+    assert.equal(posts().at(-1)!.path, `/v1/sessions/${s.sid}/prompt`); assert.equal(posts().at(-1)!.body!.blocks[0].text, 'ok');
+    const third = fake.add(`z${mode}${Date.now()}`);
+    await s.call('agent-prompt-targets', [draft.id, [{ sid: third.sid, epoch: third.createdAt }]]);
+    s.show(draft); await s.until(() => E.current.meta?.locals?.agentPrompt?.targets?.length, 'a destination back');
+    await s.keys('C-c r', true);
+    await s.until(() => /y or n/.test(s.frame().prompt ?? ''), 'the question for the new destination');
+    assert.match(s.frame().prompt, new RegExp(other.sid)); await s.keys('n', true); await s.settle();
+    assert.equal(posts().length, before + 1, 'nothing more was sent');
+    await s.stop();
+  });
+
+  test(`a device RET sends a quick prompt unasked; text given by Scheme is asked (${mode})`, async () => {
+    const s = await setup(mode), { E } = s;
+    s.show(s.transcript);
+    const before = posts().length, questions = s.asked.length;
+    s.Ed.feedKey('<cmd:agent-session-quick-prompt>', true); await s.until(() => E.mini, 'the prompt');
+    await s.keys('q u i c k RET', true); await s.until(() => posts().length > before, 'the send');
+    assert.equal(s.asked.length, questions); assert.equal(posts().at(-1)!.body!.blocks[0].text, 'quick');
+    s.Ed.feedKey('<cmd:agent-session-quick-prompt>', true); await s.until(() => E.mini, 'the prompt');
+    await s.keys('i n j e c t e d RET'); await s.until(() => /y or n/.test(s.frame().prompt ?? ''), 'the question');
+    await s.keys('n', true); await s.settle();
+    const sending = s.run('(agent-session-quick-prompt "from scheme")');
+    await s.until(() => /y or n/.test(s.frame().prompt ?? ''), 'the question');
+    // Not s.keys: whenIdle does not settle after this nested command, already at 49586fa8.
+    s.Ed.feedKey('n', true, undefined, true); await sending;
+    assert.equal(posts().length, before + 1); assert.equal(s.asked.length, questions + 2);
     await s.stop();
   });
 

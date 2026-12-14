@@ -3,9 +3,13 @@
 ## Unreleased
 
 - Agent prompt drafts are now Scheme (`scm/agent-prompts.scm`), with the
-  same commands and keys. Sending a draft (`C-c C-c`) or a quick prompt
-  now asks `y or n` with the destinations it will send to, and sends
-  nothing if another window retargets the draft before you answer.
+  same commands and keys. `C-c C-c` pressed in a draft, or `RET` ending a
+  quick prompt, still sends at once; a send reached any other way (a
+  keyboard macro, a timer, `M-x`, another command or Scheme) now asks
+  `y or n` with its destinations first. A send delivers exactly the text
+  and destinations you confirmed: if another window edits or retargets
+  the draft in between, nothing is sent, the draft keeps every edit, and
+  you can send again.
   Compose, load and the destination picker offer only sessions open in
   this frame (transcripts and the session list); they no longer take a
   typed session id, and the destination picker adds one session at a time.

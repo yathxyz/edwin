@@ -75,12 +75,14 @@ H.bufferMeta = (b, locals, ver) => {
 }
 
 if (steer) {
-CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt, after a fresh y, through a durable draft; a failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
+CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt through a durable draft: at once when a device RET submitted it, else after a fresh y. A failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
   const check = inFrame(), target = await targetOrRead(sid); check();
-  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, ''); check();
-  const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string;
-  // Typed text is not fresh input: the send asks for a key like any draft's.
-  Ed.message(await confirmSend(id, check) ? `Prompt sent to ${target.sid}` : 'Prompt not sent; agent-prompt-open reopens its draft');
+  let fresh = false;
+  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '', null, { onFreshSubmit: () => { fresh = true; } }); check();
+  const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string; check();
+  // The device RET confirmed this text for this destination; TEXT from Scheme asks like any draft's send.
+  const sent = fresh ? await rpc('agent-prompt-send', [id, [target], body]) : await confirmSend(id, check);
+  Ed.message(sent ? `Prompt sent to ${target.sid}` : 'Prompt not sent; agent-prompt-open reopens its draft');
   return false;
 });
 CMD('agent-session-mode', '', '&optional MODE SID', 'Choose an offered ACP mode; hub errors remain errors.', async ([value, sid]: SchemeValue[]) => {
@@ -192,8 +194,8 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
 /* ---------- drafts for scm/agent-prompts.scm ----------
    The host keeps the draft store, the send and its receipts. Scheme holds DRAFT handles, one per draft and frame,
    issued for ids the prompt owner returned, and targets drafts only at VIEW or ROW handles the frame issued. Labels
-   are at most 256 units with controls blanked; lists at most 64. A send asks for a fresh y here, whoever calls it,
-   and delivers only to the destinations it showed. */
+   are at most 256 units with controls blanked; lists at most 64. A send needs the device key that started its
+   command (Ed.takeFreshKey) or a fresh y, and delivers only the text and destinations confirmed then. */
 interface Draft { frame: object; id: string; __print(): string }
 const handles = new WeakMap<object, Map<string, Draft>>(), drafts = new WeakSet<object>(), named = new WeakSet<object>(), MOST = 64;
 const here = () => E.frame ?? E.implicit;
@@ -223,9 +225,21 @@ function inFrame() {
 }
 const record = (d: Json): SchemeValue => [handleFor(d.id) as unknown as SchemeValue, String(d.id).slice(20, -1), typeof d.name === 'string' && d.name ? label(d.name) : false,
   L.listOf(labels(d.targets)), L.listOf(labels(d.possiblySent)), L.listOf(labels(d.pending))];
-async function confirmSend(id: string, check: () => void): Promise<Json | false> {
+/* A send delivers the text and destinations as they were when the user confirmed them: the device key that
+   started the command, pressed in the draft with nothing changed since, or else a fresh y. The prompt owner
+   refuses, sending nothing, when the draft no longer holds that text or those destinations. */
+const none = (x: unknown) => !Array.isArray(x) || !x.length;
+async function confirmSend(id: string, check: () => void, key?: EdFreshKey): Promise<Json | false> {
+  const m = key && metadata(key.buffer);
+  if (key && m?.id === id && key.buffer.ver === key.ver && key.buffer.meta?.locals === key.locals && E.buffers.includes(key.buffer) &&
+      !none(m.targets) && none(m.pending) && none(m.possiblySent)) {
+    const text = key.buffer.text, targets = m.targets;
+    await synced(id); check();
+    return await rpc('agent-prompt-send', [id, targets, text]) as Json;
+  }
   const d = (await rpc('agent-prompt-drafts') as Json[]).find(d => d.id === id) ?? signal('user-error', 'No such agent prompt draft');
   check();
+  const b = await synced(id); check();
   const targets: Json[] = Array.isArray(d.targets) ? d.targets : [], shown = labels(targets);
   if (targets.length) {
     const more = targets.length > 8 ? ` and ${targets.length - 8} more` : '', unconfirmed = labels(d.pending);
@@ -233,8 +247,9 @@ async function confirmSend(id: string, check: () => void): Promise<Json | false>
     if (!await Ed.yesOrNo(`Send this prompt to ${shown.slice(0, 8).join(', ')}${more}${receipt}?`, check, true)) return false;
     check();
   }
+  const text = b.text;
   await synced(id); check();
-  return await rpc('agent-prompt-send', [id, targets]) as Json;
+  return await rpc('agent-prompt-send', [id, targets, text]) as Json;
 }
 async function opened(id: string): Promise<EdBuffer> {
   return H.localAgentSessions ? H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
@@ -279,13 +294,14 @@ block('agent-draft-leave', 'DRAFT', 'Save DRAFT durably, unsent, once its edits 
   await synced(id); check();
   await rpc('agent-prompt-abandon', [id]); return true;
 });
-if (steer) block('agent-draft-send', 'DRAFT', 'After a fresh y for the destinations shown, send DRAFT to them as #(SENT REMAINING POSSIBLY-SENT), or #f when declined. Delivery failures signal, the draft retained.', async ([x]) => {
-  const id = draftOf(x), r = await confirmSend(id, inFrame());
+if (steer) block('agent-draft-send', 'DRAFT', 'Send DRAFT as #(SENT REMAINING POSSIBLY-SENT), or #f when declined: at once when a device key started this command in DRAFT\'s buffer, unchanged since, else after a fresh y for the destinations shown. Delivery failures signal, the draft retained.', async ([x]) => {
+  const key = Ed.takeFreshKey(), id = draftOf(x), r = await confirmSend(id, inFrame(), key);
   return r ? [L.listOf(labels(r.sent)), L.listOf(labels(r.remaining)), L.listOf(labels(r.possiblySent))] : false;
 });
 block('agent-draft-targets', 'DRAFT [HANDLES]', 'Retarget DRAFT at HANDLES, up to 64 transcript VIEWs or session list ROWs of this frame. Returns its destination labels.', async ([x, hs]) => {
   const id = draftOf(x), check = inFrame();
   if (L.absent(hs)) return L.listOf(labels(await rpc('agent-prompt-targets', [id])));
+  Ed.takeFreshKey(); // A send later in this command confirms the new destinations with a y.
   const given = L.arr(hs);
   if (given.length > MOST) return signal('user-error', 'A draft takes at most 64 destinations');
   const targets = given.map(h => api().target(h));
@@ -300,6 +316,7 @@ const bounded = (x: SchemeValue, most: number, what: string) => {
 };
 block('agent-draft-attach', 'DRAFT SOURCE', 'Attach SOURCE to DRAFT as an immutable resource: a buffer, region for the current buffer\'s region, or #(FILE EMBED? MIME) for a file. Returns #t.', async ([x, source]) => {
   const id = draftOf(x), check = inFrame();
+  Ed.takeFreshKey(); // A send later in this command confirms the changed content with a y.
   if (Array.isArray(source) && source.length === 3) {
     const file = bounded(source[0], 4096, 'File'), mimeType = bounded(source[2], 256, 'MIME type');
     await rpc('agent-prompt-attach-file', [id, file, { embed: L.truthy(source[1]), mimeType }]); return true;

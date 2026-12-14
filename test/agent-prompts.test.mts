@@ -235,6 +235,32 @@ for (const mode of ['direct', 'gen'] as const) test(`two frames of one owner edi
     // Sending the edited draft again needs a new destination and a new fresh y.
     await assert.rejects(b.run('(agent-draft-send (test--draft "' + id + '"))'), /no remaining destinations/);
   });
+  await t.test('an edit from the other frame between the device key and the send refuses it; the next key sends both', async () => {
+    const beta = () => hub.calls.filter(c => c.path === '/v1/sessions/beta/prompt');
+    await value('agent-prompt-targets', [id, [target('beta')]]);
+    await until(() => da.meta?.locals?.agentPrompt?.targets?.[0]?.sid === 'beta', 'A shows beta');
+    a.ed.setWindowBuffer(da); a.ed.E.current = da;
+    const press = async () => { for (const k of a.ed.kbd('C-c C-c').split(' ')) a.ed.feedKey(k, true, undefined, true); await a.ed.whenIdle(); };
+    const pressed = da.text, rpc = a.ed.agentSessions.rpc, posts = beta().length;
+    // B's edit reaches the draft after A's key was accepted, before the owner takes the text.
+    const hook = t.mock.method(a.ed.agentSessions, 'rpc', async (cmd: string, args: unknown[]) => {
+      if (cmd === 'agent-prompt-send') {
+        db.pt = db.rope.length; b.ed.insertText(db, ' then B');
+        await until(() => da.text.endsWith(' then B'), 'A sees B');
+      }
+      return rpc.call(a.ed.agentSessions, cmd, args);
+    });
+    try {
+      await press();
+      await until(() => /prompt text changed since you confirmed; nothing was sent/.test(String(a.ed.E.echo)), 'the refusal');
+    } finally { hook.mock.restore(); }
+    assert.equal(beta().length, posts, 'nothing was sent');
+    assert.equal((await value('agent-prompt-preview', [id])).blocks[0].text, pressed + ' then B', 'both edits stay in the draft');
+    assert.equal(a.ed.E.current, da, 'the draft stays shown');
+    await press(); await until(() => beta().length > posts, 'the second send');
+    assert.equal(beta().at(-1)!.body!.blocks[0].text, pressed + ' then B');
+    assert.doesNotMatch(prompt(a.ed), /y or n/);
+  });
 });
 
 test('permission can be answered globally from another buffer and stale/competing outcomes remain errors', async () => {

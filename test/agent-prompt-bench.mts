@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
 // A draft for one synthetic session, with the in-process owners and the mock hub answering at once on loopback:
-// open it (agent-prompt-open with one draft), type a key in it, preview (C-c C-p) and send (C-c C-c, then a fresh y
-// when send asks). Each sample is key to idle, including a render. Usage: node test/agent-prompt-bench.mts direct|gen
+// open it (agent-prompt-open with one draft), type a key in it, preview (C-c C-p) and send (C-c C-c from the device,
+// through the hub's reply; then, reached otherwise, the fresh y it asks). Each sample is key to idle, including a render. Usage: node test/agent-prompt-bench.mts direct|gen
 const mode = process.argv[2];
 assert.ok(mode === 'direct' || mode === 'gen');
 const root = process.env.EDWIN_ROOT, at = (file: string) => (root ? pathToFileURL(`${root}/${file}`).href : `../${file}`);
@@ -19,13 +19,15 @@ const draft = () => E.buffers.find((b: { id: unknown }) => b.id === id);
 const show = (b: unknown) => { Ed.setWindowBuffer(b); E.current = b; };
 const prompt = () => (E.frame ?? E.implicit).prompt ?? '';
 const samples = (xs: number[]) => { xs.sort((x, y) => x - y); return `${xs[xs.length >> 1].toFixed(2)} / ${xs[Math.floor(xs.length * 0.95)].toFixed(2)}`; };
-async function time(name: string, setup: () => Promise<void> | void, keys: string, check: () => void) {
+async function time(name: string, setup: () => Promise<void> | void, keys: string, check: () => void, keyboard = true, done = () => true) {
   const out: number[] = [];
   for (let i = -5; i < 40; i++) {
     await setup(); Ed.render(); await f.settle();
     const t0 = performance.now();
-    for (const k of Ed.kbd(keys).split(' ')) Ed.feedKey(k, true);
-    await Ed.whenIdle(); Ed.render();
+    for (const k of Ed.kbd(keys).split(' ')) Ed.feedKey(k, true, undefined, keyboard);
+    await Ed.whenIdle();
+    while (!done()) { await new Promise(r => setImmediate(r)); await Ed.whenIdle(); }
+    Ed.render();
     const dt = performance.now() - t0;
     await f.settle(); check();
     if (i >= 0) out.push(dt);
@@ -45,13 +47,11 @@ const ready = async () => {
   show(elsewhere); Ed.feedKey('<cmd:agent-prompt-open>', true); await f.settle();
   posts = sent();
 };
-await time('send key', ready, 'C-c C-c', () => assert.ok(sent() === posts + 1 || /y or n/.test(prompt())));
-if (/y or n/.test(prompt())) {
-  Ed.feedKey('C-g', true); await f.settle();
-  await time('confirm y', async () => {
-    await ready(); Ed.feedKey('C-c C-c', true); await Ed.whenIdle();
-    assert.match(prompt(), /y or n/);
-  }, 'y', () => assert.equal(sent(), posts + 1));
-}
+await time('send key', ready, 'C-c C-c', () => { assert.equal(sent(), posts + 1); assert.doesNotMatch(prompt(), /y or n/); },
+  true, () => sent() === posts + 1 && !E.running);
+await time('confirm y', async () => {
+  await ready(); Ed.feedKey('C-c C-c', true); await Ed.whenIdle();
+  assert.match(prompt(), /y or n/);
+}, 'y', () => assert.equal(sent(), posts + 1), true, () => sent() === posts + 1 && !E.running);
 await f.stop(); await fake.stop();
 process.exit(0);
