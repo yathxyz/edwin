@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- On a shared edwind, agent sessions started from Edwin, their transcripts
+  and prompt drafts, AI chats and editor jobs belong to the writer that made
+  them: another frame no longer sees them in its lists, notices or
+  `buffer-list`, and is refused with `not-owner` when it opens, drafts for,
+  answers, steers or cancels them. A frame that resumes keeps them; a
+  command still running on the connection it replaced is refused as
+  `stale`. Each frame gets its own `*Agent Sessions w-…*` list, and
+  command-line clients can no longer steer agent sessions. A single-user
+  editor without a daemon is unchanged.
+
 - `notes-insert-date` now checks that the original view and its accessible
   text still own the insertion after the prompt. Nonexistent local times
   are refused rather than silently shifted across a daylight-saving gap.

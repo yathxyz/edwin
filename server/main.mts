@@ -429,7 +429,7 @@ export class Server {
   async command(client: Client, cmd: string, args: unknown[], ctx: CallCtx, buf: string | undefined, inspect?: AbortSignal): Promise<CallResult | undefined> {
     const B = this.buffers;
     switch (cmd) {
-      case 'buffer-list': return { value: B.list() };
+      case 'buffer-list': return { value: B.list().filter(b => this.debugger?.canAccessView(client, b.id) ?? true) };
       case 'server-edit': {
         const id = typeof args[0] === 'string' ? args[0] : (() => { throw new ProtoError('bad_request', 'server-edit needs a buffer id'); })();
         const line = Number.isInteger(args[1]) ? args[1] as number : null;

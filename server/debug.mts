@@ -318,6 +318,7 @@ export class Debugger {
   declare sessions: Map<number, Session>;
   private readonly savedViews = new WeakMap<Client, Session>();
   private readonly viewOwners = new Map<string, Client>();
+  private readonly writerViews = new Map<string, string>();
   private readonly liveViews = new Set<number>();
   private readonly values = new WeakMap<Client, Map<string, { value: SchemeValue }>>();
   private readonly replValues = new WeakMap<Client, { rid: string; value: SchemeValue }>();
@@ -452,8 +453,13 @@ export class Debugger {
     const { receipt } = s.view;
     displayView(sb, s.owner, point, s.pause ? receipt : { ...receipt, kind: s.active ? 'condition' : 'saved' });
   }
+  /* Agent transcripts, drafts and chat views belong to the writer that made them, not to one
+     connection: a resumed connection keeps them. The record outlives a kill so no one else can take the name. */
+  ownView(id: string, writer: string | null | undefined): void { if (writer) this.writerViews.set(id, writer); }
   canAccessView(client: Client | null, id: string): boolean {
     if (id === viewId(INSPECTOR)) return false;
+    const writer = this.writerViews.get(id);
+    if (writer !== undefined) return client?.cid === writer;
     return !privateView.test(id) || this.viewOwners.get(id) === client;
   }
   checkViewAccess(client: Client, id: string): void {

@@ -10,6 +10,8 @@ import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 export type AiModels = Pick<Models, 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
 export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: number; readOnly: unknown };
 export interface AiClient {
+  /** The daemon-issued writer; native Edwin has none. */
+  cid?: string | null;
   kind: string | null;
   closed: boolean;
   device: string | null;
@@ -62,7 +64,7 @@ export interface AiOwner {
   buffers: {
     ofEd(buffer: EdBuffer): AiBuffer | undefined | null;
     live(id: string): AiBuffer | undefined | null;
-    createChat(id: string, name: string, text: string): EdBuffer;
+    createChat(id: string, name: string, text: string, owner?: string): EdBuffer;
     editChat(buffer: EdBuffer, start: number, remove: number, text: string): void;
     mayExport(client: AiClient, buffer: EdBuffer): boolean;
     onKilled(listener: (buffer: EdBuffer) => void): void;

@@ -35,6 +35,7 @@ function fixture() {
       return { sid, createdAt: epoch };
     },
     async open(sid) { return sid; },
+    own() {},
     async promptBlocks() { return [{ type: 'text', text: token }, { type: 'resource_link', name: token, uri: `https://agent.invalid/${token}` }]; },
     async request(method, route, body, beforeDispatch) {
       if (method === 'GET' && route === 'info') return hub.delivery ? { promptDelivery: 'idempotency-key-v1' } : {};

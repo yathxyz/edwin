@@ -62,7 +62,7 @@ const absent = () => Object.assign(new Error('absent fixture'), { status: 404 })
 test('list reservation: failed initial registries leave no list to redraw; a failed refresh keeps the open list', async t => {
   const hub = viewFixture(t);
   hub.token = () => 'fixture';
-  hub.drawList = async valid => { assert.ok(valid()); };
+  hub.drawList = async (_list, valid) => { assert.ok(valid()); };
   hub.request = async () => { throw absent(); };
   await assert.rejects(hub.list(), /absent/);
   await assert.rejects(hub.toggleExited(), /Open the agent session list first/);
@@ -240,7 +240,7 @@ for (const facts of [false, true]) test(`resource bounds: ${facts ? 'facts' : 'r
   backend.queueList = async () => {};
   const { scheduled: retries } = holdTimers(t, ms => ms >= 250 && ms <= 5000);
   const queue = facts ? backend.factRetries : backend.retries;
-  if (facts) backend.listOpened = true;
+  if (facts) backend.lists.set('name:*Agent Sessions*', { name: '*Agent Sessions*', opened: true, opening: 0, dirty: false, expanded: false });
   else {
     backend.transcripts.set(s.sid, new Transcript(s.sid)); backend.views.set(`name:*Agent: ${s.sid}*`, { opened: true, opening: 0 });
     backend.publish = async () => ({} as Awaited<ReturnType<AgentSessions['publish']>>);
@@ -339,7 +339,8 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   Ed.feedKey('d'); await Ed.whenIdle();
   assert.ok(Ed.E.current.text.includes('old content')); assert.ok(Ed.E.current.text.includes('new content'));
   Ed.setWindowBuffer(b); b.pt = b.meta.locals.agentSession.spans.find((x: { kind: string }) => x.kind === 'prompt').start; Ed.feedKey('R'); await Ed.whenIdle();
-  assert.deepEqual((await c.call('agent-prompt-preview', [Ed.E.current.id])).value.blocks, [{ type: 'text', text: prompt }]);
+  // The draft belongs to the frame's writer, not to the command-line client c.
+  assert.deepEqual((await Ed.agentSessions.rpc('agent-prompt-preview', [Ed.E.current.id]) as { blocks: unknown }).blocks, [{ type: 'text', text: prompt }]);
   Ed.setWindowBuffer(b);
   b.pt = b.rope.length;
   hub.append('long', { e: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tail-follow-proof' } } });

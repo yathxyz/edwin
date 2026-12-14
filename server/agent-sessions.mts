@@ -5,20 +5,28 @@ import http from 'node:http';
 import https from 'node:https';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { diffOps } from '../src/disk-merge.mts';
-import { AgentSessionOwner, installAgentSessionCommands, isAgentLoopback, validateAgentHub as validateConfig } from './agent-session-owner.mts';
-import type { AgentHttp, AgentHubConfig, AgentView } from './agent-session-owner.mts';
+import { AgentRefusal, AgentSessionOwner, installAgentSessionCommands, isAgentLoopback, validateAgentHub as validateConfig } from './agent-session-owner.mts';
+import type { AgentCaller, AgentHttp, AgentHubConfig, AgentView } from './agent-session-owner.mts';
 import { installPrompts } from './agent-prompts.mts';
 import type { SBuf } from './buffers.mts';
 import { sha256 } from './files.mts';
 import { randomId } from './journal.mts';
 import type { Server, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
+import type { Client } from './session.mts';
 
 export type { AgentBackend, AgentHubConfig } from './agent-session-owner.mts';
 
 export function validateAgentHub(value: unknown): AgentHubConfig {
   return validateConfig(value, raw => new URL(raw), path.isAbsolute);
 }
+/* The owner is the daemon-issued writer. A connection is no longer live once another one resumed its writer. */
+export function callerOf(server: Server, c: Client): AgentCaller {
+  return { writer: c.cid!, cli: c.kind === 'cli',
+    live: () => !c.closed || ![...server.clients].some(other => other !== c && !other.closed && other.cid === c.cid) };
+}
+export const refusalError = (e: unknown) => e instanceof AgentRefusal
+  ? { error: { condition: e.condition, report: e.message, restarts: [], backtrace: [] } } : undefined;
 
 const modules = new WeakMap<Server, AgentSessions>();
 export class AgentSessions extends AgentSessionOwner<SBuf> {
@@ -40,8 +48,9 @@ export class AgentSessions extends AgentSessionOwner<SBuf> {
         const sb = server.buffers.byId.get(id);
         if (sb) { sb.ed.agentLocals = locals; server.buffers.sendMeta(sb); }
       },
-      notify: (level, text) => {
-        for (const c of server.clients) if (c.hello && !c.closed && c.kind !== 'cli') c.send({ t: 'msg', level, text });
+      notify: (level, text, sid) => {
+        const owner = sid === undefined ? undefined : this.owners.get(sid);
+        for (const c of server.clients) if (c.hello && !c.closed && c.kind !== 'cli' && (!owner || c.cid === owner)) c.send({ t: 'msg', level, text });
       },
       debug: (method, status) => server.log.debug('agent-api', { method, status }),
       yieldTurn
@@ -109,6 +118,7 @@ async function publishView(server: Server, view: AgentView): Promise<SBuf> {
   const B = server.buffers, id = 'name:' + name;
   const check = () => { if (!valid()) throw new Error('Agent view was closed; reopen it'); };
   check();
+  server.debugger?.ownView(id, view.owner);
   const sb = B.byId.get(id) ?? B.create({ id, jid: randomId(), name, file: null, text: '', special: true });
   sb.ed.mode = mode; sb.setReadOnly('Agent session view is read-only');
   const old = sb.ed.agentLocals?.agentSession;
@@ -142,9 +152,9 @@ async function publishView(server: Server, view: AgentView): Promise<SBuf> {
 
 export async function install(server: Server, registryOnly = false) {
   const hub = new AgentSessions(server); modules.set(server, hub);
-  installAgentSessionCommands(hub, (name, fn) => server.defineCommand(name, async (_c, args) => {
-    try { return { value: hub.clean(await fn(args)) }; }
-    catch (e) { return { error: { condition: 'agent-hub-error', report: hub.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
+  installAgentSessionCommands(hub, (name, fn) => server.defineCommand(name, async (c, args) => {
+    try { return { value: hub.clean(await fn(args, callerOf(server, c))) }; }
+    catch (e) { return refusalError(e) ?? { error: { condition: 'agent-hub-error', report: hub.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
   }), (session, location) => {
     if (session.host !== server.cfg.host)
       throw new Error(`Tool file is on ${String(session.host ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')}, not this edwind host; open it there`);
@@ -158,7 +168,11 @@ export async function install(server: Server, registryOnly = false) {
   server.statusProviders.push(() => ({ agentHub: hub.status, agentSessions: hub.sessions.size, agentObserved: hub.observed.size }));
   const primitive = server.L.D('agent-session-open', 'sid', 'Materialise the shared transcript and return name:*Agent: SID* without starting an agent.', () => { throw new server.L.S.SchemeError('cannot-block', 'agent-session-open must run on a Scheme thread', []); });
   primitive.where = 'server';
-  primitive.gen = function* ([sid]: SchemeValue[]): SchemeGen { return yield new server.L.S.Block(hub.open(sid), 'agent journal'); };
+  primitive.gen = function* ([sid]: SchemeValue[]): SchemeGen {
+    const c = server.threads.current?.client;
+    if (c) hub.own(sid, callerOf(server, c));
+    return yield new server.L.S.Block(hub.open(sid), 'agent journal');
+  };
   if (registryOnly) return;
   try { hub.stopPrompts = (await installPrompts(server, hub)).stop; }
   catch { server.log.error('agent-prompt', { error: 'Draft store unavailable' }); }

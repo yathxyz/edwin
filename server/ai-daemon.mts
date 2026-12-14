@@ -55,7 +55,8 @@ export function installAi(server: Server, models: Models) {
     },
     buffers: {
       ofEd: b => buffers.ofEd(b), live: id => buffers.live(id),
-      createChat(id, name, text) {
+      createChat(id, name, text, owner) {
+        server.debugger?.ownView(id, owner);
         const sb = buffers.create({ id, jid: randomUUID(), name, file: null, text, special: true });
         sb.ed.mode = 'special-mode';
         const meta = sb.meta.bind(sb);

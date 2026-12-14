@@ -97,7 +97,7 @@ async function main() {
     const server = { cfg: { agentHub: config }, buffers, auth, log, clients: [] } as unknown as Server;
     hub = new ReadOnlySessions(server);
     const live = hub;
-    const idle = () => !live.replaying.size && !live.retries.size && !live.factReads.size && !live.factRetries.size && !live.publications.size && !live.listJob &&
+    const idle = () => !live.replaying.size && !live.retries.size && !live.factReads.size && !live.factRetries.size && !live.publications.size && [...live.lists.values()].every(list => !list.job) &&
       [...live.requests].every(req => req === live.stream);
     deadline = setTimeout(() => {
       live.failure ??= new Error('Agent hub inspection timed out after 120 seconds'); live.stop();
@@ -149,7 +149,7 @@ async function main() {
     throw new Error(hub ? hub.clean(String((hub.failure || e).message || e)) : String(e.message || e));
   } finally {
     clearTimeout(deadline);
-    const work = hub ? [...hub.replaying.values(), ...hub.factReads.values(), ...hub.publications.values(), ...(hub.listJob ? [hub.listJob] : [])] : [];
+    const work = hub ? [...hub.replaying.values(), ...hub.factReads.values(), ...hub.publications.values(), ...[...hub.lists.values()].flatMap(list => list.job ? [list.job] : [])] : [];
     hub?.stop();
     await Promise.allSettled(work);
     if (buffers) {

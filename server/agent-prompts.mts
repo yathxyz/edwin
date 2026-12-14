@@ -8,7 +8,7 @@ import { lexicalPath, type SBuf } from './buffers.mts';
 import { canonicalFilePath } from './paths.mts';
 import { installAgentPrompts, type AgentPromptHost } from './agent-prompt-owner.mts';
 import type { Server } from './main.mts';
-import type { AgentBackend } from './agent-sessions.mts';
+import { callerOf, refusalError, type AgentBackend } from './agent-sessions.mts';
 import type { CallResult } from './proto.mts';
 
 // A process without the prompt writer lock must not open or heal the writer's draft journals.
@@ -45,16 +45,17 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
       writeReceipt: (file, data) => { store.writeReceipt(file, data); }
     },
     define(name, fn) {
-      server.defineCommand(name, async (_client, args, _ctx, buf): Promise<CallResult> => {
-        try { return { value: await fn(args, buf) }; }
-        catch (e) { return { error: { condition: 'agent-prompt-error', report: backend.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
+      server.defineCommand(name, async (client, args, _ctx, buf): Promise<CallResult> => {
+        try { return { value: await fn(args, buf, callerOf(server, client)) }; }
+        catch (e) { return refusalError(e) ?? { error: { condition: 'agent-prompt-error', report: backend.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
       });
     },
     remove: name => { server.commands.delete(name); },
     randomId, hash: sha256,
     warn: error => server.log.warn('agent-prompt', { error }),
     hasDraft: id => !!buffers.live(id),
-    openDraft(id, name, text, metadata, save) {
+    openDraft(id, name, text, metadata, save, owner) {
+      server.debugger?.ownView(id, owner);
       const live = buffers.live(id);
       if (live && owned.has(live)) return;
       if (!live && text === undefined) throw new Error('Agent prompt draft is no longer available');

@@ -125,12 +125,14 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
   const idle = hub.add('idle'), waiting = hub.add('waiting'); waiting.acp.pending = [{ req: 7, kind: 'permission', title: 'Run command' }];
   hub.append('idle', { e: 'session', configOptions: [{ id: 'chosen-model', category: 'model', currentValue: 'hub-model-A' }] });
   hub.observed.set('o_report', { id: 'o_report', host: 'remote', harness: 'codex', project: 'demo', state: 'running', model: 'model-A', title: 'Reported work', lastAt: 1, pending: null });
-  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
+  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
   const host = createHost({ scmDir: path.resolve('scm'), configDir: dir.dirs.config });
   const Ed = loadEdwin(host);
   await Ed.bootServed({ host, transport: transport(dir.cfg.socket), device: 'agent-sessions-test' });
   t.after(async () => { Ed.sync.shutdown(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
-  const opened = await c.call('agent-sessions'); assert.equal(opened.value, 'name:*Agent Sessions*');
+  // Each writer has its own list; this frame's is not the client c's.
+  const opened = { value: await Ed.agentSessions.rpc('agent-sessions') }; assert.match(opened.value, /^name:\*Agent Sessions w-[0-9a-f]{32}\*$/);
+  assert.notEqual(opened.value, (await c.call('agent-sessions')).value);
   const b = await Ed.sync.open(opened.value); Ed.setWindowBuffer(b); Ed.E.current = b;
   await until(() => b.meta?.locals?.agentList?.rows?.length === 3);
   assert.equal(b.meta.locals.agentList.rows[0].sid, 'waiting');
@@ -168,7 +170,7 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   for (const session of fixture.sessions) Object.assign(hub.add(session.sid), session);
   for (const observed of fixture.observed) hub.observed.set(observed.id, observed);
   for (const stream of hub.streams) stream.destroy();
-  const id = (await c.call('agent-sessions')).value, b = await Ed.sync.open(id);
+  const id = await Ed.agentSessions.rpc('agent-sessions') as string, b = await Ed.sync.open(id);
   Ed.setWindowBuffer(b); Ed.E.current = b;
   await until(() => b.meta?.locals?.agentList?.rows?.length === 9 && b.meta.locals.agentList.exited.total === 8);
   const initial = b.meta.locals.agentList, lines = b.text.split('\n');
@@ -506,10 +508,10 @@ test('AS-C8: API-echoed token is redacted from buffers, results and logs', async
   const tokenFile = path.join(dir.root, 'private-token'); fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });
   dir.cfg.agentHub = { url: hub.url, tokenFile, steer: true }; fs.writeFileSync(dir.file, JSON.stringify(dir.cfg));
   hub.add('safe').acp.title = hub.token;
-  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
+  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
   t.after(async () => { c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   await c.call('agent-sessions');
-  assert.ok(!(await c.open('name:*Agent Sessions*')).text!.includes(hub.token));
+  assert.ok(!(await c.open(`name:*Agent Sessions ${c.cid}*`)).text!.includes(hub.token));
   hub.refusal = { status: 403, body: { error: 'echo ' + hub.token } };
   const r = await c.call('agent-session-cancel', ['safe', { epoch: hub.sessions.get('safe')!.createdAt }]); assert.ok(!JSON.stringify(r).includes(hub.token)); assert.match(r.error.report, /redacted/);
   assert.ok(!child.logs.includes(hub.token));
@@ -598,9 +600,9 @@ test('AS-C2: a stale HTTP fallback cannot overwrite a partially received SSE sna
   await streamStarted.promise;
   const listing = c.call('agent-sessions'); await listStarted.promise;
   hub.sessions.delete('obsolete'); hub.add('current');
-  await untilText(c, 'name:*Agent Sessions*', 'current'); release.resolve();
-  assert.equal((await listing).value, 'name:*Agent Sessions*');
-  const text = (await c.open('name:*Agent Sessions*')).text!;
+  await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'current'); release.resolve();
+  assert.equal((await listing).value, `name:*Agent Sessions ${c.cid}*`);
+  const text = (await c.open(`name:*Agent Sessions ${c.cid}*`)).text!;
   assert.ok(text.includes('current')); assert.ok(!text.includes('obsolete'));
 });
 
@@ -631,10 +633,10 @@ test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old trans
     { seq: 2, e: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'current incarnation' } } }
   ]);
   current.createdAt = old.createdAt + 1; current.acp.title = 'Replacement'; hub.emit('session', current);
-  await untilText(c, 'name:*Agent Sessions*', 'Replacement'); release.resolve();
+  await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'Replacement'); release.resolve();
   const transcript = (await c.open((await opening).value)).text!;
   assert.ok(transcript.includes('current incarnation')); assert.ok(!transcript.includes('obsolete transcript'));
-  const list = await untilText(c, 'name:*Agent Sessions*', 'current-model');
+  const list = await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'current-model');
   assert.ok(!list.includes('old-model'));
 });
 
@@ -656,7 +658,7 @@ test('AS-C3: an old detail reply cannot replace a newer stream incarnation while
   const opening = c.call('agent-session-open', ['detail']); await entered.promise;
   const current = hub.add('detail', [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: 'new detail incarnation' }] }]);
   current.createdAt = old.createdAt + 1; current.acp.title = 'Detail replacement'; hub.emit('session', current);
-  await untilText(c, 'name:*Agent Sessions*', 'Detail replacement'); release.resolve();
+  await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'Detail replacement'); release.resolve();
   const opened = await Promise.race([opening, sleep(2000).then(() => { throw new Error('Opening stuck on stale detail epoch'); })]);
   assert.ok((await c.open(opened.value)).text!.includes('new detail incarnation'));
 });
@@ -724,7 +726,7 @@ test('host answers require the exact request kind and epoch, accept only offered
   const session = hub.add('host_answers');
   const permission = hub.append('host_answers', { e: 'permission', toolCall: { title: 'Read source' }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }] });
   const elicitation = hub.append('host_answers', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: { type: 'object', properties: { count: { type: 'number' } } } } });
-  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
+  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
   t.after(async () => { c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const state = (await c.call('agent-session-state', ['host_answers'])).value;
   const shown = state.pending.find((p: { req: number }) => p.req === permission.seq);
@@ -808,7 +810,7 @@ test('a summary-only incarnation reset immediately clears stale controls while i
   hub.append('host_epoch', { e: 'update', update: { sessionUpdate: 'usage_update', size: 100, used: 20 } });
   hub.append('host_epoch', { e: 'update', update: { sessionUpdate: 'session_info_update', title: 'Old title' } });
   const request = hub.append('host_epoch', { e: 'permission', options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }] });
-  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
+  const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); await c.hello();
   const release = Promise.withResolvers<void>();
   t.after(async () => { release.resolve(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const state = (await c.call('agent-session-state', ['host_epoch'])).value, opened = await c.open(state.bufferId);
@@ -1031,7 +1033,7 @@ test('review 2: list model discovery and transcript opens share four concurrent 
   assert.equal((await c.call('agent-session-info')).value.host, 'test', 'journal saturation does not block other API reads');
   release.resolve();
   for (const result of await Promise.all(opens)) assert.equal(result.error, undefined);
-  await untilText(c, 'name:*Agent Sessions*', 'model-11');
+  await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'model-11');
   assert.equal(maximum, 4, 'facts and open transcripts use one shared concurrency bound');
 });
 
@@ -1180,18 +1182,18 @@ test('review 9: a lower same-incarnation head replaces text, structure and disco
   ]));
   await c.call('agent-sessions');
   const id = (await c.call('agent-session-open', ['reset_head'])).value; await c.open(id);
-  await untilText(c, 'name:*Agent Sessions*', 'obsolete-model');
+  await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'obsolete-model');
   const session = hub.sessions.get('reset_head')!;
   hub.journals.set('reset_head', [
     { seq: 1, e: 'session', configOptions: [{ id: 'model', currentValue: 'replacement-model' }] },
     { seq: 2, e: 'prompt', prompt: [{ type: 'text', text: 'replacement prompt' }] }
   ]);
   session.acp.headSeq = 2; session.updatedAt++; hub.emit('session', session);
-  await untilText(c, id, 'replacement prompt'); await untilText(c, 'name:*Agent Sessions*', 'replacement-model');
+  await untilText(c, id, 'replacement prompt'); await untilText(c, `name:*Agent Sessions ${c.cid}*`, 'replacement-model');
   const view = await c.open(id);
   assert.ok(!view.text!.includes('obsolete')); assert.equal(view.meta!.locals.agentSession.head, 2);
   assert.deepEqual(view.meta!.locals.agentSession.spans.filter((s: { kind: string }) => s.kind === 'prompt').map((s: { seq: number }) => s.seq), [2]);
-  assert.ok(!(await c.open('name:*Agent Sessions*')).text!.includes('obsolete-model'));
+  assert.ok(!(await c.open(`name:*Agent Sessions ${c.cid}*`)).text!.includes('obsolete-model'));
 });
 
 test('review 10: a truncated catchup retires requests whose resolution is no longer available', async t => {
