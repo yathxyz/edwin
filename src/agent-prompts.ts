@@ -46,7 +46,7 @@ async function targetOrRead(given?: SchemeValue, origin?: DraftOrigin): Promise<
   // A given SID addresses the incarnation a view displays, never whatever the hub now lists under it.
   if (typeof given === 'string' && given) return api().identity(given);
   const locals = cur().meta?.locals;
-  if (locals?.agentSession || locals?.agentList) return api().identity();
+  if (locals?.agentSession || api().isList(cur())) return api().identity();
   return readSession(origin);
 }
 async function chooseDraft(given?: unknown, origin?: DraftOrigin): Promise<string> {

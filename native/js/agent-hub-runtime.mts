@@ -48,7 +48,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
       if (!bytes) throw new Error('Agent hub credential unavailable');
       return N.decodeUtf8(bytes) ?? '';
     },
-    hash: N.aiSha256, display: Ed.display,
+    hash: N.aiSha256,
     onKill(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
     locals: id => buffers.get(id)?.meta?.locals,
     updateLocals,
