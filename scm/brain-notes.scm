@@ -39,11 +39,16 @@
        (user-error "~a" text))
       ((unknown)
        (user-error (if extra
-                       "~a — the note may have been created; this draft will not create it again, so look for it in Brain"
+                       "~a — the note may have been created; look for it in Brain before saving, which asks before creating it again"
                        "~a — the note may have been saved; the next save checks Brain before writing")
                    text))
       ((not-saved) (user-error "~a; save again to send it" text))
       (else (user-error "~a" text)))))
+
+;; The question asked before creating again a note whose create Brain did not confirm. The host asks it with
+;; fresh input and creates nothing without a yes.
+(define (brain-note-create-again-question buffer)
+  "Brain did not confirm creating this note; creating it again may make a duplicate. Create it?")
 
 (put 'brain-new-note 'evil-repeat 'abort)
 (set-command-cooperative! 'brain-new-note)

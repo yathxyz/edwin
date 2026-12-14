@@ -3145,7 +3145,8 @@ interface EdModuleExports {
 interface BrainApi {
   open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;
-  saveNote(b: EdBuffer): Promise<false>;
+  saveNote(b: EdBuffer, again?: boolean): Promise<false>;
+  createAgainQuestion(b: EdBuffer): Promise<string> | null;
   status: BrainStatusApi;
 }
 /* vc.ts: the commit message buffer. Vc.message opens one; the promise gives the cleaned message, or null when

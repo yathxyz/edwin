@@ -25,7 +25,9 @@
   saved, and never sends that write again. The next save reads the note
   first: it confirms the earlier write, says Brain did not take it, or
   shows the other writer's text. A new note whose create answer was lost
-  is not created a second time from that draft. `brain-new-note` and the
+  is created again only after a yes to a question warning of a duplicate.
+  A held note's unsaved draft can now be discarded like any changed buffer
+  (`kill-buffer` with its question, `:q!`, `ZQ`). `brain-new-note` and the
   messages of a held-note save are now Scheme.
 
 ## 0.13.2

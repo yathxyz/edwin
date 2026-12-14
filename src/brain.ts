@@ -719,10 +719,21 @@ const failure = (e: NonNullable<BrainReply['error']>, create: boolean): SchemeVa
   e.condition === 'brain-note-conflict' ? [intern('conflict'), e.report, e.currentBody ?? false]
     // A call cut off by a closed connection to edwind may have been sent; one made while offline was not.
     : e.unknownOutcome || e.condition === 'disconnected' ? [intern('unknown'), e.report, create] : failed(e);
-async function saveHeld(b: EdBuffer): Promise<SchemeValue[]> {
+/* A new note whose create Brain did not confirm is created again only after the user says yes, with fresh
+   input, to the question Scheme words. Null when no question is due. */
+function createAgainQuestion(b: EdBuffer): Promise<string> | null {
+  const note = b.brainNote;
+  if (!note || note.journal || note.id !== null || note.unconfirmed === undefined) return null;
+  return Promise.resolve(L.call('brain-note-create-again-question', [b])).then(q =>
+    typeof q === 'string' && q.trim() ? q : signal('user-error', 'brain-note-create-again-question gave no question; the note is not created again'));
+}
+/* AGAIN: the user answered yes to createAgainQuestion for this save. */
+async function saveHeld(b: EdBuffer, again: boolean): Promise<SchemeValue[]> {
   const note = b.brainNote!, lost = note.unconfirmed;
-  if (lost !== undefined) {
-    if (note.id === null) return [intern('unknown'), 'Brain did not confirm creating this note', true];
+  if (lost !== undefined && note.id === null) {
+    if (!again) return [intern('unknown'), 'Brain did not confirm creating this note', true];
+    delete note.unconfirmed;
+  } else if (lost !== undefined) {
     const r = await reply('brain-node', note.id), n = r.value;
     if (r.error) return failed(r.error);
     if (!heldNote(n) || n.id !== note.id || !validRevision(n.revision) || n.revision < note.revision)
@@ -740,8 +751,9 @@ async function saveHeld(b: EdBuffer): Promise<SchemeValue[]> {
   if (!r.error && !noteReceipt(r.value, note.id, note.revision))
     r.error = { condition: 'brain-unavailable', report: 'Brain did not return the requested note and its new revision', unknownOutcome: true };
   if (r.error) {
-    if (r.error.unknownOutcome) note.unconfirmed = body;
-    return failure(r.error, create);
+    const outcome = failure(r.error, create);
+    if ((outcome[0] as SchemeSym).name === 'unknown') note.unconfirmed = body;
+    return outcome;
   }
   const v = r.value as { id: string; revision: number };
   if (create) note.id = v.id;
@@ -749,7 +761,7 @@ async function saveHeld(b: EdBuffer): Promise<SchemeValue[]> {
   return [intern('saved'), note.title, false];
 }
 
-async function saveNote(b: EdBuffer): Promise<false> {
+async function saveNote(b: EdBuffer, again = false): Promise<false> {
   const note = b.brainNote!, j = note.journal, frame = Ed.frameContext();
   const present = (fn: () => void) => {
     if (frame === E.implicit || E.frames.some(f => f === frame)) Ed.withFrame(frame, fn);
@@ -758,7 +770,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
     if (b.saving) return signal('user-error', 'The brain note is already being saved');
     let outcome: SchemeValue[];
     b.saving = true;
-    try { outcome = await saveHeld(b); } finally { b.saving = false; }
+    try { outcome = await saveHeld(b, again); } finally { b.saving = false; }
     present(() => { L.call('brain-note-save-outcome', [b, outcome]); });
     // Whatever the presenter did, only a save Brain took succeeds.
     if (!['saved', 'unchanged', 'confirmed'].includes((outcome[0] as SchemeSym).name)) signal('user-error', outcome[1] as string);
@@ -1777,7 +1789,7 @@ globalThis.EdBrainPicker = {
   },
 };
 globalThis.Brain = {
-  open, noteTitled, saveNote,
+  open, noteTitled, saveNote, createAgainQuestion,
   status: {
     enabled: useCli,
     async request(cmd, fields, ref) {

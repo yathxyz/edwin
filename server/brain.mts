@@ -82,9 +82,10 @@ export function brainRequest(u: URL, credential: Credential, o: BrainRequest): P
       res.on('error', e => { track(null); reject(e); });
     });
     track(req);
-    /* SENT: the connection to brain was made, so brain may have the request even when its answer is lost. */
+    /* SENT: the whole request, body included, was handed to the connection. Before that brain cannot hold a
+       complete request (its Content-Length is not met), so it cannot have acted on it; after it, it may have. */
     let sent = false;
-    req.on('socket', s => { if (s.connecting) s.once(u.protocol === 'https:' ? 'secureConnect' : 'connect', () => { sent = true; }); else sent = true; });
+    req.on('finish', () => { sent = true; });
     req.on('timeout', () => req.destroy(new Error('brain did not answer in time')));
     req.on('error', (e: NodeJS.ErrnoException) => { track(null); reject(Object.assign(local && e.code === 'EADDRNOTAVAIL' ? new Error(`plain http only to this host, and ${host} is not an address of it`) : e, { sent })); });
     req.end(o.body);
@@ -281,7 +282,9 @@ export class BrainClient {
     const said = answer && typeof answer === 'object' && typeof (answer as { error?: unknown }).error === 'string' ? (answer as { error: string }).error : null;
     if (said && a.status >= 400 && a.status < 500) return failed(what === 'note-set' && a.status === 409 ? 'brain-note-conflict' : 'brain-refused', `brain: ${said}`);
     this.log.warn(event, { what, status: a.status, cut: a.cut });
-    return unknownIf(method !== 'GET' && !journal && (a.cut || a.status >= 500 || a.status < 400),
+    // A cut or unreadable success may have committed, as may a 5xx from brain or a proxy before it; a redirect
+    // this client does not follow, or a refusal, did not.
+    return unknownIf(method !== 'GET' && !journal && (a.cut || a.status >= 500 || a.status >= 200 && a.status < 300),
       failed('brain-unavailable', a.cut ? 'brain\'s answer is too long to show' : `brain answered ${a.status}`));
   }
   get(what: string, route: string, query: Record<string, string>): Promise<CallResult> {
