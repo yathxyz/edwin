@@ -1117,27 +1117,41 @@ async function listView(): Promise<AgendaRows> {
 /* The faces of an agenda buffer, which Scheme names without their ba- prefix. */
 const AF = ['', 'ba-title', 'ba-head', 'ba-today', 'ba-ref', 'ba-label', 'ba-over', 'ba-time', 'ba-state', 'ba-pri', 'ba-tags', 'ba-dim'];
 const faceOf = new Map(AF.map((n, i) => [intern(n.slice(3)) as SchemeValue, i]));
-/* Scheme's lines for READ: #(LINES TODAY), each line #(TEXT SPANS ROW) with SPANS a list of START END FACE and ROW the
-   index of the row it shows or #f, TODAY the line to start on or #f. Anything else is refused. */
-function layout(view: AgendaView, read: AgendaRows) {
+/* A line Scheme laid out, #(TEXT SPANS) with SPANS a list of START END FACE; anything else is refused. */
+function checked(l: SchemeValue, who: string): AgendaLine {
+  const bad = (): never => signal('wrong-type-argument', `${who} gave lines that are not an agenda`);
+  const [text, spans] = Array.isArray(l) && l.length === 2 ? l : [];
+  if (typeof text !== 'string' || text.length > 4 * TEXT || text.includes('\n') || !L.isList(spans)) return bad();
+  const flat = L.arr(spans), out: [number, number, number][] = [];
+  if (flat.length > 3 * 32) return bad();
+  for (let k = 0; k < flat.length; k += 3) {
+    const from = flat[k], to = flat[k + 1], f = faceOf.get(flat[k + 2]);
+    if (!(Number.isInteger(from) && Number.isInteger(to) && 0 <= (from as number) && from! <= to! && (to as number) <= text.length && f)) return bad();
+    out.push([from as number, to as number, f]);
+  }
+  return { text, spans: out };
+}
+/* The lines brain-agenda-task-line laid out, by what each shows, while it is the same procedure: an agenda read
+   again lays out only the rows that changed. */
+let kept = { by: undefined as SchemeValue, lines: new Map<string, AgendaLine>() };
+/* Scheme's lines for READ: #(LINES TODAY), each line a heading or the index of the row it shows, and TODAY the
+   line to start on or #f. Anything else is refused. */
+function layout(view: AgendaView, read: AgendaRows, from: string) {
   const bad = (): never => signal('wrong-type-argument', 'brain-agenda-layout gave lines that are not an agenda');
   const rows = read.rows.map(r => [r.section === 'list' ? false : intern(r.section), r.why ?? false, r.day ?? false, taskData(r.task)]);
   const out = L.call('brain-agenda-layout', [intern(view), read.from, DAYS, rows, read.more]);
   const [ls, today] = Array.isArray(out) ? out : [];
   if (!Array.isArray(ls) || ls.length > 2 * read.rows.length + 64 || !(today === false || Number.isInteger(today) && (today as number) < ls.length)) return bad();
+  const by = L.get('brain-agenda-task-line'), was = kept.by === by ? kept.lines : new Map<string, AgendaLine>(), now = new Map<string, AgendaLine>();
   const lines = ls.map((l): AgendaLine => {
-    const [text, spans, i] = Array.isArray(l) ? l : [];
-    if (typeof text !== 'string' || text.length > 4 * TEXT || text.includes('\n') || !L.isList(spans) ||
-        !(i === false || Number.isInteger(i) && (i as number) >= 0 && (i as number) < read.rows.length)) return bad();
-    const flat = L.arr(spans), out: [number, number, number][] = [];
-    if (flat.length > 3 * 32) return bad();
-    for (let k = 0; k < flat.length; k += 3) {
-      const from = flat[k], to = flat[k + 1], f = faceOf.get(flat[k + 2]);
-      if (!(Number.isInteger(from) && Number.isInteger(to) && 0 <= (from as number) && from! <= to! && (to as number) <= text.length && f)) return bad();
-      out.push([from as number, to as number, f]);
-    }
-    return { text, row: i === false ? undefined : read.rows[i as number], spans: out };
+    if (!Number.isInteger(l)) return checked(l, 'brain-agenda-layout');
+    const r = read.rows[l as number] ?? bad(), t = r.task;
+    const key = JSON.stringify([r.section === 'overdue' ? from : '', r.section, r.why, r.day, refOfTask(t), t.title, t.props.state, t.props.priority, t.tags, t.trust, t.created_by_title, t.props.due, t.props.scheduled]);
+    const line = now.get(key) ?? was.get(key) ?? checked(L.call('brain-agenda-task-line', [read.from, ...rows[l as number]]), 'brain-agenda-task-line');
+    now.set(key, line);
+    return { ...line, row: r };
   });
+  kept = { by, lines: now };
   return { lines, today: today === false ? -1 : today as number };
 }
 const placed = (r: AgendaRow) => `${r.task.id} ${r.section} ${r.why} ${r.day}`;
@@ -1170,7 +1184,7 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   /* The agenda can be asked for again while brain answers (it follows brain, below): an answer to an earlier
      question than the one the buffer shows is not written over it. */
   if (old && mine < old.asked) return b;
-  const { lines, today } = layout(view, read);
+  const { lines, today } = layout(view, read, from);
   const ws = Ed.windowList().filter(w => w.buffer === b && w !== E.sel);
   const was = (pt: number) => { const n = lineNoB(b, pt) - 1; return [n, old!.lines[n]?.row] as const; };
   const marks = keep && old ? [was(b.pt), ...ws.map(w => was(w.pt))] : null;
@@ -1189,8 +1203,10 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   b._balx = undefined;
   return b;
 }
-async function showAgenda(view: AgendaView) {
+async function showAgenda(view: AgendaView | undefined) {
   const { w: sel, active } = brainTarget();
+  if (!view) view = await Ed.callWithEditorIO(intern('brain-agenda-read-view'), []) === intern('list') ? 'list' : 'week';
+  if (!active()) return;
   /* For an explicitly legacy frame, place the feed before the first query. Auto-fallback places it in
      postCommand and refreshes once to catch any intervening change. */
   if (!useCli()) await watch(true);
@@ -1406,8 +1422,8 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
   }
   return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()];
 });
-Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list) (internal).',
-  async ([v]) => { await showAgenda(v === intern('list') ? 'list' : 'week'); return false; });
+Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list), or with #f the one brain-agenda-read-view reads (internal).',
+  async ([v]) => { await showAgenda(v === false ? undefined : v === intern('list') ? 'list' : 'week'); return false; });
 Ed.blockingEditorPrimitive('%brain-agenda-redo', '', 'Ask brain again for what the agenda shows (internal).',
   async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
 /* The capture buffer reads a state and a priority as the agenda does. */

@@ -2654,13 +2654,55 @@ test('the agenda layout is given each text cut at 1024 characters and at most 64
     assert.ok(line.includes(` ${'x'.repeat(1024)}  :t0:`), 'the title is cut, and the cut part is not shown');
     assert.equal(/  (:\S+:)$/.exec(line)![1].split(':').filter(x => x).length, 64, '64 tags');
     const text = agenda().text, layout = L.get('brain-agenda-layout');
-    for (const bad of ['(vector (vector (vector "a\\nb" \'() #f)) #f)', '(vector (vector (vector "ab" (list 0 3 \'title) #f)) #f)',
-      '(vector (vector (vector "ab" (list 0 1 \'bold) #f)) #f)', '(vector (vector (vector "ab" \'() 9999)) #f)', '(vector (vector) 0)']) {
+    for (const bad of ['(vector (vector (vector "a\\nb" \'())) #f)', '(vector (vector (vector "ab" (list 0 3 \'title))) #f)',
+      '(vector (vector (vector "ab" (list 0 1 \'bold))) #f)', '(vector (vector 9999) #f)', '(vector (vector -1) #f)', '(vector (vector) 0)']) {
       L.evalText(`(define (brain-agenda-layout view from days rows more) ${bad})`);
       try { await saying('brain-agenda-layout gave lines that are not an agenda', () => keys('r')); } finally { L.set('brain-agenda-layout', layout); }
       assert.equal(agenda().text, text, bad);
     }
   } finally { change(t, was); }
+  await again();
+  await keys('q');
+});
+
+test('SPC m a takes the window it was pressed in before its prompt, and shows nothing once another is selected', async () => {
+  useTaskClock(); resetTasks();
+  const host = await visit('host.md'), one = E.sel, two = Ed.splitWindow(one, 'right'), other = Ed.getBufferCreate('other agenda test window');
+  Ed.setWindowBuffer(other, two);
+  try {
+    await keys('SPC m a'); await until(() => E.prompt, 'the key prompt');
+    Ed.selectWindow(two);
+    await keys('a'); await Ed.whenIdle();
+    assert.equal(one.buffer, host); assert.equal(two.buffer, other);
+    assert.ok(!agenda() || !Ed.windowFor(agenda()), 'no window shows the agenda');
+  } finally { Ed.deleteOtherWindows(); }
+});
+
+test('r lays out again only the lines of tasks that changed, and every line once brain-agenda-task-line is defined again', async () => {
+  await showTasks('a');
+  const line = L.get('brain-agenda-task-line'), tasks = () => body().filter(l => l.startsWith('  task:'));
+  const laid = () => L.get('brain-agenda--laid');
+  L.evalText('(define brain-agenda--laid 0)');
+  try {
+    L.evalText('(define brain-agenda-task-line (let ((f brain-agenda-task-line)) (lambda args (set! brain-agenda--laid (+ brain-agenda--laid 1)) (apply f args))))');
+    await again();
+    assert.equal(laid(), tasks().length, 'a procedure defined again lays out every line');
+    L.evalText('(set! brain-agenda--laid 0)');
+    await again();
+    assert.equal(laid(), 0, 'nothing changed, nothing is laid out');
+    change(taskN(2), { title: 'Synthetic title laid out again' });
+    await again();
+    const shown = tasks().filter(l => l.includes('Synthetic title laid out again')).length;
+    assert.ok(shown > 0);
+    assert.equal(laid(), shown, 'only the changed task is laid out');
+    L.evalText('(define (brain-agenda-task-line from section why day task) (vector "  mine" \'()))');
+    await again();
+    assert.ok(tasks().length === 0 && body().filter(l => l === '  mine').length > 0, 'the new definition takes effect on the next r');
+    const text = agenda().text;
+    L.evalText('(define (brain-agenda-task-line from section why day task) (vector "a\\nb" \'()))');
+    await saying('brain-agenda-task-line gave lines that are not an agenda', () => keys('r'));
+    assert.equal(agenda().text, text);
+  } finally { L.set('brain-agenda-task-line', line); }
   await again();
   await keys('q');
 });

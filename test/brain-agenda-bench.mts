@@ -4,7 +4,9 @@ import type { HeadlessEdwin } from './headless.mts';
 
 // Keys on an agenda of ROWS synthetic open tasks, from an in-process stand-in for edwind's Brain commands (no
 // sockets, no Brain): j between two task rows, and r asking again for a list where one task's revision moved,
-// which lays the view out and installs it again. Each sample is key to idle, including a render.
+// which lays the view out and installs it again; r all, the same where every task changed, which lays out
+// every line as the first draw does; and open, the first draw itself, once. Each sample is key to idle,
+// including a render.
 // VIEW is list (all open tasks, by state) or week (the agenda: a tenth overdue, most dated over the week, the
 // rest next). Usage: node test/brain-agenda-bench.mts direct|gen [ROWS] [list|week]
 const mode = process.argv[2], rows = Number(process.argv[3] || 200), view = process.argv[4] || 'list';
@@ -34,8 +36,10 @@ sync.call = async ({ cmd, args }: { cmd: string; args: unknown[] }) => {
   }
   return { error: { condition: 'brain-unavailable', report: `not in the bench: ${cmd}` } };
 };
+const t0 = performance.now();
 await Ed.callWithEditorIO(L.intern('brain-agenda'), [view === 'week' ? 'a' : 't']);
-await Ed.whenIdle();
+await Ed.whenIdle(); Ed.render();
+console.log(`${mode}\t${view}\t${rows}\topen\t${(performance.now() - t0).toFixed(2)}`);
 const b = Ed.getBuffer('*Agenda*');
 assert.ok(b && Ed.windowFor(b), 'the agenda is shown');
 Ed.selectWindow(Ed.windowFor(b)); E.current = b;
@@ -61,5 +65,7 @@ async function time(name: string, setup: () => void, keys: string, check: () => 
 await time('j', () => { b.pt = first; }, 'j', () => assert.equal(Ed.lineNoB(b, b.pt), line + 1));
 let text = '';
 await time('r', () => { b.pt = first; tasks[0].revision++; tasks[0].title = `Synthetic task 0 r${tasks[0].revision}`; text = b.text; },
+  'r', () => { assert.notEqual(b.text, text); assert.equal(Ed.lineNoB(b, b.pt), line); });
+await time('r all', () => { b.pt = first; for (const t of tasks) { t.revision++; t.title = `Synthetic task ${t.number} r${t.revision}`; } text = b.text; },
   'r', () => { assert.notEqual(b.text, text); assert.equal(Ed.lineNoB(b, b.pt), line); });
 process.exit(0);

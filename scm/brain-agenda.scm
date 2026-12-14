@@ -23,13 +23,13 @@
   (let ((m (regexp-match brain-task--time-rx s)))
     (if m (string-append (cadr m) (or (caddr m) "")) "")))
 
-;; A line of the agenda is #(TEXT SPANS ROW): SPANS is a list of START END FACE, one after the other, and ROW
-;; the index of the row the line shows, or #f. A heading is TEXT in FACE.
-(define (brain-agenda--heading text face) (vector text (list 0 (string-length text) face) #f))
+;; A line of the agenda is #(TEXT SPANS): SPANS is a list of START END FACE, one after the other. A heading is
+;; TEXT in FACE.
+(define (brain-agenda--heading text face) (vector text (list 0 (string-length text) face)))
 
 ;; A task's line: its reference, LABEL (why it is on this day; OVER marks one that is late), TIME, the state,
 ;; [#P], the title, :tags:, who made it when it is not the owner's and, with DATES, its dates.
-(define (brain-agenda--task-line task row label over time dates)
+(define (brain-agenda--task-line task label over time dates)
   (let ((texts '()) (spans '()) (at 0)
         (title (brain-task--text task 1)) (priority (brain-task--text task 3))
         (tags (brain-task--tags task)) (by (brain-task--text task 6)))
@@ -47,57 +47,61 @@
     (unless (string-null? tags) (put! "  " #f) (put! tags 'tags))
     (unless (or (equal? (vector-ref task 5) "owner") (string-null? by)) (put! "  " #f) (put! (string-append "by " by) 'dim))
     (when dates (for-each (lambda (d) (put! "  " #f) (put! d 'time)) (brain-task--dates task)))
-    (vector (apply string-append (reverse texts)) (reverse spans) row)))
+    (vector (apply string-append (reverse texts)) (reverse spans))))
 
 (define brain-agenda--ymd-rx (regexp "^(\\d{4})-(\\d{2})-(\\d{2})"))
-;; How many days DAY, "YYYY-MM-DD", is before the day whose ordinal is FROM; "" for no day.
+;; How many days DAY, "YYYY-MM-DD", is before the day FROM; "" for no day.
 (define (brain-agenda--late from day)
   (let ((m (and (string? day) (regexp-match brain-agenda--ymd-rx day))))
     (if m
-        (number->string (- from (apply notes--ordinal (map string->number (cdr m)))))
+        (number->string (- (notes--ordinal-of from) (apply notes--ordinal (map string->number (cdr m)))))
         "")))
+
+;; The line of one task the agenda shows, #(TEXT SPANS): SECTION is overdue, dated or next on the week, #f on the
+;; list of open tasks, WHY due or scheduled and DAY its day; FROM is the day the week starts, which only an
+;; overdue line shows. The host keeps the line while none of these and nothing the line shows of TASK changes,
+;; and while this is not defined again: this is what to define again to change a task's line, as a helper
+;; defined again is used only for the lines laid out after.
+(define (brain-agenda-task-line from section why day task)
+  (case section
+    ((overdue) (let ((late (brain-agenda--late from day)))
+                 (brain-agenda--task-line task (if (equal? why "scheduled")
+                                                   (string-append "Sched. " late "x:")
+                                                   (string-append late " d. ago:"))
+                                          #t "" #f)))
+    ((dated) (let ((scheduled (equal? why "scheduled")))
+               (brain-agenda--task-line task (if scheduled "Scheduled:" "Due:") #f
+                                        (brain-task--time (brain-task--text task (if scheduled 8 7))) #f)))
+    ((next) (brain-agenda--task-line task #f #f "" #f))
+    (else (brain-agenda--task-line task #f #f "" #t))))
 
 ;; The week from FROM: what is overdue, each of DAYS days with what is due or scheduled on it, then the
 ;; next actions with no date.
 (define (brain-agenda--week from days rows more)
-  (let ((lines '()) (today #f) (n (vector-length rows)) (start (notes--ordinal-of from)))
+  (let ((overdue '()) (next '()) (dated (make-string-hash-table)) (lines '()) (today #f))
     (define (add! line) (set! lines (cons line lines)))
-    (define (each section f)
-      (do ((i 0 (+ i 1))) ((= i n))
-        (let ((r (vector-ref rows i)))
-          (when (eq? (vector-ref r 0) section) (f i r)))))
-    (define (any? section)
-      (let loop ((i 0)) (and (< i n) (or (eq? (vector-ref (vector-ref rows i) 0) section) (loop (+ i 1))))))
+    (do ((i (- (vector-length rows) 1) (- i 1))) ((< i 0))
+      (let ((r (vector-ref rows i)))
+        (case (vector-ref r 0)
+          ((overdue) (set! overdue (cons i overdue)))
+          ((next) (set! next (cons i next)))
+          ((dated) (hash-table-set! dated (vector-ref r 2) (cons i (hash-table-ref/default dated (vector-ref r 2) '())))))))
     (add! (brain-agenda--heading (string-append "Agenda for " (number->string days) " days from " (notes--day-string from)
                                                 (if more ", and more that are not shown" ""))
                                  'title))
-    (when (any? 'overdue)
+    (unless (null? overdue)
       (add! (brain-agenda--heading "Overdue" 'head))
-      (each 'overdue
-            (lambda (i r)
-              (let ((late (brain-agenda--late start (vector-ref r 2))))
-                (add! (brain-agenda--task-line (vector-ref r 3) i
-                                               (if (equal? (vector-ref r 1) "scheduled")
-                                                   (string-append "Sched. " late "x:")
-                                                   (string-append late " d. ago:"))
-                                               #t "" #f))))))
+      (for-each add! overdue))
     (set! today (length lines))
     (do ((k 0 (+ k 1))) ((= k days))
-      (let* ((day (notes--add-days from k)) (name (notes--day-string day)))
+      (let ((day (notes--add-days from k)))
         (add! (brain-agenda--heading (string-append (string-pad (notes--format-day "%A" day) 10) " "
                                                     (notes--format-day "%e %B %Y" day))
                                      (if (= k 0) 'today 'head)))
-        (each 'dated
-              (lambda (i r)
-                (when (equal? (vector-ref r 2) name)
-                  (let* ((scheduled (equal? (vector-ref r 1) "scheduled"))
-                         (task (vector-ref r 3)))
-                    (add! (brain-agenda--task-line task i (if scheduled "Scheduled:" "Due:") #f
-                                                   (brain-task--time (brain-task--text task (if scheduled 8 7)))
-                                                   #f))))))))
-    (when (any? 'next)
+        (for-each add! (hash-table-ref/default dated (notes--day-string day) '()))))
+    (unless (null? next)
       (add! (brain-agenda--heading "Next" 'head))
-      (each 'next (lambda (i r) (add! (brain-agenda--task-line (vector-ref r 3) i #f #f "" #f)))))
+      (for-each add! next))
     (vector (list->vector (reverse lines)) today)))
 
 ;; The open states in the order the task list shows them, with their names; other states follow by theirs.
@@ -116,21 +120,19 @@
     (for-each (lambda (state)
                 (let ((is (hash-table-ref/default groups state '())) (name (assoc state brain-agenda--open)))
                   (unless (null? is)
-                    (set! lines (cons (brain-agenda--heading (string-append (if name (cdr name) state) " ("
-                                                                            (number->string (length is)) ")")
-                                                             'head)
-                                      lines))
-                    (for-each (lambda (i)
-                                (set! lines (cons (brain-agenda--task-line (vector-ref (vector-ref rows i) 3) i #f #f "" #t)
-                                                  lines)))
-                              (reverse is)))))
+                    (set! lines (append is
+                                        (list (brain-agenda--heading (string-append (if name (cdr name) state) " ("
+                                                                                    (number->string (length is)) ")")
+                                                                     'head))
+                                        lines)))))
               (reverse order))
     (vector (list->vector (reverse lines)) #f)))
 
-;; The agenda's lines, for the host to show: #(LINES TODAY), each line #(TEXT SPANS ROW) with each FACE in SPANS
-;; one of title head today ref label over time state pri tags dim; TODAY is the line to start on, or #f. VIEW is
-;; week or list; FROM the day the week starts; ROWS #(SECTION WHY DAY TASK), SECTION overdue, dated or next, or
-;; #f on the list; MORE says Brain has more than the rows.
+;; What the agenda shows, in order, for the host to show: #(LINES TODAY), each line a heading #(TEXT SPANS) with
+;; each FACE in SPANS one of title head today ref label over time state pri tags dim, or the index of a row, whose
+;; line brain-agenda-task-line lays out; TODAY is the line to start on, or #f. VIEW is week or list; FROM the day
+;; the week starts; ROWS #(SECTION WHY DAY TASK), SECTION overdue, dated or next, or #f on the list; MORE says
+;; Brain has more than the rows.
 (define (brain-agenda-layout view from days rows more)
   (if (eq? view 'list) (brain-agenda--list rows more) (brain-agenda--week from days rows more)))
 
@@ -167,11 +169,13 @@
       (user-error "Brain may have made this change: ~a; r asks brain again" (vector-ref outcome 1))
       (user-error "~a" (vector-ref outcome 1))))
 
+;; The view brain-agenda shows when it is given no key: week or list, read after the window it shows it from.
+(define (brain-agenda-read-view)
+  (if (equal? (brain-task--key "Agenda: [a] agenda  [t] all open tasks " '("a" "t")) "t") 'list 'week))
 (define-command (brain-agenda #!optional key)
   "Show brain's tasks: with KEY \"a\" the agenda of the week from today (what is overdue, each day, the next actions), with \"t\" every open task by state (SPC m a)."
   (interactive)
-  (let ((key (or key (brain-task--key "Agenda: [a] agenda  [t] all open tasks " '("a" "t")))))
-    (%brain-agenda-show (if (string-prefix? "t" key) 'list 'week))))
+  (%brain-agenda-show (and key (if (string-prefix? "t" key) 'list 'week))))
 (define-command (brain-agenda-redo)
   "Ask brain again for what the agenda shows (r, g r)."
   (interactive)
