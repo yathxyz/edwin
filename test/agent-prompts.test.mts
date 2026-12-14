@@ -44,6 +44,11 @@ async function value(command: string, args: unknown[] = []): Promise<any> { // a
   const r = await client.call(command, args); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value;
 }
 const target = (sid: string) => ({ sid, epoch: hub.sessions.get(sid)!.createdAt as number });
+// A send carries what the user confirmed; here, the draft's destinations and text as its preview shows them.
+async function confirmed(id: string): Promise<unknown[]> {
+  const p = (await client.call('agent-prompt-preview', [id])).value;
+  return [id, p?.targets ?? [], (p?.blocks ?? []).filter((b: Msg) => b.type === 'text').map((b: Msg) => b.text).join('\n\n')];
+}
 async function pending(sid: string, req: number, total = 1) {
   const start = Date.now();
   for (;;) {
@@ -261,6 +266,18 @@ for (const mode of ['direct', 'gen'] as const) test(`two frames of one owner edi
     assert.equal(beta().at(-1)!.body!.blocks[0].text, pressed + ' then B');
     assert.doesNotMatch(prompt(a.ed), /y or n/);
   });
+  await t.test('an edit from the other frame while the question is shown refuses the y; nothing is sent', async () => {
+    const sid = `drawn-${mode}`, to = () => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/prompt`);
+    hub.add(sid); await value('agent-prompt-targets', [id, [target(sid)]]);
+    await until(() => da.meta?.locals?.agentPrompt?.targets?.[0]?.sid === sid, `A shows ${sid}`);
+    // The primitive itself: this frame's send command remembers its earlier send of this draft.
+    const sending = a.run(`(agent-draft-send (test--draft "${id}"))`).catch(e => e); await asking(a.ed);
+    db.pt = db.rope.length; b.ed.insertText(db, ' while asked'); await until(() => da.text.endsWith(' while asked'), 'A sees B');
+    a.ed.feedKey('y', true, undefined, true);
+    assert.match((await sending).message, /prompt text changed since you confirmed; nothing was sent/);
+    assert.equal(to().length, 0);
+    assert.ok((await value('agent-prompt-preview', [id])).blocks[0].text.endsWith(' while asked'), 'the edit stays in the draft');
+  });
   await t.test('a device key typed just before C-c C-c sends without a question, while metadata still arrives', async () => {
     for (let i = 0; i < 10; i++) {
       const sid = `typed-${mode}-${i}`, to = () => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/prompt`);
@@ -467,7 +484,7 @@ test('multi-send snapshots exact blocks and removes successful targets before pa
     await original(req, res);
   };
   try {
-    const before = hub.calls.length, failed = await client.call('agent-prompt-send', [retained]);
+    const before = hub.calls.length, failed = await client.call('agent-prompt-send', await confirmed(retained));
     assert.match(failed.error.report, /busy/);
     assert.deepEqual((await value('agent-prompt-preview', [retained])).targets, [beta]);
     const sends = hub.calls.slice(before).filter(c => c.path.endsWith('/prompt'));
@@ -478,7 +495,7 @@ test('multi-send snapshots exact blocks and removes successful targets before pa
     const repeated = await client.call('agent-prompt-targets', [retained, [alpha, beta]]);
     assert.match(repeated.error?.report || '', /already acknowledged/i, 'positive receipt survives restart and explicit retarget');
     refuseBeta = false;
-    const sent = await value('agent-prompt-send', [retained]); assert.deepEqual(sent.sent, ['beta']);
+    const sent = await value('agent-prompt-send', await confirmed(retained)); assert.deepEqual(sent.sent, ['beta']);
     assert.deepEqual((await value('agent-prompt-preview', [retained])).targets, []);
     assert.equal(hub.calls.slice(before).filter(c => c.path === '/v1/sessions/alpha/prompt').length, 1, 'successful alpha was not resent');
   } finally { hub.handle = original; }
@@ -488,14 +505,14 @@ test('an oversized serialized prompt retains its destination and can be shortene
   // The source fits in 1 MiB, but its JSON escapes do not.
   const body = ('"'.repeat(63) + '\n').repeat(8192), alpha = target('alpha');
   const id = await value('agent-prompt-create', [{ ...alpha, text: body }]), mark = hub.calls.length;
-  const refused = await client.call('agent-prompt-send', [id]);
+  const refused = await client.call('agent-prompt-send', await confirmed(id));
   assert.match(refused.error?.report || '', /1 MiB/);
   const preview = await value('agent-prompt-preview', [id]);
   assert.deepEqual(preview.targets, [alpha]); assert.deepEqual(preview.possiblySent, []);
   assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST').length, 0);
   const opened = await client.open(id);
   assert.equal((await client.edit(id, opened.ver!, [[0, body, 'shorter prompt']])).t, 'ack');
-  assert.deepEqual((await value('agent-prompt-send', [id])).sent, ['alpha']);
+  assert.deepEqual((await value('agent-prompt-send', await confirmed(id))).sent, ['alpha']);
   assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST').map(c => withoutId(c.body!)),
     [{ epoch: alpha.epoch, blocks: [{ type: 'text', text: 'shorter prompt' }] }]);
 });
@@ -560,7 +577,7 @@ test('a durable send intent is required before any prompt POST', async () => {
   fs.renameSync(file, file + '.saved'); fs.mkdirSync(file);
   const mark = hub.calls.length;
   try {
-    const failed = await client.call('agent-prompt-send', [id]);
+    const failed = await client.call('agent-prompt-send', await confirmed(id));
     assert.ok(failed.error);
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST').length, 0, 'no mutation if its prior state cannot be recorded');
     assert.deepEqual((await value('agent-prompt-preview', [id])).targets, [alpha]);
@@ -581,7 +598,7 @@ test('an acknowledged prompt is recovered by its hub receipt after receipt persi
   };
   const mark = hub.calls.length;
   try {
-    const failed = await client.call('agent-prompt-send', [id]);
+    const failed = await client.call('agent-prompt-send', await confirmed(id));
     assert.match(failed.error.report, /acknowledged by alpha.*durable send receipt failed.*recovered by its hub receipt/i);
     assert.match(failed.error.report, /Sent: alpha; retained for retry: beta/);
     assert.doesNotMatch(failed.error.report, /lost reply/i);
@@ -603,7 +620,7 @@ test('an acknowledged prompt is recovered by its hub receipt after receipt persi
   assert.match(retarget.error?.report || '', /unresolved prompt delivery/i);
   const preview = await value('agent-prompt-preview', [id]);
   assert.deepEqual(preview.targets, [alpha, beta]); assert.deepEqual(preview.blocks, blocks);
-  const sent = await value('agent-prompt-send', [id]); assert.deepEqual(sent.sent, ['alpha', 'beta']);
+  const sent = await value('agent-prompt-send', await confirmed(id)); assert.deepEqual(sent.sent, ['alpha', 'beta']);
   const sends = hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt'));
   assert.equal(sends.filter(c => c.path.includes('/alpha/')).length, 1);
   assert.equal(sends.filter(c => c.path.includes('/beta/')).length, 1);
@@ -614,17 +631,17 @@ test('an acknowledged prompt is recovered by its hub receipt after receipt persi
 test('a durable acknowledgement survives sudden restart and bars only its exact draft and incarnation', async () => {
   const sid = 'receipt-identity', old = hub.add(sid), seen = target(sid), id = await value('agent-prompt-create', [{ ...seen, text: 'once at this epoch' }]);
   const mark = hub.calls.length;
-  assert.deepEqual((await value('agent-prompt-send', [id])).sent, [sid]);
+  assert.deepEqual((await value('agent-prompt-send', await confirmed(id))).sent, [sid]);
   client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   assert.deepEqual((await value('agent-prompt-preview', [id])).targets, []);
   assert.match((await client.call('agent-prompt-targets', [id, [seen]])).error?.report || '', /already acknowledged/i);
-  assert.ok((await client.call('agent-prompt-send', [id])).error);
+  assert.ok((await client.call('agent-prompt-send', await confirmed(id))).error);
   assert.equal(hub.calls.slice(mark).filter(c => c.path === `/v1/sessions/${sid}/prompt`).length, 1);
   const fresh = await value('agent-prompt-create', [{ ...seen, text: 'distinct draft' }]);
-  assert.deepEqual((await value('agent-prompt-send', [fresh])).sent, [sid]);
+  assert.deepEqual((await value('agent-prompt-send', await confirmed(fresh))).sent, [sid]);
   const replacement = hub.add(sid); replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
   assert.deepEqual(await value('agent-prompt-targets', [id, [target(sid)]]), [target(sid)]);
-  assert.deepEqual((await value('agent-prompt-send', [id])).sent, [sid]);
+  assert.deepEqual((await value('agent-prompt-send', await confirmed(id))).sent, [sid]);
 });
 
 test('restart preserves captured destinations and migrates legacy SID-only drafts to unbound until explicit retarget', async () => {
@@ -637,7 +654,7 @@ test('restart preserves captured destinations and migrates legacy SID-only draft
   const replacement = hub.add(sid); replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
   const selected = target(sid);
   child = await startPromptDaemon(); client = await connect();
-  const mark = hub.calls.length, stale = await client.call('agent-prompt-send', [bound]), unbound = await client.call('agent-prompt-send', [legacy]);
+  const mark = hub.calls.length, stale = await client.call('agent-prompt-send', await confirmed(bound)), unbound = await client.call('agent-prompt-send', await confirmed(legacy));
   assert.match(stale.error.report, /session.*replaced/i); assert.match(unbound.error.report, /unbound.*explicitly retarget/i);
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
   assert.deepEqual((await value('agent-prompt-preview', [bound])).targets, [captured]);
@@ -645,7 +662,7 @@ test('restart preserves captured destinations and migrates legacy SID-only draft
   for (const id of [bound, legacy]) {
     assert.deepEqual((await value('agent-prompt-preview', [id])).blocks, blocks);
     await value('agent-prompt-targets', [id, [selected]]);
-    assert.deepEqual((await value('agent-prompt-send', [id])).sent, [sid]);
+    assert.deepEqual((await value('agent-prompt-send', await confirmed(id))).sent, [sid]);
   }
   const sends = hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt'));
   assert.equal(sends.length, 2); for (const send of sends) assert.deepEqual(send.body!.blocks, blocks);
@@ -665,7 +682,7 @@ test('prompt send rechecks the captured incarnation after capability validation 
     await original(req, res);
   };
   try {
-    const mark = hub.calls.length, failed = await client.call('agent-prompt-send', [id]);
+    const mark = hub.calls.length, failed = await client.call('agent-prompt-send', await confirmed(id));
     assert.match(failed.error.report, /session.*replaced/i); assert.ok(reads >= 2);
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST' && c.path.endsWith('/prompt')).length, 0);
     assert.deepEqual((await value('agent-prompt-preview', [id])).targets, [captured]);
@@ -699,7 +716,7 @@ test('advertised prompt capabilities refuse unsupported resources without making
   const summary = hub.sessions.get('alpha')!;
   summary.acp.promptCapabilities = { embeddedContext: false, image: false, audio: false };
   const captured = target('alpha'), id = await value('agent-prompt-create', [{ ...captured, blocks: [{ type: 'text', text: 'read' }, { type: 'resource', resource: { uri: 'edwin-buffer:fixture', text: 'content', mimeType: 'text/plain' } }] }]);
-  const mark = hub.calls.length, reply = await client.call('agent-prompt-send', [id]);
+  const mark = hub.calls.length, reply = await client.call('agent-prompt-send', await confirmed(id));
   assert.match(reply.error.report, /embeddedContext/);
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
   assert.deepEqual((await value('agent-prompt-preview', [id])).targets, [captured]);
@@ -920,7 +937,7 @@ test('edwind refuses to deliver a prompt to a hub without idempotent delivery', 
   const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'legacy hub' }]), mark = hub.calls.length;
   hub.promptDelivery = false;
   try {
-    for (const [command, args] of [['agent-prompt-send', [id]], ['agent-session-prompt', ['alpha', { epoch: target('alpha').epoch, text: 'direct', submissionId: 'legacy-click' }]]] as const)
+    for (const [command, args] of [['agent-prompt-send', await confirmed(id)], ['agent-session-prompt', ['alpha', { epoch: target('alpha').epoch, text: 'direct', submissionId: 'legacy-click' }]]] as const)
       assert.match((await client.call(command, [...args])).error?.report || '', /must support idempotency-key-v1/);
   } finally { hub.promptDelivery = true; }
   assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST'), []);

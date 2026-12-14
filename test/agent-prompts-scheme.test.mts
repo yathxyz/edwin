@@ -160,7 +160,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.keys('y');
     assert.match(s.echo(), /destinations changed since you confirmed; nothing was sent/);
     assert.equal(posts().length, before);
-    await assert.rejects(s.call('agent-prompt-send', [draft.id, [{ sid: s.sid, epoch: s.session.createdAt }]]), /destinations changed/);
+    await assert.rejects(s.call('agent-prompt-send', [draft.id, [{ sid: s.sid, epoch: s.session.createdAt }], '']), /destinations changed/);
     assert.equal(posts().length, before);
     await s.stop();
   });

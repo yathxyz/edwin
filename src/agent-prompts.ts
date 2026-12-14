@@ -229,11 +229,12 @@ const record = (d: Json): SchemeValue => [handleFor(d.id) as unknown as SchemeVa
    started the command, pressed in the draft with nothing changed since, or else a fresh y. The prompt owner
    refuses, sending nothing, when the draft no longer holds that text or those destinations. */
 const none = (x: unknown) => !Array.isArray(x) || !x.length;
+const changed = () => signal('user-error', 'The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
 async function confirmSend(id: string, check: () => void, key?: EdFreshKey): Promise<Json | false> {
-  // The draft as the key found it: its destinations then, and its text, unedited since.
+  // The draft as the key found it: the metadata object the key captured (each update replaces it), and its text, unedited since.
   const m = key && object(key.locals) && object((key.locals as Json).agentPrompt) ? (key.locals as Json).agentPrompt as Json : null;
   if (key && m?.id === id && E.buffers.includes(key.buffer) && !none(m.targets) && none(m.pending) && none(m.possiblySent)) {
-    if (key.buffer.ver !== key.ver) signal('user-error', 'The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
+    if (key.buffer.ver !== key.ver) changed();
     const text = key.buffer.text, targets = m.targets;
     await synced(id); check();
     return await rpc('agent-prompt-send', [id, targets, text]) as Json;
@@ -241,14 +242,15 @@ async function confirmSend(id: string, check: () => void, key?: EdFreshKey): Pro
   const d = (await rpc('agent-prompt-drafts') as Json[]).find(d => d.id === id) ?? signal('user-error', 'No such agent prompt draft');
   check();
   const b = await synced(id); check();
-  const targets: Json[] = Array.isArray(d.targets) ? d.targets : [], shown = labels(targets);
+  // What the question shows: these destinations and the text as it is when it is drawn.
+  const targets: Json[] = Array.isArray(d.targets) ? d.targets : [], shown = labels(targets), text = b.text, ver = b.ver;
   if (targets.length) {
     const more = targets.length > 8 ? ` and ${targets.length - 8} more` : '', unconfirmed = labels(d.pending);
     const receipt = unconfirmed.length ? `; ${unconfirmed.slice(0, 8).join(', ')} first checked by receipt` : '';
     if (!await Ed.yesOrNo(`Send this prompt to ${shown.slice(0, 8).join(', ')}${more}${receipt}?`, check, true)) return false;
     check();
+    if (b.ver !== ver) changed();
   }
-  const text = b.text;
   await synced(id); check();
   return await rpc('agent-prompt-send', [id, targets, text]) as Json;
 }

@@ -271,15 +271,12 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
   }
   if (options.steer) {
     command('agent-prompt-send', async (args, buf) => {
-      const d = selected(args, buf); writable(d.key);
-      // The destinations the user confirmed: another frame's retarget since then refuses the send.
-      if (args[1] !== undefined) {
-        const confirmed = targetsOf(args[1], true);
-        if (confirmed.length !== d.targets.length || confirmed.some((t, i) => !same(t, d.targets[i])))
-          fail('The destinations changed since you confirmed; nothing was sent');
-      }
-      // The text the user confirmed: an edit that reached the draft since then refuses the send.
-      const confirmedText = args[2] === undefined ? undefined : typeof args[2] === 'string' ? args[2] : fail('Confirmed prompt text must be a string');
+      // A send carries the destinations and text the user confirmed; a change to either since refuses it.
+      if (!Array.isArray(args[1]) || typeof args[2] !== 'string') fail('A send needs the destinations and text you confirmed; nothing was sent');
+      const d = selected(args, buf), confirmed = targetsOf(args[1], true), confirmedText = args[2];
+      writable(d.key);
+      if (confirmed.length !== d.targets.length || confirmed.some((t, i) => !same(t, d.targets[i])))
+        fail('The destinations changed since you confirmed; nothing was sent');
       sending.add(d.key);
       try {
         const p = await snapshot(d, confirmedText), sent: string[] = [];
