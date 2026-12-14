@@ -1,0 +1,108 @@
+// The node picker on the native Brain CLI route, with a synthetic brain program and records; no external
+// profile or service. Late replies after a newer question, C-g or a closed card neither show nor open anything.
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as ioTurn } from 'node:timers/promises';
+import { startEdwin } from './headless.mts';
+
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const { L, E, Ed, host } = await startEdwin({ workers: false, mode });
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const node = (n: number, kind: string, title: string) =>
+  ({ id: id(n), kind, title, body: null, props: {}, tags: ['home'], trust: 'owner', revision: 1, identifiers: [], links: [] });
+const NODES = [node(1, 'task', 'Water the plants'), node(2, 'reference', 'Watering schedule'), node(3, 'memory', 'Wattle tree')];
+const row = (n: typeof NODES[number]) => ({ id: n.id, kind: n.kind, title: n.title, alias: null, tags: n.tags, path: null });
+interface Hold { q: string; arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; stopped: boolean }
+let hold: Hold | null = null;
+// The Node host has no subprocess primitive. Stand in only for that primitive: the editor still builds the argv,
+// parses the reply and owns the cancellation.
+Object.assign(host, { runProgram: true });
+L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain CLI.', async ([, args, , , , cancel]: unknown[]) => {
+  const argv = (L.arr(args) as unknown[]).map(String), q = argv[argv.length - 1];
+  let reply: unknown = argv.includes('recent') ? { results: NODES.map(row) }
+    : argv.includes('search') ? { results: NODES.filter(n => n.title.toLowerCase().includes(q.toLowerCase())).map(row) }
+      : argv.includes('show') ? NODES.find(n => n.id === q) : null;
+  if (hold && argv.includes('search') && q === hold.q) {
+    const h = hold; hold = null;
+    if (cancel !== false) L.apply(cancel, [() => { h.stopped = true; return false; }]);
+    h.arrived.resolve(); await h.release.promise;
+    reply = { results: [{ ...row(NODES[2]), id: id(9), title: 'Stale answer' }] };
+  }
+  return reply ? [L.intern('exited'), 0, JSON.stringify(reply), '', '', false] : [L.intern('exited'), 1, '', 'no such node', '', false];
+});
+L.set('brain-program', 'synthetic-brain');
+
+function holdSearch(t: TestContext, q: string) {
+  const h: Hold = { q, arrived: Promise.withResolvers(), release: Promise.withResolvers(), stopped: false };
+  hold = h;
+  t.after(() => { h.release.resolve(); hold = null; });
+  return h;
+}
+const candidates = (): string[] => Ed.miniCandidates();
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+async function until(pred: () => unknown, what: string) {
+  for (let i = 0; !pred(); i++) { if (i > 500) throw new Error(`timeout waiting for ${what}`); await sleep(10); }
+}
+// The headless host never reports idle while a CLI picker is open (as before this change), so wait by time.
+const settle = async () => { await ioTurn(); await sleep(200); };
+const press = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k); await sleep(20); };
+async function pick() {
+  void Ed.callInteractively(L.intern('brain-node-find')).catch(() => {});
+  await until(() => E.mini && candidates().length === 3, 'the recent nodes');
+}
+const scratch = () => { if (E.mini) Ed.feedKey('C-g'); const b = Ed.getBufferCreate('*scratch*'); Ed.setWindowBuffer(b); return b; };
+const records = () => E.buffers.filter((b: { name: string }) => b.name.startsWith('*brain: '));
+
+test('a CLI search overtaken by newer typing is stopped and never shown', async t => {
+  scratch();
+  const h = holdSearch(t, 'wat');
+  await pick();
+  await press([...'wat']);
+  await h.arrived.promise;
+  await press([...'er']);
+  await sleep(200);
+  const shown = candidates();
+  assert.ok(shown.includes('Watering schedule'), 'the answer for "water"');
+  assert.equal(h.stopped, true, 'the older brain process is stopped');
+  h.release.resolve(); await settle();
+  assert.deepEqual(candidates(), shown, 'the older answer is not shown');
+  assert.ok(!candidates().includes('Stale answer'));
+  await press(['C-g']);
+});
+
+test('a CLI lookup after RET that answers after C-g opens nothing', async t => {
+  const origin = scratch(), before = records().length;
+  const h = holdSearch(t, 'plants');
+  await pick();
+  for (const k of [...'plants', 'RET']) Ed.feedKey(k);
+  await h.arrived.promise;
+  Ed.feedKey('C-g');
+  await ioTurn();
+  assert.equal(h.stopped, true, 'C-g stops the brain process');
+  h.release.resolve(); await settle();
+  assert.equal(E.current, origin); assert.equal(E.mini, null);
+  assert.equal(records().length, before, 'no record is opened');
+});
+
+test('a card closed during a CLI lookup leaves the other card alone, and the next lookup opens its node', async t => {
+  const origin = scratch(), before = records().length;
+  const card = (b: unknown) => Ed.makeFrame(null, { buffer: b, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const other = Ed.getBufferCreate('*other card*'), closing = card(origin), open = card(other);
+  t.after(() => { for (const f of [closing, open]) if (E.frames.includes(f)) f.destroy(); });
+  Ed.selectFrame(closing);
+  const h = holdSearch(t, 'plants');
+  await pick();
+  for (const k of [...'plants', 'RET']) Ed.feedKey(k);
+  await h.arrived.promise;
+  closing.destroy();
+  h.release.resolve(); await settle();
+  assert.deepEqual(E.frames, [open]); assert.equal(open.sel.buffer, other, 'the open card keeps its buffer');
+  assert.equal(records().length, before, 'no record is opened');
+  Ed.selectFrame(open);
+  await pick();
+  await press([...'plants']);
+  await until(() => candidates().length === 1, 'the answer for "plants"');
+  await press(['RET']);
+  await until(() => E.current.name === '*brain: Water the plants*', 'the record in the open card');
+  assert.equal(open.sel.buffer, E.current);
+});

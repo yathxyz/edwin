@@ -12,6 +12,14 @@
   followed in a narrowed note or Markdown fence. Following an indexed
   ID prefers current, unsaved text, even if it changed during the lookup.
 
+- Brain node commands (`brain-node-find`, `brain-node-insert`,
+  `brain-backlinks`, `brain-follow`) are now Scheme. A Brain answer that
+  arrives after newer typing, after `C-g` or after its frame closed is
+  dropped: it neither changes the candidates nor opens anything, and the
+  Brain CLI process behind it is stopped. Opening a note whose projection
+  file was removed after Brain named it no longer makes an empty file; it
+  says the file is not there.
+
 ## 0.13.2
 
 - Edwind's `list-threads` now opens a private, paged report. Use `[` and

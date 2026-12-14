@@ -337,11 +337,13 @@ const sleep = (ms: number) => new Promise(r => watchdogTimer(r, ms));
 async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = performance.now(); while (!pred()) { if (performance.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
 /* A WebSocket-like object over the unix socket, as frame.test.mts has it. */
 let holdMessage: ((msg: Msg) => Promise<void> | undefined) | undefined;
+/* Sees each message the editor sends to edwind before edwind does. */
+let beforeSend: ((msg: Msg) => void) | undefined;
 function transport(sockPath: string) {
   return () => {
     const s = net.connect(sockPath); s.setEncoding('utf8');
     const ws: { onopen: (() => void) | null; onmessage: ((e: { data: string }) => void) | null; onclose: (() => void) | null; onerror: ((e: Error) => void) | null; send(str: string): void; close(): void } =
-      { onopen: null, onmessage: null, onclose: null, onerror: null, send: str => { s.write(str + '\n'); }, close: () => s.destroy() };
+      { onopen: null, onmessage: null, onclose: null, onerror: null, send: str => { beforeSend?.(JSON.parse(str)); s.write(str + '\n'); }, close: () => s.destroy() };
     let buf = '';
     s.on('connect', () => ws.onopen && ws.onopen());
     s.on('data', d => {
@@ -668,9 +670,9 @@ test('brain-node-insert writes Markdown links and uses a visual selection as the
 test('Markdown Brain links open graph nodes and source files', async () => {
   const b = await visit('page.md');
   b.pt = b.text.length;
-  await L.call('brain-node-insert', [ALPHA.id]);
+  await Ed.callWithEditorIO(L.intern('brain-node-insert'), [ALPHA.id]);
   Ed.insertText(b, '\n');
-  await L.call('brain-node-insert', [TASK.id]);
+  await Ed.callWithEditorIO(L.intern('brain-node-insert'), [TASK.id]);
   assert.equal(b.text, `# Page\n\n[Alpha note](brain:${ALPHA.id})\n[Ship the thing](brain:${TASK.id})`);
   b.pt = b.text.indexOf('[Ship') + 2;
   await Ed.callInteractively(L.intern('wiki-follow'));
@@ -1047,6 +1049,87 @@ test('a note whose file is gone is not made again, empty: opening it says the fi
     assert.ok(!fs.existsSync(path.join(dir.dirs.notes, where)));
   }
   assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), 'nor its directory');
+});
+
+test('a projection removed after Brain named it is not made again when it is opened', async t => {
+  const b = await visit('host.md'), buffers = E.buffers.length;
+  note('vanished.md', '# Vanished\n');
+  t.after(() => { beforeSend = undefined; fs.rmSync(path.join(dir.dirs.notes, 'vanished.md'), { force: true }); });
+  // The file goes after the lookup, as the editor asks edwind for it.
+  beforeSend = msg => { if (msg.t === 'open' && String(msg.buf).endsWith('vanished.md')) fs.rmSync(path.join(dir.dirs.notes, 'vanished.md'), { force: true }); };
+  await assert.rejects(async () => L.call('brain-node-find', [VANISHED.id]), /brain has the note "Vanished" in vanished\.md, and that file is not there/);
+  assert.equal(cur(), b); assert.equal(E.buffers.length, buffers, 'no buffer is made');
+  assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'vanished.md')), 'the file is not made again');
+});
+
+/* Hold brain's reply to the first titles question for Q until it is released. */
+function holdTitles(t: TestContext, q: string) {
+  const arrived = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), call = sync.call;
+  let first = true;
+  t.mock.method(sync, 'call', async (opts: Msg) => {
+    const reply = await call.call(sync, opts);
+    if (first && opts.cmd === 'brain-titles' && opts.args[0].q === q) { first = false; arrived.resolve(); await release.promise; }
+    return reply;
+  });
+  t.after(() => release.resolve());
+  return { arrived: arrived.promise, release: () => release.resolve() };
+}
+const settle = async () => { await ioTurn(); await Ed.whenIdle(); await sleep(150); await Ed.whenIdle(); };
+
+test('a node picker reply overtaken by a newer question is not shown and does not move the highlight', async t => {
+  await visit('host.md');
+  // Brain's answer for "meetin" also has "Meeting minutes".
+  const held = holdTitles(t, 'meetin');
+  await ask('SPC n r f');
+  await type('meetin');
+  await held.arrived;
+  await type('g');
+  await until(() => candidates().length === 2 && candidates().every(c => c.startsWith('Meeting (')), 'the answer for the newer input');
+  const shown = candidates();
+  await keys('C-n');
+  held.release(); await settle();
+  assert.deepEqual(candidates(), shown, 'the older answer is not shown');
+  assert.equal(E.mini.index, 1, 'the highlight stays where it was moved');
+  await keys('C-g');
+});
+
+test('a title lookup after RET that answers after C-g opens nothing', async t => {
+  const origin = await visit('host.md'), buffers = E.buffers.length;
+  const held = holdTitles(t, 'beta');
+  await ask('SPC n r f');
+  for (const k of ['b', 'e', 't', 'a', 'RET']) Ed.feedKey(k);
+  await held.arrived;
+  Ed.feedKey('C-g');
+  await ioTurn();
+  held.release(); await settle();
+  assert.equal(cur(), origin); assert.equal(E.sel.buffer, origin); assert.equal(E.mini, null);
+  assert.equal(E.buffers.length, buffers, 'no buffer is made or shown');
+});
+
+test('closing one of two Workbench cards during a Brain lookup shows nothing in the other card', async t => {
+  const origin = await visit('host.md'), buffers = E.buffers.length;
+  const card = (b: EdBuffer) => Ed.makeFrame(null, { buffer: b, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const other = Ed.getBufferCreate('*other card*'), closing = card(origin), open = card(other);
+  t.after(() => { for (const f of [closing, open]) if (E.frames.includes(f)) f.destroy(); L.call('kill-buffer', [other]); });
+  Ed.selectFrame(closing);
+  // While the picker asks for what is typed, and then while RET looks the input up.
+  const typing = holdTitles(t, 'bet');
+  await ask('SPC n r f');
+  await type('bet');
+  await typing.arrived;
+  closing.destroy();
+  typing.release(); await settle();
+  assert.deepEqual(E.frames, [open]); assert.equal(open.sel.buffer, other); assert.equal(E.buffers.length, buffers + 1);
+  const lookup = holdTitles(t, 'beta'), again = card(origin);
+  t.after(() => { if (E.frames.includes(again)) again.destroy(); });
+  Ed.selectFrame(again);
+  await ask('SPC n r f');
+  for (const k of ['b', 'e', 't', 'a', 'RET']) Ed.feedKey(k);
+  await lookup.arrived;
+  again.destroy();
+  lookup.release(); await settle();
+  assert.deepEqual(E.frames, [open]); assert.equal(open.sel.buffer, other, 'the open card keeps its buffer');
+  assert.equal(E.buffers.length, buffers + 1, 'no note is opened');
 });
 
 /* Use different days in each case so no surviving editor buffer can supply another case's draft.
@@ -2134,7 +2217,7 @@ test('journal related node prompt does not search before RET and cancellation se
 });
 test('journal related new link creates a hidden held note, never a projected filename', async t => {
   const b = await selectionJournal(t, '2027-01-05'), files = fs.readdirSync(dir.dirs.notes), start = written.length;
-  await L.call('brain-node-insert', [false, journalSentence, 1, journalSentence.length + 1, journalSentence]);
+  await Ed.callWithEditorIO(L.intern('brain-node-insert'), [false, journalSentence, 1, journalSentence.length + 1, journalSentence]);
   assert.deepEqual(fs.readdirSync(dir.dirs.notes), files);
   const [created] = written.slice(start);
   assert.equal(created?.path, '/v1/nodes'); assert.deepEqual(tagList(created.body.tags), ['diary', 'prv']);
@@ -2216,7 +2299,7 @@ for (const [command, day] of [['brain-task-add', '2027-01-12'], ['brain-node-ins
 test('journal related compact note receipt is verified using the notes writer', async t => {
   const b = await selectionJournal(t, '2027-01-14'), start = asked.length;
   compactCopyReceipt = true;
-  try { await L.call('brain-node-insert', [false, 'Compact receipt', 1, journalSentence.length + 1, journalSentence]); }
+  try { await Ed.callWithEditorIO(L.intern('brain-node-insert'), [false, 'Compact receipt', 1, journalSentence.length + 1, journalSentence]); }
   finally { compactCopyReceipt = false; }
   const node = NODES.at(-1)!;
   assert.ok(b.text.includes(`(brain:${node.id})`)); assert.deepEqual(tagList(node.tags), ['diary', 'prv']);

@@ -270,7 +270,7 @@ function noteRefAt(b: EdBuffer) {
 /* Only Brain knows the notes by title. With no desktop runner or daemon there is nothing to ask. */
 async function noteTitled(title: string) { return hasBrain() ? (await titled(title, 'note'))?.id ?? null : null; }
 
-/* ---------- reading a node in the minibuffer ---------- */
+/* ---------- Brain sessions for Scheme ---------- */
 /* A title on one line: a line break or a control character would break a candidate or a heading, and one that
    turns the direction of text would draw a line as another. */
 const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
@@ -279,79 +279,102 @@ const tagText = (x: unknown) => { const ts = tagsOf(x); return ts.length ? `:${t
 /* Keep labels on one line, with brackets replaced so they cannot terminate a Markdown link. */
 const linkText = (s: string) => oneLine(s).replace(/\[/g, '(').replace(/\]/g, ')');
 const brainLink = (s: string, ref: string) => `[${linkText(s) || ref}](brain:${ref})`;
-/* The candidates for ROWS, in brain's order. A row goes by the alias that matched, else by its title, so the
-   minibuffer's own filter keeps what brain matched. Each label names one row: where two rows share one they
-   take their kind, and where that is shared too, the end of their id. */
-function labelRows(rows: BrainRow[]) {
-  const count = (ls: string[]) => { const n = new Map<string, number>(); for (const l of ls) n.set(l, (n.get(l) || 0) + 1); return n; };
-  const base = rows.map(r => oneLine(r.alias || r.title)), shared = count(base);
-  const kinded = base.map((l, i) => (shared.get(l)! > 1 ? `${l} (${rows[i].kind})` : l)), still = count(kinded);
-  const labels: string[] = [], by = new Map<string, BrainRow>();
-  kinded.forEach((l, i) => {
-    const label = still.get(l)! > 1 ? `${base[i]} (${rows[i].kind} ${rows[i].id.replace(/[^0-9a-f]/gi, '').slice(-8)})` : l;
-    if (!by.has(label)) { by.set(label, rows[i]); labels.push(label); }
-  });
-  return { labels, by };
+/* An opaque session for Scheme: its frame, the route generation when it was attached, the serial of its
+   last query and the stops of its pending reads. Nothing Scheme passes selects a route or a credential. */
+interface BrainSession { frame: object; generation: number; serial: number; stops: Set<() => void>; detached: boolean; __print(): string }
+const sessions = new WeakSet<object>();
+let routeKey = '', routeGeneration = 0;
+function generation() {
+  const key = `${useCli()} ${attached()} ${JSON.stringify(L.get('brain-program'))}`;
+  if (key !== routeKey) { routeKey = key; routeGeneration++; }
+  return routeGeneration;
 }
-/* The kind, then where a note is (and its title, when the candidate is an alias) or the tags of anything else. */
-const annotation = (r: BrainRow | undefined) => (!r ? '' : r.kind.padEnd(10) + ' ' + (r.kind === 'note' ? (r.path || '') + (r.alias ? `  → ${oneLine(r.title)}` : '') : tagText(r.tags)));
-/* Typing pauses this long before brain is asked again. */
-const DEBOUNCE_MS = 120;
-/* Fuzzy-rank recent names and any extra names Brain finds. When RET beats the reply, an
-   exact remote title takes precedence over the automatically highlighted fuzzy choice. */
-async function readNode(prompt: string, initial: string): Promise<[ref: string | false, title: string]> {
-  const seed = await titles(initial);
-  let shown = labelRows(seed), answered = initial, typed = initial, timer = 0;
-  let generation = 0, cancel: (() => void) | undefined;
-  const supersede = () => { generation++; cancel?.(); cancel = undefined; clearTimeout(timer); };
-  /* Whether the candidates are for the input: brain's answer for it, or the input is one of them, completed. */
-  const current = () => typed === answered || shown.by.has(typed);
-  const onChange = (text: string) => {
-    const m = E.mini;
-    typed = text; supersede();
-    if (!m || current()) return;
-    const mine = generation;
-    timer = setTimeout(() => {
-      titles(text, undefined, stop => { if (generation === mine) cancel = stop; else stop(); }).then(rows => {
-        if (generation !== mine || E.mini !== m || E.minibuf.text !== text) return;
-        cancel = undefined;
-        /* A candidate the highlight was moved to stays highlighted where the new answer has it. */
-        const c = m.cache, held = c && m.index > 0 && m.index < c.length ? c[m.index] : null;
-        const ids = new Set(rows.map(r => r.id));
-        shown = labelRows([...rows, ...seed.filter(r => !ids.has(r.id))]); answered = text;
-        /* The minibuffer caches the candidates by input: these are new ones for the same input. */
-        m.cache = null; m.scroll = 0;
-        if (m.index > 0 && held !== null) m.index = Math.max(0, Ed.miniCandidates().indexOf(held));
-        Ed.scheduleRender();
-      }, e => {
-        if (generation !== mine || E.mini !== m) return;
-        cancel = undefined; E.miniFlash = ` [${Ed.errorText(e)}]`; Ed.scheduleRender();
-      });
-    }, DEBOUNCE_MS);
-  };
-  let text: string, moved = false;
-  try {
-    text = await Ed.readMini(prompt, initial, () => shown.labels, {
-      kind: 'brain-node', keepOrder: true, query: t => t.toLowerCase(), annotate: l => annotation(shown.by.get(l)),
-      onChange, onSelect: c => { moved = c !== null && (E.mini?.index ?? 0) > 0; },
+const sessionOf = (x: SchemeValue) => (sessions.has(x as object) ? x as unknown as BrainSession : signal('wrong-type-argument', 'Expected a Brain session', x));
+const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
+const sessionLive = (s: BrainSession) => !s.detached && frameLive(s.frame) && s.generation === generation();
+function detach(s: BrainSession) { s.detached = true; for (const stop of [...s.stops]) stop(); }
+const ended = () => new L.SchemeError('thread-cancelled', 'The Brain session has ended', []);
+const answer = (r: BrainReply) => {
+  if (r.error) throw new L.SchemeError(r.error.condition === 'brain-refused' ? 'brain-refused' : 'user-error', r.error.report, []);
+  return r.value;
+};
+const validRef = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 300 && !/[\x00-\x1f\x7f]/.test(x);
+const rowData = (r: BrainRow): SchemeValue => [r.id, r.kind, r.title, r.alias || false, r.path || false, L.listOf(tagsOf(r.tags))];
+const nodeData = (n: BrainNode): SchemeValue => [n.id, n.kind, n.title, n.links.slice(0, 1000).map(l => [l.rel, l.id, String(l.kind), l.title])];
+L.D('brain-attach', '[FRAME]', 'A Brain session for FRAME, the current frame by default, or the symbol unavailable.', ([f]: SchemeValue[]) => {
+  const frame = L.absent(f) ? E.frame ?? E.implicit : f as object;
+  if (!frame || !frameLive(frame)) return signal('wrong-type-argument', 'Expected a live frame', f);
+  if (!hasBrain()) return intern('unavailable');
+  const s: BrainSession = { frame, generation: generation(), serial: 0, stops: new Set(), detached: false, __print: () => '#<brain-session>' };
+  sessions.add(s);
+  return s as unknown as SchemeValue;
+});
+L.D('brain-detach', 'SESSION', 'End SESSION and cancel its pending reads. Detaching twice does nothing.', ([s]: SchemeValue[]) => { detach(sessionOf(s)); return false; });
+L.D('brain-session-state', 'SESSION', 'The route generation and last request serial of SESSION as #(GENERATION SERIAL), or #f once it has ended.',
+  ([x]: SchemeValue[]) => { const s = sessionOf(x); return sessionLive(s) ? [s.generation, s.serial] : false; });
+L.D('brain-query', 'SESSION QUERY', 'A future of #(GENERATION SERIAL RECORDS) for QUERY: #(titles TEXT KIND-or-#f LIMIT) gives rows #(ID KIND TITLE ALIAS PATH TAGS), #(node REF) one #(ID KIND TITLE LINKS) with links #(REL ID KIND TITLE).',
+  ([x, q]: SchemeValue[]) => {
+    const s = sessionOf(x);
+    if (!sessionLive(s)) throw ended();
+    const parts = Array.isArray(q) ? q : [], [what, a, kind, limit] = parts;
+    let run: (onCancel: (cancel: () => void) => void) => Promise<SchemeValue>;
+    if (what === intern('titles') && parts.length === 4 && typeof a === 'string' && a.length <= 4096 &&
+        (kind === false || typeof kind === 'string' && /^[a-z][a-z-]{0,39}$/.test(kind)) && Number.isInteger(limit) && limit >= 1 && limit <= 200)
+      run = async onCancel => titleRows(answer(await request('brain-titles', [kind ? { q: a, kind, limit } : { q: a, limit }], onCancel))).map(rowData);
+    else if (what === intern('node') && parts.length === 2 && validRef(a))
+      run = async onCancel => [nodeData(await node(a, async (cmd, ref) => answer(await request(cmd, [ref], onCancel))))];
+    else return signal('wrong-type-argument', 'Expected #(titles TEXT KIND LIMIT) or #(node REF)', q);
+    const serial = ++s.serial, gen = s.generation;
+    let done = false, stopCli: (() => void) | undefined, fail!: (e: unknown) => void;
+    const finish = () => { done = true; s.stops.delete(stop); };
+    const stop = () => { if (done) return; finish(); stopCli?.(); fail(ended()); };
+    const pending = new Promise<SchemeValue>((resolve, reject) => {
+      fail = reject;
+      run(cancel => { if (done) cancel(); else stopCli = cancel; }).then(
+        records => { if (done) return; finish(); if (sessionLive(s)) resolve([gen, serial, records]); else reject(ended()); },
+        e => { if (!done) { finish(); reject(e); } });
     });
-  }
-  finally { supersede(); }
-  const selected = shown.by.get(text);
-  if (selected && moved) return [selected.id, selected.title];
-  const input = typed.trim();
-  if (/^task:(?:\d{8}-\d{6}|\d+)$/.test(input)) return [input, input];
-  const timely = current(), name = timely ? text.trim() : input;
-  let row: BrainRow | null;
-  if (timely) row = selected || (name ? await titled(name) : null);
-  else {
-    let rows: BrainRow[] = [];
-    try { if (name) rows = await titles(name); }
-    catch (e) { if (!selected) throw e; }
-    row = named(rows, name) || selected || rows[0] || null;
-  }
-  return row ? [row.id, row.title] : [false, name];
-}
+    s.stops.add(stop);
+    return EdPool.futureFromPromise(pending, stop);
+  });
+/* Call CALLBACK with editor I/O after MS milliseconds of rest; return the thunk that cancels it. */
+L.D('%brain-debounce', 'MS CALLBACK', 'Schedule CALLBACK with background editor I/O after MS milliseconds; return its cancelling thunk (internal).', ([ms, callback]: SchemeValue[]) => {
+  const timer = setTimeout(() => { void Ed.callWithEditorIO(callback, [], 'background').catch(e => Ed.message(Ed.errorText(e))); }, L.S.num(ms));
+  return () => { clearTimeout(timer); return false; };
+});
+/* The node picker's minibuffer. Scheme owns the rows, labels, questions and which reply is current; PUBLISH
+   installs labels only while this reader is live in its frame, and a moved highlight stays on its node's ID.
+   Returns #(TEXT ROW MOVED?), with ROW #f for text that names no shown row. */
+Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANGE ANNOTATE EXIT', 'Read a Brain node in the minibuffer, starting with LABELS for ROWS (internal).', async ([prompt, initial, ls, rows, change, annotate, exit]) => {
+  const owner = E.frame, shown = new Map<string, SchemeValue>();
+  let labels: string[] = [], moved = false;
+  const mini = () => (E.frame === owner && E.mini?.opts === opts && !E.mini.done ? E.mini : null);
+  const idOf = (label: string | null) => label !== null && (shown.get(label) as SchemeValue[] | undefined)?.[0];
+  const install = (ls: SchemeValue, rows: SchemeValue) => {
+    if (!Array.isArray(ls) || !Array.isArray(rows) || ls.length !== rows.length || !ls.every(l => typeof l === 'string'))
+      return signal('wrong-type-argument', 'Expected labels and their rows');
+    labels = ls as string[]; shown.clear(); labels.forEach((l, i) => shown.set(l, rows[i]));
+  };
+  const publish = ([ls, rows]: SchemeValue[]) => {
+    const m = mini();
+    if (!m) return false;
+    const c = m.cache, held = c && m.index > 0 && m.index < c.length ? idOf(c[m.index]) : false;
+    install(ls, rows);
+    m.cache = null; m.scroll = 0;
+    if (held) m.index = Math.max(0, Ed.miniCandidates().findIndex(l => idOf(l) === held));
+    Ed.scheduleRender();
+    return false;
+  };
+  install(ls, rows);
+  const flash = ([text]: SchemeValue[]) => { if (mini()) { E.miniFlash = ` [${L.S.str(text)}]`; Ed.scheduleRender(); } return false; };
+  const opts: EdMiniOpts = { kind: 'brain-node', keepOrder: true, query: t => t.toLowerCase(),
+    annotate: l => L.S.str(L.apply(annotate, [shown.get(l) ?? false])),
+    onChange: text => { L.apply(change, [text, publish, flash]); },
+    onSelect: c => { moved = c !== null && (E.mini?.index ?? 0) > 0; },
+    onExit: () => { L.apply(exit, []); } };
+  const text = await Ed.readMini(L.S.str(prompt), L.S.str(initial), () => labels, opts);
+  return [text, shown.get(text) ?? false, moved];
+});
 
 /* ---------- a node as a buffer ---------- */
 /* TEXT in the read-only brain buffer B, which shows WHAT. */
@@ -362,14 +385,13 @@ function show(b: EdBuffer, text: string, what: unknown) {
   b.brain = what;
 }
 /* A section per relation in Brain's order, with one Markdown list item per linked node. */
-function linkLines(links: BrainLink[], first?: { rel: string; as: string }) {
+function linkLines(links: BrainLink[]) {
   const by = new Map<string, BrainLink[]>();
-  if (first) by.set(first.rel, []);
   for (const l of links) { if (!by.has(l.rel)) by.set(l.rel, []); by.get(l.rel)!.push(l); }
   const out: string[] = [];
   for (const [rel, ls] of by) {
     if (out.length) out.push('');
-    out.push(`## ${first && rel === first.rel ? first.as : oneLine(rel).replace(/_/g, ' ')} (${ls.length})`);
+    out.push(`## ${oneLine(rel).replace(/_/g, ' ')} (${ls.length})`);
     for (const l of ls) out.push(`- ${brainLink(l.title, l.id)} · ${oneLine(String(l.kind))}`);
   }
   return out;
@@ -756,14 +778,20 @@ function projectedSource(n: BrainNode): string | null {
   return typeof src === 'string' && src ? src : null;
 }
 
-async function visitProjection(n: BrainNode, src: string, display: boolean, active?: () => boolean): Promise<EdBuffer | false> {
-  /* A visit would recreate a missing projection. Check on the same host that will visit the file. */
-  const at = attached() ? await legacyReply('fs-stat', { path: src }) : null;
+/* Never create a missing projection, even one removed after Brain named it: visit only an existing file,
+   and leave showing it to a command that is still current. */
+async function visitProjection(n: BrainNode, src: string, active?: () => boolean): Promise<EdBuffer | false> {
+  const visit = attached() ? Ed.sync.visit(Ed.servedName(src), false, false, { existingOnly: true })
+    : Ed.openLocalFile(src, false, undefined, false, undefined, false, { existingOnly: true });
+  const b = await Promise.resolve(visit).catch(e => { if (L.isQuit(e)) throw e; return null; });
   if (active && !active()) return false;
-  const exists = at ? isObj(at.value) && !!at.value.entry : Ed.host.files ? Ed.host.files.exists(src) : Ed.Store.get(src) !== null;
-  if (!exists) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at?.error ? ` (${at.error.report})` : ''}`);
-  const b = await Notes.visitNote(src, display);
-  return b instanceof Ed.Buffer ? b : false;
+  return b instanceof Ed.Buffer ? b : signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there`);
+}
+function showProjection(b: EdBuffer, n: BrainNode) {
+  Ed.setWindowBuffer(b);
+  const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
+  Notes.gotoId(b, noteId(n));
+  return b;
 }
 
 async function prepareNode(n: BrainNode, legacy: boolean): Promise<() => EdBuffer> {
@@ -803,9 +831,8 @@ async function open(ref: string, active?: () => boolean): Promise<EdBuffer | fal
     const display = await prepareNode(n, legacy);
     return active && !active() ? false : display();
   }
-  const b = await visitProjection(n, src, true, active);
-  if (b) Notes.gotoId(b, noteId(n));
-  return b;
+  const b = await visitProjection(n, src, active);
+  return b && showProjection(b, n);
 }
 
 /* ---------- the commands ---------- */
@@ -871,96 +898,40 @@ L.D('%brain-note-save-and-quit', '', 'Save the held note before closing it (inte
   if (b === cur()) return L.call('evil-quit', [false]);
   return false;
 });
-CMD('brain-node-find', () => readNode('Node: ', ''),
-  'REF &optional TITLE', 'Open the node REF in Brain: a projected note as its file, a held note as editable Markdown, anything else as a record. With REF #f, capture and visit a Markdown note titled TITLE.',
-  async ([ref, title]: SchemeValue[]) => {
-    const r = refOf(ref);
-    if (r) { await open(r); return false; }
-    const frame = E.frame ?? E.implicit, nd = await Notes.createNote(titleOf(title));
-    return Ed.withCommandFrame(frame, () => {
-      Ed.setWindowBuffer(nd.buffer); nd.buffer.pt = Math.min(nd.cursor, nd.buffer.rope.length);
-      if (nd.buffer.file) H.visited?.(nd.buffer, nd.buffer.file, false, true);
-      Ed.message(`New note ${nd.file}`); return false;
-    });
+/* What Scheme's node commands ask of the host: opening, the note at point, and the journal's own route. */
+async function openOrCapture([ref, title]: SchemeValue[]): Promise<SchemeValue> {
+  const r = refOf(ref);
+  if (r) return open(r, brainTarget().active);
+  const frame = E.frame ?? E.implicit, nd = await Notes.createNote(titleOf(title));
+  return Ed.withCommandFrame(frame, () => {
+    Ed.setWindowBuffer(nd.buffer); nd.buffer.pt = Math.min(nd.cursor, nd.buffer.rope.length);
+    if (nd.buffer.file) H.visited?.(nd.buffer, nd.buffer.file, false, true);
+    Ed.message(`New note ${nd.file}`); return nd.buffer;
   });
-CMD('brain-node-insert', async () => {
-  const b = cur(); let sel = null;
-  if (b.readOnly) signal('buffer-read-only', b);
-  if (EC.stateOf(b) === 'visual' && b.mark !== null) { const [s, e] = EC.visualRange(b, true); sel = { s, e, text: b.rope.slice(s, e) }; }
-  const j = Notes.journalSource(b);
-  const [ref, title] = j ? await readJournalLink(j) : await readNode('Node: ', sel ? sel.text : '');
-  return [ref, title, sel ? sel.s + 1 : false, sel ? sel.e + 1 : false, sel ? sel.text : false];
-}, 'REF &optional TITLE BEG END DESCRIPTION', 'Insert a Markdown link to REF. With REF #f, create a Markdown note titled TITLE, or a held Brain note inheriting the journal’s hiding tags when linking from a journal. With BEG and END, replace that range and use DESCRIPTION as the label.',
-  async ([ref, title, s, e, desc]: SchemeValue[]) => {
-    const b = cur(), r = refOf(ref), j = Notes.journalSource(b);
-    /* Before a note is made for a link that cannot be written. */
-    if (b.readOnly) signal('buffer-read-only', b);
-    let target: string, name: string;
-    if (r) {
-      const n = j ? await node(r, () => journalClient(j.route).call('brain-node', r)) : await node(r);
-      target = n.id; name = n.title;
-    } else {
-      name = titleOf(title);
-      target = j ? await copyFromJournal(j, 'note', { title: name, body: typeof desc === 'string' ? desc : '' }) :
-        localNoteRef((await Notes.createNote(name)).id);
-    }
-    const text = brainLink(typeof desc === 'string' && desc ? desc : name, target);
-    if (typeof s === 'number') { Ed.replaceText(b, s - 1, (e as number) - 1, text); b.pt = s - 1 + text.length; } else Ed.insertText(b, text);
-    return false;
-  });
-
-/* The backlinks: what brain says of the note at point, in a side window on the right. */
-const BACKLINKS = '*brain-backlinks*';
-/* The note reference the window was last asked to show, a pending timer and a request generation. */
-let wanted: string | null = null, pending = 0, asked = 0;
-/* A note brain does not know, and a brain that cannot be asked, are said in the buffer: point moving through
-   such a note must not raise an error at every step. */
-const backlinksText = (ref: string, r: BrainReply) =>
-  (r.error ? [`# ${oneLine(ref)}`, '', r.error.report] : [`# ${oneLine(String((r.value as BrainNode).title))}`, '', ...linkLines(linksOf(r.value as BrainNode), { rel: 'linked from', as: 'Backlinks' })]).join('\n') + '\n';
-const noteReply = async (ref: string): Promise<BrainReply> => {
-  const r = await reply('brain-node', ref);
-  return r.error || isObj(r.value) ? r : { error: { condition: 'brain-unavailable', report: 'Brain did not return a node' } };
+}
+const openProc = L.D<SchemeProcedure>('%brain-open', 'REF TITLE', 'Open the node REF: a projected note as its file, a held note as editable Markdown, anything else as a record. With REF #f, capture and visit a Markdown note titled TITLE (internal).', openOrCapture);
+openProc.gen = function* (args) {
+  if (!L.S.canSuspendHere()) return openOrCapture(args) as unknown as SchemeValue; // tail result awaited by the command loop
+  return (yield new L.S.Block(openOrCapture(args), 'the Brain node')) as SchemeValue;
 };
-CMD('brain-backlinks', '', '', 'Show what links to the note at point, as brain has it, in a side window that follows point, or hide that window: RET there opens a link, q closes it (SPC n r b, C-c n l).', async () => {
-  const rb0 = Ed.getBuffer(BACKLINKS), w0 = rb0 && Ed.windowFor(rb0);
-  if (w0) {
-    clearTimeout(pending); ++asked;
-    if (Ed.windowList().length > 1) Ed.deleteWindow(w0); else L.call('quit-window', []);
-    return false;
-  }
-  const id = noteRefAt(cur());
-  if (!id) signal('user-error', 'No identified Markdown note at point');
-  clearTimeout(pending); const mine = ++asked;
-  const r = await noteReply(id!);
-  if (r.error && r.error.condition !== 'brain-refused') signal('user-error', r.error.report);
-  if (mine !== asked) return false;
-  const rb = Ed.getBufferCreate(BACKLINKS);
-  show(rb, backlinksText(id!, r), { id }); rb.pt = 0; wanted = id;
-  const sel = E.sel, nw = Ed.splitWindow(sel, 'right'); nw.popup = true;
-  Ed.setWindowBuffer(rb, nw); Ed.selectWindow(sel!);
-  return false;
+Ed.blockingEditorPrimitive('%brain-journal-read-link', '', 'In a journal draft, read a title for a link through the journal route as #(REF TITLE); elsewhere #f (internal).', async () => {
+  const j = Notes.journalSource(cur());
+  return j ? readJournalLink(j) : false;
 });
-/* The window follows point into another note: asked once point rests, and an answer overtaken is dropped. */
-const FOLLOW_MS = 200;
-const prevPost = H.postCommand;
-H.postCommand = (def, b, failed) => {
-  if (prevPost) prevPost(def, b, failed);
-  if (E.depth > 0 || E.mini) return;
-  const rb = Ed.getBuffer(BACKLINKS), at = E.win;
-  if (!rb || !at || at === rb || !Ed.windowFor(rb)) return;
-  const id = noteRefAt(at);
-  if (!id || id === wanted) return;
-  wanted = id;
-  clearTimeout(pending);
-  const mine = ++asked;
-  pending = setTimeout(() => {
-    if (!Ed.windowFor(rb)) return;
-    noteReply(id).then(r => {
-      if (mine !== asked || !Ed.windowFor(rb)) return;
-      show(rb, backlinksText(id, r), { id }); Ed.scheduleRender();
-    });
-  }, FOLLOW_MS);
-};
+Ed.blockingEditorPrimitive('%brain-journal-link-target', 'REF TITLE DESCRIPTION', 'In a journal draft, the #(ID TITLE) a link names, a new held note for TITLE when REF is #f; elsewhere #f (internal).',
+  async ([ref, title, desc]) => {
+    const j = Notes.journalSource(cur()), r = refOf(ref);
+    if (!j) return false;
+    if (r) { const n = await node(r, () => journalClient(j.route).call('brain-node', r)); return [n.id, n.title]; }
+    const name = titleOf(title);
+    return [await copyFromJournal(j, 'note', { title: name, body: typeof desc === 'string' ? desc : '' }), name];
+  });
+L.D('%brain-note-ref', '', 'The Brain reference of the note at point, or #f (internal).', () => noteRefAt(cur()) ?? false);
+L.D('%brain-show', 'BUFFER TEXT', 'Show TEXT in BUFFER, read-only in brain-mode (internal).', ([b, text]: SchemeValue[]) => { show(Ed.toBuffer(b), L.S.str(text), null); return false; });
+L.D('%brain-side-window', 'BUFFER', 'Show BUFFER in a new window on the right that q closes, keeping the selection (internal).', ([b]: SchemeValue[]) => {
+  const sel = E.sel!, w = Ed.splitWindow(sel, 'right'); w.popup = true;
+  Ed.setWindowBuffer(Ed.toBuffer(b), w); Ed.selectWindow(sel); return false;
+});
 function linkOnLine(b: EdBuffer) {
   const at = Markdown.linkAt(b, b.pt);
   if (at) return at;
@@ -971,12 +942,7 @@ function linkOnLine(b: EdBuffer) {
   }
   return null;
 }
-CMD('brain-follow', '', '', 'Open the link at point, or the first link of the line (RET in a brain buffer). From the backlinks window it opens in the window beside it.', async () => {
-  const b = cur(), lk = linkOnLine(b);
-  if (!lk) signal('user-error', 'No link on this line');
-  if (b.name === BACKLINKS) { const ws = Ed.windowList().filter(w => w.buffer !== b), w = ws.find(x => !x.popup) || ws[0]; if (w) Ed.selectWindow(w); }
-  await Markdown.openLink(lk!.target); return false;
-});
+L.D('%brain-line-link', '', 'The target of the link at point, or of the first link on the line, or #f (internal).', () => linkOnLine(cur())?.target ?? false);
 
 /* ---------- tasks ---------- */
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
@@ -1684,10 +1650,10 @@ CMD('brain-capture-tags', async () => {
 },
   'TAGS', 'Set the tags of the task being written: TAGS is words with spaces between, "" for none (C-c C-q).',
   ([tags]: SchemeValue[]) => setField('tags', fieldValue('tags', typeof tags === 'string' ? tags : '')));
-for (const n of ['brain-new-note', 'brain-node-find', 'brain-node-insert', 'brain-backlinks', 'brain-follow', 'brain-agenda', 'brain-agenda-redo', 'brain-agenda-quit', 'brain-agenda-open',
+for (const n of ['brain-new-note', 'brain-agenda', 'brain-agenda-redo', 'brain-agenda-quit', 'brain-agenda-open',
   'brain-task-state', 'brain-task-done', 'brain-task-schedule', 'brain-task-due', 'brain-task-priority', 'brain-task-title', 'brain-task-tag', 'brain-task-add',
   'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
-for (const n of ['brain-task-add', 'brain-node-insert']) L.put(intern(n), 'input-at-origin', intern('snapshot'));
+L.put(intern('brain-task-add'), 'input-at-origin', intern('snapshot'));
 
 globalThis.EdBrainPicker = {
   async search(query = '') {
@@ -1726,13 +1692,8 @@ globalThis.EdBrainPicker = {
     const src = projectedSource(n);
     if (!src) return prepareNode(n, legacy);
     // The projected file can finish loading after the command has quit. Only the resumed command displays it.
-    const b = await visitProjection(n, src, false, active);
-    return b && (() => {
-      Ed.setWindowBuffer(b);
-      const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
-      Notes.gotoId(b, noteId(n));
-      return b;
-    });
+    const b = await visitProjection(n, src, active);
+    return b && (() => showProjection(b, n));
   },
   async startAgenda() {
     if (!useCli()) return null;
