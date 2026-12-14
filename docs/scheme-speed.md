@@ -2563,3 +2563,29 @@ showing the expected pixels, not monitor scanout. Times are p50/p95 in ms.
 
 No formerly sub-16 ms step crossed 16 ms. Shared host CPU utilization was
 31.9% at the median (range 6.0–98.1%); no samples excluded.
+
+## Row 13: file journal, capture templates and local Markdown IDs
+
+`5251bf79` → `b0f17905b3`, 64 keystrokes per cell in alternating blocks.
+Headed Chromium 158, Linux/Xvfb, synthetic notes. DOM ends at the expected
+editor update; paint ends at the matching compositor frame, not scanout.
+Journal visits an existing file on edwind 0.13.2. Template acceptance includes
+checked creation and visiting the result on each revision's own edwind;
+saved bytes were verified separately. ID commands operate in a local buffer.
+The template picker takes a single key; there is no incremental refresh.
+
+| Evaluator | Key | DOM p50/p95, main → Scheme (ms) | Paint p50/p95, main → Scheme (ms) |
+|---|---|---:|---:|
+| Direct | Open journal | 4.9/10.1 → 5.0/9.4 | 26.1/61.6 → 29.6/60.5 |
+| Direct | Open template prompt | 2.9/4.1 → 2.9/4.3 | 22.3/32.2 → 21.0/35.3 |
+| Direct | Accept template | 96.0/107.1 → 97.0/111.5 | 110.7/122.1 → 109.1/142.4 |
+| Direct | Get ID | 2.8/4.5 → 2.8/4.4 | 29.1/62.0 → 32.4/63.9 |
+| Direct | Create ID | 3.0/5.2 → 3.2/5.6 | 25.9/58.4 → 30.2/64.2 |
+| Generator | Open journal | 4.5/8.6 → 4.6/10.1 | 33.5/68.5 → 33.3/65.3 |
+| Generator | Open template prompt | 2.6/3.8 → 2.8/4.2 | 20.5/34.0 → 22.7/33.7 |
+| Generator | Accept template | 92.4/206.6 → 97.3/211.0 | 111.7/230.1 → 111.3/227.0 |
+| Generator | Get ID | 2.7/4.7 → 2.7/4.8 | 36.0/61.0 → 35.1/64.1 |
+| Generator | Create ID | 3.0/4.9 → 2.7/5.2 | 29.3/58.7 → 29.5/57.9 |
+
+No formerly sub-16 ms step crossed 16 ms. Direct template acceptance had a
+20.3 ms higher paint p95 despite a 1.6 ms lower median; the tail varied by block.

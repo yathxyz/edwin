@@ -206,7 +206,7 @@
 (define-command (dailies-goto-date input)
   "Open the earliest visible Brain journal entry for a local calendar date, or start an unsaved entry."
   (interactive (list (read-minibuffer-string "Journal date (default today): " #f #f "notes-date")))
-  (%brain-journal-visit input 'day))
+  (%brain-journal-visit (or (notes-parse-date input) (user-error "Not a journal date in the local time zone")) 'day))
 (set-command-cooperative! 'dailies-goto-date)
 
 (define-command (dailies-goto-today)

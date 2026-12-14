@@ -633,15 +633,17 @@ function setextLevel(line: string, under: string | null, setext: RegExp, item: R
 /* The level of a title line (not a Setext underline), outside fenced code.
    Callers skip front matter using the metadata boundary appropriate to the lookup. */
 function headingOnLine(b: MdFenceBuffer, ls: number, le: number, line: string) {
+  const q = b.restriction;
+  if (q && (ls < q.s || le > q.e)) return 0;
   const atx = /^ {0,3}(#{1,6})[ \t]+/.exec(line);
   const next = le + 1, r = b.rope;
-  const level = atx ? atx[1].length : next < r.length
+  const level = atx ? atx[1].length : next < r.length && (!q || next < q.e && eol(r, next) <= q.e)
     ? setextLevel(line, r.slice(next, eol(r, next)), rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), fenceRegexp(b)) : 0;
   return level && !inFence(b, ls) ? level : 0;
 }
 function headingIdPosition(b: MdFenceBuffer, start: number, id: string) {
-  const r = b.rope;
-  for (let at = r.indexOf(id, start); at >= 0;) {
+  const r = b.rope, q = b.restriction;
+  for (let at = r.indexOf(id, Math.max(start, q?.s ?? 0)); at >= 0 && at < (q?.e ?? r.length);) {
     const ls = bol(r, at), le = eol(r, at), line = r.slice(ls, le);
     if (headingIdentifier(line) === id && headingOnLine(b, ls, le, line)) return ls;
     at = r.indexOf(id, le + 1);
@@ -1541,7 +1543,7 @@ globalThis.Markdown = { MD, reveal: Ed.revealFold, openLink, headingLevel, headi
 interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done: string[] }
 interface MdEmphasis { start: number; end: number; bucket: number; prev: number }
 interface MdImage { s: number; e: number; path: string }
-interface MdFenceBuffer { rope: Rope; ver?: number; log?: EdLogEntry[]; locals?: EdBuffer['locals']; _mdf?: unknown; _mdfm?: unknown }
+interface MdFenceBuffer { rope: Rope; ver?: number; restriction?: EdBuffer['restriction']; log?: EdLogEntry[]; locals?: EdBuffer['locals']; _mdf?: unknown; _mdfm?: unknown }
 interface MdCandidates { markdown: BabelFenceCandidate[]; babel: BabelFenceCandidate[] }
 interface MdFences {
   rope: EdText; len: number; ver?: number; re: RegExp; mdFrom: number; babelFrom: number;

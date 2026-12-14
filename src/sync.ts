@@ -2254,7 +2254,7 @@ function remoteInterrupt() {
 }
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
-function visit(name: string, display = true, background = false): SyncBuffer | null | Promise<SyncBuffer | false> {
+function visit(name: string, display = true, background = false, options?: { existingOnly: true }): SyncBuffer | null | Promise<SyncBuffer | false> {
   const id = String(name), destination = Ed.beginFileVisit(display, background);
   const existing = (sync.buffers.get(id) || E.buffers.find(b => b.shared && (b.id === id || b.file === id))) as SyncBuffer | undefined;
   if (existing && existing.sver >= 0) {
@@ -2264,21 +2264,21 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
     return existing;
   }
   const job = Ed.jobs.start({ name: `Open ${Ed.fileLabel(id)}`, owner: destination.origin, kind: 'network', foreground: display && !background },
-    ctx => open(id, { create: true, register: ctx.onCancel }));
+    ctx => open(id, { create: !options?.existingOnly, register: ctx.onCancel }));
   const opened = (background || !display ? job.promise : Ed.jobs.wait(job)).then(b => {
     const show = destination.current();
     if (show) {
       Ed.setWindowBuffer(b);
       if (background) Ed.runHookSafely('window-configuration-change-hook', []);
     }
-    if (H.visited) H.visited(b, id, true);
+    H.visited?.(b, id, true, options?.existingOnly ? show : undefined);
     Ed.runFileVisitHooks(b);
     if (show) { const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     Ed.scheduleRender();
     return b;
   });
   if (!background) return opened.catch(e => {
-    if (L.isQuit(e)) throw e;
+    if (options?.existingOnly || L.isQuit(e)) throw e;
     Ed.reportError(e); Ed.scheduleRender(); return false as const;
   });
   void opened.catch(e => { if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); } });

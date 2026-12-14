@@ -20,6 +20,7 @@ import type { AddressInfo } from 'node:net';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 import { freshFrame } from './frame-runtime.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 import { TaskFeed } from '../server/brain.mts';
 import { Credential } from '../server/models.mts';
 import type { Client } from '../server/session.mts';
@@ -733,6 +734,120 @@ test('a new title captures a Markdown note on edwind with a link to its front ma
   assert.match(messages(), /New note \d{14}-other_new_idea\.md/);
 });
 
+const createAt = (ed: EdwinCore, l: EdwinCore, file: string, text: string) => ed.callWithEditorIO(
+  l.ev(l.readAll('(lambda (file text) (%notes-create! (%notes-capture-origin) file text))')[0]), [file, text]);
+
+test('note capture backend: two prepared frames cannot both create one file', async t => {
+  const { Ed: other, L: l } = freshFrame(L.S.mode);
+  const session = await other.bootServed({ device: 'note-capture-race', transport: transport(dir.cfg.socket) });
+  t.after(() => session.shutdown());
+  const origin = await visit('host.md'), otherOrigin = await other.visit('host.md');
+  const file = 'capture-race/once.md';
+  const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+  const waiting = [first, second];
+  holdMessage = msg => {
+    if (msg.t === 'result' && msg.value?.permit && msg.value.exists === false) return waiting.shift()?.promise;
+  };
+  try {
+    const winner = createAt(Ed, L, file, '# First\n');
+    await Promise.race([until(() => waiting.length === 1, 'first missing-file receipt'),
+      winner.then(() => assert.fail('the first capture completed without waiting'))]);
+    const loser = createAt(other, l, file, '# Second\n');
+    const refused = assert.rejects(loser, /save-as target changed/);
+    await Promise.race([until(() => waiting.length === 0, 'second missing-file receipt'),
+      refused.then(() => assert.fail('the second capture was rejected before preparing'))]);
+    assert.equal(onDisk(file), null, 'neither preparation published bytes');
+    const attempted = sync.buffers.get(file);
+    assert.equal(attempted.text, '', 'the checked save does not insert speculative template text');
+    first.resolve();
+    const created = await winner;
+    assert.equal(created, attempted, 'returns the saved replica itself');
+    assert.equal(created.text, '# First\n');
+    second.resolve();
+    await refused;
+    assert.equal(onDisk(file), '# First\n');
+    assert.equal(cur(), origin);
+    assert.equal(other.E.current, otherOrigin);
+  } finally { holdMessage = undefined; first.resolve(); second.resolve(); }
+});
+
+test('note capture backend: an existing empty file is not a missing file', async () => {
+  const file = 'capture-already-empty.md', origin = await visit('host.md');
+  note(file, '');
+  assert.equal(await createAt(Ed, L, file, '# Must not replace\n'), false);
+  assert.equal(onDisk(file), '');
+  assert.equal(cur(), origin);
+});
+
+test('note capture backend: a stale origin or a foreign task cannot publish', async () => {
+  const origin = await visit('host.md'), foreign = L.call('%notes-capture-origin', []);
+  await assert.rejects(Ed.callWithEditorIO(L.intern('%notes-create!'), [foreign, 'capture-foreign.md', 'Foreign']), /original command/);
+  assert.equal(onDisk('capture-foreign.md'), null);
+  const file = 'capture-stale.md', release = Promise.withResolvers<void>();
+  let ready = false;
+  const root = L.get('notes-directory');
+  holdMessage = msg => {
+    if (msg.t === 'result' && msg.value?.permit) { ready = true; return release.promise; }
+  };
+  try {
+    const pending = assert.rejects(createAt(Ed, L, file, 'Stale'), /capture origin changed/);
+    await Promise.race([until(() => ready, 'missing-file receipt'),
+      pending.then(() => assert.fail('capture was rejected before preparing'))]);
+    L.set('notes-directory', '/unrelated');
+    release.resolve();
+    await pending;
+    assert.equal(onDisk(file), null);
+    assert.equal(sync.buffers.get(file).text, '');
+    assert.equal(cur(), origin);
+  } finally { holdMessage = undefined; L.set('notes-directory', root); release.resolve(); }
+});
+
+test('note capture backend: an acknowledged create reports a late origin change', async () => {
+  const origin = await visit('host.md'), file = 'capture-acknowledged.md', root = L.get('notes-directory');
+  const release = Promise.withResolvers<void>();
+  let ready = false;
+  holdMessage = msg => {
+    if (msg.t === 'result' && msg.value?.saved === true) { ready = true; return release.promise; }
+  };
+  try {
+    const pending = assert.rejects(createAt(Ed, L, file, 'Written\n'), /note was created, but the capture origin changed/);
+    await Promise.race([until(() => ready, 'save acknowledgement'),
+      pending.then(() => assert.fail('capture was rejected before the write'))]);
+    L.set('notes-directory', '/unrelated');
+    release.resolve();
+    await pending;
+    assert.equal(onDisk(file), 'Written\n');
+    assert.equal(cur(), origin);
+  } finally { holdMessage = undefined; L.set('notes-directory', root); release.resolve(); }
+});
+
+test('note capture backend: local checked creation binds the disk receipt and refuses escape', async () => {
+  const { Ed: local, L: l, EdHost: host, EdFileCodec: codec } = freshFrame(L.S.mode);
+  const root = path.join(dir.root, 'capture-local'), outside = path.join(dir.root, 'capture-outside');
+  fs.mkdirSync(root); fs.mkdirSync(outside);
+  const files = checkedLocalFiles(root, codec);
+  host.files = { ...files, resolve: (name: string) => files.resolve(name).replace(/\\/g, '/'),
+    truename: (name: string) => files.truename(name).replace(/\\/g, '/') };
+  local.boot({ host });
+  await local.whenIdle();
+  l.evalText('(global-auto-revert-mode 0)');
+  l.set('notes-directory', root);
+  const inside = path.join(root, 'capture.md'), origin = local.E.current;
+  const b = await createAt(local, l, 'capture.md', '# Saved locally\n');
+  assert.equal(fs.readFileSync(inside, 'utf8'), '# Saved locally\n');
+  assert.deepEqual(b.disk.revision, files.diskState(inside));
+  assert.equal(b.modified, false);
+  assert.equal(local.E.current, origin);
+  fs.writeFileSync(path.join(root, 'empty.md'), '');
+  assert.equal(await createAt(local, l, 'empty.md', 'Must not replace'), false);
+  assert.equal(fs.readFileSync(path.join(root, 'empty.md'), 'utf8'), '');
+  fs.symlinkSync(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  for (const [file, refusal] of [['escape/no.md', /left the notes root/], ['../no.md', /relative Markdown file/]] as const)
+    await assert.rejects(createAt(local, l, file, 'Must not escape'), refusal);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.equal(fs.existsSync(path.join(dir.root, 'no.md')), false);
+});
+
 test('brain-backlinks: a side window with what links to the note at point, following point; RET opens a link, q closes', async () => {
   const b = await visit('alpha.md');
   b.pt = 0;
@@ -812,6 +927,73 @@ test('Markdown wiki links resolve a note title or alias in Brain when no page op
     await visit('wiki-links.md'); b.pt = b.text.indexOf('[[No such title]]') + 2;
     await saying('No page opener for [[No such title]]', () => Ed.callInteractively(L.intern('wiki-follow')));
   } finally { L.set('wiki-follow-function', follow); }
+});
+test('a file journal visits the attached notes backend, not a local namesake or Brain', async () => {
+  const file = `journal/${L.call('journal-day-string')}.md`;
+  note(file, '# Synthetic served journal\n');
+  Ed.Store.set(file, '# Synthetic standalone journal\n');
+  const before = asked.length;
+  try {
+    await visit('host.md');
+    await keys('C-c C-j');
+    await until(() => cur().id === file, 'the served file journal');
+    assert.ok(cur().shared);
+    assert.equal(cur().text, '# Synthetic served journal\n');
+    assert.equal(asked.length, before);
+  } finally { Ed.Store.del(file); }
+});
+
+test('an indexed path cannot switch the attached desktop file route', async t => {
+  const origin = await visit('host.md'), file = 'cross-route.md';
+  note(file, '---\nid: cross-route\n---\n');
+  const absolute = path.join(dir.dirs.notes, file).replace(/\\/g, '/');
+  const hooks = Ed.hooks, { servedRoot, servedFileId } = hooks;
+  // An attached desktop visiting /server/notes/... uses edwind. The same
+  // absolute spelling outside that directory belongs to the desktop.
+  hooks.servedRoot = '/server/notes';
+  hooks.servedFileId = (name: string) => name.startsWith('/server/notes/') ? name.slice(14) : null;
+  const reads = t.mock.method(sync, 'visit', () => assert.fail('indexed visit dispatched to the wrong store'));
+  L.evalText('(define journal-test-find-id notes--find-id)');
+  try {
+    L.evalText(`(set! notes--find-id (lambda (id served?) (vector (if served? ${JSON.stringify(absolute)} "/server/notes/local.md") 1)))`);
+    await assert.rejects(async () => L.call('brain-node-find', ['markdown-id:cross-route']), /backend/i);
+    assert.equal(cur(), origin);
+    assert.equal(reads.mock.callCount(), 0, 'no read on the wrong backend');
+    await assert.rejects(runtime.Notes.findId('cross-route', true), /backend/i);
+  } finally { L.evalText('(set! notes--find-id journal-test-find-id)'); Object.assign(hooks, { servedRoot, servedFileId }); }
+});
+
+for (const hit of [true, false]) test(`a live ID opened while indexing wins over a delayed ${hit ? 'hit' : 'miss'}`, async t => {
+  const origin = await visit('host.md'), call = sync.call.bind(sync);
+  const entered = Promise.withResolvers<void>(), answer = Promise.withResolvers<Msg>();
+  t.mock.method(sync, 'call', (msg: Msg) => {
+    if (msg.cmd !== 'notes-file-by-id') return call(msg);
+    entered.resolve(); return answer.promise;
+  });
+  const id = hit ? 'now-open' : 'unsaved-late', file = `${id}.md`;
+  note(file, hit ? `# On disk {#${id}}\n` : '# On disk\n');
+  const pending = L.call('brain-node-find', [`markdown-id:${id}`]);
+  await entered.promise;
+  const live = await sync.visit(file, false);
+  Ed.replaceText(live, 0, 0, hit ? '\n' : `\n# Fresh {#${id}}\n`);
+  assert.equal(cur(), origin);
+  answer.resolve({ value: hit ? { path: file, line: 1 } : false });
+  await pending;
+  assert.equal(cur(), live); assert.equal(live.pt, 1);
+});
+
+test('a stale note index cannot visit the wrong text or create a missing source', async t => {
+  const origin = await visit('host.md'), call = sync.call.bind(sync);
+  let path = 'wrong-index.md';
+  note(path, '---\nid: some-other-note\n---\n');
+  t.mock.method(sync, 'call', (msg: Msg) => msg.cmd === 'notes-file-by-id'
+    ? Promise.resolve({ value: { path, line: 1 } }) : call(msg));
+  for (path of ['wrong-index.md', 'missing-index.md']) {
+    await assert.rejects(async () => L.call('brain-node-find', ['markdown-id:stale-index']), /index|no file/i);
+    assert.equal(cur(), origin, 'no wrong source was displayed');
+  }
+  assert.equal(Ed.getBuffer('missing-index.md'), null);
+  assert.equal(onDisk('missing-index.md'), null);
 });
 
 test('an identified note on edwind takes priority over a local copy; a local-only note works after a Brain miss', async () => {

@@ -35,3 +35,14 @@
        (apply-buffer-edits! (vector (vector at at text)) target))
      (set-marker at #f))))
 (set-command-cooperative! 'notes-insert-date)
+
+(define (journal-file-name day)
+  "The Markdown journal page for DAY under notes-directory."
+  (let ((dir (or notes-directory "")))
+    (string-append dir (if (or (string-null? dir) (string-suffix? "/" dir)) "" "/") "journal/" day ".md")))
+
+(define-command (journal-today)
+  "Open today's Markdown journal file on this frame's file backend."
+  (interactive)
+  (find-file (journal-file-name (journal-day-string))))
+(put 'journal-today 'evil-repeat 'abort)

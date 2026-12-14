@@ -1806,12 +1806,14 @@ function pendingFenceInput() {
   return valid && (() => { if (!valid()) denyExcerpt(b, 'Fence command cancelled: its source or window changed'); });
 }
 
+const restrictionEpochs = new WeakMap<EdBuffer, number>();
 class BufferEditTarget implements EdBufferEditTarget {
   readonly buffer = E.current;
   readonly version = this.buffer.ver;
   private readonly rope = this.buffer.rope;
   private readonly list = this.buffer.excerptList;
   private readonly restriction = this.buffer.restriction;
+  private readonly restrictionEpoch = restrictionEpochs.get(this.buffer);
   private readonly low = this.restriction?.s;
   private readonly high = this.restriction?.e;
   private readonly window = selWin();
@@ -1827,7 +1829,8 @@ class BufferEditTarget implements EdBufferEditTarget {
       this.generation === selectionGeneration && E.frame === this.frame && selWin() === this.window &&
       this.window?.buffer === this.shown && b.ver === this.version &&
       (b.rope === this.rope || staged && !!this.list && b.excerptList === this.list && !!readableListDraft(b)) &&
-      (staged || b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
+      (staged || restrictionEpochs.get(b) === this.restrictionEpoch &&
+        b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
       (this.mini ? E.mini === this.mini && b === E.minibuf :
         this.fence ? this.fence(b) : inBufferEditPlan(b) || editReplay?.outer?.draft === b || E.buffers.includes(b));
   }
@@ -3942,6 +3945,7 @@ function restrictBuffer(b: EdBuffer, s?: number, e?: number) {
       denyExcerpt(b, 'Restriction would leave the fence body');
     if (!excerptBounds(b)) hiddenExcerptRestriction.delete(b);
   }
+  if (b.restriction || s !== undefined && e !== undefined) restrictionEpochs.set(b, (restrictionEpochs.get(b) ?? 0) + 1);
   b.restriction = s === undefined || e === undefined ? undefined : { s, e };
   hooks.documentBaselineChanged?.(b);
   if (b.excerptList?.tangle && selWin()?.buffer === b) invalidateInputTarget();
