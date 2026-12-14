@@ -176,7 +176,8 @@ async function loadSnapshot(s: Status) {
   if (s.refresh === generation) s.stops.clear();
   if (!live(s) || s.refresh !== generation) return;
   s.loading = false;
-  s.lost = false;
+  // Only a read of every section, begun after the lost answer (begin() dropped any read under way), lets changes through.
+  if ([agenda, open, notes, done].every(r => r.status === 'fulfilled')) s.lost = false;
   const items = new Map<string, Item>();
   function newest(rows: Item[]) {
     for (const item of rows) {

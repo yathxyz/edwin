@@ -588,7 +588,7 @@
   (interactive)
   (let* ((entries (filter (lambda (k) (not (equal? (car k) "?"))) brain-status--keys))
          (b (get-buffer-create " *Brain status keys*")) (origin (selected-window)) (before (window-list)))
-    (%brain-show b (let loop ((es entries) (rows '("Brain status keys   (ESC or C-g dismiss)" "")))
+    (%brain-show b (let loop ((es entries) (rows '("" "Brain status keys   (ESC or C-g dismiss)")))
                      (if (null? es)
                          (string-append (string-join (reverse rows) "\n") "\n")
                          (let ((cell (lambda (e) (string-pad-right (string-append (string-pad-right (car e) 4) " " (caddr e)) 33))))

@@ -249,6 +249,7 @@ test('? lists the keys below the dashboard and runs the one pressed, leaving no 
   const windows = Ed.windowList().length, n = reads.length;
   void keys('?');
   await until(() => Ed.getBuffer(' *Brain status keys*')?.text.includes('Mark done'), 'the menu');
+  assert.match(Ed.getBuffer(' *Brain status keys*').text, /^Brain status keys .*\n\n/, 'the heading first, then a blank line');
   assert.equal(Ed.windowList().length, windows + 1);
   await keys('g');
   await until(() => reads.length > n && ready(), 'the refresh the menu ran');
@@ -271,4 +272,29 @@ test('a change whose answer is lost is not sent again, and nothing changes until
   on('Gamma waiting task', 'Waiting');
   await saying(/Saved 1\/1 Brain item/, () => keys('x'));
   assert.equal(writes.length, 2, 'a change is sent once the dashboard was read again');
+});
+
+test('after a lost answer only a read of every section lets changes through, and a body save is refused meanwhile', async () => {
+  reset(); await open();
+  on('Beta next task', 'Next tasks');
+  lost = true;
+  for (const k of ['agenda', 'recent']) fail.add(k);
+  await saying(/Brain may have made it/, () => keys('x'));
+  await until(() => ready(), 'the read after it');
+  await refresh();
+  on('Gamma waiting task', 'Waiting');
+  await saying(/g reads the dashboard again/, () => keys('x'));
+  // The body of a task, opened now, is not saved either.
+  await keys('b');
+  await until(() => E.current.name.startsWith('*Brain body'), 'the body buffer');
+  const body = E.current;
+  Ed.insertText(body, 'More text. ');
+  await saying(/g reads the dashboard again/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 1, 'nothing more is sent');
+  Ed.markSaved(body); L.call('kill-buffer', [body]); E.current = dash();
+  fail.clear();
+  await refresh();
+  on('Gamma waiting task', 'Waiting');
+  await saying(/Saved 1\/1 Brain item/, () => keys('x'));
+  assert.equal(writes.length, 2);
 });
