@@ -62,7 +62,9 @@ fn standalone_agent_hub_lists_follows_steers_and_redacts() {
         assert!(!contains(&buffer, &vec![b'a'; 64]), "credential reached an editor buffer");
     }
     // Steering acts on the session shown; reached by M-x rather than a key on the view, each asks a y.
-    open(&mut t, "alpha", b"Followed transcript");
+    // The terminal redraws only what differs from the diagnostic view, so the question below shows which view is up.
+    t.keys_until("\x1bxagent-session-open\r", b"Session:");
+    t.keys("alpha\r");
     t.keys_until("\x1bxagent-session-cancel\r", b"Cancel the turn of alpha");
     t.keys("y");
     stats(&mut t, &dir, |r| r["cancelled"] == true);
