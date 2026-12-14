@@ -2,13 +2,14 @@
 
 ## Unreleased
 
+- Inspector pages no longer invoke getters or custom inspection hooks while
+  drawing. Press `x` at the warning to run one. Each edwind client, including
+  CLI clients, gets its own inspector; navigational calls need its display receipt.
+
 ## 0.13.1
 
 - `[` and `]` page through long Scheme backtraces. Their layout and prompt
   wording can be customized without giving the layout control of the stop.
-- Inspector pages no longer invoke getters or custom inspection hooks while
-  drawing. Press `x` at the warning to run one. Each edwind client, including
-  CLI clients, gets its own inspector; navigational calls need its display receipt.
 
 ## 0.13.0
 
