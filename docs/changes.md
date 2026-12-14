@@ -8,6 +8,13 @@
   the transcript is being published starts again on the new text instead
   of landing on the wrong block. A tool shows at most 64 locations and 64
   diffs, and their paths are cut to 256 characters.
+- The agenda and open-task list are laid out by Scheme (`brain-agenda-layout` orders them, and
+  `brain-agenda-task-line` lays out a task's line, which is kept until the task changes), and their keys `t
+  x s d p e :` are Scheme commands. A change now goes to Brain against the revision the row showed when its
+  key was pressed, not one the agenda read while the prompt was open; a task that repeats and changed since
+  is not closed again. A failed `r`, or a change whose answer was lost, leaves the agenda taking no change
+  until it is read again, and a lost change is never sent again. Each window on the agenda keeps its own
+  row.
 
 - Agent permission and elicitation answers now take one fresh key press
   (or a trusted click on the echo-area choice) while the request is

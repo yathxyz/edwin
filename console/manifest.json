@@ -137,6 +137,7 @@
   "scm/notes-id.scm",
   "scm/brain-nodes.scm",
   "scm/brain-notes.scm",
+  "scm/brain-agenda.scm",
   "scm/agent-transcript.scm",
   "scm/scheme-repl.scm",
   "scm/scheme-source.scm",
