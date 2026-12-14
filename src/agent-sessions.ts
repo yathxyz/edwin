@@ -77,12 +77,14 @@ async function open(sid: string, epoch?: number): Promise<EdBuffer> { return sho
    again only for a row whose data changed, or for all once its procedure, the columns or the groups change.
    Scheme reads shown rows as records whose ROW handle is bound to this frame, the list and the incarnation shown. */
 const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*', PAGE = 64, MAX_ROWS = 2048;
+// The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
+// it bounds what any rows buffer can hand the layout.
 type Wire = Record<string, unknown>;
 interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string }
 interface Laid { data: string; group: number; order: number; id: string; cells: string[]; widths: number[]; line: string; at: string }
 interface Shown { row: Row; line: number }
 interface List {
-  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; shown: Shown[]; groupLines: number[];
+  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; shown: Shown[]; groupLines: SchemeValue[];
   expanded: boolean; cache: Map<string, Laid>; layout: SchemeValue; shape: string;
 }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
@@ -154,13 +156,13 @@ function redraw(l: List) {
   });
   l.cache = cache;
   laid.sort((a, b) => a.c.group - b.c.group || a.c.order - b.c.order || a.c.id.localeCompare(b.c.id));
-  const visible: typeof laid = [], heads: { at: number; text: string }[] = [];
+  const visible: typeof laid = [], heads: { at: number; text: string; group: SchemeValue }[] = [];
   for (let i = 0; i < laid.length;) {
     const group = laid[i].c.group; let j = i;
     while (j < laid.length && laid[j].c.group === group) j++;
     const shown = l.expanded ? j - i : Math.min(j - i, groups[group].shown);
     const head = L.call('agent-sessions-group-line', [groups[group].name, shown, j - i, l.expanded]);
-    if (head !== false) heads.push({ at: visible.length, text: label(L.S.str(head, 'agent-sessions-group-line')) });
+    if (head !== false) heads.push({ at: visible.length, text: label(L.S.str(head, 'agent-sessions-group-line')), group: groups[group].name });
     visible.push(...laid.slice(i, i + shown)); i = j;
   }
   const widths = columns.map(c => Ed.display.strWidth(c.label)), at = () => widths.join(' ');
@@ -168,26 +170,33 @@ function redraw(l: List) {
   const pad = (cells: string[], ws: number[]) => cells.map((t, k) => t + ' '.repeat(widths[k] - ws[k])).join('  ');
   const key = at(), lines = [label(L.S.str(L.call('agent-sessions-heading', [l.status]), 'agent-sessions-heading')),
     pad(columns.map(c => c.label), columns.map(c => Ed.display.strWidth(c.label)))];
-  const shown: Shown[] = [], groupLines: number[] = [];
+  const shown: Shown[] = [], groupLines: SchemeValue[] = [];
   let h = 0;
-  const heading = (k: number) => { for (; h < heads.length && heads[h].at === k; h++) { groupLines.push(lines.length + 1); lines.push(heads[h].text); } };
+  const heading = (k: number) => { for (; h < heads.length && heads[h].at === k; h++) { groupLines.push(new L.Pair(lines.length + 1, heads[h].group)); lines.push(heads[h].text); } };
   visible.forEach(({ row, c }, k) => {
     heading(k);
     if (c.at !== key) { c.line = pad(c.cells, c.widths); c.at = key; }
     shown.push({ row, line: lines.length + 1 }); lines.push(c.line);
   });
   heading(visible.length);
-  // Scheme places point from the line its session is now on, or #f, and the line it was on.
-  const b = l.buffer, keep = (p: number) => { const n = Ed.lineNoB(b, p); return [n, shownAt(l, n)?.row.key] as const; };
-  const windows = Ed.allWindows().filter(w => w.buffer === b), marks = [keep(b.pt), ...windows.map(w => keep(w.pt))];
+  // Scheme places point from the line its session is now on, or #f, and the line it was on. Every target is
+  // found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
+  const b = l.buffer, last = lines.length, windows = Ed.allWindows().filter(w => w.buffer === b);
+  let failed: unknown;
+  const target = (p: number) => {
+    const n = Ed.lineNoB(b, p), key = shownAt(l, n)?.row.key, found = shown.find(s => s.row.key === key)?.line;
+    let line: unknown = found ?? n;
+    if (!failed) try {
+      line = L.call('agent-sessions-point-line', [found ?? false, n]);
+      if (!Number.isInteger(line)) signal('wrong-type-argument', 'agent-sessions-point-line must return a line number', line as SchemeValue);
+    } catch (e) { failed = e; line = found ?? n; }
+    return Math.max(1, Math.min(line as number, last));
+  };
+  const point = target(b.pt), points = windows.map(w => target(w.pt));
+  if (failed) Ed.reportError(failed);
   Ed.applyLineDiff(b, lines.join('\n') + '\n', 'server'); b.modified = false; Ed.clearUndo(b);
   l.shown = shown; l.groupLines = groupLines;
-  const place = ([n, k]: readonly [number, string | undefined]) => {
-    const line = L.call('agent-sessions-point-line', [shown.find(s => s.row.key === k)?.line ?? false, n]);
-    if (!Number.isInteger(line)) return signal('wrong-type-argument', 'agent-sessions-point-line must return a line number', line) as never;
-    return Ed.lineStartB(b, Math.max(1, Math.min(line as number, lines.length)));
-  };
-  b.pt = place(marks[0]); windows.forEach((w, i) => { w.pt = place(marks[i + 1]); });
+  b.pt = Ed.lineStartB(b, point); windows.forEach((w, i) => { w.pt = Ed.lineStartB(b, points[i]); });
   Ed.scheduleRender();
 }
 function update(l: List, value: unknown) {
@@ -222,7 +231,7 @@ function listOf(h: Handle): List {
 }
 const handle = (set: WeakSet<object>, x: SchemeValue, what: string) =>
   (set.has(x as object) ? x as unknown as Handle : signal('wrong-type-argument', `Expected ${what}`, x) as never);
-L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINES EXPANDED?), or #f. LIST is bound to this frame and BUFFER, ROWS counts the rows shown and GROUP-LINES are the one-based lines of group headings.', ([x]: SchemeValue[]) => {
+L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINES EXPANDED?), or #f. LIST is bound to this frame and BUFFER, ROWS counts the rows shown and GROUP-LINES are (LINE . GROUP) for each group heading, LINE one-based.', ([x]: SchemeValue[]) => {
   const b = Ed.toBuffer(L.absent(x) ? false : x);
   if (!list || list.buffer !== b) return false;
   const h: Handle = { frame: here(), buffer: b, __print: () => '#<agent-session-list>' };

@@ -107,6 +107,17 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(await s.Ed.agentSessions.show(LIST), s.list()); assert.equal(s.E.current, s.list());
     assert.equal(s.L.call('agent-sessions-toggle-exited', [s.list()]), false, 'commands keep their #f result');
     assert.equal(s.calls.filter(c => c[0] === 'agent-sessions-toggle-exited').length, 0, 'the toggle is the frame’s, never the hub’s');
+    // TAB toggles only on the exited group's heading, whatever other groups Scheme heads.
+    s.L.evalText(`(define (agent-sessions-group-line group shown total expanded?) (format #f "~a: ~a of ~a" group shown total))`);
+    s.L.call('agent-sessions-toggle-exited', [s.list()]);
+    assert.match(s.lines()[s.at('exited:') - 1], /exited: 7 of 7/);
+    for (const other of ['waiting:', 'active:']) {
+      s.point(s.at(other));
+      await refused(() => s.L.call('agent-sessions-toggle-exited-row', []), /No exited-session group on this line/);
+    }
+    assert.match(s.lines()[s.at('exited:') - 1], /exited: 7 of 7/);
+    s.point(s.at('exited:')); assert.equal(s.L.call('agent-sessions-toggle-exited-row', []), false);
+    assert.match(s.lines()[s.at('exited:') - 1], /exited: 5 of 7/);
   });
 
   test(`${mode}: RET opens the displayed incarnation; an observed row opens read-only; a replaced one only after r`, async t => {
@@ -196,8 +207,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), 5);
     s.L.evalText(`(define (agent-sessions-point-line new-line old-line) 1000)`); s.Ed.feedKey('r'); await s.settle();
     assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), s.lines().length - 1);
-    s.L.evalText(`(define (agent-sessions-point-line new-line old-line) "s3")`);
-    await refused(() => s.L.call('agent-sessions-toggle-exited', []), /must return a line number/);
+    // A failing hook is reported and the host places point itself: the list is never left half updated.
+    s.L.evalText(`(define (agent-sessions-row-layout row) (vector 'active (- (vector-ref row 10)) (list (vector-ref row 0))))
+      (define (agent-sessions-point-line new-line old-line) "s3")`);
+    assert.equal(s.L.call('agent-sessions-toggle-exited', []), false);
+    assert.match(s.E.echo, /must return a line number/);
+    s.point(s.at('s7 ')); s.E.echo = '';
+    const moved = s.fake.sessions.get('s7')!; moved.updatedAt = 500; s.owner.event('session', moved); await s.settle();
+    assert.equal(s.lines()[2], 's7 ');
+    assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), 3, 'point stays on its session when the hook fails');
+    assert.match(s.E.echo, /must return a line number/);
+    s.L.evalText(`(define (agent-sessions-point-line new-line old-line) (error "point hook broke"))`);
+    s.point(s.lines().length - 1);
+    assert.equal(s.L.call('agent-sessions-toggle-exited', []), false);
+    assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), s.lines().length - 1); assert.match(s.E.echo, /point hook broke/);
   });
 
   test(`${mode}: what Scheme is given and what it returns are bounded`, async t => {

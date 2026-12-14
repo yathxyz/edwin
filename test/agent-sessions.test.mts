@@ -48,7 +48,7 @@ function frameList(Ed: ReturnType<typeof loadEdwin>) {
   if (!b) return null;
   const [list, count, groupLines, expanded] = L.call('agent-list', [b]), lines: string[] = b.text.split('\n');
   const rows: Shown[] = count ? L.call('agent-rows', [list, 0, 64]).map(([, line, id, observed, waiting, exited]: any[]) => ({ line, id, observed, waiting, exited, text: lines[line - 1] })) : []; // any: Scheme records
-  return { b, lines, rows, groupLines: L.arr(groupLines) as number[], expanded };
+  return { b, lines, rows, groupLines: L.arr(groupLines).map((p: any) => p.car) as number[], expanded }; // any: Scheme pairs
 }
 
 test('transport boundary: plain HTTP requires a loopback host or a boolean private-network opt-in', () => {
@@ -1181,6 +1181,25 @@ test('review 8: a final failed journal GET catches up without another summary, a
   await tick(250);
   assert.equal(hub.calls.filter(v => v.path.includes('/retry/events?')).length, reads);
   assert.ok(!(await c.call('buffer-list')).value.some((v: { id: string }) => v.id === id));
+});
+
+test('list bound: both registries at their 1024-record limit reach every frame as 2048 rows; a 1025th is refused, not cut', async t => {
+  const { hub, c } = await reviewFixture(t, hub => {
+    for (let i = 0; i < 1024; i++) Object.assign(hub.add(`s${i}`), { kind: 'pty', updatedAt: i });
+    for (let i = 0; i < 1024; i++) hub.observed.set(`o${i}`, { id: `o${i}`, host: 'remote', harness: 'codex', state: 'running', lastAt: i });
+    const handle = hub.handle.bind(hub);
+    hub.handle = (req, res) => req.url === '/v1/stream' ? Promise.resolve(void res.destroy()) : handle(req, res);
+  });
+  assert.equal((await c.call('agent-sessions')).value, ROWS);
+  const { rows } = await rowsOf(c);
+  assert.equal(rows.length, 2048, 'the frame bound of 2048 rows never cuts what the owner holds');
+  hub.add('s1024');
+  assert.equal((await c.call('agent-sessions')).value, ROWS);
+  const after = await rowsOf(c);
+  // Past its limit a registry is refused whole (as before this list moved): no session row, and the heading says so.
+  assert.equal(after.status, 'partial — hub or observed registry unavailable');
+  assert.equal(after.rows.filter(r => r.sid).length, 0);
+  assert.equal(after.rows.length, 1024);
 });
 
 test('review 9: a lower same-incarnation head replaces text, structure and discovered model together', async t => {

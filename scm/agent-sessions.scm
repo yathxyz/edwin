@@ -29,7 +29,7 @@
 ;; is no longer shown, and OLD-LINE the line point was on.
 (define (agent-sessions-point-line new-line old-line) (or new-line old-line))
 
-;; (agent-list) is #(LIST ROWS GROUP-LINES EXPANDED?); a row record is #(ROW LINE ID OBSERVED? WAITING? EXITED?).
+;; (agent-list) is #(LIST ROWS GROUP-LINES EXPANDED?), GROUP-LINES (LINE . GROUP); a row record is #(ROW LINE ID OBSERVED? WAITING? EXITED?).
 (define (agent-sessions--row-at view line)
   (let loop ((lo 0) (hi (vector-ref view 1)))
     (and (< lo hi)
@@ -69,8 +69,8 @@
 (define-command (agent-sessions-toggle-exited-row)
   "Toggle exited sessions on the list group line (TAB)."
   (interactive)
-  (let ((view (agent-list)))
-    (unless (and view (memv (line-number-at-pos) (vector-ref view 2)))
+  (let* ((view (agent-list)) (heading (and view (assv (line-number-at-pos) (vector-ref view 2)))))
+    (unless (and heading (eq? (cdr heading) 'exited))
       (user-error "No exited-session group on this line"))
     (agent-list-expand! (vector-ref view 0) (not (vector-ref view 3))))
   #f)
