@@ -47,9 +47,9 @@ const intentFor = (d: Delivery, target: Target) => d.intents.find(i => i.sid ===
 const pendingState = (d: Delivery) => d.intents.length ? { pending: d.intents.map(i => ({ sid: i.sid, epoch: i.body.epoch })) } : undefined;
 function requireUnsent(d: Delivery, target: Target) {
   if (d.acknowledged.some(t => same(t, target))) fail(`This prompt was already acknowledged by ${target.sid} (${target.epoch}); it will not be sent again`);
-  if (d.possiblySent.some(t => same(t, target))) fail(`This prompt was possibly sent to ${target.sid} (${target.epoch}); check the session before sending a new prompt`);
+  if (d.possiblySent.some(t => same(t, target))) fail(`This prompt was possibly sent to ${target.sid} (${target.epoch}); check the session; to send it again, save it with agent-prompt-save and load it into a new draft`);
 }
-const uncertain = (d: Delivery) => d.possiblySent.length ? ` Possibly sent to: ${d.possiblySent.map(targetKey).join(', ')}; these destinations will not be retried.` : '';
+const uncertain = (d: Delivery) => d.possiblySent.length ? ` Possibly sent to: ${d.possiblySent.map(targetKey).join(', ')}; these destinations will not be retried. Check those sessions; to send this prompt again, save it with agent-prompt-save and load it into a new draft.` : '';
 function targetsOf(v: unknown, retained = false): Target[] {
   if (!Array.isArray(v)) fail('Targets must be an array of {sid, epoch} destinations');
   const targets = (v as unknown[]).map(t => {
@@ -253,7 +253,8 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
       // failure keeps the intent: a previous POST with the same ID could still be racing.
       if (!existing && e?.stale) {
         const intents = d.intents.filter(i => i !== intent);
-        persist({ ...d, intents }); d.intents = intents;
+        try { persist({ ...d, intents }); d.intents = intents; }
+        catch (err) { fail(`${messageOf(e)}. Could not release its pending delivery: ${messageOf(err)}`); }
       }
       throw e;
     }

@@ -787,12 +787,16 @@ test('a replaced incarnation is stale for cancel, remove, mode, config, revive a
 
 test('a SID given from Scheme must be displayed; Edwin never targets whatever the hub now lists under it', async () => {
   await frame(); show(Ed.getBufferCreate('*Undisplayed SID elsewhere*'));
-  const sid = 'undisplayed-sid', old = hub.add(sid, [{ seq: 1, e: 'session', modes: { availableModes: [{ id: 'auto', name: 'Automatic' }] } }]);
+  const sid = 'undisplayed-sid', old = hub.add(sid, [{ seq: 1, e: 'session', modes: { availableModes: [{ id: 'auto', name: 'Automatic' }] }, configOptions: [{ id: 'model', options: [{ value: 'large' }] }] }]);
   const replacement = { ...structuredClone(old), createdAt: old.createdAt + 1 }; hub.sessions.set(sid, replacement); hub.emit('session', replacement);
-  const mark = hub.calls.length;
-  await assert.rejects(L.call('agent-session-mode', ['auto', sid]), /no displayed incarnation/i);
-  await assert.rejects(L.call('agent-session-quick-prompt', ['to whichever incarnation', sid]), /no displayed incarnation/i);
+  await value('agent-prompt-save', [await value('agent-prompt-create', [{ text: 'named for an undisplayed SID' }]), 'undisplayed SID fixture']);
+  const mark = hub.calls.length, drafts = (await value('agent-prompt-drafts') as Msg[]).length;
+  // Cancel, remove, diff, recall and visit-location take no SID: they act only on the view at point.
+  for (const [command, args] of [['agent-session-mode', ['auto', sid]], ['agent-session-config', ['model', 'large', sid]],
+    ['agent-session-quick-prompt', ['to whichever incarnation', sid]], ['agent-prompt-compose', [sid]], ['agent-prompt-load', ['undisplayed SID fixture', sid]]] as const)
+    await assert.rejects(L.call(command, [...args]), /no displayed incarnation/i, command);
   assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), []);
+  assert.equal((await value('agent-prompt-drafts') as Msg[]).length, drafts, 'no draft was bound to the hub-listed incarnation');
 });
 
 test('revive is refused even for the current incarnation, because the hub cannot guard it', async () => {
@@ -809,4 +813,34 @@ test('edwind refuses to deliver a prompt to a hub without idempotent delivery', 
       assert.match((await client.call(command, [...args])).error?.report || '', /must support idempotency-key-v1/);
   } finally { hub.promptDelivery = true; }
   assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST'), []);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`after a fresh choice, keys Scheme queues during the wait answer nothing (${mode})`, async t => {
+  const { Ed: ed, L: l } = freshFrame(mode);
+  await ed.bootServed({ device: `queued-${mode}`, transport: transport(dir.cfg.socket) });
+  t.after(() => ed.sync.shutdown());
+  const sid = `queued-${mode}`; hub.add(sid);
+  const request = hub.append(sid, { e: 'elicitation', request: { message: 'Name it', requestedSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } } });
+  await pending(sid, request.seq);
+  const prompt = (re: RegExp) => until(() => re.test((ed.E.frame ?? ed.E.implicit).prompt ?? ''), `expected prompt ${re}`);
+  const before = refusals(ed), queue = (key: string) => l.evalText(`(unread-editor-key! ${JSON.stringify(key)} #t)`);
+  // A wrong device key keeps the choice open; a key Scheme then queues is refused, not taken as the retry.
+  ed.feedKey('<cmd:agent-session-answer>'); await prompt(/^Name it \(a Accept/);
+  ed.feedKey('x', true); await ed.whenIdle(); await prompt(/^Name it/);
+  queue('a'); await ed.whenIdle();
+  await until(() => refusals(ed) > before, 'retry refused');
+  // A fresh a, then Scheme queues y while the typed values wait for confirmation.
+  ed.feedKey('<cmd:agent-session-answer>'); await prompt(/^Name it/);
+  ed.feedKey('a', true); await ed.whenIdle();
+  await until(() => ed.E.mini, 'field minibuffer');
+  ed.E.minibuf.text = 'Alice'; ed.E.minibuf.pt = 5; ed.feedKey('RET'); await ed.whenIdle();
+  await prompt(/^Send these values\?/);
+  queue('y'); await ed.whenIdle();
+  await until(() => refusals(ed) > before + 1, 'queued y refused');
+  assert.deepEqual(hub.calls.filter(c => c.path === `/v1/sessions/${sid}/elicitation`), []);
+  assert.ok((await value('agent-session-pending') as Msg[]).some(row => row.sid === sid && row.req === request.seq));
+  hub.append(sid, { e: 'elicitation_resolved', req: request.seq, by: 'test' });
+  for (const start = Date.now(); (await value('agent-session-pending') as Msg[]).length;) {
+    if (Date.now() - start > 8000) throw new Error('pending request was not cleared'); await sleep(10);
+  }
 });
