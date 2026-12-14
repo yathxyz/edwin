@@ -2590,6 +2590,66 @@ test('a read of the agenda asked before a change whose answer is lost does not l
   await keys('q');
 });
 
+test('a task with every field at its longest is still drawn, and a refresh after a change that Scheme cannot lay out takes no change until it is read', async () => {
+  await showTasks('a');
+  const t = taskN(5), tags = t.tags;
+  t.tags = Array.from({ length: 64 }, (_, k) => `${k}`.padEnd(1000, 'x')); bump(t);
+  try {
+    await again();
+    const line = body().find(l => l.startsWith('  task:5 '))!;
+    assert.equal(line.length, 4096, 'what is past 4096 characters is not shown');
+  } finally { t.tags = tags; bump(t); }
+  await again();
+  const layout = L.get('brain-agenda-task-line');
+  L.evalText('(define (brain-agenda-task-line from section why day task) (vector (make-string 5000 #\\a) \'()))');
+  try {
+    onTask(5);
+    await saying('task:5: done; it repeats, scheduled 2026-11-15; the agenda is not refreshed (r asks again): Wrong type argument: brain-agenda-task-line gave lines that are not an agenda', () => keys('x'));
+    const w = written.length;
+    await saying('The agenda does not show the last change: r asks brain again', () => keys('x'));
+    assert.equal(written.length, w, 'nothing is sent against the revision the old line shows');
+    assert.equal(taskN(5).props.scheduled, '2026-11-15', 'the task moved on once');
+  } finally { L.set('brain-agenda-task-line', layout); }
+  await again();
+  await keys('q');
+});
+
+test('a task stays being changed until the agenda is read again after its change', async () => {
+  await showTasks('a');
+  await until(() => held.size === 1, 'edwind asks what changes');
+  let release!: () => void;
+  heldAgenda = new Promise(r => { release = r; }); answered = false;
+  onTask(5);
+  const n = asked.length, from = messages().length;
+  Ed.feedKey('x');
+  await until(() => asked.slice(n).some(x => x.url.startsWith('/v1/agenda')), 'the agenda is read after the change');
+  // Keys wait for the command; a caller that does not (a timer, another frame) names the same row.
+  const w = written.length;
+  await assert.rejects(Promise.resolve(command('brain-task-done', [taskN(5).id])), /task:5 is being changed/);
+  assert.equal(written.length, w, 'nothing is sent against the revision the old line shows');
+  release();
+  await until(() => answered && messages().slice(from).includes('task:5: done; it repeats, scheduled 2026-11-15'), 'the first change is said');
+  await Ed.whenIdle();
+  onTask(5);
+  await saying('task:5: done; it repeats, scheduled 2026-11-22', () => keys('x'));
+  await keys('q');
+});
+
+test('a redefined task line that shows the day the week starts is laid out again on the next day', async () => {
+  await showTasks('a');
+  const line = L.get('brain-agenda-task-line');
+  L.evalText('(define (brain-agenda-task-line from section why day task) (vector (string-append "  from " (notes--day-string from)) \'()))');
+  try {
+    await again();
+    assert.ok(body().includes('  from 2026-11-10'), JSON.stringify(body()));
+    L.evalText(`(define (current-time) ${+new Date(2026, 10, 11, 9) / 1000})`);
+    await again();
+    assert.ok(body().includes('  from 2026-11-11') && !body().includes('  from 2026-11-10'), JSON.stringify(body()));
+  } finally { L.set('brain-agenda-task-line', line); }
+  await again();
+  await keys('q');
+});
+
 test('an r that fails leaves the agenda as it was, and it takes no change until it is read', async () => {
   await showTasks('a');
   onTask(1);

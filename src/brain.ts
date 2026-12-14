@@ -1146,7 +1146,7 @@ function layout(view: AgendaView, read: AgendaRows, from: string) {
   const lines = ls.map((l): AgendaLine => {
     if (!Number.isInteger(l)) return checked(l, 'brain-agenda-layout');
     const r = read.rows[l as number] ?? bad(), t = r.task;
-    const key = JSON.stringify([r.section === 'overdue' ? from : '', r.section, r.why, r.day, refOfTask(t), t.title, t.props.state, t.props.priority, t.tags, t.trust, t.created_by_title, t.props.due, t.props.scheduled]);
+    const key = JSON.stringify([from, r.section, r.why, r.day, refOfTask(t), t.title, t.props.state, t.props.priority, t.tags, t.trust, t.created_by_title, t.props.due, t.props.scheduled]);
     const line = now.get(key) ?? was.get(key) ?? checked(L.call('brain-agenda-task-line', [read.from, ...rows[l as number]]), 'brain-agenda-task-line');
     now.set(key, line);
     return { ...line, row: r };
@@ -1184,7 +1184,10 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   /* The agenda can be asked for again while brain answers (it follows brain, below): an answer to an earlier
      question than the one the buffer shows is not written over it. */
   if (old && mine < old.asked) return b;
-  const { lines, today } = layout(view, read, from);
+  let laid: ReturnType<typeof layout>;
+  /* Lines Scheme would not lay out leave the old ones, of revisions brain may have moved on from. */
+  try { laid = layout(view, read, from); } catch (e) { if (old) old.stale = true; throw e; }
+  const { lines, today } = laid;
   const ws = Ed.windowList().filter(w => w.buffer === b && w !== E.sel);
   const was = (pt: number) => { const n = lineNoB(b, pt) - 1; return [n, old!.lines[n]?.row] as const; };
   const marks = keep && old ? [was(b.pt), ...ws.map(w => was(w.pt))] : null;
@@ -1395,7 +1398,7 @@ function changeFields(x: SchemeValue) {
   }
   return Object.keys(out).length ? out : bad();
 }
-/* Writes to a task that have not been answered. */
+/* Tasks with a change unanswered, or answered and the agenda not yet read again. */
 const changing = new Set<string>();
 /* Send FIELDS against the revision ROW showed, unless the agenda is stale, another change to the task is
    unanswered, or a task that repeats changed since. A lost answer makes the agenda stale; nothing is resent.
@@ -1409,18 +1412,20 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
   if ('state' in fields && now.revision !== task.revision && (prop(task, 'recur') || prop(now, 'recur')))
     return signal('user-error', `${ref} repeats and has changed since it was shown; look at it again`);
   if (changing.has(task.id)) return signal('user-error', `${ref} is being changed`);
+  /* Until the agenda is read again after it, the row still shows the revision this change goes against. */
   changing.add(task.id);
-  let r: BrainReply;
-  try { r = await reply('brain-task-set', task.id, { ...fields, base_revision: task.revision }); } finally { changing.delete(task.id); }
-  if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
-  if (r.error) {
-    const [kind, report] = failure(r.error, false);
-    // A read asked before this change does not show it either: none is installed over the stale agenda.
-    if ((kind as SchemeSym).name === 'unknown' && agendaData()) Object.assign(agendaData()!, { stale: true, asked: ++fills });
-    L.call('brain-task-change-outcome', [x, [kind, report]]);
-    return signal('user-error', report as string);
-  }
-  return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()];
+  try {
+    const r = await reply('brain-task-set', task.id, { ...fields, base_revision: task.revision });
+    if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
+    if (r.error) {
+      const [kind, report] = failure(r.error, false);
+      // A read asked before this change does not show it either: none is installed over the stale agenda.
+      if ((kind as SchemeSym).name === 'unknown' && agendaData()) Object.assign(agendaData()!, { stale: true, asked: ++fills });
+      L.call('brain-task-change-outcome', [x, [kind, report]]);
+      return signal('user-error', report as string);
+    }
+    return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()];
+  } finally { changing.delete(task.id); }
 });
 Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list), or with #f the one brain-agenda-read-view reads (internal).',
   async ([v]) => { await showAgenda(v === false ? undefined : v === intern('list') ? 'list' : 'week'); return false; });

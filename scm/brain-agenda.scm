@@ -28,13 +28,15 @@
 (define (brain-agenda--heading text face) (vector text (list 0 (string-length text) face)))
 
 ;; A task's line: its reference, LABEL (why it is on this day; OVER marks one that is late), TIME, the state,
-;; [#P], the title, :tags:, who made it when it is not the owner's and, with DATES, its dates.
+;; [#P], the title, :tags:, who made it when it is not the owner's and, with DATES, its dates; what is past
+;; the 4096 characters the host takes for a line is not shown.
 (define (brain-agenda--task-line task label over time dates)
   (let ((texts '()) (spans '()) (at 0)
         (title (brain-task--text task 1)) (priority (brain-task--text task 3))
         (tags (brain-task--tags task)) (by (brain-task--text task 6)))
     (define (put! s face)
-      (let ((end (+ at (string-length s))))
+      (let* ((s (if (> (+ at (string-length s)) 4096) (substring s 0 (- 4096 at)) s))
+             (end (+ at (string-length s))))
         (when (and face (< at end)) (set! spans (cons* face end at spans)))
         (set! texts (cons s texts))
         (set! at end)))
@@ -58,10 +60,10 @@
         "")))
 
 ;; The line of one task the agenda shows, #(TEXT SPANS): SECTION is overdue, dated or next on the week, #f on the
-;; list of open tasks, WHY due or scheduled and DAY its day; FROM is the day the week starts, which only an
-;; overdue line shows. The host keeps the line while none of these and nothing the line shows of TASK changes,
-;; and while this is not defined again: this is what to define again to change a task's line, as a helper
-;; defined again is used only for the lines laid out after.
+;; list of open tasks, WHY due or scheduled and DAY its day; FROM is the day the week starts. The host keeps
+;; the line while none of these and nothing the line shows of TASK changes, and while this is not defined again:
+;; this is what to define again to change a task's line, as a helper defined again is used only for the lines
+;; laid out after.
 (define (brain-agenda-task-line from section why day task)
   (case section
     ((overdue) (let ((late (brain-agenda--late from day)))
