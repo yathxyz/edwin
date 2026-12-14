@@ -44,11 +44,16 @@ class BrainWriteError extends Error {
 
 interface BrainStatusApi {
   enabled(): boolean;
-  request(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
+  request(cmd: string, fields: Record<string, unknown>, ref?: string, onCancel?: (cancel: () => void) => void): Promise<unknown>;
   write(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
   draft(id: string): EdBuffer | undefined;
   prepareNoteDraft(n: BrainNode): Promise<() => EdBuffer>;
-  identity(): Promise<unknown>;
+  identity(onCancel?: (cancel: () => void) => void): Promise<unknown>;
+  /* A task change's fields from Scheme, bounded as the agenda's are; TEXT is the longest title. */
+  /* Change TASK with FIELDS against its revision, as the agenda does; throws a BrainWriteError. */
+  change(task: BrainTask, fields: Record<string, unknown>): Promise<unknown>;
+  fields(x: SchemeValue): Record<string, unknown>;
+  TEXT: number;
   node(ref: string): Promise<BrainNode>;
   showLinks(name: string, title: string, links: BrainLink[]): EdBuffer;
   linkOnLine(b: EdBuffer): { target: string } | null;
@@ -147,14 +152,15 @@ if (Ed.host.kind === 'native') L.D('%brain-auth', 'COMMAND', 'Run a Brain authen
   return false;
 });
 
-const whoami = () => L.call('%brain-run', [L.listOf(['--json', 'whoami']), false, false, false]);
+/* The CANCEL argument of %brain-request and %brain-run: it gives ONCANCEL the thunk that stops the read. */
+const canceller = (onCancel?: (cancel: () => void) => void) => onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false;
+const whoami = (onCancel?: (cancel: () => void) => void) => L.call('%brain-run', [L.listOf(['--json', 'whoami']), false, false, canceller(onCancel)]);
 
 async function cliReply(cmd: string, ref: unknown, fields: unknown, onCancel?: (cancel: () => void) => void, maxMs?: number): Promise<BrainReply> {
   try {
     const entries = Object.entries(isObj(fields) ? fields : {}).map(([key, v]) =>
       L.S.cons(key.replace(/_/g, '-'), Array.isArray(v) ? L.listOf(v) : v === null ? false : v as SchemeValue));
-    const cancel = onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false;
-    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries), cancel, maxMs ?? false]);
+    const result = await L.call('%brain-request', [intern(cmd), typeof ref === 'string' ? ref : false, L.listOf(entries), canceller(onCancel), maxMs ?? false]);
     return jsonReply(result);
   } catch (e) {
     // Unlike Ed.errorText, this does not also print a host exception to the console.
@@ -1429,6 +1435,19 @@ function changeFields(x: SchemeValue, add = false) {
 }
 /* Tasks with a change unanswered, or answered and the agenda not yet read again. */
 const changing = new Set<string>();
+/* Send FIELDS for TASK against the revision it showed: the agenda's and the dashboard's changes alike. Another
+   change to the task unanswered refuses it; an answer that was lost, or that is not the task, makes the agenda
+   stale, and the change is never sent again. The task stays being changed until THEN, given the answer, is done. */
+async function changeTask<T>(task: BrainTask, fields: Record<string, unknown>, then: (r: BrainReply) => T | Promise<T>): Promise<T> {
+  if (changing.has(task.id)) return signal('user-error', `${refOfTask(task)} is being changed`);
+  changing.add(task.id);
+  try {
+    const r = await reply('brain-task-set', task.id, { ...fields, base_revision: task.revision });
+    if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
+    if (r.error && (failure(r.error, false)[0] as SchemeSym).name === 'unknown') unread();
+    return await then(r);
+  } finally { changing.delete(task.id); }
+}
 /* Send FIELDS against the revision ROW showed, unless the agenda is stale, another change to the task is
    unanswered, or a task that repeats changed since. A lost answer makes the agenda stale; nothing is resent.
    Answers #(saved TASK REPLACED REFRESH-ERROR); otherwise brain-task-change-outcome sees #(KIND REPORT) and the
@@ -1440,20 +1459,14 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
   const now = rowFor(task.id).row.task;
   if ('state' in fields && now.revision !== task.revision && (prop(task, 'recur') || prop(now, 'recur')))
     return signal('user-error', `${ref} repeats and has changed since it was shown; look at it again`);
-  if (changing.has(task.id)) return signal('user-error', `${ref} is being changed`);
-  /* Until the agenda is read again after it, the row still shows the revision this change goes against. */
-  changing.add(task.id);
-  try {
-    const r = await reply('brain-task-set', task.id, { ...fields, base_revision: task.revision });
-    if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
+  return changeTask(task, fields, async r => {
     if (r.error) {
       const [kind, report] = failure(r.error, false);
-      if ((kind as SchemeSym).name === 'unknown') unread();
       L.call('brain-task-change-outcome', [x, [kind, report]]);
       return signal('user-error', report as string);
     }
-    return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()];
-  } finally { changing.delete(task.id); }
+    return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()] as SchemeValue;
+  });
 });
 Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list), or with #f the one brain-agenda-read-view reads (internal).',
   async ([v]) => { await showAgenda(v === false ? undefined : v === intern('list') ? 'list' : 'week'); return false; });
@@ -1747,28 +1760,36 @@ globalThis.EdBrainPicker = {
     return { today, next };
   },
 };
+/* What the dashboard (brain-status.ts, on the desktop) asks of brain.ts; it shows only with the Brain CLI. */
+L.D('%brain-status-show', '', 'Show the Brain dashboard (internal).', () => signal('user-error', 'Brain status requires the local Brain CLI'));
 globalThis.Brain = {
   open, noteTitled, saveNote, createAgainQuestion,
   status: {
-    enabled: useCli,
-    async request(cmd, fields, ref) {
-      return replyValue(await cliReply(cmd, ref, fields));
-    },
-    async write(cmd, fields, ref) {
-      const r = cmd === 'brain-note-set' ? await setHeldNote(ref, fields) : await cliReply(cmd, ref, fields);
-      if (r.error) throw new BrainWriteError(r.error.report, r.error.unknownOutcome === true, r.error.currentBody);
+
+      enabled: useCli,
+      async request(cmd, fields, ref, onCancel) {
+        return replyValue(await cliReply(cmd, ref, fields, onCancel));
+      },
+      async write(cmd, fields, ref) {
+        const r = cmd === 'brain-note-set' ? await setHeldNote(ref, fields) : await cliReply(cmd, ref, fields);
+        if (r.error) throw new BrainWriteError(r.error.report, r.error.unknownOutcome === true, r.error.currentBody);
+        return r.value;
+      },
+      draft, prepareNoteDraft,
+      async identity(onCancel) { return replyValue(jsonReply(await whoami(onCancel), 'whoami')); },
+      node: ref => node(ref, async (cmd, id) => replyValue(await cliReply(cmd, id, null))),
+      showLinks(name, title, links) {
+        const b = Ed.getBufferCreate(name);
+        show(b, [`# ${oneLine(title)}`, '', ...linkLines(links)].join('\n') + '\n', null);
+        b.pt = 0;
+        return b;
+      },
+      tasksOf, refOfTask, oneLine, namedTags, replacedText, linkOnLine,
+    change: (task, fields) => changeTask(task, fields, r => {
+      if (r.error) throw new BrainWriteError(r.error.report, failure(r.error, false)[0] === intern('unknown'), r.error.currentBody);
       return r.value;
-    },
-    draft, prepareNoteDraft,
-    async identity() { return replyValue(jsonReply(await whoami(), 'whoami')); },
-    node: ref => node(ref, async (cmd, id) => replyValue(await cliReply(cmd, id, null))),
-    showLinks(name, title, links) {
-      const b = Ed.getBufferCreate(name);
-      show(b, [`# ${oneLine(title)}`, '', ...linkLines(links)].join('\n') + '\n', null);
-      b.pt = 0;
-      return b;
-    },
-    tasksOf, refOfTask, oneLine, namedTags, replacedText, linkOnLine,
+    }),
+    fields: x => changeFields(x), TEXT,
   },
 };
 })();

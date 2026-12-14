@@ -574,11 +574,14 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
 }
 
 #[test]
-fn unusable_write_replies_refetch_the_item_or_creation_list() {
+fn unusable_write_replies_read_the_dashboard_again_or_refetch_the_creation_list() {
     let (dir, mut t) = fixture("brain-unknown");
     go(&mut t, "Alpha next task");
-    replace_title(&mut t, "Alpha next task", "Unconfirmed edit", b"item refetched");
-    argv(&dir, r#"["--json","show","--","alpha-id"]"#);
+    // As on the agenda: a change whose answer is lost is never sent again, nor refetched on its own.
+    replace_title(&mut t, "Alpha next task", "Unconfirmed edit", b"Brain may have made it");
+    assert_eq!(calls(&dir, r#""show""#), 0);
+    assert_eq!(calls(&dir, "--title=Unconfirmed edit"), 1);
+    action(&mut t, "g", b"Unconfirmed edit");
     dump(&mut t);
     let text = read(dir.join("status.out"));
     assert!(text.contains("Unconfirmed edit") && !text.contains("[saving"));
