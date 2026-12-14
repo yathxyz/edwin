@@ -441,6 +441,29 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   await echo(/Recovered unsaved edits for \*new\*/);
   assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [null, 'unnamed draft', true]);
 });
+for (const fallback of [false, true]) test(`note capture only creates absent Browser files (${fallback ? 'IndexedDB' : 'OPFS'})`,
+  { timeout: 15000, skip: !web }, async t => {
+    const { evaluate, reload } = await editor(t, fallback);
+    await evaluate(`L.evalText('(set! note-capture-templates (list (list "n" "Note" "capture.md" "%?" (list))))')`);
+    const file = '/browser/capture.md';
+    const read = () => evaluate(`EdHost.asyncFiles.read("${file}").then(s => s === null ? null : new TextDecoder().decode(s.bytes))`);
+    await evaluate(`EdHost.asyncFiles.write("${file}", new Uint8Array())`);
+    const capture = () => evaluate(`Notes.createNote("Synthetic").then(n => [n.buffer.file, n.buffer.text, n.buffer.modified], e => Ed.errorText(e))`);
+    assert.match(await capture(), /already exists/);
+    assert.equal(await read(), '');
+    await evaluate(`EdHost.asyncFiles.remove("${file}")`);
+    const [path, text, dirty] = await capture();
+    assert.equal(path, file);
+    assert.equal(dirty, false);
+    assert.match(text, /^---\nid: .+\ntitle: "Synthetic"\n/);
+    assert.equal(await read(), text);
+    assert.notEqual(await evaluate('Ed.E.current.file'), file, 'capture itself does not select the buffer');
+    const id = /^---\nid: ([^\n]+)/.exec(text)![1];
+    await reload();
+    await evaluate(`L.call('brain-node-find', ['markdown-id:${id}'])`);
+    assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text]'), [file, text],
+      'an indexed visit reads the same browser store that accepted the capture');
+  });
 
 for (const fallback of [false, true]) test(`private checked saves keep recovery off (${fallback ? 'IndexedDB' : 'OPFS'})`,
   { timeout: 15000, skip: !web }, async t => {
@@ -468,6 +491,9 @@ for (const fallback of [false, true]) test(`private checked saves keep recovery 
     assert.equal(await read(), null);
 
     await evaluate('EdHost.allowPrivateBrowserWrites = true');
+    await evaluate(`L.evalText('(set! note-capture-templates (list (list "n" "Note" "not-a-save.md" "%?" (list))))')`);
+    assert.match(await evaluate(`Notes.createNote("Synthetic private note").then(() => "", e => Ed.errorText(e))`), /private/i);
+    assert.equal(await read('/browser/not-a-save.md'), null, 'the explicit-save opt-in does not authorize capture');
     await checkJournal();
     assert.match(await schemeError('write-file', '["/browser/background.txt"]'), /Private buffers cannot write browser files/);
     assert.match(await schemeError('write-region', '[false, false, "/browser/unchecked.txt"]'), /confirm a private browser save/);

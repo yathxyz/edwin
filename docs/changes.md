@@ -6,6 +6,11 @@
   text still own the insertion after the prompt. Nonexistent local times
   are refused rather than silently shifted across a daylight-saving gap.
 
+- Markdown note capture never replaces an existing note, even an empty
+  one or one created by another frame while choosing the template. Note
+  IDs are assigned only in whole notes. Following an indexed ID checks
+  the live text before displaying it.
+
 ## 0.13.2
 
 - Edwind's `list-threads` now opens a private, paged report. Use `[` and

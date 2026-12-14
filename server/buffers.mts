@@ -949,7 +949,10 @@ export class Buffers {
      that directory changes its ctime, not its identity or permissions. */
   private saveAsName(name: string, file: string) {
     const lexical = lexicalPath(this.auth, name), entry = realEntry(lexical), resolved = this.auth.parseId(lexical);
-    if (this.auth.inRefused(entry) || resolved.kind !== 'file' || resolved.real !== file)
+    const relative = windows ? windowsPathId(name).kind === 'relative' : !/^(?:\/|~(?:\/|$))/.test(name);
+    const root = relative ? this.auth.realNotesDir() : null;
+    if (this.auth.inRefused(entry) || resolved.kind !== 'file' || resolved.real !== file ||
+        root !== null && (!under(entry, root) || !under(file, root)))
       throw new ProtoError('refused_path', `${name}: save-as name no longer resolves to the approved file`);
     const p = fs.statSync(path.dirname(entry), { bigint: true }), st = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
     return { entry, parent: `${p.dev}:${p.ino}:${p.mode}:${p.uid}:${p.gid}`, stamp: st && listedStamp(st), link: !!st?.isSymbolicLink() };

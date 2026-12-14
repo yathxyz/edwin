@@ -2152,7 +2152,7 @@ interface EdApi {
   fileStoreLabel(buffer: EdBuffer): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null;
-  openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
+  openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null | Promise<EdBuffer | null>;
   saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
@@ -2376,7 +2376,7 @@ interface EdSyncApi {
   calls: Map<unknown, unknown>;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
   open(id: string, opts?: { create?: boolean; boundedBytes?: number; incarnation?: string; register?: EdRegisterCancel }): Promise<EdBuffer | null>;
-  visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
+  visit(id: string, display?: boolean, background?: boolean, options?: { existingOnly: true }): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
@@ -2579,6 +2579,7 @@ type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
 type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
 interface EdCheckedLocalVisit {
   real?: string;
+  existingOnly?: boolean; // An indexed location is not a request for a new file.
   fresh?: boolean;
   created?(b: EdBuffer, retire: () => void): void;
 }

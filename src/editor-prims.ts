@@ -2241,7 +2241,7 @@ Ed.beginFileVisit = (display, background) => {
 const privateLocalVisits = new WeakSet<EdBuffer>();
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
 function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null;
-function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | Promise<EdBuffer> | null;
+function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | Promise<EdBuffer> | null;
 function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background = false, coding?: EdFileCoding, listed = false, checked?: EdCheckedLocalVisit) {
   const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
   const files = host.files;
@@ -2258,6 +2258,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     show: boolean, stamp: string | null | undefined, revision?: string | null) {
     const diskRevision = typeof snapshot === 'object' && snapshot && 'diskRevision' in snapshot ? snapshot.diskRevision : undefined;
     const content = snapshot && typeof snapshot === 'object' && !('rope' in snapshot || 'text' in snapshot) ? null : snapshot;
+    if (checked?.existingOnly && content === null) return signal('file-error', `${name}: no file at indexed location`);
     const label = read || host.asyncFiles ? fileLabel(file) : name, mode = Ed.modeFor(name);
     const b = Ed.newFileBuffer(label);
     Ed.registerBuffer(b);
@@ -2294,7 +2295,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       else { Ed.installDiskFile(b, content); installed(); }
     }
     if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
-    Ed.hooks.visited?.(b, file, true, checked?.fresh ? false : undefined);
+    Ed.hooks.visited?.(b, file, true, checked?.fresh || checked?.existingOnly && !show ? false : undefined);
     if (show) {
       Ed.setWindowBuffer(b);
       if (content === null) Ed.message('(New file)');
@@ -2311,7 +2312,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const opened = browser.read(file).then(snapshot => {
       const show = destination.current(), old = findLocalFile(file);
       const content = snapshot ? { ...EdFileCodec.decode(snapshot.bytes, coding), revision: snapshot.revision }
-        : file.startsWith('/browser/') ? shippedConfig(file.slice('/browser/'.length)) : null;
+        : !checked?.existingOnly && file.startsWith('/browser/') ? shippedConfig(file.slice('/browser/'.length)) : null;
       const b = old ? useExisting(old, show) : install(content, show, undefined, snapshot?.revision ?? null);
       if (show && background && b !== origin) Ed.runHookSafely('window-configuration-change-hook', []);
       Ed.scheduleRender();
@@ -2352,7 +2353,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     else {
       if (!listed) stamp = diskStamp(file);
       content = read ? read(file) : files?.readDisk ? files.readDisk(file, coding)
-        : Ed.Store.get(file) ?? (files ? null : shippedConfig(name));
+        : Ed.Store.get(file) ?? (files || checked?.existingOnly ? null : shippedConfig(name));
     }
   } catch (e) { return cannotRead(e); }
   return read && content === null ? null : install(content, display, stamp);
@@ -4506,6 +4507,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
   ['notes-civil.scm', 'after-snapshot'], ['notes-date.scm', 'after-snapshot'],
+  ['notes-capture.scm', 'after-snapshot'], ['notes-id.scm', 'after-snapshot'],
   ['scheme-repl.scm', 'after-snapshot'], ['scheme-source.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],

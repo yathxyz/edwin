@@ -548,9 +548,8 @@ async function visitJournal(args: SchemeValue[]) {
       !(direction === intern('day') ? typeof date === 'string' : date === false))
     return signal('wrong-type-argument', 'Expected a calendar date and day, or #f and previous/next');
   const inside = cur().brainNote?.journal, exact = direction === intern('day');
-  // Resolve the date expression and zone in the same synchronous turn. For
-  // navigation the starting day belongs to the entry, not today's local zone.
-  const day = exact ? L.call('notes-parse-date', [date]) : inside?.date;
+  // For navigation the starting day belongs to the entry, not today's local zone.
+  const day = exact ? date : inside?.date;
   if (!journalDay(day)) return signal('user-error', exact ? 'Not a journal date in the local time zone' : 'Visit a Brain journal entry first');
   const zoneAtVisit = exact ? (Ed.host.localTimeZone ? Ed.host.localTimeZone() ?? '' : Intl.DateTimeFormat().resolvedOptions().timeZone) : inside!.tz;
   const { active } = brainTarget(), client = journalClient(exact ? undefined : inside?.route), choice = L.get('journal-hiding-tag');
@@ -740,16 +739,15 @@ async function prepareNoteDraft(n: BrainNode, legacy = false): Promise<() => EdB
   };
 }
 
-async function openNoteLocation(hit: NotesLocation, local: boolean, active?: () => boolean): Promise<EdBuffer | false> {
-  if ('buffer' in hit) {
-    Ed.setWindowBuffer(hit.buffer); hit.buffer.pt = hit.pos;
-    if (hit.pos) { Markdown.reveal(hit.buffer, hit.pos); E.recenter = 'center'; }
-    return hit.buffer;
-  }
-  const b = local ? await Ed.openLocalFile(hit.path, true) : await Notes.visitNote(hit.path);
-  if (!(b instanceof Ed.Buffer)) return false;
-  b.pt = lineStartB(b, hit.line);
-  if (hit.line > 1 && (!active || E.current === b)) { Markdown.reveal(b, b.pt); E.recenter = 'center'; }
+async function openNoteLocation(hit: NotesLocation, id: string, served: boolean, active?: () => boolean): Promise<EdBuffer | false> {
+  const b = 'buffer' in hit ? hit.buffer : served ? await Ed.sync.visit(hit.path, false, false, { existingOnly: true }) :
+    await Ed.openLocalFile(hit.path, false, undefined, false, undefined, false, { existingOnly: true });
+  if (active && !active()) return false;
+  const pos = b && Ed.bufferLive(b) && !!b.shared === served ? Notes.idPosition(b, id) : -1;
+  if (!b || pos < 0) return signal('user-error', `Note index no longer identifies "${id}" in ${b && b.file || 'its source'}`);
+  Ed.setWindowBuffer(b); b.pt = pos;
+  if (b.file) H.visited?.(b, b.file, false, true);
+  if (pos) { Markdown.reveal(b, pos); E.recenter = 'center'; }
   return b;
 }
 
@@ -781,9 +779,11 @@ async function prepareNode(n: BrainNode, legacy: boolean): Promise<() => EdBuffe
 async function open(ref: string, active?: () => boolean): Promise<EdBuffer | false> {
   const id = ref.startsWith(`${NOTE_SCHEME}:`) ? ref.slice(NOTE_SCHEME.length + 1) : null;
   if (id !== null) {
+    active ??= brainTarget().active;
+    const served = Notes.serverFiles();
     const hit = await Notes.findId(id);
     if (active && !active()) return false;
-    if (hit) return openNoteLocation(hit, false, active);
+    if (hit) return openNoteLocation(hit, id, served, active);
     if (!hasBrain()) return signal('user-error', `Cannot find Markdown note ID "${id}"`);
   }
   const result = await nodeForOpen(ref).catch(async error => {
@@ -791,7 +791,7 @@ async function open(ref: string, active?: () => boolean): Promise<EdBuffer | fal
     const local = await Notes.findId(id, true);
     if (!local) throw error;
     if (active && !active()) return null;
-    const b = await openNoteLocation(local, true, active);
+    const b = await openNoteLocation(local, id, false, active);
     if (b) Ed.message(`${Ed.errorText(error)}: following the ID in ${Ed.fileLabel(b.file ?? b.name)}`);
     return b || null;
   });
@@ -876,9 +876,12 @@ CMD('brain-node-find', () => readNode('Node: ', ''),
   async ([ref, title]: SchemeValue[]) => {
     const r = refOf(ref);
     if (r) { await open(r); return false; }
-    const nd = await Notes.createNote(titleOf(title)), b = await Notes.visitNote(nd.file);
-    if (b instanceof Ed.Buffer) b.pt = Math.min(nd.cursor, b.rope.length);
-    Ed.message(`New note ${nd.file}`); return false;
+    const frame = E.frame ?? E.implicit, nd = await Notes.createNote(titleOf(title));
+    return Ed.withCommandFrame(frame, () => {
+      Ed.setWindowBuffer(nd.buffer); nd.buffer.pt = Math.min(nd.cursor, nd.buffer.rope.length);
+      if (nd.buffer.file) H.visited?.(nd.buffer, nd.buffer.file, false, true);
+      Ed.message(`New note ${nd.file}`); return false;
+    });
   });
 CMD('brain-node-insert', async () => {
   const b = cur(); let sel = null;

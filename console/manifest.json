@@ -133,6 +133,8 @@
   "scm/saved-layouts.scm",
   "scm/notes-civil.scm",
   "scm/notes-date.scm",
+  "scm/notes-capture.scm",
+  "scm/notes-id.scm",
   "scm/scheme-repl.scm",
   "scm/scheme-source.scm",
   "scm/cursor-commands.scm",
