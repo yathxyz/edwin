@@ -18,6 +18,9 @@
 (define-derived-mode brain-agenda-mode markdown-mode "Agenda"
   "View and change tasks stored by Brain."
   (set-buffer-read-only! #t))
+(define-derived-mode brain-status-mode special-mode "Brain Status"
+  "The Brain dashboard: today's agenda, next and waiting tasks, recent notes and what was done (? lists its keys)."
+  (set-buffer-read-only! #t))
 (set! evil-motion-state-modes (append evil-motion-state-modes '(brain-agenda-mode brain-mode brain-status-mode)))
 
 (evil-define-key 'motion 'brain-agenda-mode
