@@ -901,12 +901,12 @@ L.D('%brain-note-save-and-quit', '', 'Save the held note before closing it (inte
 /* What Scheme's node commands ask of the host: opening, the note at point, and the journal's own route. */
 async function openOrCapture([ref, title]: SchemeValue[]): Promise<SchemeValue> {
   const r = refOf(ref);
-  if (r) return open(r, brainTarget().active);
+  if (r) { await open(r, brainTarget().active); return false; }
   const frame = E.frame ?? E.implicit, nd = await Notes.createNote(titleOf(title));
   return Ed.withCommandFrame(frame, () => {
     Ed.setWindowBuffer(nd.buffer); nd.buffer.pt = Math.min(nd.cursor, nd.buffer.rope.length);
     if (nd.buffer.file) H.visited?.(nd.buffer, nd.buffer.file, false, true);
-    Ed.message(`New note ${nd.file}`); return nd.buffer;
+    Ed.message(`New note ${nd.file}`); return false;
   });
 }
 const openProc = L.D<SchemeProcedure>('%brain-open', 'REF TITLE', 'Open the node REF: a projected note as its file, a held note as editable Markdown, anything else as a record. With REF #f, capture and visit a Markdown note titled TITLE (internal).', openOrCapture);

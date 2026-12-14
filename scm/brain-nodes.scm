@@ -102,7 +102,7 @@
       (unless (current?)
         (set! timer (%brain-debounce brain--debounce-ms (lambda () (ask text publish flash))))))
     (let* ((read (%brain-read-node prompt initial (list->vector (map car shown)) (list->vector (map cdr shown))
-                                    change brain--annotation supersede))
+                                   change brain--annotation supersede))
            (text (vector-ref read 0)) (row (vector-ref read 1)) (input (string-trim typed))
            (pick (lambda (r) (cons (vector-ref r 0) (vector-ref r 2)))))
       (cond ((and row (vector-ref read 2)) (pick row))

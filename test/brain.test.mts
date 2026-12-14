@@ -1122,7 +1122,7 @@ test('a title lookup after RET that answers after C-g opens nothing', async t =>
 
 test('closing one of two Workbench cards during a Brain lookup shows nothing in the other card', async t => {
   const origin = await visit('host.md'), buffers = E.buffers.length;
-  const card = (b: EdBuffer) => Ed.makeFrame(null, { buffer: b, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const card = (b: typeof origin) => Ed.makeFrame(null, { buffer: b, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
   const other = Ed.getBufferCreate('*other card*'), closing = card(origin), open = card(other);
   t.after(() => { for (const f of [closing, open]) if (E.frames.includes(f)) f.destroy(); L.call('kill-buffer', [other]); });
   Ed.selectFrame(closing);
