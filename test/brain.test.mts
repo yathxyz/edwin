@@ -8,7 +8,7 @@
 // change the task at point against the revision shown, say what brain replaced and what it refused;
 // a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
 // Held notes are fileless Markdown, saved against the exact revision read, using a notes-only token.
-import { test, before, after, type TestContext } from 'node:test';
+import { test, before, after, afterEach, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1463,22 +1463,27 @@ test('Markdown identifiers live in front matter; requesting an ID twice keeps it
 });
 
 test('the shared calendar parser accepts offsets and rejects impossible dates and times', () => {
-  const notes = runtime.Notes, date = new Date(2026, 10, 10, 9);
-  assert.equal(notes.strftime('%F', notes.parseDate('+3d', date).date), '2026-11-13');
-  assert.equal(notes.strftime('%FT%H:%M', notes.parseDate('Monday 08:30', date).date), '2026-11-16T08:30');
-  const rolled = notes.parseDate('2026-11-13 24:30', date);
-  assert.equal(notes.strftime('%F', rolled.date) + 'T' + rolled.time, '2026-11-14T00:30');
+  useTaskClock();
+  const parsed = (s: string) => L.call('notes--parse-iso', [s]);
+  assert.equal(parsed('+3d'), '2026-11-13');
+  assert.equal(parsed('Monday 08:30'), '2026-11-16T08:30');
+  assert.equal(parsed('2026-11-13 24:30'), '2026-11-14T00:30');
   for (const invalid of ['2026-02-30', '2026-03-12T24:30', 'tom 9:99', '2026-03-12 or so'])
-    assert.equal(notes.parseDate(invalid, date), null, invalid);
+    assert.equal(parsed(invalid), false, invalid);
 });
 
 /* ---------- tasks ---------- */
-const NotesCore = (): EdwinCore => runtime.Notes;
+let frameClock: EdwinCore;
+function useTaskClock() {
+  frameClock ??= L.get('current-time');
+  L.evalText(`(define (current-time) ${+new Date(2026, 10, 10, 9) / 1000})`);
+}
+afterEach(() => { if (frameClock) { L.set('current-time', frameClock); frameClock = undefined; } });
 const agenda = (): EdwinCore => Ed.getBuffer('*Agenda*');
 const body = (): string[] => agenda().text.split('\n');
 /* The agenda (a) or the task list (t) from host.md, with Brain's tasks as new and today a Tuesday. */
 async function showTasks(k: 'a' | 't') {
-  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
+  useTaskClock();
   resetTasks();
   await visit('host.md');
   const was = agenda() && agenda().agenda;
@@ -2137,7 +2142,7 @@ test('a late edit of a task capture is kept while the earlier revision is acknow
 });
 
 test('a task starts with the tags of brain-task-tags, the selection and the id of the note at point; its keys set its fields', async () => {
-  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
+  useTaskClock();
   resetTasks();
   const note = await visit('alpha.md');
   note.pt = note.text.indexOf('Under the section.');
@@ -2173,7 +2178,7 @@ test('a task starts with the tags of brain-task-tags, the selection and the id o
 });
 
 test('fields typed by hand are read as the keys write them; a line brain cannot take is said by its number, and the buffer stays', async () => {
-  NotesCore().now = () => new Date(2026, 10, 10, 9, 0);
+  useTaskClock();
   resetTasks();
   await visit('host.md');
   const b = await capture(); await keys('ESC');

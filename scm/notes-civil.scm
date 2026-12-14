@@ -1,0 +1,135 @@
+;; Gregorian day arithmetic, independent of the frame's zone. Count from
+;; 1970-01-01 using March-based years so each leap day ends its year.
+(define (notes--ordinal y m d)
+  (let* ((y (+ y (floor-quotient (- m 1) 12))) (m (+ 1 (modulo (- m 1) 12)))
+         (y (if (< m 3) (- y 1) y)) (m (if (< m 3) (+ m 9) (- m 3))))
+    (+ (* 365 y) (floor-quotient y 4) (- (floor-quotient y 100)) (floor-quotient y 400)
+       (quotient (+ (* 153 m) 2) 5) d -719469)))
+(define (notes--ordinal-of date)
+  (notes--ordinal (vector-ref date 0) (vector-ref date 1) (vector-ref date 2)))
+(define (notes--ordinal-day n)
+  (vector-copy (decode-wall-time (* n 86400) 'utc) 0 3))
+(define (notes--add-days date n) (notes--ordinal-day (+ (notes--ordinal-of date) n)))
+(define (notes--weekday date) (modulo (+ (notes--ordinal-of date) 4) 7))
+(define (notes--exact-day y m d)
+  (and (<= 1 m 12) (<= 1 d 31)
+       (let ((date (notes--ordinal-day (notes--ordinal y m d))))
+         (and (= m (vector-ref date 1)) date))))
+
+;; Look for an instant bearing the label, not a local midnight. The UTC day
+;; number only brackets the search; offsets are less than one day in magnitude.
+;; A backward transition can repeat a day but doesn't skip labels.
+(define (notes--day-exists? date)
+  (let* ((n (notes--ordinal-of date)) (start (* n 86400)))
+    (let find ((lo (max -8640000000000 (- start 86400))) (hi (min 8640000000000 (+ start 172799))))
+      (and (<= lo hi)
+           (let* ((mid (floor-quotient (+ lo hi) 2))
+                  (at (notes--ordinal-of (decode-wall-time mid 'local))))
+             (cond ((= at n) #t) ((< at n) (find (+ mid 1) hi)) (else (find lo (- mid 1)))))))))
+
+(define notes--weekdays '#("Sunday" "Monday" "Tuesday" "Wednesday" "Thursday" "Friday" "Saturday"))
+(define notes--months '#("January" "February" "March" "April" "May" "June" "July" "August" "September" "October" "November" "December"))
+(define notes--time-rx (regexp "(^|\\s|(?<=\\d)t)(\\d{1,2}):(\\d{2})$"))
+(define notes--interval-rx (regexp "^([+-]\\d+)([dwmy])?$"))
+(define notes--ymd-rx (regexp "^(\\d{4})-(\\d{1,2})-(\\d{1,2})$"))
+(define notes--md-rx (regexp "^(\\d{1,2})[-/](\\d{1,2})$"))
+(define notes--d-rx (regexp "^(\\d{1,2})$"))
+(define (notes--abbr name) (substring name 0 3))
+
+(define (notes--parse-label s base)
+  (let ((y (vector-ref base 0)) (m (vector-ref base 1)) (d (vector-ref base 2)))
+    (cond
+     ((member s '("" "today" ".")) (vector-copy base 0 3))
+     ((member s '("tomorrow" "tom")) (notes--add-days base 1))
+     ((string=? s "yesterday") (notes--add-days base -1))
+     ((regexp-match notes--interval-rx s) =>
+      (lambda (hit)
+        (let ((n (string->number (cadr hit))))
+          (case (caddr hit)
+            (("m") (notes--ordinal-day (notes--ordinal y (+ m n) d)))
+            (("y") (notes--ordinal-day (notes--ordinal (+ y n) m d)))
+            (("w") (notes--add-days base (* 7 n)))
+            (else (notes--add-days base n))))))
+     ((regexp-match notes--ymd-rx s) =>
+      (lambda (hit) (apply notes--exact-day (map string->number (cdr hit)))))
+     ((regexp-match notes--md-rx s) =>
+      (lambda (hit)
+        (let ((mm (string->number (cadr hit))) (dd (string->number (caddr hit))))
+          (notes--exact-day (if (or (< mm m) (and (= mm m) (< dd d))) (+ y 1) y) mm dd))))
+     ((regexp-match notes--d-rx s) =>
+      (lambda (hit)
+        (let* ((dd (string->number (cadr hit))) (mm (if (< dd d) (+ m 1) m)))
+          (if (= mm 13) (notes--exact-day (+ y 1) 1 dd) (notes--exact-day y mm dd)))))
+     (else
+      (let find ((i 0))
+        (and (< i 7)
+             (let ((name (string-downcase (vector-ref notes--weekdays i))))
+               (if (or (string=? s name) (string=? s (notes--abbr name)))
+                   (notes--add-days base (+ 1 (modulo (- i (notes--weekday base) 1) 7)))
+                   (find (+ i 1))))))))))
+
+(define (notes--parse input base-seconds)
+  (guard (e ((memq (error-kind e) '(invalid-wall-time wall-time-gap)) #f))
+    (let* ((s (string-downcase (string-trim input))) (tm (regexp-match notes--time-rx s))
+           (h (and tm (string->number (caddr tm)))) (m (and tm (string->number (cadddr tm))))
+           (label (if tm (string-trim (substring s 0 (- (string-length s) (string-length (car tm))))) s)))
+      (and (or (not tm) (and (<= h 24) (<= m 59) (not (and (= h 24) (string=? (cadr tm) "t")))))
+           (let ((date (notes--parse-label label (decode-wall-time base-seconds 'local))))
+             (and date
+                  (cond
+                   ((not tm) (and (notes--day-exists? date) (vector date #f #f)))
+                   (else
+                    (and (or (< h 24) (notes--day-exists? date))
+                         (let ((date (if (= h 24) (notes--add-days date 1) date)) (h (modulo h 24)))
+                           (encode-wall-time (vector (vector-ref date 0) (vector-ref date 1) (vector-ref date 2) h m 0)
+                                             'local 'earlier)
+                           (vector date h m)))))))))))
+
+(define (notes--pad n width ch)
+  (let ((s (number->string n))) (string-pad-left s (max width (string-length s)) ch)))
+(define (notes--p2 n) (notes--pad n 2 #\0))
+(define (notes--hm h m) (string-append (notes--p2 h) ":" (notes--p2 m)))
+(define (notes--day-string date)
+  (string-append (notes--pad (vector-ref date 0) 4 #\0) "-"
+                 (notes--p2 (vector-ref date 1)) "-" (notes--p2 (vector-ref date 2))))
+(define (notes--iso parsed)
+  (let ((day (notes--day-string (vector-ref parsed 0))) (h (vector-ref parsed 1)))
+    (if h (string-append day "T" (notes--hm h (vector-ref parsed 2))) day)))
+
+(define notes--format-rx (regexp "%([YmdHMSFTzaAbBeIpjuwy%])"))
+(define (notes--format-day fmt date)
+  (regexp-replace notes--format-rx fmt
+    (lambda (_ code)
+      (case code
+        (("Y") (number->string (vector-ref date 0)))
+        (("m") (notes--p2 (vector-ref date 1)))
+        (("d") (notes--p2 (vector-ref date 2)))
+        (("H") (notes--p2 (vector-ref date 3)))
+        (("M") (notes--p2 (vector-ref date 4)))
+        (("S") (notes--p2 (vector-ref date 5)))
+        (("F") (notes--day-string date))
+        (("T") (string-append (notes--hm (vector-ref date 3) (vector-ref date 4)) ":" (notes--p2 (vector-ref date 5))))
+        (("z") (let* ((o (truncate (vector-ref date 6))) (a (abs o)))
+                 (string-append (if (< o 0) "-" "+") (notes--p2 (quotient a 60)) (notes--p2 (modulo a 60)))))
+        (("a" "A") (let ((name (vector-ref notes--weekdays (notes--weekday date))))
+                       (if (string=? code "a") (notes--abbr name) name)))
+        (("b" "B") (let ((name (vector-ref notes--months (- (vector-ref date 1) 1))))
+                       (if (string=? code "b") (notes--abbr name) name)))
+        (("e") (notes--pad (vector-ref date 2) 2 #\space))
+        (("y") (notes--p2 (remainder (vector-ref date 0) 100)))
+        (("j") (notes--pad (+ 1 (- (notes--ordinal-of date) (notes--ordinal (vector-ref date 0) 1 1))) 3 #\0))
+        (("u") (number->string (+ 1 (modulo (- (notes--weekday date) 1) 7))))
+        (("w") (number->string (notes--weekday date)))
+        (("I") (notes--p2 (+ 1 (modulo (- (vector-ref date 3) 1) 12))))
+        (("p") (if (< (vector-ref date 3) 12) "AM" "PM"))
+        (else "%")))))
+(define (notes--strftime fmt instant-seconds)
+  (notes--format-day fmt (decode-wall-time instant-seconds 'local)))
+
+(define (notes-parse-date text)
+  "Return the calendar date named by TEXT as YYYY-MM-DD, or #f."
+  (let ((parsed (notes--parse text (current-time))))
+    (and parsed (notes--day-string (vector-ref parsed 0)))))
+(define (journal-day-string #!optional milliseconds)
+  "Return the local calendar day at MILLISECONDS since the epoch, or today if omitted."
+  (notes--day-string (decode-wall-time (if milliseconds (/ milliseconds 1000) (current-time)) 'local)))

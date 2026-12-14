@@ -419,7 +419,8 @@ defineConditionType('command-interrupted', 'quit');
 for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'module-error', 'server-only', 'edit-conflict', 'timeout',
   'http-error', 'wrong-number-of-arguments', 'divide-by-zero', 'syntax-error', 'read-error', 'assertion-failed', 'recursion-depth', 'control-error',
   'buffer-read-only', 'search-failed', 'beginning-of-buffer', 'end-of-buffer', 'beginning-of-line', 'end-of-line', 'scan-error', 'void-function',
-  'invalid-regexp', 'setting-constant', 'ship-error', 'job-error', 'no-worker', 'thread-died', 'thread-cancelled']) defineConditionType(k, 'error');
+  'invalid-regexp', 'setting-constant', 'ship-error', 'job-error', 'no-worker', 'thread-died', 'thread-cancelled',
+  'invalid-wall-time', 'wall-time-gap', 'wall-time-fold']) defineConditionType(k, 'error');
 defineConditionType('cannot-block', 'control-error'); defineConditionType('args-out-of-range', 'range-error'); defineConditionType('end-of-file', 'read-error'); defineConditionType('thread-timeout', 'timeout');
 
 /* ---------- signalling: handlers run before unwinding ---------- */
@@ -4108,6 +4109,74 @@ D('compose', '. fs', 'Composition of the procedures.', fs => args => { let v = a
 D('runtime', '', 'Seconds since the epoch.', () => Date.now() / 1000);
 D('real-time', '', 'Milliseconds since the epoch.', () => Date.now());
 D('current-time', '', 'Seconds since the epoch.', () => Date.now() / 1000);
+const wallDay = 86_400_000, wallLimit = 8.64e15;
+// A 400-year shift keeps the Gregorian calendar intact even when the local
+// civil label at a Date range endpoint would lie outside the UTC range.
+function wallMillis(date: Date, y: number, m: number, d: number, h: number, min: number, s: number) {
+  const era = Math.floor(y / 400);
+  date.setTime(0);
+  date.setUTCFullYear(y - era * 400, m - 1, d);
+  return date.getUTCMonth() === m - 1 ? date.setUTCHours(h, min, s, 0) + era * 146097 * wallDay : NaN;
+}
+function localWallMillis(date: Date) {
+  return wallMillis(date, date.getFullYear(), date.getMonth() + 1, date.getDate(),
+    date.getHours(), date.getMinutes(), date.getSeconds());
+}
+D('decode-wall-time', 'instant zone', 'Decode epoch seconds in UTC or the local zone as #(year month day hour minute second offset-minutes).', ([instant, zone]) => {
+  if (typeof instant !== 'number' || !(Math.abs(instant) <= wallLimit / 1000) || (zone !== intern('utc') && zone !== intern('local')))
+    throw new SchemeError('invalid-wall-time', 'decode-wall-time: invalid instant or zone', allocatedVector([instant, zone]));
+  const time = Math.floor(instant) * 1000, date = new Date(time);
+  if (zone === intern('utc'))
+    return allocatedVector([date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds(), 0]);
+  const y = date.getFullYear(), m = date.getMonth() + 1, d = date.getDate(), h = date.getHours(), min = date.getMinutes(), s = date.getSeconds();
+  return allocatedVector([y, m, d, h, min, s, (wallMillis(date, y, m, d, h, min, s) - time) / 60_000]);
+});
+D('encode-wall-time', 'civil zone disambiguation', 'Encode civil fields as epoch seconds; a fold requires earlier or later, and gaps are refused.', ([civil, zone, policy]) => {
+  const utc = zone === intern('utc');
+  if ((!utc && zone !== intern('local')) || (policy !== intern('reject') && policy !== intern('earlier') && policy !== intern('later')) ||
+      !Array.isArray(civil) || (civil.length !== 6 && civil.length !== 7) ||
+      (civil.length === 7 && (typeof civil[6] !== 'number' || !(Math.abs(civil[6]) < 1440))))
+    throw new SchemeError('invalid-wall-time', 'encode-wall-time: invalid vector, zone or disambiguation', allocatedVector([civil, zone, policy]));
+  for (let i = 0; i < 6; i++) if (!Number.isInteger(civil[i]))
+    throw new SchemeError('invalid-wall-time', 'encode-wall-time: expected integer civil fields', allocatedVector([civil]));
+  const [y, m, d, h, min, s] = civil as number[];
+  if (y < -271821 || y > 275760 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || min < 0 || min > 59 || s < 0 || s > 59)
+    throw new SchemeError('invalid-wall-time', 'encode-wall-time: civil fields out of range', allocatedVector([civil]));
+  const date = new Date(0), wall = wallMillis(date, y, m, d, h, min, s);
+  if (!(Math.abs(wall) <= wallLimit + (utc ? 0 : wallDay)))
+    throw new SchemeError('invalid-wall-time', 'encode-wall-time: invalid date or instant out of range', allocatedVector([civil, zone]));
+  if (utc) return wall / 1000;
+
+  // Native offsets are less than a day and IANA transitions are more than
+  // a day apart. Sample both ends and the middle of the candidate window,
+  // then round-trip each distinct offset, including historical seconds.
+  const start = Math.max(-wallLimit, wall - wallDay), end = Math.min(wallLimit, wall + wallDay);
+  let first = Infinity, last = -Infinity, previousOffset = NaN, outside = false;
+  for (let t = start;; t = Math.min(t + wallDay, end)) {
+    date.setTime(t);
+    const offset = localWallMillis(date) - t;
+    if (offset !== previousOffset) {
+      previousOffset = offset;
+      const candidate = wall - offset;
+      if (Math.abs(candidate) > wallLimit) outside = true;
+      else {
+        date.setTime(candidate);
+        if (localWallMillis(date) === wall) {
+          first = Math.min(first, candidate);
+          last = Math.max(last, candidate);
+        }
+      }
+    }
+    if (t === end) break;
+  }
+  if (first === Infinity) {
+    if (outside) throw new SchemeError('invalid-wall-time', 'encode-wall-time: instant out of range', allocatedVector([civil, zone]));
+    throw new SchemeError('wall-time-gap', 'encode-wall-time: local time does not exist', allocatedVector([civil]));
+  }
+  if (first !== last && policy === intern('reject'))
+    throw new SchemeError('wall-time-fold', 'encode-wall-time: local time is ambiguous', allocatedVector([civil]));
+  return (policy === intern('later') ? last : first) / 1000;
+});
 D('current-seconds', '', 'Seconds since the epoch.', () => Date.now() / 1000);
 D('performance-now', '', 'High-resolution milliseconds.', () => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
 D('exit', '[code]', 'Not available in the editor.', () => { throw err('exit: the editor cannot exit'); });

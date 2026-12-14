@@ -133,7 +133,7 @@ function resumeRefresh(s: Status) {
 }
 
 async function loadSnapshot(s: Status) {
-  const generation = ++s.refresh, day = Notes.strftime('%F', Notes.now());
+  const generation = ++s.refresh, day = L.S.str(L.call('journal-day-string'));
   s.loading = true;
   render(s);
   const failed = (err: unknown, ...group: Section[]) => {
@@ -589,7 +589,7 @@ CMD('brain-status', '', '', 'Open the local Brain CLI dashboard.', () => {
   if (!s || b.mode !== MODE) {
     Ed.switchMajorMode(b, MODE);
     b.evilState = 'motion'; b.readOnly = true;
-    s = { b, identity: 'Identity not loaded', day: Notes.strftime('%F', Notes.now()), folded: new Set(),
+    s = { b, identity: 'Identity not loaded', day: L.S.str(L.call('journal-day-string')), folded: new Set(),
       rows: { agenda: [], next: [], waiting: [], notes: [], done: [] }, items: new Map(), lines: [], errors: {}, pending: new Map(),
       refresh: 0, loading: false, reading: null, regionEpoch: 0, reselect: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo' };
     models.set(b, s);
@@ -646,11 +646,8 @@ editTask('p', 'priority', 'Set priority', async () => {
 });
 for (const [key, name, field] of [['d', 'due', 'due'], ['s', 'schedule', 'scheduled']]) {
   editTask(key, name, `Set or clear ${field} date`, async () => {
-    const value = (await Ed.readMini(`${field}: +3d, mon, YYYY-MM-DD; blank clears: `, '', null, { kind: 'notes-date' })).trim();
-    if (!value) return { [field]: null };
-    const date = Notes.parseDate(value);
-    if (!date) return signal('user-error', `Not a date: ${value}`);
-    return { [field]: Notes.strftime(date.time ? '%FT%H:%M' : '%F', date.date) };
+    const date = await Ed.callWithEditorIO(intern('notes--read-date-field'), [field]);
+    return { [field]: date === false ? null : L.S.str(date) };
   });
 }
 editTask(':', 'tag', 'Add or remove tags', async () => {

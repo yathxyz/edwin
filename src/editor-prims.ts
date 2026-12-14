@@ -1706,13 +1706,14 @@ D('search-highlights!', 'SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]', 'Set sea
   return false;
 });
 
-blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY [AT-ORIGIN?]]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, or a history name. AT-ORIGIN? runs the synchronous callback in the original view, only while it is still live. C-g quits.',
+blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY [AT-ORIGIN?]]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, a history name, or a vector of previous strings (up to 100, never persisted). AT-ORIGIN? runs the synchronous callback in the original view, only while it is still live. C-g quits.',
   ([prompt, initial, changed, history, atOrigin]) => {
     if (!E.frame && L.fnOrNull(intern('%image-server?'))?.([])) return signal('user-error', 'There is no frame for minibuffer input');
     const callback = L.absent(changed) ? null : L.toFn(changed);
     const origin = truthy(atOrigin) ? new SearchDisplay() : null;
+    const recall = Array.isArray(history) ? history.slice(0, 100).map(s => str(s)) : undefined;
     const result = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
-      history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
+      history: recall ?? (L.absent(history) ? [] : undefined), kind: recall || history === true || L.absent(history) ? undefined : str(history),
       onChange: callback ? text => {
         if (!origin) { L.apply(callback, [text]); return; }
         const mini = E.current;
@@ -4504,6 +4505,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'after-snapshot'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
+  ['notes-civil.scm', 'after-snapshot'], ['notes-date.scm', 'after-snapshot'],
   ['scheme-repl.scm', 'after-snapshot'], ['scheme-source.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],

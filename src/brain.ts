@@ -1039,11 +1039,15 @@ function taskLine(t: BrainTask, label: string | null, over: boolean, time: strin
   if (dates) for (const k of ['due', 'scheduled']) if (prop(t, k)) parts.push(['  ', 0], [`${k} ${prop(t, k).replace('T', ' ')}`, F.TIME]);
   return agendaLine(parts, t);
 }
-const dayHeader = (d: Date) => `${Notes.strftime('%A', d).padEnd(10)} ${Notes.strftime('%e %B %Y', d)}`;
+const dayHeader = (day: SchemeValue) => {
+  const format = (fmt: string) => L.S.str(L.call('notes--format-day', [fmt, day]));
+  return `${format('%A').padEnd(10)} ${format('%e %B %Y')}`;
+};
 /* The week from today: what is overdue, then each day with what is due or scheduled on it, then the next
    actions with no date. TODAY is the line of today's header. */
 async function weekView(): Promise<AgendaRows> {
-  const now = Notes.now(), from = Notes.strftime('%F', now);
+  const todayFields = L.call('decode-wall-time', [L.call('current-time'), intern('local')]);
+  const from = L.S.str(L.call('notes--day-string', [todayFields]));
   const r = await reply('brain-agenda', { from, days: DAYS }), a = replyValue(r);
   if (!isObj(a) || !Array.isArray(a.overdue) || !Array.isArray(a.dated) || !Array.isArray(a.next))
     return signal('user-error', 'Brain did not return an agenda.');
@@ -1058,9 +1062,9 @@ async function weekView(): Promise<AgendaRows> {
   for (const d of Array.isArray(a.dated) ? a.dated : []) if (isObj(d) && typeof d.date === 'string') byDay.set(d.date, tasksOf(d.tasks));
   const today = lines.length;
   for (let k = 0; k < DAYS; k++) {
-    const day = Notes.addDays(now, k);
+    const day = L.call('notes--add-days', [todayFields, k]);
     lines.push(agendaLine([[dayHeader(day), k ? F.HEAD : F.TODAY]]));
-    for (const t of byDay.get(Notes.strftime('%F', day)) || []) lines.push(taskLine(t, t.why === 'scheduled' ? 'Scheduled:' : 'Due:', false, timeOf(prop(t, t.why === 'scheduled' ? 'scheduled' : 'due')), false));
+    for (const t of byDay.get(L.S.str(L.call('notes--day-string', [day]))) || []) lines.push(taskLine(t, t.why === 'scheduled' ? 'Scheduled:' : 'Due:', false, timeOf(prop(t, t.why === 'scheduled' ? 'scheduled' : 'due')), false));
   }
   const next = tasksOf(a.next);
   if (next.length) lines.push(agendaLine([['Next', F.HEAD]]));
@@ -1339,7 +1343,7 @@ function replacedText(v: unknown) {
 /* C-u before the key, not a count. */
 const prefixed = () => Array.isArray(E.prefixArg);
 /* A date read in the minibuffer as brain takes it: a day, or a day and a time when one was typed. */
-async function readWhen(prompt: string) { const d = await Notes.readDate(prompt, ''); return Notes.strftime(d.time ? '%FT%H:%M' : '%F', d.date); }
+const readWhen = (prompt: string) => Ed.callWithEditorIO(intern('notes--read-when'), [prompt]);
 /* A field's value as brain takes it: the text, or null (the field is cleared) for #f. */
 const orNull = (x: SchemeValue, what: string) => { if (x === false) return null; return given(x, what); };
 
@@ -1480,8 +1484,8 @@ function matter(b: EdBuffer): Matter {
 const WHEN = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:\d{2})?)?$/;
 function whenOf(v: string) {
   if (WHEN.test(v)) return v;
-  const d = Notes.parseDate(v);
-  return d ? Notes.strftime(d.time ? '%FT%H:%M' : '%F', d.date) : null;
+  const date = L.call('notes--parse-iso', [v]);
+  return typeof date === 'string' ? date : null;
 }
 /* The value VALUE of the field KEY as brain takes it and as the buffer shows it, or an error that starts with
    WHERE. Tags may be written as a list ([a, b]), as a note's front matter has them. */
@@ -1729,7 +1733,7 @@ globalThis.EdBrainPicker = {
   },
   async startAgenda() {
     if (!useCli()) return null;
-    const from = Notes.strftime('%F', Notes.now());
+    const from = L.S.str(L.call('journal-day-string'));
     // Startup only probes the local CLI; never falls back to a daemon or displays its diagnostics.
     const { value } = await cliReply('brain-agenda', null, { from, days: 1 }, undefined, 1000);
     if (!isObj(value) || !Array.isArray(value.dated) || !Array.isArray(value.next)) return null;

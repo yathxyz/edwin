@@ -1,14 +1,8 @@
 /* Local Markdown notes and calendar input shared by Brain commands. */
-interface NotesDate { date: Date; time: string | null }
 type NotesLocation = { buffer: EdBuffer; pos: number } | { path: string; line: number };
 interface NoteTemplate { key: string; desc: string; file: string; body: string; tags: string[] }
 interface NotesApi {
-  now(): Date;
-  strftime(format: string, date: Date): string;
-  parseDate(input: string, base?: Date): NotesDate | null;
-  readDate(prompt: string, def?: string): Promise<NotesDate>;
   keyOf(prompt: string, keys: string[]): Promise<string>;
-  addDays(date: Date, days: number): Date;
   journalSource(buffer: EdBuffer): BrainJournalDraft | undefined;
   createNote(title: string): Promise<{ id: string; file: string; cursor: number }>;
   visitNote(file: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
@@ -38,109 +32,16 @@ const boardProcedure = D('notes-board-request', 'COMMAND [JSON-ARGUMENTS]', 'Cal
 boardProcedure.gen = function* (args): SchemeGen {
   return (yield new L.S.Block(boardRequest(args), 'the board request')) as SchemeValue;
 };
-const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const DAY_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const MONTH = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-const p2 = (n: number) => String(n).padStart(2, '0');
-const ymd = (d: Date) => `${String(d.getFullYear()).padStart(4, '0')}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-const hm = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
-const localDate = (y: number, m: number, day: number) => { const d = new Date(0); d.setHours(0, 0, 0, 0); d.setFullYear(y, m, day); return d; };
-const addDays = (d: Date, n: number) => localDate(d.getFullYear(), d.getMonth(), d.getDate() + n);
-const exactDate = (y: number, m: number, day: number) => {
-  const d = localDate(y, m, day);
-  return d.getFullYear() === y && d.getMonth() === m && d.getDate() === day ? d : null;
-};
-// Normalize calendar arithmetic independently of local offset transitions,
-// then require that the resulting calendar label actually exists locally.
-function relativeDate(y: number, m: number, day: number) {
-  const label = new Date(0);
-  label.setUTCFullYear(y, m, day);
-  return exactDate(label.getUTCFullYear(), label.getUTCMonth(), label.getUTCDate());
-}
-
-function strftime(f: string, d: Date) {
-  return f.replace(/%([YmdHMSFTzaAbBeIpjuwy%])/g, (_, c) => {
-    switch (c) {
-      case 'Y': return String(d.getFullYear()); case 'm': return p2(d.getMonth() + 1); case 'd': return p2(d.getDate());
-      case 'H': return p2(d.getHours()); case 'M': return p2(d.getMinutes()); case 'S': return p2(d.getSeconds());
-      case 'F': return ymd(d); case 'T': return `${hm(d)}:${p2(d.getSeconds())}`;
-      case 'z': { const o = -d.getTimezoneOffset(), a = Math.abs(o); return (o < 0 ? '-' : '+') + p2(Math.floor(a / 60)) + p2(a % 60); }
-      case 'a': return DAY[d.getDay()]; case 'A': return DAY_LONG[d.getDay()];
-      case 'b': return MONTH[d.getMonth()].slice(0, 3); case 'B': return MONTH[d.getMonth()];
-      case 'e': return String(d.getDate()).padStart(2, ' '); case 'y': return p2(d.getFullYear() % 100);
-      case 'j': return String(Math.round((+addDays(d, 0) - +localDate(d.getFullYear(), 0, 1)) / 86400000) + 1).padStart(3, '0');
-      case 'u': return String(d.getDay() || 7); case 'w': return String(d.getDay());
-      case 'I': return p2(d.getHours() % 12 || 12); case 'p': return d.getHours() < 12 ? 'AM' : 'PM';
-      default: return '%';
-    }
-  });
-}
-
-/* Dates may be absolute, a weekday, named offsets, or signed calendar intervals, optionally with a time. */
-function parseDate(input: string, base = Notes.now()): NotesDate | null {
-  let s = input.trim().toLowerCase(), time: string | null = null;
-  const tm = /(?:^|\s|(?<=\d)t)(\d{1,2}):(\d{2})$/.exec(s);
-  if (tm) {
-    const hour = +tm[1];
-    /* A calendar shorthand can name the hour after midnight; an ISO time cannot. */
-    if (hour > 24 || (hour === 24 && s[tm.index] === 't') || +tm[2] > 59) return null;
-    time = `${p2(hour % 24)}:${tm[2]}`; s = s.slice(0, tm.index).trim();
-  }
-  const y = base.getFullYear(), month = base.getMonth(), day = base.getDate();
-  let d: Date | null, m: RegExpExecArray | null;
-  if (s === '' || s === 'today' || s === '.') d = localDate(y, month, day);
-  else if (s === 'tomorrow' || s === 'tom') d = relativeDate(y, month, day + 1);
-  else if (s === 'yesterday') d = relativeDate(y, month, day - 1);
-  else if ((m = /^([+-])(\d+)([dwmy])?$/.exec(s))) {
-    const n = Number(m[1] + m[2]);
-    if (m[3] === 'm') d = relativeDate(y, month + n, day);
-    else if (m[3] === 'y') d = relativeDate(y + n, month, day);
-    else d = relativeDate(y, month, day + (m[3] === 'w' ? 7 * n : n));
-  } else if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s))) d = exactDate(+m[1], +m[2] - 1, +m[3]);
-  else if ((m = /^(\d{1,2})[-/](\d{1,2})$/.exec(s))) {
-    const nextYear = +m[1] - 1 < month || (+m[1] - 1 === month && +m[2] < day);
-    d = exactDate(y + Number(nextYear), +m[1] - 1, +m[2]);
-  } else if ((m = /^(\d{1,2})$/.exec(s))) {
-    const target = month + Number(+m[1] < day);
-    d = exactDate(y + Math.floor(target / 12), target % 12, +m[1]);
-  } else {
-    const want = DAY.findIndex((name, i) => s === name.toLowerCase() || s === DAY_LONG[i].toLowerCase());
-    if (want < 0) return null;
-    d = relativeDate(y, month, day + ((want - base.getDay() + 7) % 7 || 7));
-  }
-  if (!d || !Number.isFinite(+d)) return null;
-  if (tm) {
-    if (+tm[1] === 24) {
-      d = relativeDate(d.getFullYear(), d.getMonth(), d.getDate() + 1);
-      if (!d) return null;
-    }
-    d.setHours(+tm[1] % 24, +tm[2]);
-  }
-  return { date: d, time };
-}
-
 /* The journal fences follow text into comparison and task capture buffers. */
 const journalSource = (b: EdBuffer) => b.brainNote?.journal ?? b.brainJournalComparison ?? b.capture?.journal;
-const dateHistory: string[] = [];
-async function readDate(prompt: string, def?: string) {
-  const journal = journalSource(Ed.E.current);
-  const s = await Ed.readMini(prompt, '', null, { kind: 'notes-date', history: journal ? [] : dateHistory });
-  return parseDate(s === '' && def !== undefined ? def : s) ?? signal('user-error', journal ? `Journal ${journal.date}: invalid date` : `Not a date: ${s}`);
-}
+D('%notes-journal-date', '', 'Authored date of the current private journal context, or #f.', () => {
+  const b = Ed.E.current;
+  return (journalSource(b) ?? (b.excerpt?.source && journalSource(b.excerpt.source)))?.date ?? false;
+});
 async function keyOf(prompt: string, keys: string[]) {
   const c = await Ed.readChar(prompt), k = L.chr(c) ?? String(c);
   return keys.includes(k) ? k : signal('user-error', `Invalid key ${k}`);
 }
-D('notes-read-date', '&optional PROMPT DEFAULT', 'Read a calendar date (today when empty); return it as YYYY-MM-DD.',
-  async ([p, d]: SchemeValue[]) => ymd((await readDate(L.absent(p) ? 'Date: ' : L.S.str(p), L.absent(d) ? undefined : L.S.str(d))).date));
-D('notes-parse-date', 'STRING', 'Return the calendar date named by STRING as YYYY-MM-DD, or #f.', ([s]: SchemeValue[]) => {
-  const v = parseDate(L.S.str(s)); return v ? ymd(v.date) : false;
-});
-CMD('notes-insert-date', '', '', 'Insert a date, including a time if entered, in ISO format.', async () => {
-  const d = await readDate('Date (default today): ');
-  Ed.insertText(Ed.E.current, ymd(d.date) + (d.time ? `T${d.time}` : ''));
-  return false;
-});
 
 const markdownFile = (path: string) => /\.(?:md|markdown)$/i.test(path);
 const attached = () => Ed.sync?.started;
@@ -296,17 +197,18 @@ async function makeFile(file: string, text: string) {
   return true;
 }
 
-async function capture(tpl: NoteTemplate, title: string, when: Date) {
+async function capture(tpl: NoteTemplate, title: string) {
+  const when = L.call('current-time'), strftime = (f: string) => L.S.str(L.call('notes--strftime', [f, when]));
   const id = crypto.randomUUID(), fields: Record<string, string> = { title: title.replace(/[\r\n]+/g, ' '), slug: slugOf(title), id };
-  const file = dirOf('note-directory') + tpl.file.replace(/%<([^>]+)>|\$\{(\w+)\}/g, (_, f, k) => f ? strftime(f, when) : fields[k] ?? '');
+  const file = dirOf('note-directory') + tpl.file.replace(/%<([^>]+)>|\$\{(\w+)\}/g, (_, f, k) => f ? strftime(f) : fields[k] ?? '');
   if (!markdownFile(file)) return signal('user-error', 'A note template must target a Markdown file');
   const cursorMarker = /%<([^>]+)>|\$\{(\w+)\}|%\?/g;
-  const head = `---\nid: ${id}\ntitle: ${JSON.stringify(fields.title)}\ncreated: ${JSON.stringify(strftime('%FT%T%z', when))}\ntags: ${JSON.stringify(tpl.tags)}\n---\n\n`;
+  const head = `---\nid: ${id}\ntitle: ${JSON.stringify(fields.title)}\ncreated: ${JSON.stringify(strftime('%FT%T%z'))}\ntags: ${JSON.stringify(tpl.tags)}\n---\n\n`;
   let body = '', from = 0, cursor: number | undefined;
   for (let m; (m = cursorMarker.exec(tpl.body));) {
     body += tpl.body.slice(from, m.index);
     from = cursorMarker.lastIndex;
-    if (m[1]) body += strftime(m[1], when);
+    if (m[1]) body += strftime(m[1]);
     else if (m[2]) body += fields[m[2]] ?? '';
     else cursor ??= head.length + body.length;
   }
@@ -320,12 +222,12 @@ async function createNote(title: string) {
   const ts = templates();
   const key = ts.length === 1 ? ts[0].key : await keyOf('Capture template: ' + ts.map(t => `[${t.key}] ${t.desc}`).join('  ') + ' ', ts.map(t => t.key));
   const tpl = ts.find(t => t.key === key)!;
-  const note = await capture(tpl, title, Notes.now());
+  const note = await capture(tpl, title);
   if (!note.made) return signal('user-error', `${note.file} already exists`);
   return note;
 }
 L.put(intern('note-id-get-create'), 'evil-repeat', intern('abort'));
 
-const Notes: NotesApi = { now: () => new Date(), strftime, parseDate, readDate, keyOf, addDays, journalSource, createNote, visitNote, findId, idAtPoint, gotoId };
+const Notes: NotesApi = { keyOf, journalSource, createNote, visitNote, findId, idAtPoint, gotoId };
 globalThis.Notes = Notes;
 })();
