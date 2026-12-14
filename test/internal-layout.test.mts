@@ -110,7 +110,7 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     kept.dedicated = true; refuses(() => restore(saved), { kind: 'dedicated-window' });
   });
 
-  const agenda = () => call('brain-agenda', 'a'), quit = () => call('brain-agenda-quit');
+  const agenda = () => Ed.callWithEditorIO(L.intern('brain-agenda'), ['a']), quit = () => call('brain-agenda-quit');
   const finish = () => call('brain-capture-finalize');
   function brain(t: TestContext, delay?: Promise<void>, reading?: () => void) {
     let writes = 0;

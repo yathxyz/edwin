@@ -263,6 +263,10 @@ async function journalRoute(method: string, u: URL, auth: string | undefined, se
 const asked: { url: string; auth: string | undefined }[] = [];
 /* While set, brain answers no question about tasks: a write is taken and the view after it is not given. */
 let readsFail = false;
+/* Called with the offset of each page of open tasks, before brain answers it. */
+let onTaskPage: ((offset: number) => void) | undefined;
+/* The next task change: brain commits it and its answer is lost ('lost'), or brain refuses it as a conflict (409). */
+let taskWrite: 'lost' | 409 | undefined;
 /* brain's feed of changes (GET /v1/changes), as edwind follows it. What it was asked is in `fed`, not in
    `asked`, with how many other questions came before it. The feed has a change when a case says so
    (taskChanged), not when a task is written, so a case that counts brain's questions counts its own. A question
@@ -300,6 +304,12 @@ const brain = http.createServer((req, res) => {
     if (u.pathname === '/v1/whoami' && req.headers.authorization === `Bearer ${TASK_TOKEN}`)
       return send(200, { actor: 'task writer', hiding: taskHiding });
     if (u.pathname === '/v1/journal' || u.pathname === '/v1/whoami') return journalRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
+    if (req.method === 'GET' && u.pathname === '/v1/tasks') onTaskPage?.(Number(u.searchParams.get('offset')));
+    if (req.method === 'PATCH' && taskWrite) {
+      const how = taskWrite; taskWrite = undefined;
+      if (how === 409) { written.push({ method: 'PATCH', path: u.pathname, auth: req.headers.authorization, session: req.headers['x-brain-session'], body: JSON.parse(sent) }); return send(409, { error: 'revision conflict' }); }
+      return tasksRoute(req.method, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), () => { res.socket?.destroy(); });
+    }
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) {
       const lose = loseNodeReply, write = () => {
@@ -1831,6 +1841,8 @@ const pick = async (key: string, then: string) => { await keys(key); await until
 /* A key that reads in the minibuffer: KEY, then TEXT and RET. */
 const answer = async (key: string, text: string) => { await keys(key); await until(() => E.mini, 'the minibuffer'); await type(text + '\n'); };
 const lastWrite = () => written[written.length - 1];
+/* A Scheme command called as Scheme code that may wait calls it. */
+const command = (name: string, args: unknown[]) => Ed.callWithEditorIO(L.intern(name), args);
 const classAt = (b: EdwinCore, at: number): string => { const r = Ed.hooks.lexSeg(b, 0, b.text.length, b.text); return r.names[r.cls[at]]; };
 
 test('held notes open as fileless Markdown and successive saves use successive revisions', async () => {
@@ -2345,7 +2357,7 @@ test('o opens the task’s record; t, x, s, d and p change the task at point aga
   assert.deepEqual(lastWrite().body, { scheduled: null, base_revision: 3 });
   assert.equal(E.mini, null, 'C-u asks for no date');
   assert.equal(lineAt(), '  task:4    Due:        NEXT Read the paper  :ref:');
-  await saying('task:4: not due', () => L.call('brain-task-due', [false]));
+  await saying('task:4: not due', () => command('brain-task-due', [false]));
   assert.deepEqual(body().slice(-3), ['Next', '  task:4    NEXT Read the paper  :ref:', '']);
   await saying('Not a date: someday maybe', () => answer('d', 'someday maybe'));
 
@@ -2412,13 +2424,13 @@ test('a prompt changes the task it was opened on, only #f clears a field, and a 
   await saying('task:4: scheduled 2026-11-14 00:30', () => type('2026-11-13 24:30\n'));
   assert.equal(lastWrite().path, `/v1/tasks/${taskN(4).id}`);
   assert.deepEqual(lastWrite().body, { scheduled: '2026-11-14T00:30', base_revision: 2 }, 'the day and the time are those of one moment');
-  await assert.rejects(async () => L.call('brain-task-priority', ['A', 'no-such-id']), /The agenda does not show that task any more/);
+  await assert.rejects(async () => command('brain-task-priority', ['A', 'no-such-id']), /The agenda does not show that task any more/);
 
   // A value that is neither text nor #f is a mistake, not a field to clear.
   const w = written.length;
-  await assert.rejects(async () => L.call('brain-task-due', [7]), /No date/);
-  await assert.rejects(async () => L.call('brain-task-schedule', ['  ']), /No date/);
-  await assert.rejects(async () => L.call('brain-task-priority', [7]), /No priority/);
+  await assert.rejects(async () => command('brain-task-due', [7]), /No date/);
+  await assert.rejects(async () => command('brain-task-schedule', ['  ']), /No date/);
+  await assert.rejects(async () => command('brain-task-priority', [7]), /No priority/);
   assert.equal(written.length, w);
 
   // A title that would break the line, or turn its direction, is shown as plain text; a task with none is shown.
@@ -2476,6 +2488,154 @@ test('q closes a window made for the agenda, and gives a window the agenda took 
   assert.deepEqual(Ed.windowList().map((w: EdwinCore) => [w.buffer.id, w.popup]), [['host.md', false], ['alpha.md', true]], 'the window is not closed, and shows what it did');
   assert.equal(cur().id, 'host.md');
   Ed.deleteOtherWindows();
+});
+
+/* Brain moves the revision of task T on, with no field changed. */
+const bump = (t: Task) => { t.revision++; t.history.set(t.revision, fieldsOf(t)); };
+const again = async () => { const was = agenda().agenda; await keys('r'); await until(() => agenda().agenda !== was, 'the agenda again'); };
+
+test('open tasks page across 200 rows: a task shifted onto the next page is shown once, and a change goes against a revision-only change', async () => {
+  await showTasks('t');
+  for (let k = 0; k < 200; k++) TASKS.push(task(100 + k, `Filler ${k}`, [], { state: 'hold' }));
+  // A task is added ahead while the second page is asked for: the first page's last task is on the second one too.
+  onTaskPage = offset => { if (offset === 200) { onTaskPage = undefined; TASKS.unshift(task(900, 'Added meanwhile', [], { state: 'hold' })); } };
+  try { await again(); } finally { onTaskPage = undefined; }
+  assert.equal(body()[0], 'Open tasks (206)');
+  assert.equal(body().filter(l => l.startsWith('  task:293 ')).length, 1, 'the shifted task is shown once');
+  assert.ok(!body().some(l => l.includes('Added meanwhile')), 'what was added ahead of the page read is not');
+  TASKS.splice(TASKS.findIndex(t => t.serial === 900), 1);
+  bump(taskN(4));
+  const text = agenda().text;
+  await again();
+  assert.equal(agenda().text, text, 'nothing to see');
+  onTask(4); await saying('task:4: priority A', () => pick('p', 'a'));
+  assert.deepEqual(lastWrite().body, { priority: 'A', base_revision: 2 });
+  await keys('q');
+});
+
+test('each window on the agenda keeps its own row of a task shown twice when the agenda is read again', async () => {
+  await showTasks('a');
+  change(taskN(3), { scheduled: '2026-11-14' });
+  await again();
+  const DUE = '  task:3    Due:        NEXT Write the report  :prv:  by agents@test', SCHED = '  task:3    Scheduled:  NEXT Write the report  :prv:  by agents@test';
+  const one = E.sel, two = Ed.splitWindow(one, 'below'), b = agenda();
+  Ed.setWindowBuffer(b, two); Ed.selectWindow(one);
+  b.pt = Ed.lineStartB(b, body().indexOf(DUE) + 1);
+  two.pt = Ed.lineStartB(b, body().indexOf(SCHED) + 1);
+  // A row above both: each window stays on its own row.
+  change(taskN(4), { due: '2026-11-10' });
+  await again();
+  assert.equal(lineAt(), DUE, 'the selected window');
+  assert.equal(lineIn(two), SCHED, 'the other window');
+  Ed.deleteWindow(two);
+  await keys('q');
+});
+
+test('a change goes against the revision its row showed when the key was pressed; a repeating task changed since is not closed again', async () => {
+  await showTasks('a');
+  await until(() => held.size === 1, 'edwind asks what changes');
+  onTask(4); await keys('e'); await until(() => E.mini, 'the minibuffer');
+  await followed(() => { bump(taskN(4)); taskChanged(); });
+  await saying('task:4: Read the paper again', () => type(' again\n'));
+  assert.deepEqual(lastWrite().body, { title: 'Read the paper again', base_revision: 1 }, 'the revision shown when e was pressed');
+  // Task 5 repeats. Closed elsewhere while its new state is asked for, it moved on: the row shown would close the next one.
+  onTask(5); await keys('t'); await until(() => E.prompt, 'the key prompt');
+  await followed(() => { change(taskN(5), { state: 'done' }); taskChanged(); });
+  const w = written.length;
+  await saying('task:5 repeats and has changed since it was shown; look at it again', () => keys('d'));
+  assert.equal(written.length, w); assert.equal(taskN(5).props.scheduled, '2026-11-15');
+  await keys('q');
+});
+
+test('a change whose answer is lost is not sent again: the agenda takes no change until it is read again', async () => {
+  await showTasks('a');
+  onTask(5); taskWrite = 'lost';
+  await saying('Brain may have made this change', () => keys('x'));
+  assert.equal(taskN(5).props.scheduled, '2026-11-15', 'brain made it');
+  const w = written.length;
+  onTask(5); await saying('The agenda does not show the last change: r asks brain again', () => keys('x'));
+  await saying('The agenda does not show the last change: r asks brain again', () => pick('p', 'a'));
+  assert.equal(written.length, w, 'nothing is sent again');
+  await again();
+  onTask(5);
+  assert.equal(lineAt(), '  task:5    Scheduled:  TODO Water the plants');
+  assert.equal(body()[body().indexOf(lineAt()) - 1], 'Sunday     15 November 2026');
+  await keys('q');
+});
+
+test('an r that fails leaves the agenda as it was, and it takes no change until it is read', async () => {
+  await showTasks('a');
+  onTask(1);
+  const text = agenda().text;
+  readsFail = true;
+  try {
+    await saying('brain answered 503', () => keys('r'));
+    assert.equal(agenda().text, text);
+    const w = written.length;
+    await saying('The agenda does not show the last change: r asks brain again', () => keys('x'));
+    assert.equal(written.length, w);
+  } finally { readsFail = false; }
+  await again();
+  onTask(1); await saying('task:1: priority B', () => pick('p', 'b'));
+  await keys('q');
+});
+
+test('a task edit refused as a conflict keeps its draft, its edits and the revision it was opened at', async () => {
+  await showTasks('a');
+  const b = await edit(1);
+  b.text = b.text.replace('Pay the invoice', 'Pay the invoice today');
+  const n = written.length;
+  taskWrite = 409;
+  await saying('revision conflict', () => keys('C-c C-c'));
+  assert.equal(cur(), b, 'the draft is kept'); assert.ok(b.text.includes('Pay the invoice today'), 'and its edits');
+  assert.deepEqual(lastWrite().body, { title: 'Pay the invoice today', base_revision: 3 });
+  await saying('task:1: saved', () => keys('C-c C-c'));
+  assert.equal(written.length, n + 2); assert.deepEqual(lastWrite().body, { title: 'Pay the invoice today', base_revision: 3 }, 'the base it was opened at');
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  await keys('q');
+});
+
+test('Scheme redefining how a change is shown cannot make a refused or lost change succeed, nor change a task not shown', async () => {
+  await showTasks('a');
+  const presenter = L.get('brain-task-change-outcome');
+  L.evalText('(define (brain-task-change-outcome row outcome) #f)');
+  try {
+    onTask(4);
+    await assert.rejects(Promise.resolve(command('brain-task-tag', ['own'])), /outside your clearance: own/);
+    taskWrite = 'lost';
+    await assert.rejects(Promise.resolve(command('brain-task-priority', ['C'])));
+    assert.equal(agenda().agenda.stale, true, 'the lost change still stops the agenda');
+  } finally { L.set('brain-task-change-outcome', presenter); }
+  await again();
+  const w = written.length;
+  await assert.rejects(Promise.resolve(command('brain-task-priority', ['A', 'no-such-id'])), /The agenda does not show that task any more/);
+  await assert.rejects(Promise.resolve(command('%brain-task-change', [[taskN(4).id, 1], L.listOf([L.cons('priority', 'A')])])), /Brain task row/);
+  onTask(4);
+  await assert.rejects(Promise.resolve(command('brain-task-tag', [Array.from({ length: 65 }, (_, k) => `t${k}`).join(' ')])), /fields of a task change/, 'at most 64 tags in a change');
+  await assert.rejects(Promise.resolve(command('brain-task-title', ['x'.repeat(1025)])), /fields of a task change/);
+  assert.equal(written.length, w);
+  await keys('q');
+});
+
+test('the agenda layout is given each text cut at 1024 characters and at most 64 tags, and lines that are not an agenda are refused', async () => {
+  await showTasks('t');
+  const t = taskN(6), was = { title: t.title, tags: t.tags };
+  change(t, { title: `${'x'.repeat(5000)} end`, tags: Array.from({ length: 100 }, (_, k) => `t${k}`) });
+  try {
+    await again();
+    const line = body().find(l => l.startsWith('  task:6 '))!;
+    assert.ok(line.includes(` ${'x'.repeat(1024)}  :t0:`), 'the title is cut, and the cut part is not shown');
+    assert.equal(/  (:\S+:)$/.exec(line)![1].split(':').filter(x => x).length, 64, '64 tags');
+    const text = agenda().text, layout = L.get('brain-agenda-layout');
+    for (const bad of ['(vector (vector (vector "a\\nb" \'() #f)) #f)', '(vector (vector (vector "ab" (list 0 3 \'title) #f)) #f)',
+      '(vector (vector (vector "ab" (list 0 1 \'bold) #f)) #f)', '(vector (vector (vector "ab" \'() 9999)) #f)', '(vector (vector) 0)']) {
+      L.evalText(`(define (brain-agenda-layout view from days rows more) ${bad})`);
+      try { await saying('brain-agenda-layout gave lines that are not an agenda', () => keys('r')); } finally { L.set('brain-agenda-layout', layout); }
+      assert.equal(agenda().text, text, bad);
+    }
+  } finally { change(t, was); }
+  await again();
+  await keys('q');
 });
 
 /* Related-record commands must carry the journal's original clearance even after a
@@ -2900,7 +3060,7 @@ test('a in the agenda writes a task, and an agenda that is shown follows a task 
   await saying('task:20261110-080009 added', () => L.call('brain-task-add', ['Post the letter']));
   assert.ok(body().includes('  task:20261110-080009 TODO Post the letter'));
   assert.equal(body()[Ed.lineNoB(agenda(), shown.pt) - 1], '  task:6    SOMEDAY Learn the cello', 'the agenda’s window is not the selected one, and its point is on its task still');
-  await saying('task:6: next', () => L.call('brain-task-state', ['next', taskN(6).id]));
+  await saying('task:6: next', () => command('brain-task-state', ['next', taskN(6).id]));
   assert.equal(body()[Ed.lineNoB(agenda(), shown.pt) - 1], '  task:6    NEXT Learn the cello', 'and when its line moves to another place, the window’s point goes with it');
   assert.equal(cur().id, 'host.md', 'the window that added it stays selected');
   // An agenda in no window is left as it is.
@@ -2915,7 +3075,6 @@ function agendaAside() { const shown = Ed.windowFor(agenda()); Ed.selectWindow(E
 const lineIn = (w: EdwinCore): string => body()[Ed.lineNoB(agenda(), w.pt) - 1];
 /* The agenda is asked for again, with no key: what it then shows. */
 async function followed(what: () => unknown) { const was = agenda().agenda; await what(); await until(() => agenda().agenda !== was, 'the agenda follows brain'); }
-const FOLLOW = '/v1/changes?after=100&kind=task&limit=200&wait=50';
 
 test('an agenda in a window follows brain: a task changed elsewhere is in it without r, and point stays on its task', async t => {
   const f = fed.length, a = asked.length;
@@ -2923,7 +3082,7 @@ test('an agenda in a window follows brain: a task changed elsewhere is in it wit
   assert.equal(fed[f].url, '/v1/changes?after=now'); assert.equal(fed[f].auth, `Bearer ${TOKEN}`, 'the read token');
   assert.equal(fed[f].before, a, 'edwind has its place in the feed before the agenda is asked for');
   await until(() => held.size === 1, 'edwind asks what changes');
-  assert.equal(fed.length, f + 2); assert.equal(fed[f + 1].url, FOLLOW); assert.equal(fed[f + 1].auth, `Bearer ${TOKEN}`);
+  assert.equal(fed.length, f + 2); assert.equal(fed[f + 1].url, `/v1/changes?after=${feedAt}&kind=task&limit=200&wait=50`); assert.equal(fed[f + 1].auth, `Bearer ${TOKEN}`);
   // From the CLI, say: the task at point moves a day on, and another is closed.
   onTask(3);
   const n = asked.length;

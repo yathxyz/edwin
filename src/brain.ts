@@ -1019,11 +1019,16 @@ L.D('%brain-select-beside', 'BUFFER', 'Select a window not showing BUFFER, prefe
 L.D('%brain-command-level?', '', '#t outside a minibuffer and a recursive edit (internal).', () => !(E.depth > 0 || E.mini));
 
 /* ---------- tasks ---------- */
-/* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
-interface AgendaLine { text: string; spans: [number, number, number][]; task?: BrainTask }
+/* A task as Brain answered it, and where: SECTION is overdue, dated or next on the week (WHY is due or
+   scheduled, DAY its day), list on the open tasks. A change goes only to a task a line shows, against its revision. */
+interface AgendaRow { task: BrainTask; section: string; why: string | null; day: string | null }
+/* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the row it shows. */
+interface AgendaLine { text: string; spans: [number, number, number][]; row?: AgendaRow }
 type AgendaView = 'week' | 'list';
-/* STALE: brain changed but the view could not be refreshed. ASKED identifies the query in `fills`. */
-interface Agenda { view: AgendaView; lines: AgendaLine[]; stale: boolean; asked: number; legacy?: boolean }
+/* STALE: brain changed but the view could not be read again, or a change's answer was lost. ASKED identifies the
+   query in `fills`. FROM and MORE: the day the week starts and whether the list has more than it shows. */
+interface Agenda { view: AgendaView; lines: AgendaLine[]; rows: AgendaRow[]; from: string; more: boolean; stale: boolean; asked: number; legacy?: boolean }
+interface AgendaRows { rows: AgendaRow[]; more: boolean; from: SchemeValue; legacy?: boolean }
 // #f means the agenda created this popup. A rebind (even away and back) ends the return entry.
 const agendaReturns = new WeakMap<object, SchemeValue>();
 function brainTarget() {
@@ -1031,16 +1036,13 @@ function brainTarget() {
   return { w, active: () => generation === Ed.inputGeneration() && frame === (E.frame ?? E.implicit) &&
     tab === frame.tab && frame.sel === w && E.sel === w && w.buffer === b };
 }
-interface AgendaRows { lines: AgendaLine[]; today: number; legacy?: boolean }
 let fills = 0, explicitFills = 0;
 interface AgendaLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
 const AGENDA = '*Agenda*';
-/* The open states in the order the task list shows them, and the key of each state. */
-const OPEN: [string, string][] = [['next', 'Next'], ['todo', 'To do'], ['waiting', 'Waiting'], ['hold', 'Hold'], ['someday', 'Someday']];
-const STATE_KEYS: Record<string, string> = { t: 'todo', n: 'next', w: 'waiting', h: 'hold', s: 'someday', d: 'done', c: 'cancelled' };
+const agendaData = () => Ed.getBuffer(AGENDA)?.agenda as Agenda | undefined;
 const DAYS = 7;
-/* brain's largest page, and the most tasks the list shows. */
-const PAGE = 200, MOST = 2000;
+/* brain's largest page, and the most rows Scheme is given; each of their texts is cut at TEXT. */
+const PAGE = 200, MOST = 2000, TEXT = 1024;
 
 /* A task brain holds with no title is a task still: it is shown, with none. */
 function tasksOf(x: unknown): BrainTask[] {
@@ -1049,70 +1051,27 @@ function tasksOf(x: unknown): BrainTask[] {
 }
 const taskOf = (x: unknown): BrainTask => { const t = tasksOf([x])[0]; if (!t) signal('user-error', 'brain answered with something that is not a task'); return t; };
 const prop = (t: BrainTask, k: string) => { const v = t.props[k]; return typeof v === 'string' ? oneLine(v) : ''; };
-const taskState = (t: BrainTask) => prop(t, 'state') || 'todo';
 const refOfTask = (t: BrainTask) => {
   const n = typeof t.number === 'string' ? oneLine(t.number) : t.number;
   return typeof n === 'number' || (typeof n === 'string' && n) ? `task:${n}` : 'task';
 };
-/* The time of day of a due or scheduled value, as it is written (with its offset when it has one); '' for a day. */
-const timeOf = (v: string) => { const m = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})(?::\d{2})?(Z|[+-]\d{2}:\d{2})?$/.exec(v); return m ? m[1] + (m[2] || '') : ''; };
-const dayNumber = (ymd: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ymd); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000 : NaN; };
+/* A task as Scheme sees it: #(REF TITLE STATE PRIORITY TAGS TRUST BY DUE SCHEDULED), texts on one line or #f. */
+const cut = (x: unknown) => (typeof x === 'string' ? oneLine(x.slice(0, TEXT)) : false);
+const taskData = (t: BrainTask): SchemeValue => [refOfTask(t), cut(t.title), cut(t.props.state), cut(t.props.priority),
+  L.listOf(t.tags.slice(0, 64).map(cut)), cut(t.trust), cut(t.created_by_title), cut(t.props.due), cut(t.props.scheduled)];
 
-/* The faces of an agenda buffer. */
-const AF = ['', 'ba-title', 'ba-head', 'ba-today', 'ba-ref', 'ba-label', 'ba-over', 'ba-time', 'ba-state', 'ba-pri', 'ba-tags', 'ba-dim'];
-const F = { TITLE: 1, HEAD: 2, TODAY: 3, REF: 4, LABEL: 5, OVER: 6, TIME: 7, STATE: 8, PRI: 9, TAGS: 10, DIM: 11 };
-function agendaLine(parts: [string, number][], task?: BrainTask): AgendaLine {
-  const l: AgendaLine = { text: '', spans: [], task };
-  for (const [text, face] of parts) { if (face && text) l.spans.push([l.text.length, l.text.length + text.length, face]); l.text += text; }
-  return l;
-}
-/* A task's line: its reference, LABEL (why it is on this day, when it is there for one; OVER marks one that is late),
-   the time, the state, [#P], the title, :tags:, who made it when its trust is not the owner's (an
-   agent's task) and, with DATES, its dates. */
-function taskLine(t: BrainTask, label: string | null, over: boolean, time: string, dates: boolean) {
-  const tags = tagText(t.tags);
-  const pr = prop(t, 'priority'), parts: [string, number][] = [['  ', 0], [refOfTask(t).padEnd(9), F.REF], [' ', 0]];
-  if (label !== null) parts.push([label.padEnd(11), over ? F.OVER : F.LABEL], [' ', 0]);
-  if (time) parts.push([time, F.TIME], [' ', 0]);
-  parts.push([taskState(t).toUpperCase(), F.STATE], [' ', 0]);
-  if (pr) parts.push([`[#${pr}]`, F.PRI], [' ', 0]);
-  parts.push([oneLine(t.title) || '(no title)', 0]);
-  if (tags) parts.push(['  ', 0], [tags, F.TAGS]);
-  if (t.trust !== 'owner' && typeof t.created_by_title === 'string' && t.created_by_title) parts.push(['  ', 0], [`by ${oneLine(t.created_by_title)}`, F.DIM]);
-  if (dates) for (const k of ['due', 'scheduled']) if (prop(t, k)) parts.push(['  ', 0], [`${k} ${prop(t, k).replace('T', ' ')}`, F.TIME]);
-  return agendaLine(parts, t);
-}
-const dayHeader = (day: SchemeValue) => {
-  const format = (fmt: string) => L.S.str(L.call('notes--format-day', [fmt, day]));
-  return `${format('%A').padEnd(10)} ${format('%e %B %Y')}`;
-};
-/* The week from today: what is overdue, then each day with what is due or scheduled on it, then the next
-   actions with no date. TODAY is the line of today's header. */
+/* The week from today: what is overdue, each day's tasks, then the next actions with no date. */
 async function weekView(): Promise<AgendaRows> {
   const todayFields = L.call('decode-wall-time', [L.call('current-time'), intern('local')]);
   const from = L.S.str(L.call('notes--day-string', [todayFields]));
   const r = await reply('brain-agenda', { from, days: DAYS }), a = replyValue(r);
   if (!isObj(a) || !Array.isArray(a.overdue) || !Array.isArray(a.dated) || !Array.isArray(a.next))
     return signal('user-error', 'Brain did not return an agenda.');
-  const lines = [agendaLine([[`Agenda for ${DAYS} days from ${from}`, F.TITLE]])];
-  const overdue = tasksOf(a.overdue);
-  if (overdue.length) lines.push(agendaLine([['Overdue', F.HEAD]]));
-  for (const t of overdue) {
-    const n = dayNumber(from) - dayNumber(t.day || ''), late = isNaN(n) ? '' : String(n);
-    lines.push(taskLine(t, t.why === 'scheduled' ? `Sched. ${late}x:` : `${late} d. ago:`, true, '', false));
-  }
-  const byDay = new Map<string, BrainTask[]>();
-  for (const d of Array.isArray(a.dated) ? a.dated : []) if (isObj(d) && typeof d.date === 'string') byDay.set(d.date, tasksOf(d.tasks));
-  const today = lines.length;
-  for (let k = 0; k < DAYS; k++) {
-    const day = L.call('notes--add-days', [todayFields, k]);
-    lines.push(agendaLine([[dayHeader(day), k ? F.HEAD : F.TODAY]]));
-    for (const t of byDay.get(L.S.str(L.call('notes--day-string', [day]))) || []) lines.push(taskLine(t, t.why === 'scheduled' ? 'Scheduled:' : 'Due:', false, timeOf(prop(t, t.why === 'scheduled' ? 'scheduled' : 'due')), false));
-  }
-  const next = tasksOf(a.next);
-  if (next.length) lines.push(agendaLine([['Next', F.HEAD]]));
-  for (const t of next) lines.push(taskLine(t, null, false, '', false));
-  return { lines, today, legacy: r.legacy };
+  const text = (x: unknown) => (typeof x === 'string' ? x : null);
+  const rows: AgendaRow[] = tasksOf(a.overdue).map(t => ({ task: t, section: 'overdue', why: text(t.why), day: text(t.day) }));
+  for (const d of a.dated) if (isObj(d) && typeof d.date === 'string') for (const t of tasksOf(d.tasks)) rows.push({ task: t, section: 'dated', why: text(t.why), day: d.date });
+  for (const t of tasksOf(a.next)) rows.push({ task: t, section: 'next', why: null, day: null });
+  return { rows: rows.slice(0, MOST), more: rows.length > MOST, from: todayFields, legacy: r.legacy };
 }
 /* Use one reader for the entire paginated view. In particular a CLI failure on a later
    page must not fall back to an attached owner's credentials. */
@@ -1152,17 +1111,42 @@ async function listView(): Promise<AgendaRows> {
     more = next.length >= PAGE;
   }
   if (more) more = rows(await read(1, MOST)).length > 0;
-  const groups = new Map<string, BrainTask[]>(OPEN.map(([st]) => [st, []]));
-  for (const t of all) { const st = taskState(t); if (!groups.has(st)) groups.set(st, []); groups.get(st)!.push(t); }
-  const capped = more ? ', and more that are not shown' : '';
-  const lines = [agendaLine([[`Open tasks (${all.length}${capped})`, F.TITLE]])];
-  const names = new Map(OPEN);
-  for (const [st, ts] of groups) {
-    if (!ts.length) continue;
-    lines.push(agendaLine([[`${names.get(st) || st} (${ts.length})`, F.HEAD]]));
-    for (const t of ts) lines.push(taskLine(t, null, false, '', true));
-  }
-  return { lines, today: -1, legacy: first.legacy };
+  return { rows: all.slice(0, MOST).map(t => ({ task: t, section: 'list', why: null, day: null })), more: more || all.length > MOST, from: false, legacy: first.legacy };
+}
+
+/* The faces of an agenda buffer, which Scheme names without their ba- prefix. */
+const AF = ['', 'ba-title', 'ba-head', 'ba-today', 'ba-ref', 'ba-label', 'ba-over', 'ba-time', 'ba-state', 'ba-pri', 'ba-tags', 'ba-dim'];
+const faceOf = new Map(AF.map((n, i) => [intern(n.slice(3)) as SchemeValue, i]));
+/* Scheme's lines for READ: #(LINES TODAY), each line #(TEXT SPANS ROW) with SPANS a list of START END FACE and ROW the
+   index of the row it shows or #f, TODAY the line to start on or #f. Anything else is refused. */
+function layout(view: AgendaView, read: AgendaRows) {
+  const bad = (): never => signal('wrong-type-argument', 'brain-agenda-layout gave lines that are not an agenda');
+  const rows = read.rows.map(r => [r.section === 'list' ? false : intern(r.section), r.why ?? false, r.day ?? false, taskData(r.task)]);
+  const out = L.call('brain-agenda-layout', [intern(view), read.from, DAYS, rows, read.more]);
+  const [ls, today] = Array.isArray(out) ? out : [];
+  if (!Array.isArray(ls) || ls.length > 2 * read.rows.length + 64 || !(today === false || Number.isInteger(today) && (today as number) < ls.length)) return bad();
+  const lines = ls.map((l): AgendaLine => {
+    const [text, spans, i] = Array.isArray(l) ? l : [];
+    if (typeof text !== 'string' || text.length > 4 * TEXT || text.includes('\n') || !L.isList(spans) ||
+        !(i === false || Number.isInteger(i) && (i as number) >= 0 && (i as number) < read.rows.length)) return bad();
+    const flat = L.arr(spans), out: [number, number, number][] = [];
+    if (flat.length > 3 * 32) return bad();
+    for (let k = 0; k < flat.length; k += 3) {
+      const from = flat[k], to = flat[k + 1], f = faceOf.get(flat[k + 2]);
+      if (!(Number.isInteger(from) && Number.isInteger(to) && 0 <= (from as number) && from! <= to! && (to as number) <= text.length && f)) return bad();
+      out.push([from as number, to as number, f]);
+    }
+    return { text, row: i === false ? undefined : read.rows[i as number], spans: out };
+  });
+  return { lines, today: today === false ? -1 : today as number };
+}
+const placed = (r: AgendaRow) => `${r.task.id} ${r.section} ${r.why} ${r.day}`;
+/* The line of LINES nearest WAS that shows ROW where it was, else the same task elsewhere, else WAS itself. */
+function anchored(lines: AgendaLine[], was: number, row: AgendaRow | undefined) {
+  const nearest = (test: (r: AgendaRow) => boolean) =>
+    lines.reduce((best, l, i) => (l.row && test(l.row) && (best < 0 || Math.abs(i - was) < Math.abs(best - was)) ? i : best), -1);
+  const at = row ? [nearest(r => placed(r) === placed(row)), nearest(r => r.task.id === row.task.id)].find(i => i >= 0) : undefined;
+  return at ?? Math.min(was, lines.length - 1);
 }
 /* Ask brain and write VIEW into the agenda buffer. brain is asked first, so a brain that cannot answer leaves
    the buffer as it was. With KEEP point stays on its task where the new view has it, else on its line; without,
@@ -1170,52 +1154,48 @@ async function listView(): Promise<AgendaRows> {
 async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: EdBuffer; agenda: Agenda }, active?: () => boolean) {
   const mine = polling ? fills : ++fills;
   if (!polling) explicitFills++;
-  let built: AgendaRows;
-  try { built = view === 'list' ? await listView() : await weekView(); }
-  catch (e) { if (active && !active()) return null; throw e; }
+  let read: AgendaRows;
+  try { read = view === 'list' ? await listView() : await weekView(); }
+  catch (e) { if (agendaData()?.view === view) agendaData()!.stale = true; if (active && !active()) return null; throw e; }
   finally { if (!polling) explicitFills--; }
   if (active && !active()) return null;
+  const from = read.from === false ? '' : L.S.str(L.call('notes--day-string', [read.from]));
   if (polling) {
     const { buffer, agenda } = polling;
     if (agendaShown() !== buffer || buffer.agenda !== agenda || mine !== fills) return buffer;
-    if (!agenda.stale && built.legacy === agenda.legacy && agenda.lines.length === built.lines.length &&
-        built.lines.every((l, i) => {
-          const previous = agenda.lines[i];
-          return l.text === previous.text && l.task?.id === previous.task?.id && l.task?.revision === previous.task?.revision;
-        })) return buffer;
+    if (!agenda.stale && read.legacy === agenda.legacy && agenda.from === from && agenda.more === read.more &&
+        agenda.rows.length === read.rows.length && read.rows.every((r, i) => placed(r) === placed(agenda.rows[i]) && r.task.revision === agenda.rows[i].task.revision)) return buffer;
   }
   const b = Ed.getBufferCreate(AGENDA), old = b.mode === 'brain-agenda-mode' ? b.agenda as Agenda | undefined : undefined;
   /* The agenda can be asked for again while brain answers (it follows brain, below): an answer to an earlier
      question than the one the buffer shows is not written over it. */
   if (old && mine < old.asked) return b;
-  const was = keep && old ? lineNoB(b, b.pt) - 1 : -1, held = was >= 0 && old!.lines[was] ? old!.lines[was].task : undefined;
+  const { lines, today } = layout(view, read);
+  const ws = Ed.windowList().filter(w => w.buffer === b && w !== E.sel);
+  const was = (pt: number) => { const n = lineNoB(b, pt) - 1; return [n, old!.lines[n]?.row] as const; };
+  const marks = keep && old ? [was(b.pt), ...ws.map(w => was(w.pt))] : null;
   if (b.mode !== 'brain-agenda-mode') Ed.switchMajorMode(b, 'brain-agenda-mode');
   b.readOnly = true; b.evilState = 'motion';
-  b.text = built.lines.map(l => l.text).join('\n') + '\n';
-  b.agenda = { view, lines: built.lines, stale: false, asked: mine, legacy: built.legacy };
+  b.text = lines.map(l => l.text).join('\n') + '\n';
+  b.agenda = { view, lines, rows: read.rows, from, more: read.more, stale: false, asked: mine, legacy: read.legacy };
   b.modified = false; Ed.clearUndo(b);
-  let line = built.today >= 0 ? built.today : Math.max(0, built.lines.findIndex(l => l.task));
-  if (was >= 0) {
-    /* The task's line nearest to where it was: a task can be on two days. */
-    const same = held ? built.lines.map((l, i) => (l.task && l.task.id === held.id ? i : -1)).filter(i => i >= 0) : [];
-    line = same.length ? same.reduce((x, y) => (Math.abs(y - was) < Math.abs(x - was) ? y : x)) : Math.min(was, built.lines.length - 1);
-  }
-  b.pt = lineStartB(b, line + 1);
-  /* A window that is not the selected one keeps a point of its own, which would be a place in the old text. */
-  for (const w of Ed.windowList()) if (w.buffer === b) w.pt = b.pt;
+  const first = today >= 0 ? today : Math.max(0, lines.findIndex(l => l.row));
+  const at = (i: number) => (marks ? lineStartB(b, anchored(lines, ...marks[i]) + 1) : lineStartB(b, first + 1));
+  /* Each window keeps a point of its own, on its own row: a task can be on two days. */
+  b.pt = at(0);
+  ws.forEach((w, i) => { w.pt = at(i + 1); });
+  if (E.sel?.buffer === b) E.sel.pt = b.pt;
   /* The same text can have other faces: what a title said can now be a field. */
   b._balx = undefined;
   return b;
 }
-async function showAgenda(key: SchemeValue) {
+async function showAgenda(view: AgendaView) {
   const { w: sel, active } = brainTarget();
-  if (key === undefined) key = await Notes.keyOf('Agenda: [a] agenda  [t] all open tasks ', ['a', 't']);
-  if (!active()) return;
   /* For an explicitly legacy frame, place the feed before the first query. Auto-fallback places it in
      postCommand and refreshes once to catch any intervening change. */
   if (!useCli()) await watch(true);
   if (!active()) return;
-  const b = await fillAgenda(String(key)[0] === 't' ? 'list' : 'week', false, undefined, active);
+  const b = await fillAgenda(view, false, undefined, active);
   if (!b || !active()) return;
   const shown = sel.buffer === b ? sel : Ed.windowFor(b);
   if (shown) { Ed.selectWindow(shown); schedulePoll(); return; }
@@ -1228,15 +1208,18 @@ async function showAgenda(key: SchemeValue) {
   agendaReturns.set(w.displayBinding, saved);
   schedulePoll();
 }
-/* The agenda that is shown, asked for again. What was done is said either way: SAID alone, or with why the
-   agenda still shows what it did. Its lines are then of revisions brain has moved on from, and a change made
-   from one would be made twice (a task that repeats, closed again, moves on again), so the agenda takes no
-   change until it is asked for again. */
+/* The agenda that is shown, asked for again: #f, or why it still shows what it did. Its lines are then of
+   revisions brain has moved on from, and a change made from one would be made twice (a task that repeats,
+   closed again, moves on again), so the agenda takes no change until it is asked for again. */
+async function refreshAgenda(): Promise<string | false> {
+  const b = agendaShown();
+  if (!b) { if (agendaData()) agendaData()!.stale = true; return false; }
+  try { await fillAgenda((b.agenda as Agenda).view, true); Ed.scheduleRender(); return false; }
+  catch (e) { return Ed.errorText(e); }
+}
 async function refreshed(said: string, privateCopy = false) {
-  const b = Ed.getBuffer(AGENDA);
-  if (!b || b.mode !== 'brain-agenda-mode' || !b.agenda || !Ed.windowFor(b)) return said;
-  try { await fillAgenda((b.agenda as Agenda).view, true); Ed.scheduleRender(); return said; }
-  catch (e) { (b.agenda as Agenda).stale = true; return `${said}; the agenda is not refreshed (r asks again)${privateCopy ? '' : ': ' + Ed.errorText(e)}`; }
+  const failed = await refreshAgenda();
+  return failed === false ? said : `${said}; the agenda is not refreshed (r asks again)${privateCopy ? '' : ': ' + failed}`;
 }
 /* Attached legacy readers use task notifications. Local readers poll the same visible
    agenda, serially, and leave the window and minibuffer alone. */
@@ -1348,52 +1331,89 @@ Ed.host.page.addStyle('brain-css', `
 `);
 
 const agendaOf = (b: EdBuffer) => { if (b.mode !== 'brain-agenda-mode' || !b.agenda) signal('user-error', 'Not in the agenda'); return b.agenda as Agenda; };
-function taskAt(): BrainTask {
+/* A row the agenda showed, for Scheme to hand back: the task as that line showed it, at its revision. */
+class TaskRow implements SchemeForeign {
+  readonly row: AgendaRow;
+  constructor(row: AgendaRow) { this.row = row; }
+  __print() { return '#<brain-task-row>'; }
+}
+/* The row X names: a TaskRow, the line of the agenda that shows the task whose id is X, or the line at point. */
+function rowFor(x: SchemeValue): TaskRow {
+  if (x instanceof TaskRow) return x;
+  if (typeof x === 'string' && x) {
+    const b = Ed.getBuffer(AGENDA), l = b?.mode === 'brain-agenda-mode' ? (b.agenda as Agenda | undefined)?.lines.find(l => l.row?.task.id === x) : undefined;
+    return l ? new TaskRow(l.row!) : signal('user-error', 'The agenda does not show that task any more');
+  }
   const b = cur(), l = agendaOf(b).lines[lineNoB(b, b.pt) - 1];
-  if (!l || !l.task) signal('user-error', 'No task on this line');
-  return l.task!;
+  return l?.row ? new TaskRow(l.row) : signal('user-error', 'No task on this line');
 }
-/* The task a command changes: the agenda's task whose id is ID, else the one at point. A command that reads
-   in the minibuffer names the task that was at point before it read, since point can move meanwhile. */
-function taskFor(id: SchemeValue): BrainTask {
-  if (typeof id !== 'string' || !id) return taskAt();
-  const b = Ed.getBuffer(AGENDA), l = b && b.mode === 'brain-agenda-mode' && b.agenda ? (b.agenda as Agenda).lines.find(x => x.task && x.task.id === id) : null;
-  if (!l) signal('user-error', 'The agenda does not show that task any more');
-  return l!.task!;
+/* The task X names, while the agenda shows it as brain has it. */
+function shownRow(x: SchemeValue) {
+  const t = rowFor(x);
+  if (agendaData()?.stale !== false) signal('user-error', 'The agenda does not show the last change: r asks brain again');
+  return t.row;
 }
+L.D('%brain-agenda-row', '&optional TASK', 'The row of the agenda that shows TASK, a task id, or the one at point (internal).', ([x]: SchemeValue[]) =>
+  rowFor(L.absent(x) ? false : x) as unknown as SchemeValue);
+L.D('%brain-task-row-data', 'ROW', 'The task ROW showed, as the agenda layout has it (internal).', ([x]: SchemeValue[]) =>
+  (x instanceof TaskRow ? taskData(x.row.task) : signal('wrong-type-argument', 'Expected a Brain task row', x)));
 const given = (x: SchemeValue, what: string) => { const t = typeof x === 'string' ? x.trim() : ''; if (!t) signal('user-error', `No ${what}`); return t; };
 const brief = (x: unknown) => { const t = oneLine(typeof x === 'string' ? x : x === null || x === undefined ? 'nothing' : JSON.stringify(x)); return t.length > 60 ? t.slice(0, 60) + '…' : t; };
-/* Change the task ID names, or the one at point: FIELDS go to brain as a change to the revision its line
-   shows, so what changed in brain since is kept, and where it changed one of FIELDS too, brain takes this one
-   and says so (`clashes`). The echo area says what SAY makes of the task brain answers, and what was replaced. */
-async function change(fields: Record<string, unknown>, say: (t: BrainTask) => string, id?: SchemeValue) {
-  const t = shownTask(id);
-  const v = await ask('brain-task-set', t.id, { ...fields, base_revision: t.revision }), now = taskOf(v);
-  Ed.message(await refreshed(`${refOfTask(now)}: ${say(now)}${replacedText(v)}`));
-  return false;
-}
-/* The task ID names, or the one at point, when the agenda shows it as brain has it. */
-function shownTask(id?: SchemeValue): BrainTask {
-  const t = taskFor(id), b = Ed.getBuffer(AGENDA);
-  if (b && b.agenda && (b.agenda as Agenda).stale) signal('user-error', 'The agenda does not show the last change: r asks brain again');
-  return t;
-}
 /* What brain's answer V to a change says it replaced: '' when nothing had changed since. */
 function replacedText(v: unknown) {
   const clashes = (isObj(v) && Array.isArray(v.clashes) ? v.clashes : []).filter(isObj);
   return clashes.length ? `; replaced what had changed since: ${clashes.map(c => `${brief(c.field)} was ${brief(c.was)}`).join(', ')}` : '';
 }
-/* C-u before the key, not a count. */
-const prefixed = () => Array.isArray(E.prefixArg);
+/* The fields of a change as Scheme gives them, an alist: a text for each field, #f to clear one that can be
+   cleared, a list of tags for add_tags and remove_tags. */
+function changeFields(x: SchemeValue) {
+  const out: Record<string, unknown> = {}, bad = (): never => signal('wrong-type-argument', 'Expected the fields of a task change', x);
+  const word = (t: SchemeValue) => (typeof t === 'string' && t.length && t.length <= 64 && !/[\s,]/.test(t) ? t : bad());
+  for (const p of L.arr(x)) {
+    if (!(p instanceof L.Pair) || typeof p.car !== 'string' || Object.hasOwn(out, p.car)) return bad();
+    const k = p.car, v = p.cdr;
+    if (k === 'add_tags' || k === 'remove_tags') { const tags = L.isList(v) ? L.arr(v) : bad(); out[k] = tags.length <= 64 ? tags.map(word) : bad(); }
+    else if (['title', 'state', 'priority', 'due', 'scheduled'].includes(k) && (typeof v === 'string' && v.length <= TEXT || v === false && k !== 'title' && k !== 'state'))
+      out[k] = v === false ? null : v;
+    else return bad();
+  }
+  return Object.keys(out).length ? out : bad();
+}
+/* Writes to a task that have not been answered. */
+const changing = new Set<string>();
+/* Send FIELDS against the revision ROW showed, unless the agenda is stale, another change to the task is
+   unanswered, or a task that repeats changed since. A lost answer makes the agenda stale; nothing is resent.
+   Answers #(saved TASK REPLACED REFRESH-ERROR); otherwise brain-task-change-outcome sees #(KIND REPORT) and the
+   change fails whatever it does. */
+Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task ROW showed with FIELDS, an alist (internal).', async ([x, f]) => {
+  if (!(x instanceof TaskRow)) return signal('wrong-type-argument', 'Expected a Brain task row', x);
+  const fields = changeFields(f), { task } = x.row, ref = refOfTask(task);
+  shownRow(task.id);
+  const now = rowFor(task.id).row.task;
+  if ('state' in fields && now.revision !== task.revision && (prop(task, 'recur') || prop(now, 'recur')))
+    return signal('user-error', `${ref} repeats and has changed since it was shown; look at it again`);
+  if (changing.has(task.id)) return signal('user-error', `${ref} is being changed`);
+  changing.add(task.id);
+  let r: BrainReply;
+  try { r = await reply('brain-task-set', task.id, { ...fields, base_revision: task.revision }); } finally { changing.delete(task.id); }
+  if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
+  if (r.error) {
+    const [kind, report] = failure(r.error, false);
+    if ((kind as SchemeSym).name === 'unknown' && agendaData()) agendaData()!.stale = true;
+    L.call('brain-task-change-outcome', [x, [kind, report]]);
+    return signal('user-error', report as string);
+  }
+  return [intern('saved'), taskData(taskOf(r.value)), replacedText(r.value), await refreshAgenda()];
+});
+Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list) (internal).',
+  async ([v]) => { await showAgenda(v === intern('list') ? 'list' : 'week'); return false; });
+Ed.blockingEditorPrimitive('%brain-agenda-redo', '', 'Ask brain again for what the agenda shows (internal).',
+  async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
+/* The capture buffer reads a state and a priority as the agenda does. */
+const readState = () => Ed.callWithEditorIO(intern('brain-task-read-state'), []);
+const readPriority = () => Ed.callWithEditorIO(intern('brain-task-read-priority'), []);
 /* A date read in the minibuffer as brain takes it: a day, or a day and a time when one was typed. */
 const readWhen = (prompt: string) => Ed.callWithEditorIO(intern('notes--read-when'), [prompt]);
-/* A field's value as brain takes it: the text, or null (the field is cleared) for #f. */
-const orNull = (x: SchemeValue, what: string) => { if (x === false) return null; return given(x, what); };
-
-CMD('brain-agenda', '',
-  'KEY', 'Show brain\'s tasks: with KEY "a" the agenda of the week from today (what is overdue, each day, the next actions), with "t" every open task by state (SPC m a).',
-  async ([k]: SchemeValue[]) => { await showAgenda(k); return false; });
-CMD('brain-agenda-redo', '', '', 'Ask brain again for what the agenda shows (r, g r).', async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
 CMD('brain-agenda-quit', '', '', 'Close the agenda popup, or restore the view it displaced (q).', () => {
   agendaOf(cur());
   const key = E.sel!.displayBinding, saved = agendaReturns.get(key);
@@ -1404,41 +1424,10 @@ CMD('brain-agenda-quit', '', '', 'Close the agenda popup, or restore the view it
 });
 CMD('brain-agenda-open', '', '', 'Open the record of the task at point, with its links and who wrote it (o).', async () => {
   const { w, active } = brainTarget(), saved = agendaReturns.get(w.displayBinding);
-  const record = await open(taskAt().id, active);
+  const record = await open(rowFor(false).row.task.id, active);
   if (record && w.buffer === record && saved !== undefined) agendaReturns.set(w.displayBinding, saved);
   return false;
 });
-/* TASK in the commands below is the id of a task the agenda shows, for the task at point when it is not given. */
-const readState = async () => STATE_KEYS[await Notes.keyOf('State: [t]odo [n]ext [w]aiting [h]old [s]omeday [d]one [c]ancelled ', Object.keys(STATE_KEYS))];
-/* A priority read as one key: "A", "B" or "C", and false for none. */
-const readPriority = async () => { const k = await Notes.keyOf('Priority: [a] [b] [c], space for none ', ['a', 'b', 'c', 'A', 'B', 'C', ' ']); return k === ' ' ? false : k.toUpperCase(); };
-CMD('brain-task-state', async () => { const id = taskAt().id; return [await readState(), id]; },
-  'STATE &optional TASK', 'Set the state of the task at point: todo, next, waiting, hold, someday, done or cancelled (t).',
-  ([st, id]: SchemeValue[]) => change({ state: given(st, 'state') }, t => taskState(t), id));
-CMD('brain-task-done', '', '', 'Close the task at point as done. A task that repeats moves to its next date instead (x).',
-  () => change({ state: 'done' }, t => (taskState(t) === 'done' ? 'done' : `done; it repeats, ${['due', 'scheduled'].filter(k => prop(t, k)).map(k => `${k} ${prop(t, k).replace('T', ' ')}`).join(', ') || taskState(t)}`)));
-for (const [name, field, key, prompt] of [['brain-task-schedule', 'scheduled', 's', 'Schedule on'], ['brain-task-due', 'due', 'd', 'Due on']]) {
-  CMD(name, async () => { const id = taskAt().id; return [prefixed() ? false : await readWhen(`${prompt} (default today): `), id]; },
-    'WHEN &optional TASK', `Set when the task at point is ${field}: WHEN is a day (2026-10-20) or a day and a time (2026-10-20T10:00), read in the minibuffer, today by default. With WHEN #f, or C-u, it has none (${key}).`,
-    ([w, id]: SchemeValue[]) => change({ [field]: orNull(w, 'date') }, t => (prop(t, field) ? `${field} ${prop(t, field).replace('T', ' ')}` : `not ${field}`), id));
-}
-CMD('brain-task-priority', async () => { const id = taskAt().id; return [await readPriority(), id]; },
-  'PRIORITY &optional TASK', 'Set the priority of the task at point: "A", "B" or "C", or #f for none (p).',
-  ([pr, id]: SchemeValue[]) => change({ priority: orNull(pr, 'priority') }, t => (prop(t, 'priority') ? `priority ${prop(t, 'priority')}` : 'no priority'), id));
-CMD('brain-task-title', async () => { const t = taskAt(); return [await Ed.readMini('Title: ', oneLine(t.title)), t.id]; },
-  'TITLE &optional TASK', 'Give the task at point the title TITLE (e).',
-  ([title, id]: SchemeValue[]) => change({ title: given(title, 'title') }, t => oneLine(t.title), id));
-CMD('brain-task-tag', async () => { const id = taskAt().id; return [await Ed.readMini('Tags (+a -b): ', ''), id]; },
-  'TAGS &optional TASK', 'Change the tags of the task at point: TAGS is words with spaces between, where +a or a adds the tag a and -b removes the tag b (:).',
-  ([tags, id]: SchemeValue[]) => {
-    const add: string[] = [], remove: string[] = [];
-    for (const w of given(tags, 'tags').split(/\s+/)) {
-      const tag = /^[+-]/.test(w) ? w.slice(1) : w;
-      if (!tag) signal('user-error', `${w} names no tag`);
-      (w[0] === '-' ? remove : add).push(tag);
-    }
-    return change({ ...(add.length ? { add_tags: add } : {}), ...(remove.length ? { remove_tags: remove } : {}) }, t => tagText(t.tags) || 'no tags', id);
-  });
 /* The tags a new task starts with: those of brain-task-tags. */
 function namedTags(): string[] {
   const named = L.get('brain-task-tags');
@@ -1495,7 +1484,7 @@ let captureBuffer: WeakRef<EdBuffer> | undefined;
 interface Matter { lines: string[]; close: number; fields: Map<string, { value: string; line: number }> }
 /* The fields a buffer always lists, and after them those that have a line when they have a value. */
 const LISTED = ['title', 'state'], FIELDS = [...LISTED, 'priority', 'scheduled', 'due', 'tags', 'recur', 'waiting_on'];
-const STATES = Object.values(STATE_KEYS);
+const STATES = ['todo', 'next', 'waiting', 'hold', 'someday', 'done', 'cancelled'];
 const captureKeys = (c: Capture) => c.done ? `${c.done.message}; ${c.done.current()
   ? 'C-c C-c retries the return to your windows' : 'later edits kept; C-c C-k can discard the draft'}` :
   (c.task ? `C-c C-c saves ${c.task.ref}, C-c C-k leaves it as it was` :
@@ -1646,7 +1635,7 @@ CMD('brain-task-capture', '', '', 'Draft a Brain task from the Visual selection 
   return writeTask({ state: 'todo', tags: (j ? [...new Set([...tags, ...copyTags(j)])] : tags).join(' ') }, text, undefined, j);
 });
 CMD('brain-task-edit', '', '&optional TASK', 'Change the task at point in a buffer of its own, as brain-task-capture writes a new one: its title, its state and the other fields it has in the front matter, and its text below. C-c C-c saves what was changed there, against the revision the agenda shows, and C-c C-k leaves the task as it was (RET).', ([id]: SchemeValue[]) => {
-  const t = shownTask(id);
+  const t = shownRow(L.absent(id) ? false : id).task;
   if (resumed()) return false;
   const was: Record<string, string> = { title: oneLine(t.title), tags: t.tags.join(' ') };
   for (const k of FIELDS) if (!(k in was)) was[k] = prop(t, k);
@@ -1724,8 +1713,7 @@ CMD('brain-capture-tags', async () => {
 },
   'TAGS', 'Set the tags of the task being written: TAGS is words with spaces between, "" for none (C-c C-q).',
   ([tags]: SchemeValue[]) => setField('tags', fieldValue('tags', typeof tags === 'string' ? tags : '')));
-for (const n of ['brain-agenda', 'brain-agenda-redo', 'brain-agenda-quit', 'brain-agenda-open',
-  'brain-task-state', 'brain-task-done', 'brain-task-schedule', 'brain-task-due', 'brain-task-priority', 'brain-task-title', 'brain-task-tag', 'brain-task-add',
+for (const n of ['brain-agenda-quit', 'brain-agenda-open', 'brain-task-add',
   'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
 L.put(intern('brain-task-add'), 'input-at-origin', intern('snapshot'));
 
