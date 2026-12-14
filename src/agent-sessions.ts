@@ -276,6 +276,10 @@ function target(x: SchemeValue): { sid: string; epoch: number } {
   if (!s.row.sid || typeof h.epoch !== 'number') return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
   return { sid: s.row.sid, epoch: h.epoch };
 }
+/* Signals, distinctly from a handle already stale when the command began, that what was shown changed since WHEN. */
+function still(x: SchemeValue, when: string) {
+  try { target(x); } catch { signal('user-error', `The session shown was replaced or closed since ${when}; nothing was sent`); }
+}
 Ed.blockingEditorPrimitive('%agent-sessions-open', 'SHOW?', 'Open the session list, refreshed from the hub, and show it when SHOW? (internal).', async ([display]) => openList(L.truthy(display)));
 Ed.blockingEditorPrimitive('%agent-session-reopen', '', 'Open the session in the current transcript again and return #t, or #f when the current buffer shows no session (internal).', async () => {
   const b = E.current, frame = here(), s = b.meta?.locals?.agentSession as { sid: string } | undefined;
@@ -306,7 +310,7 @@ function inFrame() {
   const frame = here();
   return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
 }
-Ed.agentSessions = { rpc, show, open, selected, isList, state, onChange, target, inFrame };
+Ed.agentSessions = { rpc, show, open, selected, isList, state, onChange, target, still, inFrame };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
@@ -363,8 +367,8 @@ Ed.blockingEditorPrimitive('agent-offers', 'HANDLE KIND', 'What the session HAND
   return L.listOf(list.map(o => kind === 'mode' ? o.label : [o.label, o.current ?? false, L.listOf(o.values!.map(v => v.label))]));
 });
 Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the session HANDLE shows. ACTION is cancel (its turn), remove (end and forget it), mode (offer I) or config (option I, value J), as agent-offers last gave them for HANDLE; revive is refused. Returns #t once the hub accepted it, #f when declined at the question.', async ([x, a, i, j]) => {
-  // check signals once the frame lost the keyboard or the view or row no longer shows that incarnation.
-  const key = Ed.takeFreshKey(), action = L.S.sym(a).name, shown = target(x), frame = inFrame(), check = () => { frame(); target(x); };
+  // check signals once the frame lost the keyboard or the view or row no longer shows the incarnation asked about.
+  const key = Ed.takeFreshKey(), action = L.S.sym(a).name, shown = target(x), frame = inFrame(), check = () => { frame(); still(x, 'you confirmed'); };
   const who = `${label(shown.sid)} (createdAt ${shown.epoch})`, offered = offers.get(x as object);
   const pick = <T>(xs: T[] | undefined, n: SchemeValue, what: string) => (Number.isInteger(n) && xs?.[n as number]) || signal('user-error', `That ${what} was not offered`) as never;
   let body: Wire = {}, question: string;

@@ -134,7 +134,7 @@ for (const mode of ['direct', 'gen'] as const) {
       const next = await replace(s);
       await Ed.agentSessions.open(s.sid); await s.settle();
       s.Ed.feedKey('y', true, undefined, true);
-      await assert.rejects(running as Promise<unknown>, /replaced/);
+      await assert.rejects(running as Promise<unknown>, /replaced or closed since you confirmed; nothing was sent/);
       assert.deepEqual(fake.forwarded.filter(a => a.sid === s.sid), [], `${action} sent nothing`);
       s.session.createdAt = next.createdAt;
     }
@@ -143,7 +143,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.until(s.asking, 'the row question');
     const next = await replace(s); s.session.createdAt = next.createdAt;
     await Ed.agentSessions.rpc('agent-sessions'); await s.settle();
-    s.Ed.feedKey('y', true, undefined, true); await assert.rejects(running, /replaced|changed/);
+    s.Ed.feedKey('y', true, undefined, true); await assert.rejects(running, /replaced or closed since you confirmed; nothing was sent/);
     assert.equal(s.E.current, list);
     assert.deepEqual(fake.forwarded.filter(a => a.sid === s.sid), []);
     await s.stop();
@@ -160,7 +160,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.until(s.asking, 'the question');
     await replace(s); await s.Ed.agentSessions.open(s.sid); await s.settle();
     s.Ed.feedKey('y', true, undefined, true);
-    await assert.rejects(sending, /replaced|changed/); assert.equal(posts().length, 1);
+    await assert.rejects(sending, /replaced or closed since you confirmed; nothing was sent/); assert.equal(posts().length, 1);
     await s.stop();
   });
 

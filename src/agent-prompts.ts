@@ -245,12 +245,12 @@ block('agent-draft-leave', 'DRAFT', 'Save DRAFT durably, unsent, once its edits 
 /* A one-line prompt for the session TARGET shows, delivered through a new durable draft. The host reads the line, which
    names the session: a device RET ending it sends at once; TEXT given by Scheme asks a fresh y like any draft's send. */
 if (steer) block('agent-quick-prompt', 'TARGET [TEXT]', 'Send TEXT, at most 65536 characters, or a line read in the minibuffer, to the session TARGET, a transcript VIEW or session list ROW of this frame, shows. Returns #t once sent, #f when declined; a failed or ambiguous delivery signals and leaves the draft recoverable.', async ([x, given]) => {
-  const target = api().target(x), frame = inFrame(), check = () => { frame(); api().target(x); };
+  const target = api().target(x), frame = inFrame(), check = () => { frame(); api().still(x, 'you confirmed'); };
   let fresh = false;
   const text = L.absent(given) || given === false
     ? await Ed.readMini(`Prompt ${label(target.sid)}: `, '', null, { onFreshSubmit: () => { fresh = true; } })
     : bounded(given, 65536, 'Prompt');
-  check();
+  frame(); api().still(x, 'you typed the prompt');
   const id = await rpc('agent-prompt-create', [{ ...target, text }]) as string; check();
   return !!(fresh ? await rpc('agent-prompt-send', [id, [target], text]) : await confirmSend(id, check));
 });

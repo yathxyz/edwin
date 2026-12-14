@@ -1862,6 +1862,8 @@ interface EdApi {
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
     target(handle: SchemeValue): { sid: string; epoch: number };
+    /* signals that the session HANDLE showed was replaced or closed since WHEN, so nothing was sent */
+    still(handle: SchemeValue, when: string): void;
     /* a check that signals once the command's frame no longer has the keyboard */
     inFrame(): () => void;
   };

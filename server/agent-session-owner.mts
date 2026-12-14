@@ -716,10 +716,15 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     jobs.start({ name: `Agent turn ${line(sid)}`, kind: 'ai' }, ctx => {
       ctx.onCancel(async () => {
         if (jobs.closing || this.stopped) return;
+        let sent = false;
         try {
           await this.requireSession(sid, epoch);
-          await this.request('POST', `sessions/${sid}/epochs/${epoch}/cancel`);
-        } catch (e) { this.host.notify('error', this.cleanDiagnostic(`Agent ${sid} turn not cancelled: ${String((e as Error).message || e)}`).slice(0, 1024)); }
+          sent = true; await this.request('POST', `sessions/${sid}/epochs/${epoch}/cancel`);
+        } catch (e) {
+          // A local check or a hub reply is a definite refusal; a request without a reply may have reached the hub.
+          const what = !sent || typeof (e as { status?: unknown }).status === 'number' ? 'not cancelled' : 'cancel outcome unknown (it may have reached the hub)';
+          this.host.notify('error', this.cleanDiagnostic(`Agent ${sid} turn ${what}: ${String((e as Error).message || e)}`).slice(0, 1024));
+        }
       });
       return ended.promise;
     });
