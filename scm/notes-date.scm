@@ -22,7 +22,7 @@
 ;; The dashboard uses its existing named history; blank means clear, not today.
 (define (notes--read-date-field field)
   (let ((text (string-trim (read-minibuffer-string
-                (string-append field ": +3d, mon, YYYY-MM-DD; blank clears: ") #f #f "notes-date"))))
+                            (string-append field ": +3d, mon, YYYY-MM-DD; blank clears: ") #f #f "notes-date"))))
     (and (not (string=? text "")) (or (notes--parse-iso text) (user-error "Not a date: ~a" text)))))
 
 (define-command (notes-insert-date)
@@ -31,7 +31,7 @@
   (check-buffer-writable!)
   (let ((target (capture-buffer-edit-target)) (at (point-marker)))
     (unwind-protect
-      (let ((text (notes--read-when "Date (default today): ")))
-        (apply-buffer-edits! (vector (vector at at text)) target))
-      (set-marker at #f))))
+     (let ((text (notes--read-when "Date (default today): ")))
+       (apply-buffer-edits! (vector (vector at at text)) target))
+     (set-marker at #f))))
 (set-command-cooperative! 'notes-insert-date)
