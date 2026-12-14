@@ -266,6 +266,27 @@ for (const mode of ['direct', 'gen'] as const) test(`two frames of one owner edi
     assert.equal(beta().at(-1)!.body!.blocks[0].text, pressed + ' then B');
     assert.doesNotMatch(prompt(a.ed), /y or n/);
   });
+  await t.test('a retarget from the other frame between the device key and the send refuses it; nothing reaches either', async () => {
+    const old = `keyed-${mode}`, moved = `moved-${mode}`, to = (sid: string) => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/prompt`).length;
+    hub.add(old); hub.add(moved); await value('agent-prompt-targets', [id, [target(old)]]);
+    await until(() => da.meta?.locals?.agentPrompt?.targets?.[0]?.sid === old, `A shows ${old}`);
+    a.ed.setWindowBuffer(da); a.ed.E.current = da;
+    const rpc = a.ed.agentSessions.rpc;
+    // B retargets after A's key was accepted, and A's metadata shows it before A's send reaches the owner.
+    const hook = t.mock.method(a.ed.agentSessions, 'rpc', async (cmd: string, args: unknown[]) => {
+      if (cmd === 'agent-prompt-send') {
+        await value('agent-prompt-targets', [id, [target(moved)]]);
+        await until(() => da.meta?.locals?.agentPrompt?.targets?.[0]?.sid === moved, `A shows ${moved}`);
+      }
+      return rpc.call(a.ed.agentSessions, cmd, args);
+    });
+    try {
+      for (const k of a.ed.kbd('C-c C-c').split(' ')) a.ed.feedKey(k, true, undefined, true); await a.ed.whenIdle();
+      await until(() => /destinations changed since you confirmed; nothing was sent/.test(String(a.ed.E.echo)), 'the refusal');
+    } finally { hook.mock.restore(); }
+    assert.equal(to(old) + to(moved), 0, 'nothing was sent');
+    assert.deepEqual((await value('agent-prompt-preview', [id])).targets, [target(moved)], 'the retarget stands');
+  });
   await t.test('an edit from the other frame while the question is shown refuses the y; nothing is sent', async () => {
     const sid = `drawn-${mode}`, to = () => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/prompt`);
     hub.add(sid); await value('agent-prompt-targets', [id, [target(sid)]]);
