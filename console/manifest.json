@@ -135,6 +135,7 @@
   "scm/notes-date.scm",
   "scm/notes-capture.scm",
   "scm/notes-id.scm",
+  "scm/brain-nodes.scm",
   "scm/scheme-repl.scm",
   "scm/scheme-source.scm",
   "scm/cursor-commands.scm",
