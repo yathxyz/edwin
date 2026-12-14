@@ -81,6 +81,29 @@ test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* show
   f.close(); c.close();
 });
 
+test('only the issuing client can bring an inspected local into its REPL beyond the stop', async () => {
+  const owner = await client({ kind: 'frame' }), other = await client();
+  try {
+    const rid = owner.newRid();
+    owner.send({ t: 'call', rid, form: '(let ((held (vector 781))) (break) (vector-ref held 0))', evaluation: {} });
+    const pause = await stopped(owner, rid), shown = await display(owner, pause.buf);
+    const ctx = debugCtx(shown.debugger, shown.point + 1);
+    assert.equal((await owner.call('debugger-inspect-local', ['held'], ctx, pause.buf)).error, undefined);
+    await inspected(owner);
+    assert.equal(await value(other, '(inspector-object)'), '#f');
+    await value(other, '(inspect #(963))');
+    assert.equal(await value(other, '(inspector-object)'), '#(963)');
+    assert.equal(await value(owner, '(thread-join (make-thread inspector-object))'), '#f');
+    await value(owner, '(inspect (inspector-object))');
+    const kept = await inspected(owner);
+    assert.equal((await owner.call('debugger-continue', [], ctx, pause.buf)).value, true);
+    assert.equal((await result(owner, rid)).value, '781');
+    assert.equal((await owner.call('inspector-enter', [], debugCtx(kept.debugger, kept.point + 1), kept.buf)).value, true);
+    assert.equal(await value(owner, '(inspector-object)'), '781');
+    assert.equal(await value(other, '(inspector-object)'), '#(963)');
+  } finally { owner.close(); other.close(); }
+});
+
 test('R4.33, R4.35 restarts: use-value on an unbound variable resumes the computation with the value', async () => {
   const f = await client({ kind: 'frame' });
   const rid = f.newRid();

@@ -314,8 +314,10 @@ function renderDebug(d: DebugView, start = 0, guard?: () => void) {
 }
 
 type Part = [string, SchemeValue];
-const INSPECT_SIZE = 64;
-const renderInspector: EdSchemeDevelopment['renderInspector'] = (style, title, depth, page, more, parts, line, check, call, explicit) => {
+const INSPECT_SIZE = 64, INSPECT_DEPTH = 16, INSPECT_PARTS = 1024;
+const inspectDepthNotice = `Inspector depth limit reached (${INSPECT_DEPTH} levels).`;
+const inspectPartsNotice = `Inspector traversal limit reached (${INSPECT_PARTS} parts).`;
+const renderInspector: EdSchemeDevelopment['renderInspector'] = (style, title, depth, page, more, parts, line, check, call, explicit, partsExhausted) => {
   const invalid = () => signal('user-error', 'Invalid inspector layout');
   if (parts.length > INSPECT_SIZE) return invalid();
   const facts = parts.map(([label, v], i) => ({ fields: [i, singleDebugLine(label.slice(0, 80)), singleDebugLine(S.debugText(v, 100))] }));
@@ -326,10 +328,13 @@ const renderInspector: EdSchemeDevelopment['renderInspector'] = (style, title, d
   if (typeof help !== 'string' || help.length > 2048 || !S.debugVector(order) || order.length !== parts.length) return invalid();
   const local = style === 'local', rows = new Map<number, number>(), used = new Set<number>();
   let text = (local ? 'Inspector: ' : 'Inspecting ') + singleDebugLine(title.slice(0, 512)) + '\n';
-  if (explicit) text += 'x: run user code to inspect this value.\n';
+  const warning = explicit && !partsExhausted && depth < INSPECT_DEPTH ? text.length : undefined;
+  if (warning !== undefined) text += 'x: run user code to inspect this value.\n';
   text += help.replace(debugControls, ' ').replace(/^[^\S\n]*\d+:/gm, '> $&') + '\n';
   if (line) text += singleDebugLine(line.slice(0, 512)) + '\n';
-  const point = !explicit && parts.length ? text.length : 0;
+  if (depth >= INSPECT_DEPTH) text += inspectDepthNotice + '\n';
+  if (partsExhausted) text += inspectPartsNotice + '\n';
+  const point = warning ?? (parts.length ? text.length : 0);
   for (let n = 0; n < order.length; n++) {
     const i = field(order, n);
     if (!Number.isInteger(i) || i < 0 || i >= parts.length || used.has(i)) return invalid();
@@ -337,13 +342,16 @@ const renderInspector: EdSchemeDevelopment['renderInspector'] = (style, title, d
     const [, label, preview] = facts[i].fields, id = `${page * INSPECT_SIZE + i}:`;
     text += local ? `  ${id}  ${label} = ${preview}\n` : `  ${id.padEnd(4)}${String(label).padEnd(18)} ${preview}\n`;
   }
-  return { text, rows, point };
+  return { text, rows, point, warning };
 };
-function inspectNode(value: SchemeValue) {
-  const it = S.debugParts(value, S.inspectorSlot)[Symbol.iterator]();
-  return { value, it, pending: it.next(), pages: [] as Part[][], page: 0 };
+type InspectorNode = { value: SchemeValue; it?: Iterator<Part>; pending?: Part; pages: Part[][]; page: number };
+function inspectNode(value: SchemeValue): InspectorNode {
+  return { value, it: S.debugParts(value, S.inspectorSlot)[Symbol.iterator](), pages: [], page: 0 };
 }
-type Inspector = { buf: EdBuffer; path: ReturnType<typeof inspectNode>[]; check?: () => void; display?: { ver: number; rows: Map<number, number> } };
+type Inspector = {
+  buf: EdBuffer; path: InspectorNode[]; check?: () => void; remaining: number;
+  display?: { ver: number; rows: Map<number, number>; warning?: number; read?: () => SchemeValue };
+};
 let inspection: Inspector | undefined, inspectorBuffer: EdBuffer | undefined;
 const inspectorKeys = new Set<SchemeValue>(['inspector-enter', 'inspector-pop', 'inspector-next-page', 'inspector-previous-page', 'inspector-run-explicit'].map(intern));
 function showInspector(view: Inspector) {
@@ -356,22 +364,31 @@ function showInspector(view: Inspector) {
   let parts = node.pages[node.page];
   if (!parts) {
     parts = [];
-    while (parts.length < INSPECT_SIZE && !node.pending.done) { parts.push(node.pending.value); node.pending = node.it.next(); }
+    // Charge each yielded entry, including a lookahead, even if its node is later popped.
+    for (;;) {
+      if (!node.pending && node.it && view.remaining) {
+        const next = node.it.next();
+        if (next.done) node.it = undefined;
+        else { node.pending = next.value; view.remaining--; }
+      }
+      if (!node.pending || parts.length === INSPECT_SIZE) break;
+      parts.push(node.pending); node.pending = undefined;
+    }
     node.pages.push(parts);
   }
-  const more = node.page + 1 < node.pages.length || !node.pending.done, getter = S.inspectorGetter(node.value);
+  const more = node.page + 1 < node.pages.length || !!node.pending, getter = S.inspectorGetter(node.value);
   view.display = undefined;
   const layout = inLayout(() => renderInspector('local', getter ? 'property getter' : S.debugText(node.value, 240),
-    view.path.length, node.page, more, parts, '', check, (name, ...args) => L.call(name, args), !!getter), b);
+    view.path.length, node.page, more, parts, '', check, (name, ...args) => L.call(name, args), !!getter, !view.remaining), b);
   check(); special(b, 'inspector-mode', layout.text, false);
-  view.display = { ver: b.ver, rows: layout.rows };
+  view.display = { ver: b.ver, rows: layout.rows, warning: layout.warning, read: layout.warning === undefined ? undefined : getter };
   const window = Ed.popToBuffer(b, true);
   if (inspection === view && b.ver === view.display?.ver) window.pt = b.pt = layout.point;
 }
 function inspect(v: SchemeValue, check?: () => void) {
   if (H.debuggerLayoutActive) return signal('user-error', 'Cannot replace the inspector from a layout');
   if (!inspectorBuffer) Ed.registerBuffer(inspectorBuffer = Ed.newFileBuffer('*Inspector*'));
-  showInspector(inspection = { buf: inspectorBuffer, check, path: [inspectNode(v)] });
+  showInspector(inspection = { buf: inspectorBuffer, check, path: [inspectNode(v)], remaining: INSPECT_PARTS });
 }
 D('inspect', 'OBJECT', 'Inspect OBJECT without running its printer.', ([v]: SchemeValue[]) => { inspect(v); return S.UNSPEC; });
 D('inspector-object', '', 'The explicitly inspected value, or #f.', () => {
@@ -613,18 +630,25 @@ H.bindDebuggerCommand = (def, b, event) => {
         return signal('user-error', 'The inspector view changed');
       view.check?.();
       const node = view.path.at(-1)!, action = (def as SchemeSym).name;
+      if (action === 'inspector-enter' || action === 'inspector-run-explicit') {
+        if (view.path.length >= INSPECT_DEPTH) return signal('user-error', inspectDepthNotice);
+        if (!view.remaining) return signal('user-error', inspectPartsNotice);
+      }
       if (action === 'inspector-enter') {
         const i = point === undefined ? undefined : display.rows.get(Ed.bol(b.rope, point));
         if (i === undefined) return signal('user-error', 'Point is not on an inspector part');
         view.path.push(inspectNode(node.pages[node.page][i][1]));
       } else if (action === 'inspector-run-explicit') {
-        const read = S.inspectorGetter(node.value);
-        if (!event.keyboard || event.k !== 'x' || !read) return signal('user-error', 'Use x on a displayed getter');
+        const { read, warning } = display;
+        if (!event.keyboard || event.k !== 'x' || warning === undefined || point === undefined || Ed.bol(b.rope, point) !== warning)
+          return signal('user-error', 'Use x at the inspector warning');
+        if (!read) return signal('user-error', 'This inspector warning was already used');
+        display.read = undefined;
         const value = read();
         if (inspection !== view || view.display !== display || b.ver !== display.ver) return signal('user-error', 'The inspector view changed');
         view.check?.(); view.path.push(inspectNode(value));
       } else if (action === 'inspector-pop') { if (view.path.length > 1) view.path.pop(); }
-      else if (action === 'inspector-next-page' && (node.page + 1 < node.pages.length || !node.pending.done)) node.page++;
+      else if (action === 'inspector-next-page' && (node.page + 1 < node.pages.length || node.pending)) node.page++;
       else if (action === 'inspector-previous-page' && node.page) node.page--;
       else return false;
       showInspector(view); return false;

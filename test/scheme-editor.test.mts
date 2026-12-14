@@ -1209,6 +1209,40 @@ for (const mode of ['direct', 'gen']) test(`a saved local error is not resumable
   assert.notEqual(ed.E.current, trace);
 });
 
+for (const mode of ['direct', 'gen']) test(`a saved local permits warned inspection and its value can be kept in Scheme (${mode})`, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const vector = ev('(define test-saved-slot (vector 0)) test-saved-slot');
+  let reads = 0;
+  Object.defineProperty(vector, '0', { get() { ++reads; return 73; } });
+  const failure = await evaluateLive(`(define (saved-slot-holder held) (list (error "saved") held))
+    (saved-slot-holder test-saved-slot)`);
+  failure.debug();
+  const trace = ed.E.current;
+  try {
+    await ed.keys('c');
+    assert.match(ed.E.echo, /saved backtrace cannot be resumed/);
+    const row = /^ *\d+: +\(saved-slot-holder\b/m.exec(trace.text); assert.ok(row);
+    trace.pt = row.index;
+    await ed.keys('v'); await ed.type('held\n');
+    const view = ed.E.current;
+    assert.equal(view.mode, 'inspector-mode');
+    view.pt = view.text.indexOf('  0:');
+    await ed.keys('RET');
+    assert.match(view.text, /x: .*user code/);
+    assert.equal(reads, 0);
+    view.pt = view.text.indexOf('x:');
+    await ed.keys('x');
+    assert.equal(reads, 1);
+    assert.equal(ev('(inspector-object)'), 73);
+    ev('(inspect (inspector-object))');
+  } finally {
+    ed.Ed.setWindowBuffer(trace);
+    await ed.keys('q');
+  }
+  assert.equal(ev('(inspector-object)'), 73, 'the explicitly retrieved value is not a debugger action');
+});
+
 for (const mode of ['direct', 'gen']) test(`killing a saved local backtrace releases its displayed snapshot (${mode})`, { timeout: 2000 }, async t => {
   ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
   await fresh();

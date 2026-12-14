@@ -55,9 +55,15 @@ environment.
 The explicit inspector shows up to 64 parts. Scheme receives bounded copies
 in at most two 32-row reads, and can reorder whole parts. The host prints each
 number, label and value from the record that `RET` enters. The host also owns
-the cursor for `n`/`p` and the parent path for `l`. On the daemon each display
-belongs to one connection, including CLI connections. A local inspected from
-a backtrace loses its authority when that stop or saved view is retired.
+the cursor for `n`/`p` and the parent path for `l`. One inspection is limited
+to 16 path entries and 1,024 parts across pages and descents. The report
+marks truncation; previously displayed pages and the path back remain usable.
+On the daemon each display belongs to one connection, including CLI connections.
+A local inspected from a backtrace loses its authority when that view is retired.
+An explicit `(inspector-object)` in the owner's REPL retrieves the actual
+Scheme value. Keeping it, or calling `(inspect (inspector-object))` to start
+a separate inspection, does not keep the original debugger stop alive.
+Another client's REPL cannot retrieve it, and layout code does not receive it.
 
 Two presentation moves remain. Edwind's thread report still prints its existing
 shared summary; it does not grant interrupt or visit by row. Moving it needs
@@ -87,12 +93,15 @@ allocations and own data slots, never through an accessor or a foreign proxy.
 Live condition reports use evaluator-captured data, not getters on the thrown
 object. An unrecognized error is opaque.
 Simply opening an inspector page, entering a part or changing pages does not
-invoke a getter, custom printer or `__inspect`. A host-rendered warning offers
-`x` on a deferred getter or, on edwind, a host object with an explicit
-inspection path. Only that action can call the getter or ask edwind for the
-object's `__inspect()` report or enumerable values. Explicit reports stop at
-64 entries and say when truncated. The standalone inspector neither invokes
-`__inspect` nor enumerates arbitrary host objects. Edwind still renders restart
+invoke a getter, custom printer or `__inspect`. Only `x` on the host's warning
+row runs the getter or hook captured for that row; a help line cannot authorize
+it. This applies to saved errors too: *inspect-only* rules out continue, step
+and restart, not explicitly reading a value. Edwind does not enumerate
+arbitrary objects as a fallback. If `__inspect` is a getter, `x` inspects
+its return value; it does not call a function the getter returns. If it is
+a method, `x` calls that method and reads at most 64 report entries from an
+array or synchronous generator. It does not look up a custom iterator.
+The standalone inspector does not invoke `__inspect`. Edwind renders restart
 reports through `restartReport`: a string is data; a procedure runs (a Scheme
 report writes to a string port, a host report receives the restart). None of
 these hooks is a general preview facility to export to Scheme.

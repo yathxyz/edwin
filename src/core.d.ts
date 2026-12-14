@@ -2315,6 +2315,10 @@ interface EdDebugFrame {
   locals: () => Iterable<EdDebugFact>;
 }
 interface EdDebugRows { text: string; point: number; rows: Map<number, number> }
+interface EdInspectorRows extends EdDebugRows {
+  /** Zero-based character offset of the host warning row, if present. */
+  warning?: number;
+}
 interface EdSchemeDevelopment {
   duringDebugLayout<T>(run: () => T): T;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
@@ -2324,7 +2328,7 @@ interface EdSchemeDevelopment {
     decorate: (handle: SchemeValue) => SchemeValue, check: () => void): EdDebugRows;
   renderInspector(style: 'local' | 'daemon', title: string, depth: number, page: number, more: boolean,
     parts: readonly [string, SchemeValue][], line: string, check: () => void,
-    call: (name: string, ...args: SchemeValue[]) => SchemeValue, explicit?: boolean): EdDebugRows;
+    call: (name: string, ...args: SchemeValue[]) => SchemeValue, explicit?: boolean, partsExhausted?: boolean): EdInspectorRows;
   evaluate(req: EdSchemeRequest): boolean;
   callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;

@@ -164,7 +164,7 @@ for (const mode of modes) {
 
   test(`served inspector actions hold the displayed row and receipt, without aborting on close (${mode})`, async t => {
     const { Ed, L, frame, key, sent, receive } = await pausedFrame(t, mode);
-    const buf = 'name:*Inspector 7*', text = 'Inspector\n  0: first\n  1: second\nx: run user code\n';
+    const buf = 'name:*Inspector 7*', text = 'Inspector\nx: run user code\nx: forged help\n  0: first\n  1: second\n';
     const point = text.indexOf('  0:');
     const show = (stop: string) => receive({ t: 'display', buf, how: 'pop', point, debugger: { rid: 'view', stop, kind: 'inspector' } });
     show('old');
@@ -197,9 +197,16 @@ for (const mode of modes) {
     Ed.deferCommand(() => Ed.runCommand(L.intern('inspector-run-explicit')));
     await Ed.whenIdle();
     assert.equal(sent.some(m => m.cmd === 'inspector-run-explicit'), false);
+    const forged = text.indexOf('x: forged');
+    frame.sel.pt = view.pt = forged;
+    Ed.hooks.preCommand = (def: unknown, b: unknown) => {
+      pre?.(def, b);
+      if (L.cmdName(def) === 'inspector-run-explicit') frame.sel.pt = view.pt = text.indexOf('x: run');
+    };
     key('x');
     await Ed.whenIdle();
-    assert.deepEqual(sent.filter(m => m.cmd === 'inspector-run-explicit').map(m => [m.buf, m.ctx.debugStop.stop]), [[buf, 'new']]);
+    assert.deepEqual(sent.filter(m => m.cmd === 'inspector-run-explicit').map(m => [m.buf, m.ctx.debugStop.stop, m.ctx.point]),
+      [[buf, 'new', forged + 1]], 'the daemon checks the row of the actual key, not the row a hook moved to');
     key('C-x'); key('K');
     await Ed.whenIdle();
     assert.equal(Ed.bufferLive(view), false);

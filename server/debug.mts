@@ -43,7 +43,7 @@ interface DebugPages {
     decorate: (page: SchemeValue) => SchemeValue, check: () => void): { text: string; point: number; rows: Map<number, number> };
   renderInspector(style: 'daemon', title: string, depth: number, page: number, more: boolean,
     parts: readonly Part[], line: string, check: () => void, call: (name: string, ...args: SchemeValue[]) => SchemeValue,
-    explicit?: boolean): { text: string; point: number; rows: Map<number, number> };
+    explicit?: boolean, partsExhausted?: boolean): { text: string; point: number; rows: Map<number, number>; warning?: number };
 }
 export type SourceLoc = SchemeLocation;
 function sourceFor(owner: Client, loc: SourceLoc | null) {
@@ -69,32 +69,46 @@ interface StepPause {
 export interface Suspension { condition: SchemeValue; continuable: boolean }
 type Part = [string, SchemeValue];
 const INSPECT_PAGE_SIZE = 64;
+const INSPECT_DEPTH = 16, INSPECT_PARTS = 1024;
+interface InspectionBudget { left: number }
+// Legacy hooks can return a generator. Advance that generator, not overridden iterator methods.
+const { next: nextReportPart, return: closeReport } = (function* (): Generator<unknown, void> {})();
 
 /* Pull one page and a lookahead entry; Prev and popping a child keep their visited pages. */
 class Inspection {
   private readonly iterator: Iterator<Part>;
   private readonly pages: Part[][] = [];
-  private pending: IteratorResult<Part>;
+  private pending: Part | undefined;
   private page = 0;
   readonly object: SchemeValue;
   readonly title: () => string;
   readonly line: string;
-  readonly explicit: boolean;
-  constructor(object: SchemeValue, title: () => string, parts: Iterable<Part>, line = '', explicit = false) {
-    this.object = object; this.title = title; this.line = line; this.explicit = explicit;
+  readonly budget: InspectionBudget;
+  readonly explicit?: () => Inspection;
+  constructor(object: SchemeValue, title: () => string, parts: Iterable<Part>, budget: InspectionBudget,
+      line = '', explicit?: () => Inspection) {
+    this.object = object; this.title = title; this.line = line; this.budget = budget; this.explicit = explicit;
     this.iterator = parts[Symbol.iterator]();
-    this.pending = this.iterator.next();
+    this.pending = this.pull();
     this.pullPage();
   }
   get index(): number { return this.page; }
   get offset(): number { return this.page * INSPECT_PAGE_SIZE; }
   get parts(): Part[] { return this.pages[this.page]; }
-  get more(): boolean { return this.page + 1 < this.pages.length || !this.pending.done; }
+  get more(): boolean { return this.page + 1 < this.pages.length || this.pending !== undefined; }
+  private pull(): Part | undefined {
+    if (!this.budget.left) return;
+    const next = this.iterator.next();
+    if (!next.done) {
+      this.budget.left--;
+      return next.value;
+    }
+  }
   private pullPage(): void {
     const parts: Part[] = [];
-    while (parts.length < INSPECT_PAGE_SIZE && !this.pending.done) {
-      parts.push(this.pending.value);
-      this.pending = this.iterator.next();
+    while (parts.length < INSPECT_PAGE_SIZE && this.pending) {
+      parts.push(this.pending);
+      this.pending = this.pull();
     }
     this.pages.push(parts);
   }
@@ -105,7 +119,7 @@ class Inspection {
 }
 interface Inspector {
   name: string; path: Inspection[]; check?: () => void; source?: Session;
-  display?: Omit<DebugView, 'start' | 'count'> & { parts: readonly Part[]; explicit: boolean };
+  display?: Omit<DebugView, 'start' | 'count'> & { parts: readonly Part[]; warning?: number; run?: () => Inspection };
 }
 export interface AproposItem { name: string; kind: 'command' | 'function' | 'variable' | 'macro'; where: string; doc: string }
 export interface DefinitionLocation { file: string | null; line: number | null; col?: number; kind: 'procedure' | 'primitive' | 'macro' }
@@ -640,11 +654,13 @@ export class Debugger {
   }
 
   /* ---------- the inspector ---------- */
-  describe(x: SchemeValue): Inspection {
+  describe(x: SchemeValue, budget: InspectionBudget = { left: INSPECT_PARTS }): Inspection {
     const { S, Ed } = this, server = this.server;
-    const make = (title: string, parts: Iterable<Part> = [], line = '', explicit = false) => new Inspection(x, () => inline(title, 256), parts, line, explicit);
+    const make = (title: string, parts: Iterable<Part> = [], line = '', explicit?: () => Inspection) =>
+      new Inspection(x, () => inline(title, 256), parts, budget, line, explicit);
     if (types.isProxy(x)) return make('#<object>');
-    if (S.inspectorGetter(x)) return make('an accessor', [], '', true);
+    const read = S.inspectorGetter(x);
+    if (read) return make('an accessor', [], '', () => this.describe(read(), budget));
     const slot = S.inspectorSlot as (obj: object, key: PropertyKey) => SchemeValue;
     const prop = (k: PropertyKey, o = x) => o && !types.isProxy(o) ? Object.getOwnPropertyDescriptor(o, k)?.value : undefined;
     const ids = (xs: unknown, key: 'id' | 'cid') => S.listOf(types.isSet(xs)
@@ -666,7 +682,7 @@ export class Debugger {
         title = `a list of ${count}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + S.debugText(p, 120) + ')'}`;
         if (S.inspectorGetter(p)) yield ['tail', p];
       }
-      return new Inspection(x, () => title, parts());
+      return new Inspection(x, () => title, parts(), budget);
     }
     if (Array.isArray(x)) {
       return make(`a vector of ${x.length}`, S.debugVector(x) ? S.debugParts(x, slot) : (function* (): Generator<Part> {
@@ -724,37 +740,53 @@ export class Debugger {
     const kind = typeof x === 'number' || typeof x === 'bigint' ? 'number' : typeof x === 'boolean' ? 'boolean'
       : x && typeof x === 'object' && S.Char.has(x) ? 'character' : null;
     if (kind) return make(`the ${kind} ${S.debugText(x, 200)}`);
-    for (let p = proto, depth = 0; p; p = Object.getPrototypeOf(p)) {
-      if (++depth > 8 || types.isProxy(p) || p === Ed.Buffer.prototype || p === Thread.prototype || p === Client.prototype) return make('#<object>');
+    const title = S.debugText(x, 200);
+    if (!x || typeof x !== 'object' || x === S.UNSPEC || x === S.EOF) return make(title);
+    let hook: PropertyDescriptor | undefined;
+    for (let p = x, depth = 0; p; p = Object.getPrototypeOf(p)) {
+      if (depth++ > 8 || types.isProxy(p) || p === Ed.Buffer.prototype || p === Thread.prototype || p === Client.prototype)
+        return make('#<object>');
+      hook ??= Object.getOwnPropertyDescriptor(p, '__inspect');
     }
-    return make(S.debugText(x, 200), [], '', !!x && typeof x === 'object' && x !== S.UNSPEC && x !== S.EOF);
+    if (hook?.get) {
+      const get = hook.get;
+      return make(title, [], '', () => this.describe(Reflect.apply(get, x, []), budget));
+    }
+    const fn = hook?.value;
+    return make(title, [], '', typeof fn === 'function' ? () => this.describeHook(x, title, fn, budget) : undefined);
   }
-  describeExplicit(x: SchemeValue): Inspection {
-    const get = this.S.inspectorGetter(x);
-    if (get) return this.describe(get());
-    const passive = this.describe(x);
-    if (!passive.explicit) return passive;
-    const hook = x.__inspect, d: SchemeValue = typeof hook === 'function' ? Reflect.apply(hook, x, []) : null;
-    const parts: Part[] = [];
-    let remaining = INSPECT_PAGE_SIZE;
-    if (typeof hook === 'function') {
-      for (const [label, value] of d?.parts ?? []) {
-        parts.push([typeof label === 'string' ? inline(label, 80) : 'part', value]);
-        if (--remaining === 0) break;
+  private describeHook(x: SchemeValue, fallback: string, hook: Function, budget: InspectionBudget): Inspection {
+    const data = (obj: SchemeValue, key: PropertyKey) =>
+      obj && typeof obj === 'object' && !types.isProxy(obj) ? Object.getOwnPropertyDescriptor(obj, key)?.value : undefined;
+    const report = Reflect.apply(hook, x, []), raw = data(report, 'parts'), parts: Part[] = [];
+    const limit = Math.min(INSPECT_PAGE_SIZE, budget.left);
+    const add = (part: SchemeValue) => {
+      const label = data(part, 0);
+      parts.push([typeof label === 'string' ? inline(label, 80) : 'part', data(part, 1)]);
+    };
+    // Snapshot the report under the explicit action; no foreign iteration during layout or paging.
+    if (limit && raw && !types.isProxy(raw)) {
+      if (Array.isArray(raw)) {
+        for (let i = 0; i < Math.min(limit, raw.length); i++) add(data(raw, i));
+      } else if (types.isGeneratorObject(raw)) {
+        while (parts.length < limit) {
+          const entry = nextReportPart.call(raw);
+          if (entry.done) break;
+          add(entry.value);
+        }
+        if (parts.length === limit) closeReport.call(raw, undefined);
       }
-    } else for (const k in x) {
-      if (!Object.hasOwn(x, k)) break;
-      const value = x[k];
-      if (typeof value !== 'function') parts.push([inline(k, 80), value]);
-      if (--remaining === 0) break;
     }
-    const title = d?.title, line = d?.lines?.[0];
-    return new Inspection(x, typeof title === 'string' && title ? () => inline(title, 256) : passive.title, parts,
-      (typeof line === 'string' ? inline(line, 420) : '') + (remaining ? '' : ' [Truncated at 64 entries]'));
+    const title = data(report, 'title'), line = data(data(report, 'lines'), 0);
+    const truncated = parts.length === INSPECT_PAGE_SIZE && (!Array.isArray(raw) || raw.length > INSPECT_PAGE_SIZE);
+    return new Inspection(x, () => typeof title === 'string' && title ? inline(title, 256) : fallback, parts, budget,
+      (typeof line === 'string' ? inline(line, 420) : '') + (truncated ? ' [Truncated at 64 entries]' : ''));
   }
-  private async showInspector(view: Inspector, client: Client): Promise<SBuf> {
+  private async showInspector(view: Inspector, client: Client, allowWarning = true): Promise<SBuf> {
     view.display = undefined;
-    const page = view.path.at(-1)!, parts = page.parts, explicit = page.explicit;
+    const page = view.path.at(-1)!, parts = page.parts;
+    const depth = view.path.length, exhausted = page.budget.left === 0;
+    const explicit = allowWarning && !!page.explicit;
     const id = viewId(view.name), B = this.server.buffers;
     this.viewOwners.set(id, client);
     const sb = B.byId.get(id) ?? createView(this.server, view.name, 'inspector-mode');
@@ -765,7 +797,7 @@ export class Debugger {
         throw noReceipt();
     };
     const layout = await this.renderPolicy(client, check, call =>
-      this.pages.renderInspector('daemon', page.title(), view.path.length, page.index, page.more, parts, page.line, check, call, explicit));
+      this.pages.renderInspector('daemon', page.title(), depth, page.index, page.more, parts, page.line, check, call, explicit, exhausted));
     check();
     const text = layout?.text ?? 'Inspector layout unavailable.\n';
     const replace = B.replaceText(sb, text, SERVER_BY, { plain: true });
@@ -774,7 +806,8 @@ export class Debugger {
     check();
     sb.savedText = text; sb.savedHash = null;
     const receipt = { rid: id, stop: randomId(16) };
-    view.display = { sb, ver, parts, explicit: !!layout && explicit, rows: layout?.rows ?? new Map(), receipt };
+    view.display = { sb, ver, parts, warning: layout?.warning, run: layout?.warning === undefined ? undefined : page.explicit,
+      rows: layout?.rows ?? new Map(), receipt };
     displayView(sb, client, layout?.point ?? 0, { ...receipt, kind: 'inspector' });
     return sb;
   }
@@ -806,12 +839,29 @@ export class Debugger {
     };
     check();
     const page = view.path.at(-1)!;
+    const rope = sb.ed.rope, pos = typeof ctx.point === 'number' && Number.isSafeInteger(ctx.point) ? ctx.point - 1 : -1;
+    const line = pos >= 0 && pos < rope.length ? rope.lineStart(rope.lineOf(pos)) : undefined;
+    const checkChild = () => {
+      if (view.path.length >= INSPECT_DEPTH) this.fail(`Inspector depth limit reached (${INSPECT_DEPTH} levels)`);
+      if (!page.budget.left) this.fail(`Inspector traversal limit reached (${INSPECT_PARTS} parts)`);
+    };
     if (cmd === 'inspector-run-explicit') {
-      if (!display.explicit) this.fail('There is no warned user code to run on this inspector page');
+      checkChild();
+      const run = display.run;
+      if (!run || display.warning === undefined || line !== display.warning)
+        this.fail('Use x on the warning row for the warned user code');
       const dbg = this, { S, server: { threads: sched } } = this;
       return sched.spawn(function* () {
         check();
-        const result = dbg.describeExplicit(page.object);
+        if (display.run !== run) dbg.fail('The warned user code has already been run');
+        display.run = undefined;
+        let result: Inspection;
+        try { result = run(); }
+        catch (error) {
+          check();
+          yield new S.Block(dbg.showInspector(view, client, false), 'the display');
+          throw error;
+        }
         check();
         view.path.push(result);
         yield new S.Block(dbg.showInspector(view, client), 'the display');
@@ -820,10 +870,10 @@ export class Debugger {
         by: sched.byFor(client), deadlineMs: sched.deadlineFor(client), debugOnError: false }).done;
     }
     if (cmd === 'inspector-enter') {
-      const rope = sb.ed.rope, pos = Number.isSafeInteger(ctx.point) ? (ctx.point as number) - 1 : -1;
-      const row = pos >= 0 && pos < rope.length ? rows.get(rope.lineStart(rope.lineOf(pos))) : undefined;
+      checkChild();
+      const row = line === undefined ? undefined : rows.get(line);
       if (row === undefined) this.fail('Point is not on an inspector part');
-      view.path.push(this.describe(parts[row][1]));
+      view.path.push(this.describe(parts[row][1], page.budget));
     } else if (cmd === 'inspector-pop') {
       if (view.path.length > 1) view.path.pop();
     } else page.turn(cmd === 'inspector-next-page' ? 1 : -1);
