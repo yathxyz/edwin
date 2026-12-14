@@ -3,8 +3,6 @@ globalThis.Ed.installAgentSessions = function (steer: boolean) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E, H = Ed.hooks;
 const { CMD, signal, intern } = L;
-type Row = { sid?: string; epoch?: number; observedId?: string; waiting?: boolean; line: number };
-type List = { rows: Row[]; status: string; exited: { expanded: boolean; total: number; hidden: number; line: number | null } };
 /* Presentation commands run in the frame that owns the view: host pages pass a buffer id and a zero-based position,
    the Scheme commands take the buffer and a one-based position, and the page gets the presentation back. */
 const presentationCommands: Record<string, true> = {
@@ -32,6 +30,12 @@ function requireConnection() {
   if (Ed.sync.state !== 'online') return signal('user-error', 'Agent sessions need the edwind connection; reconnect to continue.');
 }
 async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
+  // The list is this frame's: a page gets its buffer id, shown with Ed.agentSessions.show.
+  if (cmd === 'agent-sessions') return (await openList(false)).id;
+  if (cmd === 'agent-sessions-toggle-exited') {
+    if (!list) return signal('user-error', 'Open the agent session list first');
+    await L.call(cmd, [list.buffer]); return list.buffer.id;
+  }
   if (Object.hasOwn(presentationCommands, cmd)) {
     const [id, pos] = args, b = id === undefined ? E.current : E.buffers.find(b => b.id === id);
     if (!b) return signal('user-error', 'Open the transcript buffer before calling its presentation commands');
@@ -40,6 +44,10 @@ async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
     await L.call(cmd, pos === undefined ? [b] : [b, pos + 1]);
     return { bufferId: b.id, point: b.pt, folds: (b.folds || []).map(f => ({ s: f.s, e: f.e })) };
   }
+  return call(cmd, args);
+}
+/* The daemon's commands, or the in-process owner's. */
+async function call(cmd: string, args: unknown[] = []): Promise<unknown> {
   requireConnection();
   if (H.localAgentSessions) {
     try { return await H.localAgentSessions.call(cmd, args); }
@@ -57,16 +65,227 @@ async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   return r.value;
 }
 async function show(id: string): Promise<EdBuffer> {
-  const b = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+  const b = id === LIST_ID ? (list && E.buffers.includes(list.buffer) ? list.buffer : await openList(false))
+    : H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
   Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return b;
 }
-async function open(sid: string, epoch?: number): Promise<EdBuffer> { return show(await rpc('agent-session-open', epoch === undefined ? [sid] : [sid, epoch]) as string); }
-function row(): Row | undefined {
-  const list = E.current.meta?.locals?.agentList as List | undefined, line = Ed.lineNoB(E.current, E.current.pt);
-  return list?.rows.find(r => r.line === line);
+async function open(sid: string, epoch?: number): Promise<EdBuffer> { return show(await call('agent-session-open', epoch === undefined ? [sid] : [sid, epoch]) as string); }
+
+/* ---------- the session list for scm/agent-sessions.scm ----------
+   The daemon, or the in-process owner, publishes the sessions as bounded data in a hidden buffer. This runtime
+   lays them out in its own *Agent Sessions* buffer: Scheme gives each row's group, order and cells, and is asked
+   again only for a row whose data changed, or for all once its procedure, the columns or the groups change.
+   Scheme reads shown rows as records whose ROW handle is bound to this frame, the list and the incarnation shown. */
+const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*', PAGE = 64, MAX_ROWS = 2048;
+// The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
+// it bounds what any rows buffer can hand the layout.
+type Wire = Record<string, unknown>;
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string }
+interface Laid { data: string; group: number; order: number; id: string; cells: string[]; widths: number[]; line: string; at: string }
+interface Shown { row: Row; line: number }
+interface List {
+  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; shown: Shown[]; groupLines: SchemeValue[];
+  expanded: boolean; cache: Map<string, Laid>; layout: SchemeValue; shape: string;
+}
+interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
+let list: List | null = null;
+const lists = new WeakSet<object>(), rows = new WeakSet<object>();
+const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
+const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const here = () => E.frame ?? E.implicit;
+const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
+const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
+// One line at most CAP columns wide, cut with an ellipsis.
+function cell(value: string, cap: number): string {
+  const text = label(value).replace(/\s+/g, ' ').trim();
+  let width = 0, at = 0, keep = 0;
+  for (const ch of text) {
+    const next = width + Ed.display.charWidth(ch.codePointAt(0)!);
+    if (next > cap) return text.slice(0, keep) + '…';
+    width = next; at += ch.length;
+    if (width < cap) keep = at;
+  }
+  return text;
+}
+function rowsOf(value: Wire): Row[] {
+  return (Array.isArray(value.rows) ? value.rows.slice(0, MAX_ROWS) : []).filter(r => object(r) && (typeof r.sid === 'string' || typeof r.observedId === 'string')).map((r: Wire) => {
+    const sid = typeof r.sid === 'string' ? r.sid : undefined, observedId = sid === undefined ? r.observedId as string : undefined;
+    const record = [label(sid ?? observedId), sid === undefined, label(r.state), label(r.harness), label(r.model), label(r.host),
+      label(r.project), label(r.activity), r.waiting === true, r.exited === true, Number.isSafeInteger(r.updated) ? r.updated as number : 0];
+    return { key: sid === undefined ? 'o:' + observedId : 's:' + sid, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
+  });
+}
+function columnsOf(x: SchemeValue) {
+  const columns = L.arr(x);
+  if (!columns.length || columns.length > 16) return signal('user-error', 'agent-sessions-columns must name 1 to 16 columns') as never;
+  return columns.map(c => c instanceof L.Pair && Number.isInteger(c.cdr) && (c.cdr as number) >= 1 && (c.cdr as number) <= 256
+    ? { label: cell(L.S.str(c.car, 'agent-sessions-columns'), c.cdr as number), cap: c.cdr as number }
+    : signal('wrong-type-argument', 'A column is (LABEL . WIDTH), WIDTH from 1 to 256', c));
+}
+function groupsOf(x: SchemeValue) {
+  const groups = L.arr(x);
+  if (!groups.length || groups.length > 16) return signal('user-error', 'agent-sessions-groups must name 1 to 16 groups') as never;
+  return groups.map(g => g instanceof L.Pair && g.car instanceof L.Sym && (g.cdr === false || Number.isInteger(g.cdr) && (g.cdr as number) >= 0)
+    ? { name: g.car, shown: g.cdr === false ? Infinity : g.cdr as number }
+    : signal('wrong-type-argument', 'A group is (SYMBOL . SHOWN), SHOWN #f or a count', g));
+}
+function lay(row: Row, layout: SchemeValue, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>): Laid {
+  const v = L.apply(layout, [[...row.record]]);
+  if (!Array.isArray(v) || v.length !== 3) return signal('wrong-type-argument', 'agent-sessions-row-layout must return #(GROUP ORDER CELLS)', v) as never;
+  const group = groups.findIndex(g => g.name === v[0]), order = v[1], given = Array.isArray(v[2]) ? v[2] : L.arr(v[2]);
+  if (group < 0) return signal('user-error', 'agent-sessions-row-layout gave a group that agent-sessions-groups does not list', v[0]) as never;
+  if (typeof order !== 'number' || !Number.isFinite(order)) return signal('wrong-type-argument', 'A row layout ORDER must be a finite real number', order) as never;
+  if (given.length !== columns.length) return signal('user-error', `A row layout must give ${columns.length} cells, one per column`, v[2]) as never;
+  const cells = given.map((c, k) => cell(L.S.str(c, 'agent-sessions-row-layout'), columns[k].cap));
+  return { data: row.data, group, order, id: row.record[0] as string, cells, widths: cells.map(c => Ed.display.strWidth(c)), line: '', at: '' };
+}
+function shownAt(l: List, line: number): Shown | undefined {
+  let lo = 0, hi = l.shown.length;
+  while (lo < hi) { const m = (lo + hi) >>> 1; if (l.shown[m].line < line) lo = m + 1; else hi = m; }
+  return l.shown[lo]?.line === line ? l.shown[lo] : undefined;
+}
+function redraw(l: List) {
+  const layout = L.get('agent-sessions-row-layout');
+  if (layout === undefined) return signal('user-error', 'scm/agent-sessions.scm is not loaded, so the session list cannot be laid out');
+  const columns = columnsOf(L.get('agent-sessions-columns')), groups = groupsOf(L.get('agent-sessions-groups'));
+  const shape = JSON.stringify([columns, groups.map(g => [g.name.name, g.shown])]);
+  if (layout !== l.layout || shape !== l.shape) { l.cache = new Map(); l.layout = layout; l.shape = shape; }
+  const cache = new Map<string, Laid>(), laid = l.rows.map(row => {
+    const old = l.cache.get(row.key), c = old?.data === row.data ? old : lay(row, layout, columns, groups);
+    cache.set(row.key, c); return { row, c };
+  });
+  l.cache = cache;
+  laid.sort((a, b) => a.c.group - b.c.group || a.c.order - b.c.order || a.c.id.localeCompare(b.c.id));
+  const visible: typeof laid = [], heads: { at: number; text: string; group: SchemeValue }[] = [];
+  for (let i = 0; i < laid.length;) {
+    const group = laid[i].c.group; let j = i;
+    while (j < laid.length && laid[j].c.group === group) j++;
+    const shown = l.expanded ? j - i : Math.min(j - i, groups[group].shown);
+    const head = L.call('agent-sessions-group-line', [groups[group].name, shown, j - i, l.expanded]);
+    if (head !== false) heads.push({ at: visible.length, text: label(L.S.str(head, 'agent-sessions-group-line')), group: groups[group].name });
+    visible.push(...laid.slice(i, i + shown)); i = j;
+  }
+  const widths = columns.map(c => Ed.display.strWidth(c.label)), at = () => widths.join(' ');
+  for (const { c } of visible) c.widths.forEach((w, k) => { if (w > widths[k]) widths[k] = w; });
+  const pad = (cells: string[], ws: number[]) => cells.map((t, k) => t + ' '.repeat(widths[k] - ws[k])).join('  ');
+  const key = at(), lines = [label(L.S.str(L.call('agent-sessions-heading', [l.status]), 'agent-sessions-heading')),
+    pad(columns.map(c => c.label), columns.map(c => Ed.display.strWidth(c.label)))];
+  const shown: Shown[] = [], groupLines: SchemeValue[] = [];
+  let h = 0;
+  const heading = (k: number) => { for (; h < heads.length && heads[h].at === k; h++) { groupLines.push(new L.Pair(lines.length + 1, heads[h].group)); lines.push(heads[h].text); } };
+  visible.forEach(({ row, c }, k) => {
+    heading(k);
+    if (c.at !== key) { c.line = pad(c.cells, c.widths); c.at = key; }
+    shown.push({ row, line: lines.length + 1 }); lines.push(c.line);
+  });
+  heading(visible.length);
+  // Scheme places point from the line its session is now on, or #f, and the line it was on. Every target is
+  // found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
+  const b = l.buffer, last = lines.length, windows = Ed.allWindows().filter(w => w.buffer === b);
+  let failed: unknown;
+  const target = (p: number) => {
+    const n = Ed.lineNoB(b, p), key = shownAt(l, n)?.row.key, found = shown.find(s => s.row.key === key)?.line;
+    let line: unknown = found ?? n;
+    if (!failed) try {
+      line = L.call('agent-sessions-point-line', [found ?? false, n]);
+      if (!Number.isInteger(line)) signal('wrong-type-argument', 'agent-sessions-point-line must return a line number', line as SchemeValue);
+    } catch (e) { failed = e; line = found ?? n; }
+    return Math.max(1, Math.min(line as number, last));
+  };
+  const point = target(b.pt), points = windows.map(w => target(w.pt));
+  if (failed) Ed.reportError(failed);
+  Ed.applyLineDiff(b, lines.join('\n') + '\n', 'server'); b.modified = false; Ed.clearUndo(b);
+  l.shown = shown; l.groupLines = groupLines;
+  b.pt = Ed.lineStartB(b, point); windows.forEach((w, i) => { w.pt = Ed.lineStartB(b, points[i]); });
+  Ed.scheduleRender();
+}
+function update(l: List, value: unknown) {
+  if (!object(value)) return;
+  l.status = label(value.status); l.rows = rowsOf(value); redraw(l);
+}
+function retire(data: EdBuffer) { queueMicrotask(() => Ed.retireOwnedBuffer(data, () => list?.data !== data)); }
+async function openList(display: boolean): Promise<EdBuffer> {
+  const frame = here(), id = await call('agent-sessions');
+  if (id !== DATA_ID) return signal('user-error', 'The agent hub sent no session list') as never;
+  const data = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+  if (!list || !E.buffers.includes(list.buffer)) {
+    const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
+    b.id = LIST_ID; Ed.switchMajorMode(b, 'agent-sessions-mode'); b.readOnly = true; b.evilState = 'motion';
+    list = { buffer: b, data: null, status: '', rows: [], shown: [], groupLines: [], expanded: false, cache: new Map(), layout: false, shape: '' };
+  }
+  if (list.data !== data) {
+    if (list.data) retire(list.data);
+    list.data = data; update(list, data.meta?.locals?.agentRows);
+  }
+  if (display) {
+    if (!frameLive(frame)) return signal('user-error', 'The frame that asked for the session list has closed') as never;
+    if (frame !== here()) return signal('user-error', 'The frame that asked for the session list is no longer selected') as never;
+    Ed.setWindowBuffer(list.buffer); E.current = list.buffer; Ed.scheduleRender();
+  }
+  return list.buffer;
+}
+function listOf(h: Handle): List {
+  if (!frameLive(h.frame)) return signal('user-error', 'The frame of this session list has closed') as never;
+  if (!list || list.buffer !== h.buffer || !E.buffers.includes(h.buffer)) return signal('user-error', 'This session list was killed') as never;
+  return list;
+}
+const handle = (set: WeakSet<object>, x: SchemeValue, what: string) =>
+  (set.has(x as object) ? x as unknown as Handle : signal('wrong-type-argument', `Expected ${what}`, x) as never);
+L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINES EXPANDED?), or #f. LIST is bound to this frame and BUFFER, ROWS counts the rows shown and GROUP-LINES are (LINE . GROUP) for each group heading, LINE one-based.', ([x]: SchemeValue[]) => {
+  const b = Ed.toBuffer(L.absent(x) ? false : x);
+  if (!list || list.buffer !== b) return false;
+  const h: Handle = { frame: here(), buffer: b, __print: () => '#<agent-session-list>' };
+  lists.add(h); return [h as unknown as SchemeValue, list.shown.length, L.listOf(list.groupLines), list.expanded];
+});
+L.D('agent-rows', 'LIST FROM COUNT', 'Up to 64 rows shown in LIST from index FROM, in order, as #(ROW LINE ID OBSERVED? WAITING? EXITED?). ROW is bound to the frame and list of LIST and the incarnation shown; ID is a label only.', ([x, from, n]: SchemeValue[]) => {
+  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), start = count(from), records: SchemeValue[] = [];
+  for (const { row, line } of l.shown.slice(start, start + Math.min(count(n), PAGE))) {
+    const h: Handle = { frame: owner.frame, buffer: l.buffer, key: row.key, epoch: row.epoch, __print: () => '#<agent-session-row>' };
+    rows.add(h); records.push([h as unknown as SchemeValue, line, row.record[0], row.record[1], row.record[8], row.record[9]]);
+  }
+  return records;
+});
+L.D('agent-list-expand!', 'LIST EXPANDED?', 'Show every row of each group of LIST, or only as many as agent-sessions-groups gives. Returns #t.', ([x, on]: SchemeValue[]) => {
+  const l = listOf(handle(lists, x, 'an agent session list'));
+  l.expanded = L.truthy(on); redraw(l); return true;
+});
+/* The row, its list and point come from the host, before the hub is asked and again after each answer. */
+function opening(x: SchemeValue): Row {
+  const h = handle(rows, x, 'an agent session row'), l = listOf(h);
+  if (h.frame !== here() || E.current !== l.buffer) return signal('user-error', 'This row is not in the selected session list') as never;
+  const s = shownAt(l, Ed.lineNoB(l.buffer, l.buffer.pt));
+  if (!s || s.row.key !== h.key || s.row.epoch !== h.epoch) return signal('user-error', 'Point is no longer on that row') as never;
+  return s.row;
+}
+Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open ROW, the row at point in the selected session list, at the incarnation it shows; a reported session opens read-only. Returns #f.', async ([x]) => {
+  const row = opening(x), id = row.sid ?? row.observedId!;
+  const opened = await call('agent-session-open', row.epoch === undefined ? [id] : [id, row.epoch]);
+  if (typeof opened !== 'string') return signal('user-error', 'No session buffer returned');
+  opening(x);
+  const b = H.localAgentSessions ? await H.localAgentSessions.open(opened) : (await Ed.sync.open(opened))!;
+  opening(x);
+  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return false;
+});
+Ed.blockingEditorPrimitive('%agent-sessions-open', 'SHOW?', 'Open the session list, refreshed from the hub, and show it when SHOW? (internal).', async ([display]) => openList(L.truthy(display)));
+Ed.blockingEditorPrimitive('%agent-session-reopen', '', 'Open the session in the current transcript again and return #t, or #f when the current buffer shows no session (internal).', async () => {
+  const b = E.current, frame = here(), s = b.meta?.locals?.agentSession as { sid: string } | undefined;
+  if (!s) return false;
+  const id = await call('agent-session-open', [s.sid]);
+  if (frame !== here() || E.current !== b) return signal('user-error', 'The transcript to refresh is no longer selected');
+  await show(id as string); return true;
+});
+const killed = H.bufferKilled;
+H.bufferKilled = b => {
+  killed?.(b);
+  if (list?.buffer === b) { const data = list.data; list = null; if (data) retire(data); }
+  else if (list?.data === b) list.data = null;
+};
+
+function row(): Shown | undefined {
+  return list && E.current === list.buffer ? shownAt(list, Ed.lineNoB(list.buffer, list.buffer.pt)) : undefined;
 }
 function selected(): string {
-  const r = row(), s = E.current.meta?.locals?.agentSession as { sid: string; observed?: boolean } | undefined;
+  const r = row()?.row, s = E.current.meta?.locals?.agentSession as { sid: string; observed?: boolean } | undefined;
   if (r?.observedId || s?.observed) return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
   const sid = r?.sid || s?.sid;
   return sid || signal('user-error', 'No agent session here') as never;
@@ -74,35 +293,20 @@ function selected(): string {
 function identity(sid = selected()): { sid: string; epoch: number } {
   // Prefer the selected view's displayed incarnation, not newer control-state metadata.
   for (const b of [E.current, ...E.buffers.filter(b => b !== E.current)]) {
-    const session = b.meta?.locals?.agentSession as { sid: string; observed?: boolean; epoch?: number } | undefined, list = b.meta?.locals?.agentList as List | undefined;
+    const session = b.meta?.locals?.agentSession as { sid: string; observed?: boolean; epoch?: number } | undefined;
     if (session?.sid === sid && !session.observed && typeof session.epoch === 'number') return { sid, epoch: session.epoch };
-    const r = list?.rows.find(r => r.sid === sid);
-    if (typeof r?.epoch === 'number') return { sid, epoch: r.epoch };
+    const r = list?.buffer === b ? list.shown.find(s => s.row.sid === sid) : undefined;
+    if (typeof r?.row.epoch === 'number') return { sid, epoch: r.row.epoch };
   }
   return signal('user-error', 'No displayed incarnation for this session; select it explicitly') as never;
 }
-async function refresh() {
-  const s = E.current.meta?.locals?.agentSession as { sid: string } | undefined;
-  return s ? open(s.sid) : show(await rpc('agent-sessions') as string);
-}
-Ed.agentSessions = { rpc, show, open, selected, identity, refresh, state, onChange };
-CMD('agent-sessions', '', '', 'List hub-run and reported agent sessions, waiting first.', async () => { await show(await rpc('agent-sessions') as string); return false; });
+const isList = (b: EdBuffer) => list?.buffer === b;
+Ed.agentSessions = { rpc, show, open, selected, identity, isList, state, onChange };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
 }, 'SID', 'Show the session journal in its transcript buffer.', async ([sid]: SchemeValue[]) => {
-  const r = row(); await open(typeof sid === 'string' && sid ? sid : r?.sid || r?.observedId || selected()); return false;
-});
-CMD('agent-session-open-row', '', '', 'Open the session incarnation on this list row.', async () => { const r = row(); if (!r) signal('user-error', 'No session on this line'); await open((r!.sid || r!.observedId)!, r!.epoch); return false; });
-CMD('agent-sessions-refresh', '', '', 'Refresh the session list or current transcript.', async () => { await refresh(); return false; });
-CMD('agent-sessions-toggle-exited', '', '', 'Show all exited sessions, or only the latest five; callable through agentSessions.rpc without keys.', async () => {
-  if (!E.current.meta?.locals?.agentList) return signal('user-error', 'No agent session list here');
-  await show(await rpc('agent-sessions-toggle-exited') as string); return false;
-});
-CMD('agent-sessions-toggle-exited-row', '', '', 'Toggle exited sessions on the list group line.', async () => {
-  const list = E.current.meta?.locals?.agentList as List | undefined;
-  if (!list || list.exited.line !== Ed.lineNoB(E.current, E.current.pt)) return signal('user-error', 'No exited-session group on this line');
-  await show(await rpc('agent-sessions-toggle-exited') as string); return false;
+  const r = row()?.row; await open(typeof sid === 'string' && sid ? sid : r?.sid || r?.observedId || selected()); return false;
 });
 if (steer) {
 CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a directory.', async () => {
@@ -124,13 +328,14 @@ CMD('agent-session-remove', '', '', 'End and forget the selected hub session, af
 {
   const map = new Ed.Keymap(); L.set('agent-sessions-mode-map', map); Ed.modeParents.set('agent-sessions-mode', 'special-mode');
   E.aux.set('agent-sessions-mode:motion', map); E.aux.set('agent-sessions-mode:normal', map);
-  for (const [key, cmd] of [['RET', 'agent-session-open-row'], ['TAB', 'agent-sessions-toggle-exited-row'], ['e', 'agent-sessions-toggle-exited'], ['r', 'agent-sessions-refresh'], ['g r', 'agent-sessions-refresh'], ['p', 'agent-prompt-compose'], ['q', 'quit-window']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
+  for (const [key, cmd] of [['p', 'agent-prompt-compose'], ['q', 'quit-window']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
   if (steer) for (const [key, cmd] of [['a', 'agent-session-start'], ['c', 'agent-session-cancel'], ['D', 'agent-session-remove'], ['!', 'agent-session-answer']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
 }
 const prevMeta = H.bufferMeta;
 H.bufferMeta = (b, locals, ver) => {
   if (prevMeta) prevMeta(b, locals, ver);
-  if (locals.agentList || locals.agentSession) b.evilState = 'motion';
+  if (locals.agentSession) b.evilState = 'motion';
+  if (list && b === list.data) { try { update(list, locals.agentRows); } catch (e) { Ed.reportError(e); } }
   if (locals.agentState) {
     const value = state(b), revision = JSON.stringify(value);
     if (revision !== revisions.get(b)) {
@@ -141,4 +346,5 @@ H.bufferMeta = (b, locals, ver) => {
 };
 Ed.MODE_NAMES['agent-sessions-mode'] = 'Agent Sessions';
 Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer);
+try { L.evalText("(require 'agent-sessions)"); } catch (e) { Ed.message(`Error in agent-sessions.scm: ${Ed.errorText(e)}`); }
 };

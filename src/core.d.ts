@@ -1847,7 +1847,7 @@ interface EdApi {
     open(sid: string, epoch?: number): Promise<EdBuffer>;
     selected(): string;
     identity(sid?: string): { sid: string; epoch: number };
-    refresh(): Promise<unknown>;
+    isList(buffer: EdBuffer): boolean;
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
   };

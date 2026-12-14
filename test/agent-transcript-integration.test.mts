@@ -65,12 +65,12 @@ test('list reservation: failed initial registries leave no list to redraw; a fai
   hub.drawList = async valid => { assert.ok(valid()); };
   hub.request = async () => { throw absent(); };
   await assert.rejects(hub.list(), /absent/);
-  await assert.rejects(hub.toggleExited(), /Open the agent session list first/);
+  assert.equal(hub.listOpened, false);
   hub.request = async () => ({ sessions: [] });
-  await hub.list();
+  assert.equal(await hub.list(), 'name: *Agent Session Rows*');
   hub.request = async () => { throw absent(); };
   await assert.rejects(hub.list(), /absent/);
-  assert.equal(await hub.toggleExited(), 'name:*Agent Sessions*');
+  assert.equal(hub.listOpened, true);
 });
 
 test('view reservation: missing sessions and rejected detail replies leave no retained views', async t => {

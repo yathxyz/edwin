@@ -9430,8 +9430,11 @@ the hub. Revive is refused: the hub's revive route cannot be bound to an incarna
 
 Sessions list, Motion state: `RET` open, `g r`/`r` refresh, `a` start, `c` cancel, `D` remove (confirm),
 `p` compose, `!` answer pending, `e` toggle extra exited sessions (`TAB` on its group line), `q` quit.
-Host pages call `await Ed.agentSessions.rpc('agent-sessions-toggle-exited')` and receive the canonical
-list buffer id; this changes presentation only, never a hub session. Transcript, Motion state: `TAB` fold, `] ]`/`[ [` next/previous
+Host pages call `await Ed.agentSessions.rpc('agent-sessions')` or `rpc('agent-sessions-toggle-exited')`
+and receive the canonical list buffer id, `name:*Agent Sessions*`; show it with
+`await Ed.agentSessions.show(id)`, not `Ed.sync.open`. The list is each runtime's own: edwind publishes the
+sessions as bounded rows and `scm/agent-sessions.scm` lays them out, so the toggle changes this runtime's
+presentation only, never a hub session or another frame's list. Transcript, Motion state: `TAB` fold, `] ]`/`[ [` next/previous
 prompt, `RET` visit tool location, `d` diff, `p` compose, `P` quick prompt, `R` recall, `c` cancel,
 `!` answer, `m` mode, `o` config option, `g r` refresh, `q` quit. Prompt minor mode takes
 precedence over Markdown: `C-c C-c` send, `C-c C-k` abandon, `C-c C-p` preview. Other prompt-engineering

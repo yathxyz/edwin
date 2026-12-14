@@ -11,6 +11,17 @@
 - When Brain turns out to have a task draft's or held note's earlier save but the draft was edited since, the
   save no longer counts as done: the draft is kept against Brain's new revision and the next save sends the rest.
   A state change from the draft of a repeating task is refused once the agenda shows it has moved on.
+
+## 0.14.0
+
+- The agent session list is now laid out by Scheme (`scm/agent-sessions.scm`):
+  redefine its columns, groups, row layout or keys there. Each Edwin client
+  has its own list, so showing all exited sessions (`e`, `TAB`) no longer
+  changes the list in another client, and point stays on its session
+  when a live update moves the row. RET opens only the incarnation the row
+  shows; a replaced session opens after `r`. `TAB` toggles only on the
+  exited group's heading, and a failing `agent-sessions-point-line` is
+  reported while the list still redraws with point on its session.
 - Agent transcript folds, `] ]`/`[ [`, the tool-location picker (RET) and
   the diff report (`d`) are now Scheme (`scm/agent-transcript.scm`), with
   the same keys, messages and host-page calls. A fold or move made while
