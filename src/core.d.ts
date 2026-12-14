@@ -3768,6 +3768,7 @@ declare const embedSources: Readonly<Record<string, string>>;
 declare var Scheme: SchemeApi;
 declare var SCHEME_MODE: 'gen' | 'direct' | undefined;
 declare var SCHEME_SHADOW_STACK: boolean | undefined;
+declare var SCHEME_PRIMITIVE_SOURCES: boolean | undefined;
 /* runtime.ts */
 declare var L: LispApi;
 /* text.ts */

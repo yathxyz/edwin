@@ -18,6 +18,7 @@ function schemeModule(g: typeof globalThis) {
 const SHADOW = g.SCHEME_SHADOW_STACK !== false;
 /* Generator mode (R4.38): set at load with g.SCHEME_MODE = 'gen', or later with Scheme.setMode. */
 let GEN = g.SCHEME_MODE === 'gen';
+const primitiveSources = g.SCHEME_PRIMITIVE_SOURCES === true;
 /* Types (erased). A runtime frame is an array whose slot 0 is the parent frame; a compiled node maps a frame
    to the value (in tail position, possibly a TailCall). In generator mode a node is direct (flagged d) or a
    generator function of the frame. */
@@ -3261,7 +3262,7 @@ function def<F extends SchemeProcedure>(name: string, fn: F, opts?: SchDefOpts):
   if (opts) { if (opts.doc) fn.doc = opts.doc; if (opts.args) fn.params = opts.args; if (opts.interactive !== undefined) fn.interactive = opts.interactive; }
   /* The server image records each primitive's definer (file:line) for the registry (R4.48); frames skip the
      stack capture. The caller of def (D, CMD, pred, a loop) is the first frame after def itself. */
-  if (GEN && fn.defAt === undefined) { try { const o: { stack?: string } = {}; (Error as SchV8ErrorConstructor).captureStackTrace(o, def); fn.defAt = o.stack; } catch (e) { fn.defAt = null; } }
+  if (primitiveSources && fn.defAt === undefined) { try { const o: { stack?: string } = {}; (Error as SchV8ErrorConstructor).captureStackTrace(o, def); fn.defAt = o.stack; } catch (e) { fn.defAt = null; } }
   gdef(name, fn); return fn;
 }
 const D = <F extends SchemeProcedure>(name: string, args: string, doc: string, fn: F) => def(name, fn, { args, doc });

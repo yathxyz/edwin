@@ -38,7 +38,7 @@ function magic(name: string, getter: () => SchemeValue, setter?: ((v: SchemeValu
   let observed: SchemeValue | typeof unobserved = arguments.length > 4 ? initial : prior === undefined ? unobserved : prior;
   S.defineBindingValue(b, {
     get() { return observed = getter.call(this); },
-    set: setter ? function (v: SchemeValue) { observed = unobserved; setter.call(this, v); }
+    set: setter ? function (this: SchemeBox, v: SchemeValue) { observed = unobserved; setter.call(this, v); }
       : () => { throw new SchemeError('setting-constant', `${name} cannot be set directly`); },
     configurable: true,
   }, () => observed === unobserved ? undefined : { value: observed });
