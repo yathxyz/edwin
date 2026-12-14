@@ -1053,7 +1053,7 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft };
+  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft; unconfirmed?: string };
   brainJournalComparison?: BrainJournalDraft;
   brainBody?: { id: string; save: () => false };
   agenda?: unknown;
@@ -3145,7 +3145,8 @@ interface EdModuleExports {
 interface BrainApi {
   open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;
-  saveNote(b: EdBuffer): Promise<false>;
+  saveNote(b: EdBuffer, again?: boolean): Promise<false>;
+  createAgainQuestion(b: EdBuffer): Promise<string> | null;
   status: BrainStatusApi;
 }
 /* vc.ts: the commit message buffer. Vc.message opens one; the promise gives the cleaned message, or null when

@@ -1012,15 +1012,18 @@ Ed.freshBuffer = name => {
     return signal('user-error', `Not a fresh buffer name for ${name}`);
   return new Ed.Buffer(candidate);
 };
-function checkClose(b: EdBuffer) {
+/* A held note's draft is discarded like any changed buffer, once the user has confirmed it or typed the discard. */
+const heldDraft = (b: EdBuffer) => !!b.brainNote && !b.brainNote.journal;
+function checkClose(b: EdBuffer, reviewed = false) {
   if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
   if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
-  if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
+  if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b) && !(reviewed && heldDraft(b)))
+    signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }
 const closing = new WeakSet<EdBuffer>();
-function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => boolean | Promise<boolean>): SchemeValue | Promise<SchemeValue> {
+function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => boolean | Promise<boolean>, reviewed = false): SchemeValue | Promise<SchemeValue> {
   if (b.minibuf || check() === false) return false;
-  checkClose(b);
+  checkClose(b, reviewed);
   if (closing.has(b)) return signal('user-error', `${b.name}: already running its kill hooks`);
   closing.add(b);
   let deferred = false;
@@ -1030,7 +1033,7 @@ function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => bo
     try { Ed.runHookSafely('kill-buffer-hook', []); }
     finally { if (E.current === b) E.current = saved; }
     if (check() === false) return false;
-    checkClose(b);
+    checkClose(b, reviewed);
     if (Ed.hooks.beforeBufferKill) {
       Ed.hooks.beforeBufferKill(b);
       if (check() === false) return false;
@@ -1038,14 +1041,14 @@ function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => bo
     const checked = verify?.();
     if (checked instanceof Promise) {
       deferred = true;
-      return checked.then(ok => ok && retireClosedBuffer(b, check)).finally(() => closing.delete(b));
+      return checked.then(ok => ok && retireClosedBuffer(b, check, reviewed)).finally(() => closing.delete(b));
     }
-    return checked !== false && retireClosedBuffer(b, check);
+    return checked !== false && retireClosedBuffer(b, check, reviewed);
   } finally { if (!deferred) closing.delete(b); }
 }
-function retireClosedBuffer(b: EdBuffer, check: () => void | boolean): SchemeValue {
+function retireClosedBuffer(b: EdBuffer, check: () => void | boolean, reviewed: boolean): SchemeValue {
   if (check() === false) return false;
-  checkClose(b);
+  checkClose(b, reviewed);
   const windows = Ed.windowList();
   if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
   Ed.unregisterBuffer(b);
@@ -1202,7 +1205,8 @@ function closeBackingChange(before: EdCloseBackingReceipt, after: EdCloseBacking
   return after.revision === null ? 'is now missing' : 'has changed on disk';
 }
 function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycleAction | Promise<EdLifecycleAction> {
-  checkClose(b);
+  // A dirty buffer here is closed only after a fresh yes to its question or a typed discard.
+  checkClose(b, true);
   const { file } = b, dirty = closeDirty(b);
   const display = Ed.hooks.captureCloseGuard?.(b);
   const check = () => {
@@ -1215,7 +1219,7 @@ function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycl
   if (!file || b.shared || b.directory || b.excerpt || b.excerptList || b.brainNote || b.brainBody || b.saveLocalBuffer)
     return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined,
       commit: () => {
-        const result = closeBuffer(b, check);
+        const result = closeBuffer(b, check, undefined, true);
         return ctx.debuggerClosed ? afterSaveStep(result, ok => { if (ok) ctx.debuggerClosed!(); return ok; }) : result;
       } };
   const backed = <R>(before: R | undefined, read: (hint?: R) => R | Promise<R>, change: (a: R, b: R) => string | false) =>
@@ -3475,7 +3479,9 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
   let destination: string | null = null;
   if (brainBody || brainNote) {
     if (opt) return signal('user-error', brainBody ? 'A Brain body cannot be saved as a file' : 'A brain note cannot be saved as a file');
-    write = { write: () => brainBody ? brainBody.save() : Brain.saveNote(b) };
+    const again = brainNote && Brain.createAgainQuestion(b);
+    write = again ? again.then(question => ({ question, write: () => Brain.saveNote(b, true) }))
+      : { write: () => brainBody ? brainBody.save() : Brain.saveNote(b) };
   } else if (saveLocalBuffer && !opt) write = { write: () => { saveLocalBuffer(); return false; } };
   else if (shared && !saveAs) {
     if (!saveShared || !file) return signal('user-error', 'No save route for this shared buffer');
@@ -3743,7 +3749,7 @@ const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NI
 const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && closeDirty(b));
 const modifiedFiles = () => modifiedBuffers().filter(b => b.file);
 function guardBrainDraftsOnExit() {
-  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || Ed.lifecycleDirty(b)));
+  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || Ed.lifecycleDirty(b) && !heldDraft(b)));
   if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
 }
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
@@ -4507,7 +4513,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
   ['notes-civil.scm', 'after-snapshot'], ['notes-date.scm', 'after-snapshot'],
-  ['notes-capture.scm', 'after-snapshot'], ['notes-id.scm', 'after-snapshot'], ['brain-nodes.scm', 'after-snapshot'],
+  ['notes-capture.scm', 'after-snapshot'], ['notes-id.scm', 'after-snapshot'], ['brain-nodes.scm', 'after-snapshot'], ['brain-notes.scm', 'after-snapshot'],
   ['scheme-repl.scm', 'after-snapshot'], ['scheme-source.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],

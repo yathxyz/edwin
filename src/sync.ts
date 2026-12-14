@@ -16,7 +16,7 @@
 type SyncBy = {
   kind: 'frame' | 'cli' | 'web' | 'disk' | 'server' | 'agent'; cid?: string | null; device?: string | null; session?: string; thread?: string; agent?: string; tab?: unknown;
 };
-type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number; reviewConflict?: true };
+type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; unknownOutcome?: true; unsent?: true; thread?: number; reviewConflict?: true };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; fileIdentity?: string | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number; incarnation?: string };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
@@ -1658,7 +1658,7 @@ function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tang
     if (cancel) cancel.onCancel = () => {
       if (sync.calls.get(rid) === request) send({ t: 'interrupt', rid, frame: frameId });
     };
-    if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
+    if (!send(m)) settleCall(request, { error: { condition: 'disconnected', report: 'could not send to edwind', unsent: true } });
   });
 }
 function onResult(msg: SyncResultMsg) {
