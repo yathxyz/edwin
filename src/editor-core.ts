@@ -5601,6 +5601,21 @@ function changedConfirmation(token: Confirmation): never {
   token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
   return signal('user-error', 'Confirmation target changed');
 }
+/* The device key that started a cooperative command, with the selected buffer as it was then. Only that
+   command's own thread can take it, once, and only while nothing changed the input target since. Scheme,
+   macros, repeats, timers and injected keys never carry one. */
+let commandKey: EdFreshKey | undefined;
+const freshKeys = new WeakMap<SchemeThreadState, EdFreshKey>();
+function freshKey(): EdFreshKey {
+  const b = E.current;
+  return { frame: FS(), window: selWin(), generation: selectionGeneration, buffer: b, ver: b.ver, locals: b.meta?.locals };
+}
+function takeFreshKey(): EdFreshKey | undefined {
+  const state = L.S.threadState, key = state && freshKeys.get(state);
+  if (!key) return;
+  freshKeys.delete(state!);
+  return key.frame === FS() && key.window === selWin() && key.generation === selectionGeneration ? key : undefined;
+}
 /* Discard authority starts at the first device key, not after a prompt or
    a hook has run. It is never stored in Scheme, a macro or minibuffer text. */
 const discardKeys = new WeakMap<EdQueuedKey, EdKeyboardDiscard>();
@@ -5876,7 +5891,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   };
   const keyOpts: KeyReadOpts & { commands: true } = { mini: m, input, commands: true }, dispatchOpts = { mini: m, cancel, input };
   let keyboardLine = opts.onKeyboardLine && !initial ? '' : undefined, submitted = false;
-  let choice: string | undefined;
+  let choice: string | undefined, submit: EdQueuedKey | undefined;
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
@@ -5902,6 +5917,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
       } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts, keyOpts.event);
+      if (m.done) submit = k === 'RET' ? keyOpts.event : undefined;
       requireInputTarget(input, m);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined; m.lostSelection = false;
@@ -5929,6 +5945,9 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   check?.();
   if (submitted && keyboardLine === m.done.value) opts.onKeyboardLine?.(keyboardLine);
   if (choice === m.done.value) onConfirmedChoice?.();
+  // Submitted by a device RET in this frame and generation, as a command's fresh key would be.
+  if (submit?.keyboard && submit.resumed === undefined && submit.frame === E.frame && submit.generation === selectionGeneration &&
+      FS() === owner) opts.onFreshSubmit?.();
   if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
@@ -6259,8 +6278,8 @@ async function specArgs(spec: string, typed?: (text: string) => void, selected?:
 }
 /* Only Scheme command bodies/specs need slices. In particular don't turn a primitive
    command's synchronous return into a generator or make all commands blocking-I/O contexts. */
-function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue) {
-  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle);
+function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue, key?: EdFreshKey) {
+  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle, key);
   if (lifecycle) {
     const leave = lifecycle.bind(L.S.threadState!);
     try { return globalThis.Ed.callDirectCommand(f, args); } finally { leave(); }
@@ -6270,8 +6289,10 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
   threads.add(thread);
   try { return globalThis.Ed.callDirectCommand(f, args); } finally { threads.delete(thread); }
 }
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue,
+    key?: EdFreshKey): Promise<SchemeValue> {
   const state = new L.S.ThreadState(L.cmdName(f));
+  if (key && canWait) freshKeys.set(state, key);
   try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
   finally { globalThis.Ed.finishLifecycleTask(state); }
 }
@@ -6385,6 +6406,7 @@ async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, 
 }
 async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue,
     discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand) {
+  const key = commandKey; commandKey = undefined;
   // A nested call can return control to an unfinished projection edit at its
   // first await. Check while its draft (and its authority to refuse) still exists.
   if (lifecycle?.savingProjection) lifecycle.check();
@@ -6441,7 +6463,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   requireInputTarget(input);
   L.resetOps();
   if (selected) return selected();
-  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle);
+  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle, key);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;
@@ -7250,7 +7272,7 @@ function bindInputCommand(def: SchemeValue, b: EdBuffer, event?: EdQueuedKey): B
   }
 }
 function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
-    projected?: boolean, discard?: EdKeyboardDiscard, event?: EdQueuedKey): Promise<void> {
+    projected?: boolean, discard?: EdKeyboardDiscard, event?: EdQueuedKey, fresh?: EdFreshKey): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
   const b = E.current, origin = event?.commandOrigin;
   const bound = bindInputCommand(def, b, event);
@@ -7264,7 +7286,7 @@ function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboa
   // Only a host reader's command-name selection may use the M-x ingress target.
   const bindSelected = origin && def === intern('execute-extended-command')
     ? (selected: SchemeValue, confirmed: boolean) => bindInputCommand(selected, b, confirmed ? event : undefined) : undefined;
-  return executeCommand(def, keys, clipboard, undefined, discard, guard, undefined, bindSelected);
+  return executeCommand(def, keys, clipboard, undefined, discard, guard, undefined, bindSelected, fresh);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -7381,7 +7403,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
     around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard, guard?: () => void,
-    bound?: BoundDebuggerCommand, bindSelected?: BindSelectedCommand) {
+    bound?: BoundDebuggerCommand, bindSelected?: BindSelectedCommand, fresh?: EdFreshKey) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -7436,7 +7458,11 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
           !typedHandler(keys);
         if (guard) checkKeyCommand(b, guard);
         if (discard && keys === 'Z Q') return discard();
-        const result = await (bound ? bound() : callInteractivelySafe(def, discard, bindSelected));
+        let running: Promise<SchemeValue>;
+        commandKey = fresh;
+        try { running = bound ? bound() as Promise<SchemeValue> : callInteractivelySafe(def, discard, bindSelected); }
+        finally { commandKey = undefined; }
+        const result = await running;
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
@@ -7682,7 +7708,11 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
       const approve = discard && (seq === ':' && def === intern('evil-ex') ||
         seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
         lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
-      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined, event);
+      // Like Z Q: every key of the sequence came from the device in this generation, none replayed or resumed.
+      const fresh = !E.depth && event?.keyboard && lastEvent?.keyboard && event.frame === E.frame && event.resumed === undefined &&
+        lastEvent.resumed === undefined && lastEvent.generation === event.generation && event.generation === selectionGeneration
+        ? freshKey() : undefined;
+      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined, event, fresh);
       return;
     }
   } finally {
@@ -9216,7 +9246,7 @@ globalThis.Ed = {
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
   captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay, checkSaveContext,
-  observeFence, inputGeneration: () => selectionGeneration,
+  observeFence, inputGeneration: () => selectionGeneration, takeFreshKey,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,

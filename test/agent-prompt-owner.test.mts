@@ -76,9 +76,17 @@ function fixture() {
       validateUri(uri) { new URL(uri); }
     };
     const engine = installAgentPrompts(host, backend, { steer: true, scope });
-    function call(name: string, ...args: unknown[]) { return commands.get(name)!(args); }
+    // A send carries what the user confirmed; here, the draft's destinations and text as they are now.
+    async function call(name: string, ...args: unknown[]) {
+      if (name === 'agent-prompt-send' && args.length === 1 && typeof args[0] === 'string') {
+        const id = args[0], text = buffers.get(id)?.text ?? files.get(`${draftKey(id)}.md`) ?? '';
+        args = [id, await commands.get('agent-prompt-targets')!([id]), text];
+      }
+      return commands.get(name)!(args);
+    }
+    const raw = (name: string, ...args: unknown[]) => commands.get(name)!(args);
     function edit(id: string, text: string) { const b = buffers.get(id)!; b.text = text; b.save(text); }
-    return { call, edit, stop: engine.stop, warnings };
+    return { call, raw, edit, stop: engine.stop, warnings };
   };
   return { mount, hub, files, accepted, posts, receipts, epochs };
 }
@@ -229,4 +237,14 @@ test('recall redacts broker-provided blocks before opening, naming, and capturin
   await assert.rejects(current.call('agent-prompt-send', draft), /Lost reply/);
   assert.ok([...f.files.values()].every(s => !s.includes(token)));
   assert.ok(!JSON.stringify(f.posts).includes(token));
+});
+
+test('a send without the confirmed destinations and text is refused and sends nothing', async () => {
+  const f = fixture(), m = f.mount(), id = await m.call('agent-prompt-create', { ...alpha, text: 'confirm me' }) as string;
+  for (const args of [[id], [id, [alpha]], [id, undefined, 'confirm me'], [id, [alpha], 7]])
+    await assert.rejects(m.raw('agent-prompt-send', ...args), /needs the destinations and text you confirmed; nothing was sent/, JSON.stringify(args));
+  assert.equal(f.posts.length, 0);
+  await assert.rejects(m.raw('agent-prompt-send', id, [alpha], 'other text'), /prompt text changed since you confirmed/);
+  assert.equal(f.posts.length, 0);
+  assert.deepEqual((await m.raw('agent-prompt-send', id, [alpha], 'confirm me') as { sent: string[] }).sent, [alpha.sid]);
 });
