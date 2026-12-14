@@ -138,8 +138,11 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     return id;
   }
   function update(d: Draft) { host.updateMeta(open(d)); }
-  async function snapshot(d: Draft): Promise<Preview> {
-    const id = open(d), body = await host.snapshot(id, s => save(d, s));
+  async function snapshot(d: Draft, confirmed?: string): Promise<Preview> {
+    const id = open(d), body = await host.snapshot(id, s => {
+      if (confirmed !== undefined && backend.clean(s) !== backend.clean(confirmed)) fail('The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
+      return save(d, s);
+    });
     let blocks = d.blocks;
     // Recalled blocks are immutable until the editable text actually changes. Resource order stays intact.
     if (body !== d.baseText) {
@@ -268,9 +271,15 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
   }
   if (options.steer) {
     command('agent-prompt-send', async (args, buf) => {
-      const d = selected(args, buf); writable(d.key); sending.add(d.key);
+      // A send carries the destinations and text the user confirmed; a change to either since refuses it.
+      if (!Array.isArray(args[1]) || typeof args[2] !== 'string') fail('A send needs the destinations and text you confirmed; nothing was sent');
+      const d = selected(args, buf), confirmed = targetsOf(args[1], true), confirmedText = args[2];
+      writable(d.key);
+      if (confirmed.length !== d.targets.length || confirmed.some((t, i) => !same(t, d.targets[i])))
+        fail('The destinations changed since you confirmed; nothing was sent');
+      sending.add(d.key);
       try {
-        const p = await snapshot(d), sent: string[] = [];
+        const p = await snapshot(d, confirmedText), sent: string[] = [];
         if (!p.targets.length) fail(`This draft has no remaining destinations.${uncertain(d)}`);
         if (!d.intents.length && empty(p.blocks)) fail('This prompt is empty');
         await requireIdempotency();

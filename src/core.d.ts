@@ -1252,6 +1252,11 @@ interface EdKeyEvent {
   isComposing?: boolean;
   getModifierState?(key: string): boolean;
 }
+/* What the selected buffer was when a device key started a command (Ed.takeFreshKey). */
+interface EdFreshKey {
+  readonly frame: EdFrameState; readonly window: EdWindow | null | undefined; readonly generation: number;
+  readonly buffer: EdBuffer; readonly ver: number; readonly locals: unknown;
+}
 /* An entry of the key queue: K, typed by the user (REAL) or replayed. */
 interface EdQueuedKey {
   k: string;
@@ -1310,6 +1315,7 @@ interface EdMiniOpts {
   noIndex?: boolean;
   onChange?: (text: string) => void;
   onKeyboardLine?: (text: string) => void; // A literal line entered and submitted by raw keys.
+  onFreshSubmit?: () => void; // Submitted by a device RET in this frame and input generation.
   onSelect?: (cand: string | null, text: string) => void;
   /* A paged source can suspend an action on m.pending, or complete it itself. */
   beforeAction?: (kind: EdMiniAction, candidates: string[]) => boolean | void;
@@ -1841,6 +1847,12 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
+  agentTranscript: {
+    install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
+    /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
+    target(view: SchemeValue): { sid: string; epoch: number };
+    recalled(view: SchemeValue): { sid: string; epoch: number; seq: number };
+  };
   agentSessions: {
     rpc(cmd: string, args?: unknown[]): Promise<unknown>;
     show(id: string): Promise<EdBuffer>;
@@ -1850,6 +1862,7 @@ interface EdApi {
     isList(buffer: EdBuffer): boolean;
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
+    target(handle: SchemeValue): { sid: string; epoch: number };
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
@@ -1894,6 +1907,8 @@ interface EdApi {
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
+  /** The device key that started this cooperative command, taken once; undefined after any other start or a change of input target. */
+  takeFreshKey(): EdFreshKey | undefined;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;

@@ -908,7 +908,7 @@ for (const refusal of ['stale', 'unsupported'] as const) {
         if (stale && !statuses.length) hub.sessions.set(sid, { ...session, createdAt: epoch + 1 });
         await handle(req, res); statuses.push(res.statusCode);
       };
-      const result = action === 'draft' ? await c.call('agent-prompt-send', [draft])
+      const result = action === 'draft' ? await c.call('agent-prompt-send', [draft, [{ sid, epoch }], 'guard these blocks'])
         : await c.call(`agent-session-${action}`, [sid, { ...fields, epoch }]);
       assert.ok(hub.calls.slice(mark).some(call => call.method === 'GET' && call.path === `/v1/sessions/${sid}`), `${action} preflight`);
       assert.deepEqual(statuses, [stale ? 409 : 400], `${action} must make exactly one mutation attempt`);
@@ -921,13 +921,13 @@ for (const refusal of ['stale', 'unsupported'] as const) {
         const preview = (await c.call('agent-prompt-preview', [draft])).value;
         assert.deepEqual(preview.targets, [{ sid, epoch }]); assert.deepEqual(preview.possiblySent, []);
         if (stale) {
-          const resend = await c.call('agent-prompt-send', [draft]);
+          const resend = await c.call('agent-prompt-send', [draft, [{ sid, epoch }], 'guard these blocks']);
           assert.match(resend.error?.report || '', /session was replaced/i);
           assert.deepEqual(statuses, [409], 'an unchanged draft must not POST again');
           const replacement = { sid, epoch: (await c.call('agent-session-state', [sid])).value.epoch };
           assert.equal(replacement.epoch, epoch + 1);
           assert.deepEqual((await c.call('agent-prompt-targets', [draft, [replacement]])).value, [replacement]);
-          assert.deepEqual((await c.call('agent-prompt-send', [draft])).value.sent, [sid]);
+          assert.deepEqual((await c.call('agent-prompt-send', [draft, [replacement], 'guard these blocks'])).value.sent, [sid]);
           assert.deepEqual(statuses, [409, 200]);
           assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), [{ ...replacement, action: 'prompt' }]);
           assert.deepEqual(hub.journals.get(sid)!.map(e => e.prompt), [preview.blocks]);

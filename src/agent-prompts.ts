@@ -10,54 +10,23 @@ const api = () => Ed.agentSessions;
 const rpc = (cmd: string, args: unknown[] = []) => api().rpc(cmd, args);
 const cur = () => E.current;
 const metadata = (b: EdBuffer): Json | null => { const m = b.meta?.locals?.agentPrompt; return object(m) ? m : null; };
-const sendWarning = (targets?: Target[]) => targets?.length ? ` Possibly sent to ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; will not resend.` : '';
-const receiptWarning = (targets?: Target[]) => targets?.length ? ` Unconfirmed: ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; send checks the hub receipt first.` : '';
-type DraftView = { saved: SchemeValue; sent?: Json };
-interface DraftOrigin {
-  views: Map<string, DraftView>; window: EdWindow | null; saved: SchemeValue;
-  entry(id: string): DraftView | undefined; live(): boolean; valid(id: string): boolean;
-}
-const windows = new WeakMap<EdTab, Map<string, DraftView>>();
-const knownDraft = (value?: unknown): string | undefined => typeof value === 'string' && value ? value : metadata(cur())?.id;
-// null denotes a new draft; only a picker with an unknown id needs a snapshot of existing entries.
-function draftOrigin(key: string | null | undefined, opening = false): DraftOrigin {
-  const frame = E.frame ?? E.implicit, tab = frame.tab, window = frame.sel, generation = Ed.inputGeneration();
-  let views = windows.get(tab); if (!views) windows.set(tab, views = new Map());
-  const held = key ? views.get(key) : undefined, choices = key === undefined && views.size ? new Map(views) : undefined;
-  const entry = (id: string) => id === key ? held : choices?.get(id);
-  const live = () => frame === (E.frame ?? E.implicit) && frame.tab === tab && frame.sel === window &&
-    E.sel === window && generation === Ed.inputGeneration();
-  return { views, entry, window, live, valid: (id: string) => live() && views.get(id) === entry(id),
-    saved: opening && (held?.saved ?? L.call('%window-configuration-save')) };
-}
 async function sessions(): Promise<Target[]> {
   const v = await rpc('agent-session-list');
   const rows = Array.isArray(v) ? v : object(v) && Array.isArray(v.sessions) ? v.sessions : [];
   return rows.filter((s: Json) => (s.kind === 'acp' || s.kind === undefined) && typeof s.sid === 'string' && typeof s.createdAt === 'number').map((s: Json) => ({ sid: s.sid, epoch: s.createdAt }));
 }
-async function readSession(origin?: DraftOrigin): Promise<Target> {
+async function readSession(): Promise<Target> {
   const targets = await sessions(), labels = targets.map(t => `${t.sid} (${t.epoch})`);
-  if (origin && !origin.live()) L.quit(true);
   if (!targets.length) return signal('user-error', 'The configured agent hub has no ACP sessions to target. Start one on the hub first.');
   const selected = await Ed.readMini('Agent session: ', '', () => labels, { require: true });
   return targets[labels.indexOf(selected)];
 }
-async function targetOrRead(given?: SchemeValue, origin?: DraftOrigin): Promise<Target> {
+async function targetOrRead(given?: SchemeValue): Promise<Target> {
   // A given SID addresses the incarnation a view displays, never whatever the hub now lists under it.
   if (typeof given === 'string' && given) return api().identity(given);
   const locals = cur().meta?.locals;
   if (locals?.agentSession || api().isList(cur())) return api().identity();
-  return readSession(origin);
-}
-async function chooseDraft(given?: unknown, origin?: DraftOrigin): Promise<string> {
-  const known = knownDraft(given); if (known) return known;
-  const list = await rpc('agent-prompt-drafts') as Json[];
-  if (origin && !origin.live()) L.quit(true);
-  if (!list.length) signal('user-error', 'No prompt drafts; use agent-prompt-compose first');
-  if (list.length === 1) return list[0].id;
-  const labels = list.map(d => `${d.id}  ${d.name || d.targets.map((t: Json) => `${t.sid} (${t.epoch ?? 'unbound'})`).join(', ')}${sendWarning(d.possiblySent)}${receiptWarning(d.pending)}`);
-  const picked = await Ed.readMini('Prompt draft: ', '', () => labels, { require: true });
-  return list[labels.indexOf(picked)].id;
+  return readSession();
 }
 /* A draft consumer waits for the daemon's ack, not just for the local command to finish. */
 const pending = new Map<string, Set<(error?: string) => void>>();
@@ -83,28 +52,6 @@ async function synced(id: string): Promise<EdBuffer> {
   const off = sync.on('state', () => check());
   checks.add(check); check(); return promise;
 }
-async function showDraft(origin: DraftOrigin, id: string) {
-  if (!origin.valid(id)) return;
-  const b = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
-  if (!origin.valid(id)) return;
-  Ed.setWindowBuffer(b, origin.window); Ed.scheduleRender();
-  if (!origin.entry(id)) origin.views.set(id, { saved: origin.saved });
-  Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
-  if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
-  const send = L.isCommand(intern('agent-prompt-send')) ? 'C-c C-c sends; ' : '';
-  const meta = metadata(b);
-  Ed.message(`${send}C-c C-k leaves this durable draft; C-c C-p previews exact blocks.${sendWarning(meta?.possiblySent)}${receiptWarning(meta?.pending)}`);
-  return b;
-}
-function leave(origin: DraftOrigin, id: string) {
-  if (!origin.valid(id)) return false;
-  const view = origin.entry(id);
-  if (view) {
-    L.call('%window-configuration-restore!', [view.saved]);
-    origin.views.delete(id);
-  } else if (metadata(cur())?.id === id) signal('user-error', 'No draft window configuration in this frame or tab');
-  return true; // Sending by ID need not have an open draft view.
-}
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
   Ed.withOrigin('server', () => { b.text = JSON.stringify(value, null, 2) + '\n'; });
@@ -118,55 +65,24 @@ H.bufferMeta = (b, locals, ver) => {
   Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
 };
 {
-  const map = new Ed.Keymap('agent-prompt-mode-map');
+  // scm/agent-prompts.scm binds its keys.
+  const map = new Ed.Keymap('agent-prompt-mode-map'); L.set('agent-prompt-mode-map', map);
   Ed.defineMinorMode({ name: 'agent-prompt-mode', keymap: map, lighter: ' Prompt', pretty: 'Agent prompt', doc: 'Edit a Markdown prompt; preview with C-c C-p or leave the retained draft with C-c C-k.' });
-  for (const [key, cmd] of [['C-c C-k', 'agent-prompt-abandon'], ['C-c C-p', 'agent-prompt-preview']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
-  if (steer) Ed.defineKey(map, Ed.kbd('C-c C-c'), intern('agent-prompt-send'));
   const stateMaps = H.stateMaps;
   H.stateMaps = b => metadata(b) ? [map, ...(stateMaps ? stateMaps(b) : [])] : stateMaps ? stateMaps(b) : [];
   // Answer requests from any buffer; no transcript needs to be selected.
   if (steer) Ed.defineKey(L.get('global-map') as EdKeymap, Ed.kbd('C-c a !'), intern('agent-session-answer'));
-  Ed.defineKey(L.get('global-map') as EdKeymap, Ed.kbd('C-c a p'), intern('agent-prompt-compose'));
 }
 
-// Steering stage: durable compose, exact preview, and globally reachable pending answers.
-CMD('agent-prompt-compose', '', '&optional SID', 'Compose in a durable Markdown draft for SID; no existing journal text is changed.', async ([sid]: SchemeValue[]) => {
-  const origin = draftOrigin(null, true), target = await targetOrRead(sid, origin);
-  if (origin.live()) await showDraft(origin, await rpc('agent-prompt-create', [target]) as string); return false;
-});
-CMD('agent-prompt-open', '', '&optional ID', 'Reopen a durable draft, including one whose buffer was killed.', async ([id]: SchemeValue[]) => {
-  const origin = draftOrigin(knownDraft(id), true), key = await chooseDraft(id, origin);
-  if (origin.valid(key)) await showDraft(origin, await rpc('agent-prompt-open', [key]) as string); return false;
-});
-CMD('agent-prompt-preview', '', '&optional ID', 'Show the exact JSON content blocks and destinations that send will snapshot.', async ([value]: SchemeValue[]) => {
-  const id = await chooseDraft(value); await synced(id);
-  jsonView('*Agent Prompt Preview*', await rpc('agent-prompt-preview', [id])); return false;
-});
-if (steer) CMD('agent-prompt-send', '', '&optional ID', 'Send sequenced draft text/resources. Retain the draft on any failure, removing successful destinations durably.', async ([value]: SchemeValue[]) => {
-  const origin = draftOrigin(knownDraft(value)), id = await chooseDraft(value, origin), view = origin.entry(id);
-  let result = view?.sent;
-  if (!result) {
-    await synced(id); if (!origin.valid(id)) return false;
-    result = await rpc('agent-prompt-send', [id]) as Json;
-    if (view) view.sent = result; // A refused or stale return can retry cleanup, never delivery.
-  }
-  if (view ? leave(origin, id) : origin.valid(id)) Ed.message(`Prompt sent to ${(result.sent || []).join(', ')}; draft retained.${sendWarning(result.possiblySent)}`);
-  return false;
-});
-CMD('agent-prompt-abandon', '', '&optional ID', 'Leave this view without sending or deleting the durable draft.', async ([value]: SchemeValue[]) => {
-  const origin = draftOrigin(knownDraft(value)), id = await chooseDraft(value, origin); await synced(id);
-  if (origin.valid(id)) { await rpc('agent-prompt-abandon', [id]); leave(origin, id); } return false;
-});
 if (steer) {
-CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt through a durable draft; a failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
-  const origin = draftOrigin(null, true), target = await targetOrRead(sid, origin);
-  if (!origin.live()) return false;
-  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '');
-  if (!origin.live()) return false;
-  const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string;
-  if (!origin.live()) return false;
-  try { await rpc('agent-prompt-send', [id]); if (origin.live()) Ed.message(`Prompt sent to ${target.sid}`); }
-  catch (e) { await showDraft(origin, id); throw e; }
+CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt through a durable draft: at once when a device RET submitted it, else after a fresh y. A failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
+  const check = inFrame(), target = await targetOrRead(sid); check();
+  let fresh = false;
+  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '', null, { onFreshSubmit: () => { fresh = true; } }); check();
+  const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string; check();
+  // The device RET confirmed this text for this destination; TEXT from Scheme asks like any draft's send.
+  const sent = fresh ? await rpc('agent-prompt-send', [id, [target], body]) : await confirmSend(id, check);
+  Ed.message(sent ? `Prompt sent to ${target.sid}` : 'Prompt not sent; agent-prompt-open reopens its draft');
   return false;
 });
 CMD('agent-session-mode', '', '&optional MODE SID', 'Choose an offered ACP mode; hub errors remain errors.', async ([value, sid]: SchemeValue[]) => {
@@ -275,51 +191,166 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
 });
 }
 
-// Prompt-engineering stage: immutable resource snapshots, multiple targets, and named reuse.
-CMD('agent-prompt-targets', '', '&optional TARGETS ID', 'Choose several ACP destinations, separated by commas, with session completion.', async ([targets, value]: SchemeValue[]) => {
-  const id = await chooseDraft(value), current = await rpc('agent-prompt-targets', [id]) as Array<{ sid: string; epoch: number | null }>, available = await sessions(), labels = available.map(t => `${t.sid}@${t.epoch}`);
-  const input = typeof targets === 'string' ? targets : await Ed.readMini('Targets (comma separated): ', current.map(t => `${t.sid}@${t.epoch ?? 'unbound'}`).join(', '), t => { const prefix = t.slice(0, t.lastIndexOf(',') + 1); return labels.map(s => prefix + (prefix ? ' ' : '') + s); });
-  const values = typeof targets !== 'string' && targets !== undefined ? L.arr(targets).map(String) : input.split(/[\s,]+/).filter(Boolean);
-  const chosen = values.map(value => available.find(t => t.sid === value || `${t.sid}@${t.epoch}` === value) || signal('user-error', `No such offered ACP session incarnation: ${value}`));
-  await rpc('agent-prompt-targets', [id, chosen]); return false;
+/* ---------- drafts for scm/agent-prompts.scm ----------
+   The host keeps the draft store, the send and its receipts. Scheme holds DRAFT handles, one per draft and frame,
+   issued for ids the prompt owner returned, and targets drafts only at VIEW or ROW handles the frame issued. Labels
+   are at most 256 units with controls blanked; lists at most 64. A send needs the device key that started its
+   command (Ed.takeFreshKey) or a fresh y, and delivers only the text and destinations confirmed then. */
+interface Draft { frame: object; id: string; __print(): string }
+const handles = new WeakMap<object, Map<string, Draft>>(), drafts = new WeakSet<object>(), named = new WeakSet<object>(), MOST = 64;
+const here = () => E.frame ?? E.implicit;
+const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
+const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const labels = (xs: unknown) => (Array.isArray(xs) ? xs : []).slice(0, MOST)
+  .map(t => label(object(t) ? `${t.sid}@${t.epoch ?? 'unbound'}` : t));
+const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
+function handleFor(id: unknown): Draft {
+  if (typeof id !== 'string' || !/^name:\*Agent Prompt: [A-Za-z0-9_-]{1,64}\*$/.test(id)) return signal('user-error', 'The agent hub returned no prompt draft') as never;
+  const f = here(); let m = handles.get(f); if (!m) handles.set(f, m = new Map());
+  let h = m.get(id);
+  if (!h) { h = { frame: f, id, __print: () => `#<agent-draft ${id.slice(20, -1)}>` }; m.set(id, h); drafts.add(h); }
+  return h;
+}
+function draftOf(x: SchemeValue): string {
+  if (!drafts.has(x as object)) return signal('wrong-type-argument', 'Expected an agent prompt draft', x) as never;
+  const h = x as unknown as Draft;
+  if (!frameLive(h.frame)) return signal('user-error', 'The frame of this draft handle has closed') as never;
+  if (h.frame !== here()) return signal('user-error', 'This draft handle belongs to another frame') as never;
+  return h.id;
+}
+/* Signals when the command's frame no longer has the keyboard; a later await in it must not act elsewhere. */
+function inFrame() {
+  const frame = here();
+  return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
+}
+const record = (d: Json): SchemeValue => [handleFor(d.id) as unknown as SchemeValue, String(d.id).slice(20, -1), typeof d.name === 'string' && d.name ? label(d.name) : false,
+  L.listOf(labels(d.targets)), L.listOf(labels(d.possiblySent)), L.listOf(labels(d.pending))];
+/* A send delivers the text and destinations as they were when the user confirmed them: the device key that
+   started the command, pressed in the draft with nothing changed since, or else a fresh y. The prompt owner
+   refuses, sending nothing, when the draft no longer holds that text or those destinations. */
+const none = (x: unknown) => !Array.isArray(x) || !x.length;
+const changed = () => signal('user-error', 'The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
+async function confirmSend(id: string, check: () => void, key?: EdFreshKey): Promise<Json | false> {
+  // The draft as the key found it: the metadata object the key captured (each update replaces it), and its text, unedited since.
+  const m = key && object(key.locals) && object((key.locals as Json).agentPrompt) ? (key.locals as Json).agentPrompt as Json : null;
+  if (key && m?.id === id && E.buffers.includes(key.buffer) && !none(m.targets) && none(m.pending) && none(m.possiblySent)) {
+    if (key.buffer.ver !== key.ver) changed();
+    const text = key.buffer.text, targets = m.targets;
+    await synced(id); check();
+    return await rpc('agent-prompt-send', [id, targets, text]) as Json;
+  }
+  const d = (await rpc('agent-prompt-drafts') as Json[]).find(d => d.id === id) ?? signal('user-error', 'No such agent prompt draft');
+  check();
+  const b = await synced(id); check();
+  // What the question shows: these destinations and the text as it is when it is drawn.
+  const targets: Json[] = Array.isArray(d.targets) ? d.targets : [], shown = labels(targets), text = b.text, ver = b.ver;
+  if (targets.length) {
+    const more = targets.length > 8 ? ` and ${targets.length - 8} more` : '', unconfirmed = labels(d.pending);
+    const receipt = unconfirmed.length ? `; ${unconfirmed.slice(0, 8).join(', ')} first checked by receipt` : '';
+    if (!await Ed.yesOrNo(`Send this prompt to ${shown.slice(0, 8).join(', ')}${more}${receipt}?`, check, true)) return false;
+    check();
+    if (b.ver !== ver) changed();
+  }
+  await synced(id); check();
+  return await rpc('agent-prompt-send', [id, targets, text]) as Json;
+}
+async function opened(id: string): Promise<EdBuffer> {
+  return H.localAgentSessions ? H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+}
+const block = Ed.blockingEditorPrimitive;
+L.D('agent-draft-at', '[BUFFER]', 'The draft BUFFER edits as #(DRAFT KEY NAME TARGETS POSSIBLY-SENT PENDING), or #f. NAME is #f or a label; the lists are destination labels.', ([x]: SchemeValue[]) => {
+  const m = metadata(Ed.toBuffer(L.absent(x) ? false : x)); return m ? record(m) : false;
 });
-CMD('agent-prompt-attach-file', '', '&optional FILE EMBED ID', 'Attach an agent-side file URI as resource_link, or explicitly embed an Edwin-side file after authority checks; never paste into prompt text.', async ([file, embed, value]: SchemeValue[]) => {
-  const source = cur(), id = await chooseDraft(value);
-  const method = embed === undefined ? await Ed.readMini('Attach file (link/embed): ', 'link', () => ['link', 'embed'], { require: true }) : embed === false ? 'link' : 'embed';
-  const filename = typeof file === 'string' ? file : method === 'embed' ? await ((H.readFileName && H.readFileName('Embed Edwin file: ')) || Ed.readMini('Embed Edwin file: ', source.file || '')) : await Ed.readMini('Agent-side absolute path or URI: ', '');
-  const mimeType = await Ed.readMini('MIME type: ', 'text/plain');
-  await rpc('agent-prompt-attach-file', [id, filename, { embed: method === 'embed', mimeType }]); Ed.message('File attached as a resource'); return false;
+block('agent-drafts', 'FROM COUNT', 'Up to 64 retained drafts from index FROM as #(TOTAL RECORDS), each record as agent-draft-at gives.', async ([from, n]) => {
+  const start = count(from), want = Math.min(count(n), MOST), check = inFrame(), list = await rpc('agent-prompt-drafts') as Json[];
+  check(); return [list.length, L.listOf(list.slice(start, start + want).map(record))];
+});
+block('agent-draft', 'TARGET [NAMED]', 'A new draft for TARGET, a transcript VIEW or a session list ROW of this frame, empty or holding the NAMED prompt.', async ([x, n]) => {
+  const target = api().target(x), name = L.absent(n) ? null : namedOf(n), check = inFrame();
+  const id = await rpc(name === null ? 'agent-prompt-create' : 'agent-prompt-load', name === null ? [target] : [name, [target]]);
+  check(); return handleFor(id) as unknown as SchemeValue;
+});
+block('agent-draft-recall', 'VIEW', 'A new draft holding the prompt at or before point in VIEW, the transcript in the selected window.', async ([x]) => {
+  const { sid, seq, epoch } = Ed.agentTranscript.recalled(x), check = inFrame();
+  const id = await rpc('agent-session-recall', [sid, seq, epoch]);
+  check(); return handleFor(id) as unknown as SchemeValue;
+});
+block('agent-draft-show', 'DRAFT WINDOW', 'Show DRAFT, reopening a killed buffer, in WINDOW while it is still selected, and start editing. Returns the buffer, or #f when WINDOW is no longer selected.', async ([x, w]) => {
+  const id = draftOf(x), check = inFrame();
+  if (E.sel !== w) return false;
+  await rpc('agent-prompt-open', [id]); check();
+  const b = await opened(id); check();
+  if (E.sel !== w || !E.buffers.includes(b)) return false;
+  Ed.setWindowBuffer(b, w as unknown as EdWindow); Ed.scheduleRender();
+  Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
+  if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
+  return b as unknown as SchemeValue;
+});
+block('agent-draft-preview', 'DRAFT', 'Show the exact JSON content blocks and destinations a send of DRAFT would snapshot. Returns the buffer.', async ([x]) => {
+  const id = draftOf(x), check = inFrame();
+  await synced(id); check();
+  const p = await rpc('agent-prompt-preview', [id]); check();
+  return jsonView('*Agent Prompt Preview*', p) as unknown as SchemeValue;
+});
+block('agent-draft-leave', 'DRAFT', 'Save DRAFT durably, unsent, once its edits reached the host. Returns #t.', async ([x]) => {
+  const id = draftOf(x), check = inFrame();
+  await synced(id); check();
+  await rpc('agent-prompt-abandon', [id]); return true;
+});
+if (steer) block('agent-draft-send', 'DRAFT', 'Send DRAFT as #(SENT REMAINING POSSIBLY-SENT), or #f when declined: at once when a device key started this command in DRAFT\'s buffer, unchanged since, else after a fresh y for the destinations shown. Delivery failures signal, the draft retained.', async ([x]) => {
+  const key = Ed.takeFreshKey(), id = draftOf(x), r = await confirmSend(id, inFrame(), key);
+  return r ? [L.listOf(labels(r.sent)), L.listOf(labels(r.remaining)), L.listOf(labels(r.possiblySent))] : false;
+});
+block('agent-draft-targets', 'DRAFT [HANDLES]', 'Retarget DRAFT at HANDLES, up to 64 transcript VIEWs or session list ROWs of this frame. Returns its destination labels.', async ([x, hs]) => {
+  const id = draftOf(x), check = inFrame();
+  if (L.absent(hs)) return L.listOf(labels(await rpc('agent-prompt-targets', [id])));
+  Ed.takeFreshKey(); // A send later in this command confirms the new destinations with a y.
+  const given = L.arr(hs);
+  if (given.length > MOST) return signal('user-error', 'A draft takes at most 64 destinations');
+  const targets = given.map(h => api().target(h));
+  const next = await rpc('agent-prompt-targets', [id, targets]); check();
+  return L.listOf(labels(next));
 });
 function resource(b: EdBuffer, start = 0, end = b.rope.length) {
   return { uri: `edwin-buffer:${encodeURIComponent(b.shared ? b.id : b.name)}?start=${start}&end=${end}`, name: b.name, text: b.rope.slice(start, end), mimeType: b.mode === 'markdown-mode' ? 'text/markdown' : 'text/plain' };
 }
-CMD('agent-prompt-attach-buffer', '', '&optional BUFFER ID', 'Attach the source buffer as an immutable embedded resource, even when the draft is in another window.', async ([name, value]: SchemeValue[]) => {
-  const source = name === undefined ? cur() : Ed.toBuffer(name), snapshot = resource(source), id = await chooseDraft(value);
-  if (source.shared) await synced(String(source.id));
-  await rpc('agent-prompt-attach-buffer', [id, snapshot]); Ed.message('Buffer attached as a resource'); return false;
+const bounded = (x: SchemeValue, most: number, what: string) => {
+  const s = L.S.str(x, what); return s && s.length <= most ? s : signal('user-error', `${what} must be 1 to ${most} characters`) as never;
+};
+block('agent-draft-attach', 'DRAFT SOURCE', 'Attach SOURCE to DRAFT as an immutable resource: a buffer, region for the current buffer\'s region, or #(FILE EMBED? MIME) for a file. Returns #t.', async ([x, source]) => {
+  const id = draftOf(x), check = inFrame();
+  Ed.takeFreshKey(); // A send later in this command confirms the changed content with a y.
+  if (Array.isArray(source) && source.length === 3) {
+    const file = bounded(source[0], 4096, 'File'), mimeType = bounded(source[2], 256, 'MIME type');
+    await rpc('agent-prompt-attach-file', [id, file, { embed: L.truthy(source[1]), mimeType }]); return true;
+  }
+  if (source === intern('region')) {
+    const b = cur();
+    let start = Math.min(b.pt, b.mark ?? b.pt), end = Math.max(b.pt, b.mark ?? b.pt);
+    if (E.evil && globalThis.EvilCore.stateOf(b) === 'visual') [start, end] = globalThis.EvilCore.visualRange(b);
+    if (start === end) return signal('user-error', 'No source region is selected');
+    await rpc('agent-prompt-attach-region', [id, resource(b, start, end)]); return true;
+  }
+  const b = Ed.toBuffer(source), snapshot = resource(b);
+  if (b.shared) { await synced(String(b.id)); check(); }
+  await rpc('agent-prompt-attach-buffer', [id, snapshot]); return true;
 });
-CMD('agent-prompt-attach-region', '', '&optional ID', 'Attach the current source region as an immutable resource; it is never inserted into prompt text.', async ([value]: SchemeValue[]) => {
-  const source = cur();
-  let start = Math.min(source.pt, source.mark ?? source.pt), end = Math.max(source.pt, source.mark ?? source.pt);
-  if (E.evil && globalThis.EvilCore.stateOf(source) === 'visual') [start, end] = globalThis.EvilCore.visualRange(source);
-  if (start === end) signal('user-error', 'No source region is selected');
-  const snapshot = resource(source, start, end), id = await chooseDraft(value);
-  await rpc('agent-prompt-attach-region', [id, snapshot]); Ed.message('Region attached as a resource'); return false;
+/* Named prompts: a NAMED handle stands for a name the prompt owner listed. */
+interface Named { name: string; __print(): string }
+function namedOf(x: SchemeValue): string {
+  return named.has(x as object) ? (x as unknown as Named).name : signal('wrong-type-argument', 'Expected a named agent prompt', x) as never;
+}
+block('agent-named-prompts', 'FROM COUNT', 'Up to 64 named prompts from index FROM as #(TOTAL RECORDS), each #(NAMED LABEL).', async ([from, n]) => {
+  const start = count(from), want = Math.min(count(n), MOST), check = inFrame(), names = await rpc('agent-prompt-list') as string[];
+  check(); return [names.length, L.listOf(names.slice(start, start + want).map(name => {
+    const h: Named = { name, __print: () => '#<agent-named-prompt>' }; named.add(h);
+    return [h as unknown as SchemeValue, label(name)];
+  }))];
 });
-CMD('agent-prompt-save', '', '&optional NAME ID', 'Save exact text and resource blocks as a named reusable prompt.', async ([name, value]: SchemeValue[]) => {
-  const id = await chooseDraft(value); await synced(id); const names = await rpc('agent-prompt-list') as string[];
-  const label = typeof name === 'string' ? name : await Ed.readMini('Save prompt as: ', '', () => names);
-  await rpc('agent-prompt-save', [id, label]); Ed.message(`Saved prompt ${label}`); return false;
+block('agent-draft-save', 'DRAFT NAME', 'Save the exact text and resources of DRAFT as the named prompt NAME, 1 to 256 characters. Returns #t.', async ([x, n]) => {
+  const id = draftOf(x), name = bounded(n, 256, 'Prompt name'), check = inFrame();
+  await synced(id); check();
+  await rpc('agent-prompt-save', [id, name]); return true;
 });
-CMD('agent-prompt-load', '', '&optional NAME SID', 'Reuse a named prompt and its resources in a new editable draft.', async ([name, sid]: SchemeValue[]) => {
-  const origin = draftOrigin(null, true);
-  const names = await rpc('agent-prompt-list') as string[];
-  if (!origin.live()) return false;
-  if (!names.length) signal('user-error', 'No named prompts have been saved');
-  const label = typeof name === 'string' ? name : await Ed.readMini('Reuse prompt: ', '', () => names, { require: true });
-  if (!origin.live()) return false;
-  const target = await targetOrRead(sid, origin);
-  if (origin.live()) await showDraft(origin, await rpc('agent-prompt-load', [label, [target]]) as string); return false;
-});
-CMD('agent-prompt-list', '', '', 'List saved prompt names; agent-prompt-load reuses one with completion.', async () => { jsonView('*Agent Named Prompts*', await rpc('agent-prompt-list')); return false; });
+try { L.evalText("(require 'agent-prompts)"); } catch (e) { Ed.message(`Error in agent-prompts.scm: ${Ed.errorText(e)}`); }
 };
