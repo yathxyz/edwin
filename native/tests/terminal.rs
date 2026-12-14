@@ -1545,6 +1545,23 @@ fn standalone_debug_tools_page_and_wait_without_a_daemon() {
 }
 
 #[test]
+fn restored_debug_commands_are_ready_for_init_and_safe_mode_funcall() {
+    let d = workdir("debug-init");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), r#"
+(when (command? 'list-threads)
+  (set! %local-threads-report (lambda (status) "Custom thread report\n")))
+"#).unwrap();
+    for (safe, expected) in [("0", "Custom thread report"), ("1", "Local Scheme evaluator:")] {
+        let mut t = Pty::spawn(&d, &["-nw", "-f", "list-threads"], &[("EDWIN_IMAGE_SAFE", safe)]);
+        t.ready().wait_for(0, expected.as_bytes());
+        t.keys("\x18\x03");
+        assert_eq!(t.exit(), 0);
+    }
+}
+
+#[test]
 fn edwinclient_plus_line_col_places_the_cursor() {
     if !have_node() {
         return;

@@ -2142,6 +2142,7 @@ interface EdApi {
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
   prepareBrowserConfig(): Promise<void>;
+  loadDeferredConfig(): void;
   loadUserInit(): string | null;
   applyInitialScratchOptions(): void;
   finishStartup(): void;
