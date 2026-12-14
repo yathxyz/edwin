@@ -702,12 +702,46 @@ function showNoteConflict(b: EdBuffer, text: string) {
   Ed.popToBuffer(current, false);
 }
 
-/* The host's half of saving a held note: the route, the revision the draft was opened at, and a write whose
-   answer was lost, which is kept on the draft and never sent again. The next save only reads the note: Brain
-   either has the lost write, which confirms it, or has not, or has another writer's text. The result is
-   #(KIND TEXT EXTRA) for Scheme to show: saved, unchanged or confirmed with the title; conflict with Brain's
-   report and the current text or #f; unknown with the report and whether it was a create; not-saved, refused
-   or unavailable with a report. */
+/* The host's half of saving a draft to Brain, a held note or a task: the route, the revision the draft was opened
+   at, and a write whose answer was lost, which is kept on the draft and never sent again. The next save only reads
+   the record: Brain either has the lost write, which confirms it, or has not, or has another writer's change. A
+   create whose answer was lost is sent again only with AGAIN, a fresh yes to the question Scheme words. The result
+   is #(KIND TEXT EXTRA) for Scheme to show: saved, unchanged or confirmed, as the kind says them; conflict with
+   Brain's report and what Brain has now or #f; unknown with the report and whether it was a create; not-saved,
+   refused or unavailable with a report. */
+interface Held<T> { id: string | null; revision: number; unconfirmed?: T }
+/* A kind of draft: its noun, whether record N Brain has is one, holds the lost write LOST, and what it shows of N on a
+   conflict; the write itself, whether Brain's answer V confirms it, and recording what Brain took as KIND. */
+interface HeldKind<T> {
+  noun: string; mine(n: Record<string, unknown>): boolean; has(n: Record<string, unknown>, lost: T): boolean;
+  now(n: Record<string, unknown>): SchemeValue; send(sent: T): Promise<BrainReply>; receipt(v: unknown): boolean;
+  saved(sent: T, v: Record<string, unknown>, kind: 'saved' | 'confirmed'): SchemeValue[];
+}
+async function saveHeld<T>(d: Held<T>, k: HeldKind<T>, sent: T, again: boolean): Promise<SchemeValue[]> {
+  const lost = d.unconfirmed;
+  if (lost !== undefined && d.id === null) {
+    if (!again) return [intern('unknown'), `Brain did not confirm creating this ${k.noun}`, true];
+    delete d.unconfirmed;
+  } else if (lost !== undefined) {
+    const r = await reply('brain-node', d.id), n = r.value;
+    if (r.error) return failed(r.error);
+    if (!isObj(n) || !k.mine(n) || n.id !== d.id || !validRevision(n.revision) || n.revision < d.revision)
+      return [intern('refused'), `Brain no longer has this ${k.noun} at its revision`, false];
+    delete d.unconfirmed;
+    if (n.revision === d.revision) return [intern('not-saved'), 'Brain did not save the earlier write', false];
+    if (!k.has(n, lost)) return [intern('conflict'), `Brain ${k.noun} changed since it was opened.`, k.now(n)];
+    return k.saved(lost, n, 'confirmed');
+  }
+  const create = d.id === null, r = await k.send(sent);
+  if (!r.error && !k.receipt(r.value))
+    r.error = { condition: 'brain-unavailable', report: `Brain did not return the requested ${k.noun} and its new revision`, unknownOutcome: true };
+  if (r.error) {
+    const outcome = failure(r.error, create);
+    if ((outcome[0] as SchemeSym).name === 'unknown') d.unconfirmed = sent;
+    return outcome;
+  }
+  return k.saved(sent, r.value as Record<string, unknown>, 'saved');
+}
 const savedAs = (b: EdBuffer, body: string, revision: number) => {
   const note = b.brainNote!;
   note.revision = revision; note.body = body;
@@ -728,37 +762,15 @@ function createAgainQuestion(b: EdBuffer): Promise<string> | null {
     typeof q === 'string' && q.trim() ? q : signal('user-error', 'brain-note-create-again-question gave no question; the note is not created again'));
 }
 /* AGAIN: the user answered yes to createAgainQuestion for this save. */
-async function saveHeld(b: EdBuffer, again: boolean): Promise<SchemeValue[]> {
-  const note = b.brainNote!, lost = note.unconfirmed;
-  if (lost !== undefined && note.id === null) {
-    if (!again) return [intern('unknown'), 'Brain did not confirm creating this note', true];
-    delete note.unconfirmed;
-  } else if (lost !== undefined) {
-    const r = await reply('brain-node', note.id), n = r.value;
-    if (r.error) return failed(r.error);
-    if (!heldNote(n) || n.id !== note.id || !validRevision(n.revision) || n.revision < note.revision)
-      return [intern('refused'), 'Brain no longer has this held note at its revision', false];
-    delete note.unconfirmed;
-    if (n.revision === note.revision) return [intern('not-saved'), 'Brain did not save the earlier write', false];
-    if (n.body !== lost) return [intern('conflict'), 'Brain note changed since it was opened.', typeof n.body === 'string' ? n.body : ''];
-    savedAs(b, lost, n.revision);
-    return [intern('confirmed'), note.title, false];
-  }
-  if (note.id && !Ed.lifecycleDirty(b)) return [intern('unchanged'), note.title, false];
-  const body = b.text, create = note.id === null;
-  const r = note.id ? await reply('brain-note-set', note.id, { body, expect_revision: note.revision })
-    : await reply('brain-note-add', { title: note.title, body });
-  if (!r.error && !noteReceipt(r.value, note.id, note.revision))
-    r.error = { condition: 'brain-unavailable', report: 'Brain did not return the requested note and its new revision', unknownOutcome: true };
-  if (r.error) {
-    const outcome = failure(r.error, create);
-    if ((outcome[0] as SchemeSym).name === 'unknown') note.unconfirmed = body;
-    return outcome;
-  }
-  const v = r.value as { id: string; revision: number };
-  if (create) note.id = v.id;
-  savedAs(b, body, v.revision);
-  return [intern('saved'), note.title, false];
+function saveNoteDraft(b: EdBuffer, again: boolean): Promise<SchemeValue[]> {
+  const note = b.brainNote!;
+  if (note.unconfirmed === undefined && note.id && !Ed.lifecycleDirty(b)) return Promise.resolve([intern('unchanged'), note.title, false]);
+  return saveHeld(note, {
+    noun: 'note', mine: heldNote, has: (n, lost) => n.body === lost, now: n => (typeof n.body === 'string' ? n.body : ''),
+    send: body => (note.id ? reply('brain-note-set', note.id, { body, expect_revision: note.revision }) : reply('brain-note-add', { title: note.title, body })),
+    receipt: v => noteReceipt(v, note.id, note.revision),
+    saved: (body, v, kind) => { if (note.id === null) note.id = v.id as string; savedAs(b, body, v.revision as number); return [intern(kind), note.title, false]; },
+  }, b.text, again);
 }
 
 async function saveNote(b: EdBuffer, again = false): Promise<false> {
@@ -770,7 +782,7 @@ async function saveNote(b: EdBuffer, again = false): Promise<false> {
     if (b.saving) return signal('user-error', 'The brain note is already being saved');
     let outcome: SchemeValue[];
     b.saving = true;
-    try { outcome = await saveHeld(b, again); } finally { b.saving = false; }
+    try { outcome = await saveNoteDraft(b, again); } finally { b.saving = false; }
     present(() => { L.call('brain-note-save-outcome', [b, outcome]); });
     // Whatever the presenter did, only a save Brain took succeeds.
     if (!['saved', 'unchanged', 'confirmed'].includes((outcome[0] as SchemeSym).name)) signal('user-error', outcome[1] as string);
@@ -1236,9 +1248,11 @@ async function refreshAgenda(): Promise<string | false> {
   try { await fillAgenda((b.agenda as Agenda).view, true); Ed.scheduleRender(); return false; }
   catch (e) { return Ed.errorText(e); }
 }
-async function refreshed(said: string, privateCopy = false) {
+/* The agenda read again after an add or a change: #f, or why not; only #t for a copy from a journal, whose
+   errors may quote it. */
+async function refreshed(privateCopy: boolean): Promise<SchemeValue> {
   const failed = await refreshAgenda();
-  return failed === false ? said : `${said}; the agenda is not refreshed (r asks again)${privateCopy ? '' : ': ' + failed}`;
+  return privateCopy && failed !== false ? true : failed;
 }
 /* Attached legacy readers use task notifications. Local readers poll the same visible
    agenda, serially, and leave the window and minibuffer alone. */
@@ -1376,7 +1390,6 @@ L.D('%brain-agenda-row', '&optional TASK', 'The row of the agenda that shows TAS
   rowFor(L.absent(x) ? false : x) as unknown as SchemeValue);
 L.D('%brain-task-row-data', 'ROW', 'The task ROW showed, as the agenda layout has it (internal).', ([x]: SchemeValue[]) =>
   (x instanceof TaskRow ? taskData(x.row.task) : signal('wrong-type-argument', 'Expected a Brain task row', x)));
-const given = (x: SchemeValue, what: string) => { const t = typeof x === 'string' ? x.trim() : ''; if (!t) signal('user-error', `No ${what}`); return t; };
 const brief = (x: unknown) => { const t = oneLine(typeof x === 'string' ? x : x === null || x === undefined ? 'nothing' : JSON.stringify(x)); return t.length > 60 ? t.slice(0, 60) + '…' : t; };
 /* What brain's answer V to a change says it replaced: '' when nothing had changed since. */
 function replacedText(v: unknown) {
@@ -1384,19 +1397,22 @@ function replacedText(v: unknown) {
   return clashes.length ? `; replaced what had changed since: ${clashes.map(c => `${brief(c.field)} was ${brief(c.was)}`).join(', ')}` : '';
 }
 /* The fields of a change as Scheme gives them, an alist: a text for each field, #f to clear one that can be
-   cleared, a list of tags for add_tags and remove_tags. */
-function changeFields(x: SchemeValue) {
-  const out: Record<string, unknown> = {}, bad = (): never => signal('wrong-type-argument', 'Expected the fields of a task change', x);
+   cleared, a list of tags for add_tags and remove_tags. With ADD, those of a new task: texts, its title not
+   empty, and a list of tags for tags. */
+const CLEARED = ['priority', 'due', 'scheduled', 'recur', 'waiting_on'];
+function changeFields(x: SchemeValue, add = false) {
+  const out: Record<string, unknown> = {}, bad = (): never => signal('wrong-type-argument', `Expected the fields of a ${add ? 'new task' : 'task change'}`, x);
   const word = (t: SchemeValue) => (typeof t === 'string' && t.length && t.length <= 64 && !/[\s,]/.test(t) ? t : bad());
+  const text = (k: string, v: SchemeValue, most: number) => (typeof v === 'string' && v.length <= most ? v : v === false && !add && (k === 'body' || CLEARED.includes(k)) ? null : bad());
   for (const p of L.arr(x)) {
     if (!(p instanceof L.Pair) || typeof p.car !== 'string' || Object.hasOwn(out, p.car)) return bad();
     const k = p.car, v = p.cdr;
-    if (k === 'add_tags' || k === 'remove_tags') { const tags = L.isList(v) ? L.arr(v) : bad(); out[k] = tags.length <= 64 ? tags.map(word) : bad(); }
-    else if (['title', 'state', 'priority', 'due', 'scheduled'].includes(k) && (typeof v === 'string' && v.length <= TEXT || v === false && k !== 'title' && k !== 'state'))
-      out[k] = v === false ? null : v;
+    if (add ? k === 'tags' : k === 'add_tags' || k === 'remove_tags') { const tags = L.isList(v) ? L.arr(v) : bad(); out[k] = tags.length <= 64 ? tags.map(word) : bad(); }
+    else if (k === 'body') out[k] = text(k, v, DRAFT / 2);
+    else if (k === 'title' || k === 'state' || CLEARED.includes(k)) out[k] = text(k, v, TEXT);
     else return bad();
   }
-  return Object.keys(out).length ? out : bad();
+  return Object.keys(out).length && (!add || out.title) ? out : bad();
 }
 /* Tasks with a change unanswered, or answered and the agenda not yet read again. */
 const changing = new Set<string>();
@@ -1419,8 +1435,7 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
     if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
     if (r.error) {
       const [kind, report] = failure(r.error, false);
-      // A read asked before this change does not show it either: none is installed over the stale agenda.
-      if ((kind as SchemeSym).name === 'unknown' && agendaData()) Object.assign(agendaData()!, { stale: true, asked: ++fills });
+      if ((kind as SchemeSym).name === 'unknown') lostChange();
       L.call('brain-task-change-outcome', [x, [kind, report]]);
       return signal('user-error', report as string);
     }
@@ -1431,22 +1446,18 @@ Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the
   async ([v]) => { await showAgenda(v === false ? undefined : v === intern('list') ? 'list' : 'week'); return false; });
 Ed.blockingEditorPrimitive('%brain-agenda-redo', '', 'Ask brain again for what the agenda shows (internal).',
   async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
-/* The capture buffer reads a state and a priority as the agenda does. */
-const readState = () => Ed.callWithEditorIO(intern('brain-task-read-state'), []);
-const readPriority = () => Ed.callWithEditorIO(intern('brain-task-read-priority'), []);
-/* A date read in the minibuffer as brain takes it: a day, or a day and a time when one was typed. */
-const readWhen = (prompt: string) => Ed.callWithEditorIO(intern('notes--read-when'), [prompt]);
-CMD('brain-agenda-quit', '', '', 'Close the agenda popup, or restore the view it displaced (q).', () => {
+L.D('%brain-agenda-return', '', 'Restore the view the agenda displaced in this window and answer #t; #f when it displaced none (internal).', () => {
   agendaOf(cur());
   const key = E.sel!.displayBinding, saved = agendaReturns.get(key);
-  if (!saved) return L.call('quit-window');
+  if (!saved) return false;
   L.call('%window-configuration-restore!', [saved]);
   agendaReturns.delete(key);
-  return false;
+  return true;
 });
-CMD('brain-agenda-open', '', '', 'Open the record of the task at point, with its links and who wrote it (o).', async () => {
+Ed.blockingEditorPrimitive('%brain-agenda-open', 'ROW', 'Open the record of the task ROW showed; q in the agenda window still returns where it did (internal).', async ([x]) => {
+  if (!(x instanceof TaskRow)) return signal('wrong-type-argument', 'Expected a Brain task row', x);
   const { w, active } = brainTarget(), saved = agendaReturns.get(w.displayBinding);
-  const record = await open(rowFor(false).row.task.id, active);
+  const record = await open(x.row.task.id, active);
   if (record && w.buffer === record && saved !== undefined) agendaReturns.set(w.displayBinding, saved);
   return false;
 });
@@ -1463,54 +1474,42 @@ function about(b: EdBuffer) {
   const sel = EC.stateOf(b) === 'visual' && b.mark !== null ? (([s, e]) => b.rope.slice(s, e).trim())(EC.visualRange(b, true)) : '';
   return [sel, ref ? brainLink(ref, ref) : ''].filter(x => x).join('\n\n');
 }
-const addedText = (t: BrainTask) => `${refOfTask(t)} added${tagText(t.tags) ? ' ' + tagText(t.tags) : ''}${['scheduled', 'due'].map(k => (prop(t, k) ? `, ${k} ${prop(t, k).replace('T', ' ')}` : '')).join('')}`;
-async function addTask(fields: Record<string, unknown>, j?: BrainJournalDraft, active?: () => boolean) {
-  if (j) {
-    await copyFromJournal(j, 'task', fields);
-    return `Journal ${j.date}: task added`;
-  }
-  return addedText(taskOf(replyValue(await request('brain-task-add', [fields], undefined, active))));
-}
-CMD('brain-task-add', async () => {
-  /* Before a title is typed for a task that cannot be added. */
+L.D('%brain-task-about', '', 'What a task asked for here is about: the Visual selection, then a link to the identified note at point. Refuses without Brain (internal).', () => {
   requireBrain();
-  const b = cur(), body = about(b), j = Notes.journalSource(b);
-  const prompt = j ? `Task title (copies any selection; ${inheritedPrivacy(j)}): ` : 'Task: ';
-  return [await Ed.readMini(prompt, '', null, j ? { history: [] } : undefined), body || false];
-}, 'TITLE &optional BODY', 'Add a Brain task with the tags of brain-task-tags, plus any hiding tags inherited from the journal. Interactively copy the Visual selection and a link to the identified note at point. Use brain-task-capture (SPC o) to edit the other fields.',
-  async ([title, body]: SchemeValue[]) => {
-    const tags = namedTags(), j = Notes.journalSource(cur());
-    const fields = { title: given(title, 'title'), ...(tags.length ? { tags } : {}), ...(typeof body === 'string' && body.trim() ? { body } : {}) };
-    Ed.message(await refreshed(await addTask(fields, j), !!j));
-    return false;
-  });
+  return about(cur());
+});
+L.D('%brain-task-journal', '', 'In a journal draft, #(DATE PRIVACY TAGS): the hiding tags a task copied from it inherits, said and listed; elsewhere #f (internal).', () => {
+  const j = Notes.journalSource(cur());
+  return j ? [j.date, inheritedPrivacy(j), L.listOf(copyTags(j))] : false;
+});
+/* Add a task, and say so as brain-task-added has it said. A command that cannot wait, as one of a user's own may
+   be, gets the add as its result for the command loop to wait for. */
+async function addTask([f]: SchemeValue[]): Promise<SchemeValue> {
+  const fields = changeFields(f, true), j = Notes.journalSource(cur()), { active } = brainTarget();
+  const added = j ? (await copyFromJournal(j, 'task', fields), j.date) : taskData(taskOf(replyValue(await request('brain-task-add', [fields], undefined, active))));
+  const said = L.call('brain-task-added', [added, await refreshed(!!j)]);
+  Ed.message(typeof said === 'string' && said.length <= TEXT * 4 ? said : 'Task added');
+  return false;
+}
+const addProc = L.D<SchemeProcedure>('%brain-task-add', 'FIELDS', 'Add a task with FIELDS, an alist; from a journal draft, through its route (internal).', addTask);
+addProc.gen = function* (args) {
+  if (!L.S.canSuspendHere()) return addTask(args) as unknown as SchemeValue; // tail result awaited by the command loop
+  return (yield new L.S.Block(addTask(args), 'the Brain task')) as SchemeValue;
+};
 
-/* ---------- writing a task ---------- */
-/* A task is written in a buffer of its own, *Task*, in markdown-mode: its fields in the front matter, a line
-   each, and its text below. The buffer starts with a title and a state, and another field has a line when
-   it has a value. brain-capture-mode is on there: its keys add the task (C-c C-c), drop it (C-c C-k),
-   and set a field as the agenda keys do. A field can also be typed, with dates such as fri 17:00
-   or +2d and tags separated by spaces. Empty fields are not sent.
-   A task brain has is changed in the same buffer (brain-task-edit): it starts as the task is, and C-c C-c
-   sends what was changed there, against the revision the agenda showed.
-   CAPTURE.win: the windows as they were before the buffer was shown. SENDING: brain is being asked to add or
-   change it. TASK: the task being changed, with the fields (WAS) and the text (BODY) the buffer started with. */
+/* ---------- the task draft ---------- */
+/* A task is written, or one brain has changed, in *Task*, in markdown-mode with brain-capture-mode on; Scheme
+   lays it out and reads it. The host keeps the tab that owns it, the windows to return to (WIN), the revision a
+   change goes against, and saves it as saveHeld does a held note: an answer that was lost leaves UNCONFIRMED,
+   and nothing is sent again without a check. DATA is Scheme's own; SENDING: brain is being asked to add or
+   change it; DONE: it is saved, and the return to the windows is still to come. */
 const CAPTURE = '*Task*';
-interface Edited { id: string; revision: number; ref: string; was: Record<string, string>; body: string }
-interface Capture {
-  win: SchemeValue; owner: WeakRef<EdTab>; initial: number; sending: boolean; discarding?: boolean;
-  done?: { message: string; current(): boolean }; task?: Edited; journal?: BrainJournalDraft;
+interface Capture extends Held<Record<string, unknown>> {
+  win: SchemeValue; owner: WeakRef<EdTab>; initial: number; sending: boolean; discarding?: boolean; data: SchemeValue;
+  done?: { outcome: SchemeValue[]; current(): boolean }; ref?: string; journal?: BrainJournalDraft;
 }
 const captureOwners = new WeakMap<EdBuffer, Capture>();
 let captureBuffer: WeakRef<EdBuffer> | undefined;
-interface Matter { lines: string[]; close: number; fields: Map<string, { value: string; line: number }> }
-/* The fields a buffer always lists, and after them those that have a line when they have a value. */
-const LISTED = ['title', 'state'], FIELDS = [...LISTED, 'priority', 'scheduled', 'due', 'tags', 'recur', 'waiting_on'];
-const STATES = ['todo', 'next', 'waiting', 'hold', 'someday', 'done', 'cancelled'];
-const captureKeys = (c: Capture) => c.done ? `${c.done.message}; ${c.done.current()
-  ? 'C-c C-c retries the return to your windows' : 'later edits kept; C-c C-k can discard the draft'}` :
-  (c.task ? `C-c C-c saves ${c.task.ref}, C-c C-k leaves it as it was` :
-    `C-c C-c adds the task${c.journal ? ` (copies the selection; ${inheritedPrivacy(c.journal)})` : ''}, C-c C-k drops it`);
 Ed.defineMinorMode({ name: 'brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (brain-task-capture, brain-task-edit): C-c C-c adds the task to brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is brain-capture-enabled.' });
 function capturing(required: true): EdBuffer;
 function capturing(required: false): EdBuffer | undefined;
@@ -1519,84 +1518,12 @@ function capturing(required = true): EdBuffer | undefined {
   if (b && owner && owner === b.capture && Ed.bufferLive(b)) return b;
   if (required) signal('user-error', 'No task is being written (SPC o writes one)');
 }
-/* The front matter of B, a line a field. A line that is no field of a task is an error that names it, so
-   nothing typed is left out of the task without a word. */
-function matter(b: EdBuffer): Matter {
-  const lines = b.text.split('\n'), close = lines[0].trim() === '---' ? lines.findIndex((l, i) => i > 0 && l.trim() === '---') : -1;
-  if (close < 0) signal('user-error', 'The fields of the task are between two lines of ---, the first at the top');
-  const fields: Matter['fields'] = new Map();
-  for (let i = 1; i < close; i++) {
-    if (!lines[i].trim()) continue;
-    const m = /^([a-z_]+):(.*)$/.exec(lines[i]);
-    if (!m || !FIELDS.includes(m[1])) signal('user-error', `Line ${i + 1} is not a field of a task (${FIELDS.join(', ')})`);
-    if (fields.has(m![1])) signal('user-error', `Line ${i + 1}: ${m![1]} is there twice`);
-    fields.set(m![1], { value: m![2].trim(), line: i });
-  }
-  return { lines, close, fields };
-}
-/* Preserve a Brain date written in full; normalize calendar shorthand otherwise. */
-const WHEN = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:\d{2})?)?$/;
-function whenOf(v: string) {
-  if (WHEN.test(v)) return v;
-  const date = L.call('notes--parse-iso', [v]);
-  return typeof date === 'string' ? date : null;
-}
-/* The value VALUE of the field KEY as brain takes it and as the buffer shows it, or an error that starts with
-   WHERE. Tags may be written as a list ([a, b]), as a note's front matter has them. */
-function fieldValue(key: string, value: string, where = ''): string {
-  const no = (what: string) => signal('user-error', `${where}${Notes.journalSource(capturing(true)) ? 'The field' : value} is not ${what}`);
-  if (key === 'state') { const s = value.toLowerCase(); return STATES.includes(s) ? s : no(`a state (${STATES.join(', ')})`); }
-  if (key === 'priority') { const p = value.toUpperCase(); return /^[ABC]$/.test(p) ? p : no('a priority (A, B or C)'); }
-  if (key === 'scheduled' || key === 'due') return whenOf(value) ?? no('a date (2026-10-20, 2026-10-20T10:00, or as fri 10:00, +2d)');
-  if (key === 'tags') return value.replace(/^\[|\]$/g, '').split(/[\s,]+/).filter(x => x).join(' ');
-  return key === 'title' ? oneLine(value) : value;
-}
-/* What B says of its task, as brain-task-add takes it. */
-function taskFields(b: EdBuffer): Record<string, unknown> {
-  const { lines, close, fields } = matter(b), out: Record<string, unknown> = {};
-  for (const [k, f] of fields) {
-    const v = f.value && fieldValue(k, f.value, `Line ${f.line + 1}: `);
-    if (v) out[k] = k === 'tags' ? v.split(' ') : v;
-  }
-  if (!out.title) signal('user-error', 'No title');
-  const body = lines.slice(close + 1).join('\n').trim();
-  return body ? { ...out, body } : out;
-}
-/* What B changed of the task it started as, as brain-task-set takes it: a field whose line is as it was is
-   left out, and one that is empty now is cleared. Tags go as those added and those removed, so a tag brain was
-   given meanwhile stays. */
-function changedFields(b: EdBuffer, task: Edited): Record<string, unknown> {
-  const { lines, close, fields } = matter(b), out: Record<string, unknown> = {};
-  const words = (x: string) => x.toLowerCase().split(' ').filter(w => w);
-  for (const k of FIELDS) {
-    const f = fields.get(k), now = f ? f.value : '';
-    if (now === (task.was[k] || '')) continue;
-    const v = now && fieldValue(k, now, `Line ${f!.line + 1}: `);
-    if (k === 'tags') {
-      const has = words(task.was.tags || ''), wants = words(v), add = wants.filter(w => !has.includes(w)), remove = has.filter(w => !wants.includes(w));
-      if (add.length) out.add_tags = add;
-      if (remove.length) out.remove_tags = remove;
-    } else if ((k === 'title' || k === 'state') && !v) signal('user-error', `No ${k}`);
-    else out[k] = v || null;
-  }
-  const body = lines.slice(close + 1).join('\n').trim();
-  return body === task.body ? out : { ...out, body: body || null };
-}
-/* Write VALUE as the field KEY of the task being written; '' is no value. */
-function setField(key: string, value: string) {
-  const b = capturing(true), { lines, close, fields } = matter(b), f = fields.get(key);
-  const at = (n: number) => lines.slice(0, n).reduce((a, l) => a + l.length + 1, 0);
-  /* A field that has no line gets one where the fields are in their order, and one that is emptied loses it. */
-  const later = FIELDS.slice(FIELDS.indexOf(key) + 1).map(k => fields.get(k)).find(x => x), to = later ? later.line : close;
-  if (f && !value && !LISTED.includes(key)) Ed.replaceText(b, at(f.line), at(f.line + 1), '');
-  else if (f) Ed.replaceText(b, at(f.line), at(f.line) + lines[f.line].length, `${key}: ${value}`);
-  else if (value) Ed.replaceText(b, at(to), at(to), `${key}: ${value}\n`);
-  Ed.message(value ? (Notes.journalSource(b) ? `${key} set` : `${key}: ${value}`) : `No ${key}`);
-  return false;
-}
+/* A draft whose tab was closed, with its frame or alone, passes to the tab that asks for it, with its windows. */
 function requireOwner(c: Capture) {
-  if ((E.frame ?? E.implicit).tab !== c.owner.deref()) signal('user-error', 'The task belongs to another frame or tab');
-  if (c.sending) signal('user-error', c.task ? 'The task is being saved' : 'The task is being added');
+  const tab = (E.frame ?? E.implicit).tab, owner = c.owner.deref();
+  if (!owner || ![E.implicit, ...E.frames].some(f => f.tabs.includes(owner))) { c.owner = new WeakRef(tab); c.win = L.call('%window-configuration-save'); }
+  if (tab !== c.owner.deref()) signal('user-error', 'The task belongs to another frame or tab');
+  if (c.sending) signal('user-error', c.ref ? 'The task is being saved' : 'The task is being added');
   if (c.discarding) signal('user-error', 'Waiting for an answer about dropping the task draft');
 }
 function captureRevision(b: EdBuffer, c: Capture) {
@@ -1617,127 +1544,129 @@ function leaveCapture(b: EdBuffer, c: Capture, current: () => boolean) {
   captureOwners.delete(b);
   b.capture = undefined;
 }
-/* Go back to the task being written, when there is one: one is written at a time. */
-function resumed() {
-  const old = capturing(false);
-  if (!old) return false;
-  const c = captureOwners.get(old)!;
+/* The draft, owned here and selected, with what it was opened as. */
+function ownDraft() {
+  const b = capturing(true), c = captureOwners.get(b)!;
   requireOwner(c);
-  const w = Ed.windowFor(old);
-  if (w) Ed.selectWindow(w); else Ed.popToBuffer(old, true);
-  Ed.message(`A task is being written already: ${captureKeys(c)}`);
-  return true;
+  const { w, active } = brainTarget();
+  if (!active() || w.buffer !== b || cur() !== b) signal('user-error', 'Select the task draft to finish it');
+  return { b, c, w, active, current: captureRevision(b, c) };
 }
-/* Show *Task* in a window below, with VALUES as its fields and TEXT under them, and point on the title: a new
-   task in Insert state. TASK is the one being changed, when it is one brain has. A field that is not LISTED
-   has a line when it has a value. */
-function writeTask(values: Record<string, string>, text: string, task?: Edited, journal?: BrainJournalDraft) {
-  const b = Ed.newFileBuffer(CAPTURE), head = '---\ntitle: ';
-  const c: Capture = { win: L.call('%window-configuration-save'), owner: new WeakRef((E.frame ?? E.implicit).tab),
-    initial: b.ver, sending: false, task, journal };
-  b.rope.reset(`${head}${values.title || ''}\n${FIELDS.slice(1).filter(k => LISTED.includes(k) || values[k]).map(k => `${k}: ${values[k] || ''}`).join('\n')}\n---\n\n${text ? text + '\n' : ''}`);
+const DRAFT = TEXT * 256, HEAD = '---\ntitle: ';
+L.D('%brain-task-fields', 'ROW', 'The task ROW showed, as the agenda shows it now: #(FIELDS BODY), FIELDS an alist of its fields\' texts (internal).', ([x]: SchemeValue[]) => {
+  const t = shownRow(x).task, body = typeof t.body === 'string' ? t.body.trim() : '';
+  const fields: [string, string][] = [['title', oneLine(t.title)], ['tags', t.tags.join(' ')],
+    ...['state', 'priority', 'scheduled', 'due', 'recur', 'waiting_on'].map((k): [string, string] => [k, prop(t, k)])];
+  if (body.length > DRAFT / 2 || fields.some(([, v]) => v.length > TEXT)) signal('user-error', `${refOfTask(t)} is too long to change here`);
+  return [L.listOf(fields.map(([k, v]) => new L.Pair(k, v))), body];
+});
+L.D('%brain-task-draft', 'TEXT POINT ROW DATA', 'Show *Task* in a window below with TEXT, front matter between lines of ---, and point at POINT: a new task, in Insert state, or with ROW a change to the task it showed, against its revision. DATA is kept for %brain-task-draft-state (internal).', ([text, at, x, data]: SchemeValue[]) => {
+  const t = x === false ? undefined : shownRow(x).task, from = E.frame ?? E.implicit;
+  if (capturing(false)) signal('user-error', 'A task is being written already');
+  const s = typeof text === 'string' && text.length <= DRAFT && /^---\n[^]*\n---(\n|$)/.test(text) ? text : `${HEAD}\nstate: todo\n---\n\n`;
+  const b = Ed.newFileBuffer(CAPTURE), journal = t ? undefined : Notes.journalSource(cur());
+  const c: Capture = { win: L.call('%window-configuration-save'), owner: new WeakRef(from.tab), initial: b.ver, sending: false, data,
+    id: t ? t.id : null, revision: t ? t.revision : 0, ref: t && refOfTask(t), journal };
+  b.rope.reset(s);
   b.capture = c; captureOwners.set(b, c); captureBuffer = new WeakRef(b);
   if (journal) Ed.isolateYanks(b);
   Ed.registerBuffer(b);
   Ed.switchMajorMode(b, 'markdown-mode');
   Ed.makeLocal(b, 'brain-capture-enabled'); b.locals!.set('brain-capture-enabled', true);
   Ed.popToBuffer(b, true);
-  b.pt = head.length;
-  if (E.evil && !task && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
+  b.pt = typeof at === 'number' && Number.isInteger(at) && at >= 1 && at <= s.length + 1 ? at - 1 : Math.min(HEAD.length, s.length);
+  if (E.evil && !t && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
-  Ed.message(captureKeys(c));
   return false;
+});
+L.D('%brain-task-draft-state', '', 'The task draft, or #f: #(BUFFER REF PRIVACY DATA DONE CURRENT). REF names the task being changed, #f for a new one; PRIVACY what a copy from a journal inherits, or #f; DONE the outcome of its save when the return to the windows is still to come, CURRENT whether the draft is as it was saved (internal).', () => {
+  const b = capturing(false), c = b && captureOwners.get(b);
+  return b && c ? [b, c.ref ?? false, c.journal ? inheritedPrivacy(c.journal) : false, c.data, c.done?.outcome ?? false, !!c.done?.current()] : false;
+});
+L.D('%brain-task-draft-resume', '', 'Select the task draft owned here and answer #t; #f when there is none (internal).', () => {
+  const b = capturing(false);
+  if (!b) return false;
+  requireOwner(captureOwners.get(b)!);
+  const w = Ed.windowFor(b);
+  if (w) Ed.selectWindow(w); else Ed.popToBuffer(b, true);
+  return true;
+});
+L.D('%brain-task-draft-leave', '', 'Leave the selected task draft for the windows it was written from, when it is as it was opened; #t when it was left (internal).', () => {
+  const { b, c, current } = ownDraft();
+  if (b.ver !== c.initial || b.modified) return false;
+  leaveCapture(b, c, current);
+  return true;
+});
+/* Whether the task N holds the change LOST: each field as it was sent, tags added there and removed gone. A task
+   that repeats and was closed moves on to its next date, which reads as a conflict. */
+function taskHas(n: Record<string, unknown>, lost: Record<string, unknown>) {
+  const t = tasksOf([n])[0], is = (x: unknown, v: unknown) => (x ?? null) === v;
+  return !!t && Object.entries(lost).every(([k, v]) => k === 'add_tags' ? (v as string[]).every(x => t.tags.includes(x))
+    : k === 'remove_tags' ? !(v as string[]).some(x => t.tags.includes(x))
+      : k === 'title' ? t.title === v : k === 'body' ? is(t.body, v) : k === 'tags' ? false : is(t.props[k], v));
 }
-CMD('brain-task-capture', '', '', 'Draft a Brain task from the Visual selection and a link to the identified note at point. It starts with brain-task-tags; copies from a journal always retain its hiding tags, even if the draft tags are edited. C-c C-c adds; C-c C-k drops.', () => {
-  /* Before a task is written that cannot be added. */
-  requireBrain();
-  if (resumed()) return false;
-  const from = cur(), j = Notes.journalSource(from), tags = namedTags(), text = about(from);
-  if (EC.stateOf(from) === 'visual') EC.setState(from, 'normal');
-  return writeTask({ state: 'todo', tags: (j ? [...new Set([...tags, ...copyTags(j)])] : tags).join(' ') }, text, undefined, j);
+/* A copy from a journal as a reply: refused when the destination's clearance could not be checked, and the
+   outcome unknown whenever it failed after that. */
+const journalCopy = (j: BrainJournalDraft, f: Record<string, unknown>): Promise<BrainReply> => copyFromJournal(j, 'task', f).then(value => ({ value }), e => {
+  const report = Ed.errorText(e), refused = /nothing was created\.$/.test(report);
+  return { error: { condition: refused ? 'brain-refused' : 'brain-unavailable', report, unknownOutcome: !refused } };
 });
-CMD('brain-task-edit', '', '&optional TASK', 'Change the task at point in a buffer of its own, as brain-task-capture writes a new one: its title, its state and the other fields it has in the front matter, and its text below. C-c C-c saves what was changed there, against the revision the agenda shows, and C-c C-k leaves the task as it was (RET).', ([id]: SchemeValue[]) => {
-  const t = shownRow(L.absent(id) ? false : id).task;
-  if (resumed()) return false;
-  const was: Record<string, string> = { title: oneLine(t.title), tags: t.tags.join(' ') };
-  for (const k of FIELDS) if (!(k in was)) was[k] = prop(t, k);
-  const body = typeof t.body === 'string' ? t.body.trim() : '';
-  return writeTask(was, body, { id: t.id, revision: t.revision, ref: refOfTask(t), was, body });
-});
-CMD('brain-capture-finalize', '', '', 'Add the task being written to brain, or save what was changed of the one being changed, and leave its buffer. A field brain cannot take is said with its line, and what brain refuses in its words: the buffer stays as it is (C-c C-c).', async () => {
-  const b = capturing(true), c = captureOwners.get(b)!, task = c.task;
-  requireOwner(c);
-  const { w, active } = brainTarget();
-  if (!active() || w.buffer !== b || cur() !== b) signal('user-error', 'Select the task draft to finish it');
+/* A lost answer to a change: a read asked before it does not show it either, so none is installed over the stale agenda. */
+const lostChange = () => { if (agendaData()) Object.assign(agendaData()!, { stale: true, asked: ++fills }); };
+Ed.blockingEditorPrimitive('%brain-task-draft-save', 'FIELDS', 'Save the selected task draft with FIELDS, an alist: add it, or send the change against the revision it was opened at, then return to the windows it was written from and read the agenda again. A save whose answer was lost is checked, never sent again; a new task is added again only after a fresh yes to brain-task-create-again-question. Once saved, FIELDS is ignored and only the return is tried again. #(KIND TASK REPORT STAY REFRESH), as brain-task-draft-outcome takes it (internal).', async ([f]) => {
+  const { b, c, active, current } = ownDraft(), j = c.journal;
   if (!c.done) {
-    const current = captureRevision(b, c);
     if (!current()) signal('user-error', 'The task draft no longer belongs to Brain');
-    const fields = task ? changedFields(b, task) : taskFields(b);
-    if (task && !Object.keys(fields).length) {
-      if (b.ver === c.initial && !b.modified) leaveCapture(b, c, current);
-      Ed.message(`${task.ref}: nothing changed`);
-      return false;
-    }
-    c.sending = b.saving = true;
+    const fields = changeFields(f, c.id === null);
+    if (c.id !== null && changing.has(c.id)) signal('user-error', `${c.ref} is being changed`);
+    if (c.id !== null) changing.add(c.id);
     try {
-      let message: string;
-      if (task) {
-        const v = replyValue(await request('brain-task-set', [task.id, { ...fields, base_revision: task.revision }], undefined, active));
-        message = `${refOfTask(taskOf(v))}: saved${replacedText(v)}`;
-      } else message = await addTask(fields, c.journal, active);
-      c.done = { message, current };
-      if (!active() || cur() !== b) return false;
-    } catch (e) { if (active()) throw e; return false; }
-    finally { c.sending = b.saving = false; }
+      let outcome: SchemeValue[];
+      c.sending = b.saving = true;
+      try {
+        let again = false;
+        if (c.id === null && c.unconfirmed !== undefined) {
+          const q = L.call('brain-task-create-again-question', []);
+          again = await Ed.yesOrNo(typeof q === 'string' && q.trim() && q.length <= TEXT ? q : 'Brain did not confirm adding this task; adding it again may make a duplicate. Add it?',
+            () => { if (!active() || !current()) signal('user-error', 'The task draft or its window changed; draft kept'); }, true);
+        }
+        outcome = await saveHeld(c, {
+          noun: 'task', mine: n => n.kind === 'task', has: taskHas, now: n => taskData(taskOf(n)),
+          send: x => (j ? journalCopy(j, x) : c.id === null ? reply('brain-task-add', x) : reply('brain-task-set', c.id, { ...x, base_revision: c.revision })),
+          receipt: v => (j ? typeof v === 'string' : tasksOf([v]).length > 0),
+          saved: (_, v, kind) => [intern(kind), j ? j.date : taskData(taskOf(v)), j ? '' : replacedText(v)],
+        }, fields, again);
+      } finally { c.sending = b.saving = false; }
+      const kind = (outcome[0] as SchemeSym).name;
+      if (kind === 'unknown' && c.id !== null) lostChange();
+      if (kind !== 'saved' && kind !== 'confirmed') return [...outcome, false, false];
+      c.done = { outcome, current };
+      return !active() || cur() !== b ? [...outcome, '', false] : await leave(b, c, current);
+    } finally { if (c.id !== null) changing.delete(c.id); }
   }
-  const { message, current } = c.done;
-  if (!current()) { Ed.message(captureKeys(c)); return false; }
-  try { leaveCapture(b, c, current); }
-  catch (e) {
-    Ed.message(`${message}; could not return to your windows${c.journal ? '' : ': ' + Ed.errorText(e)}. C-c C-c retries only the return.`);
-    return false;
-  }
-  Ed.message(await refreshed(message, !!c.journal));
-  return false;
+  if (!c.done.current()) return [...c.done.outcome, true, false];
+  return leave(b, c, c.done.current);
 });
-CMD('brain-capture-kill', '', '', 'Ask before dropping the task draft and returning to the original windows (C-c C-k).', async () => {
-  const b = capturing(true), c = captureOwners.get(b)!, task = c.task;
+/* Return from the saved draft to its windows, and read the agenda again. */
+async function leave(b: EdBuffer, c: Capture, current: () => boolean): Promise<SchemeValue[]> {
+  try { leaveCapture(b, c, current); }
+  catch (e) { return [...c.done!.outcome, c.journal ? '' : Ed.errorText(e), false]; }
+  return [...c.done!.outcome, false, await refreshed(!!c.journal)];
+}
+Ed.blockingEditorPrimitive('%brain-task-draft-discard', 'QUESTION', 'Ask QUESTION with fresh input, and on yes drop the task draft and return to the windows it was written from; #t when it was dropped (internal).', async ([q]) => {
+  const b = capturing(true), c = captureOwners.get(b)!;
   requireOwner(c);
   const { w, active } = brainTarget(), current = captureRevision(b, c);
-  const check = () => {
-    if (!active() || w.buffer !== b || !current()) signal('user-error', 'The task draft or its window changed; draft kept');
-  };
+  const check = () => { if (!active() || w.buffer !== b || !current()) signal('user-error', 'The task draft or its window changed; draft kept'); };
   check();
-  if (c.done?.current()) return L.call('brain-capture-finalize');
   c.discarding = true;
   try {
-    if (!await Ed.yesOrNo('Discard this task draft?', check, true)) return false;
+    if (!await Ed.yesOrNo(typeof q === 'string' && q.trim() && q.length <= TEXT ? q : 'Discard this task draft?', check, true)) return false;
     check();
     leaveCapture(b, c, current);
   } finally { c.discarding = false; }
-  Ed.message(c.done ? c.done.message : task ? `${task.ref} is as it was` : 'The task is dropped');
-  return false;
+  return true;
 });
-CMD('brain-capture-state', async () => { capturing(true); return [await readState()]; },
-  'STATE', 'Set the state of the task being written: todo, next, waiting, hold, someday, done or cancelled (C-c C-t).',
-  ([st]: SchemeValue[]) => setField('state', fieldValue('state', given(st, 'state'))));
-CMD('brain-capture-priority', async () => { capturing(true); return [await readPriority()]; },
-  'PRIORITY', 'Set the priority of the task being written: "A", "B" or "C", or #f for none (C-c ,).',
-  ([pr]: SchemeValue[]) => setField('priority', pr === false ? '' : fieldValue('priority', given(pr, 'priority'))));
-for (const [name, field, key, prompt] of [['brain-capture-schedule', 'scheduled', 'C-c C-s', 'Schedule on'], ['brain-capture-due', 'due', 'C-c C-d', 'Due on']]) {
-  CMD(name, async () => { capturing(true); return [await readWhen(`${prompt} (default today): `)]; },
-    'WHEN', `Set when the task being written is ${field}: WHEN is a day (2026-10-20) or a day and a time (2026-10-20T10:00), read in the minibuffer, today by default. With WHEN #f it has none, as when its line is emptied by hand (${key}).`,
-    ([w]: SchemeValue[]) => setField(field, w === false ? '' : fieldValue(field, given(w, 'date'))));
-}
-CMD('brain-capture-tags', async () => {
-  const b = capturing(true), j = Notes.journalSource(b);
-  return [await Ed.readMini(j ? `Tags (task ${inheritedPrivacy(j)}): ` : 'Tags: ', matter(b).fields.get('tags')?.value ?? '', null, j ? { history: [] } : undefined)];
-},
-  'TAGS', 'Set the tags of the task being written: TAGS is words with spaces between, "" for none (C-c C-q).',
-  ([tags]: SchemeValue[]) => setField('tags', fieldValue('tags', typeof tags === 'string' ? tags : '')));
-for (const n of ['brain-agenda-quit', 'brain-agenda-open', 'brain-task-add',
-  'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
-L.put(intern('brain-task-add'), 'input-at-origin', intern('snapshot'));
 
 globalThis.EdBrainPicker = {
   async search(query = '') {

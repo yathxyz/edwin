@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The task draft (`*Task*`: `SPC o`, `a` and `RET` in the agenda), `brain-task-add`, and the agenda's `o`
+  and `q` are now Scheme (`scm/brain-agenda.scm`), with the same keys, prompts and messages. A draft whose save
+  answer was lost is no longer sent again: the next `C-c C-c` asks Brain whether it has the change (and says it
+  was saved, or that the draft is kept on a conflict), and a new task is added again only after a fresh yes to
+  a duplicate warning. Such a draft can still be dropped with `C-c C-k`, `kill-buffer`, `:q!` or `ZQ`, and a
+  draft whose frame was closed passes to the frame that asks for it.
 - Agent transcript folds, `] ]`/`[ [`, the tool-location picker (RET) and
   the diff report (`d`) are now Scheme (`scm/agent-transcript.scm`), with
   the same keys, messages and host-page calls. A fold or move made while

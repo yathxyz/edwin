@@ -307,7 +307,7 @@ const brain = http.createServer((req, res) => {
       return send(200, { actor: 'task writer', hiding: taskHiding });
     if (u.pathname === '/v1/journal' || u.pathname === '/v1/whoami') return journalRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method === 'GET' && u.pathname === '/v1/tasks') onTaskPage?.(Number(u.searchParams.get('offset')));
-    if (req.method === 'PATCH' && taskWrite) {
+    if ((req.method === 'PATCH' || req.method === 'POST' && u.pathname === '/v1/tasks') && taskWrite) {
       const how = taskWrite; taskWrite = undefined;
       if (how === 409) { written.push({ method: 'PATCH', path: u.pathname, auth: req.headers.authorization, session: req.headers['x-brain-session'], body: JSON.parse(sent) }); return send(409, { error: 'revision conflict' }); }
       return tasksRoute(req.method, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), () => { res.socket?.destroy(); });
@@ -2682,6 +2682,122 @@ test('a task edit refused as a conflict keeps its draft, its edits and the revis
   await keys('q');
 });
 
+/* Do WHAT and wait for a message that matches SAID. */
+async function sayingLike(said: RegExp, what: () => Promise<unknown>) { const from = messages().length; await what(); await until(() => messages().slice(from).split('\n').some(m => said.test(m)), `a message like ${said}; said: ${messages().slice(from)}`); }
+test('saving the task draft does not send again after a lost answer: the next save asks Brain whether it has it', async () => {
+  await showTasks('a');
+  const b = await edit(1), n = written.length;
+  b.text = b.text.replace('Pay the invoice', 'Pay the invoice today');
+  taskWrite = 'lost';
+  await sayingLike(/; C-c C-c checks whether Brain has it$/, () => keys('C-c C-c'));
+  assert.equal(written.length, n + 1); assert.equal(cur(), b, 'the draft is kept'); assert.equal(agenda().agenda.stale, true);
+  await saying('task:1: saved; Brain had the earlier save', () => keys('C-c C-c'));
+  assert.equal(written.length, n + 1, 'nothing is sent again'); assert.equal(taskN(1).title, 'Pay the invoice today');
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null); assert.equal(cur(), agenda()); assert.equal(agenda().agenda.stale, false);
+  await keys('q');
+});
+
+test('capture handoff preserves its draft on conflict: a lost change Brain does not hold as sent keeps the draft and its base', async () => {
+  await showTasks('a');
+  const b = await edit(1), n = written.length;
+  b.text = b.text.replace('Pay the invoice', 'Pay the invoice today');
+  taskWrite = 'lost';
+  await sayingLike(/checks whether Brain has it$/, () => keys('C-c C-c'));
+  change(taskN(1), { title: 'Pay the invoice soon' });
+  await saying('Brain task changed since it was opened. The draft is kept; Brain has task:1 as Pay the invoice soon, todo', () => keys('C-c C-c'));
+  assert.equal(cur(), b); assert.ok(b.text.includes('Pay the invoice today'), 'and its edits'); assert.equal(written.length, n + 1);
+  await saying('task:1: saved; replaced what had changed since: title was Pay the invoice soon', () => keys('C-c C-c'));
+  assert.deepEqual(lastWrite().body, { title: 'Pay the invoice today', base_revision: 3 }, 'the base it was opened at');
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  await keys('q');
+});
+
+/* A new task whose add Brain took but whose answer was lost. */
+async function lostAdd(title: string) {
+  resetTasks(); await visit('host.md');
+  const b = await capture(); await type(title); await keys('ESC');
+  const n = written.length;
+  taskWrite = 'lost';
+  await sayingLike(/; C-c C-c asks before adding it again$/, () => keys('C-c C-c'));
+  assert.equal(written.length, n + 1); assert.equal(cur(), b);
+  return b;
+}
+test('a new task whose add answer was lost is added again only after a fresh yes', async t => {
+  const b = await lostAdd('Added once'), n = written.length;
+  await keys('C-c C-c'); assert.match(E.prompt ?? '', /adding it again may make a duplicate\. Add it\?/);
+  const said = messages().length;
+  L.evalText('(unread-editor-key! "y" #t)'); await Ed.whenIdle();
+  assert.match(messages().slice(said), /Confirmation requires fresh input/);
+  await saying('Brain did not confirm creating this task; C-c C-c asks before adding it again', async () => { await keys('C-c C-c'); await physical('n'); });
+  assert.equal(written.length, n, 'a key Scheme injects is no answer, nor is no'); assert.equal(cur(), b);
+  // A question Scheme does not give is the host's.
+  const question = L.get('brain-task-create-again-question');
+  t.after(() => L.set('brain-task-create-again-question', question));
+  L.evalText('(define (brain-task-create-again-question) #f)');
+  await keys('C-c C-c'); assert.match(E.prompt ?? '', /adding it again may make a duplicate\. Add it\?/);
+  await physical('y');
+  await until(() => Ed.getBuffer(TASK_BUFFER) === null, 'the task added again');
+  assert.equal(written.length, n + 1); assert.equal(TASKS.filter(x => x.title === 'Added once').length, 2);
+});
+
+test('a task draft whose add is unconfirmed can still be dropped: C-c C-k, kill-buffer, :q! and ZQ', async () => {
+  let b = await lostAdd('Dropped by C-c C-k');
+  await saying('The task is dropped', () => discardCapture());
+  assert.equal(Ed.bufferLive(b), false);
+  b = await lostAdd('Dropped by kill');
+  await physical('<cmd:kill-current-buffer>');
+  assert.match(E.prompt ?? '', /\*Task\*/);
+  await physical('n'); assert.ok(Ed.bufferLive(b));
+  await physical('<cmd:kill-current-buffer>'); await physical('y');
+  assert.equal(Ed.bufferLive(b), false);
+  for (const discard of [[':', 'q', '!', 'RET'], ['Z', 'Q']]) {
+    const d = await lostAdd(`Dropped by ${discard.join('')}`);
+    L.call('delete-other-windows', []);
+    await physical(...discard);
+    assert.equal(Ed.bufferLive(d), false, discard.join(' '));
+  }
+  await capture(); await saying('The task is dropped', () => discardCapture());
+});
+
+test('a task draft whose frame was closed passes to the frame that asks for it', async t => {
+  resetTasks(); const host = await visit('host.md');
+  const card = Ed.makeFrame(null, { buffer: host, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { if (E.frames.includes(card)) card.destroy(); });
+  Ed.selectFrame(card);
+  Ed.feedKey('<cmd:brain-task-capture>', true, card); await until(() => cur().name === TASK_BUFFER, `the buffer of the task; said: ${messages().slice(-200)}`);
+  const b = cur();
+  card.destroy();
+  await saying('A task is being written already: C-c C-c adds the task, C-c C-k drops it', () => keys('SPC o'));
+  assert.equal(cur(), b);
+  await saying('The task is dropped', () => discardCapture());
+  assert.equal(Ed.bufferLive(b), false);
+});
+
+test('Scheme redefining how a task draft save is said cannot save what the host refused; what Scheme gives is bounded', async t => {
+  resetTasks(); await visit('host.md');
+  const presenter = L.get('brain-task-draft-outcome');
+  t.after(() => L.set('brain-task-draft-outcome', presenter));
+  L.evalText('(define (brain-task-draft-outcome ref outcome) (message "saved anyway"))');
+  const b = await capture(); await keys('ESC');
+  b.text = '---\ntitle: Private\nstate: todo\ntags: own\n---\n';
+  const n = written.length;
+  await saying('saved anyway', () => keys('C-c C-c'));
+  assert.equal(written.length, n + 1); assert.equal(cur(), b, 'the draft stays');
+  L.set('brain-task-draft-outcome', presenter);
+  await saying('brain: outside your clearance: own', () => keys('C-c C-c'));
+  assert.equal(written.length, n + 2, 'a refused add is sent again, as it was not made');
+  const save = (fields: unknown) => command('%brain-task-draft-save', [fields]);
+  for (const fields of [L.listOf([L.cons('title', '')]), L.listOf([L.cons('title', 'x'.repeat(1025))]), L.listOf([L.cons('title', 'x'), L.cons('body', 'x'.repeat(128 * 1024 + 1))]),
+    L.listOf([L.cons('title', 'x'), L.cons('tags', L.listOf(Array.from({ length: 65 }, (_, k) => `t${k}`)))]), L.listOf([L.cons('title', 'x'), L.cons('colour', 'red')]), L.listOf([L.cons('title', 'x'), L.cons('state', false)])])
+    await assert.rejects(Promise.resolve(save(fields)), /fields of a new task/);
+  assert.equal(written.length, n + 2);
+  await saying('The task is dropped', () => discardCapture());
+  // A draft opened with text that is not one starts blank.
+  await command('%brain-task-draft', ['no front matter', 0, false, false]);
+  assert.equal(cur().text, '---\ntitle: \nstate: todo\n---\n\n'); assert.equal(cur().pt, '---\ntitle: '.length);
+  await saying('The task is dropped', () => discardCapture());
+});
+
 test('Scheme redefining how a change is shown cannot make a refused or lost change succeed, nor change a task not shown', async () => {
   await showTasks('a');
   const presenter = L.get('brain-task-change-outcome');
@@ -2804,7 +2920,7 @@ test('journal related task prompt names the copy and inherited hiding tags; quit
 });
 test('journal related direct task submit includes every required tag, but not ordinary journal labels', async t => {
   await selectionJournal(t, '2027-01-02');
-  await L.call('brain-task-add', ['Separate title', journalSentence]);
+  await command('brain-task-add', ['Separate title', journalSentence]);
   assert.deepEqual(lastWrite().body.body, journalSentence);
   assert.deepEqual(tagList(lastWrite().body.tags), ['diary', 'prv', 'work']);
 });
@@ -2814,7 +2930,7 @@ test('journal related capture cannot publish private text by editing away the ta
   const b = await capture();
   const instruction = E.echo, initial = b.text;
   b.text = b.text.replace(/^title:.*$/m, 'title: Separate title').replace(/^tags:.*$/m, 'tags: edited');
-  assert.equal(asked.length, start); await L.call('brain-capture-finalize');
+  assert.equal(asked.length, start); await command('brain-capture-finalize', []);
   assert.ok(lastWrite().body.body?.toString().includes(journalSentence));
   assert.deepEqual(tagList(lastWrite().body.tags), ['diary', 'edited', 'prv']);
   assert.match(initial, /^tags:.*diary/m); assert.match(instruction, /diary/); assert.match(instruction, /prv/);
@@ -2848,7 +2964,7 @@ test('journal related creation verifies current hiding clearance before sending 
   await selectionJournal(t, '2027-01-07');
   const before = written.length, old = taskHiding.diary;
   delete taskHiding.diary; // The source's notes token is still cleared.
-  try { await assert.rejects(L.call('brain-task-add', [journalSentence, journalSentence]), /journal/i); }
+  try { await assert.rejects(command('brain-task-add', [journalSentence, journalSentence]), /journal/i); }
   finally { taskHiding.diary = old; }
   assert.equal(written.length, before);
 });
@@ -2893,7 +3009,7 @@ test('journal related creation from a read-only open entry keeps the original pr
   entry('2027-01-11', 'UTC', '2027-01-11T12:00Z', journalSentence, ['journal']);
   const b = await gotoDate('2027-01-11'); assert.equal(b.readOnly, true);
   L.set('journal-hiding-tag', false);
-  await L.call('brain-task-add', ['Separate title', journalSentence]);
+  await command('brain-task-add', ['Separate title', journalSentence]);
   assert.ok(tagList(lastWrite().body.tags).includes('diary'));
 });
 
@@ -2939,7 +3055,7 @@ test('journal related HTTP-only task stays on the native journal connection for 
       return { value: { ...fields, kind: 'task', id: dest, revision: 1 } };
     };
   };
-  await l.call('dailies-goto-date', [date]); await l.call('brain-task-add', ['Separate title', journalSentence]);
+  await l.call('dailies-goto-date', [date]); await ed.callWithEditorIO(l.intern('brain-task-add'), ['Separate title', journalSentence]);
   assert.equal(writers, 1); assert.equal(checked, 1); assert.equal(fields.body, journalSentence);
   assert.deepEqual(tagList(fields.tags), ['prv']);
 });
@@ -2994,7 +3110,7 @@ test('SPC o writes a task in a buffer of its own: Markdown with its fields in th
   await saying('The task is dropped', () => discardCapture());
   assert.equal(written.length, w); assert.equal(Ed.getBuffer(TASK_BUFFER), null);
   assert.equal(cur(), host); assert.equal(Ed.windowList().length, 1);
-  await saying('No task is being written', () => L.call('brain-capture-finalize', []).catch((e: Error) => Ed.message(e.message)));
+  await saying('No task is being written', () => command('brain-capture-finalize', []).catch((e: Error) => Ed.message(e.message)));
 });
 
 test('a late edit of a task capture is kept while the earlier revision is acknowledged', async t => {
@@ -3006,7 +3122,7 @@ test('a late edit of a task capture is kept while the earlier revision is acknow
     if (opts.cmd === 'brain-task-add') { dispatched.resolve(); await release.promise; }
     return reply;
   });
-  const saving = L.call('brain-capture-finalize', []);
+  const saving = command('brain-capture-finalize', []);
   try {
     await Promise.race([dispatched.promise, saving]);
     Ed.insertText(b, ' plus more');
@@ -3080,8 +3196,8 @@ test('fields typed by hand are read as the keys write them; a line brain cannot 
   assert.equal(cur(), b); assert.equal(b.text, '---\ntitle: Private\ntags: own\n---\n');
   b.text = '---\ntitle:   Typed by hand  \nstate: WAITING\npriority:b\nscheduled: +2d\ndue: 2026-11-20T17:00\ntags: [x, y]\nrecur: +1w\nwaiting_on: the bank\n---\n\n\nFirst line.\n\n- [ ] a box\n\n';
   // A second C-c C-c while brain is asked adds nothing.
-  const from = messages().length, first = L.call('brain-capture-finalize', []);
-  await assert.rejects(Promise.resolve(L.call('brain-capture-finalize', [])), /^Error: The task is being added$/);
+  const from = messages().length, first = command('brain-capture-finalize', []);
+  await assert.rejects(Promise.resolve(command('brain-capture-finalize', [])), /^Error: The task is being added$/);
   await first;
   assert.ok(messages().slice(from).includes('task:20261110-080008 added :x:y:, scheduled 2026-11-12, due 2026-11-20 17:00'));
   assert.equal(TASKS.length, 8); assert.equal(written.length, 2);
@@ -3135,8 +3251,8 @@ test('RET in the agenda changes the task at point in such a buffer: it starts as
   assert.equal(cur(), b);
   b.text = now.replace('Ask about the boiler.\n', '').replace('title: Call the plumber', 'title:   Ring the plumber ');
   // A second C-c C-c while brain is asked saves nothing more.
-  const from = messages().length, n = written.length, first = L.call('brain-capture-finalize', []);
-  await assert.rejects(Promise.resolve(L.call('brain-capture-finalize', [])), /^Error: The task is being saved$/);
+  const from = messages().length, n = written.length, first = command('brain-capture-finalize', []);
+  await assert.rejects(Promise.resolve(command('brain-capture-finalize', [])), /^Error: The task is being saved$/);
   await first;
   assert.ok(messages().slice(from).includes('task:20261105-151207: saved'));
   assert.equal(written.length, n + 1); assert.deepEqual(lastWrite().body, { title: 'Ring the plumber', body: null, base_revision: 3 });
@@ -3162,14 +3278,14 @@ test('RET in the agenda changes the task at point in such a buffer: it starts as
 test('brain-task-add adds a task from Scheme with the tags of brain-task-tags, and M-x reads its title', async () => {
   resetTasks();
   await visit('host.md');
-  await saying('task:20261110-080008 added', () => L.call('brain-task-add', ['From Scheme', 'Its body']));
+  await saying('task:20261110-080008 added', () => command('brain-task-add', ['From Scheme', 'Its body']));
   assert.deepEqual(lastWrite().body, { title: 'From Scheme', body: 'Its body' });
   await keys('M-x'); await type('brain-task-add\n'); await until(() => E.mini && E.mini.prompt === 'Task: ', 'the title prompt');
   L.set('brain-task-tags', 'prv');
   try { await saying('task:20261110-080009 added :prv:', () => type('Read in the minibuffer\n')); } finally { L.set('brain-task-tags', ''); }
   assert.deepEqual(lastWrite().body, { title: 'Read in the minibuffer', tags: ['prv'] });
   L.set('brain-task-tags', 'own');
-  try { await assert.rejects(L.call('brain-task-add', ['Private']), /^Error: brain: outside your clearance: own$/); } finally { L.set('brain-task-tags', ''); }
+  try { await assert.rejects(command('brain-task-add', ['Private']), /^Error: brain: outside your clearance: own$/); } finally { L.set('brain-task-tags', ''); }
   assert.equal(TASKS.length, 9);
 });
 
@@ -3186,7 +3302,7 @@ test('a in the agenda writes a task, and an agenda that is shown follows a task 
   const shown = Ed.windowFor(agenda()), other = Ed.windowList().find((w: EdwinCore) => w.buffer !== agenda());
   Ed.selectWindow(other);
   assert.equal(cur().id, 'host.md');
-  await saying('task:20261110-080009 added', () => L.call('brain-task-add', ['Post the letter']));
+  await saying('task:20261110-080009 added', () => command('brain-task-add', ['Post the letter']));
   assert.ok(body().includes('  task:20261110-080009 TODO Post the letter'));
   assert.equal(body()[Ed.lineNoB(agenda(), shown.pt) - 1], '  task:6    SOMEDAY Learn the cello', 'the agenda’s window is not the selected one, and its point is on its task still');
   await saying('task:6: next', () => command('brain-task-state', ['next', taskN(6).id]));
@@ -3195,7 +3311,7 @@ test('a in the agenda writes a task, and an agenda that is shown follows a task 
   // An agenda in no window is left as it is.
   Ed.selectWindow(Ed.windowFor(agenda())); await keys('q');
   const text = agenda().text;
-  await saying('task:20261110-080010 added', () => L.call('brain-task-add', ['Unseen']));
+  await saying('task:20261110-080010 added', () => command('brain-task-add', ['Unseen']));
   assert.equal(agenda().text, text);
 });
 
