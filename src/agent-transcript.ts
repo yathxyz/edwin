@@ -12,7 +12,7 @@ interface Span extends Wire {
   hasBlocks?: boolean; locations?: Wire[]; diffs?: Wire[];
 }
 interface Meta extends Wire { sid: string; epoch: number; head: number; spans: Span[] }
-interface Presentation { meta: Meta; ver: number; choices: Map<string, boolean> }
+interface Presentation { meta: Meta; ver: number; serial: number; choices: Map<string, boolean> }
 const presentations = new WeakMap<EdBuffer, Presentation>();
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const isMeta = (x: unknown): x is Meta => object(x) && typeof x.sid === 'string' && typeof x.epoch === 'number' && Array.isArray(x.spans);
@@ -42,7 +42,7 @@ function folds(b: EdBuffer, p: Presentation) {
 }
 function install(b: EdBuffer, m: Meta, ver: number) {
   if (typeof b.sver === 'number' && ver !== b.sver) return;
-  const old = presentations.get(b), p: Presentation = { meta: m, ver, choices: old?.meta.epoch === m.epoch ? old.choices : new Map() };
+  const old = presentations.get(b), p: Presentation = { meta: m, ver, serial: (old?.serial ?? 0) + 1, choices: old?.meta.epoch === m.epoch ? old.choices : new Map() };
   presentations.set(b, p);
   b.readOnly = true; if (b.evilState === undefined) b.evilState = 'motion';
   folds(b, p);
@@ -58,75 +58,88 @@ H.bufferMeta = (b, locals, ver) => {
   if (isMeta(locals.agentSession)) install(b, locals.agentSession, ver);
 };
 
-function target(value?: SchemeValue): EdBuffer {
-  if (value === undefined) return E.current;
-  const b = E.buffers.find(b => b.id === value);
-  return b || signal('user-error', 'Open the transcript buffer before calling its presentation commands') as never;
+/* ---------- views and span pages for scm/agent-transcript.scm ----------
+   A view names what a frame displays: the buffer, sid and epoch. It holds nothing the host must end. Scheme gets
+   pages of at most 64 span records tagged with the publication serial, labels of at most 256 units with controls
+   blanked, and one-based positions. Fold choices stay here, keyed by span id, so a live publication reapplies them. */
+interface View { frame: object; buffer: EdBuffer; sid: string; epoch: number; __print(): string }
+const views = new WeakSet<object>(), PAGE = 64;
+const label = (x: unknown) => oneLine(x).slice(0, 256);
+const one = (n: unknown) => (typeof n === 'number' ? n + 1 : false);
+const foldable = (s: Span) => typeof s.foldStart === 'number' && typeof s.foldEnd === 'number';
+const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
+const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
+function viewOf(x: SchemeValue): { v: View; p: Presentation } {
+  if (!views.has(x as object)) return signal('wrong-type-argument', 'Expected an agent transcript view', x) as never;
+  const v = x as unknown as View;
+  if (!frameLive(v.frame)) return signal('user-error', 'The frame of this transcript view has closed') as never;
+  if (!E.buffers.includes(v.buffer)) return signal('user-error', 'The buffer of this transcript view was killed') as never;
+  const m = needMeta(v.buffer);
+  if (m.sid !== v.sid || m.epoch !== v.epoch) return signal('user-error', 'The session in this transcript view was replaced; open it again') as never;
+  return { v, p: presentation(v.buffer) };
 }
-function position(b: EdBuffer, value?: SchemeValue): number {
-  const pos = value === undefined ? b.pt : value;
-  if (typeof pos !== 'number' || !Number.isInteger(pos) || pos < 0 || pos > b.rope.length) return signal('user-error', 'Transcript position must be a zero-based buffer offset') as never;
-  return pos;
-}
-function result(b: EdBuffer) { return { bufferId: b.id, point: b.pt, folds: (b.folds || []).map(f => ({ s: f.s, e: f.e })) }; }
-function toggleFold(b: EdBuffer, pos = b.pt) {
-  const p = presentation(b), s = spanAt(b, position(b, pos));
-  if (!s || s.foldStart === undefined || s.foldEnd === undefined) return signal('user-error', 'No foldable transcript block here');
-  const closed = !(p.choices.get(s.id) ?? s.folded === true);
-  p.choices.set(s.id, closed); folds(b, p);
-  if (closed && b.pt > s.foldStart && b.pt <= s.foldEnd) b.pt = s.start;
-  Ed.scheduleRender(); return result(b);
-}
-CMD('agent-session-toggle-fold', '', '&optional BUFFER POSITION', 'Toggle the structural transcript block at point or POSITION in BUFFER (TAB).', ([id, pos]: SchemeValue[]) => {
-  const b = target(id); return toggleFold(b, position(b, pos));
+const toolAt = (b: EdBuffer) => { const s = spanAt(b); return s?.kind === 'tool' ? s : null; };
+const locationsOf = (s: Span | null) => (Array.isArray(s?.locations) ? s.locations.filter(l => object(l) && typeof l.path === 'string') : []).slice(0, PAGE);
+L.D('agent-view', '[BUFFER]', 'The transcript BUFFER shows as #(VIEW SID EPOCH HEAD SERIAL), or #f. VIEW is bound to this frame, BUFFER and the displayed incarnation; SID is a label only.', ([x]: SchemeValue[]) => {
+  const buffer = Ed.toBuffer(L.absent(x) ? false : x), m = metadata(buffer);
+  if (!m) return false;
+  const v: View = { frame: E.frame ?? E.implicit, buffer, sid: m.sid, epoch: m.epoch, __print: () => '#<agent-view>' };
+  views.add(v);
+  return [v as unknown as SchemeValue, label(m.sid), m.epoch, m.head, presentation(buffer).serial];
 });
-function setFolds(b: EdBuffer, closed: boolean) {
-  const p = presentation(b);
-  for (const s of p.meta.spans) if (s.foldStart !== undefined && s.foldEnd !== undefined) p.choices.set(s.id, closed);
-  folds(b, p);
-  if (closed) { const s = spanAt(b); if (s?.foldStart !== undefined && s.foldEnd !== undefined && b.pt > s.foldStart && b.pt <= s.foldEnd) b.pt = s.start; }
-  Ed.scheduleRender(); return result(b);
-}
-CMD('agent-session-open-folds', '', '&optional BUFFER', 'Open all structural transcript folds in BUFFER or the current transcript.', ([id]: SchemeValue[]) => setFolds(target(id), false));
-CMD('agent-session-close-folds', '', '&optional BUFFER', 'Close all structural transcript folds in BUFFER or the current transcript.', ([id]: SchemeValue[]) => setFolds(target(id), true));
-function navigate(b: EdBuffer, direction: number, pos = b.pt) {
-  const m = needMeta(b), prompts = m.spans.filter(s => s.kind === 'prompt');
-  const s = direction > 0 ? prompts.find(s => s.start > pos) : prompts.findLast(s => s.start < pos);
-  if (!s) return signal('user-error', direction > 0 ? 'No next prompt' : 'No previous prompt');
-  b.pt = s.start; Ed.scheduleRender(); return result(b);
-}
-CMD('agent-session-next-prompt', '', '&optional BUFFER POSITION', 'Go to the next structural prompt from POSITION in BUFFER (] ]).', ([id, pos]: SchemeValue[]) => { const b = target(id); return navigate(b, 1, position(b, pos)); });
-CMD('agent-session-previous-prompt', '', '&optional BUFFER POSITION', 'Go to the previous structural prompt from POSITION in BUFFER ([ [).', ([id, pos]: SchemeValue[]) => { const b = target(id); return navigate(b, -1, position(b, pos)); });
-CMD('agent-session-visit-location', '', '', 'Visit a tool’s structural file location (RET). Remote-agent paths are not local files.', async () => {
-  const b = E.current, m = needMeta(b), s = spanAt(b);
-  const locations = s?.kind === 'tool' && Array.isArray(s.locations) ? s.locations.filter(l => object(l) && typeof l.path === 'string') : [];
-  if (!locations.length) return signal('user-error', 'No tool file location here');
-  let location = locations[0];
-  if (locations.length > 1) {
-    const labels = locations.map((l, i) => `${i + 1}: ${oneLine(l.path)}${typeof l.line === 'number' ? ':' + l.line : ''}`);
-    const picked = await Ed.readMini('Tool location: ', labels[0], () => labels, { require: true });
-    location = locations[labels.indexOf(picked)];
+L.D('agent-spans', 'VIEW FROM COUNT [KIND]', 'Up to 64 span records from index FROM, or with a negative COUNT before FROM, nearest first, as #(SERIAL TOTAL RECORDS NEXT). With KIND, only spans of that kind. NEXT continues the page, or is #f. A record is #(ID SEQ KIND START END FOLD-START FOLD-END FOLDED? LOCATIONS DIFFS); FOLD-START and FOLD-END are #f when the span does not fold.', ([x, from, n, kind]: SchemeValue[]) => {
+  const { p } = viewOf(x), spans = p.meta.spans, back = typeof n === 'number' && n < 0, want = Math.min(count(back ? -n : n), PAGE);
+  const only = L.absent(kind) ? null : L.S.sym(kind).name, records: SchemeValue[] = [];
+  let k = Math.min(count(from), spans.length) - (back ? 1 : 0);
+  for (; records.length < want && k >= 0 && k < spans.length; k += back ? -1 : 1) {
+    const s = spans[k], f = foldable(s);
+    if (only !== null && s.kind !== only) continue;
+    records.push([label(s.id), s.seq, intern(label(s.kind)), s.start + 1, s.end + 1, f ? s.foldStart! + 1 : false, f ? s.foldEnd! + 1 : false,
+      f && (p.choices.get(s.id) ?? s.folded === true), Array.isArray(s.locations) ? s.locations.length : 0, Array.isArray(s.diffs) ? s.diffs.length : 0]);
   }
-  const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: m.sid, epoch: m.epoch, seq: s!.seq, location }]);
+  return [p.serial, spans.length, records, back ? (k >= 0 ? k + 1 : false) : (k < spans.length ? k : false)];
+});
+L.D('agent-fold', 'VIEW SERIAL CHOICES', 'Close or open the spans of CHOICES, a list of (ID . CLOSED?), read at SERIAL. Returns #t, or stale when the transcript was published since.', ([x, serial, choices]: SchemeValue[]) => {
+  const { v, p } = viewOf(x);
+  if (serial !== p.serial) return intern('stale');
+  const ids = new Map(p.meta.spans.map(s => [s.id, s])), wanted = L.arr(choices).map(c => {
+    const s = c instanceof L.Pair && typeof c.car === 'string' ? ids.get(c.car) : undefined;
+    return s && foldable(s) ? [s.id, L.truthy((c as SchemePair).cdr)] as const : signal('user-error', 'No foldable transcript block with that id', c) as never;
+  });
+  for (const [id, closed] of wanted) p.choices.set(id, closed);
+  folds(v.buffer, p); Ed.scheduleRender(); return true;
+});
+L.D('agent-fold-all', 'VIEW CLOSED?', 'Close, or open, every span of VIEW that folds.', ([x, closed]: SchemeValue[]) => {
+  const { v, p } = viewOf(x);
+  for (const s of p.meta.spans) if (foldable(s)) p.choices.set(s.id, L.truthy(closed));
+  folds(v.buffer, p); Ed.scheduleRender(); return true;
+});
+L.D('agent-tool', 'VIEW', 'The tool at point in VIEW as #(SERIAL SEQ LOCATIONS DIFFS), or #f. At most 64 locations #(PATH LINE) and 64 diffs #(PATH OLD-START OLD-END NEW-START NEW-END); a missing line or position is #f.', ([x]: SchemeValue[]) => {
+  const { v, p } = viewOf(x), s = toolAt(v.buffer);
+  if (!s) return false;
+  return [p.serial, s.seq, locationsOf(s).map(l => [label(l.path), typeof l.line === 'number' ? l.line : false]),
+    (Array.isArray(s.diffs) ? s.diffs : []).slice(0, PAGE).map(d => [label(d.path), one(d.oldStart), one(d.oldEnd), one(d.newStart), one(d.newEnd)])];
+});
+/* The tool, its location and the frame come from the host at the moment of the visit, never from Scheme. */
+Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SERIAL INDEX', 'Visit location INDEX of the tool at point in VIEW, the selected transcript, as agent-tool gave it at SERIAL. Returns #f, or stale when the transcript was published since.', async ([x, serial, index]) => {
+  const { v, p } = viewOf(x);
+  if (v.frame !== (E.frame ?? E.implicit) || v.buffer !== E.current) return signal('user-error', 'This view is not the selected transcript');
+  if (serial !== p.serial) return intern('stale');
+  const s = toolAt(v.buffer), location = locationsOf(s)[Number.isInteger(index) ? index as number : -1];
+  if (!location) return signal('user-error', 'The tool at point has no such location');
+  const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: v.sid, epoch: v.epoch, seq: s!.seq, location }]);
   const id = typeof value === 'string' ? value : object(value) && typeof value.id === 'string' ? value.id : null;
   if (!id) return signal('user-error', 'No file returned for this tool location');
+  if (!frameLive(v.frame)) return intern('stale');
   const target = await Ed.agentSessions.show(id);
   const n = typeof location.line === 'number' ? Math.max(1, Math.trunc(location.line)) : 1;
   target.pt = Ed.lineStartB(target, n);
   if (typeof location.column === 'number') target.pt = Ed.posAtColumn(target.rope, target.pt, Math.max(0, Math.trunc(location.column) - 1));
   Ed.scheduleRender(); return false;
 });
-CMD('agent-session-diff', '', '', 'Show every supplied structural diff for the tool at point, including earlier versions (d).', () => {
-  const source = E.current, m = needMeta(source), s = spanAt(source);
-  if (!s || !Array.isArray(s.diffs) || !s.diffs.length) return signal('user-error', 'No tool diff here');
-  const out = [`# Tool diffs: ${oneLine(m.sid)} #${s.seq}\n\n`];
-  for (const d of s.diffs) {
-    const old = typeof d.oldStart === 'number' && typeof d.oldEnd === 'number' ? source.rope.slice(d.oldStart, d.oldEnd) : '(no old text)';
-    const current = typeof d.newStart === 'number' && typeof d.newEnd === 'number' ? source.rope.slice(d.newStart, d.newEnd) : '(no new text)';
-    out.push(`## ${oneLine(d.path)}\n\n### Old text\n`, old, '\n\n### New text\n', current, '\n\n');
-  }
-  const b = Ed.getBufferCreate(`*Agent Diff: ${m.sid}: ${s.seq}*`);
-  b.mode = 'markdown-mode'; b.text = out.join(''); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
+L.D('%agent-show-diff', 'VIEW SEQ TEXT', 'Show TEXT, the diffs of tool SEQ in VIEW, in its read-only Markdown buffer (internal).', ([x, seq, text]: SchemeValue[]) => {
+  const { v } = viewOf(x), b = Ed.getBufferCreate(`*Agent Diff: ${v.sid}: ${count(seq)}*`);
+  b.mode = 'markdown-mode'; b.text = L.S.str(text); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
   Ed.popToBuffer(b, true); Ed.scheduleRender(); return false;
 });
 CMD('agent-session-recall', '', '', 'Recall the immutable journal prompt at or before point into a new durable draft (R), preserving its content blocks.', async () => {
@@ -145,8 +158,7 @@ CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdo
   const map = new Ed.Keymap(MODE + '-map'); L.set(MODE + '-map', map);
   E.aux.set(MODE + ':motion', map); E.aux.set(MODE + ':normal', map);
   for (const [key, cmd] of [
-    ['TAB', 'agent-session-toggle-fold'], ['] ]', 'agent-session-next-prompt'], ['[ [', 'agent-session-previous-prompt'],
-    ['RET', 'agent-session-visit-location'], ['d', 'agent-session-diff'], ['R', 'agent-session-recall'],
+    ['R', 'agent-session-recall'],
     ['p', 'agent-prompt-compose'], ['g r', 'agent-sessions-refresh'], ['q', 'quit-window'],
     ...(steer ? [['P', 'agent-session-quick-prompt'], ['c', 'agent-session-cancel'], ['!', 'agent-session-answer'],
       ['m', 'agent-session-mode'], ['o', 'agent-session-config']] : []),
@@ -154,7 +166,7 @@ CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdo
     Ed.defineKey(map, key, intern(cmd));
   }
 }
-for (const name of ['agent-session-toggle-fold', 'agent-session-open-folds', 'agent-session-close-folds', 'agent-session-next-prompt', 'agent-session-previous-prompt', 'agent-session-visit-location', 'agent-session-diff', 'agent-session-recall']) L.put(intern(name), 'evil-repeat', intern('abort'));
+L.put(intern('agent-session-recall'), 'evil-repeat', intern('abort'));
 /* Touch only takes over the text surface of an agent view. Modelines, other buffers and physical
    mouse input stay with the editor's ordinary DOM handlers, including on hybrid devices. */
 const anchors = new WeakMap<EdWindow, { buffer: EdBuffer; point: number; ver: number; start: number }>();
@@ -229,7 +241,9 @@ function wireTouch(f: EdFrame) {
     lastTap = twice || marker ? null : { time, x: t.clientX, y: t.clientY, w, line };
     if (twice || marker) {
       const s = spanAt(b, pos);
-      if (typeof s?.foldStart === 'number' && typeof s.foldEnd === 'number' && s.foldEnd > s.foldStart) toggleFold(b, pos);
+      if (typeof s?.foldStart === 'number' && typeof s.foldEnd === 'number' && s.foldEnd > s.foldStart) {
+        try { L.call('agent-session-toggle-fold', [b, pos + 1]); } catch (e) { Ed.reportError(e); }
+      }
     }
     Ed.frameEvent('point', f, b); Ed.render();
   }, { passive: false });
@@ -246,5 +260,6 @@ function wireTouch(f: EdFrame) {
 const wire = H.wireFrame;
 H.wireFrame = f => { wire?.(f); wireTouch(f); };
 for (const f of E.frames) wireTouch(f);
-(Ed as typeof Ed & { agentTranscript: { metadata: typeof metadata; spanAt: typeof spanAt; install: typeof install; toggleFold: typeof toggleFold } }).agentTranscript = { metadata, spanAt, install, toggleFold };
+(Ed as typeof Ed & { agentTranscript: { install: typeof install } }).agentTranscript = { install };
+try { L.evalText("(require 'agent-transcript)"); } catch (e) { Ed.message(`Error in agent-transcript.scm: ${Ed.errorText(e)}`); }
 };
