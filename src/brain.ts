@@ -743,7 +743,7 @@ async function openNoteLocation(hit: NotesLocation, id: string, served: boolean,
   const b = 'buffer' in hit ? hit.buffer : served ? await Ed.sync.visit(hit.path, false, false, { existingOnly: true }) :
     await Ed.openLocalFile(hit.path, false, undefined, false, undefined, false, { existingOnly: true });
   if (active && !active()) return false;
-  const pos = b && Ed.bufferLive(b) && !!b.shared === served ? Notes.idPosition(b, id) : -1;
+  const pos = b && Ed.bufferLive(b) && !!(b.excerpt?.source ?? b).shared === served ? Notes.idPosition(b, id) : -1;
   if (!b || pos < 0) return signal('user-error', `Note index no longer identifies "${id}" in ${b && b.file || 'its source'}`);
   Ed.setWindowBuffer(b); b.pt = pos;
   if (b.file) H.visited?.(b, b.file, false, true);

@@ -76,11 +76,15 @@ function frontMatter(rope: Rope) {
 }
 const wholeNoteView = (b: EdBuffer) => Ed.bufferLive(b) && !b.restriction &&
   !b.excerpt && !b.excerptList && !Ed.inlineSource(b) && !Ed.listLanguageDisplay(b);
+type NoteView = { rope: Rope; ver?: number; restriction?: EdBuffer['restriction'] };
+function visibleId(fm: ReturnType<typeof frontMatter>, q: EdBuffer['restriction']) {
+  return fm?.field && (!q || fm.field.from >= q.s && fm.field.to <= q.e) ? fm.id : null;
+}
 function idAtPoint(b: EdBuffer): string | null {
-  if (!Markdown.isMarkdown(b) || !wholeNoteView(b)) return null;
-  const rope = b.rope, fm = frontMatter(rope);
+  if (!Markdown.isMarkdown(b)) return null;
+  const rope = b.rope, fm = frontMatter(rope), q = b.restriction;
   let level = 7;
-  for (let pos = bol(rope, b.pt); pos > (fm?.end ?? -1);) {
+  for (let pos = bol(rope, b.pt); pos >= (q?.s ?? 0) && pos > (fm?.end ?? -1);) {
     const end = eol(rope, pos), line = rope.slice(pos, end), heading = Markdown.headingOnLine(b, pos, end, line);
     if (heading && heading < level) {
       const id = Markdown.headingIdentifier(line);
@@ -91,23 +95,27 @@ function idAtPoint(b: EdBuffer): string | null {
     if (!pos) break;
     pos = bol(rope, pos - 1);
   }
-  return fm?.id ?? null;
+  return visibleId(fm, q);
 }
 
-function idPosition(view: { rope: Rope; ver?: number }, id: string) {
-  if (view instanceof Ed.Buffer && !wholeNoteView(view)) return -1;
+function idPosition(view: NoteView, id: string) {
   const r = view.rope, fm = frontMatter(r);
-  if (fm?.id === id) return 0;
+  if (visibleId(fm, view.restriction) === id) return view.restriction?.s ? fm!.field!.from : 0;
   return Markdown.headingIdPosition(view, fm ? fm.end + 1 : 0, id);
 }
 function gotoId(b: EdBuffer, id: string | null) {
-  if (!wholeNoteView(b)) return;
-  const pos = id ? idPosition(b, id) : 0;
+  const pos = id ? idPosition(b, id) : b.restriction?.s ?? 0;
+  if (pos < 0 && b.restriction) return;
   b.pt = Math.max(0, pos);
   if (pos > 0) { Markdown.reveal(b, pos); Ed.E.recenter = 'center'; }
 }
 D('%notes-open-id', 'ID SERVED?', 'Find ID in the live Markdown files on this backend.', ([id, served]: SchemeValue[]) => {
   if (typeof id !== 'string' || !NOTE_ID.test(id)) return false;
+  const current = Ed.E.current;
+  if (current.excerpt?.source && Ed.bufferLive(current) && Markdown.isMarkdown(current) && !!current.excerpt.source.shared === !!served) {
+    const pos = idPosition(current, id);
+    if (pos >= 0) return [current, pos];
+  }
   for (const b of Ed.E.buffers) {
     if (!b.file || !markdownFile(b.file) || !!b.shared !== !!served) continue;
     const pos = idPosition(b, id);
@@ -164,6 +172,23 @@ Ed.blockingEditorPrimitive('%notes-indexed-id', 'ID SERVED?', 'Ask the selected 
   }
   return false;
 });
+// Indexes return paths on a particular backend. A customization can choose
+// another path, but must not hand a desktop-local path to edwind or vice versa.
+function indexedPath(path: string, served: boolean) {
+  const { remoteFiles, servedFileId, servedRoot } = Ed.hooks;
+  const wrongBackend = () => signal('user-error', 'The indexed path belongs to another file backend');
+  if (remoteFiles?.isPath(path)) return wrongBackend();
+  if (servedFileId) {
+    const name = served && servedRoot && !/^(?:[/\\~]|[a-z]:)/i.test(path) ? servedRoot.replace(/\/?$/, '/') + path : path;
+    const id = servedFileId(name);
+    return (id !== null) === served ? id ?? path : wrongBackend();
+  }
+  if (Ed.host.asyncFiles) {
+    const local = Ed.browserFilePath(path);
+    return (local === null) === served ? local ?? path : wrongBackend();
+  }
+  return path;
+}
 async function findId(id: string, local = false): Promise<NotesLocation | null> {
   const served = !local && !!attached();
   const hit = await Ed.callWithEditorIO(intern('notes--find-id'), [id, served]) as false | [EdBuffer | string, number];
@@ -171,17 +196,22 @@ async function findId(id: string, local = false): Promise<NotesLocation | null> 
   const [target, line] = hit;
   if (typeof target !== 'string') return { buffer: target, pos: line };
   // An index entry cannot supersede the current contents of an open visitor.
-  const open = served ? Ed.sync.buffers.has(target) || Ed.bufferAtFile(target, true) : Ed.findLocalFile(target);
-  return open ? signal('user-error', `The current buffer does not expose note ID "${id}"`) : { path: target, line };
+  const path = indexedPath(target, served);
+  const open = served ? Ed.sync.buffers.has(path) || Ed.bufferAtFile(path, true) : Ed.findLocalFile(path);
+  return open ? signal('user-error', `The current buffer does not expose note ID "${id}"`) : { path, line };
 }
 
-D('%notes-id-site', '[WRITE?]', 'Whole note facts #(ID FIELD? START END NEWLINE TARGET), or #f.', ([write]: SchemeValue[]) => {
+D('%notes-front-matter-id', '', 'Read the ID only if its field is accessible in this Markdown view.', () => {
+  const b = Ed.E.current;
+  return Markdown.isMarkdown(b) && (visibleId(frontMatter(b.rope), b.restriction) ?? false);
+});
+D('%notes-id-site', '', 'Whole note edit facts #(ID FIELD? START END NEWLINE TARGET), or #f.', () => {
   const b = Ed.E.current;
   if (b.mode !== 'markdown-mode' || !wholeNoteView(b)) return false;
   const fm = frontMatter(b.rope), start = fm && (fm.field?.from ?? fm.insert) + 1;
   const newline = fm?.newline ?? (b.rope.charAt(eol(b.rope, 0) - 1) === '\r' ? '\r\n' : '\n');
   return [fm?.id ?? false, !!fm?.field, start || false, fm?.field ? fm.field.to + 1 : start || false, newline,
-    write && !fm?.id ? Ed.captureBufferEditTarget() : false];
+    !fm?.id ? Ed.captureBufferEditTarget() : false];
 });
 
 D('%notes-uuid', '', 'Return a random note identifier.', () => crypto.randomUUID());

@@ -1,17 +1,18 @@
 ;;; Local Markdown IDs: prefer live files to the index and edit only whole notes.
 
 (define (notes--find-id id served?)
-  (or (%notes-open-id id served?) (%notes-indexed-id id served?)))
+  (or (%notes-open-id id served?)
+      (let ((indexed (%notes-indexed-id id served?)))
+        (or (%notes-open-id id served?) indexed))))
 
 (define (note-id-get)
-  "The front matter ID of the current whole Markdown note, or #f."
-  (let ((site (%notes-id-site)))
-    (and site (vector-ref site 0))))
+  "The accessible front matter ID of the current Markdown note, or #f."
+  (%notes-front-matter-id))
 
 (define-command (note-id-get-create)
   "Give the current whole Markdown note an ID in its front matter, and return it."
   (interactive)
-  (let ((site (%notes-id-site #t)))
+  (let ((site (%notes-id-site)))
     (unless site (user-error "Note IDs require an unnarrowed Markdown note, not an excerpt"))
     (or (vector-ref site 0)
         (let* ((id (%notes-uuid))

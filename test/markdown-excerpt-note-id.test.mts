@@ -6,7 +6,7 @@ import type { Edwin } from './headless.mts';
 
 const { ed, Ed, E, L, ev, command, openNote, groups, files } = await excerptFixture();
 const { Notes } = globalThis as typeof globalThis & { Notes: {
-  idPosition(b: Edwin, id: string): number; findId(id: string): Promise<unknown>;
+  idPosition(b: Edwin, id: string): number; idAtPoint(b: Edwin): string | null; findId(id: string): Promise<unknown>;
 } };
 function visit(name: string, text: string) {
   const file = files.resolve(name);
@@ -17,30 +17,57 @@ function visit(name: string, text: string) {
 const refused = /unnarrowed Markdown note/i;
 const identified = '---\nid: existing-id\n---\n\nBody.\n';
 
-test('a restriction spanning the entire note still hides the ID and refuses the command', async () => {
+test('a restriction spanning the entire note allows ID reads but refuses whole-note edits', async () => {
   const b = visit('restricted.md', identified), before = groups(b);
   ev('(narrow-to-region (point-min) (point-max))');
-  assert.equal(ev('(note-id-get)'), false);
+  assert.equal(ev('(note-id-get)'), 'existing-id');
   await command('note-id-get-create');
   assert.match(E.echo, refused);
   assert.equal(b.text, identified);
-  assert.equal(Notes.idPosition(b, 'existing-id'), -1);
-  assert.equal(await Notes.findId('existing-id'), null);
+  assert.equal(Notes.idPosition(b, 'existing-id'), 0);
+  assert.deepEqual(await Notes.findId('existing-id'), { buffer: b, pos: 0 });
   assert.equal(groups(b), before);
   ev('(widen)');
   assert.equal(ev('(note-id-get-create)'), 'existing-id');
 });
 
-test('a widened Markdown fence cannot read or change front matter in the fence or its source', async () => {
-  const prefix = 'outside\n```markdown\n', text = prefix + identified + '```\nafter\n';
+test('a widened Markdown fence can read and navigate its own ID, not change or read its source metadata', async () => {
+  const prefix = '---\nid: outside\n---\n```markdown\n', text = prefix + identified + '```\nafter\n';
   const { source, view } = await openNote(text, prefix.length + 2), before = groups(source);
   ev("(set-major-mode! 'markdown-mode) (widen)");
-  assert.equal(ev('(note-id-get)'), false);
+  assert.equal(ev('(note-id-get)'), 'existing-id');
+  assert.equal(Notes.idPosition(view, 'outside'), -1);
+  await L.call('brain-node-find', ['markdown-id:existing-id']);
+  assert.equal(E.current, view); assert.equal(view.pt, 0);
   await command('note-id-get-create');
   assert.match(E.echo, refused);
   assert.equal(E.current, view);
   assert.equal(source.text, text);
   assert.equal(groups(source), before);
+});
+
+test('a partial note exposes only complete, accessible ID fields and headings', async () => {
+  const text = '---\nid: file-id\n---\n# First {#duplicate}\nbody\n# Next {#duplicate}\nSecond {#setext}\n------\n';
+  const b = visit('partial-ids.md', text);
+  const narrow = (lo: number, hi: number) => ev(`(widen) (narrow-to-region ${lo + 1} ${hi + 1})`);
+  const field = text.indexOf('id:'), endField = text.indexOf('\n', field);
+  narrow(field, endField);
+  assert.equal(ev('(note-id-get)'), 'file-id');
+  await L.call('brain-node-find', ['markdown-id:file-id']);
+  assert.equal(b.pt, field, 'navigation must not jump to the inaccessible opening delimiter');
+  narrow(field + 1, endField);
+  assert.equal(ev('(note-id-get)'), false);
+  assert.equal(Notes.idPosition(b, 'file-id'), -1);
+  const next = text.indexOf('# Next'), underline = text.indexOf('------');
+  narrow(text.indexOf('body'), underline + 2);
+  assert.equal(ev('(note-id-get)'), false);
+  assert.equal(Notes.idAtPoint(b), null, 'neither the enclosing hidden heading nor hidden metadata is visible');
+  await L.call('brain-node-find', ['markdown-id:duplicate']);
+  assert.equal(b.pt, next, 'skip the first, inaccessible copy of this heading ID');
+  assert.equal(Notes.idAtPoint(b), 'duplicate');
+  assert.equal(Notes.idPosition(b, 'setext'), -1, 'a clipped underline does not identify a Setext heading');
+  narrow(next, text.length);
+  assert.equal(Notes.idPosition(b, 'setext'), text.indexOf('Second'));
 });
 
 test('the private Markdown language reader of a composed excerpt cannot assign an ID after widening', async () => {

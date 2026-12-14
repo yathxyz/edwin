@@ -8,8 +8,9 @@
 
 - Markdown note capture never replaces an existing note, even an empty
   one or one created by another frame while choosing the template. Note
-  IDs are assigned only in whole notes. Following an indexed ID checks
-  the live text before displaying it.
+  IDs are assigned only in whole notes, but visible IDs can be read and
+  followed in a narrowed note or Markdown fence. Following an indexed
+  ID prefers current, unsaved text, even if it changed during the lookup.
 
 ## 0.13.2
 

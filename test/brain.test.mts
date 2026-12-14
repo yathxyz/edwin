@@ -943,6 +943,45 @@ test('a file journal visits the attached notes backend, not a local namesake or 
   } finally { Ed.Store.del(file); }
 });
 
+test('an indexed path cannot switch the attached desktop file route', async t => {
+  const origin = await visit('host.md'), file = 'cross-route.md';
+  note(file, '---\nid: cross-route\n---\n');
+  const absolute = path.join(dir.dirs.notes, file).replace(/\\/g, '/');
+  const hooks = Ed.hooks, { servedRoot, servedFileId } = hooks;
+  // An attached desktop visiting /server/notes/... uses edwind. The same
+  // absolute spelling outside that directory belongs to the desktop.
+  hooks.servedRoot = '/server/notes';
+  hooks.servedFileId = (name: string) => name.startsWith('/server/notes/') ? name.slice(14) : null;
+  const reads = t.mock.method(sync, 'visit', () => assert.fail('indexed visit dispatched to the wrong store'));
+  L.evalText('(define journal-test-find-id notes--find-id)');
+  try {
+    L.evalText(`(set! notes--find-id (lambda (id served?) (vector (if served? ${JSON.stringify(absolute)} "/server/notes/local.md") 1)))`);
+    await assert.rejects(async () => L.call('brain-node-find', ['markdown-id:cross-route']), /backend/i);
+    assert.equal(cur(), origin);
+    assert.equal(reads.mock.callCount(), 0, 'no read on the wrong backend');
+    await assert.rejects(runtime.Notes.findId('cross-route', true), /backend/i);
+  } finally { L.evalText('(set! notes--find-id journal-test-find-id)'); Object.assign(hooks, { servedRoot, servedFileId }); }
+});
+
+for (const hit of [true, false]) test(`a live ID opened while indexing wins over a delayed ${hit ? 'hit' : 'miss'}`, async t => {
+  const origin = await visit('host.md'), call = sync.call.bind(sync);
+  const entered = Promise.withResolvers<void>(), answer = Promise.withResolvers<Msg>();
+  t.mock.method(sync, 'call', (msg: Msg) => {
+    if (msg.cmd !== 'notes-file-by-id') return call(msg);
+    entered.resolve(); return answer.promise;
+  });
+  const id = hit ? 'now-open' : 'unsaved-late', file = `${id}.md`;
+  note(file, hit ? `# On disk {#${id}}\n` : '# On disk\n');
+  const pending = L.call('brain-node-find', [`markdown-id:${id}`]);
+  await entered.promise;
+  const live = await sync.visit(file, false);
+  Ed.replaceText(live, 0, 0, hit ? '\n' : `\n# Fresh {#${id}}\n`);
+  assert.equal(cur(), origin);
+  answer.resolve({ value: hit ? { path: file, line: 1 } : false });
+  await pending;
+  assert.equal(cur(), live); assert.equal(live.pt, 1);
+});
+
 test('a stale note index cannot visit the wrong text or create a missing source', async t => {
   const origin = await visit('host.md'), call = sync.call.bind(sync);
   let path = 'wrong-index.md';
