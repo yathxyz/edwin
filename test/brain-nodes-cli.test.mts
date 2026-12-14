@@ -60,14 +60,27 @@ test('a CLI search overtaken by newer typing is stopped and never shown', async 
   await press([...'wat']);
   await h.arrived.promise;
   await press([...'er']);
-  await sleep(200);
+  await until(() => candidates().includes('Watering schedule'), 'the answer for "water"');
   const shown = candidates();
-  assert.ok(shown.includes('Watering schedule'), 'the answer for "water"');
   assert.equal(h.stopped, true, 'the older brain process is stopped');
   h.release.resolve(); await settle();
   assert.deepEqual(candidates(), shown, 'the older answer is not shown');
   assert.ok(!candidates().includes('Stale answer'));
   await press(['C-g']);
+});
+
+test('RET after newer typing on the CLI opens what was typed, never the first row of an older answer', async t => {
+  scratch();
+  const h = holdSearch(t, 'wat');
+  await pick();
+  await press([...'wat']);
+  await h.arrived.promise;
+  for (const k of [...'er', 'RET']) Ed.feedKey(k);
+  await until(() => E.current.name === '*brain: Water the plants*', 'the record for "water"');
+  const opened = E.current, before = records().length;
+  h.release.resolve(); await settle();
+  assert.equal(E.current, opened); assert.equal(records().length, before);
+  assert.ok(!E.buffers.some((b: { name: string }) => b.name === '*brain: Stale answer*'), 'the older answer opens nothing');
 });
 
 test('a CLI lookup after RET that answers after C-g opens nothing', async t => {

@@ -1093,6 +1093,20 @@ test('a node picker reply overtaken by a newer question is not shown and does no
   await keys('C-g');
 });
 
+test('RET after newer typing opens what was typed, never the first row of an older answer', async t => {
+  await visit('host.md');
+  // Brain's answer for "al" is a stale node, alpha.md is the answer for "alpha".
+  const held = holdTitles(t, 'al');
+  await ask('SPC n r f');
+  await type('al');
+  await held.arrived;
+  for (const k of ['p', 'h', 'a', 'RET']) Ed.feedKey(k);
+  await until(() => cur().name === 'alpha.md', 'the note for "alpha"');
+  const opened = cur(), buffers = E.buffers.length;
+  held.release(); await settle();
+  assert.equal(cur(), opened, 'the older answer opens nothing'); assert.equal(E.buffers.length, buffers);
+});
+
 test('a title lookup after RET that answers after C-g opens nothing', async t => {
   const origin = await visit('host.md'), buffers = E.buffers.length;
   const held = holdTitles(t, 'beta');
