@@ -541,19 +541,13 @@ export class Scheduler {
     const { S } = this;
     let error: Condition & { thread?: number };
     if (t?.evaluation) {
-      const kind = e instanceof S.SchemeError && e instanceof Error && 'kind' in e && typeof e.kind === 'string' ? e.kind : null;
-      const condition = e instanceof Aborted || e instanceof S.Unwind ? 'aborted' : e instanceof S.Interrupt ? 'quit'
-        : kind ?? (e instanceof S.Raise ? 'raise' : e instanceof RangeError ? 'recursion-depth' : 'error');
-      let report = condition === 'aborted' ? 'Aborted' : condition === 'quit' ? 'Quit' : condition;
-      if (condition !== 'aborted' && condition !== 'quit') {
-        try { report = clip(S.liveErrorMessage(e), 4096); }
-        catch { if (e instanceof Error && typeof e.message === 'string') report = clip(e.message, 4096); }
-      }
+      const condition = Aborted.has(e) || S.isUnwind(e) ? 'aborted' : S.Interrupt.has(e) ? 'quit' : S.liveConditionKind(e) ?? 'error';
+      const report = condition === 'aborted' ? 'Aborted' : condition === 'quit' ? 'Quit' : S.liveErrorMessage(e);
       const backtrace: string[] = [];
       try {
         if (condition !== 'aborted' && condition !== 'quit') {
           for (const f of (S.conditionBacktrace(e) ?? []).slice(0, 40)) {
-            backtrace.push(clip(`${f.proc?.procName || 'anonymous'}${f.loc ? ` (${f.loc.file || ''}:${f.loc.line})` : ''}`, 512));
+            backtrace.push(clip(`${S.debugProcName(f.proc)}${f.loc ? ` (${f.loc.file || ''}:${f.loc.line})` : ''}`, 512));
           }
         }
       } catch { /* the condition and its report still reach the caller */ }

@@ -1745,6 +1745,7 @@ interface EdHooks {
   saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   captureCloseGuard?: (b: EdBuffer) => (() => void) | undefined;
+  debuggerLayoutProtects?: (b: EdBuffer) => boolean;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
@@ -2308,7 +2309,19 @@ interface EdSchemeResult {
   debug?: () => void;
 }
 interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number; binding?: SchemeSourceBinding }
+interface EdDebugFact { fields: (string | number | boolean)[]; children?: () => Iterable<EdDebugFact> }
+interface EdDebugFrame {
+  index: number; name: string; loc: EdSchemeLocation | null; paused: boolean;
+  locals: () => Iterable<EdDebugFact>;
+}
+interface EdDebugRows { text: string; point: number; rows: Map<number, number> }
 interface EdSchemeDevelopment {
+  duringDebugLayout<T>(protects: (b: EdBuffer) => boolean, run: () => T): T;
+  withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
+  debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
+  debugLines(value: SchemeValue, count: number): string[];
+  renderDebugFrames(style: 'local' | 'daemon', header: string, frames: Iterable<EdDebugFrame>,
+    decorate: (handle: SchemeValue) => SchemeValue, check: () => void): EdDebugRows;
   evaluate(req: EdSchemeRequest): boolean;
   callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;

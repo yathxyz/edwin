@@ -30,7 +30,7 @@ screen-row and checked frame layout interfaces.
 | 20 — History and jobs | `undo-tree-visualize`, `buffer-history` and `list-jobs`: report pages, selection, commands and keys. Reading metadata does not check out a version, cancel a job or fetch its output. | Undo/journal indexes, version text, diffs and revision-checked checkout; job registry, transport and output bounds. The host binds displayed rows to their actual source before an explicit action. |
 | 21 — AI and agents | Model configuration, prompt/tool helpers and Scheme-side UI bindings. | AI chats, sessions/transcripts, prompt drafts and delivery (`ai.ts`, `agent-*.ts`). Need an owner-scoped cancellable event stream with authorization and draft state. |
 | 22 — Markdown and Babel | Outline, list/task/link edits and table alignment; Babel commands and tangle-preview entry points. | Bounded syntax/table facts, link resolution, fence and excerpt mapping, execution and export (`markdown.ts`, `babel-core.ts`, `excerpt-list.ts`). Keep file/process permissions, live source identities and edit checks in the host. |
-| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses the source span, where to put printed output, values and errors, and whether to annotate or insert a result. Debugger keymaps and several dispatch commands were already Scheme. | Reader/source offsets, live evaluation and interruption, output coalescing and bounded previews, protected transcript, retained inspector value, atomic history storage, checked source annotations/insertion. Debugger report pages and actions still need paused-frame handles (below). |
+| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses submission spans and result placement. Backtrace and local layouts, debugger questions, paged frame keys, standalone worker status and help-at-point presentation. | Reader/source offsets, evaluation and interruption, output bounds, transcript/history storage, source annotations and checked debugger operations. The host resolves a displayed row, not a row number supplied by the layout. |
 | 24 — Start and device views | Scheme appearance and key help used by those views. | Start screen, browser device/recovery, images and widgets. Need view snapshots with permission-scoped actions; browser gestures, loading and rasterization stay host-side. |
 | Pickers | Buffer/file/recent/project/command pickers; command palette, bookmarks, line and imenu. | Matching/ranking, minibuffer UI, preview rendering and file/process access. Candidate and choice policy is already in Scheme. |
 | Motion and selection | Character and field/line edges, vertical and wrapped-row motion, Evil words/paragraphs/text objects and finds, Snipe, Avy, `H`/`M`/`L` and Visual `o`/`O`. No standalone sentence commands. | Graphemes, field/fold/row queries, viewport and caret-goal state, and the input/overlay ownership of pending keys and labels. |
@@ -39,11 +39,25 @@ screen-row and checked frame layout interfaces.
 | Live excerpts | Search/list collection, literal-result paging and tangle-preview commands. | Occurrence mapping, shared edit authorization, source undo/save and projection rendering. Edits cannot reach beyond the live occurrence. |
 | Core host | Scheme selects commands and plans edits. | Evaluator, rendering, completion ranking, rope/buffer facade, undo/OT, RPC, file codecs, storage and I/O. Keep these shared mechanisms and authority checks in the host. |
 
-**Row 23, debugger.** `debug.scm` supplies the maps. Backtrace, inspector and
-thread report layout, row navigation, help/apropos presentation and debugger
-prompts are the next policy move. It needs handles for frames, locals and
-inspector pages; bounded preview values are sufficient to build the reports.
-Do not pass a thread, environment, procedure or inspected object to the policy.
+**Row 23, debugger.** `debug.scm` formats the backtrace, restart descriptions,
+locals and questions. `[` and `]` request frame pages. Each render reads
+at most 32 rows per page via `debugger-page`; local rows have optional child
+handles for data parts. Each handle is single-use, checked against the
+displayed stop or saved error, and expires when the layout returns, even if
+the stop is still live. The callback receives strings, numbers, booleans and
+read handles, never lexical environments, procedures or inspected objects.
+The host prints each frame's identity and maps that same record to the row.
+A layout cannot close a backtrace buffer or run its kill hooks. Reading a
+lexical preview examines at most 64 scopes and 256 slots, including shadowed
+bindings. An ellipsis indicates more locals; evaluation still uses the real
+environment. The explicit inspector, edwind's thread listing and apropos
+still have native presentation paths.
+
+Page limits bound the host data handed to the layout, not arbitrary Scheme
+running in the shared image. A layout uses the ordinary evaluator primitives:
+`make-vector`, for example, allocates and fills its result synchronously.
+A deadline checked between evaluator steps cannot interrupt that allocation.
+This limitation also applies to ordinary edwind evaluations.
 
 A backtrace command names an operation on the stop that was **displayed**.
 The host binds the two before dispatch through the shared image. A tag on the
@@ -56,10 +70,12 @@ authority over stops. `C-g` interrupts the owner's evaluation independently.
 A debugger source visit needs the reader's origin and revision; ordinary
 definition lookup uses a separate message and may still visit by name.
 
-**Existing display callbacks.** Locals and ordinary inspector rows use
-`writePreview`, with a character budget, depth limit and cycle detection, not
-the general `__print` printer. This is not a sandbox for arbitrary host objects:
-reading fields (including indexed properties) can invoke JavaScript getters.
+**Existing display callbacks.** Read pages copy bounded previews from known
+allocations and own data slots, never through an accessor or a foreign proxy.
+Live condition reports use evaluator-captured data, not getters on the thrown
+object. An unrecognized error is opaque.
+The explicit inspectors still use `writePreview`. That path is not a sandbox
+for arbitrary host objects: reading fields can invoke JavaScript getters.
 Edwind's inspector also invokes an object's `__inspect()` hook and enumerates
 own enumerable properties of otherwise unknown objects, reading their values.
 The standalone inspector handles pairs, vectors, records and maps; it does not

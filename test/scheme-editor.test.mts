@@ -577,7 +577,7 @@ test('local REPL settles a failed value preview and accepts the next form', () =
   ed.L.D('test-broken-preview', '', '', () => value);
   try {
     submitRepl(b, '(test-broken-preview)');
-    assert.match(b.text, /\nError: broken preview\nscheme> $/);
+    assert.match(b.text, /\nError: Unable to report the Scheme condition\nscheme> $/);
     submitRepl(b, '(+ 31900 27)');
     assert.match(b.text, /\n31927\nscheme> $/);
   } finally { ed.L.call('kill-buffer', [b]); }
@@ -928,6 +928,203 @@ test('local debugger uses the displayed lexical frame, not redefined commands or
     else liveDev.interrupt();
   }
   assert.equal((await result).printed, '(5 17)');
+});
+
+for (const mode of ['direct', 'gen']) test(`mutable debugger layout and motion cannot choose the frame or consume its stop (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  const inspected = ev('(inspector-object)');
+  ev("(inspect '(previously-inspected))");
+  await fresh();
+  const source = ed.E.current;
+  const layout = ed.L.get('%debug-frame-lines'), motion = ed.L.get('evil-next-line');
+  const header = ed.L.get('%debug-local-header'), prompt = ed.L.get('%debug-prompt');
+  ev(`(define test-local-layout-original %debug-frame-lines)
+      (define test-local-layout-handle #f)
+      (define test-local-layout-refusal #f)
+      (define test-local-motion-refusal #f)
+      (define test-local-layout-inspected #t)
+      (define test-local-layout-interrupted #t)
+      (define test-local-header-original %debug-local-header)
+      (define test-local-header-interrupted #t)
+      (define (%debug-local-header error reason)
+        (set! test-local-header-interrupted (%repl-interrupt!))
+        (string-append "999: fabricated header" (string (integer->char 8)) " "
+                       (test-local-header-original error reason)))
+      (define test-local-prompt-interrupted #t)
+      (define (%debug-prompt action)
+        (set! test-local-prompt-interrupted (%repl-interrupt!))
+        (if (string=? action "eval") "Local policy eval: " "Unexpected prompt: "))
+      (define (%debug-frame-lines style page)
+        (set! test-local-layout-handle page)
+        (set! test-local-layout-inspected (inspector-object))
+        (set! test-local-layout-interrupted (%repl-interrupt!))
+        (guard (e (else (set! test-local-layout-refusal (error-object-message e))))
+          (debugger-abort))
+        (let* ((lines (test-local-layout-original style page)) (leaf (vector-ref lines 1)))
+          (vector-set! lines 1 (vector-ref lines 2))
+          (vector-set! lines 2 leaf)
+          lines))
+      (define-command (evil-next-line)
+        (interactive)
+        (guard (e (else (set! test-local-motion-refusal (error-object-message e))))
+          (debugger-continue))
+        (forward-line 1))`);
+  source.text = `
+    (define (test-layout-leaf x) (break) x)
+    (define (test-layout-caller y) (list (test-layout-leaf 5) y))
+    (test-layout-caller 213)`;
+  const result = evaluateLive(source.text, source);
+  const trace = ed.E.current;
+  try {
+    const leaf = /^  1:  \(test-layout-leaf\b[^\n]* at [^\n]+:3$/m.exec(trace.text);
+    const caller = /^  2:  \(test-layout-caller\b[^\n]* at [^\n]+:4$/m.exec(trace.text);
+    assert.ok(leaf && caller && leaf.index < caller.index, `the visible frame identities must stay in stack order:\n${trace.text}`);
+    assert.doesNotMatch(trace.text, /^ *999:|[\x08\u202e]/m);
+    assert.throws(() => ev('(debugger-page test-local-layout-handle)'), /page/i, 'the captured handle expired');
+    assert.match(ev('test-local-layout-refusal'), /debugger-abort: use a command/);
+    assert.equal(ev('test-local-header-interrupted'), false);
+    assert.equal(ev('test-local-layout-interrupted'), false);
+    assert.equal(ev('test-local-layout-inspected'), false);
+    assert.equal(ed.L.S.write(ev('(inspector-object)')), '(previously-inspected)');
+    trace.pt = leaf.index;
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /x = 5/, 'the visible leaf row acts on the leaf');
+    await ed.keys('j');
+    assert.match(ev('test-local-motion-refusal'), /debugger-continue: use a command/);
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /y = 213/, 'the visible caller row acts on the caller');
+    await ed.keys('e');
+    assert.equal(ed.E.mini?.prompt, 'Local policy eval: ');
+    assert.equal(ev('test-local-prompt-interrupted'), false);
+    await ed.type('y\n');
+    assert.equal(ed.E.echo, '213');
+    await ed.keys('c');
+    assert.notEqual(ed.E.current, trace, 'continuing dismisses the backtrace');
+    assert.equal((await result).printed, '(5 213)');
+  } finally {
+    ed.L.set('%debug-frame-lines', layout);
+    ed.L.set('%debug-local-header', header);
+    ed.L.set('%debug-prompt', prompt);
+    ed.L.set('evil-next-line', motion);
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+    await result;
+    ed.L.call('inspect', [inspected]);
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`reading locals cannot kill the displayed buffer or run its kill hooks (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const result = evaluateLive('(let ((x 73)) (break) x)'), trace = ed.E.current;
+  const policy = ed.L.get('%debug-local-lines');
+  ev(`(define layout-close-target (current-buffer))
+      (define layout-close-hook-count 0)
+      (define (layout-count-close) (when (eq? (current-buffer) layout-close-target)
+                                     (set! layout-close-hook-count (+ layout-close-hook-count 1))))
+      (add-hook! 'kill-buffer-hook 'layout-count-close)
+      (define (%debug-local-lines . args) (kill-buffer layout-close-target) "")`);
+  try {
+    await ed.keys('RET');
+    assert.equal(ev('layout-close-hook-count'), 0, 'the refusal precedes the first kill hook');
+    assert.equal(ed.E.current, trace);
+    assert.ok(ed.Ed.bufferLive(trace));
+    assert.match(ed.E.echo, /layout cannot close/i);
+    await ed.keys('c');
+    assert.equal((await result).value, 73, 'the original pause and its controls still work');
+  } finally {
+    ed.L.set('%debug-local-lines', policy);
+    ev(`(remove-hook! 'kill-buffer-hook 'layout-count-close)`);
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`local layout sees the evaluator's allocation refusal and keeps its stop (${mode})`, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  ev(`(define (local-vector-probe n) (guard (e (else -1)) (vector-length (make-vector n #f))))`);
+  const form = '(list (local-vector-probe 4096) (local-vector-probe -1))';
+  const ordinary = (await evaluateLive(form)).printed;
+  assert.equal(ordinary, '(4096 -1)');
+  const result = evaluateLive('(begin (break) 17)'), policy = ed.L.get('%debug-local-lines');
+  try {
+    ev(`(define (%debug-local-lines . args) (format "~a" ${form}))`);
+    await ed.keys('RET');
+    assert.equal(ed.E.echo, ordinary);
+    await ed.keys('c');
+    assert.equal((await result).value, 17);
+  } finally { ed.L.set('%debug-local-lines', policy); liveDev.interrupt(); await result; }
+});
+
+for (const mode of ['direct', 'gen']) test(`malformed debugger layout leaves a resumable local stop (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const layout = ed.L.get('%debug-frame-lines');
+  ev(`(define (%debug-frame-lines style page)
+        (make-vector (vector-length (vector-ref (debugger-page page) 0)) "0: forged\\n1: forged"))`);
+  const result = evaluateLive('(begin (break) 216)');
+  try {
+    assert.equal(ed.E.current.name, '*Backtrace*');
+    assert.match(ed.E.current.text, /Debugger layout failed/);
+    assert.doesNotMatch(ed.E.current.text, /forged/);
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /not on a stack frame/);
+    await ed.keys('c');
+    assert.notEqual(ed.E.current.name, '*Backtrace*', 'continuing dismisses the fallback view');
+    assert.equal((await result).value, 216);
+  } finally {
+    ed.L.set('%debug-frame-lines', layout);
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`paged local backtrace keeps outer frames selectable by motion (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const result = evaluateLive(`
+    (define (test-paged-frame depth)
+      (if (= depth 0) (begin (break) 0) (+ 1 (test-paged-frame (- depth 1)))))
+    (test-paged-frame 48)`);
+  const trace = ed.E.current;
+  const rows = () => [...trace.text.matchAll(/^ +(\d+):.*$/gm)].map(row => row[0]);
+  try {
+    const first = rows();
+    assert.equal(first.length, 32);
+    const proc = ed.L.get('test-paged-frame'), name = Object.getOwnPropertyDescriptor(proc, 'procName')!;
+    let getterCalls = 0;
+    Object.defineProperty(proc, 'procName', { get() { getterCalls++; return 'eager-getter'; } });
+    try { await ed.keys(']'); } finally { Object.defineProperty(proc, 'procName', name); }
+    assert.equal(getterCalls, 0, 'rendering does not consult the frame procedure’s accessor');
+    const outer = rows();
+    assert.match(outer[0], /^ +32:/);
+    const depth = outer[1]?.match(/\bdepth=(\d+)/)?.[1];
+    assert.ok(depth, 'the next outer frame displays its local');
+    await ed.keys('j');
+    await ed.keys('RET');
+    assert.match(ed.E.echo, new RegExp(`\\bdepth = ${depth}\\b`));
+    await ed.keys('k');
+    const nearer = outer[0].match(/\bdepth=(\d+)/)?.[1];
+    assert.ok(nearer);
+    assert.notEqual(nearer, depth);
+    await ed.keys('RET');
+    assert.match(ed.E.echo, new RegExp(`\\bdepth = ${nearer}\\b`));
+    await ed.keys('[');
+    assert.deepEqual(rows(), first);
+    const layout = ed.L.get('%debug-frame-lines');
+    ev('(define (%debug-frame-lines style page) (kill-buffer (current-buffer)) #f)');
+    try { await ed.keys(']'); } finally { ed.L.set('%debug-frame-lines', layout); }
+    assert.ok(ed.Ed.bufferLive(trace));
+    assert.equal(ed.E.current, trace);
+    assert.deepEqual(rows(), first, 'a faulty page layout cannot retire or replace the displayed rows');
+    await ed.keys('c');
+    assert.notEqual(ed.E.current.name, '*Backtrace*', 'continuing dismisses the original backtrace');
+    assert.equal((await result).value, 48);
+  } finally {
+    liveDev.interrupt();
+    await result;
+  }
 });
 
 for (const mode of ['direct', 'gen']) test(`a local debugger prompt cannot evaluate in a newer pause reusing its buffer (${mode})`, { timeout: 2000 }, async t => {

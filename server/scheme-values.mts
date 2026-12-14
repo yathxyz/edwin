@@ -1,6 +1,10 @@
 import type { Lisp, SchemeValue } from './main.mts';
 
-export class Aborted extends Error { constructor() { super('Aborted'); } }
+export class Aborted extends Error {
+  #aborted() {}
+  static has(x: unknown) { return x !== null && typeof x === 'object' && #aborted in x; }
+  constructor() { super('Aborted'); }
+}
 
 /* Objects become alists with symbol keys, arrays become lists. */
 export function jsonToScheme(S: Lisp['S'], v: unknown): SchemeValue {

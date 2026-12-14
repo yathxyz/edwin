@@ -317,13 +317,42 @@ test('a synchronous callback cannot block, but its host can enter a separate wai
   } finally { S.switchTo(original); }
 });
 
-test('live reporting shortens cyclic conditions without calling a reporter', () => {
-  const S = setup();
-  const v: SchemeValue[] = [];
-  v.push(v);
+for (const mode of ['direct', 'gen'] as const) test(`live condition reports use bounded captured data (${mode})`, () => {
+  const S = setup(mode);
+  const v = S.evalString('(vector #f)');
+  v[0] = v;
   assert.equal(S.liveErrorMessage(new S.Raise(v, false)), 'Uncaught exception: #(#<cycle>)');
-  assert.equal(S.liveErrorMessage(new S.SchemeError('error', 'Problem:', [v])), 'Problem: #(#<cycle>)');
+  S.gdef('test-cyclic-irritant', v);
+  const e = S.evalString('(make-condition (quote error) "Problem:" test-cyclic-irritant)');
+  let calls = 0;
+  const trap = () => { ++calls; return 'spoofed'; };
+  for (const key of ['message', 'kind', 'irritants', 'shadow']) Object.defineProperty(e, key, { get: trap });
+  assert.equal(S.liveErrorMessage(e), 'Problem: #(#<cycle>)');
+  assert.equal(S.conditionBacktrace(e), null);
+  const fail = new Proxy(() => { throw e; }, { get: trap });
+  assert.throws(() => S.callProc(fail, []), error => error === e);
+  assert.equal(S.conditionBacktrace(e)?.[0]?.proc, fail);
+  const large = S.evalString('(apply make-condition (quote error) "Many:" (make-list 400 1))');
+  assert.match(S.liveErrorMessage(large), /^Many:( 1){1,100} …$/);
   assert.ok(S.liveErrorMessage(new S.SchemeError('error', 'x'.repeat(2000), [v])).length <= 512);
+  assert.equal(calls, 0);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`live condition reports treat foreign failures and irritant containers as opaque (${mode})`, () => {
+  const S = setup(mode);
+  let calls = 0;
+  const trap = () => { ++calls; throw new Error('report touched a foreign value'); };
+  const traps = { get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap, ownKeys: trap };
+  const proxy = new Proxy(new S.SchemeError('user-error', 'not public'), traps);
+  const foreign = new Error('not public');
+  Object.defineProperty(foreign, 'message', { get: trap });
+  for (const value of [proxy, foreign, Object.create(S.SchemeError.prototype)]) {
+    assert.equal(S.liveErrorMessage(value), 'Unable to report the Scheme condition');
+    assert.equal(S.conditionBacktrace(value), null);
+  }
+  assert.equal(S.liveErrorMessage(new S.Raise(proxy, false)), 'Uncaught exception: #<object>');
+  assert.equal(S.liveErrorMessage(new S.SchemeError('error', 'Problem:', new Proxy([], traps))), 'Problem:');
+  assert.equal(calls, 0);
 });
 
 test('reader status distinguishes empty, incomplete, invalid, and completed text', () => {

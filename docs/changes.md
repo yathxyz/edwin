@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `[` and `]` page through long Scheme backtraces. Their layout and prompt
+  wording can be customized without giving the layout control of the stop.
+
 ## 0.13.0
 
 - The Scheme REPL's commands, prompt, history navigation and source-result

@@ -189,3 +189,170 @@ for (const mode of ['direct', 'gen'] as const) test(`attached source visits use 
   assert.equal(frame.sel.buffer, shipped.trace);
   dev.interrupt(); assert.equal((await shipped.done).quit, true);
 });
+
+for (const mode of ['direct', 'gen'] as const) test(`debugger pages are bounded reads for one checked layout (${mode})`, () => {
+  const { L, EdSchemeDev: dev } = freshFrame(mode), S = L.S;
+  const page = (key: unknown) => L.call('debugger-page', [key]);
+  let generated = 0, current = true, retained: unknown;
+  function* rows() {
+    for (let i = 0; i < 1_000_000; i++) {
+      generated++;
+      yield { fields: [i, 'multi\nline' + 'x'.repeat(300)], children: rows };
+    }
+  }
+  const check = () => { if (!current) throw Error('stop retired'); };
+  dev.withDebugPage(rows(), (key: object) => {
+    assert.throws(() => page(Object.create(Object.getPrototypeOf(key))), /Invalid/);
+    const previous = S.switchTo(new S.ThreadState('different owner'));
+    try { assert.throws(() => page(key), /another layout/); } finally { S.switchTo(previous); }
+    let [first, next] = page(key);
+    assert.equal(first.length, 32);
+    assert.equal(generated, 33);
+    assert.equal(first[31][0][0], 31);
+    assert.equal(first[0][0][1].length, 256);
+    assert.doesNotMatch(first[0][0][1], /\n/);
+    assert.throws(() => page(key), /Invalid/);
+    const [second] = page(next);
+    assert.equal(second[0][0][0], 32);
+    assert.equal(generated, 65);
+    for (let depth = 1; depth <= 8; ++depth) [first, next] = page(first[0][1]);
+    assert.equal(first[0][1], false);
+    retained = next;
+    current = false;
+    assert.throws(() => page(next), /retired/);
+    current = true;
+  }, check);
+  assert.throws(() => page(retained), /No active/);
+  dev.withDebugPage(rows(), () => assert.throws(() => page(retained), /Invalid/), check);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`preview pages never call getters, proxy traps, record printers or object hooks (${mode})`, () => {
+  const { L, EdSchemeDev: dev } = freshFrame(mode), S = L.S;
+  let calls = 0;
+  const trap = () => { ++calls; throw Error('preview executed inspected code'); };
+  const proxy = new Proxy({}, { get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap, ownKeys: trap });
+  const parts = (x: unknown) => Array.from(S.debugParts(x));
+  assert.equal(S.debugText(proxy, 64), '#<object>');
+  assert.deepEqual(parts(proxy), []);
+  assert.deepEqual(parts({ get __inspect() { return trap(); } }), []);
+  assert.match(S.liveErrorMessage(new S.Raise(proxy, false)), /Uncaught exception: #<object>/);
+  assert.throws(() => dev.debugLines(proxy, 1), /Invalid/);
+  const vector = L.call('vector', [proxy]);
+  Object.defineProperty(vector, '0', { get: trap });
+  assert.equal(S.debugText(vector, 64), '#(#<object>)');
+  assert.throws(() => dev.debugLines(vector, 1), /Invalid/);
+  const pair = S.cons(proxy, false); pair.cdr = pair;
+  assert.match(S.debugText(pair, 64), /#<cycle>/);
+  const rec = S.evalString(`(begin (define preview-calls 0)
+    (define-record-type (sample :printer (lambda args (set! preview-calls (+ 1 preview-calls))))
+      (make-sample v) sample? (v sample-v)) (make-sample 17))`);
+  assert.equal(S.debugText(rec, 64), '#<record sample>');
+  assert.deepEqual(Array.from(parts(rec)[0] as unknown[]), ['v', 17]);
+  assert.equal(S.evalString('preview-calls'), 0);
+  assert.equal(calls, 0);
+});
+
+const lexicalFixtures = [
+  { kind: 'empty scopes', count: 70, bindings: '' },
+  { kind: 'shadowed slots', count: 54, bindings: '(x 0) (y 0) (a 0) (b 0) (c 0)' },
+] as const;
+function lexicalForm(fixture: typeof lexicalFixtures[number], body = '(break) (+ hidden x y)') {
+  const { count, bindings } = fixture;
+  return `(let ((hidden 99))
+    ${`(let (${bindings}) `.repeat(count)}
+      (let ((x 10) (y 11) (a 12) (b 13) (c 14))
+        ${body})
+    ${')'.repeat(count)})`;
+}
+
+for (const mode of ['direct', 'gen'] as const) for (const fixture of lexicalFixtures)
+  test(`lexical work is bounded during pause and standalone locals display (${mode}, ${fixture.kind})`, async t => {
+    const { Ed, L, EdHost, EdSchemeDev: dev } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const frame = show(t, Ed, Ed.getBufferCreate('lexical-scope-test.scm'));
+    let scopes = 0, slots = 0;
+    let captured: { scopes: number; slots: number } | undefined;
+    const stepper = Object.getPrototypeOf(L.S.createStepper());
+    const pause = stepper.pause;
+    stepper.pause = function (reason: unknown, loc: unknown, lexical: any, values: unknown) {
+      for (let scope = lexical; scope; scope = scope.parent) {
+        const names: Map<unknown, number> = scope.names;
+        Object.defineProperty(scope, 'names', { get() { scopes++; return names; } });
+        const entries = names[Symbol.iterator].bind(names);
+        names[Symbol.iterator] = function* () {
+          for (const entry of entries()) { slots++; yield entry; }
+          return undefined;
+        };
+      }
+      const result = pause.call(this, reason, loc, lexical, values);
+      captured = { scopes, slots };
+      return result;
+    };
+    t.after(() => dev.interrupt());
+    const done = Promise.withResolvers<{ printed?: string }>();
+    assert.equal(dev.evaluate({ text: lexicalForm(fixture), onResult: done.resolve }), true);
+    const trace = frame.sel.buffer;
+    assert.equal(trace.mode, 'backtrace-mode');
+    scopes = slots = 0;
+
+    function atStop(cmd: string) {
+      Ed.setWindowBuffer(trace);
+      trace.pt = trace.text.indexOf('  0:');
+      Ed.feedKey(`<cmd:${cmd}>`);
+      return Ed.whenIdle();
+    }
+    await atStop('debugger-show-locals');
+    const displayed = { scopes, slots, text: Ed.E.echo };
+    Ed.readMini = async () => 'hidden';
+    await atStop('debugger-inspect-local');
+    assert.match(Ed.getBuffer('*Inspector*')?.text ?? '', /^Inspector: 99\n/,
+      `explicit inspection still finds an omitted local: ${Ed.E.echo}`);
+    await atStop('debugger-continue-command');
+    assert.equal((await done.promise).printed, '120');
+    const bounded = fixture.bindings ? { scopes: 52, slots: 256 } : { scopes: 64, slots: 5 };
+    assert.deepEqual({ captured, displayed: { scopes: displayed.scopes, slots: displayed.slots } },
+      { captured: bounded, displayed: bounded });
+    assert.equal(displayed.text, 'x = 10; y = 11; a = 12; b = 13; c = 14; …');
+  });
+
+test('daemon locals truncate the lexical scan without restricting frame eval or inspection', { timeout: 10000 }, async t => {
+  const dir = makeDir();
+  let child: Awaited<ReturnType<typeof startEdwind>> | undefined;
+  const client = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  t.after(async () => {
+    client.close();
+    if (child) await stopEdwind(child);
+    fs.rmSync(dir.root, { recursive: true, force: true });
+  });
+  child = await startEdwind(dir);
+  await client.connect();
+  assert.equal((await client.hello()).t, 'welcome');
+  const definitions = lexicalFixtures.map((fixture, i) =>
+    `(define (scope-test-caller-${i}) ${lexicalForm(fixture, '(+ (scope-test-break) hidden x y)')})`);
+  assert.equal((await client.form(`(define (scope-test-break) (break) 0)\n${definitions.join('\n')}`)).error, undefined);
+  for (const [i, fixture] of lexicalFixtures.entries()) for (const caller of [false, true]) {
+    const rid = client.newRid();
+    const input = caller ? `(scope-test-caller-${i})` : lexicalForm(fixture);
+    client.send({ t: 'call', rid, form: input, evaluation: {} });
+    const { buf, point, debugger: debugStop } = await client.next(m => m.t === 'display' && m.buf.startsWith('name:*Backtrace '));
+    const ctx = { debugStop, point: point + 1 };
+    const frames = await client.call('debugger-frames', [], ctx, buf);
+    const frame = frames.value.find((row: Msg) => row.locals.x === '10');
+    assert.ok(frame && (caller ? frame.index > 0 : frame.index === 0),
+      `${fixture.kind}, caller=${caller}: ${JSON.stringify(frames.value)}`);
+    assert.deepEqual(frame.locals, { x: '10', y: '11', a: '12', b: '13', c: '14' });
+    assert.equal(frame.localsTruncated, true);
+    const trace = (await client.open(buf)).text!;
+    const line = trace.indexOf(`\n  ${frame.index}:`) + 1;
+    assert.ok(line > 0);
+    const row = { ...ctx, point: line + 1 };
+    const locals = await client.call('debugger-show-locals', [], row, buf);
+    assert.equal(locals.msg, 'x = 10; y = 11; a = 12; b = 13; c = 14; …');
+    assert.equal((await client.call('debugger-eval', [frame.index, 'hidden'], row, buf)).value, '99');
+    const inspected = await client.call('debugger-inspect-local', ['hidden'], row, buf);
+    assert.equal(inspected.t, 'result');
+    assert.equal(inspected.error, undefined);
+    assert.equal((await client.call('debugger-continue', [], ctx, buf)).value, true);
+    assert.equal((await client.next(m => m.rid === rid && m.t === 'result')).value, '120');
+  }
+});

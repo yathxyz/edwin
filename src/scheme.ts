@@ -61,7 +61,12 @@ interface SchHooks {
 
 /* ---------- data ---------- */
 interface Sym extends SchemeSym {}
-class Sym { constructor(name: string) { this.name = name; } toString() { return this.name; } }
+class Sym {
+  static #symbols = new WeakSet<object>();
+  static has(x: object) { return Sym.#symbols.has(x); }
+  constructor(name: string) { this.name = name; Sym.#symbols.add(this); }
+  toString() { return this.name; }
+}
 interface Alias { sym: SchId; scope: Scope | null; id: number; name: string; binding: SchLookup | null; top?: Box | SchMacro }
 class Alias {
   constructor(sym: SchId, scope: Scope | null, id: number) {
@@ -70,9 +75,9 @@ class Alias {
   }
 }
 interface Pair extends SchemePair {}
-class Pair { constructor(car: SchemeValue, cdr: SchemeValue) { this.car = car; this.cdr = cdr; } }
+class Pair { #pair() {} static has(x: object) { return #pair in x; } constructor(car: SchemeValue, cdr: SchemeValue) { this.car = car; this.cdr = cdr; } }
 interface Char extends SchemeChar {}
-class Char { constructor(code: number) { this.code = code; } }
+class Char { #char() {} static has(x: object) { return #char in x; } constructor(code: number) { this.code = code; } }
 class Nil { toString() { return '()'; } }
 class Unspecified { toString() { return '#<unspecified>'; } }
 class Eof { toString() { return '#<eof>'; } }
@@ -91,6 +96,28 @@ class Box { constructor(name: string, value: SchemeValue) { this.name = name; th
 /* LOC: where the tail call is (by default the call site in progress), for the shadow stack. */
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
+// Only inspect known allocations. Even getOwnPropertyDescriptor can run a trap on a foreign Proxy.
+const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string>();
+function allocatedVector(xs: SchemeValue[]) { debugVectors.add(xs); return xs; }
+function debugVector(x: unknown): x is SchemeValue[] { return debugVectors.has(x as SchemeValue[]); }
+const opaque = Object.freeze(Object.create(null));
+function dataSlot(x: object, key: PropertyKey): SchemeValue {
+  const d = Object.getOwnPropertyDescriptor(x, key);
+  return d && 'value' in d ? d.value : opaque;
+}
+// Only Scheme constructors register records. An embedder can construct a Record
+// with a proxy for its field array; its parts must not be used by a preview.
+const debugRecordTypes = new WeakMap<SchemeRecordType, string[]>();
+const debugRecords = new WeakMap<object, { labels: string[]; fields: SchemeValue[]; name: string }>();
+function schemeRecord(type: RecordType, fields: SchemeValue[]) {
+  const record = new Record(type, fields), name = dataSlot(type, 'name');
+  debugRecords.set(record, { labels: debugRecordTypes.get(type)!, fields, name: typeof name === 'string' ? name : '' });
+  return record;
+}
+function debugProcName(x: unknown): string {
+  if (typeof x !== 'function') return 'anonymous';
+  return debugNames.get(x)?.slice(0, 128) || 'anonymous';
+}
 /* Plain cooperative code can gain a stepper while a nested call is stopped. Preserve the
    tail site's lexical environment on the transfer, without keeping the frame after it. */
 class LiveTailCall {
@@ -139,6 +166,8 @@ class Restart { constructor(name: SchemeValue, report: SchemeValue | ((r: Restar
 /* Unwinding to a guard or a restart: not an Error, so nothing but its target catches it. */
 interface Unwind { tag: object; a: SchemeValue; b: SchemeValue[] }
 class Unwind {
+  #unwind() {}
+  static has(x: unknown) { return isObjKey(x) && #unwind in x; }
   declare readonly commandQuit?: true;
   constructor(tag: object, a: SchemeValue, b: SchemeValue[]) {
     this.tag = tag; this.a = a; this.b = b;
@@ -264,12 +293,37 @@ const cdr = (x: SchemeValue) => { if (!(x instanceof Pair)) throw typeErr('pair'
 const truthy = (x: SchemeValue) => x !== false;
 
 /* ---------- errors ---------- */
-interface SchemeError extends Omit<SchCoreError, 'shadow'> { shadow?: SchSnapshot }
-class SchemeError extends Error {
-  constructor(kind: string, message: string, irritants?: SchemeValue, payload?: SchemeValue) { super(message); this.kind = kind; this.irritants = irritants === undefined ? [] : (Array.isArray(irritants) ? irritants : [irritants]); this.payload = payload; }
+// Reporting uses only data captured by the evaluator, not properties of the thrown value.
+type ConditionData = { kind: string; shadow?: SchSnapshot } &
+  ({ message: string; irritants: SchemeValue[] } | { raised: SchemeValue });
+const conditionData = new WeakMap<object, ConditionData>();
+const liveConditionKind = (error: unknown) => conditionData.get(error as object)?.kind;
+function liveConditionIrritants(error: unknown) {
+  const data = conditionData.get(error as object);
+  return data && 'irritants' in data ? data.irritants.slice() : undefined;
 }
-interface Raise extends Omit<SchemeRaise, 'shadow'> { shadow?: SchSnapshot; debugged?: boolean }
-class Raise extends Error { constructor(obj: SchemeValue, continuable: boolean) { super('raised'); this.obj = obj; this.continuable = continuable; } }
+interface SchemeError extends Omit<SchCoreError, 'shadow'> {}
+class SchemeError extends Error {
+  constructor(kind: string, message: string, irritants?: SchemeValue, payload?: SchemeValue) {
+    super(message);
+    // Unknown arrays may be proxies. Retain them for the ordinary condition API, but do
+    // not enumerate them for reports. Only the evaluator can register an array as owned.
+    const array = Array.isArray(irritants), captured: SchemeValue[] = [];
+    this.kind = kind; this.irritants = irritants === undefined ? [] : array ? irritants : [irritants]; this.payload = payload;
+    if (debugVector(irritants)) {
+      for (let i = 0; i < Math.min(irritants.length, 64); i++) captured.push(dataSlot(irritants, i));
+      if (irritants.length > 64) captured.push(intern('…'));
+    } else if (!array && irritants !== undefined) captured.push(irritants);
+    conditionData.set(this, { kind, message: typeof message === 'string' ? message : '', irritants: captured });
+  }
+}
+interface Raise extends Omit<SchemeRaise, 'shadow'> {}
+class Raise extends Error {
+  constructor(obj: SchemeValue, continuable: boolean) {
+    super('raised'); this.obj = obj; this.continuable = continuable;
+    conditionData.set(this, { kind: 'raise', raised: obj });
+  }
+}
 interface Escape extends SchemeEscape {}
 class Escape {
   declare readonly commandQuit?: true;
@@ -279,8 +333,8 @@ class Escape {
   }
 }
 const writeIrritant = (value: SchemeValue) => TS.liveEvaluation ? writePreview(value) : write(value);
-function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, [got]); }
-function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, irritants); }
+function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, allocatedVector([got])); }
+function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, allocatedVector(irritants)); }
 function errorMessage(e: unknown) {
   if (e instanceof SchemeError) {
     const t = ctypes.get(e.kind), r = t ? reporterOf(t) : null;
@@ -294,21 +348,16 @@ function errorMessage(e: unknown) {
 /* Live jobs must settle even if a condition contains cycles or arbitrary host objects.
    Report without running a user printer or a condition reporter on the input/transport loop. */
 function liveErrorMessage(error: unknown): string {
-  const limit = 512;
-  const clip = (s: string) => s.length <= limit ? s : s.slice(0, limit - 1) + '…';
-  try {
-    if (error instanceof Raise) return 'Uncaught exception: ' + writePreview(error.obj, limit - 20);
-    if (error instanceof SchemeError) {
-      let message = clip(error.message);
-      if (error.kind === 'error') for (let i = 0; i < error.irritants.length && message.length < limit; i++)
-        message += ' ' + writePreview(error.irritants[i], limit - message.length - 1);
-      return message;
-    }
-    if (error instanceof Escape) return 'Escape procedure called outside its extent';
-    if (error instanceof RangeError) return 'Recursion too deep (stack overflow)';
-    if (error instanceof Error && typeof error.message === 'string') return clip(error.message);
-  } catch { /* Foreign values can have accessors that throw. */ }
-  return 'Unable to report the Scheme condition';
+  const limit = 512, data = conditionData.get(error as object);
+  if (!data) return Interrupt.has(error) ? 'Evaluation interrupted' : 'Unable to report the Scheme condition';
+  if ('raised' in data) return 'Uncaught exception: ' + debugText(data.raised, limit - 20);
+  let message = data.message;
+  if (message.length > limit) return message.slice(0, limit - 1) + '…';
+  if (data.kind === 'error') for (const value of data.irritants) {
+    if (message.length >= limit - 1) break;
+    message += ' ' + debugText(value, limit - message.length - 1);
+  }
+  return message;
 }
 
 /* ---------- condition types ---------- */
@@ -358,7 +407,7 @@ const isPassive = (o: unknown) => (hooks.isQuit && hooks.isQuit(o)) || (o instan
 const isCommandQuit = (e: unknown) => e instanceof SchemeError && e.kind === 'command-interrupted';
 function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
   const top = handlers;
-  if (obj instanceof SchemeError) { obj.signalled = true; if (top !== null && obj.shadow === undefined) obj.shadow = snapshot(); }
+  if (obj instanceof SchemeError) { obj.signalled = true; if (top !== null) rememberConditionStack(obj); }
   if (top !== null) {
     const passive = isPassive(obj);
     const outerQuit = TS.handlingCommandQuit;
@@ -372,12 +421,12 @@ function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
         catch (e) { if (e instanceof SchemeError || e instanceof Raise) e.signalled = true; throw e; }
         if (n.js && v === DECLINE) continue;
         if (continuable) return v;
-        signal(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
+        signal(err('Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), obj), false);
       }
     } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   if (obj instanceof SchemeError) throw obj;
-  const r = new Raise(obj, continuable); r.signalled = true; r.shadow = top !== null ? snapshot() : undefined;
+  const r = new Raise(obj, continuable); r.signalled = true; if (top !== null) rememberConditionStack(r);
   throw r;
 }
 /* Install the JS handler H(condition, continuable) -> value or DECLINE around THUNK (a JS function). */
@@ -567,7 +616,7 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (c === '#') {
       const d = src[i + 1];
       if (d === undefined) eof();
-      if (d === '(') { i++; return arr(readList(')')); }
+      if (d === '(') { i++; return allocatedVector(arr(readList(')'))); }
       if (d === '\\') return readChar();
       if (d === 't' || d === 'f') { let j = i + 1; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 1, j); i = j; if (tok === 't' || tok === 'true') return true; if (tok === 'f' || tok === 'false') return false; throw new SchemeError('read-error', 'Bad # syntax: #' + tok); }
       if (d === ':') { i += 2; let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const name = src.slice(i, j); i = j; return intern(':' + name); }
@@ -815,6 +864,54 @@ function writePreview(x: SchemeValue, limit = 240): string {
 }
 const PREVIEW_BIGINT_LIMIT = 10n ** 128n;
 
+/* Shallow data children for debugger pages. No user printer, __inspect, property lookup
+   on a foreign value, or user iterator. The explicit inspector is a separate operation. */
+function* debugParts(x: SchemeValue): Generator<[string, SchemeValue]> {
+  if (x === null || typeof x !== 'object') return;
+  if (Pair.has(x)) { yield ['car', dataSlot(x, 'car')]; yield ['cdr', dataSlot(x, 'cdr')]; }
+  else if (debugVector(x)) {
+    for (let i = 0; i < x.length; ++i) yield [String(i), dataSlot(x, i)];
+  } else if (debugRecords.has(x)) {
+    const { labels, fields } = debugRecords.get(x)!;
+    for (let i = 0; i < labels.length; ++i) {
+      const label = dataSlot(labels, i);
+      if (typeof label === 'string') yield [label, dataSlot(fields, i)];
+    }
+  } else {
+    let entries: MapIterator<[SchemeValue, SchemeValue]>;
+    try { entries = Map.prototype.entries.call(x); } catch { return; } // intrinsic brand check
+    for (const [k, v] of entries) yield [debugText(k, 64), v];
+  }
+}
+function debugText(value: SchemeValue, limit: number): string {
+  // Copy only a bounded prefix into trusted printer data. Never print the foreign object itself.
+  let left = Math.min(256, limit);
+  const copies = new Map<object, SchemeValue>();
+  function copy(x: SchemeValue, depth: number): SchemeValue {
+    if (--left < 0 || depth > 8) return intern('…');
+    if (typeof x === 'function') return opaque;
+    if (x === null || typeof x !== 'object' || x === NIL || x === UNSPEC || x === EOF) return x;
+    if (Sym.has(x)) { const n = dataSlot(x, 'name'); return typeof n === 'string' ? new Sym(n.slice(0, limit)) : opaque; }
+    if (Char.has(x)) { const c = dataSlot(x, 'code'); return typeof c === 'number' ? new Char(c) : opaque; }
+    if (copies.has(x)) return copies.get(x)!;
+    if (Pair.has(x)) {
+      const pair = new Pair(false, false); copies.set(x, pair);
+      pair.car = copy(dataSlot(x, 'car'), depth + 1); pair.cdr = copy(dataSlot(x, 'cdr'), depth + 1); return pair;
+    }
+    if (debugVector(x)) {
+      const xs: SchemeValue[] = []; copies.set(x, xs);
+      for (let i = 0; i < x.length && left > 0; i++) xs.push(copy(dataSlot(x, i), depth + 1));
+      if (xs.length < x.length) xs.push(intern('…'));
+      return xs;
+    }
+    return opaque;
+  }
+  if (typeof value === 'function') return `#<procedure ${debugProcName(value)}>`.slice(0, limit);
+  const record = value && typeof value === 'object' && debugRecords.get(value);
+  if (record) return `#<record ${record.name.slice(0, limit)}>`.slice(0, limit);
+  return writePreview(copy(value, 0), limit);
+}
+
 /* ---------- equality ---------- */
 function eqv(a: SchemeValue, b: SchemeValue) { return a === b || (a instanceof Char && b instanceof Char && a.code === b.code) || (typeof a === 'number' && typeof b === 'number' && (a === b || (a !== a && b !== b))); }
 function equal(a: SchemeValue, b: SchemeValue): boolean {
@@ -974,12 +1071,16 @@ function snapshot(): SchSnapshot {
 function frames(snap: SchSnapshot) {
   const out: SchFrameInfo[] = [], raw = snap.raw;
   const n = raw.length / 3, p = snap.proc;
-  if (p && (!(p as SchemeProcedure).scope || n === 0 || raw[(n - 1) * 3] !== p)) out.push({ proc: p, frame: null, loc: snap.site ? snap.site.plain() : null });
+  if (p && (n === 0 || raw[(n - 1) * 3] !== p)) out.push({ proc: p, frame: null, loc: snap.site ? snap.site.plain() : null });
   for (let k = n - 1; k >= 0; k--) { const l = raw[k * 3 + 1] as SrcLoc | null; out.push({ proc: raw[k * 3] as SchemeValue, frame: raw[k * 3 + 2] as SchFrame | null, loc: l ? l.plain() : null }); }
   return out;
 }
 function backtrace() { return frames(snapshot()); }
-function conditionBacktrace(e: unknown) { const s = e && (e as { shadow?: SchSnapshot }).shadow; return s ? frames(s as SchSnapshot) : null; }
+function rememberConditionStack(e: SchemeError | Raise) {
+  const data = conditionData.get(e);
+  if (data && !data.shadow) data.shadow = snapshot();
+}
+function conditionBacktrace(e: unknown) { const s = conditionData.get(e as object)?.shadow; return s ? frames(s) : null; }
 function depthExceeded() {
   const e = new SchemeError('recursion-depth', 'Recursion too deep', []);
   if (depthLimit > MAX_DEPTH) throw e;
@@ -993,8 +1094,8 @@ function unwound(e: unknown, s: number): never {
   if (e instanceof SchemeError) {
     if (handlers === null) e.signalled = false;   // past every handler: if it is thrown again, they see it afresh
     else if (!e.signalled) signal(e, false);
-    if (e.shadow === undefined) e.shadow = snapshot();
-  } else if (e instanceof Raise && e.shadow === undefined) e.shadow = snapshot();
+    rememberConditionStack(e);
+  } else if (e instanceof Raise) rememberConditionStack(e);
   sp = s;
   throw e;
 }
@@ -1053,6 +1154,11 @@ function callGuarded(f: SchemeProcedure, args: SchemeValue[], loc: SrcLoc | null
 }
 function arity<F extends SchemeProcedure>(f: F, n: number, rest?: boolean) { f.arity = n; f.rest = !!rest; return f; }
 function named<F extends SchemeProcedure>(f: F, name: string) { if (!f.procName) f.procName = name; return f; }
+// Register names at binding, not at every anonymous lambda allocation. Layout never reads f.procName.
+function bindName(f: SchemeProcedure, name: string) {
+  if (!f.procName) { f.procName = name; debugNames.set(f, name); }
+  return f;
+}
 
 /* ---------- the compiler ---------- */
 /* Scope: compile-time description of a lambda frame: names (Sym or Alias) -> slot index.
@@ -1093,7 +1199,7 @@ const baseName = <T extends SchemeValue>(id: T): Exclude<T, Alias> | Sym => id i
 function strip(x: SchemeValue): SchemeValue {
   if (x instanceof Alias) return strip(x.sym);
   if (x instanceof Pair) { const out: SchemeValue[] = []; let c: SchemeValue = x; while (c instanceof Pair) { out.push(strip(c.car)); c = c.cdr; } return listOf(out, strip(c)); }
-  if (Array.isArray(x)) return x.map(strip);
+  if (Array.isArray(x)) return allocatedVector(Array.from(x, strip));
   return x;
 }
 function isId(x: SchemeValue): x is SchId { return x instanceof Sym || x instanceof Alias; }
@@ -1333,6 +1439,7 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
   const recipe = livePass?.recipe, prev = livePass?.replay ? recipe?.types?.get(x) : undefined;
   if (prev) return prev;
   const type = new RecordType(name, fields); type.src = strip(x);
+  debugRecordTypes.set(type, fields);
   if (recipe) (recipe.types ??= new WeakMap()).set(x, type);
   return type;
 }
@@ -1526,6 +1633,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       const f = function (args: SchemeValue[]) { const t = sp; const frame = enterFrame(f, args); const r: SchemeValue = run.d ? run(frame) : driveSync(run(frame)); sp = t; return r; };
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
       f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc; f.gbody = run;
+      if (name) debugNames.set(f, name);
       return f;
     };
   }
@@ -1575,6 +1683,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
     } as SchClosure;
     f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
     f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc;
+    if (name) debugNames.set(f, name);
     return f;
   };
 }
@@ -1605,7 +1714,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
     return (env, v) => {
       let e = env as SchFrame; for (let d = 0; d < depth; d++) e = e[0] as SchFrame;
       if (symbol && typeof v === 'function') {
-        const proc = named(v as SchemeProcedure, symbol.name);
+        const proc = bindName(v as SchemeProcedure, symbol.name);
         if (doc) proc.doc = doc;
       } else if (documentedName) gdoc.set(documentedName.name, doc);
       e[index] = v;
@@ -1616,7 +1725,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
   if (define) {
     const publicDoc = doc && globals.get(name) === box;
     return (_, v) => {
-      if (typeof v === 'function') named(v as SchemeProcedure, name);
+      if (typeof v === 'function') bindName(v as SchemeProcedure, name);
       box.value = v;
       if (doc) {
         const stored = box.value; // A host accessor can transform the stored value.
@@ -1755,7 +1864,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       need(1);
       const bindings = arr(a[0]).map(b => [(b as Pair).car, (b as Pair).cdr === NIL ? false : ((b as Pair).cdr as Pair).car]);
       const inner = new Scope(scope, bindings.map(b => b[0]));
-      const inits = bindings.map(([id, init]) => { const c = comp(init, inner, false); const nm = baseName(id as SchId).name; return (env: SchFrame | null) => { const v = c(env); if (typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = nm; return v; }; });
+      const inits = bindings.map(([id, init]) => { const c = comp(init, inner, false); const nm = baseName(id as SchId).name; return (env: SchFrame | null) => { const v = c(env); return typeof v === 'function' ? bindName(v as SchemeProcedure, nm) : v; }; });
       const run = body((x.cdr as Pair).cdr, inner, tail);
       return env => { const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < inits.length; i++) frame[i + 1] = inits[i](frame); return run(frame); };
     }
@@ -1933,8 +2042,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       if (ctorSpec instanceof Pair) {
         const ctorName = ctorSpec.car, ctorFields = arr(ctorSpec.cdr).map(baseName);
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
-        defs.push([ctorName, K(tag(named(arity(args => { const r = new Record(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
-      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => new Record(rt, args.slice()), baseName(ctorSpec).name)))]);
+        defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
+      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
       defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
@@ -2022,12 +2131,40 @@ const PREEMPT = { toString() { return '#<preempt>'; } };
 const D1 = (f: SchNode): SchDNode => { (f as SchDNode).d = true; return f as SchDNode; };
 const canSuspendHere = () => TS.canSuspend && TS.syncDepth === 0;
 /* An editor cancellation is a host unwind, not a Scheme condition. */
-class Interrupt extends Error { constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; } }
+class Interrupt extends Error {
+  #interrupt() {}
+  static has(x: unknown) { return isObjKey(x) && #interrupt in x; }
+  constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; }
+}
 function checkInterrupt() {
   if (TS.interrupted) {
     TS.interrupted = false;
     if (!TS.unwinding) { TS.unwinding = true; throw new Interrupt(); }
   }
+}
+
+/* A locals preview examines at most 64 scope/frame pairs and 256 named slots,
+   including empty scopes and shadowed or uninitialized bindings. Report whether
+   the walk stopped early, even when it didn't find another displayable binding. */
+function* debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bounded = true,
+    includeAliases = true): Generator<[string, SchemeValue], boolean> {
+  const seen = new Set<string>();
+  let scopes = 64, slots = 256;
+  for (let s = scope, values = frame; s && values; s = s.parent, values = values[0] as SchFrame | null) {
+    if (bounded && !scopes--) return true;
+    const names = s.names, count = names.size;
+    if (!count) continue;
+    const entries = names[Symbol.iterator]();
+    for (let i = 0; i < count; i++) {
+      if (bounded && !slots--) return true;
+      const [id, slot] = entries.next().value!;
+      const sym = includeAliases ? baseName(id) : id;
+      if (!(sym instanceof Sym) || seen.has(sym.name) || !Object.hasOwn(values, slot)) continue;
+      seen.add(sym.name);
+      yield [sym.name, values[slot]];
+    }
+  }
+  return false;
 }
 
 /* Flat live call stack: one slot group per active Scheme frame, reused by tail calls.
@@ -2041,6 +2178,7 @@ class StepPause implements SchemeStepPause {
   readonly environment: Environment;
   readonly loc: SchemePlainLoc | null;
   readonly locals = new Map<string, SchemeValue>();
+  readonly localsTruncated: boolean;
   readonly frames: SchemeFrame[] = [];
   readonly serial = TS.liveStack.at(-1) as number | undefined;
   readonly level = TS.level;
@@ -2051,13 +2189,10 @@ class StepPause implements SchemeStepPause {
     this.depth = stack.length / LIVE_STRIDE;
     this.loc = loc?.plain() ?? null;
     this.environment = scope ? new Environment(scope, frame) : GLOBAL_ENV;
-    for (let s = scope, e = frame; s && e; s = s.parent, e = e[0] as SchFrame | null) {
-      for (const [id, k] of s.names) {
-        if (!isId(id) || !Object.hasOwn(e, k)) continue;
-        const name = baseName(id).name;
-        if (!this.locals.has(name)) this.locals.set(name, e[k]);
-      }
-    }
+    const locals = debugLocals(scope, frame);
+    let local = locals.next();
+    for (; !local.done; local = locals.next()) this.locals.set(...local.value);
+    this.localsTruncated = local.value;
     for (let at = top; at >= 0; at -= LIVE_STRIDE) {
       this.frames.push({
         proc: stack[at + LIVE_PROC] as SchemeValue,
@@ -2355,16 +2490,16 @@ function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ valu
 function* unwoundG(e: unknown, s: number): SchemeGen<never> {
   if (e instanceof SchemeError) {
     if (!e.signalled) yield* signalG(e, false);
-    if (e.shadow === undefined) e.shadow = snapshot();
+    rememberConditionStack(e);
     yield* debugG(e, false);
     if (handlers === null) e.signalled = false;
-  } else if (e instanceof Raise) { if (e.shadow === undefined) e.shadow = snapshot(); yield* debugG(e, false); }
+  } else if (e instanceof Raise) { rememberConditionStack(e); yield* debugG(e, false); }
   sp = s;
   throw e;
 }
 function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
   const top = handlers;
-  if (obj instanceof SchemeError) { obj.signalled = true; if (obj.shadow === undefined) obj.shadow = snapshot(); }
+  if (obj instanceof SchemeError) { obj.signalled = true; rememberConditionStack(obj); }
   if (top !== null) {
     const passive = isPassive(obj);
     const outerQuit = TS.handlingCommandQuit;
@@ -2378,12 +2513,12 @@ function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
         catch (e) { if (e instanceof SchemeError || e instanceof Raise) e.signalled = true; throw e; }
         if (n.js && v === DECLINE) continue;
         if (continuable) return v;
-        yield* signalG(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
+        yield* signalG(err('Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), obj), false);
       }
     } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   let r = obj as SchemeError | Raise;
-  if (!(obj instanceof SchemeError)) { r = new Raise(obj, continuable); r.signalled = true; r.shadow = snapshot(); }
+  if (!(obj instanceof SchemeError)) { r = new Raise(obj, continuable); r.signalled = true; rememberConditionStack(r); }
   const d = yield* debugG(r, continuable);
   if (d !== undefined && continuable) return d.value;
   throw r;
@@ -2674,7 +2809,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const names = bindings.map(([id]) => baseName(id as SchId).name);
       const inits = bindings.map(([, init]) => compG(init, inner, false));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
-      const nameIt = (v: SchemeValue, i: number) => { if (typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = names[i]; return v; };
+      const nameIt = (v: SchemeValue, i: number) => typeof v === 'function' ? bindName(v as SchemeProcedure, names[i]) : v;
       if (run.d && inits.every(c => c.d)) return D1(env => { const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < inits.length; i++) frame[i + 1] = nameIt(inits[i](frame), i); return run(frame); });
       return function* (env) {
         const frame = new Array(inner.size); frame[0] = env;
@@ -2911,8 +3046,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (ctorSpec instanceof Pair) {
         const ctorName = ctorSpec.car, ctorFields = arr(ctorSpec.cdr).map(baseName);
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
-        defs.push([ctorName, K(tag(named(arity(args => { const r = new Record(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
-      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => new Record(rt, args.slice()), baseName(ctorSpec).name)))]);
+        defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
+      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
       defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
@@ -3074,6 +3209,7 @@ interface SchDefOpts { args?: string; doc?: string; interactive?: SchemeProcedur
 interface SchV8ErrorConstructor extends ErrorConstructor { captureStackTrace(o: object, f?: Function): void }
 function def<F extends SchemeProcedure>(name: string, fn: F, opts?: SchDefOpts): F {
   fn.procName = name;
+  debugNames.set(fn, name);
   if (opts) { if (opts.doc) fn.doc = opts.doc; if (opts.args) fn.params = opts.args; if (opts.interactive !== undefined) fn.interactive = opts.interactive; }
   /* The server image records each primitive's definer (file:line) for the registry (R4.48); frames skip the
      stack capture. The caller of def (D, CMD, pred, a loop) is the first frame after def itself. */
@@ -3584,8 +3720,8 @@ D('number->padded-string', 'n width', 'N padded with zeros to WIDTH.', ([n, w]) 
 
 /* vectors */
 pred('vector?', x => Array.isArray(x));
-D('vector', '. xs', 'A vector of the arguments.', a => a.slice());
-D('make-vector', 'n [fill]', 'A vector of N copies of FILL.', ([n, f]) => new Array<SchemeValue>(int(n, 'make-vector')).fill(opt(f, false)));
+D('vector', '. xs', 'A vector of the arguments.', a => allocatedVector([...a]));
+D('make-vector', 'n [fill]', 'A vector of N copies of FILL.', ([n, f]) => allocatedVector(new Array<SchemeValue>(int(n, 'make-vector')).fill(opt(f, false))));
 D('vector-length', 'v', 'Number of elements.', ([v]) => vec(v, 'vector-length').length);
 D('vector-ref', 'v k', 'Element K.', ([v, k]) => { vec(v, 'vector-ref'); int(k, 'vector-ref'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-ref: index ${k} out of range`); return (v as SchemeValue[])[k as number]; });
 D('vector-set!', 'v k x', 'Set element K.', ([v, k, x]) => { vec(v, 'vector-set!'); int(k, 'vector-set!'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-set!: index ${k} out of range`); (v as SchemeValue[])[k as number] = x; return UNSPEC; });
@@ -3599,14 +3735,14 @@ D('vector->string', 'v [start end]', 'The characters between START and END as a 
   let out = ''; for (let i = start; i < end; i++) out += cs(xs[i]);
   return out;
 });
-D('list->vector', 'list', 'The elements as a vector.', ([l]) => arr(l));
+D('list->vector', 'list', 'The elements as a vector.', ([l]) => allocatedVector(arr(l)));
 function shortestVector(vs: SchemeValue[], who: string) {
   if (!vs.length) throw err(who + ': needs at least one vector');
   let n = Infinity; for (const v of vs) n = Math.min(n, vec(v, who).length);
   return n;
 }
 const vectorRow = (vs: SchemeValue[], i: number) => vs.map(v => (v as SchemeValue[])[i]);
-D('vector-map', 'f v . vectors', 'Vector of F applied to corresponding elements.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, vectorRow(vs, i)); return out; });
+D('vector-map', 'f v . vectors', 'Vector of F applied to corresponding elements.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, vectorRow(vs, i)); return allocatedVector(out); });
 D('vector-for-each', 'f v . vectors', 'Apply F to corresponding elements for effect.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) callProc(f, vectorRow(vs, i)); return UNSPEC; });
 D('vector-fill!', 'v x [start end]', 'Set elements between START and END to X.', ([v, x, a, b]) => {
   const xs = vec(v, 'vector-fill!'), start = seqStart(a, xs.length, 'vector-fill!');
@@ -3703,7 +3839,7 @@ D('make-parameter', 'value [converter]', 'A parameter object; call it to read, p
 D('parameter?', 'x', '#t if X is a parameter.', ([x]) => x instanceof Param);
 
 /* conditions: raise, handlers and condition types */
-D('error', 'message . irritants', 'Signal an error. A condition as MESSAGE is raised as it is.', ([m, ...irr]) => signal(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : write(m), irr), false));
+D('error', 'message . irritants', 'Signal an error. A condition as MESSAGE is raised as it is.', ([m, ...irr]) => signal(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : write(m), allocatedVector(irr)), false));
 D('user-error', 'format . args', 'Signal an error meant for the user.', ([m, ...a]) => signal(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false));
 D('warn', 'message . irritants', 'Print a warning on the current error port.', ([m, ...irr]) => { errPort().put(';Warning: ' + (typeof m === 'string' ? m : write(m)) + (irr.length ? ' ' + irr.map(x => write(x)).join(' ') : '') + '\n'); return UNSPEC; });
 D('raise', 'obj', 'Raise OBJ: the current handler is called with it where it was raised; returning from that handler is an error.', ([o]) => signal(o, false));
@@ -3733,7 +3869,7 @@ D('condition-type/parent', 'type', 'The parent of TYPE, or #f.', ([t]) => ctype(
 D('condition-type/generalizations', 'type', 'TYPE and its ancestors, nearest first.', ([t]) => { const out: SchemeValue[] = []; for (let c: ConditionType | null = ctype(t, 'condition-type/generalizations'); c; c = c.parent) out.push(c); return listOf(out); });
 D('condition-type', 'name', 'The condition type named NAME (a child of error is made for an unknown name).', ([n]) => ctype(n, 'condition-type'));
 D('make-condition-type', 'name parent [reporter]', 'Define the condition type NAME under PARENT (a type or a name, #f for a root). REPORTER, a string or a procedure (condition port), writes its report.', ([n, p, r]) => defineConditionType(sym(n, 'make-condition-type'), p === false || p === undefined ? null : ctype(p, 'make-condition-type'), r || null));
-D('make-condition', 'type message . irritants', 'A new condition of TYPE (a type or a name).', ([t, m, ...irr]) => new SchemeError(ctype(t, 'make-condition').name, typeof m === 'string' ? m : write(m), irr));
+D('make-condition', 'type message . irritants', 'A new condition of TYPE (a type or a name).', ([t, m, ...irr]) => new SchemeError(ctype(t, 'make-condition').name, typeof m === 'string' ? m : write(m), allocatedVector(irr)));
 D('condition-is?', 'condition type', '#t if CONDITION is of TYPE (a type or a name) or one of its descendants.', ([c, t]) => conditionIs(c, ctype(t, 'condition-is?').name));
 D('condition-predicate', 'type', 'A predicate for conditions of TYPE or its descendants.', ([t]) => { const name = ctype(t, 'condition-predicate').name; return named(([c]) => conditionIs(c, name), name + '?'); });
 D('access-condition', 'condition field', 'Field FIELD of CONDITION: message, irritants, type, kind, payload or backtrace.', ([c, f]) => {
@@ -3912,7 +4048,7 @@ D('procedure-source', 'f', 'Return the retained lambda form of F as Scheme data,
 D('procedure-arity', 'f', 'Required argument count.', ([f]) => (proc(f) as SchemeProcedure).arity === undefined ? false : (f as SchemeProcedure).arity!);
 D('procedure-property', 'f key [default]', 'Property KEY of procedure F.', ([f, k, d]) => { const p = (proc(f, 'procedure-property') as SchemeProcedure).props; const v = p && p.get(k as Sym); return v === undefined ? opt(d, false) : v; });
 D('set-procedure-property!', 'f key value', 'Set property KEY of procedure F.', ([f, k, v]) => { proc(f, 'set-procedure-property!'); if (!(f as SchemeProcedure).props) (f as SchemeProcedure).props = new Map(); (f as SchemeProcedure).props!.set(k as Sym, v); return UNSPEC; });
-D('set-procedure-name!', 'f name', 'Name procedure F.', ([f, n]) => { (proc(f) as SchemeProcedure).procName = n instanceof Sym ? n.name : str(n); return UNSPEC; });
+D('set-procedure-name!', 'f name', 'Name procedure F.', ([f, n]) => { const p = proc(f) as SchemeProcedure; p.procName = n instanceof Sym ? n.name : str(n); debugNames.set(p, p.procName); return UNSPEC; });
 D('void', '. ignored', 'The unspecified value.', () => UNSPEC);
 D('unspecific', '', 'The unspecified value.', () => UNSPEC);
 pred('unspecified?', x => x instanceof Unspecified);
@@ -4132,7 +4268,7 @@ G('count', function* ([p, l]) { let n = 0; for (const x of arr(l)) if ((yield* a
 G('take-while', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { if ((yield* applyG(p, [x])) === false) break; out.push(x); } return listOf(out); });
 G('drop-while', function* ([p, l]) { let c = l; while (c instanceof Pair && (yield* applyG(p, [c.car])) !== false) c = c.cdr; return c; });
 G('apply', function* ([f, ...a]) { return new TailCall(f, a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []); });
-G('vector-map', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, vectorRow(vs, i)); return out; });
+G('vector-map', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, vectorRow(vs, i)); return allocatedVector(out); });
 G('vector-for-each', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) yield* applyG(f, vectorRow(vs, i)); return UNSPEC; });
 G('string-for-each', function* ([f, ...ss]) { for (const row of stringRows(ss, 'string-for-each')) yield* applyG(f, row); return UNSPEC; });
 G('string-map', function* ([f, ...ss]) { let out = ''; for (const row of stringRows(ss, 'string-map')) out += mappedText(yield* applyG(f, row)); return out; });
@@ -4165,7 +4301,7 @@ G('dynamic-wind', function* ([b, t, a]) {
 });
 G('force', function* ([p]) { if (isPromise(p)) return p.gen ? yield* (p.gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
-G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), irr), false); });
+G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), allocatedVector(irr)), false); });
 G('user-error', function* ([m, ...a]) { return yield* signalG(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false); });
 G('raise', function* ([o]) { return yield* signalG(o, false); });
 G('raise-continuable', function* ([o]) { return yield* signalG(o, true); });
@@ -4278,6 +4414,7 @@ const Scheme = {
   Sym, Alias, Pair, Char, Nil, Param, Record, RecordType, Values, Box, SchemeError, Raise, Escape, TailCall, Unspecified,
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
+  debugText, debugProcName, debugParts, debugVector, debugLocals,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)
@@ -4299,7 +4436,7 @@ const Scheme = {
   setMode, get mode() { return GEN ? 'gen' : 'direct'; }, Block, Suspend, PREEMPT, applyG, evalFormG, evalInG, loadFileG, signalG, establishG, withRestartsG, unwoundG,
   driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, withThreadDynamics, isPrimitive, tick,
   canSuspendHere,
-  createStepper, StepPause, Interrupt, liveErrorMessage, setBreakpoint, setTrace,
+  createStepper, StepPause, Interrupt, isUnwind: Unwind.has, liveErrorMessage, liveConditionKind, liveConditionIrritants, setBreakpoint, setTrace,
 };
 g.Scheme = Scheme;
 if (typeof module !== 'undefined') module.exports = Scheme;
