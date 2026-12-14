@@ -267,6 +267,8 @@ let readsFail = false;
 let onTaskPage: ((offset: number) => void) | undefined;
 /* The next task change: brain commits it and its answer is lost ('lost'), or brain refuses it as a conflict (409). */
 let taskWrite: 'lost' | 409 | undefined;
+/* An agenda read answered as brain had it when asked, once this settles; ANSWERED then says so. */
+let heldAgenda: Promise<void> | undefined, answered = false;
 /* brain's feed of changes (GET /v1/changes), as edwind follows it. What it was asked is in `fed`, not in
    `asked`, with how many other questions came before it. The feed has a change when a case says so
    (taskChanged), not when a task is written, so a case that counts brain's questions counts its own. A question
@@ -309,6 +311,10 @@ const brain = http.createServer((req, res) => {
       const how = taskWrite; taskWrite = undefined;
       if (how === 409) { written.push({ method: 'PATCH', path: u.pathname, auth: req.headers.authorization, session: req.headers['x-brain-session'], body: JSON.parse(sent) }); return send(409, { error: 'revision conflict' }); }
       return tasksRoute(req.method, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), () => { res.socket?.destroy(); });
+    }
+    if (heldAgenda && req.method === 'GET' && u.pathname === '/v1/agenda') {
+      const h = heldAgenda; heldAgenda = undefined;
+      return tasksRoute(req.method, u, req.headers.authorization, req.headers['x-brain-session'], {}, (status, body) => { void h.then(() => { send(status, body); answered = true; }); });
     }
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) {
@@ -2560,6 +2566,27 @@ test('a change whose answer is lost is not sent again: the agenda takes no chang
   onTask(5);
   assert.equal(lineAt(), '  task:5    Scheduled:  TODO Water the plants');
   assert.equal(body()[body().indexOf(lineAt()) - 1], 'Sunday     15 November 2026');
+  await keys('q');
+});
+
+test('a read of the agenda asked before a change whose answer is lost does not let the change be sent again', async () => {
+  await showTasks('a');
+  await until(() => held.size === 1, 'edwind asks what changes');
+  let release!: () => void;
+  heldAgenda = new Promise(r => { release = r; }); answered = false;
+  const n = asked.length;
+  taskChanged();
+  await until(() => asked.slice(n).some(x => x.url.startsWith('/v1/agenda')), 'the agenda is read');
+  onTask(5); taskWrite = 'lost';
+  await saying('Brain may have made this change', () => keys('x'));
+  const w = written.length;
+  release();
+  await until(() => answered, 'the read is answered');
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(agenda().agenda.stale, true, 'what was read before the change does not show it');
+  onTask(5); await saying('The agenda does not show the last change: r asks brain again', () => keys('x'));
+  assert.equal(written.length, w, 'nothing is sent again');
+  await again();
   await keys('q');
 });
 

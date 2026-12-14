@@ -1399,7 +1399,8 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
   if (!r.error && !tasksOf([r.value]).length) r.error = { condition: 'brain-unavailable', report: 'Brain did not return the changed task', unknownOutcome: true };
   if (r.error) {
     const [kind, report] = failure(r.error, false);
-    if ((kind as SchemeSym).name === 'unknown' && agendaData()) agendaData()!.stale = true;
+    // A read asked before this change does not show it either: none is installed over the stale agenda.
+    if ((kind as SchemeSym).name === 'unknown' && agendaData()) Object.assign(agendaData()!, { stale: true, asked: ++fills });
     L.call('brain-task-change-outcome', [x, [kind, report]]);
     return signal('user-error', report as string);
   }
