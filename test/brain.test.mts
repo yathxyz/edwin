@@ -21,7 +21,7 @@ import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts'
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 import { freshFrame } from './frame-runtime.mts';
 import { checkedLocalFiles } from './checked-local-files.mts';
-import { TaskFeed } from '../server/brain.mts';
+import { TaskFeed, brainRequest } from '../server/brain.mts';
 import { Credential } from '../server/models.mts';
 import type { Client } from '../server/session.mts';
 
@@ -175,6 +175,12 @@ function tasksRoute(method: string, u: URL, auth: string | undefined, session: u
 
 let compactCopyReceipt = false;
 let nodeUpdateReceipt: ((n: Node) => unknown) | undefined;
+/* The next held-note write's answer never arrives: brain drops the connection before or after committing it. */
+let loseNodeReply: 'before' | 'after' | undefined;
+/* While set, brain holds each held-note write until it resolves. */
+let holdNodeWrite: Promise<void> | undefined;
+/* The next note write is answered with a redirect this client does not follow. */
+let redirectNodeWrite = false;
 function writeNode(method: string, u: URL, auth: string | undefined, session: unknown, body: Record<string, unknown>, send: Send) {
   written.push({ method, path: u.pathname, auth, session, body });
   if (auth !== `Bearer ${NOTES_TOKEN}`) return send(403, { error: 'this token does not write notes' });
@@ -295,7 +301,15 @@ const brain = http.createServer((req, res) => {
       return send(200, { actor: 'task writer', hiding: taskHiding });
     if (u.pathname === '/v1/journal' || u.pathname === '/v1/whoami') return journalRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
-    if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) return writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send);
+    if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) {
+      const lose = loseNodeReply, write = () => {
+        if (lose === 'before') { written.push({ method: req.method!, path: u.pathname, auth: req.headers.authorization, session: req.headers['x-brain-session'], body: JSON.parse(sent) }); res.socket?.destroy(); return; }
+        writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), lose ? () => { res.socket?.destroy(); } : send);
+      };
+      loseNodeReply = undefined;
+      if (redirectNodeWrite) { redirectNodeWrite = false; return send(307, { location: '/elsewhere' }); }
+      return holdNodeWrite ? void holdNodeWrite.then(write) : write();
+    }
     if (req.method !== 'GET') return send(404, { error: 'no such route' });
     if (u.pathname === '/v1/titles') {
       const q = u.searchParams.get('q') || '', kind = u.searchParams.get('kind');
@@ -1851,7 +1865,7 @@ test('a stale save and quit leaves the draft unsaved and shows the current Markd
   const current = Ed.windowList().find((w: EdwinCore) => w.buffer !== b)?.buffer;
   assert.equal(current?.text, STALE.body); assert.equal(current?.readOnly, true);
   L.call('set-buffer-modified-p', [false]);
-  assert.throws(() => L.call('kill-buffer', [b]), /unsaved Brain draft/);
+  assert.throws(() => L.call('kill-buffer', [b]), /unsaved changes or changed backing file; close the buffer interactively/);
   await L.call('brain-node-find', [STALE.id]);
   assert.equal(cur(), b); assert.equal(b.text, 'My edit: Old text', 'a hidden dirty flag cannot authorize replacing the draft');
 });
@@ -1878,6 +1892,264 @@ test('brain-new-note accepts a title, creates on first save and patches on the n
   await until(() => !E.buffers.includes(b), 'saved note buffer closed');
   assert.equal(lastWrite().method, 'PATCH'); assert.equal(lastWrite().path, `/v1/nodes/${made.id}`);
   assert.deepEqual(lastWrite().body, { body: 'New Markdown body!', expect_revision: 1 });
+});
+
+test('two editors on one held note: the later save shows the current text and keeps its own edits and revision', async t => {
+  const PAIR: Node = { id: id(9, 'b1'), kind: 'note', title: 'Pair draft', tags: [], body: 'Shared text\n', revision: 3 };
+  NODES.push(PAIR);
+  const { Ed: other, L: l } = freshFrame(L.S.mode);
+  const session = await other.bootServed({ device: 'held-note-pair', transport: transport(dir.cfg.socket) });
+  t.after(() => session.shutdown());
+  await visit('host.md'); await other.visit('host.md');
+  await L.call('brain-node-find', [PAIR.id]); await l.call('brain-node-find', [PAIR.id]);
+  const mine = cur(), theirs = other.E.current, writes = written.length;
+  assert.equal(mine.brainNote.revision, 3); assert.equal(theirs.brainNote.revision, 3);
+  Ed.insertText(mine, 'First. '); other.insertText(theirs, 'Second. ');
+  await saying('Saved brain note: Pair draft', () => keys('C-x C-s'));
+  assert.equal(PAIR.revision, 4); assert.equal(PAIR.body, 'First. Shared text\n');
+  for (let i = 0; i < 2; i++) {
+    await other.runCommand(l.intern('save-buffer')); await other.whenIdle();
+    assert.match(other.getBuffer('*Messages*').text, /stale revision: current revision is 4 — current text shown in another window/);
+    assert.equal(theirs.text, 'Second. Shared text\n', 'the local edits stay'); assert.equal(theirs.modified, true);
+    assert.equal(theirs.brainNote.revision, 3, 'a conflict does not move the draft to the current revision');
+    const shown = other.windowList().map((w: EdwinCore) => w.buffer).filter((b: EdwinCore) => b !== theirs);
+    assert.equal(shown.length, 1); assert.equal(shown[0].text, 'First. Shared text\n'); assert.equal(shown[0].readOnly, true);
+    other.selectWindow(other.windowList().find((w: EdwinCore) => w.buffer === theirs));
+  }
+  assert.equal(written.length, writes + 3); assert.equal(PAIR.body, 'First. Shared text\n');
+  assert.deepEqual(written.slice(writes + 1).map(w => w.body.expect_revision), [3, 3], 'each later save sends the opened revision');
+});
+
+test('a held-note save whose answer is lost after Brain committed it is never sent again', async () => {
+  const LOST: Node = { id: id(9, 'b2'), kind: 'note', title: 'Lost answer', tags: [], body: 'Before\n', revision: 2 };
+  NODES.push(LOST);
+  await visit('host.md'); await L.call('brain-node-find', [LOST.id]);
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Sent. ');
+  loseNodeReply = 'after';
+  await saying('may have been saved', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1); assert.equal(LOST.revision, 3); assert.equal(LOST.body, 'Sent. Before\n');
+  assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 2);
+  b.pt = b.text.length; Ed.insertText(b, 'Later.\n');
+  await saying('Brain had saved this note', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1, 'the lost write is not sent again');
+  assert.equal(b.brainNote.revision, 3); assert.equal(b.modified, true, 'edits after the lost write stay unsaved');
+  await saying('Saved brain note: Lost answer', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 2); assert.deepEqual(lastWrite().body, { body: 'Sent. Before\nLater.\n', expect_revision: 3 });
+  assert.equal(b.modified, false); assert.equal(LOST.revision, 4);
+});
+
+test('a held-note save lost before Brain committed it is not retried: the next save only checks', async () => {
+  const UNSENT: Node = { id: id(9, 'b3'), kind: 'note', title: 'Never arrived', tags: [], body: 'Text\n', revision: 5 };
+  NODES.push(UNSENT);
+  await visit('host.md'); await L.call('brain-node-find', [UNSENT.id]);
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Edit. ');
+  loseNodeReply = 'before';
+  await saying('may have been saved', () => keys('C-x C-s'));
+  await saying('Brain did not save the earlier write', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1, 'checking writes nothing'); assert.equal(UNSENT.revision, 5); assert.equal(b.modified, true);
+  await saying('Saved brain note: Never arrived', () => keys('C-x C-s'));
+  assert.deepEqual(lastWrite().body, { body: 'Edit. Text\n', expect_revision: 5 }); assert.equal(UNSENT.revision, 6);
+});
+
+const physical = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); };
+/* A new held note whose create Brain committed and whose answer was lost. */
+async function lostCreate(title: string) {
+  await visit('host.md');
+  await keys('M-x'); await type('brain-new-note\n');
+  await until(() => E.mini?.prompt === 'Note title: ', 'title prompt');
+  await type(title + '\n');
+  const b = cur();
+  Ed.insertText(b, 'Only once');
+  loseNodeReply = 'after';
+  await saying('may have been created', () => keys('C-x C-s'));
+  assert.equal(b.brainNote.id, null); assert.equal(b.brainNote.unconfirmed, 'Only once');
+  return b;
+}
+
+test('a new held note whose create answer is lost is created again only after a fresh yes to the question', async t => {
+  const writes = written.length, b = await lostCreate('Created once');
+  assert.equal(written.length, writes + 1);
+  const question = L.get('brain-note-create-again-question'), decide = L.get('buffer-lifecycle--decide');
+  t.after(() => { L.set('brain-note-create-again-question', question); L.set('buffer-lifecycle--decide', decide); });
+  L.evalText('(set! brain-note-create-again-question (lambda (b) #f))');
+  await saying('gave no question', () => keys('C-x C-s'));
+  L.set('brain-note-create-again-question', question);
+  L.evalText('(set! buffer-lifecycle--decide (lambda (plan) (buffer-lifecycle-commit! plan (quote apply))))');
+  await saying('does not authorize', () => keys('C-x C-s'));
+  L.set('buffer-lifecycle--decide', decide);
+  assert.equal(written.length, writes + 1, 'nothing is created without the question');
+  await keys('C-x C-s');
+  assert.match(E.prompt ?? '', /creating it again may make a duplicate\. Create it\?/);
+  const said = messages().length;
+  L.evalText('(unread-editor-key! "y" #t)'); await Ed.whenIdle();
+  assert.match(messages().slice(said), /Confirmation requires fresh input/);
+  assert.equal(written.length, writes + 1, 'a key Scheme injects is no answer');
+  await keys('C-x C-s');
+  await physical('n');
+  assert.equal(E.prompt, null); assert.equal(written.length, writes + 1);
+  assert.equal(b.modified, true); assert.equal(b.text, 'Only once'); assert.equal(b.brainNote.unconfirmed, 'Only once');
+  await keys('C-x C-s'); await physical('y');
+  await until(() => b.brainNote.id !== null, 'the note created again');
+  assert.equal(written.length, writes + 2); assert.equal(NODES.filter(n => n.title === 'Created once').length, 2);
+  assert.equal(b.brainNote.unconfirmed, undefined); assert.equal(b.modified, false);
+});
+
+test('a new held note whose create is unconfirmed is discarded like any changed buffer', async t => {
+  const b = await lostCreate('Discard by kill');
+  assert.throws(() => L.call('kill-buffer', [b]), /close the buffer interactively/);
+  await physical('<cmd:kill-current-buffer>');
+  assert.match(E.prompt ?? '', /discard its unsaved changes/);
+  await physical('n');
+  assert.ok(Ed.bufferLive(b));
+  await physical('<cmd:kill-current-buffer>'); await physical('y');
+  assert.equal(Ed.bufferLive(b), false);
+  for (const discard of [[':', 'q', '!', 'RET'], ['Z', 'Q']]) {
+    const d = await lostCreate(`Discard by ${discard.join('')}`);
+    L.call('delete-other-windows', []);
+    await physical(...discard);
+    assert.equal(Ed.bufferLive(d), false, discard.join(' '));
+  }
+  const last = await lostCreate('Discard on exit'), exits: number[] = [], before = Ed.hooks.killEmacs;
+  // Journal and dashboard drafts left by earlier tests still stop an exit; only held notes are discarded with it.
+  for (const x of E.buffers) if ((x.brainNote?.journal || x.brainBody) && Ed.lifecycleDirty(x)) Ed.markSaved(x);
+  L.call('delete-other-windows', []);
+  Ed.hooks.killEmacs = (code: number) => { exits.push(code); };
+  t.after(() => { Ed.hooks.killEmacs = before; });
+  await physical(':', 'q', '!', 'RET');
+  assert.deepEqual(exits, [0], E.echo);
+  Ed.hooks.killEmacs = before;
+  assert.equal(last.brainNote.unconfirmed, 'Only once');
+});
+
+test('a held-note save cut off by the frame losing edwind is checked by the next save, not sent again', async () => {
+  const CUT: Node = { id: id(9, 'b7'), kind: 'note', title: 'Cut off', tags: [], body: 'Cut\n', revision: 2 };
+  NODES.push(CUT);
+  await visit('host.md'); await L.call('brain-node-find', [CUT.id]);
+  const b = cur(), writes = written.length, said = messages().length, release = Promise.withResolvers<void>();
+  holdNodeWrite = release.promise;
+  Ed.insertText(b, 'Sent. ');
+  for (const k of Ed.kbd('C-x C-s').split(' ')) Ed.feedKey(k);
+  await until(() => asked.some(q => q.url === `/v1/nodes/${CUT.id}`) && b.saving && written.length === writes, 'the save waiting for brain');
+  sync.sock.close();
+  await until(() => !b.saving, 'the save settled by the closed connection');
+  release.resolve(); holdNodeWrite = undefined;
+  await until(() => CUT.revision === 3, 'brain committing the write');
+  assert.match(messages().slice(said), /may have been saved/);
+  assert.equal(b.brainNote.unconfirmed, 'Sent. Cut\n');
+  await until(() => sync.state === 'online', 'the frame back on edwind');
+  await saying('Brain had saved this note: Cut off', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1, 'the cut-off write is not sent again'); assert.equal(b.modified, false);
+});
+
+test('a held-note write answered with a redirect is not a lost write: the next save sends it', async () => {
+  const MOVED: Node = { id: id(9, 'b8'), kind: 'note', title: 'Redirected', tags: [], body: 'Here\n', revision: 1 };
+  NODES.push(MOVED);
+  await visit('host.md'); await L.call('brain-node-find', [MOVED.id]);
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Edit. ');
+  redirectNodeWrite = true;
+  await saying('brain answered 307', () => keys('C-x C-s'));
+  assert.equal(b.brainNote.unconfirmed, undefined); assert.equal(MOVED.revision, 1);
+  await saying('Saved brain note: Redirected', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1); assert.equal(MOVED.revision, 2);
+});
+
+test('brain may hold a write only once its whole request was handed to the connection', async t => {
+  const old = process.env.CREDENTIALS_DIRECTORY;
+  process.env.CREDENTIALS_DIRECTORY = creds;
+  t.after(() => { process.env.CREDENTIALS_DIRECTORY = old; });
+  let readAll = false;
+  const server = net.createServer(s => {
+    if (readAll) s.on('data', () => setTimeout(() => s.destroy(), 50)); else setTimeout(() => s.destroy(), 50);
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const u = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/nodes`);
+  const send = (body: Buffer) => brainRequest(u, new Credential('brain-notes-token', u.origin), { method: 'POST', body, timeoutMs: 5000, maxBytes: 1024 })
+    .then(() => assert.fail('the connection closed'), (e: Error & { sent?: boolean }) => e.sent);
+  assert.equal(await send(Buffer.alloc(64 << 20, 'x')), false, 'connected, but the body was never all sent');
+  readAll = true;
+  assert.equal(await send(Buffer.from('{}')), true, 'the whole request was sent before the connection closed');
+});
+
+test('a held-note write that never left is no lost write: the next save sends it', async t => {
+  const d = makeDir({ brain: { url: `http://127.0.0.1:${await closedPort()}`, notesCredential: 'brain-notes-token' } });
+  const c = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
+  try {
+    const cl = new EditClient(d.cfg.socket); await cl.connect(); assert.equal((await cl.hello()).t, 'welcome');
+    const m = await cl.call('brain-note-add', [{ title: 'Away', body: 'x' }]); cl.close();
+    assert.equal(m.error.condition, 'brain-unavailable'); assert.match(m.error.report, /^brain cannot be reached/);
+    assert.equal(m.error.unknownOutcome, undefined, 'brain was never reached, so nothing was written');
+  } finally { await stopEdwind(c); fs.rmSync(d.root, { recursive: true, force: true }); }
+  await visit('host.md');
+  await keys('M-x'); await type('brain-new-note\n');
+  await until(() => E.mini?.prompt === 'Note title: ', 'title prompt');
+  await type('Sent later\n');
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Body');
+  const send = t.mock.method(sync.sock, 'send', () => { throw new Error('closing'); });
+  await saying('The legacy Brain session is offline', () => keys('C-x C-s'));
+  send.mock.restore();
+  assert.equal(written.length, writes); assert.equal(b.brainNote.unconfirmed, undefined);
+  await saying('Saved brain note: Sent later', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1); assert.equal(NODES.filter(n => n.title === 'Sent later').length, 1);
+});
+
+test('Scheme redefining how a save is shown cannot turn a refused or unknown save into a performed one', async t => {
+  const GUARD: Node = { id: id(9, 'b6'), kind: 'note', title: 'Guarded draft', tags: [], body: 'Guard\n', revision: 7 };
+  NODES.push(GUARD);
+  const shown = L.get('brain-note-save-outcome');
+  L.evalText('(set! brain-note-save-outcome (lambda (b o) #f))');
+  t.after(() => { L.set('brain-note-save-outcome', shown); loseNodeReply = undefined; });
+  await visit('host.md'); await L.call('brain-node-find', [GUARD.id]);
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Mine. ');
+  GUARD.revision = 8; GUARD.body = 'Theirs\n';
+  await saying('stale revision', () => answer(':', 'wq'));
+  assert.ok(E.buffers.includes(b), ':wq did not quit'); assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 7);
+  GUARD.revision = 7; GUARD.body = 'Guard\n';
+  loseNodeReply = 'after';
+  await saying('brain cannot be reached', () => answer(':', 'wq'));
+  assert.ok(E.buffers.includes(b), ':wq did not quit'); assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 7);
+  await answer(':', 'w'); await until(() => b.brainNote.revision === 8, 'the lost write confirmed by reading');
+  assert.equal(written.length, writes + 2, 'one refused write, one lost write, nothing sent again');
+  assert.equal(b.modified, false); assert.equal(GUARD.body, 'Mine. Guard\n');
+});
+
+test('a held-note save finishes for a card closed while Brain answers, and shows nothing elsewhere', async t => {
+  const CARD: Node = { id: id(9, 'b4'), kind: 'note', title: 'Card draft', tags: [], body: 'Card\n', revision: 1 };
+  NODES.push(CARD);
+  const origin = await visit('host.md');
+  const card = Ed.makeFrame(null, { buffer: origin, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { if (E.frames.includes(card)) card.destroy(); holdNodeWrite = undefined; });
+  Ed.selectFrame(card);
+  await L.call('brain-node-find', [CARD.id]);
+  const b = cur(), release = Promise.withResolvers<void>(), writes = written.length, said = messages().length;
+  holdNodeWrite = release.promise;
+  Ed.insertText(b, 'Edited. ');
+  for (const k of Ed.kbd('C-x C-s').split(' ')) Ed.feedKey(k);
+  await until(() => asked.some(q => q.url === `/v1/nodes/${CARD.id}`) && b.saving, 'the save waiting for brain');
+  card.destroy(); release.resolve(); holdNodeWrite = undefined;
+  await until(() => !b.saving, 'the save to finish');
+  await Ed.whenIdle();
+  assert.equal(written.length, writes + 1); assert.equal(CARD.revision, 2);
+  assert.equal(b.brainNote.revision, 2, 'the committed revision is kept for the next save'); assert.equal(b.modified, false);
+  assert.ok(!messages().slice(said).includes('Saved brain note: Card draft'), 'nothing is said in another frame');
+});
+
+test('a projected note saves as its file through edwind, not as a Brain write', async () => {
+  const PROJ: Node = { id: id(9, 'b5'), kind: 'note', title: 'Projected draft', tags: [], noteId: 'proj-draft', path: 'projected-draft.md' };
+  NODES.push(PROJ);
+  note('projected-draft.md', '---\nid: proj-draft\ntitle: Projected draft\n---\n\nOn disk.\n');
+  await visit('host.md'); await L.call('brain-node-find', [PROJ.id]);
+  const b = cur(), writes = written.length;
+  assert.equal(b.brainNote, undefined); assert.ok(b.shared);
+  b.pt = b.text.length; Ed.insertText(b, 'Edited here.\n');
+  await keys('C-x C-s'); await until(() => !b.modified, 'the file save');
+  assert.equal(onDisk('projected-draft.md'), '---\nid: proj-draft\ntitle: Projected draft\n---\n\nOn disk.\nEdited here.\n');
+  assert.equal(written.length, writes, 'nothing is written to Brain');
 });
 
 test('note commands pass only note fields, require a revision and reject other records before writing', async () => {

@@ -29,6 +29,16 @@
   file was removed after Brain named it no longer makes an empty file; it
   says the file is not there.
 
+- Saving a held Brain note whose answer is lost (a timeout or a dropped
+  connection after the write was sent) now says the note may have been
+  saved, and never sends that write again. The next save reads the note
+  first: it confirms the earlier write, says Brain did not take it, or
+  shows the other writer's text. A new note whose create answer was lost
+  is created again only after a yes to a question warning of a duplicate.
+  A held note's unsaved draft can now be discarded like any changed buffer
+  (`kill-buffer` with its question, `:q!`, `ZQ`). `brain-new-note` and the
+  messages of a held-note save are now Scheme.
+
 ## 0.13.2
 
 - Edwind's `list-threads` now opens a private, paged report. Use `[` and
