@@ -58,6 +58,12 @@ async function frame() {
   await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'agent-prompt-test' }); await Ed.whenIdle();
 }
 async function keys(text: string) { for (const k of Ed.kbd(text).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); }
+// A device key, as the host feeds a physical key press, typed once PROMPT is shown.
+async function press(prompt: RegExp, key: string) {
+  await until(() => prompt.test((E.frame ?? E.implicit).prompt ?? ''), `expected prompt ${prompt}`);
+  Ed.feedKey(key, true); await Ed.whenIdle();
+}
+const withoutId = ({ submissionId, ...body }: Msg) => (assert.match(submissionId, /^[A-Za-z0-9_-]{1,64}$/), body);
 async function mini(text: string) {
   await until(() => E.mini, 'expected a minibuffer');
   E.minibuf.text = text; E.minibuf.pt = text.length; Ed.feedKey('RET'); await Ed.whenIdle();
@@ -74,7 +80,7 @@ function rejectingPicker(command: string, args: unknown[] = []) {
 }
 
 before(async () => {
-  hub = await new FakeAgentHub().start(); hub.add('alpha'); hub.add('beta');
+  hub = await new FakeAgentHub().start(); hub.promptDelivery = true; hub.add('alpha'); hub.add('beta');
   dir = makeDir({ writablePaths: [] }); tokenFile = path.join(dir.root, 'agent-token');
   fs.writeFileSync(tokenFile, hub.token + '\n', { mode: 0o600 });
   dir.cfg.agentHub = { url: hub.url, tokenFile, steer: true }; fs.writeFileSync(dir.file, JSON.stringify(dir.cfg));
@@ -100,7 +106,7 @@ test('basic Markdown draft retains edited text after abandon, buffer kill and da
 
 
 test('prompt minor keys outrank Markdown/Evil, drain local edits and send exactly previewed JSON; abandon retains', async () => {
-  await frame();
+  await frame(); await Ed.agentSessions.open('alpha');
   await L.call('agent-prompt-compose', ['alpha']); const draft = E.current;
   assert.equal(draft.mode, 'markdown-mode'); assert.equal(Ed.localValue(draft, 'agent-prompt-enabled'), true);
   Ed.insertText(draft, 'local edits before preview\n');
@@ -108,7 +114,7 @@ test('prompt minor keys outrank Markdown/Evil, drain local edits and send exactl
   const preview = JSON.parse(Ed.getBuffer('*Agent Prompt Preview*').text); assert.equal(preview.blocks[0].text, 'local edits before preview\n');
   show(draft); await keys('C-c C-c');
   const call = hub.calls.filter(c => c.path === '/v1/sessions/alpha/prompt').at(-1)!;
-  assert.deepEqual(call.body, { epoch: preview.targets[0].epoch, blocks: preview.blocks });
+  assert.deepEqual(withoutId(call.body!), { epoch: preview.targets[0].epoch, blocks: preview.blocks });
   await L.call('agent-prompt-compose', ['alpha']); const abandoned = E.current; Ed.insertText(abandoned, 'retained unsent');
   const mark = hub.calls.length; await keys('C-c C-k');
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
@@ -119,6 +125,7 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
   const { Ed: ed, L: l } = freshFrame(mode);
   await ed.bootServed({ device: `draft-${mode}`, transport: transport(dir.cfg.socket) });
   t.after(() => ed.sync.shutdown());
+  await ed.agentSessions.open('alpha');
   const call = (action: string, arg?: string) => l.call('agent-prompt-' + action, arg ? [arg] : []);
   function frame(name: string) {
     const f = ed.makeFrame(null, { buffer: ed.getBufferCreate(name), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
@@ -177,11 +184,11 @@ test('permission can be answered globally from another buffer and stale/competin
   show(Ed.getBufferCreate('*Other work*')); const other = E.current;
   await until(() => Ed.getBuffer('*Messages*').text.includes('Read source'), 'permission announcement');
   await keys('C-c a !');
+  await until(() => /^Permission \(1 Allow once, 2 Reject once, 0 Cancel request\)/.test((E.frame ?? E.implicit).prompt ?? ''), 'permission choice prompt');
   const details = Ed.getBuffer('*Agent Permission Request*'), shown = JSON.parse(details.text);
   assert.equal(details.readOnly, true); assert.equal(shown.sid, 'alpha'); assert.equal(shown.createdAt, summary.createdAt); assert.equal(shown.req, request.seq);
   assert.deepEqual(shown.request.toolCall, toolCall); assert.deepEqual(shown.request.options, request.options);
-  assert.ok(E.mini, 'permission details are displayed before the option minibuffer is answered');
-  await mini('once: Allow once');
+  await press(/^Permission/, '1');
   const answer = hub.calls.filter(c => c.path.endsWith('/permission')).at(-1)!;
   assert.deepEqual(answer.body, { req: request.seq, epoch: summary.createdAt, outcome: { outcome: 'selected', optionId: 'once' } });
   assert.equal(E.current, other);
@@ -190,7 +197,7 @@ test('permission can be answered globally from another buffer and stale/competin
   const stale = await client.call('agent-session-permission', ['alpha', { ...captured, epoch: summary.createdAt - 1 }]); assert.match(stale.error.report, /stale/i);
   const cancel = hub.append('alpha', { e: 'permission', toolCall: { title: 'Another read' }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }] });
   await pending('alpha', cancel.seq);
-  await keys('C-c a !'); await mini('Cancel request');
+  await keys('C-c a !'); await press(/^Permission/, '0');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/permission')).at(-1)!.body!.outcome, { outcome: 'cancelled' });
 });
 
@@ -220,24 +227,29 @@ test('form elicitation preserves primitive types and arrays; decline/cancel and 
   const schema = { type: 'object', required: ['name', 'count', 'allowed', 'tags'], properties: { name: { type: 'string' }, count: { type: 'number' }, allowed: { type: 'boolean' }, tags: { type: 'array', items: { type: 'string' } } } };
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: schema } });
   await pending('beta', request.seq);
-  await keys('C-c a !');
-  for (const input of ['accept', 'Alice', '2.5', 'true', '["one","two"]']) await mini(input);
+  await keys('C-c a !'); await press(/^Supply form \(a Accept/, 'a');
+  for (const input of ['Alice', '2.5', 'true', '["one","two"]']) await mini(input);
+  assert.deepEqual(JSON.parse(Ed.getBuffer('*Agent Elicitation Answer*').text), { name: 'Alice', count: 2.5, allowed: true, tags: ['one', 'two'] });
+  await press(/^Send these values\?/, 'y');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body, { epoch: target('beta').epoch, req: request.seq, response: { action: 'accept', content: { name: 'Alice', count: 2.5, allowed: true, tags: ['one', 'two'] } } });
   for (const action of ['decline', 'cancel']) {
     const next = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: schema } }); await pending('beta', next.seq);
-    await keys('C-c a !'); await mini(action);
+    await keys('C-c a !'); await press(/^Supply form/, action[0]);
     assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action });
   }
   const url = 'https://approval.example.invalid:8443/full/path?request=visible';
   const linked = hub.append('beta', { e: 'elicitation', request: { message: 'External approval', mode: 'url', url } }); await pending('beta', linked.seq);
-  await keys('C-c a !'); await until(() => Ed.getBuffer('*Agent Elicitation URL*'), 'URL buffer');
-  assert.match(Ed.getBuffer('*Agent Elicitation URL*').text, /https:\/\/approval\.example\.invalid:8443/);
-  assert.ok(Ed.getBuffer('*Agent Elicitation URL*').text.includes(url)); await mini('cancel');
+  await keys('C-c a !'); await until(() => /^External approval/.test((E.frame ?? E.implicit).prompt ?? ''), 'URL elicitation prompt');
+  const shown = Ed.getBuffer('*Agent Elicitation Request*').text;
+  assert.match(shown, /https:\/\/approval\.example\.invalid:8443/); assert.ok(shown.includes(url));
+  await press(/^External approval/, 'c');
+  assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action: 'cancel' });
   assert.ok(!child.logs.includes(hub.token));
 });
 
 test('offered mode/config values reach the API and an old hub reports config unsupported', async () => {
   await frame();
+  await Ed.agentSessions.open('alpha');
   hub.append('alpha', { e: 'session', via: 'new', sessionId: 'agent-alpha', modes: { currentModeId: 'ask', availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Automatic' }] }, configOptions: [{ id: 'model', name: 'Model', type: 'select', currentValue: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] }] });
   await L.call('agent-session-mode', ['auto', 'alpha']);
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/mode')).at(-1)!.body, { epoch: target('alpha').epoch, modeId: 'auto' });
@@ -253,7 +265,7 @@ test('mode and config choices carry the incarnation whose offered options were d
   const modes = { availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Automatic' }] }, configOptions = [{ id: 'model', name: 'Model', currentValue: 'small', options: [{ value: 'small' }, { value: 'large' }] }];
   for (const action of ['mode', 'config']) {
     const sid = `options-${action}-race`, old = hub.add(sid, [{ seq: 1, e: 'session', modes, configOptions }]);
-    show(Ed.getBufferCreate('*Option selection elsewhere*'));
+    await Ed.agentSessions.open(sid); show(Ed.getBufferCreate('*Option selection elsewhere*'));
     const rejected = rejectingPicker(`agent-session-${action}`, action === 'mode' ? [undefined, sid] : ['model', undefined, sid]);
     await until(() => E.mini?.prompt === (action === 'mode' ? 'Mode: ' : 'Model: '), 'offered steering value picker');
     const mark = hub.calls.length, replacement = hub.add(sid, [{ seq: 1, e: 'session', modes, configOptions }]);
@@ -269,6 +281,7 @@ test('quick, compose, named reuse and explicit retarget keep the incarnation sel
   await value('agent-prompt-save', [named, 'picker identity fixture']);
   for (const action of ['quick', 'compose', 'named', 'targets']) {
     const sid = `frame-${action}-race`, old = hub.add(sid), draft = action === 'targets' ? await value('agent-prompt-create', [{ text: 'retarget content' }]) : null;
+    if (action === 'quick') await Ed.agentSessions.open(sid);
     show(Ed.getBufferCreate('*Prompt picker elsewhere*'));
     const rejected = action === 'quick' ? rejectingPicker('agent-session-quick-prompt', [undefined, sid]) : action === 'compose' ? rejectingPicker('agent-prompt-compose') : action === 'named' ? rejectingPicker('agent-prompt-load', ['picker identity fixture']) : rejectingPicker('agent-prompt-targets', [undefined, draft]);
     const prompt = action === 'quick' ? `Prompt ${sid}: ` : action === 'targets' ? 'Targets (comma separated): ' : 'Agent session: ';
@@ -334,15 +347,14 @@ test('exact blocks, private per-edit persistence, attachments, named reuse, kill
   const refused = await client.call('agent-prompt-attach-file', [retained, link, { embed: true }]); assert.ok(refused.error); assert.ok(!JSON.stringify(refused).includes(hub.token));
 });
 
-test('multi-send snapshots exact blocks, removes successful targets before partial failure, and never retries an ambiguous mutation', async () => {
+test('multi-send snapshots exact blocks and removes successful targets before partial failure', async () => {
   const alpha = target('alpha'), beta = target('beta'), retained = await value('agent-prompt-create', [{ targets: [alpha, beta], blocks: [{ type: 'text', text: 'review a resource' }, { type: 'resource_link', uri: 'file:///remote/source', name: 'source' }] }]);
   const exact = await value('agent-prompt-preview', [retained]);
-  const original = hub.handle.bind(hub); let refuseBeta = true, lostReply = false;
+  const original = hub.handle.bind(hub); let refuseBeta = true;
   hub.handle = async (req, res) => {
-    if (req.method === 'POST' && req.url === '/v1/sessions/beta/prompt' && (refuseBeta || lostReply)) {
+    if (req.method === 'POST' && req.url === '/v1/sessions/beta/prompt' && refuseBeta) {
       let text = ''; for await (const chunk of req) text += chunk;
       hub.calls.push({ method: req.method, path: req.url, body: JSON.parse(text) });
-      if (lostReply) { res.destroy(); return; }
       res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'busy', code: 'busy' })); return;
     }
     await original(req, res);
@@ -362,15 +374,6 @@ test('multi-send snapshots exact blocks, removes successful targets before parti
     const sent = await value('agent-prompt-send', [retained]); assert.deepEqual(sent.sent, ['beta']);
     assert.deepEqual((await value('agent-prompt-preview', [retained])).targets, []);
     assert.equal(hub.calls.slice(before).filter(c => c.path === '/v1/sessions/alpha/prompt').length, 1, 'successful alpha was not resent');
-    const ambiguous = await value('agent-prompt-create', [{ ...beta, text: 'may already have acted' }]); lostReply = true;
-    const mark = hub.calls.length, result = await client.call('agent-prompt-send', [ambiguous]); assert.ok(result.error);
-    assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 1);
-    assert.match(result.error.report, /possibly sent/i);
-    const preview = await value('agent-prompt-preview', [ambiguous]);
-    assert.deepEqual(preview.targets, []); assert.deepEqual(preview.possiblySent, [beta]);
-    assert.match((await client.call('agent-prompt-send', [ambiguous])).error?.report || '', /possibly sent/i);
-    assert.match((await client.call('agent-prompt-targets', [ambiguous, [beta]])).error?.report || '', /possibly sent/i);
-    assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 1);
   } finally { hub.handle = original; }
 });
 
@@ -386,7 +389,7 @@ test('an oversized serialized prompt retains its destination and can be shortene
   const opened = await client.open(id);
   assert.equal((await client.edit(id, opened.ver!, [[0, body, 'shorter prompt']])).t, 'ack');
   assert.deepEqual((await value('agent-prompt-send', [id])).sent, ['alpha']);
-  assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST').map(c => c.body),
+  assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST').map(c => withoutId(c.body!)),
     [{ epoch: alpha.epoch, blocks: [{ type: 'text', text: 'shorter prompt' }] }]);
 });
 
@@ -398,7 +401,7 @@ test('an oversized file cannot be embedded into a draft', async () => {
   assert.deepEqual((await value('agent-prompt-preview', [id])).blocks, [{ type: 'text', text: 'small' }]);
 });
 
-test('direct prompt retries cannot repeat an acknowledged or ambiguous submission after a crash', async () => {
+test('direct prompt retries resolve by hub receipt and never repeat an acknowledged submission after a crash', async () => {
   const sid = 'direct-receipts', epoch = hub.add(sid).createdAt, text = 'deliberately repeatable text';
   const send = (submissionId: string, body = text) => client.call('agent-session-prompt', [sid, { epoch, text: body, submissionId }]);
   const route = `/v1/sessions/${sid}/prompt`, posts = () => hub.calls.filter(c => c.method === 'POST' && c.path === route);
@@ -416,16 +419,18 @@ test('direct prompt retries cannot repeat an acknowledged or ambiguous submissio
     assert.equal(posts().length, 2);
     client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
     outcome = 'normal';
-    const ack = await send('first-click'), uncertain = await send('second-click');
-    assert.equal(posts().length, 2, 'neither a positive nor an ambiguous receipt can be replayed after restart');
+    const ack = await send('first-click');
     assert.match(ack.error?.report || '', /already acknowledged/i);
-    assert.match(uncertain.error?.report || '', /possibly sent/i);
+    assert.equal(posts().length, 2, 'an acknowledged submission is not replayed after restart');
+    assert.equal((await send('second-click')).error, undefined);
+    assert.equal(posts().length, 3, 'a lost reply is resent once, after the hub reports no receipt');
+    assert.match((await send('second-click')).error?.report || '', /already acknowledged/i);
     outcome = 'busy'; assert.match((await send('third-click')).error?.report || '', /busy/);
     assert.ok((await send('third-click', 'changed text')).error);
-    assert.equal(posts().length, 3, 'a retry id cannot be rebound to other content');
+    assert.equal(posts().length, 4, 'a retry id cannot be rebound to other content');
     outcome = 'normal'; assert.equal((await send('third-click')).error, undefined);
-    assert.equal(posts().length, 4, 'a definite refusal is retryable with its original identity');
-    for (const post of posts()) assert.deepEqual(post.body, { text, epoch }, 'only hub-defined fields leave edwind');
+    assert.equal(posts().length, 5, 'a definite refusal is retryable with its original identity');
+    for (const post of posts()) assert.deepEqual(withoutId(post.body!), { text, epoch }, 'only hub-defined fields leave edwind');
   } finally { hub.handle = original; }
 });
 
@@ -455,7 +460,7 @@ test('a durable send intent is required before any prompt POST', async () => {
   } finally { fs.rmdirSync(file); fs.renameSync(file + '.saved', file); }
 });
 
-test('an acknowledged prompt stays excluded after receipt persistence fails and the daemon crashes before saving', async () => {
+test('an acknowledged prompt is recovered by its hub receipt after receipt persistence fails and the daemon crashes', async () => {
   const alpha = target('alpha'), beta = target('beta'), blocks = [{ type: 'text', text: 'keep the text and resource' }, { type: 'resource_link', uri: 'file:///remote/kept', name: 'kept' }];
   const id = await value('agent-prompt-create', [{ targets: [alpha, beta], blocks }]);
   const key = /: ([A-Za-z0-9_-]+)\*$/.exec(id)![1], file = path.join(dir.dirs.state, 'agent-prompts', key + '.json');
@@ -470,7 +475,7 @@ test('an acknowledged prompt stays excluded after receipt persistence fails and 
   const mark = hub.calls.length;
   try {
     const failed = await client.call('agent-prompt-send', [id]);
-    assert.match(failed.error.report, /acknowledged by alpha.*durable send receipt failed/i);
+    assert.match(failed.error.report, /acknowledged by alpha.*durable send receipt failed.*recovered by its hub receipt/i);
     assert.match(failed.error.report, /Sent: alpha; retained for retry: beta/);
     assert.doesNotMatch(failed.error.report, /lost reply/i);
     assert.deepEqual((await value('agent-prompt-preview', [id])).targets, [beta]);
@@ -482,21 +487,21 @@ test('an acknowledged prompt stays excluded after receipt persistence fails and 
   }
   client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   const recovered = await value('agent-prompt-preview', [id]);
-  assert.deepEqual(recovered.targets, [beta]); assert.deepEqual(recovered.possiblySent, [alpha]);
+  assert.deepEqual(recovered.targets, [alpha, beta]); assert.deepEqual(recovered.pending, [alpha]); assert.deepEqual(recovered.possiblySent, []);
   assert.equal((await client.open(id)).error, null);
   assert.equal((await client.request({ t: 'save', buf: id })).value?.saved, true);
   await value('agent-prompt-save', [id, 'receipt failure keeps blocks']);
   await value('agent-prompt-abandon', [id]); await value('kill-buffer', [id]); await value('agent-prompt-open', [id]);
-  const retarget = await client.call('agent-prompt-targets', [id, [alpha, beta]]);
-  assert.match(retarget.error?.report || '', /possibly sent/i);
+  const retarget = await client.call('agent-prompt-targets', [id, [beta]]);
+  assert.match(retarget.error?.report || '', /unresolved prompt delivery/i);
   const preview = await value('agent-prompt-preview', [id]);
-  assert.deepEqual(preview.targets, [beta]); assert.deepEqual(preview.blocks, blocks);
-  const sent = await value('agent-prompt-send', [id]); assert.deepEqual(sent.sent, ['beta']);
+  assert.deepEqual(preview.targets, [alpha, beta]); assert.deepEqual(preview.blocks, blocks);
+  const sent = await value('agent-prompt-send', [id]); assert.deepEqual(sent.sent, ['alpha', 'beta']);
   const sends = hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt'));
   assert.equal(sends.filter(c => c.path.includes('/alpha/')).length, 1);
   assert.equal(sends.filter(c => c.path.includes('/beta/')).length, 1);
   for (const send of sends) assert.deepEqual(send.body!.blocks, blocks);
-  assert.match((await client.call('agent-prompt-targets', [id, [alpha]])).error?.report || '', /possibly sent/i);
+  assert.match((await client.call('agent-prompt-targets', [id, [alpha]])).error?.report || '', /already acknowledged/i);
 });
 
 test('a durable acknowledgement survives sudden restart and bars only its exact draft and incarnation', async () => {
@@ -609,7 +614,8 @@ test('a failed draft-file write cannot let kill discard acknowledged journal edi
 test('optional enumerated elicitation fields may be skipped rather than silently supplied', async () => {
   await frame();
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Optional choices', requestedSchema: { type: 'object', properties: { color: { type: 'string', enum: ['red', 'blue'] } } } } });
-  await pending('beta', request.seq); await keys('C-c a !'); await mini('accept'); await mini('Skip field');
+  await pending('beta', request.seq); await keys('C-c a !'); await press(/^Optional choices/, 'a'); await mini('Skip field');
+  await press(/^Send these values\?/, 'y');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action: 'accept', content: {} });
 });
 
@@ -646,14 +652,14 @@ test('AS-C10: host RPC addresses a transcript without selecting it: folds, struc
   await rpc('agent-session-cancel', [sid, { epoch }]);
   await rpc('agent-session-mode', [sid, { modeId: 'auto', epoch, value: 'not a mode field' }]);
   await rpc('agent-session-config', [sid, { id: 'model', value: 'large', epoch, modeId: 'not a config field' }]);
-  await rpc('agent-session-revive', [sid, { epoch }]);
+  await assert.rejects(rpc('agent-session-revive', [sid, { epoch }]), /revive is refused/i);
   await rpc('agent-session-remove', [sid, { epoch }]);
-  assert.deepEqual(hub.calls.filter(c => c.method !== 'GET' && c.path.startsWith(`/v1/sessions/${sid}`)).map(c => [c.method, c.path.slice(`/v1/sessions/${sid}`.length), c.body]), [
+  assert.deepEqual(hub.calls.filter(c => c.method !== 'GET' && c.path.startsWith(`/v1/sessions/${sid}`)).map(c => [c.method, c.path.slice(`/v1/sessions/${sid}`.length), c.body && c.body.submissionId ? withoutId(c.body) : c.body]), [
     ['POST', '/prompt', { text: 'Sent from an ordinary host text field', epoch }], ['POST', `/epochs/${epoch}/cancel`, undefined],
     ['POST', '/mode', { modeId: 'auto', epoch }], ['POST', '/config', { id: 'model', value: 'large', epoch }],
-    ['POST', '/revive', undefined], ['DELETE', `/epochs/${epoch}?forget=true`, undefined],
+    ['DELETE', `/epochs/${epoch}?forget=true`, undefined],
   ]);
-  assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), ['prompt', 'cancel', 'mode', 'config', 'revive', 'remove'].map(action => ({ sid, epoch, action })));
+  assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), ['prompt', 'cancel', 'mode', 'config', 'remove'].map(action => ({ sid, epoch, action })));
   assert.equal(E.current, other); assert.equal(other.pt, point);
 });
 
@@ -700,4 +706,87 @@ test('AS-C11: host state subscriptions expose offered requests and steering, rej
     await until(() => api.state(b).state === 'idle', 'unsubscribed metadata still updates');
     assert.equal(states.length, heard);
   } finally { off(); }
+});
+
+// Answers need one fresh device key for exactly the displayed request; nothing else may supply it.
+async function permissionFor(sid: string) {
+  const request = hub.append(sid, { e: 'permission', toolCall: { title: `Edit ${sid}` }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }] });
+  await pending(sid, request.seq);
+  return request;
+}
+async function resolved(sid: string, req: number) {
+  hub.append(sid, { e: 'permission_resolved', req, by: 'test' });
+  for (const start = Date.now(); (await value('agent-session-pending') as Msg[]).length;) {
+    if (Date.now() - start > 8000) throw new Error('pending request was not cleared'); await sleep(10);
+  }
+}
+const answers = (sid: string) => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/permission`);
+
+for (const mode of ['direct', 'gen'] as const) test(`a Scheme program cannot answer a permission request, even with a key it marks real (${mode})`, async t => {
+  const { Ed: ed, L: l } = freshFrame(mode);
+  await ed.bootServed({ device: `forge-${mode}`, transport: transport(dir.cfg.socket) });
+  t.after(() => ed.sync.shutdown());
+  const sid = `forge-${mode}`; hub.add(sid); const request = await permissionFor(sid);
+  l.evalText(`(define-command (forge-agent-answer) (interactive)
+                (unread-editor-key! "1" #t) (call-interactively 'agent-session-answer))
+              (set-command-cooperative! 'forge-agent-answer)`);
+  ed.feedKey('<cmd:forge-agent-answer>'); await ed.whenIdle();
+  await until(() => /fresh input/i.test(ed.E.echo), `expected a fresh-input refusal, saw: ${ed.E.echo}`);
+  assert.deepEqual(answers(sid), []);
+  assert.ok((await value('agent-session-pending') as Msg[]).some(row => row.sid === sid && row.req === request.seq));
+  await resolved(sid, request.seq);
+});
+
+test('a replayed keyboard macro cannot answer a permission request', async () => {
+  await frame(); show(Ed.getBufferCreate('*Macro elsewhere*'));
+  const sid = 'macro-answer'; hub.add(sid); const request = await permissionFor(sid);
+  Ed.replayMacro(Ed.kbd('C-c a ! 1').split(' '), 1); await Ed.whenIdle();
+  await until(() => /fresh input/i.test(E.echo), `expected a fresh-input refusal, saw: ${E.echo}`);
+  assert.deepEqual(answers(sid), []);
+  await resolved(sid, request.seq);
+});
+
+test('an answer for a request rewritten after display is refused', async () => {
+  await frame(); show(Ed.getBufferCreate('*Changed request elsewhere*'));
+  const sid = 'changed-request'; hub.add(sid); const request = await permissionFor(sid);
+  await keys('C-c a !'); await until(() => /^Permission/.test((E.frame ?? E.implicit).prompt ?? ''), 'permission prompt');
+  hub.journals.get(sid)!.find(e => e.seq === request.seq)!.toolCall = { title: 'Delete everything' };
+  Ed.feedKey('1', true); await Ed.whenIdle();
+  await until(() => /request changed/i.test(E.echo), `expected a changed-request refusal, saw: ${E.echo}`);
+  assert.deepEqual(answers(sid), []);
+  await resolved(sid, request.seq);
+});
+
+test('a replaced incarnation is stale for cancel, remove, mode, config, revive and send from the displayed view', async () => {
+  await frame();
+  const modes = { availableModes: [{ id: 'auto', name: 'Automatic' }] }, configOptions = [{ id: 'model', name: 'Model', options: [{ value: 'large' }] }];
+  for (const action of ['cancel', 'remove', 'mode', 'config', 'revive', 'send']) {
+    const sid = `replaced-${action}`, old = hub.add(sid, [{ seq: 1, e: 'session', modes, configOptions }]);
+    show(await Ed.agentSessions.open(sid)); await Ed.whenIdle();
+    // The hub now lists a new incarnation under the same SID; the view still shows the old one.
+    hub.sessions.set(sid, { ...structuredClone(old), createdAt: old.createdAt + 1 });
+    const mark = hub.calls.length;
+    if (action === 'revive') await assert.rejects(Ed.agentSessions.rpc('agent-session-revive', [sid, { epoch: old.createdAt }]), /session.*replaced/i);
+    else if (action === 'remove') { const rejected = rejectingPicker('agent-session-remove'); await mini('yes'); await rejected; }
+    else await assert.rejects(L.call(`agent-session-${action === 'send' ? 'quick-prompt' : action}`,
+      action === 'mode' ? ['auto'] : action === 'config' ? ['model', 'large'] : action === 'send' ? ['to the old incarnation'] : []), /session.*replaced/i);
+    assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), [], `${action} sent a mutation`);
+    assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), []);
+  }
+});
+
+test('revive is refused even for the current incarnation, because the hub cannot guard it', async () => {
+  const sid = 'unguarded-revive', epoch = hub.add(sid).createdAt;
+  assert.match((await client.call('agent-session-revive', [sid, { epoch }])).error?.report || '', /revive is refused/i);
+  assert.deepEqual(hub.calls.filter(c => c.path.startsWith(`/v1/sessions/${sid}/`) && c.method !== 'GET'), []);
+});
+
+test('edwind refuses to deliver a prompt to a hub without idempotent delivery', async () => {
+  const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'legacy hub' }]), mark = hub.calls.length;
+  hub.promptDelivery = false;
+  try {
+    for (const [command, args] of [['agent-prompt-send', [id]], ['agent-session-prompt', ['alpha', { epoch: target('alpha').epoch, text: 'direct', submissionId: 'legacy-click' }]]] as const)
+      assert.match((await client.call(command, [...args])).error?.report || '', /must support idempotency-key-v1/);
+  } finally { hub.promptDelivery = true; }
+  assert.deepEqual(hub.calls.slice(mark).filter(c => c.method === 'POST'), []);
 });

@@ -109,7 +109,7 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
       });
     }
   };
-  const engine = installAgentPrompts(host, backend, { steer: server.cfg.agentHub?.steer === true, requireIdempotency: false, scope: server.cfg.agentHub!.url });
+  const engine = installAgentPrompts(host, backend, { steer: server.cfg.agentHub?.steer === true, scope: server.cfg.agentHub!.url });
   const offBatch = buffers.on('afterBatch', sb => {
     if (!owned.has(sb)) return;
     try { persist(sb); }

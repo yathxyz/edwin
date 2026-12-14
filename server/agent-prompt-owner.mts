@@ -93,7 +93,7 @@ const nameOf = (d: Draft) => `*Agent Prompt: ${d.key}*`;
 const idOf = (d: Draft) => `name:${nameOf(d)}`;
 const namedFile = 'named.json';
 
-export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend, options: { steer: boolean; requireIdempotency: boolean; scope: string }): { stop(): Promise<void> } {
+export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend, options: { steer: boolean; scope: string }): { stop(): Promise<void> } {
   const { store } = host, scope = host.hash(options.scope);
   const drafts = new Map<string, Draft>(), sending = new Set<string>();
   function privateFree(data: string): string {
@@ -112,8 +112,8 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     const possiblySent = targetsOf(v.possiblySent === undefined && draft ? [] : v.possiblySent);
     const all = [...targets, ...acknowledged, ...possiblySent];
     if (new Set(all.map(targetKey)).size !== all.length || (v.scope === undefined && intents.length)) fail('Invalid persisted prompt delivery record');
-    // An unscoped legacy destination imported into native cannot bind itself to the current hub.
-    return { key, scope, targets: draft && v.scope === undefined && options.requireIdempotency ? targetsOf(targets.map(t => t.sid), true) : targets, acknowledged, possiblySent, intents };
+    // An unscoped legacy destination cannot bind itself to the current hub.
+    return { key, scope, targets: draft && v.scope === undefined ? targetsOf(targets.map(t => t.sid), true) : targets, acknowledged, possiblySent, intents };
   }
   function random() {
     const id = host.randomId();
@@ -203,12 +203,10 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     persist({ ...d, targets: next }); d.targets = next; update(d); return next;
   });
 
-  async function idempotent(required: boolean): Promise<boolean> {
+  async function requireIdempotency() {
     const info = await backend.request('GET', 'info');
     if (!object(info)) fail('Invalid agent hub information; prompt delivery was not attempted');
-    const supported = info.promptDelivery === 'idempotency-key-v1';
-    if (!supported && required) fail('The agent hub must support idempotency-key-v1 to deliver or recover prompts');
-    return supported;
+    if (info.promptDelivery !== 'idempotency-key-v1') fail('The agent hub must support idempotency-key-v1 to deliver or recover prompts');
   }
   async function checkDestination(sid: string, epoch: number, content: PromptContent) {
     if ('blocks' in content) {
@@ -221,18 +219,17 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     }
     await backend.requireSession(sid, epoch);
   }
-  function acknowledge(d: Delivery, target: Target, targets: Target[], possiblySent: Target[], intents: Intent[], recoverable: boolean) {
+  function acknowledge(d: Delivery, target: Target, targets: Target[], possiblySent: Target[], intents: Intent[]) {
     const acknowledged = [...d.acknowledged, target];
     try { persist({ ...d, targets, acknowledged, possiblySent, intents }); }
     catch (e) {
-      const hint = recoverable ? 'On restart this destination must be recovered by its hub receipt' : 'On restart this destination may be marked possibly sent; it will not be retried';
-      fail(`Prompt acknowledged by ${target.sid}, but durable send receipt failed: ${messageOf(e)}. ${hint}`);
+      fail(`Prompt acknowledged by ${target.sid}, but durable send receipt failed: ${messageOf(e)}. On restart this destination must be recovered by its hub receipt`);
     } finally { Object.assign(d, { targets, acknowledged, possiblySent, intents }); }
   }
   async function deliverIdempotent(d: Delivery, target: Target, content: PromptContent) {
     const { sid } = target, epoch = epochOf(target.epoch), existing = intentFor(d, target);
     const intent = existing ?? { sid, body: { epoch, ...content, submissionId: random() } };
-    const acknowledgeIntent = () => acknowledge(d, target, d.targets.filter(t => !same(t, target)), d.possiblySent, d.intents.filter(i => i !== intent), true);
+    const acknowledgeIntent = () => acknowledge(d, target, d.targets.filter(t => !same(t, target)), d.possiblySent, d.intents.filter(i => i !== intent));
     if (existing) {
       // A transport failure, HTTP error (including 404), or malformed receipt is not a negative receipt.
       const receipt = await backend.request('GET', `sessions/${sid}/epochs/${epoch}/prompt_receipts/${existing.body.submissionId}`);
@@ -253,32 +250,10 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     acknowledgeIntent();
     return reply;
   }
-  async function deliverLegacy(d: Delivery, target: Target, content: PromptContent) {
-    const { sid } = target, epoch = epochOf(target.epoch), remaining = d.targets, earlier = d.possiblySent;
-    await checkDestination(sid, epoch, content);
-    let awaitingReply = false;
-    try {
-      const reply = await backend.request('POST', `sessions/${sid}/prompt`, { epoch, ...content }, () => {
-        const targets = remaining.filter(t => t !== target), possiblySent = [...earlier, target];
-        persist({ ...d, targets, possiblySent }); d.targets = targets; d.possiblySent = possiblySent;
-        awaitingReply = true;
-      });
-      awaitingReply = false;
-      acknowledge(d, target, d.targets, earlier, d.intents, false);
-      return reply;
-    } catch (e) {
-      // Only a definite client-error refusal (e.g. busy) releases a legacy durable intent.
-      if (awaitingReply && object(e) && e.status >= 400 && e.status < 500 && e.status !== 408) {
-        try { persist({ ...d, targets: remaining, possiblySent: earlier }); d.targets = remaining; d.possiblySent = earlier; }
-        catch (err) { fail(`${messageOf(e)}. Could not record refusal: ${messageOf(err)}`); }
-      }
-      throw e;
-    }
-  }
-  function deliver(d: Delivery, target: Target, content: PromptContent, supported: boolean) {
+  function deliver(d: Delivery, target: Target, content: PromptContent) {
     if (target.epoch === null) fail(`${target.sid} has an unbound legacy destination; explicitly retarget this draft before sending`);
     requireUnsent(d, target);
-    return supported ? deliverIdempotent(d, target, content) : deliverLegacy(d, target, content);
+    return deliverIdempotent(d, target, content);
   }
   if (options.steer) {
     command('agent-prompt-send', async (args, buf) => {
@@ -287,7 +262,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
         const p = await snapshot(d), sent: string[] = [];
         if (!p.targets.length) fail(`This draft has no remaining destinations.${uncertain(d)}`);
         if (!d.intents.length && empty(p.blocks)) fail('This prompt is empty');
-        const supported = await idempotent(options.requireIdempotency || d.intents.length > 0);
+        await requireIdempotency();
         const blocks = backend.clean(p.blocks);
         // Resolve existing receipts before trying untouched destinations, even after a retarget reordered the list.
         const targets = d.intents.length ? [...p.targets.filter(t => intentFor(d, t)), ...p.targets.filter(t => !intentFor(d, t))] : p.targets;
@@ -295,7 +270,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
           for (const target of targets) {
             try {
               if (!intentFor(d, target) && empty(blocks)) fail('This prompt is empty');
-              await deliver(d, target, { blocks }, supported);
+              await deliver(d, target, { blocks });
             } finally {
               if (d.acknowledged.includes(target)) sent.push(target.sid);
               update(d);
@@ -325,13 +300,13 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
           const all = [...d.targets, ...d.acknowledged, ...d.possiblySent];
           if (all.length !== 1 || !same(all[0], target)) fail('The submissionId does not match the recorded prompt and destination');
           requireUnsent(d, target);
-          if (prior.scope === undefined && options.requireIdempotency) fail('This legacy direct submission has no agent hub binding');
+          if (prior.scope === undefined) fail('This legacy direct submission has no agent hub binding');
           existing = intentFor(d, target);
           if (existing && !('text' in existing.body)) fail('Invalid direct prompt delivery record');
         } else d = { ...fresh(key, [target]), digest: digest ?? fail('Prompt text is required for a new direct submission') };
         if (!existing && body === undefined) fail('Prompt text is required for this direct submission');
-        const supported = await idempotent(options.requireIdempotency || !!existing);
-        try { return await deliver(d, d.targets[0], { text: backend.clean(body ?? '') }, supported); }
+        await requireIdempotency();
+        try { return await deliver(d, d.targets[0], { text: backend.clean(body ?? '') }); }
         catch (e) { fail(`${messageOf(e)}${uncertain(d)}`); }
       } finally { sending.delete(key); }
     });

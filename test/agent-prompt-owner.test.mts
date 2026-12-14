@@ -58,7 +58,7 @@ function fixture() {
       return { accepted: true };
     }
   };
-  const mount = (requireIdempotency = true, scope = 'https://hub.invalid') => {
+  const mount = (scope = 'https://hub.invalid') => {
     const buffers = new Map<string, { text: string; save: (text: string, receipt?: boolean) => void }>();
     const commands = new Map<string, (args: unknown[], buf?: string) => Promise<unknown>>(), warnings: string[] = [];
     const host: AgentPromptHost = {
@@ -75,7 +75,7 @@ function fixture() {
       attachment(file, { mimeType }) { return { type: 'resource_link', name: file, uri: `file:///${file}`, mimeType }; },
       validateUri(uri) { new URL(uri); }
     };
-    const engine = installAgentPrompts(host, backend, { steer: true, requireIdempotency, scope });
+    const engine = installAgentPrompts(host, backend, { steer: true, scope });
     function call(name: string, ...args: unknown[]) { return commands.get(name)!(args); }
     function edit(id: string, text: string) { const b = buffers.get(id)!; b.text = text; b.save(text); }
     return { call, edit, stop: engine.stop, warnings };
@@ -178,25 +178,23 @@ test('capability downgrade and hub scope changes cannot bypass pending intents',
   const direct = { epoch: alpha.epoch, submissionId: 'direct-retry' };
   await assert.rejects(old.call('agent-session-prompt', alpha.sid, { ...direct, text: 'retain' }), /Lost reply/);
   f.hub.delivery = false; f.hub.outcome = 'ok';
-  const legacy = f.mount(false);
-  await assert.rejects(legacy.call('agent-prompt-send', id), /must support idempotency-key-v1/);
-  await assert.rejects(legacy.call('agent-session-prompt', alpha.sid, direct), /must support idempotency-key-v1/);
-  const foreign = f.mount(true, 'https://other.invalid');
+  await assert.rejects(old.call('agent-prompt-send', id), /must support idempotency-key-v1/);
+  await assert.rejects(old.call('agent-session-prompt', alpha.sid, direct), /must support idempotency-key-v1/);
+  const foreign = f.mount('https://other.invalid');
   assert.deepEqual(await foreign.call('agent-prompt-drafts'), []);
   assert.equal(foreign.warnings.length, 1);
   await assert.rejects(foreign.call('agent-session-prompt', alpha.sid, direct), /does not belong to this agent hub/);
   assert.equal(f.posts.length, 2);
 });
 
-test('an ambiguous legacy destination is never retried after negotiating a hub upgrade', async () => {
-  const f = fixture(), legacy = f.mount(false), id = await legacy.call('agent-prompt-create', { ...alpha, text: 'legacy' });
-  f.hub.delivery = false; f.hub.outcome = 'lost-after-accept';
-  await assert.rejects(legacy.call('agent-prompt-send', id), /possibly sent/i);
-  assert.deepEqual(f.posts, [{ route: 'sessions/alpha/prompt', body: { epoch: 5, blocks: [{ type: 'text', text: 'legacy' }] } }]);
-  const capable = f.mount(); f.hub.delivery = true; f.hub.outcome = 'ok';
-  await assert.rejects(capable.call('agent-prompt-send', id), /possibly sent/i);
-  await assert.rejects(capable.call('agent-prompt-targets', id, [alpha]), /possibly sent/i);
-  assert.equal(f.posts.length, 1);
+test('a destination an older edwind marked possibly sent is never retried', async () => {
+  const f = fixture(), old = f.mount(), id = await old.call('agent-prompt-create', { ...alpha, text: 'legacy' }) as string;
+  const file = `${draftKey(id)}.json`, ledger = JSON.parse(f.files.get(file)!);
+  f.files.set(file, JSON.stringify({ ...ledger, targets: [], possiblySent: [alpha] }) + '\n');
+  const current = f.mount();
+  await assert.rejects(current.call('agent-prompt-send', id), /possibly sent/i);
+  await assert.rejects(current.call('agent-prompt-targets', id, [alpha]), /possibly sent/i);
+  assert.equal(f.posts.length, 0);
 });
 
 test('recall redacts broker-provided blocks before opening, naming, and capturing an intent', async () => {

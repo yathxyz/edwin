@@ -784,8 +784,8 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
       });
     action('cancel', (s, epoch) => hub.request('POST', `${s}/epochs/${epoch}/cancel`));
     action('remove', (s, epoch) => hub.request('DELETE', `${s}/epochs/${epoch}?forget=true`));
-    // Revive has no hub-side guard: a replacement after requireSession can receive this POST.
-    action('revive', s => hub.request('POST', `${s}/revive`));
+    // The hub's revive route takes no epoch, so a replacement after requireSession could receive it.
+    action('revive', () => { throw new Error('Revive is refused: the agent hub has no incarnation-guarded revive route'); });
     action('mode', (s, epoch, { modeId }) => hub.request('POST', `${s}/mode`, { modeId, epoch }), body => {
       if (typeof body?.modeId !== 'string' || !body.modeId) throw new Error('modeId must be a non-empty string');
     });

@@ -9412,8 +9412,15 @@ frame, host page or terminal. An admitted client can already edit the user's fil
 Edwin compares a permission or elicitation answer with the request the user saw before sending. The
 hub does not verify the displayed request on acceptance: a replaced question can receive the old answer.
 
+`agent-session-answer` shows the request, then reads one key while it stays displayed: a digit for a
+permission option (`0` cancels the request), `a`/`d`/`c` to accept, decline or cancel an elicitation,
+and `y`/`n` to send the typed form values. Only a physical key in that frame, or a trusted click on
+the echo-area choice, counts. A Scheme program, an unread key or a replayed keyboard macro is refused
+with “Confirmation requires fresh input”. A request with more than nine options must be answered on
+the hub. Revive is refused: the hub's revive route cannot be bound to an incarnation.
+
 `M-x agent-sessions`, `agent-session-open`, `agent-session-start`, `agent-session-cancel`,
-`agent-session-remove`, `agent-session-revive`, `agent-session-mode`, `agent-session-config`,
+`agent-session-remove`, `agent-session-mode`, `agent-session-config`,
 `agent-prompt-compose`, `agent-session-quick-prompt`, `agent-session-answer` (global),
 `agent-prompt-preview`, `agent-prompt-send`, `agent-prompt-abandon`, `agent-prompt-targets`,
 `agent-prompt-attach-file`, `agent-prompt-attach-buffer`, `agent-prompt-attach-region`,
@@ -9424,7 +9431,7 @@ Sessions list, Motion state: `RET` open, `g r`/`r` refresh, `a` start, `c` cance
 Host pages call `await Ed.agentSessions.rpc('agent-sessions-toggle-exited')` and receive the canonical
 list buffer id; this changes presentation only, never a hub session. Transcript, Motion state: `TAB` fold, `] ]`/`[ [` next/previous
 prompt, `RET` visit tool location, `d` diff, `p` compose, `P` quick prompt, `R` recall, `c` cancel,
-`!` answer, `m` mode, `o` config option, `v` revive, `g r` refresh, `q` quit. Prompt minor mode takes
+`!` answer, `m` mode, `o` config option, `g r` refresh, `q` quit. Prompt minor mode takes
 precedence over Markdown: `C-c C-c` send, `C-c C-k` abandon, `C-c C-p` preview. Other prompt-engineering
 commands are available through M-x, with ordinary editing and completion throughout.
 Global `C-c a !` answers pending work and `C-c a p` composes from any buffer (with session completion).
@@ -9452,6 +9459,10 @@ presentation commands. `id` is `buffer.id`; `sid` is the hub session id; **`epoc
 offsets. Explicit-buffer presentation commands do not select another frame/window or change an unrelated point.
 For a particular unselected card, pass `frame.point()` as the position and apply the returned point with
 `frame.setPoint(result.point)`; these existing frame methods do not take keyboard focus.
+`agent-session-permission` and `agent-session-elicitation` are unchanged for host pages: Edwin cannot
+see a page's input, so the page itself must show the exact request it fetched and send its `requestKey`
+only from its own trusted click (`event.isTrusted`) on its own control. The daemon still refuses a
+changed request or replaced incarnation.
 
 | Command | Arguments | Result |
 |---|---|---|
@@ -9464,10 +9475,10 @@ For a particular unselected card, pass `frame.point()` as the position and apply
 | `agent-session-location` | `[{sid, epoch, seq, location}]` | Canonical file buffer id after validating the structural tool event/location and local host; rejects replacement before filesystem access. |
 | `agent-session-permission` | `[sid, {req, epoch, requestKey, outcome}]` | Hub JSON acknowledgement. `outcome` is `{outcome:'selected', optionId}` from the shown options, or `{outcome:'cancelled'}`. |
 | `agent-session-elicitation` | `[sid, {req, epoch, requestKey, response}]` | Hub JSON acknowledgement. `response` is `{action:'accept', content:{...}}`, `{action:'decline'}` or `{action:'cancel'}`; use the shown form schema. URL requests remain explicit and are never automatically opened. |
-| `agent-session-cancel` / `agent-session-remove` / `agent-session-revive` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). |
+| `agent-session-cancel` / `agent-session-remove` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). `agent-session-revive` is always refused. |
 | `agent-session-mode` | `[sid, {epoch, modeId}]` | Hub JSON acknowledgement; choose from the shown `modes.availableModes`. |
 | `agent-session-config` | `[sid, {epoch, id:optionId, value}]` | Hub JSON acknowledgement; choose from the shown `configOptions`. An old hub's 404/405/501 rejects with an explicit unsupported-config explanation. |
-| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission; it stays local on legacy hubs. |
+| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission. Refused unless the hub advertises `promptDelivery: "idempotency-key-v1"`. |
 
 For a direct prompt, generate `submissionId` once when the user chooses Send (for example,
 `crypto.randomUUID()`; 1–64 ASCII letters, digits, `_` or `-`). **Persist the id with the displayed
@@ -9753,10 +9764,9 @@ agent-live stub smoke: 9 checks passed; 25 HTTP calls, all GET; token/header out
   request version. A same-incarnation replacement after Edwin's check can receive the answer. Other
   routes may ignore even the epoch. These races require atomic preconditions at the hub, not another
   client-side GET.
-- **Receipt durability:** on legacy hubs, delivery can be ambiguous, including a crash just after
-  recording intent but before transmitting. edwind reports “possibly sent” rather than risking a
-  duplicate. On [hubs with receipts](standalone.md#agent-hub-sessions), Edwin can reconcile a lost
-  reply. Receipts cannot reconstruct sends made before durable receipts were introduced.
+- **Receipt durability:** Edwin sends prompts only to [hubs with receipts](standalone.md#agent-hub-sessions)
+  and reconciles a lost reply by receipt. A destination an older Edwin marked “possibly sent” stays
+  refused: receipts cannot reconstruct sends made before durable receipts were introduced.
 - **Config in flight:** the supplied `sessions.rs` has no config route. Send the specified new endpoint and
   explain unsupported responses; never pretend that changing a local model label steered the agent.
 - **Transport:** require HTTPS for non-loopback addresses unless `allowCleartext: true` explicitly
