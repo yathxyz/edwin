@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.2
+
 - Edwind's `list-threads` now opens a private, paged report. Use `[` and
   `]` to page, `RET` to visit your thread's buffer, `d` to reopen its
   debugger, and `i` to interrupt it. Other clients' threads are visible
