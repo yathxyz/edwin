@@ -4,7 +4,7 @@ Design for [row 13](../scheme-moves.md). Move editor policy, not the notes index
 Brain credentials, process access or the shared-buffer owner. This is Markdown
 and Brain, not an Org major mode. The interfaces below are proposals.
 
-## What the code does now
+## Starting point
 
 - [`notes.ts`](../../src/notes.ts) owns the date prompt/history, calendar shorthand,
   note-ID commands, template selection and expansion, dailies and `journal-today`.
@@ -64,6 +64,9 @@ and Brain, not an Org major mode. The interfaces below are proposals.
 
 Use an opaque session and typed records. Do not expose a caller-supplied URL,
 credential, arbitrary CLI argument list, or arbitrary `server-eval-async` form.
+A Brain client signs in by default. Only the dedicated host environment
+variable selects a narrow token instead. Selecting a backend does not select
+a credential; Scheme, frame options and prompts cannot override this choice.
 
 | Proposed operation | Contract |
 |---|---|
