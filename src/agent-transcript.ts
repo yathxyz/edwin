@@ -62,7 +62,7 @@ H.bufferMeta = (b, locals, ver) => {
    A view names what a frame displays: the buffer, sid and epoch. It holds nothing the host must end. Scheme gets
    pages of at most 64 span records tagged with the publication serial, labels of at most 256 units with controls
    blanked, and one-based positions. Fold choices stay here, keyed by span id, so a live publication reapplies them. */
-interface View { frame: object; buffer: EdBuffer; sid: string; epoch: number; __print(): string }
+interface View { frame: object; buffer: EdBuffer; sid: string; epoch: number; tool?: { seq: number; locations: Wire[] }; __print(): string }
 const views = new WeakSet<object>(), PAGE = 64;
 const label = (x: unknown) => oneLine(x).slice(0, 256);
 const one = (n: unknown) => (typeof n === 'number' ? n + 1 : false);
@@ -87,24 +87,24 @@ L.D('agent-view', '[BUFFER]', 'The transcript BUFFER shows as #(VIEW SID EPOCH H
   views.add(v);
   return [v as unknown as SchemeValue, label(m.sid), m.epoch, m.head, presentation(buffer).serial];
 });
-L.D('agent-spans', 'VIEW FROM COUNT [KIND]', 'Up to 64 span records from index FROM, or with a negative COUNT before FROM, nearest first, as #(SERIAL TOTAL RECORDS NEXT). With KIND, only spans of that kind. NEXT continues the page, or is #f. A record is #(ID SEQ KIND START END FOLD-START FOLD-END FOLDED? LOCATIONS DIFFS); FOLD-START and FOLD-END are #f when the span does not fold.', ([x, from, n, kind]: SchemeValue[]) => {
+L.D('agent-spans', 'VIEW FROM COUNT [KIND]', 'Up to 64 span records from index FROM, or with a negative COUNT before FROM, nearest first, as #(SERIAL TOTAL RECORDS NEXT). With KIND, only spans of that kind. NEXT continues the page, or is #f. A record is #(INDEX SEQ KIND START END FOLD-START FOLD-END FOLDED? LOCATIONS DIFFS); INDEX names the span at SERIAL, and FOLD-START and FOLD-END are #f when the span does not fold.', ([x, from, n, kind]: SchemeValue[]) => {
   const { p } = viewOf(x), spans = p.meta.spans, back = typeof n === 'number' && n < 0, want = Math.min(count(back ? -n : n), PAGE);
   const only = L.absent(kind) ? null : L.S.sym(kind).name, records: SchemeValue[] = [];
   let k = Math.min(count(from), spans.length) - (back ? 1 : 0);
   for (; records.length < want && k >= 0 && k < spans.length; k += back ? -1 : 1) {
     const s = spans[k], f = foldable(s);
     if (only !== null && s.kind !== only) continue;
-    records.push([label(s.id), s.seq, intern(label(s.kind)), s.start + 1, s.end + 1, f ? s.foldStart! + 1 : false, f ? s.foldEnd! + 1 : false,
+    records.push([k, s.seq, intern(label(s.kind)), s.start + 1, s.end + 1, f ? s.foldStart! + 1 : false, f ? s.foldEnd! + 1 : false,
       f && (p.choices.get(s.id) ?? s.folded === true), Array.isArray(s.locations) ? s.locations.length : 0, Array.isArray(s.diffs) ? s.diffs.length : 0]);
   }
   return [p.serial, spans.length, records, back ? (k >= 0 ? k + 1 : false) : (k < spans.length ? k : false)];
 });
-L.D('agent-fold', 'VIEW SERIAL CHOICES', 'Close or open the spans of CHOICES, a list of (ID . CLOSED?), read at SERIAL. Returns #t, or stale when the transcript was published since.', ([x, serial, choices]: SchemeValue[]) => {
+L.D('agent-fold', 'VIEW SERIAL CHOICES', 'Close or open the spans of CHOICES, a list of (INDEX . CLOSED?), read at SERIAL. Returns #t, or stale when the transcript was published since.', ([x, serial, choices]: SchemeValue[]) => {
   const { v, p } = viewOf(x);
   if (serial !== p.serial) return intern('stale');
-  const ids = new Map(p.meta.spans.map(s => [s.id, s])), wanted = L.arr(choices).map(c => {
-    const s = c instanceof L.Pair && typeof c.car === 'string' ? ids.get(c.car) : undefined;
-    return s && foldable(s) ? [s.id, L.truthy((c as SchemePair).cdr)] as const : signal('user-error', 'No foldable transcript block with that id', c) as never;
+  const wanted = L.arr(choices).map(c => {
+    const s = c instanceof L.Pair && Number.isInteger(c.car) ? p.meta.spans[c.car as number] : undefined;
+    return s && foldable(s) ? [s.id, L.truthy((c as SchemePair).cdr)] as const : signal('user-error', 'No foldable transcript block at that index', c) as never;
   });
   for (const [id, closed] of wanted) p.choices.set(id, closed);
   folds(v.buffer, p); Ed.scheduleRender(); return true;
@@ -115,23 +115,28 @@ L.D('agent-fold-all', 'VIEW CLOSED?', 'Close, or open, every span of VIEW that f
   folds(v.buffer, p); Ed.scheduleRender(); return true;
 });
 L.D('agent-tool', 'VIEW', 'The tool at point in VIEW as #(SEQ LOCATIONS DIFFS), or #f. At most 64 locations #(PATH LINE) and 64 diffs #(PATH OLD-START OLD-END NEW-START NEW-END); a missing line or position is #f.', ([x]: SchemeValue[]) => {
-  const s = toolAt(viewOf(x).v.buffer);
+  const { v } = viewOf(x), s = toolAt(v.buffer);
   if (!s) return false;
-  return [s.seq, locationsOf(s).map(l => [label(l.path), typeof l.line === 'number' ? l.line : false]),
+  // agent-visit-location resolves an index against this list, the one Scheme was shown.
+  v.tool = { seq: s.seq, locations: locationsOf(s).map(l => ({ ...l })) };
+  return [s.seq, v.tool.locations.map(l => [label(l.path), typeof l.line === 'number' ? l.line : false]),
     (Array.isArray(s.diffs) ? s.diffs : []).slice(0, PAGE).map(d => [label(d.path), one(d.oldStart), one(d.oldEnd), one(d.newStart), one(d.newEnd)])];
 });
-/* The tool, its location and the frame come from the host at the moment of the visit, never from Scheme. */
-Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SEQ INDEX', 'Visit location INDEX of tool SEQ, the tool at point in VIEW, the selected transcript. Returns #f.', async ([x, seq, index]) => {
+/* The view, the tool at point and the location come from the host, never from Scheme: before the hub is asked and
+   again once it answers. INDEX picks from the list agent-tool showed on this view. */
+function visiting(x: SchemeValue, seq: SchemeValue): View {
   const { v } = viewOf(x);
-  if (v.frame !== (E.frame ?? E.implicit) || v.buffer !== E.current) return signal('user-error', 'This view is not the selected transcript');
-  const s = toolAt(v.buffer);
-  if (!s || s.seq !== seq) return signal('user-error', 'Point is no longer on that tool');
-  const location = locationsOf(s)[Number.isInteger(index) ? index as number : -1];
+  if (v.frame !== (E.frame ?? E.implicit) || v.buffer !== E.current) return signal('user-error', 'This view is not the selected transcript') as never;
+  if (toolAt(v.buffer)?.seq !== seq || v.tool?.seq !== seq) return signal('user-error', 'Point is no longer on that tool') as never;
+  return v;
+}
+Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SEQ INDEX', 'Visit location INDEX, as agent-tool gave it on VIEW, of tool SEQ, the tool at point in VIEW, the selected transcript. Returns #f.', async ([x, seq, index]) => {
+  const v = visiting(x, seq), location = v.tool!.locations[Number.isInteger(index) ? index as number : -1];
   if (!location) return signal('user-error', 'The tool at point has no such location');
-  const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: v.sid, epoch: v.epoch, seq: s!.seq, location }]);
+  const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: v.sid, epoch: v.epoch, seq, location }]);
   const id = typeof value === 'string' ? value : object(value) && typeof value.id === 'string' ? value.id : null;
   if (!id) return signal('user-error', 'No file returned for this tool location');
-  if (!frameLive(v.frame)) return signal('user-error', 'The frame of this transcript view has closed');
+  visiting(x, seq);
   const target = await Ed.agentSessions.show(id);
   const n = typeof location.line === 'number' ? Math.max(1, Math.trunc(location.line)) : 1;
   target.pt = Ed.lineStartB(target, n);

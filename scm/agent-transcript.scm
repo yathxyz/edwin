@@ -2,7 +2,8 @@
 ;;; the spans, the fold choices and the hub. Scheme reads pages of at most 64 span records, each tagged with the
 ;;; serial of the publication it came from, and starts again when a page or a fold meets a newer one.
 
-;; A record: #(ID SEQ KIND START END FOLD-START FOLD-END FOLDED? LOCATIONS DIFFS), with one-based positions.
+;; A record: #(INDEX SEQ KIND START END FOLD-START FOLD-END FOLDED? LOCATIONS DIFFS), with one-based positions.
+;; INDEX names the span only at the serial of its page.
 (define (agent--start r) (vector-ref r 3))
 (define (agent--end r) (vector-ref r 4))
 (define (agent--fold-start r) (vector-ref r 5))

@@ -25,17 +25,19 @@ function setup(mode: 'direct' | 'gen') {
   Ed.boot({ host: (ctx as Runtime).EdHost });
   Ed.makeFrame(null, { backend: { size: () => ({ cols: 100, rows: 30 }), draw() {} } });
   Ed.installAgentSessions(true);
-  const rpcs: unknown[][] = [];
-  Ed.agentSessions.rpc = async (...args: unknown[]) => { rpcs.push(args); return 'visited'; };
-  Ed.agentSessions.show = async () => Ed.getBufferCreate('visited');
+  const rpcs: unknown[][] = [], shown: string[] = [], hub = { during: () => {} }, pageRpc = Ed.agentSessions.rpc;
+  // The hub answers a location with a file id; DURING runs while that call is in flight.
+  Ed.agentSessions.rpc = async (...args: unknown[]) => { rpcs.push(args); hub.during(); return 'visited'; };
+  Ed.agentSessions.show = async (id: string) => { shown.push(id); return Ed.getBufferCreate('visited'); };
   function show(name: string, t: ReturnType<typeof transcript>) {
     const b = Ed.getBufferCreate(name); Ed.setWindowBuffer(b); E.current = b;
     b.text = t.text; L.call('agent-transcript-mode', []);
     Ed.agentTranscript.install(b, t.meta, b.ver); return b;
   }
   const publish = (b: unknown, t: ReturnType<typeof transcript>) => { (b as { text: string }).text = t.text; Ed.agentTranscript.install(b, t.meta, (b as { ver: number }).ver); };
-  return { Ed, L, E, rpcs, show, publish };
+  return { Ed, L, E, rpcs, shown, hub, pageRpc, show, publish };
 }
+const plain = (x: unknown) => JSON.parse(JSON.stringify(x));
 const refused = async (f: () => unknown, re: RegExp) => assert.rejects(async () => { await f(); }, re);
 const folded = (b: { folds: { s: number; e: number }[] }, s: Span) => b.folds.some(f => f.s === s.foldStart && f.e === s.foldEnd);
 
@@ -60,6 +62,11 @@ for (const mode of ['direct', 'gen'] as const) {
     await refused(() => L.call('agent-session-toggle-fold', [b, 0]), /one-based buffer position/);
     await refused(() => L.call('agent-session-next-prompt', [b, '3']), /one-based buffer position/);
     await refused(() => L.call('agent-session-open-folds', ['*Agent: keys*']), /Open the transcript buffer/);
+    L.call('agent-transcript-mode', []); b.pt = t2.start; Ed.feedKey('TAB'); await Ed.whenIdle();
+    assert.ok(folded(b, t2), 'TAB is still bound after the mode is entered again');
+    const t4 = transcript(['tool']), other = show('*Agent: keys 2*', t4);
+    other.pt = 0; Ed.feedKey('TAB'); await Ed.whenIdle();
+    assert.ok(!folded(other, t4.meta.spans[0]), 'TAB is bound in a second transcript buffer');
     for (const c of ['agent-session-toggle-fold', 'agent-session-next-prompt', 'agent-session-diff', 'agent-session-visit-location'])
       assert.equal(L.prop(L.intern(c), 'evil-repeat'), L.intern('abort'));
   });
@@ -108,8 +115,8 @@ for (const mode of ['direct', 'gen'] as const) {
     const b = show('*Agent: forged*', t);
     L.evalText(`(define forged-view #f)
       (define-command (forged-visit) (interactive)
-        (let* ((view (or forged-view (vector-ref (agent-view) 0))) (tool (agent-tool (vector-ref (agent-view) 0))))
-          (agent-visit-location view (vector-ref tool 0) 1)))
+        (let* ((own (vector-ref (agent-view) 0)) (tool (agent-tool own)))
+          (agent-visit-location (or forged-view own) (vector-ref tool 0) 1)))
       (set-command-cooperative! 'forged-visit)
       (define-key agent-transcript-mode-map "RET" 'forged-visit)`);
     b.pt = t.meta.spans[0].start; Ed.feedKey('RET'); await Ed.whenIdle();
@@ -122,7 +129,7 @@ for (const mode of ['direct', 'gen'] as const) {
     L.set('forged-view', false);
     b.pt = t.meta.spans[1].start; Ed.feedKey('RET'); await Ed.whenIdle();
     assert.equal(rpcs.length, 1, 'the real location still reaches the host');
-    assert.deepEqual((rpcs[0][1] as { location: unknown }[])[0].location, { path: 'b.ts', line: 2 });
+    assert.deepEqual(plain((rpcs[0][1] as { location: unknown }[])[0].location), { path: 'b.ts', line: 2 });
   });
 
   test(`${mode}: RET's picker survives live publications and refuses once point leaves the tool`, async () => {
@@ -134,10 +141,61 @@ for (const mode of ['direct', 'gen'] as const) {
     for (const n of [1, 2, 3]) publish(b, transcript(['message', 'tool', 'tool', ...Array(n).fill('message')], 1, two));
     Ed.feedKey('RET'); await Ed.whenIdle();
     assert.ok(!E.mini, 'no second prompt'); assert.equal(rpcs.length, 1);
-    assert.deepEqual((rpcs[0][1] as { location: unknown }[])[0].location, { path: 'a.ts', line: 1 });
+    assert.deepEqual(plain((rpcs[0][1] as { location: unknown }[])[0].location), { path: 'a.ts', line: 1 });
     Ed.setWindowBuffer(b); E.current = b; b.pt = t.meta.spans[1].start; Ed.feedKey('RET'); await until(() => E.mini);
     b.pt = t.meta.spans[2].start; Ed.feedKey('RET'); await Ed.whenIdle();
     assert.match(E.echo, /no longer on that tool/); assert.equal(rpcs.length, 1);
+  });
+
+  test(`${mode}: RET visits the location it showed, even when a publication reorders the tool's locations`, async () => {
+    const { Ed, E, rpcs, show, publish } = setup(mode);
+    const order = (paths: string[]) => (s: Span, i: number) => { if (i === 1) s.locations = paths.map((path, k) => ({ path, line: k + 1 })); };
+    const t = transcript(['message', 'tool'], 1, order(['a.ts', 'b.ts'])), b = show('*Agent: reorder*', t);
+    const until = async (f: () => unknown) => { for (let i = 0; i < 500 && !f(); i++) await new Promise(r => setTimeout(r, 2)); assert.ok(f()); };
+    b.pt = t.meta.spans[1].start; Ed.feedKey('RET'); await until(() => E.mini);
+    publish(b, transcript(['message', 'tool'], 1, order(['b.ts'])));
+    Ed.feedKey('RET'); await Ed.whenIdle();
+    assert.equal(rpcs.length, 1);
+    assert.deepEqual(plain((rpcs[0][1] as { location: unknown }[])[0].location), { path: 'a.ts', line: 1 }, 'the label chosen, 1: a.ts:1');
+  });
+
+  test(`${mode}: a visit is refused, not shown, when its view changed while the hub answered`, async () => {
+    const { Ed, L, E, rpcs, shown, hub, show, publish } = setup(mode);
+    const cases: [string, (b: any) => void, RegExp][] = [
+      ['killed', b => L.call('kill-buffer', [b]), /buffer of this transcript view was killed/],
+      ['new epoch', b => publish(b, transcript(['message', 'tool'], 2)), /session in this transcript view was replaced/],
+      ['deselected', () => { const o = Ed.getBufferCreate('elsewhere'); Ed.setWindowBuffer(o); E.current = o; }, /not the selected transcript/],
+      ['point moved', b => { b.pt = 0; }, /no longer on that tool/],
+    ];
+    for (const [name, change, re] of cases) {
+      const t = transcript(['message', 'tool']), b = show(`*Agent: ${name}*`, t);
+      b.pt = t.meta.spans[1].start; hub.during = () => change(b);
+      E.echo = ''; Ed.feedKey('RET'); await Ed.whenIdle();
+      assert.match(E.echo, re, name);
+    }
+    assert.equal(rpcs.length, cases.length); assert.deepEqual(shown, []);
+  });
+
+  test(`${mode}: folds name spans by index, not by their ids as display text`, async () => {
+    const { Ed, show } = setup(mode), long = 'x'.repeat(256);
+    const t = transcript(['tool', 'tool'], 1, (s, i) => { s.id = i ? long : long + 'A'; });
+    const b = show('*Agent: ids*', t), [a, other] = t.meta.spans;
+    b.pt = a.start; Ed.feedKey('TAB'); await Ed.whenIdle();
+    assert.ok(!folded(b, a), 'the span with the long id opened'); assert.ok(folded(b, other), 'the span its label names did not');
+  });
+
+  test(`${mode}: the page RPC reaches every moved presentation command, and no other`, async () => {
+    const { L, pageRpc, show } = setup(mode), t = transcript(['prompt', 'tool', 'prompt']), b = show('*Agent: page*', t);
+    const [p1, tool, p2] = t.meta.spans;
+    assert.deepEqual(plain(await pageRpc('agent-session-toggle-fold', [b.id, tool.start])), { bufferId: b.id, point: b.pt, folds: [] });
+    assert.equal((await pageRpc('agent-session-close-folds', [b.id]) as { folds: unknown[] }).folds.length, 1);
+    assert.equal((await pageRpc('agent-session-open-folds', [b.id]) as { folds: unknown[] }).folds.length, 0);
+    assert.equal((await pageRpc('agent-session-next-prompt', [b.id, p1.start]) as { point: number }).point, p2.start);
+    assert.equal((await pageRpc('agent-session-previous-prompt', [b.id, p2.start]) as { point: number }).point, p1.start);
+    // RET and d are keys only, as before: a page asking for them reaches edwind, which has neither.
+    for (const cmd of ['agent-session-visit-location', 'agent-session-diff'])
+      await assert.rejects(pageRpc(cmd, [b.id]), (e: Error) => !/argument/i.test(e.message) && /agentHub/.test(e.message));
+    assert.ok(L);
   });
 
   test(`${mode}: a heading, fence or path inside an agent message is no fold, prompt, location or diff`, async () => {
