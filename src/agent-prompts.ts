@@ -43,17 +43,10 @@ async function readSession(origin?: DraftOrigin): Promise<Target> {
   return targets[labels.indexOf(selected)];
 }
 async function targetOrRead(given?: SchemeValue, origin?: DraftOrigin): Promise<Target> {
-  const sid = typeof given === 'string' && given ? given : undefined, locals = cur().meta?.locals;
-  if (!sid && (locals?.agentSession || locals?.agentList)) return api().identity();
-  if (sid) {
-    const displayed = E.buffers.some(b => {
-      const shown = b.meta?.locals as Json | undefined;
-      return shown?.agentSession?.sid === sid || shown?.agentList?.rows?.some((r: Json) => r.sid === sid);
-    });
-    if (displayed) return api().identity(sid);
-    const target = (await sessions()).find(t => t.sid === sid);
-    return target || signal('user-error', 'No such ACP session') as never;
-  }
+  // A given SID addresses the incarnation a view displays, never whatever the hub now lists under it.
+  if (typeof given === 'string' && given) return api().identity(given);
+  const locals = cur().meta?.locals;
+  if (locals?.agentSession || locals?.agentList) return api().identity();
   return readSession(origin);
 }
 async function chooseDraft(given?: unknown, origin?: DraftOrigin): Promise<string> {
@@ -176,7 +169,6 @@ CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer p
   catch (e) { await showDraft(origin, id); throw e; }
   return false;
 });
-CMD('agent-session-revive', '', '&optional SID', 'Explicitly revive the selected dead ACP session.', async ([sid]: SchemeValue[]) => { const target = await targetOrRead(sid); await rpc('agent-session-revive', [target.sid, { epoch: target.epoch }]); return false; });
 CMD('agent-session-mode', '', '&optional MODE SID', 'Choose an offered ACP mode; hub errors remain errors.', async ([value, sid]: SchemeValue[]) => {
   const target = await targetOrRead(sid), info = await rpc('agent-session-details', [target.sid, target.epoch]) as Json;
   const modes = info.modes?.availableModes || info.availableModes || [];
@@ -224,7 +216,23 @@ async function fieldValue(name: string, schema: Json, required: boolean): Promis
   if (schema.type && schema.type !== 'string') signal('user-error', `Unsupported elicitation field type: ${schema.type}`);
   return v;
 }
-CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitation while its request content is still current. URLs are shown in full and never opened.', async () => {
+/* An answer is one fresh device key, or a trusted click on its echo-area button, read while the host
+   shows the request (Ed.readChar's freshInputOnly). Scheme, unread keys and keyboard macros carry no
+   such key. The daemon rechecks requestKey, so a request rewritten after display is refused. */
+async function freshChoice(prompt: string, choices: (readonly [string, string])[], check: () => void): Promise<number> {
+  const text = `${prompt} (${choices.map(([key, label]) => `${key} ${label}`).join(', ')}) `;
+  for (;;) {
+    const ch = L.chr(await Ed.readChar(text, undefined, choices, check, true));
+    check();
+    const i = choices.findIndex(([key]) => key === ch); if (i >= 0) return i;
+    Ed.ding();
+  }
+}
+function shown(name: string, value: unknown) {
+  const b = jsonView(name, value), text = b.text;
+  return () => { if (Ed.getBuffer(name) !== b || b.text !== text) signal('user-error', 'The displayed agent request changed; answer again'); };
+}
+CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitation with a fresh key press while its request content is still current. URLs are shown in full and never opened.', async () => {
   const pending = await rpc('agent-session-pending') as Json[];
   if (!pending.length) signal('user-error', 'No pending agent requests');
   const labels = pending.map(p => `${p.sid} #${p.req} ${p.kind}: ${p.title || ''}`);
@@ -236,21 +244,20 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
   if (kind === 'permission') {
     const previous = L.call('%window-configuration-save');
     try {
-      jsonView('*Agent Permission Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, request });
-      const options = request.options || request.event?.options || [];
-      const choices = options.map((o: Json) => `${o.optionId}: ${o.name || o.kind || o.optionId}`), cancelled = 'Cancel request';
-      const selected = await Ed.readMini('Permission: ', '', () => [...choices, cancelled], { require: true });
-      const outcome = selected === cancelled ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: options[choices.indexOf(selected)].optionId };
+      const check = shown('*Agent Permission Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, request });
+      const options: Json[] = request.options || request.event?.options || [];
+      if (options.length > 9) signal('user-error', 'This request offers more than nine options; answer it on the hub');
+      const choices = [...options.map((o, i) => [String(i + 1), String(o.name || o.kind || o.optionId)] as const), ['0', 'Cancel request'] as const];
+      const i = await freshChoice('Permission', choices, check);
+      const outcome = i === options.length ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: options[i].optionId };
       await rpc('agent-session-permission', [chosen.sid, { ...captured, outcome }]);
     } finally { L.call('%window-configuration-restore!', [previous]); }
   } else if (kind === 'elicitation') {
     const q = request.request || request.event?.request || request;
-    if (q.url) {
-      const origin = H.localAgentSessions ? H.localAgentSessions.origin(q.url) : new URL(q.url).origin;
-      jsonView('*Agent Elicitation URL*', { message: q.message, url: q.url, origin });
-      Ed.message(`Agent URL (not opened): ${q.url}`);
-    }
-    const action = await Ed.readMini(`${q.message || 'Elicitation'} (accept/decline/cancel): `, '', () => ['accept', 'decline', 'cancel'], { require: true });
+    const origin = q.url ? H.localAgentSessions ? H.localAgentSessions.origin(q.url) : new URL(q.url).origin : undefined;
+    const check = shown('*Agent Elicitation Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, message: q.message, url: q.url, origin, requestedSchema: q.requestedSchema || q.schema });
+    if (q.url) Ed.message(`Agent URL (not opened): ${q.url}`);
+    const action = (['accept', 'decline', 'cancel'] as const)[await freshChoice(q.message || 'Elicitation', [['a', 'Accept'], ['d', 'Decline'], ['c', 'Cancel']], check)];
     const response: Json = { action };
     if (action === 'accept' && !q.url) {
       const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], content: Json = {};
@@ -258,6 +265,9 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
         const value = await fieldValue(name, field as Json, required.includes(name)); if (value !== undefined) content[name] = value;
       }
       response.content = content;
+      // Typed field values are not fresh input: the user confirms the displayed content with a key.
+      const review = shown('*Agent Elicitation Answer*', content);
+      if (!await Ed.yesOrNo('Send these values?', review, true)) { Ed.message('Agent request not answered'); return false; }
     }
     await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);
   } else signal('user-error', 'Unknown pending request type');

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Agent permission and elicitation answers now take one fresh key press
+  (or a trusted click on the echo-area choice) while the request is
+  displayed: a digit picks a permission option, `a`/`d`/`c` accepts,
+  declines or cancels an elicitation. A Scheme call, an unread key or a
+  replayed keyboard macro answers nothing. A session ID given to a steering
+  command must be displayed; Edwin no longer picks up whichever incarnation
+  the hub now lists. Revive is refused (`v` is gone), and edwind, like
+  standalone, sends prompts only to hubs with idempotent delivery.
+
 - `notes-insert-date` now checks that the original view and its accessible
   text still own the insertion after the prompt. Nonexistent local times
   are refused rather than silently shifted across a daylight-saving gap.

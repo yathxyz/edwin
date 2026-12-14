@@ -205,7 +205,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
         }
         return { type: 'resource', resource: { uri: fileUri(real), mimeType, ...(decoded ? { text: decoded.text } : { blob }) } };
       },
-    }, hub, { steer: config.steer === true, requireIdempotency: true, scope });
+    }, hub, { steer: config.steer === true, scope });
     const edited = hooks.edited;
     hooks.edited = (b, entry, batch) => {
       edited?.(b, entry, batch);

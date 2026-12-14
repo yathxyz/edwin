@@ -155,9 +155,8 @@ delivery by `(sid, epoch, submissionId)`, and report a durable
 `{ "accepted": boolean }` from
 `GET /v1/sessions/:sid/epochs/:epoch/prompt_receipts/:submissionId`. A hub
 must not report an expired or unknown receipt history as a negative. Older
-hubs still support listing, transcripts, and steering; standalone refuses to
-send prompts without this capability. Attached frames retain edwind's
-conservative “possibly sent; do not retry” behavior on older hubs.
+hubs still support listing, transcripts, and steering, but neither standalone
+nor edwind sends prompts without this capability.
 
 ### Command catalog
 

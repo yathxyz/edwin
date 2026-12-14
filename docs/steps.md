@@ -9318,11 +9318,11 @@ AS-C19/C20 fixtures and a served-frame/CLI smoke cover the real shapes; the dire
 |---|---|
 | AS1.1 | edwind owns the HTTP connection and all shared session text. `agentHub: {url, tokenFile}` in edit.json configures it. Require HTTPS except on loopback, or when the operator explicitly sets `allowCleartext: true` **only for an encrypted private network**. Never follow redirects. Reject URL credentials, invalid session IDs, non-integer/unsafe/negative cursors and any destination outside the configured origin and `/v1/` prefix before sending credentials. |
 | AS1.2 | Read the bearer token only from its configured file, protect that file through the path authority, and never expose it in buffers, diagnostics, errors, logs or argv. Redact remote responses as well as transport errors. Mutations are not retried: a lost reply may already have acted. |
-| AS1.3 | `*Agent Sessions*` lists hub and observed sessions, including state, harness, model, host, project/directory, activity and waiting status. Waiting rows sort first. SSE snapshots replace stale registries; reconnect takes a fresh snapshot, and an outage is visible. Open, start (agent/host/directory), cancel and remove are commands. Only explicit start or revive may run anything. |
+| AS1.3 | `*Agent Sessions*` lists hub and observed sessions, including state, harness, model, host, project/directory, activity and waiting status. Waiting rows sort first. SSE snapshots replace stale registries; reconnect takes a fresh snapshot, and an outage is visible. Open, start (agent/host/directory), cancel and remove are commands. Only explicit start may run anything; revive is refused until the hub can guard it by incarnation. |
 | AS1.4 | `*Agent: SID*` is a read-only Markdown-style transcript, shared as `name:*Agent: SID*`. Observed-only records use `*Agent Observed: ID*` and explicitly cannot be steered. All record fields and available tail are inspectable. Closing a frame/buffer never cancels or removes a session. |
 | AS1.5 | Journal replay uses epoch plus seq, skips duplicates, handles reset and pinned pending requests, and follows changed headSeq through `events?since=N`. Structure is editor metadata, not Markdown parsing. Prompts and user/assistant messages start open regardless of length; thoughts, tools, their output and diffs start folded to one line. Only current plans are presented, open. Prompt navigation is unaffected by headings or fences inside a prompt. |
 | AS1.6 | Streaming uses sequenced edits without undo groups; point and window positions away from the changed end stay put. Scrollback retains at most 32,768 events. On overflow it drops the oldest batch, marks the last dropped sequence visibly and in metadata, and rebuilds spans from the retained tail. Eviction checkpoints the latest steering values and keeps unanswered request details separate from scrollback; old pins can arrive again at the same epoch and head. Each transcript allows at most 32,768 pins outside scrollback and 32,768 entries in an authoritative pending snapshot. Exceeding either limit clears the local transcript and reports an error rather than offering a partial or stale pending list. Reopening reconstructs from the hub journal subject to the same bounds. |
-| AS1.7 | Transcript commands unfold, visit a tool's file and line, show its diffs, recall an immutable earlier prompt into a new draft, prompt quickly, cancel, revive, set mode and set a config option (`POST /config {id,value}`). Report 404/405/501 from config as unsupported by this hub. |
+| AS1.7 | Transcript commands unfold, visit a tool's file and line, show its diffs, recall an immutable earlier prompt into a new draft, prompt quickly, cancel, set mode and set a config option (`POST /config {id,value}`). Report 404/405/501 from config as unsupported by this hub. |
 | AS1.8 | Pending permissions and elicitations are announced to frames and reachable globally. The picker and details retain sid/createdAt/req; the answer also retains the displayed request's `requestKey`. Permission details show session, incarnation, request, tool and input before offered outcomes. Form elicitation supports string, number, boolean and string-array values; URLs are shown in full and never auto-opened. Edwin refuses stale/replaced/resolved replies at its pre-send check. |
 | AS1.9 | Compose in an ordinary shared Markdown buffer with a prompt minor mode: `C-c C-c` sends when steering is enabled, `C-c C-k` abandons the view, retaining the draft. Drafts survive buffer kills and daemon restart; their destinations persist as `{sid,epoch:createdAt}`. Persist a new draft's editor-journal index before exposing it, so acknowledged edits remain discoverable after a crash even if its Markdown write fails. Earlier prompts stay read-only. Only unsent and definitively refused destinations remain eligible in a multi-send. |
 | AS1.10 | Attach files as ACP resource links or embedded resources; attach regions and buffers as embedded resources, not pasted text. Preview is the exact JSON blocks and destinations that send uses. Persist attachments with the draft; named prompts can be saved, listed and reused, and one draft can target several sessions. |
@@ -9330,7 +9330,7 @@ AS-C19/C20 fixtures and a served-frame/CLI smoke cover the real shapes; the dire
 | AS1.12 | A host page needs no Ctrl/Meta keys or Edwin minibuffer. Every transcript presentation action and every session mutation is a named command with explicit buffer/session arguments, through `Ed.agentSessions.rpc`. Presentation stays local; journal reads and mutations stay daemon-owned. Host text-field prompts use the direct text endpoint without creating a draft buffer. |
 | AS1.13 | A host can read a session buffer's pending requests, offered outcomes/forms/URLs, incarnation, state, mode and config options, and subscribe to changes. Reply with the req, epoch and requestKey captured when the control was drawn. If Edwin sees a stale incarnation, changed question or no-longer-pending request before sending, it refuses the answer; refresh and review. This check is not atomic with hub acceptance. |
 | AS1.14 | Browser taps use the existing frame input route: a tap places point, tapping the rendered fold marker or double-tapping a foldable transcript line toggles its structural fold. Touch scrolling never places/clamps point or becomes a tap, and retains tail-follow eligibility. No agent-only gesture listeners or second renderer. |
-| AS1.15 | Every action based on displayed hub-session data carries sid and the shown `createdAt` (called `epoch` on Edwin's wire). Detail/answer, tool location/seq, recall, quick text, mode/config/cancel/remove/revive and durable targets reject a mismatch with “session was replaced”. A legacy SID-only draft is unbound and requires explicit retargeting; it never silently binds after restart. |
+| AS1.15 | Every action based on displayed hub-session data carries sid and the shown `createdAt` (called `epoch` on Edwin's wire). Detail/answer, tool location/seq, recall, quick text, mode/config/cancel/remove and durable targets reject a mismatch with “session was replaced”. A legacy SID-only draft is unbound and requires explicit retargeting; it never silently binds after restart. |
 | AS1.16 | A response body is at most **32 MiB** and an SSE event, including an unfinished line, at most **1 MiB**, counted as UTF-8 bytes. Abort and visibly report overflow. One rendered journal event contributes at most **1,048,576 UTF-16 code units**, shared by heading, summary, text, JSON and diff; clipping is visibly marked and an incomplete diff is not offered as complete. Preserve surrogate pairs. No disk-backed history store. At most four journal GETs run concurrently, with at most 64 more waiting; excess readers get a queue-limit error. |
 | AS1.17 | Redact assembled text before offsets are materialized, preserving UTF-16 length. Cache immutable event/block presentation; active message updates publish only the new suffix (plus any changed redaction overlap), not their growing old body. Per-buffer text-plus-metadata publications are serialized and list redraws coalesce. |
 | AS1.18 | Before each draft POST, atomically move its `{sid,epoch}` from the sendable list to “possibly sent”; do not POST if this write fails. Replace that marker with an acknowledgement on success. Neither state can be retargeted for this draft, even after restart. A definite client-error refusal (e.g. busy) restores the destination for manual retry. |
@@ -9395,9 +9395,11 @@ was added. These are observed runs, not latency guarantees.
 Drafts are ordinary editable daemon buffers backed by private state files, with an adjacent durable record of
 `{sid,epoch}` destinations and content blocks. Preview shows those exact pairs. Sending flushes pending
 edits, takes the preview snapshot and checks each incarnation again immediately before its POST.
-A lost reply or crash during delivery leaves that destination marked “possibly sent” in the recovered
-draft, separately from sendable destinations. Check the session journal before composing a new draft;
-neither another Send nor an explicit retarget can repeat that delivery from the original draft.
+Each destination records its submission ID before the POST. After a lost reply or crash, Send asks
+the hub for that submission's receipt: it sends nothing if the hub accepted it, and resends the same
+content with the same ID only on an explicit negative receipt. The destination cannot be removed until
+its receipt resolves. A refusal because the session was replaced releases it for explicit retargeting.
+A destination an older Edwin marked “possibly sent” is never resent.
 Named prompts are private state records, not edits to old journal events. Resource paths pass the existing file
 authority; a remote-host file is not silently read from edwind's host. Resource links identify the agent-side
 file; embedding reads an explicitly chosen Edwin-side file/buffer/region.
@@ -9412,8 +9414,15 @@ frame, host page or terminal. An admitted client can already edit the user's fil
 Edwin compares a permission or elicitation answer with the request the user saw before sending. The
 hub does not verify the displayed request on acceptance: a replaced question can receive the old answer.
 
+`agent-session-answer` shows the request, then reads one key while it stays displayed: a digit for a
+permission option (`0` cancels the request), `a`/`d`/`c` to accept, decline or cancel an elicitation,
+and `y`/`n` to send the typed form values. Only a physical key in that frame, or a trusted click on
+the echo-area choice, counts. A Scheme program, an unread key or a replayed keyboard macro is refused
+with “Confirmation requires fresh input”. A request with more than nine options must be answered on
+the hub. Revive is refused: the hub's revive route cannot be bound to an incarnation.
+
 `M-x agent-sessions`, `agent-session-open`, `agent-session-start`, `agent-session-cancel`,
-`agent-session-remove`, `agent-session-revive`, `agent-session-mode`, `agent-session-config`,
+`agent-session-remove`, `agent-session-mode`, `agent-session-config`,
 `agent-prompt-compose`, `agent-session-quick-prompt`, `agent-session-answer` (global),
 `agent-prompt-preview`, `agent-prompt-send`, `agent-prompt-abandon`, `agent-prompt-targets`,
 `agent-prompt-attach-file`, `agent-prompt-attach-buffer`, `agent-prompt-attach-region`,
@@ -9424,7 +9433,7 @@ Sessions list, Motion state: `RET` open, `g r`/`r` refresh, `a` start, `c` cance
 Host pages call `await Ed.agentSessions.rpc('agent-sessions-toggle-exited')` and receive the canonical
 list buffer id; this changes presentation only, never a hub session. Transcript, Motion state: `TAB` fold, `] ]`/`[ [` next/previous
 prompt, `RET` visit tool location, `d` diff, `p` compose, `P` quick prompt, `R` recall, `c` cancel,
-`!` answer, `m` mode, `o` config option, `v` revive, `g r` refresh, `q` quit. Prompt minor mode takes
+`!` answer, `m` mode, `o` config option, `g r` refresh, `q` quit. Prompt minor mode takes
 precedence over Markdown: `C-c C-c` send, `C-c C-k` abandon, `C-c C-p` preview. Other prompt-engineering
 commands are available through M-x, with ordinary editing and completion throughout.
 Global `C-c a !` answers pending work and `C-c a p` composes from any buffer (with session completion).
@@ -9452,6 +9461,10 @@ presentation commands. `id` is `buffer.id`; `sid` is the hub session id; **`epoc
 offsets. Explicit-buffer presentation commands do not select another frame/window or change an unrelated point.
 For a particular unselected card, pass `frame.point()` as the position and apply the returned point with
 `frame.setPoint(result.point)`; these existing frame methods do not take keyboard focus.
+`agent-session-permission` and `agent-session-elicitation` are unchanged for host pages: Edwin cannot
+see a page's input, so the page itself must show the exact request it fetched and send its `requestKey`
+only from its own trusted click (`event.isTrusted`) on its own control. The daemon still refuses a
+changed request or replaced incarnation.
 
 | Command | Arguments | Result |
 |---|---|---|
@@ -9464,10 +9477,10 @@ For a particular unselected card, pass `frame.point()` as the position and apply
 | `agent-session-location` | `[{sid, epoch, seq, location}]` | Canonical file buffer id after validating the structural tool event/location and local host; rejects replacement before filesystem access. |
 | `agent-session-permission` | `[sid, {req, epoch, requestKey, outcome}]` | Hub JSON acknowledgement. `outcome` is `{outcome:'selected', optionId}` from the shown options, or `{outcome:'cancelled'}`. |
 | `agent-session-elicitation` | `[sid, {req, epoch, requestKey, response}]` | Hub JSON acknowledgement. `response` is `{action:'accept', content:{...}}`, `{action:'decline'}` or `{action:'cancel'}`; use the shown form schema. URL requests remain explicit and are never automatically opened. |
-| `agent-session-cancel` / `agent-session-remove` / `agent-session-revive` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). |
+| `agent-session-cancel` / `agent-session-remove` | `[sid, {epoch}]` | Hub JSON acknowledgement (remove ends the session; cancel only cancels its turn). `agent-session-revive` is always refused. |
 | `agent-session-mode` | `[sid, {epoch, modeId}]` | Hub JSON acknowledgement; choose from the shown `modes.availableModes`. |
 | `agent-session-config` | `[sid, {epoch, id:optionId, value}]` | Hub JSON acknowledgement; choose from the shown `configOptions`. An old hub's 404/405/501 rejects with an explicit unsupported-config explanation. |
-| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission; it stays local on legacy hubs. |
+| `agent-session-prompt` | `[sid, {epoch, text, submissionId}]` | Hub JSON acknowledgement. Sends text without opening a draft buffer. `submissionId` identifies one logical submission. Refused unless the hub advertises `promptDelivery: "idempotency-key-v1"`. |
 
 For a direct prompt, generate `submissionId` once when the user chooses Send (for example,
 `crypto.randomUUID()`; 1–64 ASCII letters, digits, `_` or `-`). **Persist the id with the displayed
@@ -9753,10 +9766,9 @@ agent-live stub smoke: 9 checks passed; 25 HTTP calls, all GET; token/header out
   request version. A same-incarnation replacement after Edwin's check can receive the answer. Other
   routes may ignore even the epoch. These races require atomic preconditions at the hub, not another
   client-side GET.
-- **Receipt durability:** on legacy hubs, delivery can be ambiguous, including a crash just after
-  recording intent but before transmitting. edwind reports “possibly sent” rather than risking a
-  duplicate. On [hubs with receipts](standalone.md#agent-hub-sessions), Edwin can reconcile a lost
-  reply. Receipts cannot reconstruct sends made before durable receipts were introduced.
+- **Receipt durability:** Edwin sends prompts only to [hubs with receipts](standalone.md#agent-hub-sessions)
+  and reconciles a lost reply by receipt. A destination an older Edwin marked “possibly sent” stays
+  refused: receipts cannot reconstruct sends made before durable receipts were introduced.
 - **Config in flight:** the supplied `sessions.rs` has no config route. Send the specified new endpoint and
   explain unsupported responses; never pretend that changing a local model label steered the agent.
 - **Transport:** require HTTPS for non-loopback addresses unless `allowCleartext: true` explicitly

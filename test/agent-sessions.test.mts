@@ -881,7 +881,7 @@ test('mode and config reject invalid fields locally, not as a hub version error'
 for (const refusal of ['stale', 'unsupported'] as const) {
   test(`guarded session actions: ${refusal} is a definite refusal, never a retry or fallback`, async t => {
     const { hub, c } = await reviewFixture(t), handle = hub.handle.bind(hub), stale = refusal === 'stale';
-    hub.sessionActionEpoch = stale; // A capable hub checks the incarnation; an older connection refuses the guard.
+    hub.promptDelivery = true; hub.sessionActionEpoch = stale; // A capable hub checks the incarnation; an older connection refuses the guard.
     for (const [action, fields] of Object.entries({
       prompt: { text: 'guard this send', submissionId: 'guard-click' }, draft: {},
       mode: { modeId: 'auto' }, config: { id: 'model', value: 'large' }, cancel: {}, remove: {},

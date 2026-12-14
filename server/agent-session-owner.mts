@@ -256,7 +256,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       }
       if (route.endsWith('/config') && [404, 405, 501].includes(status)) throw new Error('This hub does not support agent config options (POST /config is unavailable)');
       const error = answer && typeof answer === 'object' ? answer : {};
-      if (method !== 'GET' && status === 409 && error.code === 'stale') throw Object.assign(replaced(), { status });
+      if (method !== 'GET' && status === 409 && error.code === 'stale') throw Object.assign(replaced(), { status, stale: true });
       const needsGuard = status === 400 && (epochRoute.test(route) ||
         method === 'POST' && /^sessions\/[^/]+\/(?:prompt|mode|config)$/.test(route) && body && typeof body === 'object' && 'epoch' in body);
       const hint = needsGuard ? '; the agent hub must be updated to support guarded session actions' : '';
@@ -784,8 +784,8 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
       });
     action('cancel', (s, epoch) => hub.request('POST', `${s}/epochs/${epoch}/cancel`));
     action('remove', (s, epoch) => hub.request('DELETE', `${s}/epochs/${epoch}?forget=true`));
-    // Revive has no hub-side guard: a replacement after requireSession can receive this POST.
-    action('revive', s => hub.request('POST', `${s}/revive`));
+    // The hub's revive route takes no epoch, so a replacement after requireSession could receive it.
+    action('revive', () => { throw new Error('Revive is refused: the agent hub has no incarnation-guarded revive route'); });
     action('mode', (s, epoch, { modeId }) => hub.request('POST', `${s}/mode`, { modeId, epoch }), body => {
       if (typeof body?.modeId !== 'string' || !body.modeId) throw new Error('modeId must be a non-empty string');
     });

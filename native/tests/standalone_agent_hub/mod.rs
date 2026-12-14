@@ -42,8 +42,8 @@ fn standalone_agent_hub_lists_follows_steers_and_redacts() {
     t.keys_until("\x1bxagent-sessions\r", b"Agent Sessions");
     t.wait_for(0, b"alpha");
     open(&mut t, "alpha", b"Initial transcript");
-    t.keys_until("\x1bxagent-session-answer\r", b"Permission:");
-    t.keys_until("once: Allow once\r", b"Agent request answered");
+    t.keys_until("\x1bxagent-session-answer\r", b"Permission (1 Allow once");
+    t.keys_until("1", b"Agent request answered");
     t.wait_for(0, b"Followed transcript");
     quick_prompt(&mut t, "Clean prompt", b"Prompt sent to alpha");
     let clean = stats(&mut t, &dir, |r| r["accepted"] == 1);
