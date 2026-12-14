@@ -134,6 +134,13 @@ a credential; Scheme, frame options and prompts cannot override this choice.
    a Brain update is a new revision-checked mutation, not editor text undo. Held
    note conflicts show the current body separately. Projection saves remain file
    saves under file/OT revisions, never Brain held-note writes.
+5. The task draft as shipped leaves two of these open. After a typed conflict
+   the next save sends the draft against the revision it was opened at, and the
+   backend's merge decides; it does not stop for review. A lost `done` on a task
+   that repeats reads as a conflict when the next save checks it, as Brain has
+   moved the task on to its next date; the draft is kept. A state sent from the
+   draft of a task that repeats is refused once the agenda shows the task at a
+   later revision; with the agenda stale or not showing it, nothing checks this.
 
 ## Deployment and ownership
 

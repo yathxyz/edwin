@@ -111,7 +111,7 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
   });
 
   const agenda = () => Ed.callWithEditorIO(L.intern('brain-agenda'), ['a']), quit = () => call('brain-agenda-quit');
-  const finish = () => call('brain-capture-finalize');
+  const finish = () => Ed.callWithEditorIO(L.intern('brain-capture-finalize'), []);
   function brain(t: TestContext, delay?: Promise<void>, reading?: () => void) {
     let writes = 0;
     t.mock.method(Ed.sync, 'call', async ({ cmd }: { cmd: string }) => {
@@ -178,7 +178,7 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     const text = draft.text;
     frame(t, 'not the writer');
     const elsewhere = state();
-    await assert.rejects(call('brain-capture-kill'), /another frame or tab/i);
+    await assert.rejects(Ed.callWithEditorIO(L.intern('brain-capture-kill'), []), /another frame or tab/i);
     assert.deepEqual(state(), elsewhere);
     assert.equal(Ed.getBuffer('*Task*'), draft); assert.equal(draft.text, text);
     Ed.selectFrame(f);
