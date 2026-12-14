@@ -172,6 +172,7 @@ pub(crate) fn load_ai(
 pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
     ("agent-transcript.scm", include_str!("../../scm/agent-transcript.scm")),
+    ("agent-sessions.scm", include_str!("../../scm/agent-sessions.scm")),
     ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("appearance.scm", include_str!("../../scm/appearance.scm")),

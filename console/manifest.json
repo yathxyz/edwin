@@ -138,6 +138,7 @@
   "scm/brain-nodes.scm",
   "scm/brain-notes.scm",
   "scm/agent-transcript.scm",
+  "scm/agent-sessions.scm",
   "scm/scheme-repl.scm",
   "scm/scheme-source.scm",
   "scm/cursor-commands.scm",

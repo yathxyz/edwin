@@ -33,7 +33,6 @@ export class AgentSessions extends AgentSessionOwner<SBuf> {
       readCredential: () => server.auth.agent!.readCredential(),
       hash: sha256,
       onKill: fn => server.buffers.on('killed', sb => fn(sb.id)),
-      get display() { return server.buffers.Ed.display; },
       publish: view => publishView(server, view),
       locals: id => server.buffers.byId.get(id)?.ed.agentLocals,
       updateLocals: (id, locals) => {

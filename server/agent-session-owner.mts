@@ -30,7 +30,6 @@ interface AgentSessionHost<Published> {
   readCredential(): string;
   hash(text: string): string;
   onKill(fn: (id: string) => void): () => void;
-  display: { charWidth(cp: number): number; strWidth(s: string): number };
   publish(view: AgentView): Promise<Published> | Published;
   locals(id: string): Json | undefined;
   updateLocals(id: string, locals: Json): void;
@@ -63,23 +62,9 @@ const modelName = (value: unknown): string => {
   const name = line(value).replace(/\s+/g, ' ').trim();
   return name.toLowerCase() === 'unknown' ? '' : name;
 };
-const listColumns = [
-  { key: 'sid', label: 'SESSION', cap: 18 }, { key: 'waiting', label: 'WAIT', cap: 4 },
-  { key: 'state', label: 'STATE', cap: 10 }, { key: 'harness', label: 'HARNESS', cap: 12 },
-  { key: 'model', label: 'MODEL', cap: 20 }, { key: 'host', label: 'HOST', cap: 16 },
-  { key: 'project', label: 'PROJECT', cap: 24 }, { key: 'activity', label: 'ACTIVITY', cap: 48 }
-] as const;
-const cell = (value: unknown, cap: number, charWidth: (cp: number) => number): string => {
-  const text = line(value).replace(/\s+/g, ' ').trim();
-  let width = 0, at = 0, keep = 0;
-  for (const ch of text) {
-    const next = width + charWidth(ch.codePointAt(0)!);
-    if (next > cap) return text.slice(0, keep) + '…';
-    width = next; at += ch.length;
-    if (width < cap) keep = at;
-  }
-  return text;
-};
+// The session list's data: frames lay it out (scm/agent-sessions.scm). Labels are one line of at most 256 units.
+const LIST = ' *Agent Session Rows*', LIST_ID = 'name:' + LIST;
+const label = (x: unknown) => line(x).slice(0, 256);
 const RESPONSE_LIMIT = 32 * 1024 * 1024, SSE_LIMIT = 1024 * 1024, JOURNAL_READS = 4;
 const REQUEST_TIMEOUT = 45000, SNAPSHOT_TIMEOUT = 40000;
 const JOURNAL_WAITERS = 64, REGISTRY_LIMIT = 1024, EPOCH_READS = 3;
@@ -140,7 +125,6 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   listGeneration = 0;
   listDirty = false;
   listJob?: Promise<void>;
-  exitedExpanded = false;
   publications = new Map<string, Promise<Published>>();
   views = new Map<string, SessionView>();
   retries: RetryQueue = new Map();
@@ -368,10 +352,9 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   }
   killed(id: string) {
     this.views.delete(id);
-    if (id === 'name:*Agent Sessions*') {
+    if (id === LIST_ID) {
       this.listOpened = false; this.listGeneration++; this.listDirty = false; this.listJob = undefined;
       this.openingLists = 0;
-      this.exitedExpanded = false;
       this.facts.clear(); this.factReads.clear();
       for (const sid of this.factRetries.keys()) this.clearRetry(this.factRetries, sid);
       return;
@@ -480,17 +463,16 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     for (const s of this.sessions.values()) {
       const o = linked.get(JSON.stringify([s.host, s.sid]));
       const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid);
-      rows.push({ sid: s.sid, epoch: s.createdAt, state: s.state || (s.alive ? 'running' : 'ended'), harness: o?.harness || s.acp?.agent || s.kind,
-        model: modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
-          modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : ''), host: s.host, project: o?.project || s.cwd,
-        activity: [s.acp?.title, s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — '),
+      rows.push({ sid: s.sid, epoch: s.createdAt, state: label(s.state || (s.alive ? 'running' : 'ended')), harness: label(o?.harness || s.acp?.agent || s.kind),
+        model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
+          modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')), host: label(s.host), project: label(o?.project || s.cwd),
+        activity: label([s.acp?.title, s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — ')),
         waiting: !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0 });
     }
-    for (const o of this.observed.values()) if (this.sessions.get(o.wbSession)?.host !== o.host) rows.push({ observedId: o.id, state: o.state, harness: o.harness, model: modelName(o.model), host: o.host,
-      project: o.project, activity: o.pending?.message || o.tool?.name || o.lastMessage || o.title, waiting: !!o.pending,
+    for (const o of this.observed.values()) if (this.sessions.get(o.wbSession)?.host !== o.host) rows.push({ observedId: o.id, state: label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
+      project: label(o.project), activity: label(o.pending?.message || o.tool?.name || o.lastMessage || o.title), waiting: !!o.pending,
       exited: o.endedAt != null || !!o.endReason || o.state === 'exited', updated: o.lastAt || 0 });
-    const group = (r: Json) => r.waiting ? 0 : r.exited ? 2 : 1;
-    return rows.sort((a, b) => group(a) - group(b) || b.updated - a.updated || String(a.sid || a.observedId).localeCompare(String(b.sid || b.observedId)));
+    return rows;
   }
   publish(name: string, mode: string, text: string, locals: Json, valid: () => boolean, patch?: TranscriptPatch): Promise<Published> {
     const id = 'name:' + name, previous = this.publications.get(id);
@@ -521,33 +503,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     this.listJob = work; return work;
   }
   async drawList(valid: () => boolean) {
-    const { charWidth, strWidth } = this.host.display;
-    const all = this.rows(), active = all.filter(r => r.waiting || !r.exited), exitedRows = all.filter(r => !r.waiting && r.exited);
-    const shown = this.exitedExpanded ? exitedRows : exitedRows.slice(0, 5);
-    const rows = [...active, ...shown].map(r => ({ ...r, line: 0, cells: listColumns.map(c =>
-      cell(c.key === 'sid' ? r.sid || r.observedId : c.key === 'waiting' ? r.waiting ? 'WAIT' : '' : r[c.key], c.cap, charWidth)) }));
-    const columns = listColumns.map((c, i) => {
-      let width = strWidth(c.label);
-      for (const r of rows) width = Math.max(width, strWidth(r.cells[i]));
-      return { ...c, width };
-    });
-    const format = (cells: string[]) => cells.map((text, i) => text + ' '.repeat(columns[i].width - strWidth(text))).join('  ');
     const status = this.status === 'connected' ? `${this.status} (hub ${this.hubStatus})` : this.status;
-    const lines = [`Agent Sessions — ${status}`, format(columns.map(c => c.label))];
-    const exited = { expanded: this.exitedExpanded, total: exitedRows.length, hidden: exitedRows.length - shown.length, line: null as number | null };
-    for (const [index, r] of rows.entries()) {
-      if (index === active.length && exitedRows.length) {
-        exited.line = lines.length + 1;
-        lines.push(`Exited sessions — ${shown.length} of ${exitedRows.length} shown [e / TAB: ${this.exitedExpanded ? 'show latest 5' : 'show all'}; agent-sessions-toggle-exited]`);
-      }
-      r.line = lines.length + 1; lines.push(format(r.cells));
-    }
-    await this.publish('*Agent Sessions*', 'agent-sessions-mode', lines.join('\n') + '\n', { agentList: { rows, columns, exited, status } }, valid);
-  }
-  async toggleExited() {
-    if (!this.listOpened) throw new Error('Open the agent session list first');
-    this.exitedExpanded = !this.exitedExpanded;
-    await this.queueList(); return 'name:*Agent Sessions*';
+    await this.publish(LIST, 'special-mode', '', { agentRows: { status, rows: this.rows() } }, valid);
   }
   async list() {
     this.token();
@@ -568,7 +525,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     this.listOpened = true;
     this.changed();
     for (const sid of this.sessions.keys()) this.scheduleFacts(sid);
-    await this.queueList(); return 'name:*Agent Sessions*';
+    await this.queueList(); return LIST_ID;
   }
   async requireSession(sid: string, epoch?: number): Promise<Json> {
     sidOf(sid); if (this.observed.has(sid) && !this.sessions.has(sid)) throw new Error('Reported session is read-only and cannot be steered');
@@ -758,7 +715,6 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd: (name: string, fn: (args: any[]) => unknown) => void,
   visitLocation: (s: Json, location: Json) => string | Promise<string>) {
   cmd('agent-sessions', () => hub.list());
-  cmd('agent-sessions-toggle-exited', () => hub.toggleExited());
   cmd('agent-session-open', a => hub.open(a[0], a[1]));
   cmd('agent-session-info', () => hub.request('GET', 'info'));
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));
