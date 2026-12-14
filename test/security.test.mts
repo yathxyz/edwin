@@ -55,8 +55,8 @@ test('R16.15 procedures, records and host objects print as handles, never as Jav
   }
   assert.doesNotMatch((await c.form('(with-output-to-string (lambda () (write (list-clients-internal))))')).value, /socket|Socket|_handle/, 'a client prints without its socket');
   /* The inspector shows parts of a procedure (name, parameters, documentation), not its JavaScript. */
-  await c.form('(inspect car)');
-  const o = await c.open('name:*Inspector*');
+  const result = await c.call('inspect', ['car']);
+  const o = await c.open(result.value.buf);
   assert.match(o.text!, /Inspecting the procedure car/);
   assert.doesNotMatch(o.text!, /function|=>|\[native code\]/);
   c.close();

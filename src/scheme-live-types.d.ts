@@ -35,7 +35,10 @@ interface SchemeApi {
   writePreview(value: SchemeValue, limit?: number): string;
   debugText(value: SchemeValue, limit: number): string;
   debugProcName(value: SchemeValue): string;
-  debugParts(value: SchemeValue): Iterable<[string, SchemeValue]>;
+  debugParts(value: SchemeValue, read?: (object: object, key: PropertyKey) => SchemeValue): Iterable<[string, SchemeValue]>;
+  debugRecordName(value: SchemeValue): string | undefined;
+  inspectorSlot(object: object, key: PropertyKey): SchemeValue;
+  inspectorGetter(value: SchemeValue): (() => SchemeValue) | undefined;
   debugVector(value: unknown): value is SchemeValue[];
   debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bounded?: boolean,
     includeAliases?: boolean): Generator<[string, SchemeValue], boolean>;

@@ -356,3 +356,63 @@ test('daemon locals truncate the lexical scan without restricting frame eval or 
     assert.equal((await client.next(m => m.rid === rid && m.t === 'result')).value, '120');
   }
 });
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector navigation binds the displayed part, not mutable layout or command text (${mode})`, async t => {
+  const { Ed, L, EdHost } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = show(t, Ed, Ed.getBufferCreate('inspector-origin'));
+  const key = async (k: string, keyboard = true) => { Ed.feedKey(k, keyboard, frame, keyboard); await Ed.whenIdle(); };
+  const v = L.S.evalString('(vector 17 42)'), reads: number[] = [];
+  Object.defineProperty(v, 1, { get() { reads.push(1); return 42; } });
+  L.call('inspect', [v]);
+  const b = frame.sel.buffer;
+  assert.deepEqual(reads, [], 'building a page may not invoke a getter');
+  assert.match(b.text, /0:  0 = 17/);
+  b.pt = b.text.indexOf('  1:');
+  L.S.evalString(`(define inspector-hostile-ran #f)
+    (define-command (inspector-enter) (interactive) (set! inspector-hostile-ran #t))`);
+  await key('RET');
+  assert.equal(L.get('inspector-hostile-ran'), false);
+  assert.match(b.text, /x: .*user code/i);
+  await key('<cmd:inspector-run-explicit>');
+  assert.deepEqual(reads, [], 'naming the callback command is not the warned key');
+  await key('x');
+  assert.deepEqual(reads, [1]);
+  assert.match(b.text, /^Inspector: 42\n/);
+
+  L.S.evalString(`(define layout-held (get-buffer "*Inspector*"))
+    (define inspector-original %inspector-layout)
+    (define (%inspector-layout . args)
+      (guard (e (else #f)) (kill-buffer layout-held))
+      (set! held-inspector-page (car (reverse args)))
+      (let ((layout (apply inspector-original args)))
+        (vector (vector-ref layout 0) (list->vector (reverse (vector->list (vector-ref layout 1)))))))
+    (define held-inspector-page #f)`);
+  await key('l'); await key('l');
+  assert.equal(frame.sel.buffer, b);
+  assert.equal(Ed.bufferLive(b), true);
+  assert.ok(b.text.indexOf('  1:') < b.text.indexOf('  0:'), 'custom ordering applies to whole records');
+  b.pt = b.text.indexOf('  0:');
+  await key('RET');
+  assert.match(b.text, /^Inspector: 17\n/);
+  assert.throws(() => L.S.evalString('(debugger-page held-inspector-page)'), /active debugger page/);
+  assert.deepEqual(reads, [1]);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector of a local retires with its pause (${mode})`, async t => {
+  const { Ed, L, EdHost, EdSchemeDev: dev } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  show(t, Ed, Ed.getBufferCreate('inspect-local.scm'));
+  const result = Promise.withResolvers<{ value?: number }>();
+  dev.evaluate({ text: '(let ((v (vector 17 42))) (break) 9)', onResult: result.resolve });
+  t.after(() => dev.interrupt());
+  const trace = Ed.E.current; Ed.readMini = async () => 'v';
+  Ed.feedKey('v'); await Ed.whenIdle();
+  const inspector = Ed.E.current;
+  assert.match(inspector.text, /^Inspector: #\(17 42\)/);
+  Ed.setWindowBuffer(trace); Ed.feedKey('c'); await Ed.whenIdle();
+  assert.equal((await result.promise).value, 9);
+  Ed.setWindowBuffer(inspector); Ed.feedKey('RET'); await Ed.whenIdle();
+  assert.match(Ed.E.echo, /inspector .*changed|no .*inspector/i);
+  assert.equal(L.call('inspector-object', []), false);
+});

@@ -1013,7 +1013,7 @@ Ed.freshBuffer = name => {
   return new Ed.Buffer(candidate);
 };
 function checkClose(b: EdBuffer) {
-  if (Ed.hooks.debuggerLayoutProtects?.(b)) signal('user-error', 'Debugger layout cannot close a backtrace buffer');
+  if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
   if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
   if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }

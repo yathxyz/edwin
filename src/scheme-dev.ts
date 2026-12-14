@@ -225,6 +225,7 @@ let debugView: DebugView | null = null;
 let debugDisplaySerial = 0;
 function showError(error: string, frames: SchemeFrame[]) {
   if (debugView?.job?.pause) return signal('user-error', 'A Scheme evaluation is paused');
+  if (inspection?.check) inspection = undefined;
   debugView = { error, frames };
   renderDebug(debugView);
 }
@@ -263,17 +264,17 @@ function* frameFacts(d: DebugView, start: number): IterableIterator<EdDebugFrame
   }
 }
 // The check follows the synchronous layout call, including calls through retained buffer objects.
-function duringDebugLayout<T>(protects: (b: EdBuffer) => boolean, run: () => T): T {
-  if (H.debuggerLayoutProtects) return signal('user-error', 'Nested debugger layout');
-  H.debuggerLayoutProtects = protects;
-  try { return run(); } finally { H.debuggerLayoutProtects = undefined; }
+function duringDebugLayout<T>(run: () => T): T {
+  if (H.debuggerLayoutActive) return signal('user-error', 'Nested debugger layout');
+  H.debuggerLayoutActive = true;
+  try { return run(); } finally { H.debuggerLayoutActive = false; }
 }
 function inLayout<T>(run: () => T, target = debugView?.display?.buf): T {
   if (!target) return signal('user-error', 'No debugger layout target');
   const state = new S.ThreadState('debugger layout');
   state.deadlineAt = performance.now() + 100;
   const prev = S.switchTo(state);
-  try { return duringDebugLayout(b => b === target, run); } finally { S.switchTo(prev); }
+  try { return duringDebugLayout(run); } finally { S.switchTo(prev); }
 }
 function readDebugPrompt(name: string, check: () => void) {
   const label = inLayout(() => L.call('%debug-prompt', [name]));
@@ -312,58 +313,71 @@ function renderDebug(d: DebugView, start = 0, guard?: () => void) {
   b.pt = layout?.point ?? 0;
 }
 
-const INSPECT_PAGE_SIZE = 64;
-let inspecting: { value: SchemeValue; page: number }[] = [], parts: [string, SchemeValue][] = [];
-let moreParts = false;
-function* inspectorParts(target: SchemeValue): IterableIterator<[string, SchemeValue]> {
-  if (target instanceof S.Pair) { yield ['car', target.car]; yield ['cdr', target.cdr]; }
-  else if (target instanceof S.Record) {
-    for (const [i, name] of target.type.fieldNames.entries()) yield [name, target.fields[i]];
-  } else if (target instanceof Map) {
-    for (const [k, v] of target) yield [S.writePreview(k, 48), v];
+type Part = [string, SchemeValue];
+const INSPECT_SIZE = 64;
+const renderInspector: EdSchemeDevelopment['renderInspector'] = (style, title, depth, page, more, parts, line, check, call, explicit) => {
+  const invalid = () => signal('user-error', 'Invalid inspector layout');
+  if (parts.length > INSPECT_SIZE) return invalid();
+  const facts = parts.map(([label, v], i) => ({ fields: [i, singleDebugLine(label.slice(0, 80)), singleDebugLine(S.debugText(v, 100))] }));
+  const layout = withDebugPage(facts, key => call('%inspector-layout', style, depth, page, more, key), check);
+  if (!S.debugVector(layout) || layout.length !== 2) return invalid();
+  const field = (v: SchemeValue[], i: number) => Object.getOwnPropertyDescriptor(v, i)?.value;
+  const help = field(layout, 0), order = field(layout, 1);
+  if (typeof help !== 'string' || help.length > 2048 || !S.debugVector(order) || order.length !== parts.length) return invalid();
+  const local = style === 'local', rows = new Map<number, number>(), used = new Set<number>();
+  let text = (local ? 'Inspector: ' : 'Inspecting ') + singleDebugLine(title.slice(0, 512)) + '\n';
+  if (explicit) text += 'x: run user code to inspect this value.\n';
+  text += help.replace(debugControls, ' ').replace(/^[^\S\n]*\d+:/gm, '> $&') + '\n';
+  if (line) text += singleDebugLine(line.slice(0, 512)) + '\n';
+  const point = !explicit && parts.length ? text.length : 0;
+  for (let n = 0; n < order.length; n++) {
+    const i = field(order, n);
+    if (!Number.isInteger(i) || i < 0 || i >= parts.length || used.has(i)) return invalid();
+    used.add(i); rows.set(text.length, i);
+    const [, label, preview] = facts[i].fields, id = `${page * INSPECT_SIZE + i}:`;
+    text += local ? `  ${id}  ${label} = ${preview}\n` : `  ${id.padEnd(4)}${String(label).padEnd(18)} ${preview}\n`;
   }
+  return { text, rows, point };
+};
+function inspectNode(value: SchemeValue) {
+  const it = S.debugParts(value, S.inspectorSlot)[Symbol.iterator]();
+  return { value, it, pending: it.next(), pages: [] as Part[][], page: 0 };
 }
-function renderInspector() {
-  const { value: target, page } = inspecting.at(-1) ?? { value: false, page: 0 };
-  const offset = page * INSPECT_PAGE_SIZE;
-  parts = [];
-  moreParts = false;
-  if (Array.isArray(target)) { // Random access; don't walk preceding vector pages.
-    for (let i = offset; i < Math.min(target.length, offset + INSPECT_PAGE_SIZE); i++) parts.push([String(i), target[i]]);
-    moreParts = target.length > offset + parts.length;
-  } else {
-    let i = 0;
-    for (const part of inspectorParts(target)) {
-      if (i++ < offset) continue;
-      if (parts.length === INSPECT_PAGE_SIZE) { moreParts = true; break; }
-      parts.push(part);
-    }
+type Inspector = { buf: EdBuffer; path: ReturnType<typeof inspectNode>[]; check?: () => void; display?: { ver: number; rows: Map<number, number> } };
+let inspection: Inspector | undefined, inspectorBuffer: EdBuffer | undefined;
+const inspectorKeys = new Set<SchemeValue>(['inspector-enter', 'inspector-pop', 'inspector-next-page', 'inspector-previous-page', 'inspector-run-explicit'].map(intern));
+function showInspector(view: Inspector) {
+  const node = view.path.at(-1)!, b = view.buf, ver = b.ver;
+  const check = () => {
+    if (inspection !== view || !Ed.bufferLive(b) || b.ver !== ver) signal('user-error', 'The inspector view changed');
+    view.check?.();
+  };
+  check();
+  let parts = node.pages[node.page];
+  if (!parts) {
+    parts = [];
+    while (parts.length < INSPECT_SIZE && !node.pending.done) { parts.push(node.pending.value); node.pending = node.it.next(); }
+    node.pages.push(parts);
   }
-  const lines = parts.map(([k, v], i) => `  ${offset + i}:  ${k} = ${S.writePreview(v, 96)}`);
-  const b = special('*Inspector*', 'inspector-mode', `Inspector: ${S.writePreview(target)}\n\nPage ${page + 1}${moreParts ? ' (n for more)' : ''}; p previous, RET enters a part, l returns to its parent.\n\n${lines.join('\n')}\n`);
-  if (lines.length) b.pt = Ed.lineStartB(b, 5);
+  const more = node.page + 1 < node.pages.length || !node.pending.done, getter = S.inspectorGetter(node.value);
+  view.display = undefined;
+  const layout = inLayout(() => renderInspector('local', getter ? 'property getter' : S.debugText(node.value, 240),
+    view.path.length, node.page, more, parts, '', check, (name, ...args) => L.call(name, args), !!getter), b);
+  check(); special(b, 'inspector-mode', layout.text, false);
+  view.display = { ver: b.ver, rows: layout.rows };
+  const window = Ed.popToBuffer(b, true);
+  if (inspection === view && b.ver === view.display?.ver) window.pt = b.pt = layout.point;
 }
-function inspect(v: SchemeValue) { inspecting = [{ value: v, page: 0 }]; renderInspector(); }
-D('inspect', 'OBJECT', 'Inspect OBJECT without printing it in full.', ([x]: SchemeValue[]) => { inspect(x); return S.UNSPEC; });
-D('%inspect-nth', 'N', 'Enter part N of the inspector.', ([n]: SchemeValue[]) => {
-  const view = inspecting.at(-1), part = view && parts[Number(n) - view.page * INSPECT_PAGE_SIZE];
-  if (!part) return signal('user-error', 'No such inspector part');
-  inspecting.push({ value: part[1], page: 0 }); renderInspector(); return S.UNSPEC;
+function inspect(v: SchemeValue, check?: () => void) {
+  if (H.debuggerLayoutActive) return signal('user-error', 'Cannot replace the inspector from a layout');
+  if (!inspectorBuffer) Ed.registerBuffer(inspectorBuffer = Ed.newFileBuffer('*Inspector*'));
+  showInspector(inspection = { buf: inspectorBuffer, check, path: [inspectNode(v)] });
+}
+D('inspect', 'OBJECT', 'Inspect OBJECT without running its printer.', ([v]: SchemeValue[]) => { inspect(v); return S.UNSPEC; });
+D('inspector-object', '', 'The explicitly inspected value, or #f.', () => {
+  if (H.debuggerLayoutActive || !inspection?.display) return false;
+  inspection.check?.(); return inspection.path.at(-1)!.value;
 });
-D('%inspect-pop', '', 'Return to the parent object.', () => {
-  if (inspecting.length > 1) inspecting.pop(); renderInspector(); return S.UNSPEC;
-});
-function inspectorPage(direction: 1 | -1) {
-  const view = inspecting.at(-1);
-  if (view && (direction === 1 ? moreParts : view.page > 0)) {
-    view.page += direction;
-    renderInspector();
-  }
-  return S.UNSPEC;
-}
-D('%inspect-next', '', 'Show the next inspector page.', () => inspectorPage(1));
-D('%inspect-prev', '', 'Show the previous inspector page.', () => inspectorPage(-1));
-D('inspector-object', '', 'The object the inspector shows, or #f.', () => !H.debuggerLayoutProtects && inspecting.length ? inspecting.at(-1)!.value : false);
 
 interface Evaluation {
   req: EdSchemeRequest;
@@ -492,6 +506,7 @@ function closeDebugDisplay(view: DebugView) {
 }
 function clearDebug(view: DebugView, close: boolean) {
   if (debugView !== view) return;
+  if (inspection?.check) inspection = undefined;
   debugView = null;
   EdSchemeDev.highlight(null);
   if (close) closeDebugDisplay(view);
@@ -528,7 +543,7 @@ function resume(view: DebugView, mode: SchemeStepMode | 'abort') {
   }
 }
 function interrupt() {
-  if (H.debuggerLayoutProtects) return false;
+  if (H.debuggerLayoutActive) return false;
   if (!running) return EdSchemeDev.remoteInterrupt?.() ?? false;
   cancel(running);
   return true;
@@ -537,7 +552,9 @@ const priorBufferKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const view = debugView;
   priorBufferKilled?.(b);
+  if (b === inspectorBuffer) { inspection = undefined; inspectorBuffer = undefined; }
   if (debugView !== view || view?.display?.buf !== b) return;
+  if (inspection?.check) inspection = undefined;
   if (view.job) view.display = undefined;
   else clearDebug(view, false);
 };
@@ -553,6 +570,7 @@ const stopActions = new Map<SchemeValue, SchemeStepMode | 'abort' | 'restart' | 
 type DebugInput = { view: DebugView; display: DebugDisplay; frame: EdFrame | null; window: EdWindow | null };
 const priorCapture = H.captureCommandInput;
 H.captureCommandInput = b => {
+  if (b === inspection?.buf) return inspection.display;
   const view = debugView, display = view?.display;
   return display?.buf === b && display.ver === b.ver
     ? { view, display, frame: E.frame, window: E.sel }
@@ -587,6 +605,31 @@ H.bindDebuggerClose = (b, origin) => {
   } : undefined };
 };
 H.bindDebuggerCommand = (def, b, event) => {
+  if (inspectorKeys.has(def)) {
+    const view = inspection, display = view?.display, point = event?.commandPoint;
+    return () => {
+      if (!view || !display || display !== event?.commandOrigin || inspection !== view || view.display !== display ||
+          b !== view.buf || b.ver !== display.ver || E.current !== b || event.frame !== E.frame || H.debuggerLayoutActive)
+        return signal('user-error', 'The inspector view changed');
+      view.check?.();
+      const node = view.path.at(-1)!, action = (def as SchemeSym).name;
+      if (action === 'inspector-enter') {
+        const i = point === undefined ? undefined : display.rows.get(Ed.bol(b.rope, point));
+        if (i === undefined) return signal('user-error', 'Point is not on an inspector part');
+        view.path.push(inspectNode(node.pages[node.page][i][1]));
+      } else if (action === 'inspector-run-explicit') {
+        const read = S.inspectorGetter(node.value);
+        if (!event.keyboard || event.k !== 'x' || !read) return signal('user-error', 'Use x on a displayed getter');
+        const value = read();
+        if (inspection !== view || view.display !== display || b.ver !== display.ver) return signal('user-error', 'The inspector view changed');
+        view.check?.(); view.path.push(inspectNode(value));
+      } else if (action === 'inspector-pop') { if (view.path.length > 1) view.path.pop(); }
+      else if (action === 'inspector-next-page' && (node.page + 1 < node.pages.length || !node.pending.done)) node.page++;
+      else if (action === 'inspector-previous-page' && node.page) node.page--;
+      else return false;
+      showInspector(view); return false;
+    };
+  }
   const action = stopActions.get(def);
   if (!action) return;
   const input = event?.commandOrigin as DebugInput | undefined;
@@ -632,7 +675,7 @@ H.bindDebuggerCommand = (def, b, event) => {
     check();
     const env = frameEnv(view, index);
     for (const [key, value] of S.debugLocals(env?.scope ?? null, env?.frame ?? null, false)) {
-      if (key === name) { inspect(value); return false; }
+      if (key === name) { inspect(value, () => { checkDebugDisplay(b, input); }); return false; }
     }
     return signal('user-error', `No local named ${name} in this frame`);
   };
@@ -655,6 +698,7 @@ D('room-internal', '', 'Buffer count and text size in this frame.', () => S.list
 /* Commands return to the input loop as soon as the first slice runs. No command awaits a
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */
 const dev: EdSchemeDevelopment = {
+  renderInspector,
   duringDebugLayout, withDebugPage, debugLines, debugLocal, renderDebugFrames,
   evaluate(req) {
     if (!dev.remoteEvaluate) return localEvaluate(req);
@@ -680,7 +724,7 @@ const dev: EdSchemeDevelopment = {
     return promise;
   },
   interrupt, highlight, visitDefinition, visitDebugSource, sourceOrigin,
-  stopCommand: def => stopActions.has(def) ? (def as SchemeSym).name : undefined,
+  stopCommand: def => stopActions.has(def) || inspectorKeys.has(def) ? (def as SchemeSym).name : undefined,
 };
 globalThis.EdSchemeDev = dev;
 H.interruptEvaluation = () => { interrupt(); };

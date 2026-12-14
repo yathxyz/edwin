@@ -156,6 +156,20 @@
 
 (define-derived-mode inspector-mode special-mode "Inspector"
   "Inspect the components of a Scheme value.")
+(define (%inspector-layout style depth page more? handle)
+  (define (order key)
+    (let ((p (debugger-page key)))
+      (append (map (lambda (r) (vector-ref (vector-ref r 0) 0)) (vector->list (vector-ref p 0)))
+              (if (vector-ref p 1) (order (vector-ref p 1)) '()))))
+  (vector (if (string=? style "local")
+              (format "\nPage ~a~a; p previous, RET enters a part, l returns to its parent.\n"
+                      (+ page 1) (if more? " (n for more)" ""))
+              (format "Path depth ~a (RET enters a part, l pops, q quits)\nPage ~a~a\n"
+                      depth (+ page 1)
+                      (cond ((and (> page 0) more?) " (p previous, n next)") ((> page 0) " (p previous)")
+                            (more? " (n next)") (else ""))))
+          (list->vector (order handle))))
+(define-key inspector-mode-map (kbd "x") 'inspector-run-explicit)
 (define-key inspector-mode-map (kbd "RET") 'inspector-enter)
 (define-key inspector-mode-map (kbd "l") 'inspector-pop)
 (define-key inspector-mode-map (kbd "q") 'quit-window)
@@ -164,7 +178,7 @@
 (unless (memq 'inspector-mode evil-motion-state-modes)
   (set! evil-motion-state-modes (cons 'inspector-mode evil-motion-state-modes)))
 (evil-define-key 'motion 'inspector-mode
-  "RET" 'inspector-enter "l" 'inspector-pop "q" 'quit-window
+  "RET" 'inspector-enter "l" 'inspector-pop "q" 'quit-window "x" 'inspector-run-explicit
   "n" 'inspector-next-page "p" 'inspector-previous-page)
 
 (define-command (inspect-expression value)
@@ -176,26 +190,12 @@
       (inspect value)
       (%inspect-eval-local value)))
 
-(define-command (inspector-enter)
-  "Enter the part of the inspected object at point."
-  (interactive) (:where 'server)
-  (let ((n (%number-at-line-start)))
-    (if n (%inspect-nth n) (user-error "Point is not on a part"))))
-
-(define-command (inspector-pop)
-  "Back to the enclosing object in the inspector."
-  (interactive) (:where 'server)
-  (%inspect-pop))
-
-(define-command (inspector-next-page)
-  "Show the next inspector page."
-  (interactive) (:where 'server)
-  (%inspect-next))
-
-(define-command (inspector-previous-page)
-  "Show the previous inspector page."
-  (interactive) (:where 'server)
-  (%inspect-prev))
+;; Dispatch binds the part and permitted operation before consulting mutable Scheme.
+(define-command (inspector-enter) "Enter the displayed part." (interactive) (:where 'server) (user-error "Select an inspector row"))
+(define-command (inspector-pop) "Return to the parent." (interactive) (:where 'server) (user-error "Select an inspector"))
+(define-command (inspector-next-page) "Next parts." (interactive) (:where 'server) (user-error "Select an inspector"))
+(define-command (inspector-previous-page) "Previous parts." (interactive) (:where 'server) (user-error "Select an inspector"))
+(define-command (inspector-run-explicit) "Run the indicated getter or inspection hook." (interactive) (:where 'server) (user-error "Use x at the warning"))
 
 (define (%local-threads-report status)
   (let ((busy (vector-ref status 4)))

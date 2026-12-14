@@ -30,7 +30,7 @@ screen-row and checked frame layout interfaces.
 | 20 — History and jobs | `undo-tree-visualize`, `buffer-history` and `list-jobs`: report pages, selection, commands and keys. Reading metadata does not check out a version, cancel a job or fetch its output. | Undo/journal indexes, version text, diffs and revision-checked checkout; job registry, transport and output bounds. The host binds displayed rows to their actual source before an explicit action. |
 | 21 — AI and agents | Model configuration, prompt/tool helpers and Scheme-side UI bindings. | AI chats, sessions/transcripts, prompt drafts and delivery (`ai.ts`, `agent-*.ts`). Need an owner-scoped cancellable event stream with authorization and draft state. |
 | 22 — Markdown and Babel | Outline, list/task/link edits and table alignment; Babel commands and tangle-preview entry points. | Bounded syntax/table facts, link resolution, fence and excerpt mapping, execution and export (`markdown.ts`, `babel-core.ts`, `excerpt-list.ts`). Keep file/process permissions, live source identities and edit checks in the host. |
-| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses submission spans and result placement. Backtrace and local layouts, debugger questions, paged frame keys, standalone worker status and help-at-point presentation. | Reader/source offsets, evaluation and interruption, output bounds, transcript/history storage, source annotations and checked debugger operations. The host resolves a displayed row, not a row number supplied by the layout. |
+| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses submission spans and result placement. Backtrace and local layouts, debugger questions, paged frame keys, inspector help, part ordering and keys, standalone worker status and help-at-point presentation. | Reader/source offsets, evaluation and interruption, output bounds, transcript/history storage, source annotations, inspector cursors and checked debugger operations. The host resolves a displayed row, not a row number supplied by the layout. Edwind's thread report and the two apropos reports still have TypeScript presentation. |
 | 24 — Start and device views | Scheme appearance and key help used by those views. | Start screen, browser device/recovery, images and widgets. Need view snapshots with permission-scoped actions; browser gestures, loading and rasterization stay host-side. |
 | Pickers | Buffer/file/recent/project/command pickers; command palette, bookmarks, line and imenu. | Matching/ranking, minibuffer UI, preview rendering and file/process access. Candidate and choice policy is already in Scheme. |
 | Motion and selection | Character and field/line edges, vertical and wrapped-row motion, Evil words/paragraphs/text objects and finds, Snipe, Avy, `H`/`M`/`L` and Visual `o`/`O`. No standalone sentence commands. | Graphemes, field/fold/row queries, viewport and caret-goal state, and the input/overlay ownership of pending keys and labels. |
@@ -47,11 +47,23 @@ displayed stop or saved error, and expires when the layout returns, even if
 the stop is still live. The callback receives strings, numbers, booleans and
 read handles, never lexical environments, procedures or inspected objects.
 The host prints each frame's identity and maps that same record to the row.
-A layout cannot close a backtrace buffer or run its kill hooks. Reading a
+A layout cannot close a buffer or run its kill hooks. Reading a
 lexical preview examines at most 64 scopes and 256 slots, including shadowed
 bindings. An ellipsis indicates more locals; evaluation still uses the real
-environment. The explicit inspector, edwind's thread listing and apropos
-still have native presentation paths.
+environment.
+
+The explicit inspector shows up to 64 parts. Scheme receives bounded copies
+in at most two 32-row reads, and can reorder whole parts. The host prints each
+number, label and value from the record that `RET` enters. The host also owns
+the cursor for `n`/`p` and the parent path for `l`. On the daemon each display
+belongs to one connection, including CLI connections. A local inspected from
+a backtrace loses its authority when that stop or saved view is retired.
+
+Two presentation moves remain. Edwind's thread report still prints its existing
+shared summary; it does not grant interrupt or visit by row. Moving it needs
+per-client checked thread rows, without turning visibility into control.
+Apropos still formats matches in TypeScript in both hosts. Its command and the
+image tool that consumes its text need a bounded search-page interface.
 
 Page limits bound the host data handed to the layout, not arbitrary Scheme
 running in the shared image. A layout uses the ordinary evaluator primitives:
@@ -74,12 +86,13 @@ definition lookup uses a separate message and may still visit by name.
 allocations and own data slots, never through an accessor or a foreign proxy.
 Live condition reports use evaluator-captured data, not getters on the thrown
 object. An unrecognized error is opaque.
-The explicit inspectors still use `writePreview`. That path is not a sandbox
-for arbitrary host objects: reading fields can invoke JavaScript getters.
-Edwind's inspector also invokes an object's `__inspect()` hook and enumerates
-own enumerable properties of otherwise unknown objects, reading their values.
-The standalone inspector handles pairs, vectors, records and maps; it does not
-fall back to `__inspect` or enumerate unknown objects. Edwind renders restart
+Simply opening an inspector page, entering a part or changing pages does not
+invoke a getter, custom printer or `__inspect`. A host-rendered warning offers
+`x` on a deferred getter or, on edwind, a host object with an explicit
+inspection path. Only that action can call the getter or ask edwind for the
+object's `__inspect()` report or enumerable values. Explicit reports stop at
+64 entries and say when truncated. The standalone inspector neither invokes
+`__inspect` nor enumerates arbitrary host objects. Edwind still renders restart
 reports through `restartReport`: a string is data; a procedure runs (a Scheme
 report writes to a string port, a host report receives the restart). None of
 these hooks is a general preview facility to export to Scheme.
