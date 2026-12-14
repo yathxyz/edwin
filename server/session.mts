@@ -5,6 +5,7 @@
 import { createRequire } from 'node:module';
 import { PROTO, MAX_LINE, LineReader, ProtoError, encode, isObj, str, int, rid as ridOf, ops as opsOf, undo as undoOf, CLIENT_QUEUE_CAP, PING_EVERY_MS, HELLO_TIMEOUT_MS, SEL_PER_SECOND, CHUNK } from './proto.mts';
 import { randomId } from './journal.mts';
+import { LOCAL_PRINCIPAL } from './agent-session-owner.mts';
 import { fileCoding } from './files.mts';
 import type net from 'node:net';
 import type { By, CallResult, ClientKind, ErrorMsg, OutMessage, SchemeEvaluation, SelOutMsg, WireMessage } from './proto.mts';
@@ -49,6 +50,10 @@ export class Client {
   private readonly encode: (obj: OutMessage) => string;
   /* The daemon-issued public writer ID, not the label announced in hello.cid. */
   declare cid: string | null;
+  /* Who edwind authenticated the connection as; owns agent sessions, drafts, chats and jobs. Every connection
+     arrives on edwind's own owner-only socket (edwin-front and Workbench relay without an identity), so it is the
+     edwind user. */
+  declare principal: string;
   /* Locations from an earlier connection must not follow a resumed writer. */
   private sourceConnection?: string;
   get sourceOwner() { return this.sourceConnection; }
@@ -76,7 +81,7 @@ export class Client {
   constructor(server: Server, socket: net.Socket, encoder: (obj: OutMessage) => string = encode) {
     this.server = server; this.socket = socket; this.log = server.log;
     this.encode = encoder;
-    this.cid = null; this.kind = null; this.device = null; this.session = null; this.caps = {};
+    this.cid = null; this.principal = LOCAL_PRINCIPAL; this.kind = null; this.device = null; this.session = null; this.caps = {};
     this.buffers = new Set(); this.closed = false; this.hello = false;
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
     this.selTimes = [];

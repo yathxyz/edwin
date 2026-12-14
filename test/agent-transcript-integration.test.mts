@@ -339,8 +339,7 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   Ed.feedKey('d'); await Ed.whenIdle();
   assert.ok(Ed.E.current.text.includes('old content')); assert.ok(Ed.E.current.text.includes('new content'));
   Ed.setWindowBuffer(b); b.pt = b.meta.locals.agentSession.spans.find((x: { kind: string }) => x.kind === 'prompt').start; Ed.feedKey('R'); await Ed.whenIdle();
-  // The draft belongs to the frame's writer, not to the command-line client c.
-  assert.deepEqual((await Ed.agentSessions.rpc('agent-prompt-preview', [Ed.E.current.id]) as { blocks: unknown }).blocks, [{ type: 'text', text: prompt }]);
+  assert.deepEqual((await c.call('agent-prompt-preview', [Ed.E.current.id])).value.blocks, [{ type: 'text', text: prompt }]);
   Ed.setWindowBuffer(b);
   b.pt = b.rope.length;
   hub.append('long', { e: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tail-follow-proof' } } });

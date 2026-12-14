@@ -5,7 +5,7 @@ import type { installAiSessions } from './ai-session.mts';
 import type { EdBuffer, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
 
-// OWNER is the writer that made the view; native Edwin and daemon-made views have none and are shared.
+// OWNER is the principal that made the view; native Edwin and daemon-made views have none and are shared.
 type View = { id: string; name: string; label: string; session: SchemeValue; buffer: EdBuffer | null; pending: string[] | null; owner?: string };
 
 export function installAiChat(server: AiOwner, sessions: ReturnType<typeof installAiSessions>) {
@@ -14,10 +14,10 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
   const error = (text: string) => new S.SchemeError('user-error', text, []);
   const field = (value: SchemeValue, key: string) => S.arr(value).find((p: SchemeValue) => p.car === S.intern(key))?.cdr;
   const cleanLabel = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, 80) || 'Chat';
-  const refusal = 'not-owner: another Edwin writer owns this AI chat';
+  const refusal = 'not-owner: another identity owns this AI chat';
   const notOwner = () => new S.SchemeError('not-owner', refusal, []);
   const refused = { error: { condition: 'not-owner', report: refusal, restarts: [], backtrace: [] } };
-  const mine = (view: View, owner?: string | null) => !owner || !view.owner || view.owner === owner;
+  const mine = (view: View, owner?: string) => !owner || !view.owner || view.owner === owner;
   let serial = 0;
 
   function display(view: View): string {
@@ -47,7 +47,7 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     while (at < old.length && at < text.length && old.charCodeAt(at) === text.charCodeAt(at)) at++;
     if (at < old.length || at < text.length) buffers.editChat(buffer, at, old.length - at, text.slice(at));
   }
-  function viewFor(session: SchemeValue, explicit?: EdBuffer, owner = threads.current?.client?.cid): View {
+  function viewFor(session: SchemeValue, explicit?: EdBuffer, owner = threads.current?.client?.principal): View {
     if (!sessions.isSession(session)) throw error('Expected an AI session');
     let view = views.get(session);
     if (view && !mine(view, owner)) throw notOwner();
@@ -91,7 +91,7 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     const view = byId.get(`name:${buffer.name}`);
     if (view && view.buffer === buffer) view.buffer = null;
   });
-  function* imported(data: LegacyChat, owner?: string | null): SchemeGen {
+  function* imported(data: LegacyChat, owner?: string): SchemeGen {
     if (!data.messages.length) throw error('No conversation text was found in that chat');
     const session = yield* sessions.create(cleanLabel(data.label), false, false);
     for (const { role, content } of data.messages) {
@@ -101,18 +101,18 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
   }
   const inThread = (name: string, body: () => SchemeGen) => threads.spawn(body, { name, debugOnError: false }).done;
   server.defineCommand('ai-chat-new-view', async (client, [label]) => ({ value: await inThread('New AI chat', function* () {
-    return viewFor(yield* sessions.create(cleanLabel(S.str(label, 'ai-chat')), false, false), undefined, client.cid).id;
+    return viewFor(yield* sessions.create(cleanLabel(S.str(label, 'ai-chat')), false, false), undefined, client.principal).id;
   }) }));
-  server.defineCommand('ai-chat-view-list', client => ({ value: [...byId.values()].filter(view => mine(view, client.cid)).map(view => view.id).reverse() }));
+  server.defineCommand('ai-chat-view-list', client => ({ value: [...byId.values()].filter(view => mine(view, client.principal)).map(view => view.id).reverse() }));
   server.defineCommand('ai-chat-reopen-view', (client, [id]) => {
     const view = typeof id === 'string' && byId.get(id);
-    if (view && !mine(view, client.cid)) return refused;
+    if (view && !mine(view, client.principal)) return refused;
     if (!view) throw error('No such AI chat');
-    return { value: viewFor(view.session, undefined, client.cid).id };
+    return { value: viewFor(view.session, undefined, client.principal).id };
   });
   server.defineCommand('ai-chat-export-markdown', (client, [id]) => {
     const view = typeof id === 'string' && byId.get(id);
-    if (view && !mine(view, client.cid)) return refused;
+    if (view && !mine(view, client.principal)) return refused;
     if (!view || !view.buffer || !buffers.mayExport(client, view.buffer)) throw error('Open an AI chat view before exporting it');
     return { value: exportMarkdown(view) };
   });
@@ -120,7 +120,7 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     const readPiChat = server.readPiChat;
     server.defineCommand('ai-chat-import-pi-view', async (client, [name]) => {
       const parsed = readPiChat(S.str(name, 'ai-chat-import-pi'));
-      return { value: await inThread('Import pi log', () => imported(parsed, client.cid)) };
+      return { value: await inThread('Import pi log', () => imported(parsed, client.principal)) };
     });
   }
   return { viewFor, begin, sessionAt(buffer: EdBuffer) {

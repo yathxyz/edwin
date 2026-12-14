@@ -554,13 +554,6 @@ test('plain chat sends the session log, renders finalized turns and reopens read
     }
     assert.deepEqual((await c.call('ai-chat-view-list')).value[0], id);
     assert.equal((await c.call('ai-chat-reopen-view', [id])).value, id);
-    // Another writer neither lists nor reopens, exports or opens this chat.
-    const other = new EditClient(dir.cfg.socket, { kind: 'frame' }); await other.connect(); await other.hello();
-    try {
-      assert.ok(!(await other.call('ai-chat-view-list')).value.includes(id));
-      for (const cmd of ['ai-chat-reopen-view', 'ai-chat-export-markdown']) assert.equal((await other.call(cmd, [id])).error?.condition, 'not-owner', cmd);
-      assert.equal((await other.open(id)).error?.code, 'no_buffer');
-    } finally { other.close(); }
     const rendered = await c.open(id);
     assert.match(rendered.text!, /You:\nfirst prompt\n\nAssistant:\nHello\n\nYou:\nsecond prompt\n\nAssistant:\nHello/);
     assert.equal((await c.edit(id, rendered.ver!, [[0, '', 'injected']])).code, 'read_only');
@@ -569,15 +562,10 @@ test('plain chat sends the session log, renders finalized turns and reopens read
     const exported = await c.call('ai-chat-export-markdown', [id]);
     assert.equal(exported.error, undefined, JSON.stringify(exported.error));
     assert.equal(exported.value, '# AI chat — Console chat\n\n## You\n\nfirst prompt\n\n## Assistant\n\nHello\n\n## You\n\nsecond prompt\n\n## Assistant\n\nHello\n');
-    // The frame is another writer: it exports a chat of its own.
-    const own = await sync.call({ cmd: 'ai-chat-new-view', args: ['Frame chat'] });
-    assert.equal(own.error, undefined, JSON.stringify(own.error));
-    await visit(own.value);
-    const ownExport = await sync.call({ cmd: 'ai-chat-export-markdown', args: [own.value] });
-    assert.match(ownExport.value, /^# AI chat — Frame chat/, JSON.stringify(ownExport.error));
+    await visit(id);
     await Ed.runCommand(L.intern('ai-chat-export')); await Ed.whenIdle();
     assert.equal(E.current.mode, 'markdown-mode');
-    assert.equal(E.current.text, ownExport.value);
+    assert.equal(E.current.text, exported.value);
     assert.equal(!!E.current.readOnly, false);
   } finally { await c.form('(set! gptel-backend "anthropic")'); c.close(); }
 });

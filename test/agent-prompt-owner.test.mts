@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { installAgentPrompts, type AgentPromptHost } from '../server/agent-prompt-owner.mts';
-import type { AgentBackend } from '../server/agent-session-owner.mts';
+import type { AgentBackend, AgentCaller } from '../server/agent-session-owner.mts';
 
 const alpha = { sid: 'alpha', epoch: 5 }, beta = { sid: 'beta', epoch: 8 };
 const token = 'a'.repeat(64);
@@ -61,7 +61,7 @@ function fixture() {
   };
   const mount = (requireIdempotency = true, scope = 'https://hub.invalid') => {
     const buffers = new Map<string, { text: string; save: (text: string, receipt?: boolean) => void }>();
-    const commands = new Map<string, (args: unknown[], buf?: string) => Promise<unknown>>(), warnings: string[] = [];
+    const commands = new Map<string, (args: unknown[], buf?: string, caller?: AgentCaller) => Promise<unknown>>(), warnings: string[] = [];
     const host: AgentPromptHost = {
       store: {
         entries: () => [...files.keys()], read: file => files.get(file),
@@ -78,8 +78,9 @@ function fixture() {
     };
     const engine = installAgentPrompts(host, backend, { steer: true, requireIdempotency, scope });
     function call(name: string, ...args: unknown[]) { return commands.get(name)!(args); }
+    const as = (principal: string) => async (name: string, ...args: unknown[]) => commands.get(name)!(args, undefined, { principal, cli: false });
     function edit(id: string, text: string) { const b = buffers.get(id)!; b.text = text; b.save(text); }
-    return { call, edit, stop: engine.stop, warnings };
+    return { call, as, edit, stop: engine.stop, warnings };
   };
   return { mount, hub, files, accepted, posts, receipts, epochs };
 }
@@ -209,4 +210,18 @@ test('recall redacts broker-provided blocks before opening, naming, and capturin
   await assert.rejects(current.call('agent-prompt-send', draft), /Lost reply/);
   assert.ok([...f.files.values()].every(s => !s.includes(token)));
   assert.ok(!JSON.stringify(f.posts).includes(token));
+});
+
+test('another principal neither lists, opens, previews nor sends a draft; its owner keeps it across a restart', async () => {
+  const f = fixture(), old = f.mount(), A = old.as('a'), B = old.as('b');
+  const id = await A('agent-prompt-create', { ...alpha, text: 'mine' }) as string;
+  assert.ok(!(await B('agent-prompt-drafts') as { id: string }[]).some(d => d.id === id));
+  for (const cmd of ['agent-prompt-open', 'agent-prompt-preview', 'agent-prompt-abandon', 'agent-prompt-send']) {
+    await assert.rejects(B(cmd, id), { condition: 'not-owner' }, cmd);
+  }
+  assert.deepEqual(f.posts, []);
+  old.stop();
+  const current = f.mount();
+  assert.equal((await current.as('a')('agent-prompt-preview', id) as { blocks: { text: string }[] }).blocks[0].text, 'mine');
+  await assert.rejects(current.as('b')('agent-prompt-preview', id), { condition: 'not-owner' });
 });

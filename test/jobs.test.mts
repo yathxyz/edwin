@@ -355,22 +355,22 @@ test('daemon output is bounded before transport and explicit actions exclude pri
   assert.equal(get(eligible, [long.id]).value, 'x'.repeat(64 << 10));
 });
 
-test('a job started for one writer\'s command is not read or cancelled by another writer', async t => {
+test('a job started for one principal\'s command is not read or cancelled by another principal', async t => {
   const actions = new Map<string, (client: Client, args: unknown[]) => { value?: unknown; error?: { condition: string } }>();
-  const threads: { current: { client: { cid: string } } | null } = { current: null };
+  const threads: { current: { client: { principal: string } } | null } = { current: null };
   const server = {
     Ed: { jobs }, threads, buffers: { on: () => () => {} }, onDisconnect() {}, onMessage() {},
     defineCommand(name: string, fn: (client: Client, args: unknown[]) => { value: unknown }) { actions.set(name, fn); },
   } as unknown as Server;
   await installEditorJobs(server); t.after(() => stopEditorJobs(server));
-  const writer = (cid: string) => ({ kind: 'frame', caps: { editorJobs: true }, cid }) as unknown as Client;
+  const client = (principal: string) => ({ kind: 'frame', caps: { editorJobs: true }, principal }) as unknown as Client;
   const held = Promise.withResolvers<void>();
-  threads.current = { client: { cid: 'w-a' } };
+  threads.current = { client: { principal: 'a' } };
   const job = jobs.start({ name: 'owned by A' }, () => held.promise);
   threads.current = null; t.after(() => held.resolve());
-  for (const action of ['output', 'cancel']) assert.equal(actions.get(`editor-job-${action}`)!(writer('w-b'), [job.id]).error?.condition, 'not-owner', action);
+  for (const action of ['output', 'cancel']) assert.equal(actions.get(`editor-job-${action}`)!(client('b'), [job.id]).error?.condition, 'not-owner', action);
   assert.equal(job.state, 'running');
-  assert.equal(actions.get('editor-job-cancel')!(writer('w-a'), [job.id]).value, true);
+  assert.equal(actions.get('editor-job-cancel')!(client('a'), [job.id]).value, true);
 });
 
 // Start the redraw fixture on the controlled clock too: boot may queue a render unrelated to jobs.

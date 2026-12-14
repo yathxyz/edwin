@@ -46,7 +46,7 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
     },
     define(name, fn) {
       server.defineCommand(name, async (client, args, _ctx, buf): Promise<CallResult> => {
-        try { return { value: await fn(args, buf, callerOf(server, client)) }; }
+        try { return { value: await fn(args, buf, callerOf(client)) }; }
         catch (e) { return refusalError(e) ?? { error: { condition: 'agent-prompt-error', report: backend.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
       });
     },

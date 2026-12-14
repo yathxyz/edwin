@@ -2,15 +2,12 @@
 
 ## Unreleased
 
-- On a shared edwind, agent sessions started from Edwin, their transcripts
-  and prompt drafts, AI chats and editor jobs belong to the writer that made
-  them: another frame no longer sees them in its lists, notices or
-  `buffer-list`, and is refused with `not-owner` when it opens, drafts for,
-  answers, steers or cancels them. A frame that resumes keeps them; a
-  command still running on the connection it replaced is refused as
-  `stale`. Each frame gets its own `*Agent Sessions w-…*` list, and
-  command-line clients can no longer steer agent sessions. A single-user
-  editor without a daemon is unchanged.
+- Command-line clients (`edwinclient`) can no longer steer agent sessions:
+  starting, prompting, answering, cancelling and the other steering commands
+  are refused; reading them still works. Edwind now records which identity
+  started a session, prompt draft, AI chat or editor job and refuses another
+  identity with `not-owner`; today every connection is the edwind user, so
+  all frames, reloads and restarts keep sharing everything as before.
 
 - `notes-insert-date` now checks that the original view and its accessible
   text still own the insertion after the prompt. Nonexistent local times

@@ -33,7 +33,7 @@ interface Intent { sid: string; body: PromptBody }
 interface Delivery {
   key: string; scope: string; targets: Target[]; acknowledged: Target[]; possiblySent: Target[]; intents: Intent[];
 }
-// The owner is the writer that created the draft; a draft without one predates ownership and is shared.
+// The owner is the principal that created the draft; a draft without one predates ownership and is shared.
 interface Draft extends Delivery { blocks: Block[]; baseText: string; name?: string; owner?: string }
 interface Preview { draft: string; targets: Target[]; possiblySent: Target[]; pending?: Target[]; blocks: Block[] }
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v); // any: extensible ACP JSON
@@ -121,7 +121,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     const id = host.randomId();
     return identifier(id) ? id : fail('Cannot generate an agent prompt identifier');
   }
-  const mine = (d: Draft, caller?: AgentCaller) => !caller || d.owner === undefined || d.owner === caller.writer;
+  const mine = (d: Draft, caller?: AgentCaller) => !caller || d.owner === undefined || d.owner === caller.principal;
   function draft(v: unknown, caller?: AgentCaller): Draft {
     const d = drafts.get(keyOf(v)) ?? fail('No such agent prompt draft');
     if (!mine(d, caller)) throw notOwner();
@@ -163,7 +163,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     const blocks = backend.clean(a.blocks === undefined ? [{ type: 'text', text: typeof a.text === 'string' ? a.text : '' }] : blocksOf(a.blocks));
     const key = random();
     if (key === 'named' || key.startsWith('direct-') || drafts.has(key) || store.read(`${key}.json`) !== undefined) fail('Cannot allocate a unique agent prompt draft');
-    const d: Draft = { ...fresh(key, targets), blocks, baseText: backend.clean(promptText(blocks)), ...caller && { owner: caller.writer } };
+    const d: Draft = { ...fresh(key, targets), blocks, baseText: backend.clean(promptText(blocks)), ...caller && { owner: caller.principal } };
     save(d, d.baseText, true); drafts.set(key, d);
     return open(d);
   }
@@ -239,7 +239,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
       fail(`Prompt acknowledged by ${target.sid}, but durable send receipt failed: ${messageOf(e)}. ${hint}`);
     } finally { Object.assign(d, { targets, acknowledged, possiblySent, intents }); }
   }
-  async function deliverIdempotent(d: Delivery, target: Target, content: PromptContent, caller?: AgentCaller) {
+  async function deliverIdempotent(d: Delivery, target: Target, content: PromptContent) {
     const { sid } = target, epoch = epochOf(target.epoch), existing = intentFor(d, target);
     const intent = existing ?? { sid, body: { epoch, ...content, submissionId: random() } };
     const acknowledgeIntent = () => acknowledge(d, target, d.targets.filter(t => !same(t, target)), d.possiblySent, d.intents.filter(i => i !== intent), true);
@@ -254,7 +254,6 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     }
     await checkDestination(sid, epoch, intent.body);
     const reply = await backend.request('POST', `sessions/${sid}/prompt`, intent.body, () => {
-      mayDispatch(caller);
       if (!existing) {
         const intents = [...d.intents, intent];
         persist({ ...d, intents }); d.intents = intents;
@@ -264,13 +263,12 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     acknowledgeIntent();
     return reply;
   }
-  async function deliverLegacy(d: Delivery, target: Target, content: PromptContent, caller?: AgentCaller) {
+  async function deliverLegacy(d: Delivery, target: Target, content: PromptContent) {
     const { sid } = target, epoch = epochOf(target.epoch), remaining = d.targets, earlier = d.possiblySent;
     await checkDestination(sid, epoch, content);
     let awaitingReply = false;
     try {
       const reply = await backend.request('POST', `sessions/${sid}/prompt`, { epoch, ...content }, () => {
-        mayDispatch(caller);
         const targets = remaining.filter(t => t !== target), possiblySent = [...earlier, target];
         persist({ ...d, targets, possiblySent }); d.targets = targets; d.possiblySent = possiblySent;
         awaitingReply = true;
@@ -291,7 +289,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
     if (target.epoch === null) fail(`${target.sid} has an unbound legacy destination; explicitly retarget this draft before sending`);
     requireUnsent(d, target);
     backend.own(target.sid, caller);
-    return supported ? deliverIdempotent(d, target, content, caller) : deliverLegacy(d, target, content, caller);
+    return supported ? deliverIdempotent(d, target, content) : deliverLegacy(d, target, content);
   }
   if (options.steer) {
     command('agent-prompt-send', async (args, buf, caller) => {

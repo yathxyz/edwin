@@ -36,9 +36,8 @@ async function startPromptDaemon() {
     throw e;
   }
 }
-// After a restart the test client resumes its writer, which keeps its drafts.
-async function connect(resumeFrom?: EditClient) {
-  const c = new EditClient(dir.cfg.socket, resumeFrom ? { resumeFrom } : { kind: 'frame' }); await c.connect(); assert.equal((await c.hello()).t, 'welcome'); return c;
+async function connect() {
+  const c = new EditClient(dir.cfg.socket, { kind: 'frame' }); await c.connect(); assert.equal((await c.hello()).t, 'welcome'); return c;
 }
 async function value(command: string, args: unknown[] = []): Promise<any> { // any: wire result
   const r = await client.call(command, args); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value;
@@ -95,7 +94,7 @@ test('basic Markdown draft retains edited text after abandon, buffer kill and da
   await value('agent-prompt-abandon', [id]); await value('kill-buffer', [id]);
   assert.equal(await value('agent-prompt-open', [id]), id);
   assert.deepEqual(await value('agent-prompt-preview', [id]), preview);
-  client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect(client);
+  client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect();
   assert.deepEqual(await value('agent-prompt-preview', [id]), preview);
 });
 
@@ -113,7 +112,7 @@ test('prompt minor keys outrank Markdown/Evil, drain local edits and send exactl
   await L.call('agent-prompt-compose', ['alpha']); const abandoned = E.current; Ed.insertText(abandoned, 'retained unsent');
   const mark = hub.calls.length; await keys('C-c C-k');
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
-  assert.equal((await Ed.agentSessions.rpc('agent-prompt-preview', [abandoned.id])).blocks[0].text, 'retained unsent');
+  assert.equal((await value('agent-prompt-preview', [abandoned.id])).blocks[0].text, 'retained unsent');
 });
 
 for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mode})`, async t => {
@@ -134,7 +133,7 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
   };
   const stale = (e: Core) => assert.equal(e.kind, 'stale-layout');
   for (const action of ['compose', 'open']) await t.test(`late ${action} never replaces the new selection`, async () => {
-    const id = await ed.agentSessions.rpc('agent-prompt-create', [target('alpha')]);
+    const id = await value('agent-prompt-create', [target('alpha')]);
     const other = frame('other draft frame'), a = frame('draft opener'), left = a.sel, right = ed.splitWindow(left, 'right');
     const hook = action === 'compose'
       ? late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-create') ed.selectFrame(other); })
@@ -145,7 +144,7 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
     assert.equal(ed.E.current.name, action === 'compose' ? 'other draft frame' : 'draft opener');
   });
   for (const action of ['abandon', 'send']) await t.test(`late ${action} leaves both return entries intact`, async () => {
-    const id = await ed.agentSessions.rpc('agent-prompt-create', [{ ...target('alpha'), text: 'frame-owned reply' }]);
+    const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'frame-owned reply' }]);
     const a = frame(`from A ${action}`); await call('open', id);
     const b = frame(`from B ${action}`); await call('open', id); ed.selectFrame(a);
     const hook = late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-' + action) ed.selectFrame(b); });
@@ -155,12 +154,12 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
     ed.selectFrame(a); await call(action); assert.equal(ed.E.current.name, `from A ${action}`);
   });
   await t.test('retry after a refused return only retries the return', async () => {
-    const id = await ed.agentSessions.rpc('agent-prompt-create', [{ ...target('alpha'), text: 'send only once' }]);
+    const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'send only once' }]);
     const a = frame('draft cleanup'); await call('open', id); a.sel.dedicated = true;
     const hook = t.mock.method(ed.agentSessions, 'rpc');
     try {
       await assert.rejects(call('send'), { kind: 'dedicated-window' });
-      assert.equal((await ed.agentSessions.rpc('agent-prompt-preview', [id])).targets.length, 0);
+      assert.deepEqual((await value('agent-prompt-preview', [id])).targets, []);
       a.sel.dedicated = false; await call('send');
       assert.equal(hook.mock.calls.filter((c: Core) => c.arguments[0] === 'agent-prompt-send').length, 1);
       assert.equal(ed.E.current.name, 'draft cleanup');
@@ -266,10 +265,10 @@ test('mode and config choices carry the incarnation whose offered options were d
 
 test('quick, compose, named reuse and explicit retarget keep the incarnation selected before a frame picker resumes', async () => {
   await frame();
-  const named = await Ed.agentSessions.rpc('agent-prompt-create', [{ text: 'named picker content' }]);
-  await Ed.agentSessions.rpc('agent-prompt-save', [named, 'picker identity fixture']);
+  const named = await value('agent-prompt-create', [{ text: 'named picker content' }]);
+  await value('agent-prompt-save', [named, 'picker identity fixture']);
   for (const action of ['quick', 'compose', 'named', 'targets']) {
-    const sid = `frame-${action}-race`, old = hub.add(sid), draft = action === 'targets' ? await Ed.agentSessions.rpc('agent-prompt-create', [{ text: 'retarget content' }]) : null;
+    const sid = `frame-${action}-race`, old = hub.add(sid), draft = action === 'targets' ? await value('agent-prompt-create', [{ text: 'retarget content' }]) : null;
     show(Ed.getBufferCreate('*Prompt picker elsewhere*'));
     const rejected = action === 'quick' ? rejectingPicker('agent-session-quick-prompt', [undefined, sid]) : action === 'compose' ? rejectingPicker('agent-prompt-compose') : action === 'named' ? rejectingPicker('agent-prompt-load', ['picker identity fixture']) : rejectingPicker('agent-prompt-targets', [undefined, draft]);
     const prompt = action === 'quick' ? `Prompt ${sid}: ` : action === 'targets' ? 'Targets (comma separated): ' : 'Agent session: ';
@@ -280,7 +279,7 @@ test('quick, compose, named reuse and explicit retarget keep the incarnation sel
     replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
     await mini(choice); await rejected;
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST' && c.path.endsWith('/prompt')).length, 0);
-    if (draft) assert.deepEqual((await Ed.agentSessions.rpc('agent-prompt-preview', [draft])).targets, []);
+    if (draft) assert.deepEqual((await value('agent-prompt-preview', [draft])).targets, []);
   }
 });
 
@@ -328,7 +327,7 @@ test('exact blocks, private per-edit persistence, attachments, named reuse, kill
   assert.equal((await client.request({ t: 'save', buf: retained })).value?.saved, true, 'scoped draft save bypasses no general writable root');
   await value('agent-prompt-abandon', [retained]); await value('kill-buffer', [retained]);
   await value('agent-prompt-open', [retained]); assert.deepEqual(await value('agent-prompt-preview', [retained]), exact);
-  client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect(client);
+  client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect();
   assert.deepEqual(await value('agent-prompt-preview', [retained]), exact, 'restart retains resources and text');
   assert.deepEqual((await value('agent-prompt-preview', [await value('agent-prompt-load', ['review carefully'])])).blocks, exact.blocks);
   const link = path.join(dir.dirs.notes, 'secret-link'); fs.symlinkSync(tokenFile, link);
@@ -355,7 +354,7 @@ test('multi-send snapshots exact blocks, removes successful targets before parti
     const sends = hub.calls.slice(before).filter(c => c.path.endsWith('/prompt'));
     assert.equal(sends.length, 2); for (const send of sends) assert.deepEqual(send.body!.blocks, exact.blocks);
     assert.equal(sends.filter(c => c.path.includes('/alpha/')).length, 1);
-    client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect(client);
+    client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect();
     assert.deepEqual((await value('agent-prompt-preview', [retained])).targets, [beta], 'partial success is durable across restart');
     const repeated = await client.call('agent-prompt-targets', [retained, [alpha, beta]]);
     assert.match(repeated.error?.report || '', /already acknowledged/i, 'positive receipt survives restart and explicit retarget');
@@ -415,7 +414,7 @@ test('direct prompt retries cannot repeat an acknowledged or ambiguous submissio
     assert.equal((await send('first-click')).error, undefined);
     outcome = 'lost'; assert.ok((await send('second-click')).error);
     assert.equal(posts().length, 2);
-    client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect(client);
+    client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
     outcome = 'normal';
     const ack = await send('first-click'), uncertain = await send('second-click');
     assert.equal(posts().length, 2, 'neither a positive nor an ambiguous receipt can be replayed after restart');
@@ -481,7 +480,7 @@ test('an acknowledged prompt stays excluded after receipt persistence fails and 
     hub.handle = original;
     if (fs.existsSync(file + '.saved')) { fs.rmdirSync(file); fs.renameSync(file + '.saved', file); }
   }
-  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect(client);
+  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   const recovered = await value('agent-prompt-preview', [id]);
   assert.deepEqual(recovered.targets, [beta]); assert.deepEqual(recovered.possiblySent, [alpha]);
   assert.equal((await client.open(id)).error, null);
@@ -504,7 +503,7 @@ test('a durable acknowledgement survives sudden restart and bars only its exact 
   const sid = 'receipt-identity', old = hub.add(sid), seen = target(sid), id = await value('agent-prompt-create', [{ ...seen, text: 'once at this epoch' }]);
   const mark = hub.calls.length;
   assert.deepEqual((await value('agent-prompt-send', [id])).sent, [sid]);
-  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect(client);
+  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   assert.deepEqual((await value('agent-prompt-preview', [id])).targets, []);
   assert.match((await client.call('agent-prompt-targets', [id, [seen]])).error?.report || '', /already acknowledged/i);
   assert.ok((await client.call('agent-prompt-send', [id])).error);
@@ -525,7 +524,7 @@ test('restart preserves captured destinations and migrates legacy SID-only draft
   record.targets = [sid]; fs.writeFileSync(file, JSON.stringify(record) + '\n', { mode: 0o600 });
   const replacement = hub.add(sid); replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
   const selected = target(sid);
-  child = await startPromptDaemon(); client = await connect(client);
+  child = await startPromptDaemon(); client = await connect();
   const mark = hub.calls.length, stale = await client.call('agent-prompt-send', [bound]), unbound = await client.call('agent-prompt-send', [legacy]);
   assert.match(stale.error.report, /session.*replaced/i); assert.match(unbound.error.report, /unbound.*explicitly retarget/i);
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
@@ -574,11 +573,11 @@ test('recall preserves every immutable content block and named resources without
 });
 test('source buffer and Visual region attach to a draft elsewhere, without pasting text', async () => {
   await frame();
-  const id = await Ed.agentSessions.rpc('agent-prompt-create', [{ ...target('alpha'), text: 'please review' }]);
+  const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'please review' }]);
   const b = Ed.getBufferCreate('*Attachment source*'); b.text = 'source region text'; b.pt = 12; b.mark = 7; b.visual = 'char'; b.evilState = 'visual'; show(b);
   await L.call('agent-prompt-attach-buffer', [b.name, id]);
   await L.call('agent-prompt-attach-region', [id]);
-  const preview = await Ed.agentSessions.rpc('agent-prompt-preview', [id]);
+  const preview = await value('agent-prompt-preview', [id]);
   assert.equal(preview.blocks[0].text, 'please review');
   assert.equal(preview.blocks[1].resource.text, 'source region text'); assert.equal(preview.blocks[2].resource.text, 'region');
   assert.equal(E.current, b, 'attachment command does not steal its source');
@@ -603,7 +602,7 @@ test('a failed draft-file write cannot let kill discard acknowledged journal edi
   const killed = await client.call('kill-buffer', [id]); assert.equal(killed.t, 'error');
   assert.ok((await client.open(id)).text!.includes('acknowledged'));
   fs.rmdirSync(file); fs.writeFileSync(file, '');
-  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect(client);
+  client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   assert.equal((await value('agent-prompt-preview', [id])).blocks[0].text, 'before acknowledged');
 });
 

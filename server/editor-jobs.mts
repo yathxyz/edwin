@@ -11,14 +11,14 @@ export async function install(server: Server) {
   const jobs: EdJobs = server.Ed.jobs;
   type Subscription = { running: readonly EdJob<unknown>[]; key: string };
   const clients = new Map<Client, Subscription>();
-  // A job started for a client's command belongs to its writer: only that writer sees, reads or cancels it.
-  const writers = new WeakMap<EdJob<unknown>, string>(), start = jobs.start;
+  // A job started for a client's command belongs to its principal: only that principal sees, reads or cancels it.
+  const owners = new WeakMap<EdJob<unknown>, string>(), start = jobs.start;
   jobs.start = <T,>(options: EdJobOptions, work: (ctx: EdJobContext) => T | PromiseLike<T>) => {
-    const job = start.call(jobs, options, work) as EdJob<T>, writer = server.threads?.current?.client?.cid;
-    if (writer) writers.set(job, writer);
+    const job = start.call(jobs, options, work) as EdJob<T>, owner = server.threads?.current?.client?.principal;
+    if (owner) owners.set(job, owner);
     return job;
   };
-  const mine = (c: Client, job: EdJob<unknown>) => { const writer = writers.get(job); return !writer || writer === c.cid; };
+  const mine = (c: Client, job: EdJob<unknown>) => { const owner = owners.get(job); return !owner || owner === c.principal; };
   let timer: NodeJS.Timeout | undefined;
   function snapshot() {
     // Active jobs are listed oldest first. New work cannot evict an announced active.
@@ -71,7 +71,7 @@ export async function install(server: Server) {
     if (!eligible(c) || !Number.isSafeInteger(args[0])) throw new ProtoError('bad_request', 'Invalid editor job request');
     const job = jobs.listed(args[0] as number);
     if (!job) throw new ProtoError('bad_request', 'Editor job is no longer in the list');
-    if (!mine(c, job)) return { error: { condition: 'not-owner', report: 'not-owner: another Edwin writer owns this job', restarts: [], backtrace: [] } };
+    if (!mine(c, job)) return { error: { condition: 'not-owner', report: 'not-owner: another identity owns this job', restarts: [], backtrace: [] } };
     if (action === 'cancel') { job.cancel(); return { value: true }; }
     return { value: job.output || (typeof job.result === 'string' ? job.result.slice(-(64 << 10)) : '') };
   });

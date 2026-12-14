@@ -10,8 +10,8 @@ import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 export type AiModels = Pick<Models, 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
 export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: number; readOnly: unknown };
 export interface AiClient {
-  /** The daemon-issued writer; native Edwin has none. */
-  cid?: string | null;
+  /** Who edwind authenticated the connection as; native Edwin has none. */
+  principal?: string;
   kind: string | null;
   closed: boolean;
   device: string | null;

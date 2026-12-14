@@ -20,11 +20,7 @@ export type { AgentBackend, AgentHubConfig } from './agent-session-owner.mts';
 export function validateAgentHub(value: unknown): AgentHubConfig {
   return validateConfig(value, raw => new URL(raw), path.isAbsolute);
 }
-/* The owner is the daemon-issued writer. A connection is no longer live once another one resumed its writer. */
-export function callerOf(server: Server, c: Client): AgentCaller {
-  return { writer: c.cid!, cli: c.kind === 'cli',
-    live: () => !c.closed || ![...server.clients].some(other => other !== c && !other.closed && other.cid === c.cid) };
-}
+export const callerOf = (c: Client): AgentCaller => ({ principal: c.principal, cli: c.kind === 'cli' });
 export const refusalError = (e: unknown) => e instanceof AgentRefusal
   ? { error: { condition: e.condition, report: e.message, restarts: [], backtrace: [] } } : undefined;
 
@@ -50,7 +46,7 @@ export class AgentSessions extends AgentSessionOwner<SBuf> {
       },
       notify: (level, text, sid) => {
         const owner = sid === undefined ? undefined : this.owners.get(sid);
-        for (const c of server.clients) if (c.hello && !c.closed && c.kind !== 'cli' && (!owner || c.cid === owner)) c.send({ t: 'msg', level, text });
+        for (const c of server.clients) if (c.hello && !c.closed && c.kind !== 'cli' && (!owner || c.principal === owner)) c.send({ t: 'msg', level, text });
       },
       debug: (method, status) => server.log.debug('agent-api', { method, status }),
       yieldTurn
@@ -153,7 +149,7 @@ async function publishView(server: Server, view: AgentView): Promise<SBuf> {
 export async function install(server: Server, registryOnly = false) {
   const hub = new AgentSessions(server); modules.set(server, hub);
   installAgentSessionCommands(hub, (name, fn) => server.defineCommand(name, async (c, args) => {
-    try { return { value: hub.clean(await fn(args, callerOf(server, c))) }; }
+    try { return { value: hub.clean(await fn(args, callerOf(c))) }; }
     catch (e) { return refusalError(e) ?? { error: { condition: 'agent-hub-error', report: hub.cleanDiagnostic(String(e.message || e)), restarts: [], backtrace: [] } }; }
   }), (session, location) => {
     if (session.host !== server.cfg.host)
@@ -170,7 +166,7 @@ export async function install(server: Server, registryOnly = false) {
   primitive.where = 'server';
   primitive.gen = function* ([sid]: SchemeValue[]): SchemeGen {
     const c = server.threads.current?.client;
-    if (c) hub.own(sid, callerOf(server, c));
+    if (c) hub.own(sid, callerOf(c));
     return yield new server.L.S.Block(hub.open(sid), 'agent journal');
   };
   if (registryOnly) return;
