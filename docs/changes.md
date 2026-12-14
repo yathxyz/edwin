@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `notes-insert-date` now checks that the original view and its accessible
+  text still own the insertion after the prompt. Nonexistent local times
+  are refused rather than silently shifted across a daylight-saving gap.
+
 ## 0.13.2
 
 - Edwind's `list-threads` now opens a private, paged report. Use `[` and

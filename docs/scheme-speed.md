@@ -2543,3 +2543,23 @@ Same launch-to-first-draw PTY harness as above: 64 fresh processes per
 build per comparison, interleaved ABBA on four pinned i5-13500 P-cores,
 with an empty user configuration and warm OS file cache. The trim costs
 4.90 ms at the median and 4.39 ms at p95 relative to its paired main.
+
+## Row 13: civil dates and the date prompt
+
+Synthetic Markdown note, headed Chromium on Linux. An X11 key opens
+`notes-insert-date`; a printable key refreshes the minibuffer; `RET` inserts
+the date. 64 interleaved samples per cell, main `b99b4e31` → `a09c6fe5`.
+DOM is the first matching editor update; paint is the first compositor frame
+showing the expected pixels, not monitor scanout. Times are p50/p95 in ms.
+
+| Evaluator | Key | DOM, main → Scheme | Paint, main → Scheme |
+|---|---|---:|---:|
+| Direct | Open | 3.50/4.50 → 3.20/4.70 | 48.01/62.31 → 49.12/59.38 |
+| Direct | Refresh | 3.40/4.90 → 3.30/4.90 | 45.93/64.17 → 49.17/63.26 |
+| Direct | Accept | 3.40/5.10 → 3.90/5.80 | 48.88/60.84 → 47.19/60.49 |
+| Generator | Open | 3.00/4.10 → 2.80/4.10 | 48.42/64.01 → 49.57/62.51 |
+| Generator | Refresh | 3.10/4.30 → 2.80/4.30 | 50.89/65.20 → 46.37/61.54 |
+| Generator | Accept | 3.10/5.00 → 2.90/4.70 | 46.09/63.83 → 51.25/64.98 |
+
+No formerly sub-16 ms step crossed 16 ms. Shared host CPU utilization was
+31.9% at the median (range 6.0–98.1%); no samples excluded.

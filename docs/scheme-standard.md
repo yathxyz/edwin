@@ -36,6 +36,20 @@ A replacement core must also support the editor's extension groups: feature load
 
 `(error "message" irritant ...)` keeps the message and the original irritants. The existing Edwin extensions also accept a condition to re-raise, or a non-string to print as the message. There is no separate “who” argument to remove.
 
+`(decode-wall-time INSTANT ZONE)` takes epoch seconds, as returned by
+`current-time`, and returns `#(YEAR MONTH DAY HOUR MINUTE SECOND OFFSET-MINUTES)`.
+It rounds fractions down to a whole second. `ZONE` is `'utc` or `'local`, the
+frame runtime's native time zone, independent of any connected backend.
+Offsets are minutes east of UTC and may be fractional for historical zones.
+
+`(encode-wall-time CIVIL ZONE DISAMBIGUATION)` returns whole epoch seconds.
+Use six integer Gregorian fields (month and day start at 1) or the seven-field
+decode result; its offset is metadata, not a zone or a fold selector.
+`'reject` signals `wall-time-fold` for a repeated time; `'earlier` and
+`'later` choose the first and last instant, respectively. All three signal
+`wall-time-gap` for a nonexistent local time. Invalid arguments or instants
+outside ±8,640,000,000,000 epoch seconds signal `invalid-wall-time`.
+
 Editor positions are one-based UTF-16 gaps within the accessible buffer.
 In `apply-buffer-edits!` and the checked position and range helpers, markers
 must point into the target buffer; a foreign marker is not an integer offset.

@@ -232,6 +232,8 @@ pub const SCM: &[(&str, &str)] = &[
     ("lifecycle-save.scm", include_str!("../../scm/lifecycle-save.scm")),
     ("lifecycle-revert.scm", include_str!("../../scm/lifecycle-revert.scm")),
     ("saved-layouts.scm", include_str!("../../scm/saved-layouts.scm")),
+    ("notes-civil.scm", include_str!("../../scm/notes-civil.scm")),
+    ("notes-date.scm", include_str!("../../scm/notes-date.scm")),
     ("scheme-repl.scm", include_str!("../../scm/scheme-repl.scm")),
     ("scheme-source.scm", include_str!("../../scm/scheme-source.scm")),
     ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),

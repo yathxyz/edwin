@@ -1360,7 +1360,6 @@ D('markdown-face-at', '[pos]', 'The face (a symbol, markdown-*) of the character
 D('markdown-faces', '', 'The faces markdown-mode uses, as symbols.', () => listOf(FACES.filter(Boolean).map(intern)));
 D('markdown-stats', '', 'Counters of the lexer for tests, including work applying emphasis and recovering table context.', () => listOf(Object.entries(MD.stats).map(([k, v]) => new L.Pair(intern(k.replace(/[A-Z]/g, c => '-' + c.toLowerCase())), v))));
 D('markdown-reset-stats', '', 'Zero the lexer counters.', () => { for (const k in MD.stats) MD.stats[k as keyof typeof MD.stats] = 0; return false; });
-D('journal-day-string', '[date]', 'Today (or DATE, milliseconds since the epoch) as YYYY-MM-DD in local time.', ([d]: SchemeValue[]) => { const x = L.absent(d) ? new Date() : new Date(num(d)); const p2 = (n: number) => String(n).padStart(2, '0'); return `${x.getFullYear()}-${p2(x.getMonth() + 1)}-${p2(x.getDate())}`; });
 
 /* Positional lexer facts, not a fold plan: suitable for outline views and heading pickers.
    Unlike imenu labels this follows outline ATX syntax, including bare marker lines. */
