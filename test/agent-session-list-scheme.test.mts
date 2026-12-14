@@ -146,7 +146,6 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.E.current, s.list()); assert.ok(!s.list().text.includes('Second life'));
     s.Ed.feedKey('r'); await s.settle();
     assert.ok(s.list().text.includes('Second life'));
-    assert.deepEqual({ ...s.Ed.agentSessions.identity('alpha') }, { sid: 'alpha', epoch: epoch + 1 });
     s.point(s.at('alpha')); s.Ed.feedKey('RET'); await s.settle();
     assert.deepEqual(s.opens().at(-1), ['agent-session-open', 'alpha', epoch + 1]);
     assert.equal(s.E.current.meta.locals.agentSession.epoch, epoch + 1);

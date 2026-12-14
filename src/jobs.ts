@@ -347,6 +347,7 @@ const jobs: EdJobs = {
       if (key === job.owner || (typeof key === 'string' && typeof job.owner === 'string' && key === projectKey(job.owner))) job.cancel();
     }
   },
+  get closing() { return closing !== null; },
   shutdown(timeout = 500) {
     if (closing) return closing;
     // Set the gate before invoking hooks: none may start new work during shutdown.

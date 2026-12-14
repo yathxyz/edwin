@@ -1,3 +1,4 @@
+/// <reference path="../src/jobs.d.ts" />
 // Host-neutral owner of the mesh HTTP agent registry, sessions and transcript presentation.
 import { byteLength } from './ai-owner.mts';
 import { Transcript, TranscriptPinLimitError } from './agent-transcript.mts';
@@ -36,6 +37,8 @@ interface AgentSessionHost<Published> {
   notify(level: 'info' | 'error', text: string): void;
   debug?(method: string, status: number): void;
   yieldTurn(): Promise<void>;
+  /** Where a running turn is listed, so list-jobs can cancel it without calling user Scheme. */
+  jobs?: Pick<EdJobs, 'start' | 'closing'>;
 }
 export interface AgentBackend {
   readonly requestBodyLimit: number;
@@ -135,6 +138,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   offKill: () => void;
   transcripts = new Map<string, Transcript>();
   replaying = new Map<string, Promise<void>>();
+  /** The job listing each open transcript's running turn: the prompt that started it and how to end the job. */
+  private turns = new Map<string, { key: string; end: () => void }>();
   openedObserved = new Set<string>();
   announced = new Set<string>();
   facts = new Map<string, { epoch: number; head: number; model: string }>();
@@ -347,6 +352,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     unref(timer); queue.set(sid, timer);
   }
   private discardTranscript(sid: string) {
+    this.turn(sid);
     this.transcripts.delete(sid); this.replaying.delete(sid); this.clearRetry(this.retries, sid);
     this.replayErrors.delete(sid);
   }
@@ -671,6 +677,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         const view = t.render();
         await this.publish(`*Agent: ${sid}*`, 'agent-transcript-mode', view.text,
           { agentSession: { ...view, text: undefined, patch: undefined, host: current.host } }, valid, view.patch);
+        if (valid()) this.turn(sid, t);
         const latest = this.sessions.get(sid);
         if (latest?.createdAt === t.epoch && ((latest.acp?.headSeq || 0) === t.head ||
           latest === current && current.acp?.headSeq === wanted.acp?.headSeq)) break;
@@ -694,6 +701,29 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     }).finally(() => { if (this.replaying.get(sid) === work) this.replaying.delete(sid); });
     this.replaying.set(sid, work); return work;
   }
+  /* A turn runs from a prompt in the journal until its turn_end or turn_error. While it runs, a job lists it; cancelling
+     that job asks the hub once to cancel that incarnation's turn. The job ends, as done, when the turn ends, the
+     transcript closes or this owner stops; shutting the jobs down cancels nothing on the hub. */
+  private turn(sid: string, t?: Transcript) {
+    const last = t?.journal.findLast(e => e.e === 'prompt' || e.e === 'turn_end' || e.e === 'turn_error');
+    const epoch = t?.epoch, key = last?.e === 'prompt' ? `${epoch}/${last.seq}` : '', old = this.turns.get(sid);
+    if (old?.key === key) return;
+    old?.end(); this.turns.delete(sid);
+    const jobs = this.host.jobs;
+    if (!key || !jobs || !this.config?.steer || this.stopped) return;
+    const ended = Promise.withResolvers<void>();
+    this.turns.set(sid, { key, end: () => ended.resolve() });
+    jobs.start({ name: `Agent turn ${line(sid)}`, kind: 'ai' }, ctx => {
+      ctx.onCancel(async () => {
+        if (jobs.closing || this.stopped) return;
+        try {
+          await this.requireSession(sid, epoch);
+          await this.request('POST', `sessions/${sid}/epochs/${epoch}/cancel`);
+        } catch (e) { this.host.notify('error', this.cleanDiagnostic(`Agent ${sid} turn not cancelled: ${String((e as Error).message || e)}`).slice(0, 1024)); }
+      });
+      return ended.promise;
+    });
+  }
   async promptBlocks(sid: string, seq: number, epoch: number): Promise<unknown[]> {
     sidOf(sid);
     if (!Number.isInteger(seq) || seq < 1) throw new Error('A journal prompt sequence is required');
@@ -705,6 +735,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   stop() {
     if (this.stopped) return;
     this.stopped = true; this.generation++; clearTimeout(this.reconnect);
+    for (const sid of this.turns.keys()) this.turn(sid);
     for (const queue of [this.retries, this.factRetries]) for (const sid of queue.keys()) this.clearRetry(queue, sid);
     for (const req of this.requests) this.cancelHttp(req);
     this.offKill(); this.views.clear(); this.transcripts.clear(); this.openedObserved.clear();

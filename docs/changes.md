@@ -14,6 +14,12 @@
   this frame (transcripts and the session list); they no longer take a
   typed session id, and the destination picker adds one session at a time.
   `R` recalls only from the transcript in the selected window.
+- Steering a session is now Scheme (`scm/agent-sessions.scm`): cancel (`c`), mode (`m`), configuration
+  (`o`) and the quick prompt (`P`) in a transcript, cancel (`c`) and remove (`D`) in the session list.
+  They act on the session shown there, never on a typed session id. A key pressed on that view or row acts
+  at once; reached any other way (`M-x`, a macro, a timer, Scheme) each asks `y or n` naming the session,
+  and remove always asks `y or n` (it asked for a typed `yes`). If the session was replaced before you
+  answer, nothing is sent and Edwin says so. A running turn is listed in `list-jobs`, where `c` cancels it.
 - The task draft (`*Task*`: `SPC o`, `a` and `RET` in the agenda), `brain-task-add`, and the agenda's `o`
   and `q` are now Scheme (`scm/brain-agenda.scm`), with the same keys, prompts and messages. A draft whose save
   answer was lost is no longer sent again: the next `C-c C-c` asks Brain whether it has the change (and says it

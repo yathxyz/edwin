@@ -71,6 +71,8 @@ interface EdJobs {
   reported(error: unknown): boolean;
   cancelOwner(owner: EdJobOwner): void;
   shutdown(timeout?: number): Promise<void>;
+  /** Shutdown has begun: the jobs it cancels were not cancelled by anyone. */
+  readonly closing: boolean;
   syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer, retired?: readonly EdJobWire[]): void;
   disconnectPeer(peer: EdJobPeer): void;
 }

@@ -61,10 +61,13 @@ fn standalone_agent_hub_lists_follows_steers_and_redacts() {
         let buffer = fs::read(dir.join(name)).unwrap();
         assert!(!contains(&buffer, &vec![b'a'; 64]), "credential reached an editor buffer");
     }
-    t.keys("\x1bxagent-session-cancel\r");
+    // Steering acts on the session shown; reached by M-x rather than a key on the view, each asks a y.
+    open(&mut t, "alpha", b"Followed transcript");
+    t.keys_until("\x1bxagent-session-cancel\r", b"Cancel the turn of alpha");
+    t.keys("y");
     stats(&mut t, &dir, |r| r["cancelled"] == true);
     t.keys_until("\x1bxagent-session-remove\r", b"Remove alpha");
-    t.keys("yes\r");
+    t.keys("y");
     stats(&mut t, &dir, |r| r["removed"] == true);
     assert_eq!(t.keys(":q!\r").exit(), 0);
     t.drain_output();
