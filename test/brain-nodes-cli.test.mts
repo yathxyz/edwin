@@ -11,17 +11,31 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')
 const node = (n: number, kind: string, title: string) =>
   ({ id: id(n), kind, title, body: null, props: {}, tags: ['home'], trust: 'owner', revision: 1, identifiers: [], links: [] });
 const NODES = [node(1, 'task', 'Water the plants'), node(2, 'reference', 'Watering schedule'), node(3, 'memory', 'Wattle tree')];
+// A held note no search lists; it is opened by its id.
+const HELD = { ...node(4, 'note', 'Held on the CLI'), body: 'Held text\n' };
 const row = (n: typeof NODES[number]) => ({ id: n.id, kind: n.kind, title: n.title, alias: null, tags: n.tags, path: null });
 interface Hold { q: string; arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; stopped: boolean }
 let hold: Hold | null = null;
 // The Node host has no subprocess primitive. Stand in only for that primitive: the editor still builds the argv,
 // parses the reply and owns the cancellation.
 Object.assign(host, { runProgram: true });
-L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain CLI.', async ([, args, , , , cancel]: unknown[]) => {
+/* Every held-note edit the synthetic brain was asked for. With loseEdit set, the next one is committed and then
+   times out, so its answer never arrives. */
+const edits: { ref: string; revision: number; body: string }[] = [];
+let loseEdit = false;
+L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain CLI.', async ([, args, input, , , cancel]: unknown[]) => {
   const argv = (L.arr(args) as unknown[]).map(String), q = argv[argv.length - 1];
+  if (argv.includes('edit')) {
+    const n = HELD, revision = Number(argv.find(a => a.startsWith('--expect-revision='))!.split('=')[1]);
+    edits.push({ ref: q, revision, body: String(input) });
+    if (revision !== n.revision) return [L.intern('exited'), 1, '', `stale revision: current revision is ${n.revision}`, '', false];
+    Object.assign(n, { body: String(input), revision: n.revision + 1 });
+    if (loseEdit) { loseEdit = false; return [L.intern('timeout'), false, '', '', '', false]; }
+    return [L.intern('exited'), 0, JSON.stringify(n), '', '', false];
+  }
   let reply: unknown = argv.includes('recent') ? { results: NODES.map(row) }
     : argv.includes('search') ? { results: NODES.filter(n => n.title.toLowerCase().includes(q.toLowerCase())).map(row) }
-      : argv.includes('show') ? NODES.find(n => n.id === q) : null;
+      : argv.includes('show') ? [...NODES, HELD].find(n => n.id === q) : null;
   if (hold && argv.includes('search') && q === hold.q) {
     const h = hold; hold = null;
     if (cancel !== false) L.apply(cancel, [() => { h.stopped = true; return false; }]);
@@ -132,4 +146,24 @@ test('a card closed during a CLI lookup leaves the other card alone, and the nex
   await press(['RET']);
   await until(() => E.current.name === '*brain: Water the plants*', 'the record in the open card');
   assert.equal(open.sel.buffer, E.current);
+});
+
+test('a held-note edit lost after the CLI committed it is confirmed by the next save, not sent again', async () => {
+  scratch();
+  await L.call('brain-node-find', [id(4)]);
+  const b = E.current, held = HELD;
+  assert.equal(b.brainNote.id, id(4)); assert.equal(b.text, 'Held text\n');
+  Ed.insertText(b, 'Sent. ');
+  loseEdit = true;
+  await Ed.runCommand(L.intern('save-buffer')).catch(() => {}); await settle();
+  assert.match(Ed.getBuffer('*Messages*').text, /Brain command timed out\. — the note may have been saved/);
+  assert.equal(edits.length, 1); assert.equal(held.revision, 2); assert.equal(b.brainNote.revision, 1); assert.equal(b.modified, true);
+  await Ed.runCommand(L.intern('save-buffer')).catch(() => {}); await settle();
+  assert.match(Ed.getBuffer('*Messages*').text, /Brain had saved this note: Held on the CLI/);
+  assert.equal(edits.length, 1, 'the lost edit is not sent again');
+  assert.equal(b.brainNote.revision, 2); assert.equal(b.modified, false);
+  Ed.insertText(b, 'More. ');
+  await Ed.runCommand(L.intern('save-buffer')).catch(() => {}); await settle();
+  assert.deepEqual(edits[1], { ref: id(4), revision: 2, body: 'Sent. More. Held text\n' });
+  assert.equal(b.modified, false); assert.equal(held.revision, 3);
 });

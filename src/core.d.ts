@@ -1053,7 +1053,7 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft };
+  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft; unconfirmed?: string };
   brainJournalComparison?: BrainJournalDraft;
   brainBody?: { id: string; save: () => false };
   agenda?: unknown;

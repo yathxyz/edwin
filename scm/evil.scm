@@ -1260,14 +1260,14 @@ Type :q! to explicitly discard unsaved changes."
   "Save, then close this buffer (:wq)."
   #:no-repeat
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
-        ((brain-note-buffer?) (%brain-note-save-and-quit))
+        ((brain-note-buffer?) (brain-note-save-and-quit))
         (else (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f))))))
 
 (evil-define-command (evil-save-modified-and-close)
   "Save if there are changes, then close this buffer (:x and ZZ)."
   #:no-repeat
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
-        ((brain-note-buffer?) (%brain-note-save-and-quit))
+        ((brain-note-buffer?) (brain-note-save-and-quit))
         (else (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
                                 (lambda () (evil-quit #f))))))
 

@@ -16,7 +16,7 @@
 type SyncBy = {
   kind: 'frame' | 'cli' | 'web' | 'disk' | 'server' | 'agent'; cid?: string | null; device?: string | null; session?: string; thread?: string; agent?: string; tab?: unknown;
 };
-type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number; reviewConflict?: true };
+type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; unknownOutcome?: true; thread?: number; reviewConflict?: true };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; fileIdentity?: string | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number; incarnation?: string };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };

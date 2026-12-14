@@ -167,10 +167,10 @@ async function legacyReply(cmd: string, ...args: unknown[]): Promise<BrainReply>
   if (!attached()) return { error: { condition: 'brain-unavailable', report: noBrain() } };
   const r = await Ed.sync.call({ cmd, args });
   if (!r.error) return { value: r.value, legacy: true };
-  const { condition, report, currentBody } = r.error;
+  const { condition, report, currentBody, unknownOutcome } = r.error;
   return { error: { condition, report: condition === 'offline'
     ? 'The legacy Brain session is offline. Reconnect to its owner or use the local Brain CLI in desktop `edwin`.'
-    : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}) } };
+    : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}), ...(unknownOutcome === true ? { unknownOutcome } : {}) } };
 }
 
 const heldNote = (n: unknown): n is Record<string, unknown> => isObj(n) && n.kind === 'note' && !(isObj(n.props) && Object.hasOwn(n.props, 'sources'));
@@ -701,19 +701,73 @@ function showNoteConflict(b: EdBuffer, text: string) {
   Ed.popToBuffer(current, false);
 }
 
+/* The host's half of saving a held note: the route, the revision the draft was opened at, and a write whose
+   answer was lost, which is kept on the draft and never sent again. The next save only reads the note: Brain
+   either has the lost write, which confirms it, or has not, or has another writer's text. The result is
+   #(KIND TEXT EXTRA) for Scheme to show: saved, unchanged or confirmed with the title; conflict with Brain's
+   report and the current text or #f; unknown with the report and whether it was a create; not-saved, refused
+   or unavailable with a report. */
+const savedAs = (b: EdBuffer, body: string, revision: number) => {
+  const note = b.brainNote!;
+  note.revision = revision; note.body = body;
+  if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
+};
+const failure = (e: NonNullable<BrainReply['error']>, create: boolean): SchemeValue[] =>
+  e.condition === 'brain-note-conflict' ? [intern('conflict'), e.report, e.currentBody ?? false]
+    // A call cut off by a closed connection to edwind was sent; one made while offline was not.
+    : e.unknownOutcome || e.condition === 'disconnected' ? [intern('unknown'), e.report, create]
+      : [intern(e.condition === 'brain-refused' || e.condition === 'wrong-type-argument' ? 'refused' : 'unavailable'), e.report, false];
+async function saveHeld(b: EdBuffer): Promise<SchemeValue[]> {
+  const note = b.brainNote!, lost = note.unconfirmed;
+  if (lost !== undefined) {
+    if (note.id === null) return [intern('unknown'), 'Brain did not confirm creating this note', true];
+    const r = await reply('brain-node', note.id), n = r.value;
+    if (r.error) return failure({ ...r.error, unknownOutcome: false }, false);
+    if (!heldNote(n) || n.id !== note.id || !validRevision(n.revision) || n.revision < note.revision)
+      return [intern('refused'), 'Brain no longer has this held note at its revision', false];
+    delete note.unconfirmed;
+    if (n.revision === note.revision) return [intern('not-saved'), 'Brain did not save the earlier write', false];
+    if (n.body !== lost) return [intern('conflict'), 'Brain note changed since it was opened.', typeof n.body === 'string' ? n.body : ''];
+    savedAs(b, lost, n.revision);
+    return [intern('confirmed'), note.title, false];
+  }
+  if (note.id && !Ed.lifecycleDirty(b)) return [intern('unchanged'), note.title, false];
+  const body = b.text, create = note.id === null;
+  const r = note.id ? await reply('brain-note-set', note.id, { body, expect_revision: note.revision })
+    : await reply('brain-note-add', { title: note.title, body });
+  if (!r.error && !noteReceipt(r.value, note.id, note.revision))
+    r.error = { condition: 'brain-unavailable', report: 'Brain did not return the requested note and its new revision', unknownOutcome: true };
+  if (r.error) {
+    if (r.error.unknownOutcome) note.unconfirmed = body;
+    return failure(r.error, create);
+  }
+  const v = r.value as { id: string; revision: number };
+  if (create) note.id = v.id;
+  savedAs(b, body, v.revision);
+  return [intern('saved'), note.title, false];
+}
+
 async function saveNote(b: EdBuffer): Promise<false> {
   const note = b.brainNote!, j = note.journal, frame = Ed.frameContext();
   const present = (fn: () => void) => {
     if (frame === E.implicit || E.frames.some(f => f === frame)) Ed.withFrame(frame, fn);
   };
-  if (note.id && !Ed.lifecycleDirty(b)) { Ed.message('(No changes need to be saved)'); return false; }
-  if (b.saving) return Ed.userErrorInFrame(frame, j ? `Journal ${j.date}: save already in progress` : 'The brain note is already being saved');
+  if (!j) {
+    if (b.saving) return signal('user-error', 'The brain note is already being saved');
+    let outcome: SchemeValue[];
+    b.saving = true;
+    try { outcome = await saveHeld(b); } finally { b.saving = false; }
+    present(() => { L.call('brain-note-save-outcome', [b, outcome]); });
+    // Whatever the presenter did, only a save Brain took succeeds.
+    if (!['saved', 'unchanged', 'confirmed'].includes((outcome[0] as SchemeSym).name)) signal('user-error', outcome[1] as string);
+    return false;
+  }
+  if (!Ed.lifecycleDirty(b) && note.id) { Ed.message('(No changes need to be saved)'); return false; }
+  if (b.saving) return Ed.userErrorInFrame(frame, `Journal ${j.date}: save already in progress`);
   const body = b.text;
   b.saving = true;
   try {
-    const r = j ? await saveJournal(b, j, body) : note.id
-      ? await reply('brain-note-set', note.id, { body, expect_revision: note.revision })
-      : await reply('brain-note-add', { title: note.title, body });
+    const r = await saveJournal(b, j, body);
     if (r.error) {
       if (r.error.condition === 'brain-note-conflict' && typeof r.error.currentBody === 'string') {
         const text = r.error.currentBody;
@@ -723,15 +777,13 @@ async function saveNote(b: EdBuffer): Promise<false> {
       signal('user-error', r.error.report);
     }
     const v = r.value;
-    if (!noteReceipt(v, note.id, note.revision))
-      return signal('user-error', j ? 'Brain did not confirm the journal update' : 'Brain did not return the requested note and its new revision');
+    if (!noteReceipt(v, note.id, note.revision)) return signal('user-error', 'Brain did not confirm the journal update');
     if (note.id === null) note.id = v.id;
-    note.revision = v.revision; note.body = body;
-    if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
-    present(() => Ed.message(j ? `Saved Brain journal: ${j.date}` : `Saved brain note: ${oneLine(note.title)}`));
+    savedAs(b, body, v.revision);
+    present(() => Ed.message(`Saved Brain journal: ${j.date}`));
     return false;
   } catch (e) {
-    if (!j || L.isQuit(e)) throw e;
+    if (L.isQuit(e)) throw e;
     // Only journal-policy errors may carry guidance; unexpected exceptions
     // are not diagnostics (and Ed.errorText would also log them).
     return Ed.userErrorInFrame(frame, `Journal ${j.date}: ${e instanceof L.SchemeError && e.kind === 'user-error' ? e.message : 'Could not save this journal entry'}`);
@@ -889,18 +941,14 @@ async function readJournalLink(j: BrainJournalDraft): Promise<[string | false, s
   const row = named(titleRows(result), title);
   return row ? [row.id, row.title] : [false, title];
 }
-CMD('brain-new-note', async () => {
+L.D('%brain-note-draft', 'TITLE', 'A new, empty held-note draft titled TITLE that Brain creates on its first save (internal).', ([title]: SchemeValue[]) => {
   requireBrain();
-  return [await Ed.readMini('Note title: ', '')];
-}, 'TITLE', 'Open an empty Markdown buffer titled TITLE, creating a note in brain on its first save.', ([title]: SchemeValue[]) => {
-  requireBrain();
-  Ed.setWindowBuffer(noteBuffer(titleOf(title), '', null, 0));
-  return false;
+  return noteBuffer(titleOf(title), '', null, 0);
 });
-L.D('%brain-note-save-and-quit', '', 'Save the held note before closing it (internal).', async () => {
-  const b = cur();
-  await L.call('save-buffer', []);
-  if (b === cur()) return L.call('evil-quit', [false]);
+L.D('%brain-show-current', 'DRAFT TEXT', 'Show TEXT, what Brain has now for the held note DRAFT, read-only in another window (internal).', ([d, text]: SchemeValue[]) => {
+  const b = Ed.toBuffer(d);
+  if (!b.brainNote || b.brainNote.journal) return signal('wrong-type-argument', 'Expected a held-note draft', d);
+  showNoteConflict(b, L.S.str(text));
   return false;
 });
 /* What Scheme's node commands ask of the host: opening, the note at point, and the journal's own route. */
@@ -1661,7 +1709,7 @@ CMD('brain-capture-tags', async () => {
 },
   'TAGS', 'Set the tags of the task being written: TAGS is words with spaces between, "" for none (C-c C-q).',
   ([tags]: SchemeValue[]) => setField('tags', fieldValue('tags', typeof tags === 'string' ? tags : '')));
-for (const n of ['brain-new-note', 'brain-agenda', 'brain-agenda-redo', 'brain-agenda-quit', 'brain-agenda-open',
+for (const n of ['brain-agenda', 'brain-agenda-redo', 'brain-agenda-quit', 'brain-agenda-open',
   'brain-task-state', 'brain-task-done', 'brain-task-schedule', 'brain-task-due', 'brain-task-priority', 'brain-task-title', 'brain-task-tag', 'brain-task-add',
   'brain-task-capture', 'brain-task-edit', 'brain-capture-finalize', 'brain-capture-kill', 'brain-capture-state', 'brain-capture-priority', 'brain-capture-schedule', 'brain-capture-due', 'brain-capture-tags']) L.put(intern(n), 'evil-repeat', intern('abort'));
 L.put(intern('brain-task-add'), 'input-at-origin', intern('snapshot'));

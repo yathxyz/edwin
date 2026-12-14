@@ -106,6 +106,8 @@ const NO_READ = 'This edwind has no brain to read (brain.readCredential is not s
    of brain where its user meant it kept, so the write is refused. */
 const NO_SCOPE = 'brain has no scopes any more, and this frame still names one: reload it';
 const failed = (condition: string, report: string): CallResult => ({ error: { condition, report, restarts: [], backtrace: [] } });
+/* A write sent to brain whose answer says nothing of whether brain committed it. */
+const unknownIf = (sent: boolean, r: CallResult): CallResult => { if (sent && r.error) r.error.unknownOutcome = true; return r; };
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 const heldNote = (n: unknown): n is Record<string, unknown> =>
   isObj(n) && n.kind === 'note' && !(isObj(n.props) && Object.hasOwn(n.props, 'sources'));
@@ -260,7 +262,7 @@ export class BrainClient {
         return failed('brain-unavailable', 'Could not complete the Brain journal request. Check the connection and journal credential.');
       }
       this.log.warn(event, { what, error: String((e as Error).message || e) });
-      return failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`);
+      return unknownIf(method !== 'GET', failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`));
     }
     finally { signal?.removeEventListener('abort', abort); }
     this.log.debug(event, { what, status: a.status, ms: Date.now() - t });
@@ -276,7 +278,8 @@ export class BrainClient {
     const said = answer && typeof answer === 'object' && typeof (answer as { error?: unknown }).error === 'string' ? (answer as { error: string }).error : null;
     if (said && a.status >= 400 && a.status < 500) return failed(what === 'note-set' && a.status === 409 ? 'brain-note-conflict' : 'brain-refused', `brain: ${said}`);
     this.log.warn(event, { what, status: a.status, cut: a.cut });
-    return failed('brain-unavailable', a.cut ? 'brain\'s answer is too long to show' : `brain answered ${a.status}`);
+    return unknownIf(method !== 'GET' && !journal && (a.cut || a.status >= 500 || a.status < 400),
+      failed('brain-unavailable', a.cut ? 'brain\'s answer is too long to show' : `brain answered ${a.status}`));
   }
   get(what: string, route: string, query: Record<string, string>): Promise<CallResult> {
     if (!this.read) return Promise.resolve(failed('brain-unavailable', NO_READ));
@@ -383,7 +386,7 @@ export class BrainClient {
         saved.error.currentBody = typeof n.body === 'string' ? n.body : '';
     }
     if (!saved.error && !updateReceipt(saved.value, id, fields.expect_revision))
-      return failed('brain-unavailable', 'Brain did not confirm the requested note update; check the note before retrying');
+      return unknownIf(true, failed('brain-unavailable', 'Brain did not confirm the requested note update; check the note before retrying'));
     return saved;
   }
   async journalList(a: unknown): Promise<CallResult> {
