@@ -28,6 +28,7 @@ interface SchemeThreadState {
   interrupted?: boolean;
   unwinding: boolean;
 }
+interface SchemeBindingSnapshot { value: SchemeValue }
 interface SchemeApi {
   readAll(src: string, opts: SchemeSourceOrigin): SchemeValue[];
   reader(src: string, opts: SchemeSourceOrigin): SchemeReader;
@@ -35,6 +36,9 @@ interface SchemeApi {
   writePreview(value: SchemeValue, limit?: number): string;
   debugText(value: SchemeValue, limit: number): string;
   debugProcName(value: SchemeValue): string;
+  aproposBindingSlot(box: SchemeBox | undefined): PropertyDescriptor | undefined;
+  defineBindingValue(box: SchemeBox, desc: PropertyDescriptor, peek?: () => SchemeBindingSnapshot | undefined): void;
+  trackAproposProcedure(proc: SchemeProcedure): void;
   aproposProcField(proc: Function, key: string): unknown;
   setInteractive(proc: SchemeProcedure, spec: SchemeValue): void;
   debugParts(value: SchemeValue, read?: (object: object, key: PropertyKey) => SchemeValue): Iterable<[string, SchemeValue]>;

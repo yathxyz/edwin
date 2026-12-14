@@ -37,6 +37,7 @@ interface DebugFrame {
   locals: () => Iterable<EdDebugFact>;
 }
 interface DebugPages {
+  readonly aproposLimit: number;
   aproposText(pattern: string, rows: Iterable<string[]>, count?: number): string;
   duringDebugLayout<T>(run: () => T): T;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (page: SchemeValue) => T, check: () => void): T;
@@ -966,6 +967,11 @@ export class Debugger {
     displayView(sb, client, point, { ...receipt, kind: 'threads' });
     return sb;
   }
+  leaveThreads(client: Client, buf: unknown, stop?: string): void {
+    const report = this.threadReports.get(client);
+    if (report?.display && report.sb.id === buf && (stop === undefined || report.display.receipt.stop === stop))
+      report.display = undefined;
+  }
   async runThreadAction(client: Client, cmd: typeof threadActions[number], ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
     if (!buf) throw noThreadReceipt();
     this.checkViewAccess(client, buf);
@@ -999,10 +1005,12 @@ export class Debugger {
       if (!buffer || thread.ts.data?.current !== buffer.ed || this.server.buffers.ofEd(buffer.ed) !== buffer)
         this.fail('This thread has no current shared buffer to visit');
       this.checkViewAccess(client, buffer.id);
+      report.display = undefined;
       displayView(buffer, client);
       return { value: true };
     }
     if (cmd === 'threads-debug') {
+      report.display = undefined;
       this.displaySession(s!, view!.sb, view!.rows.keys().next().value ?? 0, view!.start, view!.rows);
       return { value: true };
     }
@@ -1016,22 +1024,49 @@ export class Debugger {
   }
   clientInfo(c: Client): ClientInfo { return { cid: c.cid, kind: c.kind, device: c.device, session: c.session, buffers: [...c.buffers].map(sb => sb.id) }; }
   apropos(pattern: string): AproposItem[] {
+    return this.aproposMatches(pattern).items;
+  }
+  aproposMatches(pattern: string, limit = Infinity): { count: number; items: AproposItem[] } {
     const { S } = this;
     let re: RegExp; try { re = new RegExp(pattern, 'i'); } catch (e) { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
-    const first = (d: unknown) => typeof d === 'string' ? d.split('\n', 1)[0] : '';
-    const out: AproposItem[] = [];
+    type Hit = { name: string; macro: boolean; value: SchemeValue };
+    const cmp = (a: Hit, b: Hit) => a.name < b.name ? -1 : a.name > b.name ? 1 : Number(a.macro) - Number(b.macro);
+    const hits: Hit[] = [];
+    let count = 0;
+    // Only the report is capped. Once full, keep a max-heap of the first LIMIT
+    // names in display order. Fetch no documentation until selection is complete.
+    const offer = (name: string, macro: boolean, value?: SchemeValue) => {
+      count++;
+      if (hits.length < limit) { hits.push({ name, macro, value }); return; }
+      if (count === limit + 1) hits.sort((a, b) => cmp(b, a)); // descending is already a max-heap
+      if (name > hits[0].name || (name === hits[0].name && (macro || !hits[0].macro))) return;
+      const hit = { name, macro, value };
+      let i = 0;
+      for (let child = 1; child < limit; child = 2 * i + 1) {
+        if (child + 1 < limit && cmp(hits[child], hits[child + 1]) < 0) child++;
+        if (cmp(hits[child], hit) <= 0) break;
+        hits[i] = hits[child]; i = child;
+      }
+      hits[i] = hit;
+    };
     for (const [nm, box] of S.globals) {
       if (!re.test(nm)) continue;
-      const slot = types.isProxy(box) ? undefined : Object.getOwnPropertyDescriptor(box, 'value'), v = slot?.value;
-      if (typeof v === 'function') {
+      const slot = S.aproposBindingSlot(box);
+      if (slot && (!('value' in slot) || slot.value !== undefined)) offer(nm, false, slot.value);
+    }
+    for (const nm of S.macros.keys()) if (re.test(nm)) offer(nm, true);
+    const field = (s: string) => limit === Infinity ? s : s.slice(0, 256);
+    const first = (s: unknown) => typeof s === 'string' ? field(s).split('\n', 1)[0] : '';
+    const items = hits.sort(cmp).map(({ name, macro, value: v }): AproposItem => {
+      if (!macro && typeof v === 'function') {
         const prop = (k: string): unknown => types.isProxy(v) ? undefined : Object.getOwnPropertyDescriptor(v, k)?.value;
         const where = prop('where');
-        out.push({ name: nm, kind: prop('interactive') === undefined ? 'function' : 'command', where: typeof where === 'string' && where || 'both', doc: first(prop('doc')) });
-      } else if (slot && (!('value' in slot) || v !== undefined)) out.push({ name: nm, kind: 'variable', where: 'both', doc: first(S.gdoc.get(nm)) });
-    }
-    for (const nm of S.macros.keys()) if (re.test(nm)) out.push({ name: nm, kind: 'macro', where: 'both', doc: first(S.gdoc.get(nm)) });
-    out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    return out;
+        return { name: field(name), kind: prop('interactive') === undefined ? 'function' : 'command',
+          where: typeof where === 'string' && field(where) || 'both', doc: first(prop('doc')) };
+      }
+      return { name: field(name), kind: macro ? 'macro' : 'variable', where: 'both', doc: first(S.gdoc.get(name)) };
+    });
+    return { count, items };
   }
   /* Where NAME is defined: {file, line, kind} for a Scheme procedure (its lambda's location), a JS primitive
      (the registry's line in src or server) or a macro; null when unknown. */
@@ -1141,6 +1176,9 @@ export async function install(server: Server): Promise<void> {
   const { L, Ed } = server, S = L.S;
   const dbg = new Debugger(server);
   server.debugger = dbg;
+  server.onMessage('threads-leave', (client, msg) => {
+    if (typeof msg.stop === 'string') dbg.leaveThreads(client, msg.buf, msg.stop);
+  });
   const sched = server.threads;
   if (!sched) throw new Error('debug.mts needs threads.mts installed first');
   L.defvar('debug-on-error', true, 'Non-nil means a condition no handler takes suspends its thread in the debugger (R4.35). Commands run for frames only; cli calls and background threads report instead.');
@@ -1233,9 +1271,9 @@ export async function install(server: Server): Promise<void> {
   };
   D('apropos-internal', 'pattern', 'Names matching PATTERN (a regexp) as (name kind where doc).', ([p]) => S.listOf(dbg.apropos(aproposPattern(p)).map(it => S.listOf([S.intern(it.name), S.intern(it.kind), S.intern(it.where), it.doc]))));
   D('%apropos-text', 'pattern', 'The *Apropos* listing for PATTERN.', ([p]) => {
-    const pat = aproposPattern(p), items = dbg.apropos(pat);
+    const pat = aproposPattern(p), { count, items } = dbg.aproposMatches(pat, dbg.pages.aproposLimit);
     function* rows() { for (const { name, kind, where, doc } of items) yield [name, kind, where, doc]; }
-    return dbg.pages.aproposText(pat, rows(), items.length);
+    return dbg.pages.aproposText(pat, rows(), count);
   });
   D('find-definition-location', 'name', 'Where NAME is defined: (file line kind column), or #f.', ([n]) => { const r = dbg.findDefinition(n instanceof S.Sym ? n.name : S.str(n, 'find-definition')); return r ? S.listOf([r.file || false, r.line === null ? false : r.line, S.intern(r.kind), r.col ?? 0]) : false; });
   D('%visit-definition', 'file line col', 'Visit a definition in the calling frame.', ([f, ln, col]) => {

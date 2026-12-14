@@ -605,7 +605,7 @@ interface LispApi {
   /* global variables by name */
   get(name: string): SchemeValue;
   set<T extends SchemeValue>(name: string, v: T): T;
-  magic(name: string, getter: () => SchemeValue, setter?: ((v: SchemeValue) => void) | null, doc?: string): void;
+  magic(name: string, getter: () => SchemeValue, setter?: ((v: SchemeValue) => void) | null, doc?: string, initial?: SchemeValue): (value: SchemeValue) => void;
   defvar(name: string, value: SchemeValue, doc?: string): void;
   /* command designators: the procedure a symbol names, or the procedure. A parameter object comes back as
      it is: typed as the procedure its callers use it as. */
@@ -2322,6 +2322,7 @@ interface EdInspectorRows extends EdDebugRows {
 }
 interface EdSchemeDevelopment {
   duringDebugLayout<T>(run: () => T): T;
+  readonly aproposLimit: number;
   aproposText(pattern: string, rows: Iterable<string[]>, count?: number): string;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
   debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;

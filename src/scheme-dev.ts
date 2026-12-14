@@ -723,6 +723,7 @@ D('room-internal', '', 'Buffer count and text size in this frame.', () => S.list
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */
 const dev: EdSchemeDevelopment = {
   renderInspector,
+  aproposLimit: 8192,
   aproposText,
   duringDebugLayout, withDebugPage, debugLines, debugLocal, renderDebugFrames,
   evaluate(req) {
@@ -936,11 +937,12 @@ function aproposText(pattern: string, rows: Iterable<string[]>, count?: number):
   emit(count === undefined ? field(pattern) : singleDebugLine(JSON.stringify(pattern.slice(0, 256))), []);
   let page: string[][] = [], seen = 0;
   for (const row of rows) {
-    if (seen++ === 8192) { emit(false, page, true); return chunks.join(''); }
+    if (seen++ === dev.aproposLimit) { emit(false, page, true); return chunks.join(''); }
     page.push(row.map(field));
     if (page.length === DEBUG_FRAME_PAGE) { emit(false, page); page = []; }
   }
-  if (page.length) emit(false, page);
+  const truncated = count !== undefined && count > seen;
+  if (page.length || truncated) emit(false, page, truncated);
   return chunks.join('');
 }
 D('%apropos-text', 'PATTERN', 'List names and documentation matching PATTERN.', ([pat]: SchemeValue[]) => {
@@ -950,7 +952,7 @@ D('%apropos-text', 'PATTERN', 'List names and documentation matching PATTERN.', 
   function* rows() {
     for (const name of [...new Set([...S.globals.keys(), ...S.macros.keys()])].sort()) {
       if (!re.test(name)) continue;
-      const box = S.globals.get(name), slot = box && Object.getOwnPropertyDescriptor(box, 'value'), f: SchemeValue = slot?.value;
+      const slot = S.aproposBindingSlot(S.globals.get(name)), f: SchemeValue = slot?.value;
       const macro = S.macros.has(name), proc = isProcedure(f);
       if (!macro && (!slot || ('value' in slot && f === undefined))) continue;
       const kind = macro ? 'macro' : proc ? S.aproposProcField(f, 'interactive') === undefined ? 'function' : 'command' : 'variable';

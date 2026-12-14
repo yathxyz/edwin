@@ -6,6 +6,30 @@ import { EditClient, makeDir } from './edit-client.mts';
 import { freshFrame } from './frame-runtime.mts';
 import type { Edwin } from './headless.mts';
 
+function checkCollectionBound(t: import('node:test').TestContext, S: Server['L']['S']) {
+  const name = (i: number) => 'cap-probe-' + String(i).padStart(4, '0');
+  for (let i = 8200; i >= 0; --i) S.gdef(name(i), i);
+  S.evalString(`(define-syntax ${name(8191)} (syntax-rules () ((_ x) x)))`);
+  const doc = 'long documentation '.repeat(4000);
+  S.gdoc.set(name(0), doc);
+  const get = S.gdoc.get.bind(S.gdoc);
+  const reads = t.mock.method(S.gdoc, 'get', (n: string) => {
+    assert.ok(!n.startsWith('cap-probe-') || n <= name(8191), `report read omitted documentation: ${n}`);
+    return get(n);
+  });
+  const text = S.evalString('(%apropos-text "^cap-probe-")') as string;
+  reads.mock.restore();
+  const [header, , ...rows] = text.trimEnd().split('\n');
+  assert.equal(header, '8202 matches for "^cap-probe-"');
+  assert.equal(rows.pop(), '…');
+  assert.deepEqual(rows.map(row => row.split(' ')[0]), Array.from({ length: 8192 }, (_, i) => name(i)));
+  assert.match(rows.at(-1)!, /variable/); // global precedes the same-named macro at the boundary
+  assert.ok(!text.includes(doc));
+  const all = S.arr(S.evalString('(apropos-internal "^cap-probe-")'));
+  assert.equal(all.length, 8202);
+  assert.equal(S.arr(all[0])[3], doc);
+}
+
 const prefix = 'zz-apropos-probe-', pattern = '^ZZ-APROPOS-PROBE-';
 const longDoc = '\x1bReadable ' + 'x'.repeat(768);
 
@@ -64,7 +88,62 @@ function listing(text: string, local: boolean) {
   assert.doesNotMatch(text, /\x1b|x{257}|Not part of the summary/);
 }
 
-for (const mode of ['direct', 'gen'] as const) test(`standalone apropos uses safe multi-page facts (${mode})`, async () => {
+const probe = 'zz-apropos-box-';
+async function checkProxyBox(S: Edwin, render: (pattern: string) => Promise<string>) {
+  let calls = 0;
+  const trap = () => { ++calls; throw new Error('apropos inspected a foreign box'); };
+  S.globals.set(probe + 'proxy', new Proxy(S.gbox('zz-unrelated-box'), {
+    get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap,
+  }));
+  assert.doesNotMatch(await render(`^${probe}proxy$`), /proxy +(variable|command|function)/);
+  assert.equal(calls, 0);
+}
+
+async function checkAccessorBoxes(L: Edwin, render: (pattern: string) => Promise<string>) {
+  const { S } = L;
+  S.evalString(`(define (${probe}advised) "Advised docs" #f)
+    (set-interactive! '${probe}advised "")
+    (advice-add '${probe}advised ':before (lambda () #f))
+    (define ${probe}local #f)
+    (make-local-variable '${probe}local)
+    (define ${probe}local "Local docs" (lambda () #f))
+    (set-interactive! '${probe}local "")`);
+  const pattern = `^${probe}(advised|initialized|local|unobserved|watched)$`, watched = probe + 'watched';
+  const command = S.gref(probe + 'local');
+  let current = command, reads = 0;
+  S.gdef(watched, command);
+  const publish = L.magic(watched, () => { ++reads; return current; }, (v: unknown) => {
+    current = v ? S.gref(probe + 'advised') : false;
+    if (v) publish(current);
+  }, 'Watched variable');
+  L.magic(probe + 'initialized', () => { ++reads; return command; }, null, undefined, command);
+  const unobserved = probe + 'unobserved';
+  L.magic(unobserved, () => { ++reads; return command; }, null, 'Unobserved variable');
+  const text = await render(pattern);
+  assert.match(text, /advised +command +(?:both +)?Advised docs/);
+  assert.match(text, /initialized +command +(?:both +)?Local docs/);
+  assert.match(text, /local +command +(?:both +)?Local docs/);
+  assert.match(text, /unobserved +variable +(?:both +)?Unobserved variable/);
+  assert.match(text, /watched +command +(?:both +)?Local docs/);
+  S.evalString(`(define ${probe}advised "New advice docs" (lambda () #f))
+    (set-interactive! '${probe}advised "")
+    (set! ${probe}local #f)`);
+  L.set(watched, false);
+  const updated = await render(pattern);
+  assert.match(updated, /advised +command +(?:both +)?New advice docs/);
+  assert.match(updated, /local +variable/);
+  assert.match(updated, /watched +variable +(?:both +)?Watched variable/);
+  L.set(watched, true);
+  assert.match(await render(pattern), /watched +command +(?:both +)?New advice docs/);
+  Object.defineProperty(S.gbox(watched), 'value', { get() { ++reads; return current; } });
+  assert.match(await render(pattern), /watched +variable/);
+  assert.equal(reads, 0);
+  assert.equal(L.get(unobserved), command);
+  assert.match(await render(pattern), /unobserved +command +(?:both +)?Local docs/);
+  assert.equal(reads, 1);
+}
+
+for (const mode of ['direct', 'gen'] as const) test(`standalone apropos uses safe multi-page facts (${mode})`, async t => {
   const { Ed, L, EdHost } = freshFrame(mode);
   Ed.boot({ host: EdHost });
   await Ed.whenIdle();
@@ -75,6 +154,9 @@ for (const mode of ['direct', 'gen'] as const) test(`standalone apropos uses saf
     assert.throws(() => S.evalString('(%apropos-text "[")'), /regular expression/i);
     noCalls();
   } finally { restore(); }
+  const render = async (pat: string) => S.evalString(`(%apropos-text ${JSON.stringify(pat)})`);
+  await t.test('foreign binding box', () => checkProxyBox(S, render));
+  await t.test('accessor-backed command metadata', () => checkAccessorBoxes(L, render));
 });
 
 test('daemon apropos keeps the read-only rows and uses safe multi-page facts for text', async t => {
@@ -102,4 +184,12 @@ test('daemon apropos keeps the read-only rows and uses safe multi-page facts for
     assert.match(literal.value, /zz-apropos-probe-\[.*variable both/);
     noCalls();
   } finally { restore(); }
+  const render = async (pat: string) => {
+    const result = await f.form(`(%apropos-text ${JSON.stringify(pat)})`);
+    assert.equal(result.error, undefined);
+    return JSON.parse(result.value);
+  };
+  await t.test('foreign binding box', () => checkProxyBox(S, render));
+  await t.test('accessor-backed command metadata', () => checkAccessorBoxes(server.L, render));
+  await t.test('only the first 8192 sorted matches need docs; the structured search stays complete', t => checkCollectionBound(t, S));
 });

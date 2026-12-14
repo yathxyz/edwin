@@ -2950,7 +2950,7 @@ function localize(name: string) {
   const box = L.S.gbox(name), d = Object.getOwnPropertyDescriptor(box, 'value');
   if (d && d.get) signal('error', `${name} is computed from editor state and cannot be buffer-local`);
   ent = { def: box.value, auto: false };
-  Object.defineProperty(box, 'value', {
+  L.S.defineBindingValue(box, {
     get() { const l = E.current && E.current.locals; return l && l.has(name) ? l.get(name) : ent.def; },
     set(v) {
       const b = E.current;
@@ -2958,7 +2958,7 @@ function localize(name: string) {
       else storeDefault(ent, v);
     },
     configurable: true, enumerable: true,
-  });
+  }, () => ({ value: localValue(E.current, name) }));
   localized.set(name, ent);
   return ent;
 }

@@ -163,7 +163,7 @@ for (const mode of modes) {
   });
 
   test(`thread keys bind the displayed page, action and original row (${mode})`, async t => {
-    const { Ed, L, frame, key, sent, receive } = await pausedFrame(t, mode);
+    const { Ed, L, frame, key, sent, receive, source } = await pausedFrame(t, mode);
     const buf = 'name:*Threads 2*', text = 'Threads\n  7 waiting\n  9 paused\n', point = text.indexOf('  7');
     const show = (stop: string) => receive({ t: 'display', buf, how: 'pop', point, debugger: { rid: buf, stop, kind: 'threads' } });
     show('first');
@@ -175,7 +175,15 @@ for (const mode of modes) {
     await Ed.whenIdle();
     const view = frame.sel.buffer, actions = () => sent.filter(m => m.cmd?.startsWith('threads-'));
     assert.equal(view.id, buf);
-    L.evalText(`(define-command (threads-visit) (interactive) (threads-interrupt))`);
+    L.evalText(`(define-command (threads-visit) (interactive) (threads-interrupt))
+      (define-key threads-mode-map (kbd "C-x K") 'list-threads)`);
+    const bind = Ed.hooks.bindDebuggerCommand;
+    Ed.hooks.bindDebuggerCommand = (def: unknown, b: unknown, event: unknown) =>
+      def === L.intern('list-threads') ? () => Ed.hooks.serverCommand('list-threads', undefined, event) : bind?.(def, b, event);
+    key('C-x'); key('K'); await Ed.whenIdle();
+    const refresh = sent.find(m => m.cmd === 'list-threads');
+    assert.equal(refresh?.buf, buf);
+    assert.equal(refresh?.ctx.debugStop, undefined, 'refresh does not authorize an action on the old page');
     const pre = Ed.hooks.preCommand;
     Ed.hooks.preCommand = (def: unknown, b: unknown) => {
       pre?.(def, b);
@@ -193,6 +201,14 @@ for (const mode of modes) {
     assert.equal(actions().length, 1, 'neither stale input nor Scheme dispatch can interrupt a thread');
     key('i'); await Ed.whenIdle();
     assert.deepEqual(actions().slice(1).map(m => [m.cmd, m.ctx.debugStop.stop]), [['threads-interrupt', 'second']]);
+    Ed.setWindowBuffer(source);
+    Ed.setWindowBuffer(view);
+    key('i'); await Ed.whenIdle();
+    assert.ok(sent.some(m => m.t === 'threads-leave' && m.buf === buf && m.stop === 'second'));
+    assert.equal(actions().length, 2, 'switching back does not restore the authorization');
+    show('third'); await Ed.whenIdle();
+    key('i'); await Ed.whenIdle();
+    assert.deepEqual(actions().slice(2).map(m => [m.cmd, m.ctx.debugStop.stop]), [['threads-interrupt', 'third']]);
   });
 
   test(`served inspector actions hold the displayed row and receipt, without aborting on close (${mode})`, async t => {

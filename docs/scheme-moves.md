@@ -70,7 +70,8 @@ threads, in 32-row pages (`[` and `]`). A name, wait reason and the four-charact
 client prefix are display data. `RET` visits the captured shared buffer, `d`
 opens the captured stop, and `i` interrupts; none acts on another client's or
 an ownerless thread. Each connection gets a private report. A key carries its
-original row and page receipt; a refreshed page or replaced stop refuses it.
+original row and page receipt. Leaving or redrawing the report retires the
+receipt; replacing a stop invalidates actions on that stop.
 The host prints the thread ID and name together and maps that same record to
 the row. The Scheme layout can pad and reorder records, not relabel them.
 `threads-layout-source`, when set, is the source of a Scheme procedure taking
@@ -80,9 +81,10 @@ the row. The Scheme layout can pad and reorder records, not relabel them.
 Apropos retains each host's regexp search, ordering and symbol visibility.
 The Scheme formatter receives copies of at most 32 rows at a time: text,
 not bindings or procedures. Previews are single-line, at most 256 UTF-16
-units per field; the text report marks truncation after 8,192 matches. The
-structured edwind search still returns its full results. Collecting metadata
-does not invoke property getters, printers or user-supplied conversions.
+units per field. For the text report edwind counts every match, retains the
+first 8,192 in display order, and reads documentation only for those rows.
+Truncation is visible; the structured search still returns its full results.
+Collecting metadata does not invoke getters, printers or user conversions.
 
 Page limits bound the host data handed to the layout, not arbitrary Scheme
 running in the shared image. A layout uses the ordinary evaluator primitives:

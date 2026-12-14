@@ -92,13 +92,18 @@ class Record { constructor(type: SchemeRecordType, fields: SchemeValue[]) { this
 interface RecordType extends SchemeRecordType {}
 class RecordType { constructor(name: string, fieldNames: string[]) { this.name = name; this.fieldNames = fieldNames; this.printer = null; } }
 interface Box extends SchemeBox {}
-class Box { constructor(name: string, value: SchemeValue) { this.name = name; this.value = value; } }
+class Box {
+  #box() {}
+  static has(x: unknown): x is Box { return typeof x === 'object' && x !== null && #box in x; }
+  constructor(name: string, value: SchemeValue) { this.name = name; this.value = value; }
+}
 /* LOC: where the tail call is (by default the call site in progress), for the shadow stack. */
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
 // Only inspect known allocations. Even getOwnPropertyDescriptor can run a trap on a foreign Proxy.
 const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string>();
 const aproposProcedures = new WeakSet<Function>();
+const trackAproposProcedure = (proc: SchemeProcedure) => { aproposProcedures.add(proc); };
 // For foreign or undocumented procedures keep only fields explicitly attached by Edwin.
 const aproposCommands = new WeakMap<Function, boolean>(), aproposDocs = new WeakMap<Function, string>();
 function aproposProcField(f: Function, key: string): unknown {
@@ -980,6 +985,20 @@ function structural(v: SchemeValue): v is Pair | SchemeValue[] | Record { return
 /* ---------- global environment ---------- */
 const globals = new Map<string, Box>();           // name -> Box
 const macros = new Map<string, SchMacro>();            // name -> { kind: 'rules'|'proc', ... }
+// Host accessors can expose a read of their backing state, separate from their runtime getter.
+const bindingReaders = new WeakMap<SchemeBox, { get: PropertyDescriptor['get']; peek: () => SchemeBindingSnapshot | undefined }>();
+function defineBindingValue(box: SchemeBox, desc: PropertyDescriptor, peek?: () => SchemeBindingSnapshot | undefined) {
+  Object.defineProperty(box, 'value', desc);
+  if (peek) bindingReaders.set(box, { get: desc.get, peek });
+  else bindingReaders.delete(box);
+}
+function aproposBindingSlot(box: SchemeBox | undefined): PropertyDescriptor | undefined {
+  if (!Box.has(box)) return;
+  const slot = Object.getOwnPropertyDescriptor(box, 'value');
+  if (!slot?.get) return slot;
+  const reader = bindingReaders.get(box);
+  return reader?.get === slot.get ? reader.peek() ?? slot : slot;
+}
 function gbox(name: string) { let b = globals.get(name); if (!b) { b = new Box(name, undefined); globals.set(name, b); } return b; }
 function gref(name: string) { const b = globals.get(name); if (!b || b.value === undefined) throw new SchemeError('unbound-variable', `Unbound variable: ${name}`); return b.value; }
 function gset(name: string, v: SchemeValue) { gbox(name).value = v; return v; }
@@ -4444,7 +4463,7 @@ const Scheme = {
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
   debugText, debugProcName, debugParts, debugVector, debugLocals, debugRecordName, inspectorSlot, inspectorGetter,
-  aproposProcField, setInteractive,
+  aproposBindingSlot, defineBindingValue, aproposProcField, trackAproposProcedure, setInteractive,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)

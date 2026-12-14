@@ -273,20 +273,35 @@ test('thread report rows bind the displayed record, owner, buffer version and ex
     assert.match(report(await a.call('threads-visit', [], { ...own, ver: o.ver! - 1 }, shown.buf)), /receipt/i);
     assert.equal((await a.call('threads-visit', [], own, shown.buf)).value, true);
     await display(a, target);
-    assert.equal((await a.call('threads-debug', [bid], own, shown.buf)).value, true);
+    assert.match(report(await a.call('threads-visit', [], own, shown.buf)), /receipt/i);
+    const visit = await threadReport(a), visitPage = await a.open(visit.buf);
+    const visitCtx = { ...debugCtx(visit.debugger, threadPoint(visitPage.text!, aid)), ver: visitPage.ver };
+    a.send({ t: 'threads-leave', buf: shown.buf, stop: shown.debugger.stop });
+    assert.equal((await a.call('threads-debug', [bid], visitCtx, visit.buf)).value, true);
     const reopened = await display(a, first.buf);
     assert.equal(reopened.debugger.stop, initialStop.debugger.stop);
+    assert.match(report(await a.call('threads-debug', [], visitCtx, visit.buf)), /receipt/i);
+    const beforeStep = await threadReport(a), beforePage = await a.open(beforeStep.buf);
+    const beforeCtx = { ...debugCtx(beforeStep.debugger, threadPoint(beforePage.text!, aid)), ver: beforePage.ver };
     assert.equal((await a.call('debugger-continue', [], debugCtx(reopened.debugger), first.buf)).value, true);
     const second = await stopped(a, ar), secondDisplay = await display(a, second.buf);
     assert.notEqual(secondDisplay.debugger.stop, reopened.debugger.stop);
     for (const cmd of ['threads-debug', 'threads-interrupt', 'threads-visit'])
-      assert.match(report(await a.call(cmd, [], own, shown.buf)), /receipt/i);
+      assert.match(report(await a.call(cmd, [], beforeCtx, beforeStep.buf)), /receipt/i);
     const fresh = await threadReport(a), v = await a.open(fresh.buf);
-    assert.match(report(await a.call('threads-visit', [], own, fresh.buf)), /receipt/i);
+    assert.match(report(await a.call('threads-visit', [], beforeCtx, fresh.buf)), /receipt/i);
+    a.send({ t: 'threads-leave', buf: fresh.buf, stop: fresh.debugger.stop });
     const latest = { ...debugCtx(fresh.debugger, threadPoint(v.text!, aid)), ver: v.ver };
-    assert.equal((await a.call('threads-interrupt', [], latest, fresh.buf)).value, true);
+    assert.match(report(await a.call('threads-visit', [], latest, fresh.buf)), /receipt/i);
+    const closed = await threadReport(a), closedPage = await a.open(closed.buf);
+    const closedCtx = { ...debugCtx(closed.debugger, threadPoint(closedPage.text!, aid)), ver: closedPage.ver };
+    a.send({ t: 'close', buf: closed.buf });
+    assert.match(report(await a.call('threads-visit', [], closedCtx, closed.buf)), /receipt/i);
+    const renewed = await threadReport(a), renewedPage = await a.open(renewed.buf);
+    const renewedCtx = { ...debugCtx(renewed.debugger, threadPoint(renewedPage.text!, aid)), ver: renewedPage.ver };
+    assert.equal((await a.call('threads-interrupt', [], renewedCtx, renewed.buf)).value, true);
     assert.equal((await result(a, ar)).error.condition, 'quit');
-    assert.match(report(await a.call('threads-interrupt', [], latest, fresh.buf)), /receipt/i);
+    assert.match(report(await a.call('threads-interrupt', [], renewedCtx, renewed.buf)), /receipt/i);
     assert.equal((await b.call('debugger-continue', [], await receipt(b, foreign.buf), foreign.buf)).value, true);
     await result(b, br);
   } finally {
@@ -295,6 +310,31 @@ test('thread report rows bind the displayed record, owner, buffer version and ex
     await a.form('(set! threads-layout-source #f)');
     a.close(); b.close();
   }
+});
+
+test('thread report keeps the original row identities when one thread exits', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    const deadBuffer = 'name:report-dead-thread', liveBuffer = 'name:report-live-thread';
+    const park = async (buf: string) => {
+      await f.open(buf, { create: true });
+      const rid = f.newRid();
+      f.send({ t: 'call', rid, buf, form: '(+ 1 (car 0))' });
+      const shown = await f.next(m => m.t === 'display' && m.debugger?.kind === 'condition');
+      const id = (await f.call('debugger-state')).value.current;
+      return { id, rid, shown };
+    };
+    const dead = await park(deadBuffer), live = await park(liveBuffer);
+    const shown = await threadReport(f), page = await f.open(shown.buf);
+    const row = (id: number) => ({ ...debugCtx(shown.debugger), point: threadPoint(page.text!, id), ver: page.ver });
+    const deadRow = row(dead.id), liveRow = row(live.id);
+    assert.ok(deadRow.point < liveRow.point);
+    assert.equal((await f.call('debugger-abort', [], debugCtx(dead.shown.debugger), dead.shown.buf)).value, 'abort');
+    await result(f, dead.rid);
+    assert.match(report(await f.call('threads-visit', [], deadRow, shown.buf)), /receipt/i);
+    assert.equal((await f.call('threads-visit', [], liveRow, shown.buf)).value, true);
+    await display(f, liveBuffer);
+  } finally { f.close(); }
 });
 
 test('R4.48 the primitive registry: every JS primitive with arity, documentation, where and source; no JS escape hatch (R16.15)', async () => {
