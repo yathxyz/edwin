@@ -5,7 +5,8 @@ const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E, H = Ed.hooks;
 const { CMD, signal, intern } = L;
 type Row = { sid?: string; epoch?: number; observedId?: string; waiting?: boolean; line: number };
 type List = { rows: Row[]; status: string; exited: { expanded: boolean; total: number; hidden: number; line: number | null } };
-/* Presentation commands run in the frame that owns the view. */
+/* Presentation commands run in the frame that owns the view: host pages pass a buffer id and a zero-based position,
+   the Scheme commands take the buffer and a one-based position, and the page gets the presentation back. */
 const presentationCommands: Record<string, true> = {
   'agent-session-toggle-fold': true, 'agent-session-open-folds': true, 'agent-session-close-folds': true,
   'agent-session-next-prompt': true, 'agent-session-previous-prompt': true,
@@ -31,7 +32,14 @@ function requireConnection() {
   if (Ed.sync.state !== 'online') return signal('user-error', 'Agent sessions need the edwind connection; reconnect to continue.');
 }
 async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
-  if (Object.hasOwn(presentationCommands, cmd)) return L.call(cmd, args as SchemeValue[]);
+  if (Object.hasOwn(presentationCommands, cmd)) {
+    const [id, pos] = args, b = id === undefined ? E.current : E.buffers.find(b => b.id === id);
+    if (!b) return signal('user-error', 'Open the transcript buffer before calling its presentation commands');
+    if (pos !== undefined && (typeof pos !== 'number' || !Number.isInteger(pos) || pos < 0 || pos > b.rope.length))
+      return signal('user-error', 'Transcript position must be a zero-based buffer offset');
+    await L.call(cmd, pos === undefined ? [b] : [b, pos + 1]);
+    return { bufferId: b.id, point: b.pt, folds: (b.folds || []).map(f => ({ s: f.s, e: f.e })) };
+  }
   requireConnection();
   if (H.localAgentSessions) {
     try { return await H.localAgentSessions.call(cmd, args); }

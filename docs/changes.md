@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Agent transcript folds, `] ]`/`[ [`, the tool-location picker (RET) and
+  the diff report (`d`) are now Scheme (`scm/agent-transcript.scm`), with
+  the same keys, messages and host-page calls. A fold or move made while
+  the transcript is being published starts again on the new text instead
+  of landing on the wrong block. A tool shows at most 64 locations and 64
+  diffs, and their paths are cut to 256 characters.
 - The agenda and open-task list are laid out by Scheme (`brain-agenda-layout` orders them, and
   `brain-agenda-task-line` lays out a task's line, which is kept until the task changes), and their keys `t
   x s d p e :` are Scheme commands. A change now goes to Brain against the revision the row showed when its

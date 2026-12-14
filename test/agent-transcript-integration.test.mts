@@ -301,7 +301,8 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   const s = hub.add('long', events);
   s.cwd = dir.dirs.notes; fs.writeFileSync(path.join(dir.dirs.notes, 'example.ts'), 'first\nsecond\nthird\n');
   const child = await startEdwind(dir), c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
-  const host = createHost({ scmDir: path.resolve('scm'), configDir: dir.dirs.config }), Ed = loadEdwin(host);
+  // The shipped Scheme by the test's own path: the transcript keys are Scheme now, and the check runs elsewhere.
+  const host = createHost({ scmDir: path.join(import.meta.dirname, '../scm'), configDir: dir.dirs.config }), Ed = loadEdwin(host);
   let connected = true;
   const dial = transport(dir.cfg.socket);
   await Ed.bootServed({ host, transport: () => { if (!connected) throw new Error('test disconnected'); return dial(); }, device: 'journal-test' });
