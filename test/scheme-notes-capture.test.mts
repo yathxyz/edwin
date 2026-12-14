@@ -50,6 +50,7 @@ for (const mode of MODES) {
     assert.equal(noteId, id);
     assert.equal(file, `notes/references/${stamp}-cafe_東京_1.md`);
     assert.equal(buffer, files.get(file));
+    assert.ok(buffer);
     assert.equal(buffer.text.slice(cursor), '\n\n## Notes\n\n## Links\n');
     assert.ok(buffer.text.endsWith('\n## Summary\n\n\n## Notes\n\n## Links\n'));
   });

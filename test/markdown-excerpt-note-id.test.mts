@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
+import type { Edwin } from './headless.mts';
 
 const { ed, Ed, E, L, ev, command, openNote, groups, files } = await excerptFixture();
+const { Notes } = globalThis as typeof globalThis & { Notes: {
+  idPosition(b: Edwin, id: string): number; findId(id: string): Promise<unknown>;
+} };
 function visit(name: string, text: string) {
   const file = files.resolve(name);
   writeFileSync(file, text);
@@ -20,8 +24,8 @@ test('a restriction spanning the entire note still hides the ID and refuses the 
   await command('note-id-get-create');
   assert.match(E.echo, refused);
   assert.equal(b.text, identified);
-  assert.equal(globalThis.Notes.idPosition(b, 'existing-id'), -1);
-  assert.equal(await globalThis.Notes.findId('existing-id'), null);
+  assert.equal(Notes.idPosition(b, 'existing-id'), -1);
+  assert.equal(await Notes.findId('existing-id'), null);
   assert.equal(groups(b), before);
   ev('(widen)');
   assert.equal(ev('(note-id-get-create)'), 'existing-id');
@@ -97,8 +101,8 @@ test('an unsaved open ID wins before the local index, and an unsaved removal vet
   const from = b.text.indexOf('disk-id');
   Ed.replaceText(b, from, from + 'disk-id'.length, 'unsaved-id');
   Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
-  assert.deepEqual(await globalThis.Notes.findId('unsaved-id'), { buffer: b, pos: 0 });
+  assert.deepEqual(await Notes.findId('unsaved-id'), { buffer: b, pos: 0 });
   assert.deepEqual(requests, [], 'an open ID never enters the index');
-  await assert.rejects(globalThis.Notes.findId('disk-id'), /current buffer does not expose note ID/);
+  await assert.rejects(Notes.findId('disk-id'), /current buffer does not expose note ID/);
   assert.deepEqual(requests, ['disk-id']);
 });
