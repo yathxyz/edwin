@@ -76,7 +76,7 @@ L.set('inhibit-read-only', new L.S.Param(false, null, 'inhibit-read-only')); L.S
 
 /* ---------- commands, hooks and signals as seen from Scheme ---------- */
 D('set-interactive!', 'name spec', 'Make the procedure named NAME a command. SPEC is a spec string, "" for no arguments, or a thunk returning the spec or the argument list.', ([n, spec]) => {
-  const f = L.toFn(n); f.interactive = spec === '' || spec === false ? '' : spec; return n;
+  L.S.setInteractive(L.toFn(n), spec === '' || spec === false ? '' : spec); return n;
 });
 D('interactive-spec', 'command', 'The interactive spec of COMMAND, or #f.', ([c]) => { const f = L.fnOrNull(c); return f && f.interactive !== undefined ? f.interactive : false; });
 /* (define-command ... (:where 'server) ...) records where a command runs (R4.27); the default is the frame (R4.30). */

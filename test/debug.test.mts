@@ -19,6 +19,18 @@ const display = (c: EditClient, buf: string) => c.next(m => m.t === 'display' &&
 const debugCtx = ({ rid, stop }: Msg, point?: number) => ({ debugStop: { rid, stop }, point });
 const receipt = async (c: EditClient, buf: string) => debugCtx((await display(c, buf)).debugger);
 const inspected = (c: EditClient) => c.next(m => m.t === 'display' && m.debugger?.kind === 'inspector');
+const threadsShown = (c: EditClient) => c.next(m => m.t === 'display' && m.debugger?.kind === 'threads');
+const threadReport = async (c: EditClient) => {
+  const reply = await c.call('list-threads');
+  assert.equal(reply.error ?? reply.code, undefined, report(reply));
+  return threadsShown(c);
+};
+const threadRows = (text: string) => [...text.matchAll(/^  (\d+): (.+)$/gm)];
+const threadPoint = (text: string, id: number) => {
+  const row = threadRows(text).find(m => Number(m[1]) === id);
+  assert.ok(row, `thread ${id} is not in the report`);
+  return row.index! + 1;
+};
 const report = (m: Msg) => m.error?.report ?? m.msg ?? '';
 
 test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* shows the report, restarts, frames and locals; e evaluates in a frame; q aborts', async () => {
@@ -184,13 +196,105 @@ test('R4.50 apropos, find-definition, room, list-threads and list-clients', asyn
   const room = (await f.call('room-info')).value;
   assert.match((await f.request({ t: 'call', cmd: 'room', args: [], ctx: {} })).msg, /^Heap [\d.]+ of/);
   assert.ok(room.heapUsedMiB > 0 && room.buffers > 0 && typeof room.journalBytes === 'number');
-  await f.request({ t: 'call', cmd: 'list-threads', args: [], ctx: {} });
-  assert.match((await f.open('name:*Threads*')).text!, /\d+ threads?[\s\S]*list-threads/);
+  const listing = await f.open((await threadReport(f)).buf);
+  assert.equal(listing.meta?.mode, 'threads-mode');
+  assert.match(listing.text!, /\d+ threads?[\s\S]*list-threads/);
   await f.request({ t: 'call', cmd: 'list-clients', args: [], ctx: {} });
   assert.match((await f.open('name:*Clients*')).text!, /1 client[\s\S]*frame/);
   assert.equal((await f.call('client-list')).value.length, 1);
   assert.match(await value(f, '(describe-function (quote make-thread)) (with-current-buffer "*Help*" (buffer-string))'), /runs on the server/, 'describe-function shows where (R4.48)');
   f.close();
+});
+
+test('thread report pages are bounded and cannot replay a selection from another page', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    await value(f, `(define thread-page-mailbox (make-mailbox "thread report fixture"))
+      (define thread-page-workers
+        (let spawn ((i 0) (out '()))
+          (if (= i 35) out
+              (spawn (+ i 1) (cons (make-thread (lambda () (mailbox-receive! thread-page-mailbox))
+                                                (string-append "report-worker-" (number->string i))) out)))))`);
+    const first = await threadReport(f), a = await f.open(first.buf), rows = threadRows(a.text!);
+    const ctx = { ...debugCtx(first.debugger, first.point + 1), ver: a.ver };
+    assert.equal(rows.length, 32);
+    assert.match(a.text!, /\bid: name \/ waiting for +│ state +kind +client +runnable +held/);
+    const worker = rows.find(m => m[2].startsWith('report-worker-'))!;
+    const workerCtx = { ...ctx, point: worker.index! + 1 };
+    assert.match(report(await f.call('threads-interrupt', [], workerCtx, first.buf)), /not owned/i);
+    assert.equal((await f.call('threads-next-page', [], ctx, first.buf)).value, true);
+    const next = await threadsShown(f), b = await f.open(next.buf);
+    assert.equal(next.buf, first.buf);
+    const workers = [...rows, ...threadRows(b.text!)].map(m => /^report-worker-(\d+)\b/.exec(m[2])?.[1]).filter(x => x !== undefined);
+    assert.deepEqual(workers.map(Number), Array.from({ length: 35 }, (_, i) => i));
+    assert.match(report(await f.call('threads-next-page', [], ctx, next.buf)), /receipt/i);
+    assert.equal((await f.call('threads-previous-page', [], { ...debugCtx(next.debugger), ver: b.ver }, next.buf)).value, true);
+    const prior = await f.open((await threadsShown(f)).buf);
+    assert.deepEqual(threadRows(prior.text!).map(m => Number(m[1])), rows.map(m => Number(m[1])));
+  } finally {
+    await f.form("(when (bound? 'thread-page-workers) (for-each thread-kill thread-page-workers))");
+    f.close();
+  }
+});
+
+test('thread report rows bind the displayed record, owner, buffer version and exact stop', async () => {
+  const a = await client({ kind: 'frame' }), b = await client({ kind: 'frame' });
+  const target = 'name:thread-visit-target';
+  let ar: string | undefined, br: string | undefined;
+  try {
+    assert.equal((await a.open(target, { create: true })).error, null);
+    ar = a.newRid();
+    a.send({ t: 'call', rid: ar, buf: target, form: '(begin (break) (break) 42)', evaluation: {} });
+    const first = await stopped(a, ar), initialStop = await display(a, first.buf);
+    br = b.newRid();
+    b.send({ t: 'call', rid: br, form: '(break)', evaluation: {} });
+    const foreign = await stopped(b, br);
+    const aid = (await a.call('debugger-state')).value.current, bid = (await b.call('debugger-state')).value.current;
+    const reverse = `(lambda (total start facts)
+      (when (or (bound? 'all-threads) (bound? 'thread-kill) (bound? 'kill-buffer) (bound? 'inspector-object))
+        (error "thread layout inherited authority from the shared image"))
+      (let ((layout (%threads-layout total start facts)))
+        (vector-set! (vector-ref facts 0) 0 99999999)
+        (vector-set! (vector-ref facts 0) 6 "forged-thread-name")
+        (vector (vector-ref layout 0) (list->vector (reverse (vector->list (vector-ref layout 1)))))))`;
+    await value(a, `(set! threads-layout-source ${JSON.stringify(reverse)})`);
+    const shown = await threadReport(a), o = await a.open(shown.buf);
+    const own = { ...debugCtx(shown.debugger, threadPoint(o.text!, aid)), ver: o.ver };
+    const other = { ...own, point: threadPoint(o.text!, bid) };
+    assert.ok(other.point < own.point!);
+    assert.doesNotMatch(o.text!, /99999999|forged-thread-name/);
+    assert.match(threadRows(o.text!).find(m => Number(m[1]) === aid)![2], /^call \(waiting for the debugger\) +│ suspended +command +frame:\S{4} +\d+ ms +0$/);
+    const bReport = await threadReport(b);
+    assert.notEqual(shown.buf, bReport.buf);
+    assert.equal((await b.open(shown.buf)).error?.code, 'no_buffer');
+    assert.equal((await b.call('threads-interrupt', [], own, shown.buf)).code, 'no_buffer');
+    assert.match(report(await b.call('threads-interrupt', [], own, bReport.buf)), /receipt/i);
+    assert.match(report(await a.call('threads-interrupt', [], other, shown.buf)), /not owned/i);
+    assert.match(report(await a.call('threads-visit', [], { ...own, ver: o.ver! - 1 }, shown.buf)), /receipt/i);
+    assert.equal((await a.call('threads-visit', [], own, shown.buf)).value, true);
+    await display(a, target);
+    assert.equal((await a.call('threads-debug', [bid], own, shown.buf)).value, true);
+    const reopened = await display(a, first.buf);
+    assert.equal(reopened.debugger.stop, initialStop.debugger.stop);
+    assert.equal((await a.call('debugger-continue', [], debugCtx(reopened.debugger), first.buf)).value, true);
+    const second = await stopped(a, ar), secondDisplay = await display(a, second.buf);
+    assert.notEqual(secondDisplay.debugger.stop, reopened.debugger.stop);
+    for (const cmd of ['threads-debug', 'threads-interrupt', 'threads-visit'])
+      assert.match(report(await a.call(cmd, [], own, shown.buf)), /receipt/i);
+    const fresh = await threadReport(a), v = await a.open(fresh.buf);
+    assert.match(report(await a.call('threads-visit', [], own, fresh.buf)), /receipt/i);
+    const latest = { ...debugCtx(fresh.debugger, threadPoint(v.text!, aid)), ver: v.ver };
+    assert.equal((await a.call('threads-interrupt', [], latest, fresh.buf)).value, true);
+    assert.equal((await result(a, ar)).error.condition, 'quit');
+    assert.match(report(await a.call('threads-interrupt', [], latest, fresh.buf)), /receipt/i);
+    assert.equal((await b.call('debugger-continue', [], await receipt(b, foreign.buf), foreign.buf)).value, true);
+    await result(b, br);
+  } finally {
+    if (ar) a.send({ t: 'interrupt', rid: ar });
+    if (br) b.send({ t: 'interrupt', rid: br });
+    await a.form('(set! threads-layout-source #f)');
+    a.close(); b.close();
+  }
 });
 
 test('R4.48 the primitive registry: every JS primitive with arity, documentation, where and source; no JS escape hatch (R16.15)', async () => {

@@ -35,7 +35,7 @@ type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: 
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number };
-type StepReceipt = { rid: string; stop: string; kind?: 'condition' | 'saved' | 'inspector' };
+type StepReceipt = { rid: string; stop: string; kind?: 'condition' | 'saved' | 'inspector' | 'threads' };
 type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string;
   debugger?: 'condition' | 'saved' | 'step' | StepReceipt };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
@@ -2108,19 +2108,28 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 }
 
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
+const threadKeys = new Map([['threads-interrupt', 'i'], ['threads-visit', 'RET'], ['threads-debug', 'd'],
+  ['threads-next-page', ']'], ['threads-previous-page', '[']]);
 async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueuedKey) {
   const b = E.current, receipt = event?.commandOrigin as StepReceipt | undefined;
-  if (globalThis.EdSchemeDev?.stopCommand(intern(name))) {
+  const threadKey = threadKeys.get(name);
+  if (threadKey || globalThis.EdSchemeDev?.stopCommand(intern(name))) {
     if (!receipt || receipt === noReceipt || E.frame !== event?.frame)
       return signal('user-error', 'No receipt for this displayed pause; use C-g to interrupt the evaluation');
     checkStep(b, receipt);
+    if (threadKey || receipt.kind === 'threads') {
+      if (receipt.kind !== 'threads' || !event.keyboard || threadKey !== event.k ||
+          b.sync?.replicaVer !== b.ver || b.inflight || b.queue?.length)
+        return signal('user-error', 'Use the bound key on the displayed thread page');
+    }
     if (name.startsWith('inspector-') !== (receipt.kind === 'inspector'))
       return signal('user-error', 'The action does not match the displayed debugger view');
     if (name === 'debugger-abort-command' && !receipt.kind) { abortDisplay(b.id as string, receipt, true); return false; }
     if (sync.welcome?.caps.boundDebugger !== true) return signal('user-error', 'Update edwind to act on this debugger pause');
   }
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
-  const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt } : ctxNow(b);
+  const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
+    ...(threadKey && { ver: b.sver }) } : ctxNow(b);
   const exporting = name === 'babel-tangle';
   if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
   if (exporting) Ed.checkSaveContext();
@@ -2759,7 +2768,7 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
   const captureLocal = Ed.hooks.captureCommandInput, bindLocal = Ed.hooks.bindDebuggerCommand;
   Ed.hooks.captureCommandInput = b => displayedStep(b) ?? captureLocal?.(b);
   Ed.hooks.bindDebuggerCommand = (def, b, event) => {
-    const name = globalThis.EdSchemeDev?.stopCommand(def);
+    const name = def instanceof Sym && threadKeys.has(def.name) ? def.name : globalThis.EdSchemeDev?.stopCommand(def);
     if (name && b.shared) return () => {
       if (name === 'inspector-run-explicit' && (!event?.keyboard || event.k !== 'x'))
         return signal('user-error', 'Use x on the warned inspector page');
@@ -2781,7 +2790,8 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
     return () => checkStep(b, pause);
   };
   Ed.hooks.bindDebuggerClose = (b, origin) => {
-    const traceOrigin = origin && 'rid' in origin && 'stop' in origin && (origin as StepReceipt).kind !== 'inspector';
+    const kind = (origin as StepReceipt | undefined)?.kind;
+    const traceOrigin = origin && 'rid' in origin && 'stop' in origin && kind !== 'inspector' && kind !== 'threads';
     if (!liveTrace(b) && !traceOrigin) return bindLocalClose?.(b, origin);
     const pause = origin as StepReceipt | undefined, id = b.id as string;
     return { check: () => checkStep(b, pause),

@@ -2322,6 +2322,7 @@ interface EdInspectorRows extends EdDebugRows {
 }
 interface EdSchemeDevelopment {
   duringDebugLayout<T>(run: () => T): T;
+  aproposText(pattern: string, rows: Iterable<string[]>, count?: number): string;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
   debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
   debugLines(value: SchemeValue, count: number): string[];

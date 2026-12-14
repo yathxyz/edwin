@@ -208,7 +208,26 @@
 (define-command (list-threads)
   "Show evaluator and worker status in *Threads*; in edwind, list the shared image's threads."
   (interactive) (:where 'server)
-  (%show-special "*Threads*" (if (bound? '%threads-text) (%threads-text) (%local-threads-report (%local-thread-status)))))
+  (if (bound? '%show-threads)
+      (%show-threads)
+      (%show-special "*Threads*" (%local-threads-report (%local-thread-status)))))
+(define-derived-mode threads-mode special-mode "Threads"
+  "Visit, inspect or interrupt an owned daemon thread.")
+(define-command (threads-visit) "Visit the buffer of the displayed thread." (interactive) (:where 'server) (user-error "Select a thread report row"))
+(define-command (threads-debug) "Show the displayed thread's captured debugger stop." (interactive) (:where 'server) (user-error "Select a suspended thread report row"))
+(define-command (threads-interrupt) "Interrupt the displayed thread." (interactive) (:where 'server) (user-error "Select a thread report row"))
+(define-command (threads-next-page) "Show the next page of threads." (interactive) (:where 'server) (user-error "Select a thread report"))
+(define-command (threads-previous-page) "Show the previous page of threads." (interactive) (:where 'server) (user-error "Select a thread report"))
+(define-key threads-mode-map (kbd "RET") 'threads-visit)
+(define-key threads-mode-map (kbd "d") 'threads-debug)
+(define-key threads-mode-map (kbd "i") 'threads-interrupt)
+(define-key threads-mode-map (kbd "]") 'threads-next-page)
+(define-key threads-mode-map (kbd "[") 'threads-previous-page)
+(unless (memq 'threads-mode evil-motion-state-modes)
+  (set! evil-motion-state-modes (cons 'threads-mode evil-motion-state-modes)))
+(evil-define-key 'motion 'threads-mode
+  "RET" 'threads-visit "d" 'threads-debug "i" 'threads-interrupt
+  "]" 'threads-next-page "[" 'threads-previous-page)
 
 (define-command (list-clients)
   "Show every connected client in *Clients* (R4.50)."
@@ -216,6 +235,20 @@
   (unless (bound? '%clients-text)
     (edwind-required "list-clients" "the connected-client list belongs to edwind"))
   (%show-special "*Clients*" (%clients-text)))
+
+;; Save the formatter and its primitives independently of later user definitions.
+(%install-apropos-layout
+ (let ((fmt string-format) (join string-join) (map-rows vector-map)
+       (as-list vector->list) (at vector-ref) (same? string=?) (= =))
+   (lambda (count title rows more?)
+     (define (line row)
+       (let ((name (at row 0)) (kind (at row 1)) (where (at row 2)) (doc (at row 3)))
+         (if count (fmt "%-34s %-9s%-7s %s\n" name kind where doc)
+             (fmt "~a  ~a~a~a\n" name kind (if (same? doc "") "" "  ") doc))))
+     (if title
+         (if count (fmt "~a match~a for ~a\n\n" count (if (= count 1) "" "es") title)
+             (fmt "Apropos: ~a\n\n" title))
+         (fmt "~a~a" (join (as-list (map-rows line rows)) "") (if more? "…\n" ""))))))
 
 (define-command (apropos pattern)
   "List the commands, procedures, variables and macros whose names match PATTERN."

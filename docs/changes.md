@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Edwind's `list-threads` now opens a private, paged report. Use `[` and
+  `]` to page, `RET` to visit your thread's buffer, `d` to reopen its
+  debugger, and `i` to interrupt it. Other clients' threads are visible
+  but cannot be controlled from the report. Thread and apropos report
+  presentation is now in Scheme.
+
 - Inspector pages no longer invoke getters or custom inspection hooks while
   drawing. Press `x` on the warning row to run the operation it describes.
   Large or deeply nested inspections show where traversal stops. Each edwind

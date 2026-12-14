@@ -35,6 +35,8 @@ interface SchemeApi {
   writePreview(value: SchemeValue, limit?: number): string;
   debugText(value: SchemeValue, limit: number): string;
   debugProcName(value: SchemeValue): string;
+  aproposProcField(proc: Function, key: string): unknown;
+  setInteractive(proc: SchemeProcedure, spec: SchemeValue): void;
   debugParts(value: SchemeValue, read?: (object: object, key: PropertyKey) => SchemeValue): Iterable<[string, SchemeValue]>;
   debugRecordName(value: SchemeValue): string | undefined;
   inspectorSlot(object: object, key: PropertyKey): SchemeValue;

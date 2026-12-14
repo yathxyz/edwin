@@ -16,6 +16,7 @@
 // registry (R4.48) lists every JS primitive with its arity, documentation, where it runs and its source
 // line in src or server; `edwind --primitives` prints it as JSON.
 import fs from 'node:fs';
+import { threadLayout } from './thread-layout.mts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
@@ -36,6 +37,7 @@ interface DebugFrame {
   locals: () => Iterable<EdDebugFact>;
 }
 interface DebugPages {
+  aproposText(pattern: string, rows: Iterable<string[]>, count?: number): string;
   duringDebugLayout<T>(run: () => T): T;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (page: SchemeValue) => T, check: () => void): T;
   debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
@@ -132,7 +134,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 const SCM_FILE = path.join(HERE, '..', 'scm', 'debug.scm');
 const SERVER_BY: By = { kind: 'server' };
-export const BACKTRACE = '*Backtrace*', INSPECTOR = '*Inspector*', THREADS = '*Threads*', CLIENTS = '*Clients*', APROPOS = '*Apropos*';
+export const BACKTRACE = '*Backtrace*', INSPECTOR = '*Inspector*', CLIENTS = '*Clients*', APROPOS = '*Apropos*';
 
 /* A read-only special buffer the server renders, shared as name:NAME (image.mts does the same for *image-log*).
    TEXT replaces its contents as one server batch; CLIENT (if any) is told to display it. Returns the SBuf. */
@@ -163,9 +165,13 @@ const pad = (s: unknown, n: number) => String(s).padEnd(n);
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 const inline = (s: string, n: number) => clip(s, n).replace(/[\r\n]/g, ' ');
 const viewId = (name: string) => 'name:' + name;
-const privateView = /^name:\*(?:Backtrace (?:error )?|Inspector )\d+\*$/;
+const privateView = /^name:\*(?:Backtrace (?:error )?|Inspector |Threads )\d+\*$/;
 const backtraceView = (id: string | undefined): id is string => !!id?.startsWith('name:*Backtrace ') && privateView.test(id);
 const FRAME_PAGE = 32;
+const THREAD_PAGE = 32;
+const threadField = (s: string, limit: number) => clip(s, limit).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ');
+const threadActions = ['threads-interrupt', 'threads-visit', 'threads-debug', 'threads-next-page', 'threads-previous-page'] as const;
+const noThreadReceipt = () => new ProtoError('bad_request', 'This action requires the current thread report receipt');
 const LAYOUT_THREAD = 'debugger-layout';
 const noReceipt = () => new ProtoError('bad_request', 'This action requires the current debugger stop receipt');
 const interactiveActions = [
@@ -178,6 +184,11 @@ const interactiveActions = [
 ] as const;
 interface DebugView { sb: SBuf; ver: number; start: number; count: number; rows: Map<number, number>; receipt: DebugStopReceipt }
 interface BoundView { s: Session; view: DebugView; check(): void }
+interface ThreadRow { id: number; buffer?: WeakRef<SBuf>; suspended: boolean; stop?: DebugStopReceipt }
+interface ThreadReport {
+  sb: SBuf;
+  display?: { ver: number; edVer: number; start: number; ids: number[]; rows: Map<number, ThreadRow>; receipt: DebugStopReceipt };
+}
 
 /* Debugger views are transient, not part of the daemon's saved image or buffer journals. */
 function createView(server: Server, name: string, mode: string): SBuf {
@@ -312,6 +323,8 @@ export class Debugger {
   private readonly errors = new WeakMap<Client, Map<string, Session>>();
   private readonly inspectors = new WeakMap<Client, Inspector>();
   private nextInspectorId = 1;
+  private readonly threadReports = new WeakMap<Client, ThreadReport>();
+  private nextThreadReportId = 1;
   declare _sources: Map<string, string> | undefined;
   constructor(server: Server) {
     this.server = server; this.S = server.L.S; this.L = server.L; this.Ed = server.Ed; this.log = server.log;
@@ -467,6 +480,7 @@ export class Debugger {
     }
     const inspector = this.inspectors.get(owner);
     if (inspector && viewId(inspector.name) === sb.id) this.inspectors.delete(owner);
+    if (this.threadReports.get(owner)?.sb === sb) this.threadReports.delete(owner);
   }
   disconnect(client: Client): void {
     for (const s of this.sessions.values()) if (s.owner === client) s.thread.kill();
@@ -476,6 +490,8 @@ export class Debugger {
     const inspector = this.inspectors.get(client);
     if (inspector) this.retire(inspector.name);
     this.inspectors.delete(client);
+    const report = this.threadReports.get(client);
+    if (report) this.retire(report.sb.name);
   }
   fail(msg: string): never { throw new this.S.SchemeError('error', msg, []); }
   visible(client: Client | null): Session[] {
@@ -888,11 +904,109 @@ export class Debugger {
   }
 
   /* ---------- introspection ---------- */
-  threadsText(): string {
-    const ts = [...this.server.threads.threads.values()];
-    const out = [`${ts.length} thread${ts.length === 1 ? '' : 's'} (use the owning *Backtrace* to abort a suspended thread)`, '', `  ${pad('id', 5)}${pad('state', 11)}${pad('kind', 11)}${pad('client', 10)}${pad('runnable', 10)}${pad('held', 6)}name / waiting for`];
-    for (const t of ts) out.push(`  ${pad(t.id, 5)}${pad(t.state, 11)}${pad(t.kind, 11)}${pad(t.client ? t.client.kind + ':' + t.client.cid!.slice(0, 4) : '-', 10)}${pad(Math.round(t.runnableMs) + ' ms', 10)}${pad(t.held.size, 6)}${t.name}${t.waiting ? ' (waiting for ' + t.waiting + ')' : ''}`);
-    return out.join('\n') + '\n';
+  private threadLayout(total: number, start: number, rows: (string | number | boolean)[][]): SchemeValue {
+    try { return threadLayout(this.L.get('threads-layout-source'), total, start, rows); }
+    catch { throw new ProtoError('bad_request', 'Thread layout unavailable'); }
+  }
+  async showThreads(client: Client, start = 0, frame?: CallCtx['editorFrame'], first?: Thread, previous = false): Promise<SBuf> {
+    if (client.closed || frame?.closed) throw noThreadReceipt();
+    const { buffers: B, threads: { threads } } = this.server;
+    const total = threads.size, records: ThreadRow[] = [], facts: (string | number | boolean)[][] = [];
+    start = Math.min(start, Math.max(0, Math.ceil(total / THREAD_PAGE) - 1) * THREAD_PAGE);
+    for (let t = first ?? threads.values().next().value; t && records.length < THREAD_PAGE; t = threads.get(previous ? t.older : t.newer)) {
+      const thread = t, b = thread.client === client && thread.ts.data?.current, buffer = b && B.ofEd(b);
+      records.push({ id: thread.id, buffer: buffer ? new WeakRef(buffer) : undefined, suspended: thread.state === 'suspended',
+        stop: thread.client === client ? this.sessions.get(thread.id)?.view?.receipt : undefined });
+      facts.push([thread.id, thread.state, thread.kind,
+        thread.client ? `${thread.client.kind}:${thread.client.cid?.slice(0, 4) ?? ''}` : '-',
+        Math.round(thread.runnableMs), thread.held.size, threadField(thread.name, 240),
+        thread.waiting ? threadField(thread.waiting, 160) : false]);
+    }
+    if (previous) { records.reverse(); facts.reverse(); }
+    const policy = this.threadLayout(total, start, facts.map(row => row.slice()));
+    const [header, order] = Array.isArray(policy) ? policy : [];
+    const safeText = (s: SchemeValue, limit: number): s is string =>
+      typeof s === 'string' && s.length <= limit && threadField(s, limit) === s;
+    if (policy?.length !== 2 || !Array.isArray(header) || header.length !== 3 ||
+        !header.every(line => safeText(line, 240)) || !Array.isArray(order) || order.length !== records.length)
+      this.fail('Invalid thread report layout');
+    let text = `${header[0].trimStart()}\n${header[1].trimStart()}\n\n${header[2].trimStart()}\n`;
+    const point = records.length ? text.length : 0, rows = new Map<number, ThreadRow>(), seen = new Set<number>();
+    for (const decoration of order) {
+      const n = Array.isArray(decoration) ? decoration[0] : undefined;
+      if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n >= records.length || seen.has(n) || decoration.length !== 6)
+        this.fail('Invalid thread report row order');
+      seen.add(n);
+      const fact = facts[n], [id, , , , , , name, waiting] = fact;
+      let columns = '';
+      for (let col = 1; col <= 5; col++) {
+        const field = decoration[col], want = col === 4 ? `${fact[col]} ms` : String(fact[col]);
+        if (!safeText(field, 64) || field.trim() !== want) this.fail('Invalid thread report row decoration');
+        columns += field + (col === 5 ? '' : ' ');
+      }
+      const identity = `${id}: ${name}${waiting ? ` (waiting for ${waiting})` : ''}`.replaceAll('│', '¦');
+      rows.set(text.length, records[n]);
+      text += `  ${pad(identity, 32)} │ ${columns}\n`;
+    }
+    let sb = this.threadReports.get(client)?.sb;
+    if (!sb) {
+      const name = `*Threads ${this.nextThreadReportId++}*`;
+      this.viewOwners.set(viewId(name), client);
+      sb = createView(this.server, name, 'threads-mode');
+    }
+    const report: ThreadReport = { sb };
+    this.threadReports.set(client, report);
+    const replace = B.replaceText(sb, text, SERVER_BY, { plain: true }), { ver } = sb, edVer = sb.ed.ver;
+    await replace;
+    if (client.closed || frame?.closed || this.threadReports.get(client) !== report ||
+        B.byId.get(sb.id) !== sb || sb.ver !== ver || sb.ed.ver !== edVer) throw noThreadReceipt();
+    sb.savedText = text; sb.savedHash = null;
+    const receipt = { rid: sb.id, stop: randomId(16) };
+    report.display = { receipt, ver, edVer, start, ids: records.map(r => r.id), rows };
+    displayView(sb, client, point, { ...receipt, kind: 'threads' });
+    return sb;
+  }
+  async runThreadAction(client: Client, cmd: typeof threadActions[number], ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
+    if (!buf) throw noThreadReceipt();
+    this.checkViewAccess(client, buf);
+    const report = this.threadReports.get(client), shown = report?.display;
+    if (!report || !shown) throw noThreadReceipt();
+    const { sb } = report, { receipt } = shown, { debugStop, editorFrame } = ctx;
+    if (client.closed || editorFrame?.closed || sb.id !== buf || debugStop?.rid !== receipt.rid || debugStop.stop !== receipt.stop ||
+        ctx.ver !== shown.ver || this.server.buffers.byId.get(buf) !== sb || sb.ver !== shown.ver || sb.ed.ver !== shown.edVer)
+      throw noThreadReceipt();
+    if (cmd === 'threads-next-page' || cmd === 'threads-previous-page') {
+      const next = cmd === 'threads-next-page';
+      const live = this.server.threads.threads, ids = next ? shown.ids.toReversed() : shown.ids;
+      const anchor = ids.find(id => live.has(id));
+      if (anchor === undefined) this.fail('Thread page expired; refresh with list-threads');
+      const edge = live.get(live.get(anchor)![next ? 'newer' : 'older']);
+      if (!edge) return { value: false, msg: 'No more threads in that direction' };
+      await this.showThreads(client, Math.max(0, shown.start + (next ? THREAD_PAGE : -THREAD_PAGE)), editorFrame, edge, !next);
+      return { value: true };
+    }
+    const rope = sb.ed.rope, pos = typeof ctx.point === 'number' && Number.isSafeInteger(ctx.point) ? ctx.point - 1 : -1;
+    const row = pos >= 0 && pos < rope.length ? shown.rows.get(rope.lineStart(rope.lineOf(pos))) : undefined;
+    if (!row) this.fail('Point is not on a thread row');
+    const { suspended, stop } = row, thread = this.server.threads.threads.get(row.id);
+    if (!thread?.alive) throw noThreadReceipt();
+    if (thread.client !== client) this.fail('This thread is not owned by the calling client');
+    const s = this.sessions.get(row.id), view = s?.view;
+    if ((cmd === 'threads-debug' || suspended || thread.state === 'suspended') &&
+        (!stop || !s || !view || !this.matchesView(client, s, view, stop))) throw noThreadReceipt();
+    if (cmd === 'threads-visit') {
+      const buffer = row.buffer?.deref();
+      if (!buffer || thread.ts.data?.current !== buffer.ed || this.server.buffers.ofEd(buffer.ed) !== buffer)
+        this.fail('This thread has no current shared buffer to visit');
+      this.checkViewAccess(client, buffer.id);
+      displayView(buffer, client);
+      return { value: true };
+    }
+    if (cmd === 'threads-debug') {
+      this.displaySession(s!, view!.sb, view!.rows.keys().next().value ?? 0, view!.start, view!.rows);
+      return { value: true };
+    }
+    return { value: thread.interrupt(thread.evaluation ? new this.S.Interrupt() : new this.S.SchemeError('quit', 'Quit', [])) };
   }
   clientsText(): string {
     const cs = [...this.server.clients];
@@ -902,24 +1016,22 @@ export class Debugger {
   }
   clientInfo(c: Client): ClientInfo { return { cid: c.cid, kind: c.kind, device: c.device, session: c.session, buffers: [...c.buffers].map(sb => sb.id) }; }
   apropos(pattern: string): AproposItem[] {
-    const { S, L, Ed } = this;
+    const { S } = this;
     let re: RegExp; try { re = new RegExp(pattern, 'i'); } catch (e) { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
-    const first = (d: unknown) => (d ? String(d).split('\n')[0] : '');
+    const first = (d: unknown) => typeof d === 'string' ? d.split('\n', 1)[0] : '';
     const out: AproposItem[] = [];
     for (const [nm, box] of S.globals) {
       if (!re.test(nm)) continue;
-      const v = box.value;
-      if (typeof v === 'function') out.push({ name: nm, kind: v.interactive !== undefined ? 'command' : 'function', where: v.where || 'both', doc: first(v.doc) });
-      else if (v !== undefined) out.push({ name: nm, kind: 'variable', where: 'both', doc: first(S.gdoc.get(nm)) });
+      const slot = types.isProxy(box) ? undefined : Object.getOwnPropertyDescriptor(box, 'value'), v = slot?.value;
+      if (typeof v === 'function') {
+        const prop = (k: string): unknown => types.isProxy(v) ? undefined : Object.getOwnPropertyDescriptor(v, k)?.value;
+        const where = prop('where');
+        out.push({ name: nm, kind: prop('interactive') === undefined ? 'function' : 'command', where: typeof where === 'string' && where || 'both', doc: first(prop('doc')) });
+      } else if (slot && (!('value' in slot) || v !== undefined)) out.push({ name: nm, kind: 'variable', where: 'both', doc: first(S.gdoc.get(nm)) });
     }
     for (const nm of S.macros.keys()) if (re.test(nm)) out.push({ name: nm, kind: 'macro', where: 'both', doc: first(S.gdoc.get(nm)) });
     out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     return out;
-  }
-  aproposText(pattern: string, items: AproposItem[]): string {
-    const out = [`${items.length} match${items.length === 1 ? '' : 'es'} for ${JSON.stringify(pattern)}`, ''];
-    for (const it of items) out.push(`${pad(it.name, 34)} ${pad(it.kind, 9)}${pad(it.where, 7)} ${it.doc}`);
-    return out.join('\n') + '\n';
   }
   /* Where NAME is defined: {file, line, kind} for a Scheme procedure (its lambda's location), a JS primitive
      (the registry's line in src or server) or a macro; null when unknown. */
@@ -1032,6 +1144,7 @@ export async function install(server: Server): Promise<void> {
   const sched = server.threads;
   if (!sched) throw new Error('debug.mts needs threads.mts installed first');
   L.defvar('debug-on-error', true, 'Non-nil means a condition no handler takes suspends its thread in the debugger (R4.35). Commands run for frames only; cli calls and background threads report instead.');
+  L.defvar('threads-layout-source', false, 'Thread report layout as Scheme procedure source, or #f for the shipped layout. Evaluated without editor or thread primitives.');
 
   /* The evaluator asks here when a condition reaches the top without a handler (scheme.ts debugG). */
   S.hooks.debugG = function* (cond: SchemeValue, continuable: boolean): SchemeGen {
@@ -1105,11 +1218,25 @@ export async function install(server: Server): Promise<void> {
       const sb = yield blockOn(showSpecial(server, name, S.str(text, '%show-special'), frameClient()));
       return sb.id;
     });
-  D('%threads-text', '', 'The *Threads* listing.', () => dbg.threadsText());
+  D('%show-threads', '', 'Display the calling client’s thread report.', () => { throw new S.SchemeError('cannot-block', '%show-threads: cannot wait here', []); },
+    function* () {
+      const client = caller();
+      if (!client || cur()?.name === LAYOUT_THREAD) return dbg.fail('No client to display the thread report');
+      const sb = yield blockOn(dbg.showThreads(client, 0, cur()?.frame));
+      return sb.id;
+    });
   D('%clients-text', '', 'The *Clients* listing.', () => dbg.clientsText());
   D('list-clients-internal', '', 'The connected clients.', () => S.listOf([...server.clients]));
-  D('apropos-internal', 'pattern', 'Names matching PATTERN (a regexp) as (name kind where doc).', ([p]) => S.listOf(dbg.apropos(S.str(p, 'apropos')).map(it => S.listOf([S.intern(it.name), S.intern(it.kind), S.intern(it.where), it.doc]))));
-  D('%apropos-text', 'pattern', 'The *Apropos* listing for PATTERN.', ([p]) => { const pat = S.str(p, 'apropos'); return dbg.aproposText(pat, dbg.apropos(pat)); });
+  const aproposPattern = (p: SchemeValue): string => {
+    if (typeof p !== 'string') throw new S.SchemeError('wrong-type-argument', 'apropos: expected a string');
+    return p;
+  };
+  D('apropos-internal', 'pattern', 'Names matching PATTERN (a regexp) as (name kind where doc).', ([p]) => S.listOf(dbg.apropos(aproposPattern(p)).map(it => S.listOf([S.intern(it.name), S.intern(it.kind), S.intern(it.where), it.doc]))));
+  D('%apropos-text', 'pattern', 'The *Apropos* listing for PATTERN.', ([p]) => {
+    const pat = aproposPattern(p), items = dbg.apropos(pat);
+    function* rows() { for (const { name, kind, where, doc } of items) yield [name, kind, where, doc]; }
+    return dbg.pages.aproposText(pat, rows(), items.length);
+  });
   D('find-definition-location', 'name', 'Where NAME is defined: (file line kind column), or #f.', ([n]) => { const r = dbg.findDefinition(n instanceof S.Sym ? n.name : S.str(n, 'find-definition')); return r ? S.listOf([r.file || false, r.line === null ? false : r.line, S.intern(r.kind), r.col ?? 0]) : false; });
   D('%visit-definition', 'file line col', 'Visit a definition in the calling frame.', ([f, ln, col]) => {
     const c = frameClient(), file = S.str(f, '%visit-definition');
@@ -1132,6 +1259,11 @@ export async function install(server: Server): Promise<void> {
     server.defineCommand(cmd, (client, args, ctx, buf) => dbg.runInteractive(client, cmd, action, args, ctx, buf));
   for (const cmd of ['inspector-enter', 'inspector-pop', 'inspector-next-page', 'inspector-previous-page', 'inspector-run-explicit'])
     server.defineCommand(cmd, (client, _args, ctx, buf) => dbg.runInspector(client, cmd, ctx, buf));
+  server.defineCommand('list-threads', async (client, _args, ctx) => {
+    if (ctx.debugStop) throw noThreadReceipt();
+    return { value: (await dbg.showThreads(client, 0, ctx.editorFrame)).id };
+  });
+  for (const cmd of threadActions) server.defineCommand(cmd, (client, _args, ctx, buf) => dbg.runThreadAction(client, cmd, ctx, buf));
   server.defineCommand('debugger-state', client => {
     const sessions = dbg.visible(client);
     return { value: { current: sessions.at(-1)?.thread.id ?? null, sessions: sessions.map(s => ({

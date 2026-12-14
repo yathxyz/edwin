@@ -103,6 +103,7 @@ let nextId = 1;
 export class Thread {
   declare sched: Scheduler;
   declare id: number;
+  older = 0; newer = 0; // Live neighbours in thread-id order; page without rescanning a prefix.
   declare name: string;
   declare kind: ThreadKind;
   declare client: Client | null;
@@ -226,6 +227,7 @@ export class Scheduler {
   declare S: Scheme;
   declare Ed: Edwin;
   declare threads: Map<number, Thread>;
+  private newest = 0;
   declare queue: Thread[];
   declare current: Thread | null;
   declare scheduled: boolean;
@@ -263,6 +265,9 @@ export class Scheduler {
       if (r === ABORTED) throw new Aborted();
       return r;
     })();
+    const older = this.threads.get(this.newest);
+    if (older) { older.newer = t.id; t.older = older.id; }
+    this.newest = t.id;
     this.threads.set(t.id, t);
     this.ready(t);
     if (t.frame) {
@@ -350,6 +355,9 @@ export class Scheduler {
     /* A mutex a finished thread still holds is released, so a forgotten mutex-unlock! blocks nobody for good. */
     for (const m of t.owned) { m.owner = null; const w = m.waiters.shift(); if (w && w.wake) w.wake(true); }
     t.owned.clear();
+    const older = this.threads.get(t.older), newer = this.threads.get(t.newer);
+    if (older) older.newer = t.newer;
+    if (newer) newer.older = t.older; else this.newest = t.older;
     this.threads.delete(t.id);
     const settle = () => {
       if (error !== null) { t.error = error; t.rejectDone(error); if (t.kind === 'background' && !(error instanceof Aborted)) this.reportBackground(t, error); }
