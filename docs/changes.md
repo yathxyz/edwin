@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.14.0
+
 - The agent session list is now laid out by Scheme (`scm/agent-sessions.scm`):
   redefine its columns, groups, row layout or keys there. Each Edwin client
   has its own list, so showing all exited sessions (`e`, `TAB`) no longer
