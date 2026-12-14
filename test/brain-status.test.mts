@@ -128,6 +128,7 @@ test('a section whose read fails keeps its rows, which take no change, while ano
   reset(); await open();
   fail.add('agenda');
   Object.assign(T(2), { title: 'Beta renamed elsewhere', revision: 2 });
+  T(1).revision = 5;
   await refresh();
   await until(() => lineOn('Beta renamed elsewhere', 'Next tasks'), 'the next tasks read again');
   assert.match(lines().find(l => l.includes('Today’s agenda'))!, /agenda is away/);
@@ -138,6 +139,7 @@ test('a section whose read fails keeps its rows, which take no change, while ano
   on('Alpha agenda task', 'Next tasks');
   await saying(/Saved 1\/1 Brain item/, () => keys('x'));
   assert.deepEqual(writes.map(w => w.slice(0, 3)), [['task', 'set', '--state=done']]);
+  assert.ok(writes[0].includes('--base-revision=5'), `a task held in both changes from its row read just now, at the revision that read gave: ${writes[0]}`);
 });
 
 test('a read asked before a change does not install over it, and the change is not sent twice', async t => {
@@ -294,6 +296,27 @@ test('after a lost answer only a read of every section lets changes through, and
   Ed.markSaved(body); L.call('kill-buffer', [body]); E.current = dash();
   fail.clear();
   await refresh();
+  on('Gamma waiting task', 'Waiting');
+  await saying(/Saved 1\/1 Brain item/, () => keys('x'));
+  assert.equal(writes.length, 2);
+});
+
+test('a read under way when a change\'s answer is lost is dropped and does not let changes through', async t => {
+  reset(); await open();
+  const before = hold(t, 'tasks-open');
+  void keys('g');
+  await before.arrived.promise;
+  lost = true;
+  on('Beta next task', 'Next tasks');
+  await saying(/Brain may have made it/, () => keys('x'));
+  const after = hold(t, 'tasks-open');
+  before.release.resolve();
+  await after.arrived.promise;
+  on('Gamma waiting task', 'Waiting');
+  await saying(/g reads the dashboard again/, () => keys('x'));
+  assert.equal(writes.length, 1, 'the read begun before the loss let nothing through');
+  after.release.resolve();
+  await until(() => ready(), 'the read after the loss');
   on('Gamma waiting task', 'Waiting');
   await saying(/Saved 1\/1 Brain item/, () => keys('x'));
   assert.equal(writes.length, 2);
