@@ -21,13 +21,12 @@ globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
 /* Install these after shipped Scheme. Restore-time modules keep their previous
    initialization order and are ready before the first frame or user init. */
-const AFTER_SNAPSHOT = ['vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
+const AFTER_SNAPSHOT = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
   'file-tree', 'language-documents', 'scheme-dev', 'scheme-repl', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
   'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply',
   'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
-const LATE = ['multiple-cursors', 'inline-images', 'palette'];
 for (const f of FILES) {
-  if (globalThis.EdBootAttach || !LATE.includes(f) && !AFTER_SNAPSHOT.includes(f)) N.load(f);
+  if (globalThis.EdBootAttach || !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }
 const Ed = globalThis.Ed, L = globalThis.L;
 
@@ -44,7 +43,6 @@ if (!globalThis.EdBootAttach) {
   const installAiCommands = globalThis.EdAI.installStandaloneCommands as () => void;
   installAiCommands();
   Ed.boot({ deferUserInit: true, deferScratchMode: true });
-  for (const f of LATE) N.load(f);
   globalThis.EdFinishNativeBoot = () => {
     for (const f of AFTER_SNAPSHOT) N.load(f);
     globalThis.EdFinishNativeBoot = undefined;

@@ -30,11 +30,20 @@ const absent = (x: SchemeValue): x is false | undefined => x === undefined || x 
 function arr(x: SchemeValue) { return x === false || x === undefined ? [] : arr0(x); }
 function get(name: string) { const b = globals.get(name); return b ? b.value : undefined; }
 function set<T extends SchemeValue>(name: string, v: T) { gbox(name).value = v; return v; }
-/* A global whose value is computed: reads call GET, writes call SET (or fail). */
-function magic(name: string, getter: () => SchemeValue, setter?: ((v: SchemeValue) => void) | null, doc?: string) {
-  const b = gbox(name);
-  Object.defineProperty(b, 'value', { get: getter, set: setter || (() => { throw new SchemeError('setting-constant', `${name} cannot be set directly`); }), configurable: true });
+/* Apropos sees the last published or observed value, not the getter. A write invalidates it
+   unless the setter publishes the actual stored value via the returned function. */
+const unobserved = Symbol();
+function magic(name: string, getter: () => SchemeValue, setter?: ((v: SchemeValue) => void) | null, doc?: string, initial?: SchemeValue) {
+  const b = gbox(name), prior: SchemeValue = S.aproposBindingSlot(b)?.value;
+  let observed: SchemeValue | typeof unobserved = arguments.length > 4 ? initial : prior === undefined ? unobserved : prior;
+  S.defineBindingValue(b, {
+    get() { return observed = getter.call(this); },
+    set: setter ? function (this: SchemeBox, v: SchemeValue) { observed = unobserved; setter.call(this, v); }
+      : () => { throw new SchemeError('setting-constant', `${name} cannot be set directly`); },
+    configurable: true,
+  }, () => observed === unobserved ? undefined : { value: observed });
   if (doc) S.gdoc.set(name, doc);
+  return (value: SchemeValue) => { observed = value; };
 }
 function defvar(name: string, value: SchemeValue, doc?: string) { const b = gbox(name); if (b.value === undefined) b.value = value; if (doc) S.gdoc.set(name, doc); }
 

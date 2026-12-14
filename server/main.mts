@@ -289,7 +289,7 @@ export class Server {
       host.config = (name: string) => readConfig(scmDir, name);
       host.userConfig = (name: string) => readConfig(this.cfg.configDir, name);
       if (safe) { host.userConfig = () => null; this.log.warn('start', { event: 'safe_mode', reason: safe.reason }); }
-      this.Ed = loadEdwin(host, { mode: 'gen' });
+      this.Ed = loadEdwin(host, { mode: 'gen', primitiveSources: true });
       this.L = (globalThis as any).L; // any: the core sets globalThis.L
       this.Ed.boot({ host, deferUserInit: true });
       await this.Ed.whenIdle();

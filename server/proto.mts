@@ -183,7 +183,8 @@ export type ReviewSaveMsg = { t: 'review-save'; frame: number; rid: string; buf:
 export interface ReviewRevertMsg { t: 'review-revert'; frame: number; rid: string; buf: string; file: string; incarnation: string; base: number; coding?: EdFileCoding; permit?: string }
 export interface CallMsg { t: 'call'; rid: string; frame?: number; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
-export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | ReviewSaveMsg | ReviewRevertMsg | CallMsg | ImageQueryMsg;
+export interface ThreadsLeaveMsg { t: 'threads-leave'; buf: string; stop: string }
+export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | ReviewSaveMsg | ReviewRevertMsg | CallMsg | ImageQueryMsg | ThreadsLeaveMsg;
 
 /* Server → client. */
 export interface WelcomeMsg { t: 'welcome'; proto: number; writer: string; resume: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
@@ -204,7 +205,7 @@ export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number
 export interface DisplayMsg {
   t: 'display'; buf: string; how: string; point?: number; rid?: string;
   // Only an owner's display carries a stop receipt; step displays omit kind.
-  debugger?: 'condition' | 'saved' | 'step' | (DebugStopReceipt & { kind?: 'condition' | 'saved' | 'inspector' });
+  debugger?: 'condition' | 'saved' | 'step' | (DebugStopReceipt & { kind?: 'condition' | 'saved' | 'inspector' | 'threads' });
 }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }

@@ -192,6 +192,7 @@ export class Client {
         case 'open': return this.onOpen(msg);
         case 'close': {
           const buffers = this.server.buffers, id = str(msg, 'buf');
+          this.server.debugger?.leaveThreads(this, id);
           try { buffers.close(this, buffers.get(id)); }
           catch (e) { if (!(e instanceof ProtoError) || e.code !== 'no_buffer') throw e; }
           return;

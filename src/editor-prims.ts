@@ -76,7 +76,7 @@ L.set('inhibit-read-only', new L.S.Param(false, null, 'inhibit-read-only')); L.S
 
 /* ---------- commands, hooks and signals as seen from Scheme ---------- */
 D('set-interactive!', 'name spec', 'Make the procedure named NAME a command. SPEC is a spec string, "" for no arguments, or a thunk returning the spec or the argument list.', ([n, spec]) => {
-  const f = L.toFn(n); f.interactive = spec === '' || spec === false ? '' : spec; return n;
+  L.S.setInteractive(L.toFn(n), spec === '' || spec === false ? '' : spec); return n;
 });
 D('interactive-spec', 'command', 'The interactive spec of COMMAND, or #f.', ([c]) => { const f = L.fnOrNull(c); return f && f.interactive !== undefined ? f.interactive : false; });
 /* (define-command ... (:where 'server) ...) records where a command runs (R4.27); the default is the frame (R4.30). */
@@ -4023,6 +4023,7 @@ function rewrap(ent: PrimsAdvised) {
   const o = ent.orig, w: SchemeProcedure = args => adviceCall(ent, args);
   for (const k of ['procName', 'doc', 'params', 'interactive', 'arity', 'rest', 'props']) if ((o as PrimsProps)[k] !== undefined) (w as PrimsProps)[k] = (o as PrimsProps)[k];
   w.advised = ent;
+  L.S.trackAproposProcedure(w);
   ent.wrapper = w;
 }
 /* A procedure's properties by name. */
@@ -4035,11 +4036,11 @@ function adviceAdd(name: string, how: string, fn: SchemeValue, props: { name: st
     if (d && d.get) signal('error', `${name} cannot be advised`);
     if (typeof box.value !== 'function') signal('void-function', intern(name));
     ent = { name, orig: box.value as SchemeProcedure, list: [], wrapper: null, box };
-    Object.defineProperty(box, 'value', {
+    L.S.defineBindingValue(box, {
       get: () => ent!.wrapper,
       set: v => { if (typeof v === 'function' && !v.advised) { ent!.orig = v; rewrap(ent!); } else if (v === undefined) unadvise(ent!, v); else if (typeof v !== 'function') unadvise(ent!, v); },
       configurable: true, enumerable: true,
-    });
+    }, () => ({ value: ent!.wrapper }));
     advised.set(name, ent);
   }
   const pname = props && props.name;
@@ -4049,7 +4050,7 @@ function adviceAdd(name: string, how: string, fn: SchemeValue, props: { name: st
 }
 function unadvise(ent: PrimsAdvised, value: SchemeValue) {
   advised.delete(ent.name);
-  Object.defineProperty(ent.box, 'value', { value: value === undefined ? undefined : value, writable: true, configurable: true, enumerable: true });
+  L.S.defineBindingValue(ent.box, { value, writable: true, configurable: true, enumerable: true });
 }
 function adviceRemove(name: string, fn: SchemeValue) {
   const ent = advised.get(name); if (!ent) return;

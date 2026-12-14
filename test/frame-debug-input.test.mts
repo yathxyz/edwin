@@ -162,6 +162,55 @@ for (const mode of modes) {
     assert.deepEqual(aborts(sent), []);
   });
 
+  test(`thread keys bind the displayed page, action and original row (${mode})`, async t => {
+    const { Ed, L, frame, key, sent, receive, source } = await pausedFrame(t, mode);
+    const buf = 'name:*Threads 2*', text = 'Threads\n  7 waiting\n  9 paused\n', point = text.indexOf('  7');
+    const show = (stop: string) => receive({ t: 'display', buf, how: 'pop', point, debugger: { rid: buf, stop, kind: 'threads' } });
+    show('first');
+    const open = sent.find(m => m.t === 'open' && m.buf === buf);
+    assert.ok(open);
+    receive({ t: 'snap', buf, rid: open.rid, ver: 4, text, meta: { file: null, mode: 'threads-mode',
+      readOnly: true, locals: {}, anchors: [], incarnation: 'threads' } });
+    receive({ t: 'opened', buf, rid: open.rid, ver: 4, incarnation: 'threads' });
+    await Ed.whenIdle();
+    const view = frame.sel.buffer, actions = () => sent.filter(m => m.cmd?.startsWith('threads-'));
+    assert.equal(view.id, buf);
+    L.evalText(`(define-command (threads-visit) (interactive) (threads-interrupt))
+      (define-key threads-mode-map (kbd "C-x K") 'list-threads)`);
+    const bind = Ed.hooks.bindDebuggerCommand;
+    Ed.hooks.bindDebuggerCommand = (def: unknown, b: unknown, event: unknown) =>
+      def === L.intern('list-threads') ? () => Ed.hooks.serverCommand('list-threads', undefined, event) : bind?.(def, b, event);
+    key('C-x'); key('K'); await Ed.whenIdle();
+    const refresh = sent.find(m => m.cmd === 'list-threads');
+    assert.equal(refresh?.buf, buf);
+    assert.equal(refresh?.ctx.debugStop, undefined, 'refresh does not authorize an action on the old page');
+    const pre = Ed.hooks.preCommand;
+    Ed.hooks.preCommand = (def: unknown, b: unknown) => {
+      pre?.(def, b);
+      if (L.cmdName(def) === 'threads-visit') frame.sel.pt = view.pt = text.indexOf('  9');
+    };
+    key('Enter'); await Ed.whenIdle();
+    assert.deepEqual(actions().map(m => [m.cmd, m.buf, m.ctx.point, m.ctx.ver, m.ctx.debugStop.stop]),
+      [['threads-visit', buf, point + 1, 4, 'first']]);
+    const before = Ed.hooks.beforeKey;
+    Ed.hooks.beforeKey = async (k: string) => { if (k === 'i') show('second'); await before?.(k); };
+    key('i'); await Ed.whenIdle();
+    Ed.hooks.beforeKey = before;
+    Ed.deferCommand(() => Ed.runCommand(L.intern('threads-interrupt')));
+    await Ed.whenIdle();
+    assert.equal(actions().length, 1, 'neither stale input nor Scheme dispatch can interrupt a thread');
+    key('i'); await Ed.whenIdle();
+    assert.deepEqual(actions().slice(1).map(m => [m.cmd, m.ctx.debugStop.stop]), [['threads-interrupt', 'second']]);
+    Ed.setWindowBuffer(source);
+    Ed.setWindowBuffer(view);
+    key('i'); await Ed.whenIdle();
+    assert.ok(sent.some(m => m.t === 'threads-leave' && m.buf === buf && m.stop === 'second'));
+    assert.equal(actions().length, 2, 'switching back does not restore the authorization');
+    show('third'); await Ed.whenIdle();
+    key('i'); await Ed.whenIdle();
+    assert.deepEqual(actions().slice(2).map(m => [m.cmd, m.ctx.debugStop.stop]), [['threads-interrupt', 'third']]);
+  });
+
   test(`served inspector actions hold the displayed row and receipt, without aborting on close (${mode})`, async t => {
     const { Ed, L, frame, key, sent, receive } = await pausedFrame(t, mode);
     const buf = 'name:*Inspector 7*', text = 'Inspector\nx: run user code\nx: forged help\n  0: first\n  1: second\n';

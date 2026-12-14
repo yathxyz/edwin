@@ -44,7 +44,7 @@ interface NodeHost {
   makeWorker(data: NodeHostWorkerData): PoolThread;
 }
 /* The globals loadEdwin sets and reads (the core's, untyped here). */
-type NodeHostGlobals = typeof globalThis & { Ed?: unknown; EdHost?: NodeHost; SCHEME_MODE?: 'direct' | 'gen' };
+type NodeHostGlobals = typeof globalThis & { Ed?: unknown; EdHost?: NodeHost; SCHEME_MODE?: 'direct' | 'gen'; SCHEME_PRIMITIVE_SOURCES?: boolean };
 
 function memoryStorage(map = new Map<string, string>()): NodeHostStorage {
   return {
@@ -164,10 +164,11 @@ function createHost(opts: NodeHostOpts = {}): NodeHost {
 /* Run the core files in this process with HOST, and give back Ed. Ed.boot({host}) starts it. MODE is the
    evaluator's mode (R4.38): 'gen' for edwind and tests of interactive frames; the default
    headless editor uses the synchronous 'direct' compiler, as do the pool's Scheme workers. */
-function loadEdwin(host = createHost(), { mode = 'direct' }: { mode?: 'direct' | 'gen' } = {}) {
+function loadEdwin(host = createHost(), { mode = 'direct', primitiveSources = false }: { mode?: 'direct' | 'gen'; primitiveSources?: boolean } = {}) {
   if ((globalThis as NodeHostGlobals).Ed) throw new Error('Edwin is already loaded in this process');
   (globalThis as NodeHostGlobals).EdHost = host;
   (globalThis as NodeHostGlobals).SCHEME_MODE = mode;
+  (globalThis as NodeHostGlobals).SCHEME_PRIMITIVE_SOURCES = primitiveSources;
   for (const f of FILES) { const c = coreSource(f); vm.runInThisContext(c.text, { filename: c.filename }); }
   return (globalThis as NodeHostGlobals).Ed;
 }

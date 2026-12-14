@@ -30,7 +30,7 @@ screen-row and checked frame layout interfaces.
 | 20 — History and jobs | `undo-tree-visualize`, `buffer-history` and `list-jobs`: report pages, selection, commands and keys. Reading metadata does not check out a version, cancel a job or fetch its output. | Undo/journal indexes, version text, diffs and revision-checked checkout; job registry, transport and output bounds. The host binds displayed rows to their actual source before an explicit action. |
 | 21 — AI and agents | Model configuration, prompt/tool helpers and Scheme-side UI bindings. | AI chats, sessions/transcripts, prompt drafts and delivery (`ai.ts`, `agent-*.ts`). Need an owner-scoped cancellable event stream with authorization and draft state. |
 | 22 — Markdown and Babel | Outline, list/task/link edits and table alignment; Babel commands and tangle-preview entry points. | Bounded syntax/table facts, link resolution, fence and excerpt mapping, execution and export (`markdown.ts`, `babel-core.ts`, `excerpt-list.ts`). Keep file/process permissions, live source identities and edit checks in the host. |
-| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses submission spans and result placement. Backtrace and local layouts, debugger questions, paged frame keys, inspector help, part ordering and keys, standalone worker status and help-at-point presentation. | Reader/source offsets, evaluation and interruption, output bounds, transcript/history storage, source annotations, inspector cursors and checked debugger operations. The host resolves a displayed row, not a row number supplied by the layout. Edwind's thread report and the two apropos reports still have TypeScript presentation. |
+| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation, draft restoration and result placement. Backtrace, locals, inspector, thread and apropos reports; row navigation, help and debugger prompts. | Evaluation, scheduling and interruption, output bounds, transcript/history storage, source coordinates and annotations, symbol search, safe value previews and inspector cursors. The host prints actionable identities, binds input to the displayed row and rechecks ownership, revision and stop before acting. These are authority checks, not presentation. |
 | 24 — Start and device views | Scheme appearance and key help used by those views. | Start screen, browser device/recovery, images and widgets. Need view snapshots with permission-scoped actions; browser gestures, loading and rasterization stay host-side. |
 | Pickers | Buffer/file/recent/project/command pickers; command palette, bookmarks, line and imenu. | Matching/ranking, minibuffer UI, preview rendering and file/process access. Candidate and choice policy is already in Scheme. |
 | Motion and selection | Character and field/line edges, vertical and wrapped-row motion, Evil words/paragraphs/text objects and finds, Snipe, Avy, `H`/`M`/`L` and Visual `o`/`O`. No standalone sentence commands. | Graphemes, field/fold/row queries, viewport and caret-goal state, and the input/overlay ownership of pending keys and labels. |
@@ -65,11 +65,26 @@ Scheme value. Keeping it, or calling `(inspect (inspector-object))` to start
 a separate inspection, does not keep the original debugger stop alive.
 Another client's REPL cannot retrieve it, and layout code does not receive it.
 
-Two presentation moves remain. Edwind's thread report still prints its existing
-shared summary; it does not grant interrupt or visit by row. Moving it needs
-per-client checked thread rows, without turning visibility into control.
-Apropos still formats matches in TypeScript in both hosts. Its command and the
-image tool that consumes its text need a bounded search-page interface.
+Edwind's thread report still lists all live threads, including other clients'
+threads, in 32-row pages (`[` and `]`). A name, wait reason and the four-character
+client prefix are display data. `RET` visits the captured shared buffer, `d`
+opens the captured stop, and `i` interrupts; none acts on another client's or
+an ownerless thread. Each connection gets a private report. A key carries its
+original row and page receipt. Leaving or redrawing the report retires the
+receipt; replacing a stop invalidates actions on that stop.
+The host prints the thread ID and name together and maps that same record to
+the row. The Scheme layout can pad and reorder records, not relabel them.
+`threads-layout-source`, when set, is the source of a Scheme procedure taking
+`(total start rows)`. It runs in a fresh bare evaluator with the shipped
+`%threads-layout` and no editor, scheduler, file reader or shared variables.
+
+Apropos retains each host's regexp search, ordering and symbol visibility.
+The Scheme formatter receives copies of at most 32 rows at a time: text,
+not bindings or procedures. Previews are single-line, at most 256 UTF-16
+units per field. For the text report edwind counts every match, retains the
+first 8,192 in display order, and reads documentation only for those rows.
+Truncation is visible; the structured search still returns its full results.
+Collecting metadata does not invoke getters, printers or user conversions.
 
 Page limits bound the host data handed to the layout, not arbitrary Scheme
 running in the shared image. A layout uses the ordinary evaluator primitives:

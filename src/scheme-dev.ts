@@ -723,6 +723,8 @@ D('room-internal', '', 'Buffer count and text size in this frame.', () => S.list
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */
 const dev: EdSchemeDevelopment = {
   renderInspector,
+  aproposLimit: 8192,
+  aproposText,
   duringDebugLayout, withDebugPage, debugLines, debugLocal, renderDebugFrames,
   evaluate(req) {
     if (!dev.remoteEvaluate) return localEvaluate(req);
@@ -917,20 +919,48 @@ D('find-definition-location', 'NAME', 'Return (file line kind column) for NAME.'
 D('%visit-definition', 'FILE LINE [COL]', 'Visit a definition in the frame.', ([file, line, col]: SchemeValue[]) =>
   visitDefinition({ file: S.str(file), line: S.int(line), col: col === undefined ? 0 : S.int(col) }).then(ok => { if (!ok) Ed.message(`Definition: ${file}:${line}`); return ok; }));
 D('%show-special', 'NAME TEXT', 'Display a read-only buffer with TEXT.', ([name, text]: SchemeValue[]) => special(S.str(name), 'special-mode', S.str(text)));
-D('%apropos-text', 'PATTERN', 'List names and documentation matching PATTERN.', ([pat]: SchemeValue[]) => {
-  let re: RegExp;
-  try { re = new RegExp(S.str(pat), 'i'); } catch (e) { return signal('user-error', (e as Error).message); }
-  const rows = [`Apropos: ${pat}`, ''];
-  const names = new Set([...S.globals.keys(), ...S.macros.keys()]);
-  for (const name of [...names].sort()) {
-    if (!re.test(name)) continue;
-    const f = L.get(name), macro = S.macros.has(name);
-    if (f === undefined && !macro) continue;
-    const kind = macro ? 'macro' : isProcedure(f) ? f.interactive === undefined ? 'function' : 'command' : 'variable';
-    const doc = (isProcedure(f) ? f.doc : S.gdoc.get(name))?.split('\n')[0];
-    rows.push(`${name}  ${kind}${doc ? '  ' + doc : ''}`);
+// Install the pure formatter at boot, not by looking up mutable procedures while rendering.
+let aproposLayout: SchemeProcedure | undefined;
+D('%install-apropos-layout', 'RENDER', 'Install the shipped apropos formatter at startup.', ([render]: SchemeValue[]) => {
+  if (!aproposLayout && isProcedure(render)) aproposLayout = render;
+  return S.UNSPEC;
+});
+function aproposText(pattern: string, rows: Iterable<string[]>, count?: number): string {
+  if (!aproposLayout) return signal('user-error', 'Apropos layout was not loaded');
+  const render = aproposLayout, chunks: string[] = [];
+  const field = (s: string) => singleDebugLine(s.slice(0, 256));
+  const emit = (title: string | false, page: string[][], more = false) => {
+    const text = S.callProc(render, [count ?? false, title, page, more]);
+    if (typeof text !== 'string' || text.length > 32768) return signal('user-error', 'Invalid apropos layout');
+    chunks.push(text);
+  };
+  emit(count === undefined ? field(pattern) : singleDebugLine(JSON.stringify(pattern.slice(0, 256))), []);
+  let page: string[][] = [], seen = 0;
+  for (const row of rows) {
+    if (seen++ === dev.aproposLimit) { emit(false, page, true); return chunks.join(''); }
+    page.push(row.map(field));
+    if (page.length === DEBUG_FRAME_PAGE) { emit(false, page); page = []; }
   }
-  return rows.join('\n') + '\n';
+  const truncated = count !== undefined && count > seen;
+  if (page.length || truncated) emit(false, page, truncated);
+  return chunks.join('');
+}
+D('%apropos-text', 'PATTERN', 'List names and documentation matching PATTERN.', ([pat]: SchemeValue[]) => {
+  if (typeof pat !== 'string') throw new S.SchemeError('wrong-type-argument', 'apropos: expected a string');
+  let re: RegExp;
+  try { re = new RegExp(pat, 'i'); } catch (e) { return signal('user-error', (e as Error).message); }
+  function* rows() {
+    for (const name of [...new Set([...S.globals.keys(), ...S.macros.keys()])].sort()) {
+      if (!re.test(name)) continue;
+      const slot = S.aproposBindingSlot(S.globals.get(name)), f: SchemeValue = slot?.value;
+      const macro = S.macros.has(name), proc = isProcedure(f);
+      if (!macro && (!slot || ('value' in slot && f === undefined))) continue;
+      const kind = macro ? 'macro' : proc ? S.aproposProcField(f, 'interactive') === undefined ? 'function' : 'command' : 'variable';
+      const doc = proc ? S.aproposProcField(f, 'doc') : S.gdoc.get(name);
+      yield [name, kind, '', typeof doc === 'string' ? doc.slice(0, 256).split('\n', 1)[0] : ''];
+    }
+  }
+  return aproposText(pat, rows());
 });
 
 const symChar = /[^\s()[\]{}";'`,]/;

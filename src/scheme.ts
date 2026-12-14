@@ -18,6 +18,7 @@ function schemeModule(g: typeof globalThis) {
 const SHADOW = g.SCHEME_SHADOW_STACK !== false;
 /* Generator mode (R4.38): set at load with g.SCHEME_MODE = 'gen', or later with Scheme.setMode. */
 let GEN = g.SCHEME_MODE === 'gen';
+const primitiveSources = g.SCHEME_PRIMITIVE_SOURCES === true;
 /* Types (erased). A runtime frame is an array whose slot 0 is the parent frame; a compiled node maps a frame
    to the value (in tail position, possibly a TailCall). In generator mode a node is direct (flagged d) or a
    generator function of the frame. */
@@ -92,12 +93,32 @@ class Record { constructor(type: SchemeRecordType, fields: SchemeValue[]) { this
 interface RecordType extends SchemeRecordType {}
 class RecordType { constructor(name: string, fieldNames: string[]) { this.name = name; this.fieldNames = fieldNames; this.printer = null; } }
 interface Box extends SchemeBox {}
-class Box { constructor(name: string, value: SchemeValue) { this.name = name; this.value = value; } }
+class Box {
+  #box() {}
+  static has(x: unknown): x is Box { return typeof x === 'object' && x !== null && #box in x; }
+  constructor(name: string, value: SchemeValue) { this.name = name; this.value = value; }
+}
 /* LOC: where the tail call is (by default the call site in progress), for the shadow stack. */
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
 // Only inspect known allocations. Even getOwnPropertyDescriptor can run a trap on a foreign Proxy.
 const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string>();
+const aproposProcedures = new WeakSet<Function>();
+const trackAproposProcedure = (proc: SchemeProcedure) => { aproposProcedures.add(proc); };
+// For foreign or undocumented procedures keep only fields explicitly attached by Edwin.
+const aproposCommands = new WeakMap<Function, boolean>(), aproposDocs = new WeakMap<Function, string>();
+function aproposProcField(f: Function, key: string): unknown {
+  if (aproposProcedures.has(f)) return Object.getOwnPropertyDescriptor(f, key)?.value;
+  return key === 'doc' ? aproposDocs.get(f) : aproposCommands.get(f) || undefined;
+}
+function setInteractive(f: SchemeProcedure, spec: SchemeValue) {
+  f.interactive = spec;
+  if (!aproposProcedures.has(f)) aproposCommands.set(f, spec !== undefined);
+}
+function documentProcedure(f: SchemeProcedure, doc: string) {
+  f.doc = doc;
+  if (!aproposProcedures.has(f)) aproposDocs.set(f, doc);
+}
 function allocatedVector(xs: SchemeValue[]) { debugVectors.add(xs); return xs; }
 function debugVector(x: unknown): x is SchemeValue[] { return debugVectors.has(x as SchemeValue[]); }
 const opaque = Object.freeze(Object.create(null));
@@ -965,6 +986,20 @@ function structural(v: SchemeValue): v is Pair | SchemeValue[] | Record { return
 /* ---------- global environment ---------- */
 const globals = new Map<string, Box>();           // name -> Box
 const macros = new Map<string, SchMacro>();            // name -> { kind: 'rules'|'proc', ... }
+// Host accessors can expose a read of their backing state, separate from their runtime getter.
+const bindingReaders = new WeakMap<SchemeBox, { get: PropertyDescriptor['get']; peek: () => SchemeBindingSnapshot | undefined }>();
+function defineBindingValue(box: SchemeBox, desc: PropertyDescriptor, peek?: () => SchemeBindingSnapshot | undefined) {
+  Object.defineProperty(box, 'value', desc);
+  if (peek) bindingReaders.set(box, { get: desc.get, peek });
+  else bindingReaders.delete(box);
+}
+function aproposBindingSlot(box: SchemeBox | undefined): PropertyDescriptor | undefined {
+  if (!Box.has(box)) return;
+  const slot = Object.getOwnPropertyDescriptor(box, 'value');
+  if (!slot?.get) return slot;
+  const reader = bindingReaders.get(box);
+  return reader?.get === slot.get ? reader.peek() ?? slot : slot;
+}
 function gbox(name: string) { let b = globals.get(name); if (!b) { b = new Box(name, undefined); globals.set(name, b); } return b; }
 function gref(name: string) { const b = globals.get(name); if (!b || b.value === undefined) throw new SchemeError('unbound-variable', `Unbound variable: ${name}`); return b.value; }
 function gset(name: string, v: SchemeValue) { gbox(name).value = v; return v; }
@@ -1645,6 +1680,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
       f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc; f.gbody = run;
       if (name) debugNames.set(f, name);
+      if (doc) aproposProcedures.add(f);
       return f;
     };
   }
@@ -1695,6 +1731,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
     f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
     f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc;
     if (name) debugNames.set(f, name);
+    if (doc) aproposProcedures.add(f);
     return f;
   };
 }
@@ -1726,7 +1763,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
       let e = env as SchFrame; for (let d = 0; d < depth; d++) e = e[0] as SchFrame;
       if (symbol && typeof v === 'function') {
         const proc = bindName(v as SchemeProcedure, symbol.name);
-        if (doc) proc.doc = doc;
+        if (doc) documentProcedure(proc, doc);
       } else if (documentedName) gdoc.set(documentedName.name, doc);
       e[index] = v;
       return symbol ?? UNSPEC;
@@ -1740,7 +1777,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
       box.value = v;
       if (doc) {
         const stored = box.value; // A host accessor can transform the stored value.
-        if (typeof stored === 'function') (stored as SchemeProcedure).doc = doc;
+        if (typeof stored === 'function') documentProcedure(stored as SchemeProcedure, doc);
         else if (publicDoc) gdoc.set(name, doc);
       }
       return symbol;
@@ -3221,10 +3258,11 @@ interface SchV8ErrorConstructor extends ErrorConstructor { captureStackTrace(o: 
 function def<F extends SchemeProcedure>(name: string, fn: F, opts?: SchDefOpts): F {
   fn.procName = name;
   debugNames.set(fn, name);
+  aproposProcedures.add(fn);
   if (opts) { if (opts.doc) fn.doc = opts.doc; if (opts.args) fn.params = opts.args; if (opts.interactive !== undefined) fn.interactive = opts.interactive; }
   /* The server image records each primitive's definer (file:line) for the registry (R4.48); frames skip the
      stack capture. The caller of def (D, CMD, pred, a loop) is the first frame after def itself. */
-  if (GEN && fn.defAt === undefined) { try { const o: { stack?: string } = {}; (Error as SchV8ErrorConstructor).captureStackTrace(o, def); fn.defAt = o.stack; } catch (e) { fn.defAt = null; } }
+  if (primitiveSources && fn.defAt === undefined) { try { const o: { stack?: string } = {}; (Error as SchV8ErrorConstructor).captureStackTrace(o, def); fn.defAt = o.stack; } catch (e) { fn.defAt = null; } }
   gdef(name, fn); return fn;
 }
 const D = <F extends SchemeProcedure>(name: string, args: string, doc: string, fn: F) => def(name, fn, { args, doc });
@@ -4426,6 +4464,7 @@ const Scheme = {
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
   debugText, debugProcName, debugParts, debugVector, debugLocals, debugRecordName, inspectorSlot, inspectorGetter,
+  aproposBindingSlot, defineBindingValue, aproposProcField, trackAproposProcedure, setInteractive,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)
