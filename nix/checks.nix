@@ -815,11 +815,11 @@ in
   # and opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
   # edwind. Held notes are edited with a notes token and a revision check; tests cover creation and stale saves.
   # Tasks use the read and task tokens; the agenda's views and keys; task capture, edit, clashes and refusals.
-  edit-brain = suite "brain" [ "brain.test.mts" "brain-nodes-cli.test.mts" "journal-write-replies.test.mts" ];
+  edit-brain = suite "brain" [ "brain.test.mts" "brain-nodes-cli.test.mts" "brain-status.test.mts" "journal-write-replies.test.mts" ];
   # The node picker's stale-reply cases and held-note saves on edwind and the CLI, in the other evaluator.
   edit-brain-gen = pkgs.runCommand "edit-brain-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts
+    node --test ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts ${edwin}/edwin/test/brain-status.test.mts
     touch $out
   '';
 
