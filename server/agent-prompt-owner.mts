@@ -240,13 +240,23 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
       }
     }
     await checkDestination(sid, epoch, intent.body);
-    const reply = await backend.request('POST', `sessions/${sid}/prompt`, intent.body, () => {
-      if (!existing) {
-        const intents = [...d.intents, intent];
+    let reply;
+    try {
+      reply = await backend.request('POST', `sessions/${sid}/prompt`, intent.body, () => {
+        if (!existing) {
+          const intents = [...d.intents, intent];
+          persist({ ...d, intents }); d.intents = intents;
+        } else privateFree(JSON.stringify(intent.body));
+      });
+    } catch (e) {
+      // A replaced incarnation refused this ID's only POST, so nothing can still act on it. Any other
+      // failure keeps the intent: a previous POST with the same ID could still be racing.
+      if (!existing && e?.stale) {
+        const intents = d.intents.filter(i => i !== intent);
         persist({ ...d, intents }); d.intents = intents;
-      } else privateFree(JSON.stringify(intent.body));
-    });
-    // No HTTP failure clears a capable intent: a previous POST with the same ID could still be racing.
+      }
+      throw e;
+    }
     acknowledgeIntent();
     return reply;
   }

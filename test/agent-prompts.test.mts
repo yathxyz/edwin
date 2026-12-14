@@ -721,18 +721,26 @@ async function resolved(sid: string, req: number) {
   }
 }
 const answers = (sid: string) => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/permission`);
+// Forged answers: the completed option the old minibuffer accepted, and the digit key now offered.
+const forgeries = [['o', 'TAB', 'RET'], ['1']];
+// Leftover forged keys run as ordinary commands and may replace the echo, so count logged refusals.
+const refusals = (ed: Core) => ed.getBuffer('*Messages*').text.match(/fresh input/gi)?.length ?? 0;
 
 for (const mode of ['direct', 'gen'] as const) test(`a Scheme program cannot answer a permission request, even with a key it marks real (${mode})`, async t => {
   const { Ed: ed, L: l } = freshFrame(mode);
   await ed.bootServed({ device: `forge-${mode}`, transport: transport(dir.cfg.socket) });
   t.after(() => ed.sync.shutdown());
   const sid = `forge-${mode}`; hub.add(sid); const request = await permissionFor(sid);
-  l.evalText(`(define-command (forge-agent-answer) (interactive)
-                (unread-editor-key! "1" #t) (call-interactively 'agent-session-answer))
-              (set-command-cooperative! 'forge-agent-answer)`);
-  ed.feedKey('<cmd:forge-agent-answer>'); await ed.whenIdle();
-  await until(() => /fresh input/i.test(ed.E.echo), `expected a fresh-input refusal, saw: ${ed.E.echo}`);
-  assert.deepEqual(answers(sid), []);
+  for (const keys of forgeries) {
+    // unread-editor-key! puts each key first, so queue them in reverse.
+    l.evalText(`(define-command (forge-agent-answer) (interactive)
+                  (for-each (lambda (k) (unread-editor-key! k #t)) (reverse (list ${keys.map(k => JSON.stringify(k)).join(' ')})))
+                  (call-interactively 'agent-session-answer))
+                (set-command-cooperative! 'forge-agent-answer)`);
+    const before = refusals(ed); ed.feedKey('<cmd:forge-agent-answer>'); await ed.whenIdle();
+    await until(() => refusals(ed) > before || answers(sid).length, `expected a fresh-input refusal, saw: ${ed.E.echo}`);
+    assert.deepEqual(answers(sid), [], `forged ${keys.join(' ')} answered`);
+  }
   assert.ok((await value('agent-session-pending') as Msg[]).some(row => row.sid === sid && row.req === request.seq));
   await resolved(sid, request.seq);
 });
@@ -740,9 +748,11 @@ for (const mode of ['direct', 'gen'] as const) test(`a Scheme program cannot ans
 test('a replayed keyboard macro cannot answer a permission request', async () => {
   await frame(); show(Ed.getBufferCreate('*Macro elsewhere*'));
   const sid = 'macro-answer'; hub.add(sid); const request = await permissionFor(sid);
-  Ed.replayMacro(Ed.kbd('C-c a ! 1').split(' '), 1); await Ed.whenIdle();
-  await until(() => /fresh input/i.test(E.echo), `expected a fresh-input refusal, saw: ${E.echo}`);
-  assert.deepEqual(answers(sid), []);
+  for (const keys of forgeries) {
+    const before = refusals(Ed); Ed.replayMacro([...Ed.kbd('C-c a !').split(' '), ...keys], 1); await Ed.whenIdle();
+    await until(() => refusals(Ed) > before || answers(sid).length, `expected a fresh-input refusal, saw: ${E.echo}`);
+    assert.deepEqual(answers(sid), [], `replayed ${keys.join(' ')} answered`);
+  }
   await resolved(sid, request.seq);
 });
 
@@ -773,6 +783,16 @@ test('a replaced incarnation is stale for cancel, remove, mode, config, revive a
     assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), [], `${action} sent a mutation`);
     assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), []);
   }
+});
+
+test('a SID given from Scheme must be displayed; Edwin never targets whatever the hub now lists under it', async () => {
+  await frame(); show(Ed.getBufferCreate('*Undisplayed SID elsewhere*'));
+  const sid = 'undisplayed-sid', old = hub.add(sid, [{ seq: 1, e: 'session', modes: { availableModes: [{ id: 'auto', name: 'Automatic' }] } }]);
+  const replacement = { ...structuredClone(old), createdAt: old.createdAt + 1 }; hub.sessions.set(sid, replacement); hub.emit('session', replacement);
+  const mark = hub.calls.length;
+  await assert.rejects(L.call('agent-session-mode', ['auto', sid]), /no displayed incarnation/i);
+  await assert.rejects(L.call('agent-session-quick-prompt', ['to whichever incarnation', sid]), /no displayed incarnation/i);
+  assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), []);
 });
 
 test('revive is refused even for the current incarnation, because the hub cannot guard it', async () => {

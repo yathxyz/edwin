@@ -910,14 +910,15 @@ for (const refusal of ['stale', 'unsupported'] as const) {
         assert.deepEqual(preview.targets, [{ sid, epoch }]); assert.deepEqual(preview.possiblySent, []);
         if (stale) {
           const resend = await c.call('agent-prompt-send', [draft]);
-          assert.match(resend.error?.report || '', /409 \(stale\)|session was replaced/i);
+          assert.match(resend.error?.report || '', /session was replaced/i);
           assert.deepEqual(statuses, [409], 'an unchanged draft must not POST again');
-          // Its intent cannot be resolved by a receipt from the replaced incarnation, so it stays.
           const replacement = { sid, epoch: (await c.call('agent-session-state', [sid])).value.epoch };
           assert.equal(replacement.epoch, epoch + 1);
-          assert.match((await c.call('agent-prompt-targets', [draft, [replacement]])).error?.report || '', /unresolved prompt delivery/i);
-          assert.deepEqual(statuses, [409]);
-          assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), []);
+          assert.deepEqual((await c.call('agent-prompt-targets', [draft, [replacement]])).value, [replacement]);
+          assert.deepEqual((await c.call('agent-prompt-send', [draft])).value.sent, [sid]);
+          assert.deepEqual(statuses, [409, 200]);
+          assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), [{ ...replacement, action: 'prompt' }]);
+          assert.deepEqual(hub.journals.get(sid)!.map(e => e.prompt), [preview.blocks]);
         }
       }
     }
