@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.1
+
 - `[` and `]` page through long Scheme backtraces. Their layout and prompt
   wording can be customized without giving the layout control of the stop.
 
