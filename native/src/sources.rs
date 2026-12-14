@@ -240,6 +240,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("notes-id.scm", include_str!("../../scm/notes-id.scm")),
     ("brain-nodes.scm", include_str!("../../scm/brain-nodes.scm")),
     ("brain-notes.scm", include_str!("../../scm/brain-notes.scm")),
+    ("brain-agenda.scm", include_str!("../../scm/brain-agenda.scm")),
     ("scheme-repl.scm", include_str!("../../scm/scheme-repl.scm")),
     ("scheme-source.scm", include_str!("../../scm/scheme-source.scm")),
     ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),
