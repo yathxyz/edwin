@@ -267,6 +267,8 @@ let readsFail = false;
 let onTaskPage: ((offset: number) => void) | undefined;
 /* The next task change: brain commits it and its answer is lost ('lost'), or brain refuses it as a conflict (409). */
 let taskWrite: 'lost' | 409 | undefined;
+/* While set, brain holds the next task change until it resolves. */
+let holdTaskWrite: Promise<void> | undefined;
 /* An agenda read answered as brain had it when asked, once this settles; ANSWERED then says so. */
 let heldAgenda: Promise<void> | undefined, answered = false;
 /* brain's feed of changes (GET /v1/changes), as edwind follows it. What it was asked is in `fed`, not in
@@ -311,6 +313,10 @@ const brain = http.createServer((req, res) => {
       const how = taskWrite; taskWrite = undefined;
       if (how === 409) { written.push({ method: 'PATCH', path: u.pathname, auth: req.headers.authorization, session: req.headers['x-brain-session'], body: JSON.parse(sent) }); return send(409, { error: 'revision conflict' }); }
       return tasksRoute(req.method, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), () => { res.socket?.destroy(); });
+    }
+    if (holdTaskWrite && req.method === 'PATCH' && u.pathname.startsWith('/v1/tasks/')) {
+      const h = holdTaskWrite; holdTaskWrite = undefined;
+      return void h.then(() => tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send));
     }
     if (heldAgenda && req.method === 'GET' && u.pathname === '/v1/agenda') {
       const h = heldAgenda; heldAgenda = undefined;
@@ -1949,7 +1955,7 @@ test('a held-note save whose answer is lost after Brain committed it is never se
   assert.equal(written.length, writes + 1); assert.equal(LOST.revision, 3); assert.equal(LOST.body, 'Sent. Before\n');
   assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 2);
   b.pt = b.text.length; Ed.insertText(b, 'Later.\n');
-  await saying('Brain had saved this note', () => keys('C-x C-s'));
+  await saying('Brain has the earlier save of this note, and the draft has changed since; the next save sends the rest', () => keys('C-x C-s'));
   assert.equal(written.length, writes + 1, 'the lost write is not sent again');
   assert.equal(b.brainNote.revision, 3); assert.equal(b.modified, true, 'edits after the lost write stay unsaved');
   await saying('Saved brain note: Lost answer', () => keys('C-x C-s'));
@@ -2712,6 +2718,124 @@ test('capture handoff preserves its draft on conflict: a lost change Brain does 
   await keys('q');
 });
 
+test('a lost task change Brain has, with the draft edited since, takes Brain\'s revision as its base and keeps the draft for the rest', async t => {
+  leaveNoDraft(t); await showTasks('a');
+  const b = await edit(1), n = written.length;
+  b.text = b.text.replace('Pay the invoice', 'Pay the invoice today');
+  taskWrite = 'lost';
+  await sayingLike(/checks whether Brain has it$/, () => keys('C-c C-c'));
+  b.text = b.text.replace('priority: A', 'priority: B');
+  await saying('Brain has the earlier save of this task, and the draft has changed since; the next save sends the rest', () => keys('C-c C-c'));
+  assert.equal(cur(), b, 'the draft is kept'); assert.ok(b.text.includes('priority: B')); assert.equal(written.length, n + 1);
+  await saying('task:1: saved', () => keys('C-c C-c'));
+  assert.equal(written.length, n + 2); assert.equal(lastWrite().body.base_revision, 4, 'against the revision Brain has');
+  assert.equal(taskN(1).props.priority, 'B'); assert.equal(taskN(1).title, 'Pay the invoice today');
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null);
+  await keys('q');
+});
+
+test('a lost task change Brain holds with its text trimmed otherwise, or a cleared field held as empty, is confirmed', async t => {
+  leaveNoDraft(t); await showTasks('a');
+  for (const [what, edited, held] of [
+    ['a body', (s: string) => s.replace(/\n---\n[^]*$/, '\n---\n\nNew body words.\n'), () => { taskN(1).body += '\n\n'; }],
+    ['a cleared due date', (s: string) => s.replace(/^due:.*\n/m, ''), () => { taskN(1).props.due = ''; }],
+  ] as const) {
+    const b = await edit(1), n = written.length;
+    b.text = edited(b.text);
+    taskWrite = 'lost';
+    await sayingLike(/checks whether Brain has it$/, () => keys('C-c C-c'));
+    held(); // as Brain keeps it, in the same revision
+    await saying('task:1: saved; Brain had the earlier save', () => keys('C-c C-c'));
+    assert.equal(written.length, n + 1, what); assert.equal(Ed.getBuffer(TASK_BUFFER), null, what);
+  }
+  await keys('q');
+});
+
+/* After a case: no task change held, and no task draft left for the next case. */
+function leaveNoDraft(t: TestContext) {
+  t.after(async () => {
+    holdTaskWrite = undefined;
+    const pending = Ed.getBuffer(TASK_BUFFER);
+    if (!pending?.capture) return;
+    const w = Ed.windowFor(pending);
+    if (w) Ed.selectWindow(w); else Ed.popToBuffer(pending, true);
+    await discardCapture();
+  });
+}
+/* A change saved from the draft of task 1, answered once the draft's window shows another buffer. */
+async function savedAway(t: TestContext) {
+  leaveNoDraft(t);
+  await showTasks('a');
+  const b = await edit(1), n = written.length, go = Promise.withResolvers<void>();
+  b.text = b.text.replace('Pay the invoice', 'Pay the invoice now');
+  holdTaskWrite = go.promise;
+  for (const k of Ed.kbd('C-c C-c').split(' ')) Ed.feedKey(k);
+  await until(() => b.saving, 'the save sent');
+  Ed.setWindowBuffer(Ed.getBuffer('host.md'));
+  go.resolve();
+  await until(() => !b.saving, 'the save answered'); await Ed.whenIdle();
+  assert.equal(written.length, n + 1); assert.equal(taskN(1).title, 'Pay the invoice now');
+  return b;
+}
+test('a task draft saved while its window shows another buffer leaves the agenda stopped until it is read again', async t => {
+  const b = await savedAway(t);
+  assert.equal(agenda().agenda.stale, true, 'the agenda was not read again after the change');
+  Ed.setWindowBuffer(b);
+  await saying('task:1: saved', () => keys('C-c C-c'));
+  assert.equal(Ed.getBuffer(TASK_BUFFER), null); assert.equal(agenda().agenda.stale, false);
+  await keys('q');
+});
+test('dropping a task draft saved and edited since says it was saved and the later edits are dropped', async t => {
+  const b = await savedAway(t);
+  Ed.setWindowBuffer(b); b.text += 'Later.\n';
+  await saying('task:1: saved; later edits dropped', () => discardCapture());
+  assert.equal(Ed.bufferLive(b), false);
+});
+
+test('a task draft refuses a state for a task that repeats once the agenda shows it has moved on', async t => {
+  leaveNoDraft(t); await showTasks('a');
+  const b = await edit(5), n = written.length;
+  b.text = b.text.replace('state: waiting', 'state: done');
+  change(taskN(5), { state: 'done' }); // closed elsewhere: it moves on to its next date
+  Ed.selectWindow(Ed.windowFor(agenda())); await again(); Ed.selectWindow(Ed.windowFor(b));
+  await saying('task:5 repeats and has changed since it was opened; C-c C-k and open it again', () => keys('C-c C-c'));
+  assert.equal(written.length, n); assert.equal(cur(), b);
+  await saying('task:5 is as it was', () => discardCapture());
+  await keys('q');
+});
+
+test('the fields a task draft is opened with are bounded: a task too long is refused, not cut', async t => {
+  leaveNoDraft(t); await showTasks('a');
+  const four = taskN(4);
+  for (const [k, ok, long] of [['title', 'x'.repeat(1024), 'x'.repeat(1025)], ['waiting_on', 'w'.repeat(1024), 'w'.repeat(1025)],
+    ['body', 'b'.repeat(128 * 1024), 'b'.repeat(128 * 1024 + 1)]] as const) {
+    const was = k === 'title' ? four.title : k === 'body' ? four.body : null;
+    change(four, { [k]: long }); await again(); onTask(4);
+    await assert.rejects(Promise.resolve(command('brain-task-edit', [])), /task:4 is too long to change here/, k);
+    assert.equal(Ed.getBuffer(TASK_BUFFER), null, k);
+    change(four, { [k]: ok }); await again(); onTask(4);
+    const b = await edit(4);
+    assert.ok(b.text.includes(ok), k);
+    await saying('task:4 is as it was', () => discardCapture());
+    change(four, { [k]: was }); await again();
+  }
+  await keys('q');
+});
+
+test('journal related task draft refused for clearance is a refusal: the next save sends it, with no question', async t => {
+  await selectionJournal(t, '2027-01-15');
+  const b = await capture(); await keys('ESC');
+  b.text = b.text.replace(/^title:.*$/m, 'title: Separate title');
+  const before = written.length, old = taskHiding.diary;
+  delete taskHiding.diary;
+  try { await sayingLike(/could not verify destination hiding tags; nothing was created\.$/, () => keys('C-c C-c')); }
+  finally { taskHiding.diary = old; }
+  assert.equal(written.length, before); assert.equal(cur(), b, 'the draft is kept');
+  await keys('C-c C-c');
+  await until(() => Ed.getBuffer(TASK_BUFFER) === null, `the task copied; said: ${messages().slice(-200)}`);
+  assert.equal(written.length, before + 1, 'sent once, with no question');
+});
+
 /* A new task whose add Brain took but whose answer was lost. */
 async function lostAdd(title: string) {
   resetTasks(); await visit('host.md');
@@ -2742,7 +2866,7 @@ test('a new task whose add answer was lost is added again only after a fresh yes
 
 test('a task draft whose add is unconfirmed can still be dropped: C-c C-k, kill-buffer, :q! and ZQ', async () => {
   let b = await lostAdd('Dropped by C-c C-k');
-  await saying('The task is dropped', () => discardCapture());
+  await saying('The draft is dropped; Brain may have its last save', () => discardCapture());
   assert.equal(Ed.bufferLive(b), false);
   b = await lostAdd('Dropped by kill');
   await physical('<cmd:kill-current-buffer>');

@@ -288,7 +288,7 @@
 ;;; goes against the revision the agenda showed, and a save whose answer was lost is never sent again unchecked.
 (define brain-task--listed '("title" "state"))
 (define brain-task--fields (append brain-task--listed '("priority" "scheduled" "due" "tags" "recur" "waiting_on")))
-;; The draft as the host keeps it: #(BUFFER REF PRIVACY WAS DONE CURRENT), WAS (FIELDS . BODY) as it was opened.
+;; The draft as the host keeps it: #(BUFFER REF PRIVACY WAS DONE CURRENT LOST), WAS (FIELDS . BODY) as it was opened.
 (define (brain-task--draft) (or (%brain-task-draft-state) (user-error "No task is being written (SPC o writes one)")))
 (define (brain-task--keys d)
   (let ((ref (vector-ref d 1)) (privacy (vector-ref d 2)))
@@ -425,8 +425,8 @@
 ;; KIND saved or confirmed: TEXT and EXTRA as brain-task--saved takes them, STAY #f when the draft was left, #t when
 ;; it was edited since and kept, or why the windows could not be returned to, and REFRESH as brain-task--refreshed
 ;; takes it. Otherwise nothing was saved, TEXT says why, and the draft stays whatever this does: conflict, with
-;; the task as Brain has it now as EXTRA; unknown, Brain may have it, EXTRA #t for a new task; not-saved, refused
-;; or unavailable.
+;; the task as Brain has it now as EXTRA; unknown, Brain may have it, EXTRA #t for a new task; rebased, Brain has
+;; an earlier save and the draft was edited since; not-saved, refused or unavailable.
 (define (brain-task-draft-outcome ref outcome)
   (let ((kind (vector-ref outcome 0)) (text (vector-ref outcome 1)) (stay (vector-ref outcome 3)))
     (case kind
@@ -461,7 +461,10 @@
   (let ((d (brain-task--draft)))
     (cond ((and (vector-ref d 4) (vector-ref d 5)) (brain-capture-finalize))
           ((%brain-task-draft-discard "Discard this task draft?")
-           (message "~a" (if (vector-ref d 1) (string-append (vector-ref d 1) " is as it was") "The task is dropped")))))
+           (message "~a" (cond ((vector-ref d 4) (string-append (brain-task--saved (vector-ref d 1) (vector-ref d 4)) "; later edits dropped"))
+                               ((vector-ref d 6) (string-append "The draft is dropped; Brain may have its last save" (if (vector-ref d 1) (string-append " of " (vector-ref d 1)) "")))
+                               ((vector-ref d 1) (string-append (vector-ref d 1) " is as it was"))
+                               (else "The task is dropped"))))))
   #f)
 (define-command (brain-capture-state state)
   "Set the state of the task being written: todo, next, waiting, hold, someday, done or cancelled (C-c C-t)."

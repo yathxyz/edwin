@@ -22,8 +22,9 @@
   (let ((buffer (current-buffer)))
     (%after-file-save (save-buffer) (lambda () (if (eq? buffer (current-buffer)) (evil-quit #f) #f)))))
 
-;; What the host did with a save of the held note BUFFER, as #(KIND TEXT EXTRA). A save that Brain did not take
-;; fails whatever this returns.
+;; What the host did with a save of the held note BUFFER, as #(KIND TEXT EXTRA). A save that Brain did not take,
+;; or took only in part (rebased: Brain has an earlier save and the note was edited since), fails whatever this
+;; returns.
 (define (brain-note-save-outcome buffer outcome)
   (let ((text (vector-ref outcome 1)) (extra (vector-ref outcome 2)))
     (case (vector-ref outcome 0)

@@ -8,6 +8,9 @@
   was saved, or that the draft is kept on a conflict), and a new task is added again only after a fresh yes to
   a duplicate warning. Such a draft can still be dropped with `C-c C-k`, `kill-buffer`, `:q!` or `ZQ`, and a
   draft whose frame was closed passes to the frame that asks for it.
+- When Brain turns out to have a task draft's or held note's earlier save but the draft was edited since, the
+  save no longer counts as done: the draft is kept against Brain's new revision and the next save sends the rest.
+  A state change from the draft of a repeating task is refused once the agenda shows it has moved on.
 - Agent transcript folds, `] ]`/`[ [`, the tool-location picker (RET) and
   the diff report (`d`) are now Scheme (`scm/agent-transcript.scm`), with
   the same keys, messages and host-page calls. A fold or move made while
