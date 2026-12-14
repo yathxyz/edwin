@@ -889,6 +889,45 @@ test('brain-backlinks: a side window with what links to the note at point, follo
   await until(() => /No identified Markdown note at point/.test(messages()), 'the refusal');
 });
 
+test('RET in the backlinks window opens beside it in a window that is not a popup', async t => {
+  const b = await visit('alpha.md');
+  b.pt = 0;
+  await keys('SPC n r b');
+  await until(() => Ed.getBuffer('*brain-backlinks*') && Ed.windowFor(Ed.getBuffer('*brain-backlinks*')), 'the backlinks window');
+  const rb = Ed.getBuffer('*brain-backlinks*'), note = Ed.windowFor(b);
+  // A popup above the note's window comes first in the window list.
+  const below = Ed.splitWindow(note, 'below'), popup = note;
+  Ed.selectWindow(below); Ed.setWindowBuffer(b);
+  Ed.selectWindow(popup); Ed.setWindowBuffer(Ed.getBufferCreate('*a popup*')); popup.popup = true;
+  t.after(() => { for (const w of Ed.windowList()) if (w !== Ed.windowList()[0]) Ed.deleteWindow(w); });
+  assert.equal(Ed.windowList()[0], popup);
+  Ed.selectWindow(Ed.windowFor(rb)); rb.pt = rb.text.indexOf('- [Beta]'); await keys('RET');
+  await until(() => cur().id === 'sub/beta.md', 'the note that links here');
+  assert.equal(below.buffer, cur(), 'not the popup'); assert.equal(popup.buffer.name, '*a popup*');
+});
+
+test('backlinks follow point only from top-level commands, not from keys run inside one', async () => {
+  const b = await visit('alpha.md');
+  b.pt = 0;
+  await keys('SPC n r b');
+  const rb = () => Ed.getBuffer('*brain-backlinks*');
+  await until(() => rb() && Ed.windowFor(rb()) && rb().text.startsWith('# Alpha note'), 'the backlinks window');
+  const text = rb().text, n = asked.length;
+  // The nested commands pass through other notes, and the command ends where it began.
+  await type(':normal Ggg\n');
+  await sleep(500);
+  assert.equal(cur(), b); assert.equal(b.pt, 0);
+  assert.equal(asked.length, n, 'nothing is asked for the notes passed through'); assert.equal(rb().text, text);
+  await keys('SPC n r b');
+});
+
+test('a projection that cannot be opened for another reason says why, not that it is missing', async t => {
+  const b = await visit('host.md');
+  t.mock.method(Ed.sync, 'visit', () => Promise.reject(Object.assign(new Error('vanished.md: refused by the synthetic daemon'), { code: 'refused_path' })));
+  await assert.rejects(async () => L.call('brain-node-find', [VANISHED.id]), /refused by the synthetic daemon/);
+  assert.equal(cur(), b);
+});
+
 test('a Markdown ID link reaches an indexed or open note without asking Brain', async () => {
   note('id-links.md', '# ID links\n\n[Deep](brain:markdown-id:deep-id) [Section](brain:markdown-id:a-section)\n');
   const b = await visit('id-links.md');

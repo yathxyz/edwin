@@ -97,6 +97,20 @@ test('a CLI lookup after RET that answers after C-g opens nothing', async t => {
   assert.equal(records().length, before, 'no record is opened');
 });
 
+test('closing a frame ends its Brain session: the host fails its pending read and stops the process', async t => {
+  scratch();
+  const card = Ed.makeFrame(null, { buffer: Ed.getBufferCreate('*scratch*'), kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { if (E.frames.includes(card)) card.destroy(); });
+  const h = holdSearch(t, 'plants');
+  L.set('brain-test-card', card);
+  L.evalText(`(define brain-test-future (brain-query (brain-attach brain-test-card) (vector 'titles "plants" #f 5)))`);
+  await h.arrived.promise;
+  card.destroy();
+  await ioTurn();
+  assert.equal(h.stopped, true, 'the brain process is stopped when the frame goes');
+  assert.equal(L.evalText('(future-failed? brain-test-future)'), true, 'the pending read is failed, not left waiting');
+});
+
 test('a card closed during a CLI lookup leaves the other card alone, and the next lookup opens its node', async t => {
   const origin = scratch(), before = records().length;
   const card = (b: unknown) => Ed.makeFrame(null, { buffer: b, kind: 'card', backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });

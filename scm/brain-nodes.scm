@@ -211,7 +211,8 @@
 ;; After a command, once point rests in another note, ask for its backlinks; an overtaken answer is dropped.
 (define (brain--follow)
   (let ((rb (get-buffer brain--backlinks)))
-    (when (and rb brain--backlinks-session (get-buffer-window rb) (not (eq? (window-buffer) rb)))
+    (when (and rb brain--backlinks-session (%brain-command-level?)
+               (get-buffer-window rb) (not (eq? (window-buffer) rb)))
       (let ((ref (%brain-note-ref)))
         (when (and ref (not (equal? ref brain--wanted)))
           (set! brain--wanted ref)
@@ -224,7 +225,8 @@
                    (let ((session brain--backlinks-session))
                      (when (and session (brain-session-state session) (get-buffer-window rb))
                        (let ((text (brain--backlinks-text session ref #f)))
-                         (when (and (eq? session brain--backlinks-session) (equal? ref brain--wanted) (get-buffer-window rb))
+                         (when (and (eq? session brain--backlinks-session) (brain-session-state session)
+                                    (equal? ref brain--wanted) (get-buffer-window rb))
                            (%brain-show rb text)))))))))))))
 (add-hook! 'post-command-hook brain--follow)
 
@@ -234,8 +236,7 @@
   (let ((target (%brain-line-link)))
     (unless target (user-error "No link on this line"))
     (when (equal? (buffer-name) brain--backlinks)
-      (let ((others (filter (lambda (w) (not (eq? (window-buffer w) (current-buffer)))) (window-list))))
-        (unless (null? others) (select-window (car others)))))
+      (%brain-select-beside (current-buffer)))
     (%markdown-open-link target)))
 
 (for-each (lambda (c) (put c 'evil-repeat 'abort) (set-command-cooperative! c))

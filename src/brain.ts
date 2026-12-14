@@ -282,7 +282,7 @@ const brainLink = (s: string, ref: string) => `[${linkText(s) || ref}](brain:${r
 /* An opaque session for Scheme: its frame, the route generation when it was attached, the serial of its
    last query and the stops of its pending reads. Nothing Scheme passes selects a route or a credential. */
 interface BrainSession { frame: object; generation: number; serial: number; stops: Set<() => void>; detached: boolean; __print(): string }
-const sessions = new WeakSet<object>();
+const sessions = new WeakSet<object>(), attachedSessions = new Set<BrainSession>();
 let routeKey = '', routeGeneration = 0;
 function generation() {
   const key = `${useCli()} ${attached()} ${JSON.stringify(L.get('brain-program'))}`;
@@ -292,7 +292,9 @@ function generation() {
 const sessionOf = (x: SchemeValue) => (sessions.has(x as object) ? x as unknown as BrainSession : signal('wrong-type-argument', 'Expected a Brain session', x));
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
 const sessionLive = (s: BrainSession) => !s.detached && frameLive(s.frame) && s.generation === generation();
-function detach(s: BrainSession) { s.detached = true; for (const stop of [...s.stops]) stop(); }
+function detach(s: BrainSession) { s.detached = true; attachedSessions.delete(s); for (const stop of [...s.stops]) stop(); }
+// The host ends a session when its frame goes: its reads are rejected and their Brain processes stopped.
+Ed.onFrameEvent(() => { for (const s of attachedSessions) if (!frameLive(s.frame)) detach(s); });
 const ended = () => new L.SchemeError('thread-cancelled', 'The Brain session has ended', []);
 const answer = (r: BrainReply) => {
   if (r.error) throw new L.SchemeError(r.error.condition === 'brain-refused' ? 'brain-refused' : 'user-error', r.error.report, []);
@@ -306,7 +308,7 @@ L.D('brain-attach', '[FRAME]', 'A Brain session for FRAME, the current frame by 
   if (!frame || !frameLive(frame)) return signal('wrong-type-argument', 'Expected a live frame', f);
   if (!hasBrain()) return intern('unavailable');
   const s: BrainSession = { frame, generation: generation(), serial: 0, stops: new Set(), detached: false, __print: () => '#<brain-session>' };
-  sessions.add(s);
+  sessions.add(s); attachedSessions.add(s);
   return s as unknown as SchemeValue;
 });
 L.D('brain-detach', 'SESSION', 'End SESSION and cancel its pending reads. Detaching twice does nothing.', ([s]: SchemeValue[]) => { detach(sessionOf(s)); return false; });
@@ -783,8 +785,11 @@ function projectedSource(n: BrainNode): string | null {
 async function visitProjection(n: BrainNode, src: string, active?: () => boolean): Promise<EdBuffer | false> {
   const visit = attached() ? Ed.sync.visit(Ed.servedName(src), false, false, { existingOnly: true })
     : Ed.openLocalFile(src, false, undefined, false, undefined, false, { existingOnly: true });
-  const b = await Promise.resolve(visit).catch(e => { if (L.isQuit(e)) throw e; return null; });
+  let failure: unknown = null;
+  const b = await Promise.resolve(visit).catch(e => { if (L.isQuit(e)) throw e; failure = e; return null; });
   if (active && !active()) return false;
+  // Only a missing file is "not there"; any other failure is reported as it is.
+  if (failure && (failure as { code?: string }).code !== 'no_buffer' && !/: no file at indexed location$/.test(Ed.errorText(failure))) throw failure;
   return b instanceof Ed.Buffer ? b : signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there`);
 }
 function showProjection(b: EdBuffer, n: BrainNode) {
@@ -943,6 +948,12 @@ function linkOnLine(b: EdBuffer) {
   return null;
 }
 L.D('%brain-line-link', '', 'The target of the link at point, or of the first link on the line, or #f (internal).', () => linkOnLine(cur())?.target ?? false);
+L.D('%brain-select-beside', 'BUFFER', 'Select a window not showing BUFFER, preferring one that is not a popup (internal).', ([b]: SchemeValue[]) => {
+  const ws = Ed.windowList().filter(w => w.buffer !== b), w = ws.find(x => !x.popup) || ws[0];
+  if (w) Ed.selectWindow(w);
+  return false;
+});
+L.D('%brain-command-level?', '', '#t outside a minibuffer and a recursive edit (internal).', () => !(E.depth > 0 || E.mini));
 
 /* ---------- tasks ---------- */
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
