@@ -114,23 +114,24 @@ L.D('agent-fold-all', 'VIEW CLOSED?', 'Close, or open, every span of VIEW that f
   for (const s of p.meta.spans) if (foldable(s)) p.choices.set(s.id, L.truthy(closed));
   folds(v.buffer, p); Ed.scheduleRender(); return true;
 });
-L.D('agent-tool', 'VIEW', 'The tool at point in VIEW as #(SERIAL SEQ LOCATIONS DIFFS), or #f. At most 64 locations #(PATH LINE) and 64 diffs #(PATH OLD-START OLD-END NEW-START NEW-END); a missing line or position is #f.', ([x]: SchemeValue[]) => {
-  const { v, p } = viewOf(x), s = toolAt(v.buffer);
+L.D('agent-tool', 'VIEW', 'The tool at point in VIEW as #(SEQ LOCATIONS DIFFS), or #f. At most 64 locations #(PATH LINE) and 64 diffs #(PATH OLD-START OLD-END NEW-START NEW-END); a missing line or position is #f.', ([x]: SchemeValue[]) => {
+  const s = toolAt(viewOf(x).v.buffer);
   if (!s) return false;
-  return [p.serial, s.seq, locationsOf(s).map(l => [label(l.path), typeof l.line === 'number' ? l.line : false]),
+  return [s.seq, locationsOf(s).map(l => [label(l.path), typeof l.line === 'number' ? l.line : false]),
     (Array.isArray(s.diffs) ? s.diffs : []).slice(0, PAGE).map(d => [label(d.path), one(d.oldStart), one(d.oldEnd), one(d.newStart), one(d.newEnd)])];
 });
 /* The tool, its location and the frame come from the host at the moment of the visit, never from Scheme. */
-Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SERIAL INDEX', 'Visit location INDEX of the tool at point in VIEW, the selected transcript, as agent-tool gave it at SERIAL. Returns #f, or stale when the transcript was published since.', async ([x, serial, index]) => {
-  const { v, p } = viewOf(x);
+Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SEQ INDEX', 'Visit location INDEX of tool SEQ, the tool at point in VIEW, the selected transcript. Returns #f.', async ([x, seq, index]) => {
+  const { v } = viewOf(x);
   if (v.frame !== (E.frame ?? E.implicit) || v.buffer !== E.current) return signal('user-error', 'This view is not the selected transcript');
-  if (serial !== p.serial) return intern('stale');
-  const s = toolAt(v.buffer), location = locationsOf(s)[Number.isInteger(index) ? index as number : -1];
+  const s = toolAt(v.buffer);
+  if (!s || s.seq !== seq) return signal('user-error', 'Point is no longer on that tool');
+  const location = locationsOf(s)[Number.isInteger(index) ? index as number : -1];
   if (!location) return signal('user-error', 'The tool at point has no such location');
   const value = await Ed.agentSessions.rpc('agent-session-location', [{ sid: v.sid, epoch: v.epoch, seq: s!.seq, location }]);
   const id = typeof value === 'string' ? value : object(value) && typeof value.id === 'string' ? value.id : null;
   if (!id) return signal('user-error', 'No file returned for this tool location');
-  if (!frameLive(v.frame)) return intern('stale');
+  if (!frameLive(v.frame)) return signal('user-error', 'The frame of this transcript view has closed');
   const target = await Ed.agentSessions.show(id);
   const n = typeof location.line === 'number' ? Math.max(1, Math.trunc(location.line)) : 1;
   target.pt = Ed.lineStartB(target, n);

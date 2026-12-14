@@ -125,6 +125,21 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual((rpcs[0][1] as { location: unknown }[])[0].location, { path: 'b.ts', line: 2 });
   });
 
+  test(`${mode}: RET's picker survives live publications and refuses once point leaves the tool`, async () => {
+    const { Ed, E, rpcs, show, publish } = setup(mode);
+    const two = (s: Span, i: number) => { if (i === 1) s.locations = [{ path: 'a.ts', line: 1 }, { path: 'b.ts', line: 2 }]; };
+    const t = transcript(['message', 'tool', 'tool'], 1, two), b = show('*Agent: picker*', t);
+    const until = async (f: () => unknown) => { for (let i = 0; i < 500 && !f(); i++) await new Promise(r => setTimeout(r, 2)); assert.ok(f()); };
+    b.pt = t.meta.spans[1].start; Ed.feedKey('RET'); await until(() => E.mini);
+    for (const n of [1, 2, 3]) publish(b, transcript(['message', 'tool', 'tool', ...Array(n).fill('message')], 1, two));
+    Ed.feedKey('RET'); await Ed.whenIdle();
+    assert.ok(!E.mini, 'no second prompt'); assert.equal(rpcs.length, 1);
+    assert.deepEqual((rpcs[0][1] as { location: unknown }[])[0].location, { path: 'a.ts', line: 1 });
+    Ed.setWindowBuffer(b); E.current = b; b.pt = t.meta.spans[1].start; Ed.feedKey('RET'); await until(() => E.mini);
+    b.pt = t.meta.spans[2].start; Ed.feedKey('RET'); await Ed.whenIdle();
+    assert.match(E.echo, /no longer on that tool/); assert.equal(rpcs.length, 1);
+  });
+
   test(`${mode}: a heading, fence or path inside an agent message is no fold, prompt, location or diff`, async () => {
     const { Ed, L, E, rpcs, show } = setup(mode);
     const t = transcript(['prompt', 'message'], 1, () => {}, '# Heading\n```sh\nrm -rf /\n```\nsrc/x.ts:3 and https://example.invalid\n');
@@ -149,9 +164,9 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(ev('(vector-length (vector-ref (agent-spans v 0 1000) 2))'), 64);
     assert.equal(ev('(vector-ref (agent-spans v 0 1000) 3)'), 64, 'the next page starts after the 64th record');
     assert.equal(ev('(vector-length (vector-ref (agent-spans v 100 -1000) 2))'), 64);
+    assert.equal(ev('(vector-length (vector-ref (agent-tool v) 1))'), 64);
     assert.equal(ev('(vector-length (vector-ref (agent-tool v) 2))'), 64);
-    assert.equal(ev('(vector-length (vector-ref (agent-tool v) 3))'), 64);
-    const path = ev('(vector-ref (vector-ref (vector-ref (agent-tool v) 2) 0) 0)') as string;
+    const path = ev('(vector-ref (vector-ref (vector-ref (agent-tool v) 1) 0) 0)') as string;
     assert.equal(path.length, 256); assert.ok(!/[\u0000-\u001f]/.test(path));
     assert.equal(ev(`(vector-length (vector-ref (agent-spans v 0 64 'prompt) 2))`), 0);
   });
