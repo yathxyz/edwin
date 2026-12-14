@@ -243,7 +243,258 @@
               (loop (cdr words) add (cons tag remove))
               (loop (cdr words) (cons tag add) remove))))))
 
+(define-command (brain-agenda-open)
+  "Open the record of the task at point, with its links and who wrote it (o)."
+  (interactive)
+  (%brain-agenda-open (%brain-agenda-row)))
+(define-command (brain-agenda-quit)
+  "Close the agenda popup, or restore the view it displaced (q)."
+  (interactive)
+  (unless (%brain-agenda-return) (quit-window))
+  #f)
+
+;; SAID, and whether the agenda was read again after it: REFRESH is #f, or why not, or #t when that is not said.
+(define (brain-task--refreshed said refresh)
+  (cond ((string? refresh) (string-append said "; the agenda is not refreshed (r asks again): " refresh))
+        (refresh (string-append said "; the agenda is not refreshed (r asks again)"))
+        (else said)))
+(define (brain-task--words s)
+  (filter (lambda (w) (not (string-null? w))) (regexp-split (regexp "[\\s,]+") s)))
+(define (brain-task--named-tags)
+  (if (string? brain-task-tags) (brain-task--words brain-task-tags) (user-error "brain-task-tags is not a string of tags")))
+(define (brain-task--added task)
+  (let ((tags (brain-task--tags task)))
+    (apply string-append (vector-ref task 0) " added" (if (string-null? tags) "" (string-append " " tags))
+           (map (lambda (k field) (let ((v (brain-task--text task k))) (if (string-null? v) "" (string-append ", " field " " (brain-task--date v)))))
+                '(8 7) '("scheduled" "due")))))
+(define-command (brain-task-add title #!optional body)
+  "Add a Brain task with the tags of brain-task-tags, plus any hiding tags inherited from the journal. Interactively copy the Visual selection and a link to the identified note at point. Use brain-task-capture (SPC o) to edit the other fields."
+  (interactive (let ((about (%brain-task-about)) (j (%brain-task-journal)))
+                 (list (read-minibuffer-string (if j (string-append "Task title (copies any selection; " (vector-ref j 1) "): ") "Task: ") "" #f (not j))
+                       (if (string-null? about) #f about))))
+  (let ((tags (brain-task--named-tags)))
+    (%brain-task-add (append (list (cons "title" (brain-task--given title "title")))
+                             (if (null? tags) '() (list (cons "tags" tags)))
+                             (if (and (string? body) (not (string-null? (string-trim body)))) (list (cons "body" body)) '())))))
+;; What an added TASK is said as: TASK as the agenda has it, or the date of the journal it was copied from, and
+;; REFRESH as brain-task--refreshed takes it.
+(define (brain-task-added task refresh)
+  (brain-task--refreshed (if (string? task) (string-append "Journal " task ": task added") (brain-task--added task)) refresh))
+
+;;; The task draft, *Task*: a new task, or one Brain has, written in a buffer of its own. Its fields are in the
+;;; front matter, a line each, and its text below; it starts with a title and a state, and another field has a
+;;; line when it has a value. A field can be typed, with dates as fri 17:00 or +2d and tags separated by spaces;
+;;; an empty one is not sent. The host opens and closes it, keeps the tab it belongs to and saves it: a change
+;;; goes against the revision the agenda showed, and a save whose answer was lost is never sent again unchecked.
+(define brain-task--listed '("title" "state"))
+(define brain-task--fields (append brain-task--listed '("priority" "scheduled" "due" "tags" "recur" "waiting_on")))
+;; The draft as the host keeps it: #(BUFFER REF PRIVACY WAS DONE CURRENT LOST), WAS (FIELDS . BODY) as it was opened.
+(define (brain-task--draft) (or (%brain-task-draft-state) (user-error "No task is being written (SPC o writes one)")))
+(define (brain-task--keys d)
+  (let ((ref (vector-ref d 1)) (privacy (vector-ref d 2)))
+    (cond ((vector-ref d 4)
+           (string-append (brain-task--saved ref (vector-ref d 4)) "; "
+                          (if (vector-ref d 5) "C-c C-c retries the return to your windows" "later edits kept; C-c C-k can discard the draft")))
+          (ref (string-append "C-c C-c saves " ref ", C-c C-k leaves it as it was"))
+          (else (string-append "C-c C-c adds the task" (if privacy (string-append " (copies the selection; " privacy ")") "") ", C-c C-k drops it")))))
+
+;; The front matter of the draft: #(LINES CLOSE FIELDS), FIELDS an alist of (NAME VALUE . LINE). A line that is no
+;; field of a task is an error that names it, so nothing typed is left out of the task without a word.
+(define brain-task--field-rx (regexp "^([a-z_]+):(.*)$"))
+(define (brain-task--matter)
+  (let* ((lines (list->vector (regexp-split (regexp "\n") (buffer-string)))) (n (vector-length lines))
+         (close (and (string=? (string-trim (vector-ref lines 0)) "---")
+                     (let loop ((i 1)) (cond ((= i n) #f) ((string=? (string-trim (vector-ref lines i)) "---") i) (else (loop (+ i 1))))))))
+    (unless close (user-error "The fields of the task are between two lines of ---, the first at the top"))
+    (let loop ((i 1) (fields '()))
+      (if (= i close)
+          (vector lines close (reverse fields))
+          (let ((m (regexp-match brain-task--field-rx (vector-ref lines i))))
+            (cond ((string-null? (string-trim (vector-ref lines i))) (loop (+ i 1) fields))
+                  ((not (and m (member (cadr m) brain-task--fields)))
+                   (user-error "Line ~a is not a field of a task (~a)" (+ i 1) (string-join brain-task--fields ", ")))
+                  ((assoc (cadr m) fields) (user-error "Line ~a: ~a is there twice" (+ i 1) (cadr m)))
+                  (else (loop (+ i 1) (cons (cons (cadr m) (cons (string-trim (caddr m)) i)) fields)))))))))
+(define (brain-task--body m)
+  (string-trim (string-join (list-tail (vector->list (vector-ref m 0)) (+ (vector-ref m 1) 1)) "\n")))
+(define (brain-task--line f) (string-append "Line " (number->string (+ (cddr f) 1)) ": "))
+(define brain-task--when-rx (regexp "^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2})?(Z|[+-]\\d{2}:\\d{2})?)?$"))
+;; VALUE of the field KEY as Brain takes it and the draft shows it, or an error that starts with WHERE; a date
+;; written in full is kept as it is. Tags may be written as a list ([a, b]), as a note's front matter has them.
+(define (brain-task--value key value where journal)
+  (define (no what) (user-error "~a~a is not ~a" where (if journal "The field" value) what))
+  (cond ((equal? key "state")
+         (let ((s (string-downcase value))) (if (member s (map cdr brain-task--states)) s (no "a state (todo, next, waiting, hold, someday, done, cancelled)"))))
+        ((equal? key "priority") (let ((p (string-upcase value))) (if (member p '("A" "B" "C")) p (no "a priority (A, B or C)"))))
+        ((member key '("scheduled" "due"))
+         (cond ((regexp-match brain-task--when-rx value) value)
+               ((notes--parse-iso value))
+               (else (no "a date (2026-10-20, 2026-10-20T10:00, or as fri 10:00, +2d)"))))
+        ((equal? key "tags") (string-join (brain-task--words (regexp-replace (regexp "^\\[|\\]$" "g") value "")) " "))
+        ((equal? key "title") (brain--one-line value))
+        (else value)))
+;; What the draft says of a new task, as brain-task-add takes it.
+(define (brain-task--new journal)
+  (let* ((m (brain-task--matter))
+         (out (filter-map (lambda (f)
+                            (let ((v (if (string-null? (cadr f)) "" (brain-task--value (car f) (cadr f) (brain-task--line f) journal))))
+                              (and (not (string-null? v)) (cons (car f) (if (equal? (car f) "tags") (brain-task--words v) v)))))
+                          (vector-ref m 2)))
+         (body (brain-task--body m)))
+    (unless (assoc "title" out) (user-error "No title"))
+    (if (string-null? body) out (append out (list (cons "body" body))))))
+;; What the draft changed of the task WAS, as a change takes it: a field whose line is as it was is left out, and
+;; one that is empty now is cleared. Tags go as those added and those removed, so a tag Brain was given meanwhile
+;; stays.
+(define (brain-task--changed was)
+  (let* ((m (brain-task--matter)) (fields (vector-ref m 2)) (body (brain-task--body m)))
+    (append
+     (append-map
+      (lambda (k)
+        (let* ((f (assoc k fields)) (now (if f (cadr f) "")) (before (or (assoc-ref (car was) k) "")))
+          (if (equal? now before)
+              '()
+              (let ((v (if (string-null? now) "" (brain-task--value k now (brain-task--line f) #f))))
+                (cond ((equal? k "tags")
+                       (let* ((has (brain-task--words (string-downcase before))) (wants (brain-task--words (string-downcase v)))
+                              (add (filter (lambda (w) (not (member w has))) wants))
+                              (remove (filter (lambda (w) (not (member w wants))) has)))
+                         (append (if (null? add) '() (list (cons "add_tags" add))) (if (null? remove) '() (list (cons "remove_tags" remove))))))
+                      ((and (member k brain-task--listed) (string-null? v)) (user-error "No ~a" k))
+                      (else (list (cons k (if (string-null? v) #f v)))))))))
+      brain-task--fields)
+     (if (equal? body (cdr was)) '() (list (cons "body" (if (string-null? body) #f body)))))))
+;; Write VALUE, as typed, as the field KEY of the draft; "" is no value. A field that has no line gets one where
+;; the fields are in their order, and one that is emptied loses it.
+(define (brain-task--set key value)
+  (let ((d (brain-task--draft)))
+    (with-current-buffer (vector-ref d 0)
+      (let* ((v (if (string-null? value) "" (brain-task--value key value "" (vector-ref d 2))))
+             (m (brain-task--matter)) (lines (vector-ref m 0)) (f (assoc key (vector-ref m 2)))
+             (at (lambda (n) (let loop ((i 0) (a 1)) (if (= i n) a (loop (+ i 1) (+ a (string-length (vector-ref lines i)) 1))))))
+             (later (find (lambda (k) (assoc k (vector-ref m 2))) (cdr (member key brain-task--fields))))
+             (to (if later (cddr (assoc later (vector-ref m 2))) (vector-ref m 1))))
+        (cond ((and f (string-null? v) (not (member key brain-task--listed))) (replace-region (at (cddr f)) (at (+ (cddr f) 1)) ""))
+              (f (replace-region (at (cddr f)) (+ (at (cddr f)) (string-length (vector-ref lines (cddr f)))) (string-append key ": " v)))
+              ((not (string-null? v)) (replace-region (at to) (at to) (string-append key ": " v "\n"))))
+        (message "~a" (cond ((string-null? v) (string-append "No " key)) ((vector-ref d 2) (string-append key " set")) (else (string-append key ": " v))))))
+    #f))
+
+;; Show the draft with VALUES, an alist of fields, and BODY: a change to the task ROW showed, or with ROW #f a new one.
+(define (brain-task--write values body row)
+  (%brain-task-draft (string-append "---\ntitle: " (or (assoc-ref values "title") "") "\n"
+                                    (string-join (filter-map (lambda (k) (let ((v (or (assoc-ref values k) "")))
+                                                                           (and (or (member k brain-task--listed) (not (string-null? v))) (string-append k ": " v))))
+                                                             (cdr brain-task--fields))
+                                                 "\n")
+                                    "\n---\n\n" (if (string-null? body) "" (string-append body "\n")))
+                     12 row (cons values body))
+  (message "~a" (brain-task--keys (%brain-task-draft-state)))
+  #f)
+;; One task is written at a time: go back to it, when there is one.
+(define (brain-task--resumed)
+  (and (%brain-task-draft-resume)
+       (begin (message "A task is being written already: ~a" (brain-task--keys (%brain-task-draft-state))) #t)))
+(define-command (brain-task-capture)
+  "Draft a Brain task from the Visual selection and a link to the identified note at point. It starts with brain-task-tags; copies from a journal always retain its hiding tags, even if the draft tags are edited. C-c C-c adds; C-c C-k drops (SPC o, a)."
+  (interactive)
+  (let ((text (%brain-task-about)))
+    (unless (brain-task--resumed)
+      (let ((j (%brain-task-journal)) (tags (brain-task--named-tags)))
+        (when (evil-visual-state?) (evil-exit-visual-state))
+        (brain-task--write (list (cons "state" "todo") (cons "tags" (string-join (if j (delete-duplicates (append tags (vector-ref j 2))) tags) " ")))
+                           text #f))))
+  #f)
+(define-command (brain-task-edit #!optional task)
+  "Change the task at point in a buffer of its own, as brain-task-capture writes a new one: its title, its state and the other fields it has in the front matter, and its text below. C-c C-c saves what was changed there, against the revision the agenda shows, and C-c C-k leaves the task as it was (RET)."
+  (interactive)
+  (let* ((row (%brain-agenda-row (or task #f))) (f (%brain-task-fields row)))
+    (unless (brain-task--resumed) (brain-task--write (vector-ref f 0) (vector-ref f 1) row)))
+  #f)
+
+;; What a saved draft is said as: the task REF named was saved, or with REF #f a new one added. OUTCOME is
+;; #(KIND TASK REPLACED ...), TASK the task Brain answered, or the date of the journal it was copied from, and
+;; REPLACED what the change replaced that had changed since.
+(define (brain-task--saved ref outcome)
+  (let ((task (vector-ref outcome 1)))
+    (string-append (cond ((string? task) (string-append "Journal " task ": task added"))
+                         (ref (string-append (vector-ref task 0) ": saved" (vector-ref outcome 2)))
+                         (else (brain-task--added task)))
+                   (if (eq? (vector-ref outcome 0) 'confirmed) "; Brain had the earlier save" ""))))
+;; How a save of the draft for the task REF (#f for a new one) is said. OUTCOME is #(KIND TEXT EXTRA STAY REFRESH).
+;; KIND saved or confirmed: TEXT and EXTRA as brain-task--saved takes them, STAY #f when the draft was left, #t when
+;; it was edited since and kept, or why the windows could not be returned to, and REFRESH as brain-task--refreshed
+;; takes it. Otherwise nothing was saved, TEXT says why, and the draft stays whatever this does: conflict, with
+;; the task as Brain has it now as EXTRA; unknown, Brain may have it, EXTRA #t for a new task; rebased, Brain has
+;; an earlier save and the draft was edited since; not-saved, refused or unavailable.
+(define (brain-task-draft-outcome ref outcome)
+  (let ((kind (vector-ref outcome 0)) (text (vector-ref outcome 1)) (stay (vector-ref outcome 3)))
+    (case kind
+      ((saved confirmed)
+       (let ((said (brain-task--saved ref outcome)))
+         (message "~a" (cond ((eq? stay #t) (string-append said "; later edits kept; C-c C-k can discard the draft"))
+                             (stay (string-append said "; could not return to your windows" (if (string-null? stay) "" (string-append ": " stay))
+                                                  ". C-c C-c retries only the return."))
+                             (else (brain-task--refreshed said (vector-ref outcome 4)))))))
+      ((conflict) (let ((now (vector-ref outcome 2)))
+                    (user-error "~a The draft is kept; Brain has ~a as ~a, ~a" text (vector-ref now 0) (brain-task--text now 1) (brain-task--state now))))
+      ((unknown) (user-error "~a; ~a" text (if (vector-ref outcome 2) "C-c C-c asks before adding it again" "C-c C-c checks whether Brain has it")))
+      ((not-saved) (user-error "~a; C-c C-c sends it again" text))
+      (else (user-error "~a" text)))))
+(define (brain-task-create-again-question)
+  "Brain did not confirm adding this task; adding it again may make a duplicate. Add it?")
+(define-command (brain-capture-finalize)
+  "Add the task being written to brain, or save what was changed of the one being changed, and leave its buffer. A field brain cannot take is said with its line, and what brain refuses in its words: the buffer stays as it is (C-c C-c)."
+  (interactive)
+  (let* ((d (brain-task--draft)) (ref (vector-ref d 1)))
+    (if (vector-ref d 4)
+        (brain-task-draft-outcome ref (%brain-task-draft-save #f))
+        (let ((fields (with-current-buffer (vector-ref d 0)
+                        (if ref (brain-task--changed (vector-ref d 3)) (brain-task--new (vector-ref d 2))))))
+          (if (and ref (null? fields))
+              (begin (%brain-task-draft-leave) (message "~a: nothing changed" ref))
+              (brain-task-draft-outcome ref (%brain-task-draft-save fields))))))
+  #f)
+(define-command (brain-capture-kill)
+  "Ask before dropping the task draft and returning to the original windows (C-c C-k)."
+  (interactive)
+  (let ((d (brain-task--draft)))
+    (cond ((and (vector-ref d 4) (vector-ref d 5)) (brain-capture-finalize))
+          ((%brain-task-draft-discard "Discard this task draft?")
+           (message "~a" (cond ((vector-ref d 4) (string-append (brain-task--saved (vector-ref d 1) (vector-ref d 4)) "; later edits dropped"))
+                               ((vector-ref d 6) (string-append "The draft is dropped; Brain may have its last save" (if (vector-ref d 1) (string-append " of " (vector-ref d 1)) "")))
+                               ((vector-ref d 1) (string-append (vector-ref d 1) " is as it was"))
+                               (else "The task is dropped"))))))
+  #f)
+(define-command (brain-capture-state state)
+  "Set the state of the task being written: todo, next, waiting, hold, someday, done or cancelled (C-c C-t)."
+  (interactive (begin (brain-task--draft) (list (brain-task-read-state))))
+  (brain-task--set "state" (brain-task--given state "state")))
+(define-command (brain-capture-priority priority)
+  "Set the priority of the task being written: \"A\", \"B\" or \"C\", or #f for none (C-c ,)."
+  (interactive (begin (brain-task--draft) (list (brain-task-read-priority))))
+  (brain-task--set "priority" (if priority (brain-task--given priority "priority") "")))
+(define-command (brain-capture-schedule when)
+  "Set when the task being written is scheduled: WHEN is a day (2026-10-20) or a day and a time (2026-10-20T10:00), read in the minibuffer, today by default. With WHEN #f it has none, as when its line is emptied by hand (C-c C-s)."
+  (interactive (begin (brain-task--draft) (list (notes--read-when "Schedule on (default today): "))))
+  (brain-task--set "scheduled" (if when (brain-task--given when "date") "")))
+(define-command (brain-capture-due when)
+  "Set when the task being written is due: WHEN is a day (2026-10-20) or a day and a time (2026-10-20T10:00), read in the minibuffer, today by default. With WHEN #f it has none, as when its line is emptied by hand (C-c C-d)."
+  (interactive (begin (brain-task--draft) (list (notes--read-when "Due on (default today): "))))
+  (brain-task--set "due" (if when (brain-task--given when "date") "")))
+(define-command (brain-capture-tags tags)
+  "Set the tags of the task being written: TAGS is words with spaces between, \"\" for none (C-c C-q)."
+  (interactive (let ((d (brain-task--draft)))
+                 (list (read-minibuffer-string (if (vector-ref d 2) (string-append "Tags (task " (vector-ref d 2) "): ") "Tags: ")
+                                               (with-current-buffer (vector-ref d 0)
+                                                 (let ((f (assoc "tags" (vector-ref (brain-task--matter) 2)))) (if f (cadr f) "")))
+                                               #f (not (vector-ref d 2))))))
+  (brain-task--set "tags" (if (string? tags) tags "")))
+
 (for-each (lambda (c) (put c 'evil-repeat 'abort) (set-command-cooperative! c))
           '(brain-agenda brain-agenda-redo brain-task-state brain-task-done brain-task-schedule brain-task-due
-                         brain-task-priority brain-task-title brain-task-tag))
+                         brain-task-priority brain-task-title brain-task-tag brain-agenda-open brain-agenda-quit
+                         brain-task-add brain-task-capture brain-task-edit brain-capture-finalize brain-capture-kill
+                         brain-capture-state brain-capture-priority brain-capture-schedule brain-capture-due brain-capture-tags))
+(put 'brain-task-add 'input-at-origin 'snapshot)
 (provide 'brain-agenda)

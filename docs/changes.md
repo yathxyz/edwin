@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The task draft (`*Task*`: `SPC o`, `a` and `RET` in the agenda), `brain-task-add`, and the agenda's `o`
+  and `q` are now Scheme (`scm/brain-agenda.scm`), with the same keys, prompts and messages. A draft whose save
+  answer was lost is no longer sent again: the next `C-c C-c` asks Brain whether it has the change (and says it
+  was saved, or that the draft is kept on a conflict), and a new task is added again only after a fresh yes to
+  a duplicate warning. Such a draft can still be dropped with `C-c C-k`, `kill-buffer`, `:q!` or `ZQ`, and a
+  draft whose frame was closed passes to the frame that asks for it.
+- When Brain turns out to have a task draft's or held note's earlier save but the draft was edited since, the
+  save no longer counts as done: the draft is kept against Brain's new revision and the next save sends the rest.
+  A state change from the draft of a repeating task is refused once the agenda shows it has moved on.
+
 ## 0.14.0
 
 - The agent session list is now laid out by Scheme (`scm/agent-sessions.scm`):
