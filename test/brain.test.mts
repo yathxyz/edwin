@@ -1965,6 +1965,50 @@ test('a new held note whose create answer is lost is not created a second time',
   assert.equal(b.brainNote.id, null); assert.equal(b.modified, true); assert.equal(b.text, 'Only once');
 });
 
+test('a held-note write that never left is no lost write: the next save sends it', async t => {
+  const d = makeDir({ brain: { url: `http://127.0.0.1:${await closedPort()}`, notesCredential: 'brain-notes-token' } });
+  const c = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
+  try {
+    const cl = new EditClient(d.cfg.socket); await cl.connect(); assert.equal((await cl.hello()).t, 'welcome');
+    const m = await cl.call('brain-note-add', [{ title: 'Away', body: 'x' }]); cl.close();
+    assert.equal(m.error.condition, 'brain-unavailable'); assert.match(m.error.report, /^brain cannot be reached/);
+    assert.equal(m.error.unknownOutcome, undefined, 'brain was never reached, so nothing was written');
+  } finally { await stopEdwind(c); fs.rmSync(d.root, { recursive: true, force: true }); }
+  await visit('host.md');
+  await keys('M-x'); await type('brain-new-note\n');
+  await until(() => E.mini?.prompt === 'Note title: ', 'title prompt');
+  await type('Sent later\n');
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Body');
+  const send = t.mock.method(sync.sock, 'send', () => { throw new Error('closing'); });
+  await saying('The legacy Brain session is offline', () => keys('C-x C-s'));
+  send.mock.restore();
+  assert.equal(written.length, writes); assert.equal(b.brainNote.unconfirmed, undefined);
+  await saying('Saved brain note: Sent later', () => keys('C-x C-s'));
+  assert.equal(written.length, writes + 1); assert.equal(NODES.filter(n => n.title === 'Sent later').length, 1);
+});
+
+test('Scheme redefining how a save is shown cannot turn a refused or unknown save into a performed one', async t => {
+  const GUARD: Node = { id: id(9, 'b6'), kind: 'note', title: 'Guarded draft', tags: [], body: 'Guard\n', revision: 7 };
+  NODES.push(GUARD);
+  const shown = L.get('brain-note-save-outcome');
+  L.evalText('(set! brain-note-save-outcome (lambda (b o) #f))');
+  t.after(() => { L.set('brain-note-save-outcome', shown); loseNodeReply = undefined; });
+  await visit('host.md'); await L.call('brain-node-find', [GUARD.id]);
+  const b = cur(), writes = written.length;
+  Ed.insertText(b, 'Mine. ');
+  GUARD.revision = 8; GUARD.body = 'Theirs\n';
+  await saying('stale revision', () => answer(':', 'wq'));
+  assert.ok(E.buffers.includes(b), ':wq did not quit'); assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 7);
+  GUARD.revision = 7; GUARD.body = 'Guard\n';
+  loseNodeReply = 'after';
+  await saying('brain cannot be reached', () => answer(':', 'wq'));
+  assert.ok(E.buffers.includes(b), ':wq did not quit'); assert.equal(b.modified, true); assert.equal(b.brainNote.revision, 7);
+  await answer(':', 'w'); await until(() => b.brainNote.revision === 8, 'the lost write confirmed by reading');
+  assert.equal(written.length, writes + 2, 'one refused write, one lost write, nothing sent again');
+  assert.equal(b.modified, false); assert.equal(GUARD.body, 'Mine. Guard\n');
+});
+
 test('a held-note save finishes for a card closed while Brain answers, and shows nothing elsewhere', async t => {
   const CARD: Node = { id: id(9, 'b4'), kind: 'note', title: 'Card draft', tags: [], body: 'Card\n', revision: 1 };
   NODES.push(CARD);

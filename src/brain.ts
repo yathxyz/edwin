@@ -167,7 +167,8 @@ async function legacyReply(cmd: string, ...args: unknown[]): Promise<BrainReply>
   if (!attached()) return { error: { condition: 'brain-unavailable', report: noBrain() } };
   const r = await Ed.sync.call({ cmd, args });
   if (!r.error) return { value: r.value, legacy: true };
-  const { condition, report, currentBody, unknownOutcome } = r.error;
+  const { report, currentBody, unknownOutcome } = r.error;
+  const condition = r.error.unsent ? 'offline' : r.error.condition;
   return { error: { condition, report: condition === 'offline'
     ? 'The legacy Brain session is offline. Reconnect to its owner or use the local Brain CLI in desktop `edwin`.'
     : report || condition, ...(typeof currentBody === 'string' ? { currentBody } : {}), ...(unknownOutcome === true ? { unknownOutcome } : {}) } };
@@ -712,17 +713,18 @@ const savedAs = (b: EdBuffer, body: string, revision: number) => {
   note.revision = revision; note.body = body;
   if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
 };
+const failed = (e: NonNullable<BrainReply['error']>): SchemeValue[] =>
+  [intern(e.condition === 'brain-refused' || e.condition === 'wrong-type-argument' ? 'refused' : 'unavailable'), e.report, false];
 const failure = (e: NonNullable<BrainReply['error']>, create: boolean): SchemeValue[] =>
   e.condition === 'brain-note-conflict' ? [intern('conflict'), e.report, e.currentBody ?? false]
-    // A call cut off by a closed connection to edwind was sent; one made while offline was not.
-    : e.unknownOutcome || e.condition === 'disconnected' ? [intern('unknown'), e.report, create]
-      : [intern(e.condition === 'brain-refused' || e.condition === 'wrong-type-argument' ? 'refused' : 'unavailable'), e.report, false];
+    // A call cut off by a closed connection to edwind may have been sent; one made while offline was not.
+    : e.unknownOutcome || e.condition === 'disconnected' ? [intern('unknown'), e.report, create] : failed(e);
 async function saveHeld(b: EdBuffer): Promise<SchemeValue[]> {
   const note = b.brainNote!, lost = note.unconfirmed;
   if (lost !== undefined) {
     if (note.id === null) return [intern('unknown'), 'Brain did not confirm creating this note', true];
     const r = await reply('brain-node', note.id), n = r.value;
-    if (r.error) return failure({ ...r.error, unknownOutcome: false }, false);
+    if (r.error) return failed(r.error);
     if (!heldNote(n) || n.id !== note.id || !validRevision(n.revision) || n.revision < note.revision)
       return [intern('refused'), 'Brain no longer has this held note at its revision', false];
     delete note.unconfirmed;
@@ -797,6 +799,7 @@ function heldDraft(b: EdBuffer | undefined, id: string, title: string, body: str
     if (b.text !== body) { b.text = body; b.pt = Math.min(b.pt, b.rope.length); Ed.clearUndo(b); Ed.markSaved(b); }
     const note = b.brainNote!;
     note.title = title; note.body = body; note.revision = revision;
+    delete note.unconfirmed; // This read is the one a lost write waited for.
   }
   return b;
 }

@@ -82,8 +82,11 @@ export function brainRequest(u: URL, credential: Credential, o: BrainRequest): P
       res.on('error', e => { track(null); reject(e); });
     });
     track(req);
+    /* SENT: the connection to brain was made, so brain may have the request even when its answer is lost. */
+    let sent = false;
+    req.on('socket', s => { if (s.connecting) s.once(u.protocol === 'https:' ? 'secureConnect' : 'connect', () => { sent = true; }); else sent = true; });
     req.on('timeout', () => req.destroy(new Error('brain did not answer in time')));
-    req.on('error', (e: NodeJS.ErrnoException) => { track(null); reject(local && e.code === 'EADDRNOTAVAIL' ? new Error(`plain http only to this host, and ${host} is not an address of it`) : e); });
+    req.on('error', (e: NodeJS.ErrnoException) => { track(null); reject(Object.assign(local && e.code === 'EADDRNOTAVAIL' ? new Error(`plain http only to this host, and ${host} is not an address of it`) : e, { sent })); });
     req.end(o.body);
   });
 }
@@ -262,7 +265,7 @@ export class BrainClient {
         return failed('brain-unavailable', 'Could not complete the Brain journal request. Check the connection and journal credential.');
       }
       this.log.warn(event, { what, error: String((e as Error).message || e) });
-      return unknownIf(method !== 'GET', failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`));
+      return unknownIf(method !== 'GET' && (e as { sent?: boolean }).sent === true, failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`));
     }
     finally { signal?.removeEventListener('abort', abort); }
     this.log.debug(event, { what, status: a.status, ms: Date.now() - t });
