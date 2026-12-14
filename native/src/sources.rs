@@ -173,6 +173,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
     ("agent-transcript.scm", include_str!("../../scm/agent-transcript.scm")),
     ("agent-sessions.scm", include_str!("../../scm/agent-sessions.scm")),
+    ("agent-prompts.scm", include_str!("../../scm/agent-prompts.scm")),
     ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("appearance.scm", include_str!("../../scm/appearance.scm")),

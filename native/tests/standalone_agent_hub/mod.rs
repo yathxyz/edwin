@@ -22,7 +22,9 @@ fn open(t: &mut Pty, name: &str, marker: &[u8]) {
 
 fn quick_prompt(t: &mut Pty, body: &str, marker: &[u8]) {
     t.keys_until("\x1bxagent-session-quick-prompt\r", b"Prompt alpha:");
-    t.keys_until(&format!("{body}\r"), marker);
+    // Typed text is not fresh input: the send asks for a key.
+    t.keys_until(&format!("{body}\r"), b"(y or n)");
+    t.keys_until("y", marker);
 }
 
 fn stats(t: &mut Pty, dir: &Path, check: impl Fn(&Value) -> bool) -> Value {
@@ -90,7 +92,8 @@ fn standalone_agent_hub_resolves_ambiguous_prompt_after_process_death() {
         let mut restarted = Pty::spawn(&dir, &["-nw"], &[]);
         restarted.ready().resize(118, 38);
         restarted.keys_until("\x1bxagent-prompt-open\r", b"Restart marker");
-        restarted.esc().keys_until("\x1bxagent-prompt-send\r", b"Prompt sent to alpha");
+        restarted.esc().keys_until("\x1bxagent-prompt-send\r", b"first checked by receipt");
+        restarted.keys_until("y", b"Prompt sent to alpha");
         let final_state = stats(&mut restarted, &dir, |r| r["accepted"] == 1 && r["lookups"] == 1);
         assert_eq!(final_state["posts"], posts);
         assert_eq!(final_state["sameId"], true);

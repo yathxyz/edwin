@@ -1841,6 +1841,12 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
+  agentTranscript: {
+    install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
+    /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
+    target(view: SchemeValue): { sid: string; epoch: number };
+    recalled(view: SchemeValue): { sid: string; epoch: number; seq: number };
+  };
   agentSessions: {
     rpc(cmd: string, args?: unknown[]): Promise<unknown>;
     show(id: string): Promise<EdBuffer>;
@@ -1850,6 +1856,7 @@ interface EdApi {
     isList(buffer: EdBuffer): boolean;
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
+    target(handle: SchemeValue): { sid: string; epoch: number };
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };

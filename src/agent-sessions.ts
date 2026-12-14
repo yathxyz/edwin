@@ -266,6 +266,16 @@ Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open ROW, the row at point 
   opening(x);
   Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return false;
 });
+/* A draft's target from a row of this frame's list: the incarnation the row still shows, never a reported session. */
+function target(x: SchemeValue): { sid: string; epoch: number } {
+  if (!rows.has(x as object)) return Ed.agentTranscript.target(x);
+  const h = x as unknown as Handle, l = listOf(h), s = l.shown.find(s => s.row.key === h.key);
+  if (h.frame !== here()) return signal('user-error', 'This row belongs to another frame') as never;
+  if (!s) return signal('user-error', 'That row is no longer shown') as never;
+  if (s.row.epoch !== h.epoch) return signal('user-error', 'The session on that row was replaced; refresh the list and choose it again') as never;
+  if (!s.row.sid || typeof h.epoch !== 'number') return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
+  return { sid: s.row.sid, epoch: h.epoch };
+}
 Ed.blockingEditorPrimitive('%agent-sessions-open', 'SHOW?', 'Open the session list, refreshed from the hub, and show it when SHOW? (internal).', async ([display]) => openList(L.truthy(display)));
 Ed.blockingEditorPrimitive('%agent-session-reopen', '', 'Open the session in the current transcript again and return #t, or #f when the current buffer shows no session (internal).', async () => {
   const b = E.current, frame = here(), s = b.meta?.locals?.agentSession as { sid: string } | undefined;
@@ -301,7 +311,7 @@ function identity(sid = selected()): { sid: string; epoch: number } {
   return signal('user-error', 'No displayed incarnation for this session; select it explicitly') as never;
 }
 const isList = (b: EdBuffer) => list?.buffer === b;
-Ed.agentSessions = { rpc, show, open, selected, identity, isList, state, onChange };
+Ed.agentSessions = { rpc, show, open, selected, identity, isList, state, onChange, target };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
@@ -328,7 +338,7 @@ CMD('agent-session-remove', '', '', 'End and forget the selected hub session, af
 {
   const map = new Ed.Keymap(); L.set('agent-sessions-mode-map', map); Ed.modeParents.set('agent-sessions-mode', 'special-mode');
   E.aux.set('agent-sessions-mode:motion', map); E.aux.set('agent-sessions-mode:normal', map);
-  for (const [key, cmd] of [['p', 'agent-prompt-compose'], ['q', 'quit-window']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
+  Ed.defineKey(map, Ed.kbd('q'), intern('quit-window'));
   if (steer) for (const [key, cmd] of [['a', 'agent-session-start'], ['c', 'agent-session-cancel'], ['D', 'agent-session-remove'], ['!', 'agent-session-answer']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
 }
 const prevMeta = H.bufferMeta;

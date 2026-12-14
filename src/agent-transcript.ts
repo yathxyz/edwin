@@ -148,13 +148,21 @@ L.D('%agent-show-diff', 'VIEW SEQ TEXT', 'Show TEXT, the diffs of tool SEQ in VI
   b.mode = 'markdown-mode'; b.text = L.S.str(text); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
   Ed.popToBuffer(b, true); Ed.scheduleRender(); return false;
 });
-CMD('agent-session-recall', '', '', 'Recall the immutable journal prompt at or before point into a new durable draft (R), preserving its content blocks.', async () => {
-  const b = E.current, m = needMeta(b), s = m.spans.findLast(s => s.kind === 'prompt' && s.start <= b.pt);
-  if (!s || !s.hasBlocks) return signal('user-error', 'No earlier prompt to recall');
-  const id = await Ed.agentSessions.rpc('agent-session-recall', [m.sid, s.seq, m.epoch]);
-  if (typeof id !== 'string') return signal('user-error', 'No recalled prompt draft returned');
-  await Ed.agentSessions.show(id); return false;
-});
+/* A draft's target from a view of this frame: the incarnation it displays, never a reported session. */
+function target(x: SchemeValue): { sid: string; epoch: number } {
+  const { v } = viewOf(x);
+  if (v.frame !== (E.frame ?? E.implicit)) return signal('user-error', 'This transcript view belongs to another frame') as never;
+  if (needMeta(v.buffer).observed === true) return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
+  return { sid: v.sid, epoch: v.epoch };
+}
+/* The prompt at or before point in VIEW, which the selected window shows: a redefined key cannot recall elsewhere. */
+function recalled(x: SchemeValue): { sid: string; epoch: number; seq: number } {
+  const t = target(x), b = (x as unknown as View).buffer;
+  if (E.sel?.buffer !== b) return signal('user-error', 'This view is not the selected transcript') as never;
+  const s = needMeta(b).spans.findLast(s => s.kind === 'prompt' && s.start <= b.pt);
+  if (!s || !s.hasBlocks) return signal('user-error', 'No earlier prompt to recall') as never;
+  return { ...t, seq: s.seq };
+}
 
 Ed.modeParents.set(MODE, 'markdown-mode'); Ed.MODE_NAMES[MODE] = 'Agent Transcript';
 CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdown fontification.', () => {
@@ -164,15 +172,13 @@ CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdo
   const map = new Ed.Keymap(MODE + '-map'); L.set(MODE + '-map', map);
   E.aux.set(MODE + ':motion', map); E.aux.set(MODE + ':normal', map);
   for (const [key, cmd] of [
-    ['R', 'agent-session-recall'],
-    ['p', 'agent-prompt-compose'], ['g r', 'agent-sessions-refresh'], ['q', 'quit-window'],
+    ['g r', 'agent-sessions-refresh'], ['q', 'quit-window'],
     ...(steer ? [['P', 'agent-session-quick-prompt'], ['c', 'agent-session-cancel'], ['!', 'agent-session-answer'],
       ['m', 'agent-session-mode'], ['o', 'agent-session-config']] : []),
   ]) {
     Ed.defineKey(map, key, intern(cmd));
   }
 }
-L.put(intern('agent-session-recall'), 'evil-repeat', intern('abort'));
 /* Touch only takes over the text surface of an agent view. Modelines, other buffers and physical
    mouse input stay with the editor's ordinary DOM handlers, including on hybrid devices. */
 const anchors = new WeakMap<EdWindow, { buffer: EdBuffer; point: number; ver: number; start: number }>();
@@ -266,6 +272,6 @@ function wireTouch(f: EdFrame) {
 const wire = H.wireFrame;
 H.wireFrame = f => { wire?.(f); wireTouch(f); };
 for (const f of E.frames) wireTouch(f);
-(Ed as typeof Ed & { agentTranscript: { install: typeof install } }).agentTranscript = { install };
+Ed.agentTranscript = { install, target, recalled };
 try { L.evalText("(require 'agent-transcript)"); } catch (e) { Ed.message(`Error in agent-transcript.scm: ${Ed.errorText(e)}`); }
 };

@@ -268,7 +268,14 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
   }
   if (options.steer) {
     command('agent-prompt-send', async (args, buf) => {
-      const d = selected(args, buf); writable(d.key); sending.add(d.key);
+      const d = selected(args, buf); writable(d.key);
+      // The destinations the user confirmed: another frame's retarget since then refuses the send.
+      if (args[1] !== undefined) {
+        const confirmed = targetsOf(args[1], true);
+        if (confirmed.length !== d.targets.length || confirmed.some((t, i) => !same(t, d.targets[i])))
+          fail('The destinations changed since you confirmed; nothing was sent');
+      }
+      sending.add(d.key);
       try {
         const p = await snapshot(d), sent: string[] = [];
         if (!p.targets.length) fail(`This draft has no remaining destinations.${uncertain(d)}`);

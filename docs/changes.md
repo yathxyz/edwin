@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Agent prompt drafts are now Scheme (`scm/agent-prompts.scm`), with the
+  same commands and keys. Sending a draft (`C-c C-c`) or a quick prompt
+  now asks `y or n` with the destinations it will send to, and sends
+  nothing if another window retargets the draft before you answer.
+  Compose, load and the destination picker offer only sessions open in
+  this frame (transcripts and the session list); they no longer take a
+  typed session id, and the destination picker adds one session at a time.
+  `R` recalls only from the transcript in the selected window.
 - The agent session list is now laid out by Scheme (`scm/agent-sessions.scm`):
   redefine its columns, groups, row layout or keys there. Each Edwin client
   has its own list, so showing all exited sessions (`e`, `TAB`) no longer

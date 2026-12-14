@@ -8,6 +8,7 @@ import { FakeAgentHub } from './fake-agent-hub.mts';
 import { makeDir, startEdwind as launchEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
 import { freshFrame } from './frame-runtime.mts';
+import { schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: classic-script frame runtime and extensible ACP JSON
 const require = createRequire(import.meta.url);
@@ -52,10 +53,23 @@ async function pending(sid: string, req: number, total = 1) {
     await sleep(10);
   }
 }
+let run: (expr: string) => Promise<any>; // any: a Scheme value
 async function frame() {
   if (Ed) { await until(() => Ed.sync.state === 'online', 'frame reconnect'); return; }
   Ed = loadEdwin(createHost({ storage: memoryStorage(), workers: false })); E = Ed.E; L = (globalThis as Core).L;
   await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'agent-prompt-test' }); await Ed.whenIdle();
+  run = schemeRunner(Ed, L); L.evalText(draftLookup);
+}
+// (test--draft ID) is this frame's handle for the draft ID names.
+const draftLookup = `(define (test--draft id)
+  (let loop ((from 0))
+    (let ((rs (vector-ref (agent-drafts from 64) 1)))
+      (cond ((null? rs) (error "no such draft" id))
+            ((assoc (substring id 20 (- (string-length id) 1)) (map (lambda (r) (cons (vector-ref r 1) (vector-ref r 0))) rs)) => cdr)
+            (else (loop (+ from 64)))))))`;
+async function command(name: string) {
+  Ed.feedKey(`<cmd:${name}>`, true);
+  await until(() => !Ed.E.mini && E.current.meta?.locals?.agentPrompt, `${name} to show a draft`);
 }
 async function keys(text: string) { for (const k of Ed.kbd(text).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); }
 // A device key, as the host feeds a physical key press, typed once PROMPT is shown.
@@ -106,16 +120,16 @@ test('basic Markdown draft retains edited text after abandon, buffer kill and da
 
 
 test('prompt minor keys outrank Markdown/Evil, drain local edits and send exactly previewed JSON; abandon retains', async () => {
-  await frame(); await Ed.agentSessions.open('alpha');
-  await L.call('agent-prompt-compose', ['alpha']); const draft = E.current;
+  await frame(); const alpha = await Ed.agentSessions.open('alpha');
+  await command('agent-prompt-compose'); const draft = E.current;
   assert.equal(draft.mode, 'markdown-mode'); assert.equal(Ed.localValue(draft, 'agent-prompt-enabled'), true);
   Ed.insertText(draft, 'local edits before preview\n');
   await keys('C-c C-p');
   const preview = JSON.parse(Ed.getBuffer('*Agent Prompt Preview*').text); assert.equal(preview.blocks[0].text, 'local edits before preview\n');
-  show(draft); await keys('C-c C-c');
+  show(draft); await keys('C-c C-c'); await press(/y or n/, 'y');
   const call = hub.calls.filter(c => c.path === '/v1/sessions/alpha/prompt').at(-1)!;
   assert.deepEqual(withoutId(call.body!), { epoch: preview.targets[0].epoch, blocks: preview.blocks });
-  await L.call('agent-prompt-compose', ['alpha']); const abandoned = E.current; Ed.insertText(abandoned, 'retained unsent');
+  show(alpha); await command('agent-prompt-compose'); const abandoned = E.current; Ed.insertText(abandoned, 'retained unsent');
   const mark = hub.calls.length; await keys('C-c C-k');
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
   assert.equal((await value('agent-prompt-preview', [abandoned.id])).blocks[0].text, 'retained unsent');
@@ -125,10 +139,15 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
   const { Ed: ed, L: l } = freshFrame(mode);
   await ed.bootServed({ device: `draft-${mode}`, transport: transport(dir.cfg.socket) });
   t.after(() => ed.sync.shutdown());
-  await ed.agentSessions.open('alpha');
-  const call = (action: string, arg?: string) => l.call('agent-prompt-' + action, arg ? [arg] : []);
-  function frame(name: string) {
-    const f = ed.makeFrame(null, { buffer: ed.getBufferCreate(name), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const transcript = await ed.agentSessions.open('alpha'), run = schemeRunner(ed, l); l.evalText(draftLookup);
+  const call = (action: string, id?: string) => run(`(agent-prompt-${action}${id ? ` (test--draft "${id}")` : ''})`);
+  // Answer the send's fresh y in the frame that asks.
+  const confirm = async () => {
+    for (let i = 0; i < 400 && !/y or n/.test((ed.E.frame ?? ed.E.implicit).prompt ?? ''); i++) await sleep(5);
+    ed.feedKey('y', true); await ed.whenIdle();
+  };
+  function frame(name: string, buffer = ed.getBufferCreate(name)) {
+    const f = ed.makeFrame(null, { buffer, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
     ed.selectFrame(f); t.after(() => f.destroy()); return f;
   }
   // Deliver the real hub/buffer reply after moving keyboard focus.
@@ -138,24 +157,28 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
       const result = await original(...args); move(args[0]); return result;
     });
   };
-  const stale = (e: Core) => assert.equal(e.kind, 'stale-layout');
   for (const action of ['compose', 'open']) await t.test(`late ${action} never replaces the new selection`, async () => {
     const id = await value('agent-prompt-create', [target('alpha')]);
-    const other = frame('other draft frame'), a = frame('draft opener'), left = a.sel, right = ed.splitWindow(left, 'right');
+    const other = frame('other draft frame'), a = frame('draft opener', action === 'compose' ? transcript : undefined);
+    const left = a.sel, right = ed.splitWindow(left, 'right'), shown = left.buffer;
     const hook = action === 'compose'
       ? late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-create') ed.selectFrame(other); })
       : late(ed.sync, 'open', () => ed.selectWindow(right));
-    try { await call(action, action === 'compose' ? 'alpha' : id).catch(stale); } finally { hook.mock.restore(); }
+    try { await call(action, action === 'open' ? id : undefined).catch(e => assert.match(e.message, /frame changed/)); } finally { hook.mock.restore(); }
     assert.equal(ed.E.sel, action === 'compose' ? other.sel : right);
-    assert.equal(left.buffer.name, 'draft opener');
-    assert.equal(ed.E.current.name, action === 'compose' ? 'other draft frame' : 'draft opener');
+    assert.equal(left.buffer, shown);
+    assert.equal(ed.E.current.name, action === 'compose' ? 'other draft frame' : shown.name);
   });
   for (const action of ['abandon', 'send']) await t.test(`late ${action} leaves both return entries intact`, async () => {
     const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'frame-owned reply' }]);
     const a = frame(`from A ${action}`); await call('open', id);
     const b = frame(`from B ${action}`); await call('open', id); ed.selectFrame(a);
     const hook = late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-' + action) ed.selectFrame(b); });
-    try { await call(action).catch(stale); } finally { hook.mock.restore(); }
+    try {
+      const done = call(action).catch(e => assert.match(e.message, /frame changed/));
+      if (action === 'send') await confirm();
+      await done;
+    } finally { hook.mock.restore(); }
     assert.equal(ed.E.frame, b); assert.equal(ed.E.current.id, id);
     await call('abandon'); assert.equal(ed.E.current.name, `from B ${action}`);
     ed.selectFrame(a); await call(action); assert.equal(ed.E.current.name, `from A ${action}`);
@@ -165,7 +188,7 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
     const a = frame('draft cleanup'); await call('open', id); a.sel.dedicated = true;
     const hook = t.mock.method(ed.agentSessions, 'rpc');
     try {
-      await assert.rejects(call('send'), { kind: 'dedicated-window' });
+      const refused = assert.rejects(call('send'), /dedicated/i); await confirm(); await refused;
       assert.deepEqual((await value('agent-prompt-preview', [id])).targets, []);
       a.sel.dedicated = false; await call('send');
       assert.equal(hook.mock.calls.filter((c: Core) => c.arguments[0] === 'agent-prompt-send').length, 1);
@@ -174,6 +197,45 @@ for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mo
   });
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`two frames of one owner edit one draft; the send keeps what it confirmed (${mode})`, async t => {
+  const frames = await Promise.all([1, 2].map(async n => {
+    const { Ed: ed, L: l } = freshFrame(mode);
+    await ed.bootServed({ device: `shared-draft-${mode}-${n}`, transport: transport(dir.cfg.socket) });
+    t.after(() => ed.sync.shutdown());
+    await ed.agentSessions.open('alpha'); l.evalText(draftLookup);
+    return { ed, l, run: schemeRunner(ed, l) };
+  }));
+  const [a, b] = frames, prompt = (ed: Core) => (ed.E.frame ?? ed.E.implicit).prompt ?? '';
+  const asking = async (ed: Core) => { for (let i = 0; i < 400 && !/y or n/.test(prompt(ed)); i++) await sleep(5); assert.match(prompt(ed), /y or n/); };
+  const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'shared ' }]);
+  for (const f of frames) await f.run(`(agent-prompt-open (test--draft "${id}"))`);
+  const [da, db] = frames.map(f => f.ed.E.current);
+  assert.equal(da.id, id); assert.equal(db.id, id);
+  await t.test('a retarget from the other frame while one asks refuses the send', async () => {
+    const posts = hub.calls.filter(c => c.path.endsWith('/prompt')).length;
+    const sending = a.run('(agent-prompt-send)').catch(e => e); await asking(a.ed);
+    await value('agent-prompt-targets', [id, [target('beta')]]);
+    a.ed.feedKey('y', true); assert.match((await sending).message, /destinations changed since you confirmed; nothing was sent/);
+    assert.equal(hub.calls.filter(c => c.path.endsWith('/prompt')).length, posts);
+    await value('agent-prompt-targets', [id, [target('alpha')]]);
+  });
+  await t.test('an edit the other frame makes during the send stays in the draft, unsent', async () => {
+    da.pt = da.rope.length; a.ed.insertText(da, 'from A'); await until(() => db.text.endsWith('from A'), 'B sees A');
+    const posts = hub.calls.filter(c => c.path === '/v1/sessions/alpha/prompt').length;
+    const sending = a.run('(agent-prompt-send)'); await asking(a.ed);
+    a.ed.feedKey('y', true);
+    // B types once the hub has the prompt, before A's send returns.
+    await until(() => hub.calls.filter(c => c.path === '/v1/sessions/alpha/prompt').length > posts, 'the POST');
+    db.pt = db.rope.length; b.ed.insertText(db, ' and B'); await sending;
+    assert.equal(hub.calls.filter(c => c.path === '/v1/sessions/alpha/prompt').at(-1)!.body!.blocks[0].text, 'shared from A');
+    await until(() => !db.inflight && !db.queue?.length, 'B acknowledged');
+    const after = await value('agent-prompt-preview', [id]);
+    assert.equal(after.blocks[0].text, 'shared from A and B', 'the late edit is kept');
+    assert.deepEqual(after.targets, [], 'its only destination was sent to');
+    // Sending the edited draft again needs a new destination and a new fresh y.
+    await assert.rejects(b.run('(agent-draft-send (test--draft "' + id + '"))'), /no remaining destinations/);
+  });
+});
 
 test('permission can be answered globally from another buffer and stale/competing outcomes remain errors', async () => {
   await frame();
@@ -275,22 +337,27 @@ test('mode and config choices carry the incarnation whose offered options were d
   }
 });
 
-test('quick, compose, named reuse and explicit retarget keep the incarnation selected before a frame picker resumes', async () => {
+test('quick, compose, named reuse and retarget keep the incarnation shown before a frame picker resumes', async () => {
   await frame();
   const named = await value('agent-prompt-create', [{ text: 'named picker content' }]);
   await value('agent-prompt-save', [named, 'picker identity fixture']);
   for (const action of ['quick', 'compose', 'named', 'targets']) {
     const sid = `frame-${action}-race`, old = hub.add(sid), draft = action === 'targets' ? await value('agent-prompt-create', [{ text: 'retarget content' }]) : null;
-    if (action === 'quick') await Ed.agentSessions.open(sid);
+    // A destination is an incarnation this frame shows.
+    await Ed.agentSessions.open(sid);
     show(Ed.getBufferCreate('*Prompt picker elsewhere*'));
-    const rejected = action === 'quick' ? rejectingPicker('agent-session-quick-prompt', [undefined, sid]) : action === 'compose' ? rejectingPicker('agent-prompt-compose') : action === 'named' ? rejectingPicker('agent-prompt-load', ['picker identity fixture']) : rejectingPicker('agent-prompt-targets', [undefined, draft]);
-    const prompt = action === 'quick' ? `Prompt ${sid}: ` : action === 'targets' ? 'Targets (comma separated): ' : 'Agent session: ';
+    const rejected = action === 'quick' ? rejectingPicker('agent-session-quick-prompt', [undefined, sid])
+      : assert.rejects(run(action === 'compose' ? '(agent-prompt-compose)' : action === 'named' ? '(agent-prompt-load)' : `(agent-prompt-targets (test--draft "${draft}"))`), /session.*replaced/i);
+    if (action === 'named') { await until(() => E.mini?.prompt === 'Reuse prompt: ', 'named prompt picker'); await mini('picker identity fixture'); }
+    const prompt = action === 'quick' ? `Prompt ${sid}: ` : action === 'targets' ? 'Add destination (0 chosen): ' : 'Agent session: ';
     await until(() => E.mini?.prompt === prompt, 'incarnation-bearing prompt picker');
-    const choice = action === 'quick' ? 'retained quick text' : action === 'targets' ? `${sid}@${old.createdAt}` : `${sid} (${old.createdAt})`;
-    if (action !== 'quick') assert.ok(E.mini.completer('').includes(choice), 'completion shows the captured incarnation');
+    const choice = action === 'quick' ? 'retained quick text' : sid;
+    if (action !== 'quick') assert.ok(E.mini.completer('').includes(choice), 'completion offers the shown session');
     const mark = hub.calls.length, replacement = hub.add(sid);
     replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
-    await mini(choice); await rejected;
+    await mini(choice);
+    if (action === 'targets') { await until(() => E.mini?.prompt === 'Add destination (1 chosen): ', 'the next destination'); await mini('(done choosing)'); }
+    await rejected;
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST' && c.path.endsWith('/prompt')).length, 0);
     if (draft) assert.deepEqual((await value('agent-prompt-preview', [draft])).targets, []);
   }
@@ -580,8 +647,8 @@ test('source buffer and Visual region attach to a draft elsewhere, without pasti
   await frame();
   const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'please review' }]);
   const b = Ed.getBufferCreate('*Attachment source*'); b.text = 'source region text'; b.pt = 12; b.mark = 7; b.visual = 'char'; b.evilState = 'visual'; show(b);
-  await L.call('agent-prompt-attach-buffer', [b.name, id]);
-  await L.call('agent-prompt-attach-region', [id]);
+  await run(`(agent-draft-attach (test--draft "${id}") (get-buffer "${b.name}"))`);
+  await run(`(agent-draft-attach (test--draft "${id}") 'region)`);
   const preview = await value('agent-prompt-preview', [id]);
   assert.equal(preview.blocks[0].text, 'please review');
   assert.equal(preview.blocks[1].resource.text, 'source region text'); assert.equal(preview.blocks[2].resource.text, 'region');
@@ -790,11 +857,15 @@ test('a SID given from Scheme must be displayed; Edwin never targets whatever th
   const sid = 'undisplayed-sid', old = hub.add(sid, [{ seq: 1, e: 'session', modes: { availableModes: [{ id: 'auto', name: 'Automatic' }] }, configOptions: [{ id: 'model', options: [{ value: 'large' }] }] }]);
   const replacement = { ...structuredClone(old), createdAt: old.createdAt + 1 }; hub.sessions.set(sid, replacement); hub.emit('session', replacement);
   await value('agent-prompt-save', [await value('agent-prompt-create', [{ text: 'named for an undisplayed SID' }]), 'undisplayed SID fixture']);
+  const noSid = await value('agent-prompt-create', [{ text: 'no SID' }]);
   const mark = hub.calls.length, drafts = (await value('agent-prompt-drafts') as Msg[]).length;
   // Cancel, remove, diff, recall and visit-location take no SID: they act only on the view at point.
   for (const [command, args] of [['agent-session-mode', ['auto', sid]], ['agent-session-config', ['model', 'large', sid]],
-    ['agent-session-quick-prompt', ['to whichever incarnation', sid]], ['agent-prompt-compose', [sid]], ['agent-prompt-load', ['undisplayed SID fixture', sid]]] as const)
+    ['agent-session-quick-prompt', ['to whichever incarnation', sid]]] as const)
     await assert.rejects(L.call(command, [...args]), /no displayed incarnation/i, command);
+  // Drafts take no SID at all: only a transcript view or a session list row this frame shows.
+  for (const expr of [`(agent-draft "${sid}")`, `(agent-draft-targets (test--draft "${noSid}") '("${sid}"))`])
+    await assert.rejects(run(expr), /Expected an agent/, expr);
   assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), []);
   assert.equal((await value('agent-prompt-drafts') as Msg[]).length, drafts, 'no draft was bound to the hub-listed incarnation');
 });
