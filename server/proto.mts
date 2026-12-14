@@ -204,7 +204,7 @@ export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number
 export interface DisplayMsg {
   t: 'display'; buf: string; how: string; point?: number; rid?: string;
   // Only an owner's display carries a stop receipt; step displays omit kind.
-  debugger?: 'condition' | 'saved' | 'step' | (DebugStopReceipt & { kind?: 'condition' | 'saved' });
+  debugger?: 'condition' | 'saved' | 'step' | (DebugStopReceipt & { kind?: 'condition' | 'saved' | 'inspector' });
 }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }

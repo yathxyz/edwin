@@ -772,6 +772,7 @@ in
   edit-lisp = suite "lisp" [
     "threads.test.mts"
     "debug.test.mts"
+    "inspector-facts.test.mts"
     "debug-stop-work.test.mts"
   ];
 

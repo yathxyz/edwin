@@ -1745,7 +1745,7 @@ interface EdHooks {
   saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   captureCloseGuard?: (b: EdBuffer) => (() => void) | undefined;
-  debuggerLayoutProtects?: (b: EdBuffer) => boolean;
+  debuggerLayoutActive?: boolean;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
@@ -2142,6 +2142,7 @@ interface EdApi {
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
   prepareBrowserConfig(): Promise<void>;
+  loadDeferredConfig(): void;
   loadUserInit(): string | null;
   applyInitialScratchOptions(): void;
   finishStartup(): void;
@@ -2315,13 +2316,20 @@ interface EdDebugFrame {
   locals: () => Iterable<EdDebugFact>;
 }
 interface EdDebugRows { text: string; point: number; rows: Map<number, number> }
+interface EdInspectorRows extends EdDebugRows {
+  /** Zero-based character offset of the host warning row, if present. */
+  warning?: number;
+}
 interface EdSchemeDevelopment {
-  duringDebugLayout<T>(protects: (b: EdBuffer) => boolean, run: () => T): T;
+  duringDebugLayout<T>(run: () => T): T;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
   debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
   debugLines(value: SchemeValue, count: number): string[];
   renderDebugFrames(style: 'local' | 'daemon', header: string, frames: Iterable<EdDebugFrame>,
     decorate: (handle: SchemeValue) => SchemeValue, check: () => void): EdDebugRows;
+  renderInspector(style: 'local' | 'daemon', title: string, depth: number, page: number, more: boolean,
+    parts: readonly [string, SchemeValue][], line: string, check: () => void,
+    call: (name: string, ...args: SchemeValue[]) => SchemeValue, explicit?: boolean, partsExhausted?: boolean): EdInspectorRows;
   evaluate(req: EdSchemeRequest): boolean;
   callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;

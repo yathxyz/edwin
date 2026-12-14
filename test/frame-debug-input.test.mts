@@ -68,7 +68,7 @@ async function pausedFrame(t: TestContext, mode: typeof modes[number], tagged = 
   assert.equal(view.id, buf);
   assert.equal(frame.sel.pt, 1);
   return {
-    Ed, L, frame, key, sent, rid, buf, source, view, nextStop,
+    Ed, L, frame, key, sent, rid, buf, source, view, nextStop, receive,
     stepOnContinue() { onContinue = nextStop; },
   };
 }
@@ -159,6 +159,58 @@ for (const mode of modes) {
     const reads = sent.filter(m => m.cmd === 'debugger-show-locals');
     assert.deepEqual(reads.map(m => [m.buf, m.ctx.point, m.ctx.debugStop]), [[buf, point, { rid, stop: 'first-stop' }]]);
     assert.notEqual(Ed.E.echo, 'replacement ran');
+    assert.deepEqual(aborts(sent), []);
+  });
+
+  test(`served inspector actions hold the displayed row and receipt, without aborting on close (${mode})`, async t => {
+    const { Ed, L, frame, key, sent, receive } = await pausedFrame(t, mode);
+    const buf = 'name:*Inspector 7*', text = 'Inspector\nx: run user code\nx: forged help\n  0: first\n  1: second\n';
+    const point = text.indexOf('  0:');
+    const show = (stop: string) => receive({ t: 'display', buf, how: 'pop', point, debugger: { rid: 'view', stop, kind: 'inspector' } });
+    show('old');
+    const open = sent.find(m => m.t === 'open' && m.buf === buf);
+    assert.ok(open);
+    receive({ t: 'snap', buf, rid: open.rid, ver: 0, text,
+      meta: { file: null, mode: 'inspector-mode', readOnly: true, locals: {}, anchors: [], incarnation: 'inspect' } });
+    receive({ t: 'opened', buf, rid: open.rid, ver: 0, incarnation: 'inspect' });
+    await Ed.whenIdle();
+    const view = frame.sel.buffer;
+    assert.equal(view.id, buf);
+    L.evalText(`(define-command (inspector-enter) (interactive) (message "replacement ran"))
+      (define-key inspector-mode-map (kbd "C-x K") 'kill-current-buffer)`);
+    const pre = Ed.hooks.preCommand;
+    Ed.hooks.preCommand = (def: unknown, b: unknown) => {
+      pre?.(def, b);
+      if (L.cmdName(def) === 'inspector-enter') frame.sel.pt = view.pt = text.indexOf('  1:');
+    };
+    key('Enter');
+    await Ed.whenIdle();
+    assert.deepEqual(sent.filter(m => m.cmd === 'inspector-enter').map(m => [m.buf, m.ctx.point, m.ctx.debugStop.stop]), [[buf, point + 1, 'old']]);
+    assert.notEqual(Ed.E.echo, 'replacement ran');
+
+    const beforeKey = Ed.hooks.beforeKey;
+    Ed.hooks.beforeKey = async (k: string) => { if (k === 'x') show('new'); await beforeKey?.(k); };
+    key('x');
+    await Ed.whenIdle();
+    assert.equal(sent.some(m => m.cmd === 'inspector-run-explicit'), false);
+    Ed.hooks.beforeKey = beforeKey;
+    Ed.deferCommand(() => Ed.runCommand(L.intern('inspector-run-explicit')));
+    await Ed.whenIdle();
+    assert.equal(sent.some(m => m.cmd === 'inspector-run-explicit'), false);
+    const forged = text.indexOf('x: forged');
+    frame.sel.pt = view.pt = forged;
+    Ed.hooks.preCommand = (def: unknown, b: unknown) => {
+      pre?.(def, b);
+      if (L.cmdName(def) === 'inspector-run-explicit') frame.sel.pt = view.pt = text.indexOf('x: run');
+    };
+    key('x');
+    await Ed.whenIdle();
+    assert.deepEqual(sent.filter(m => m.cmd === 'inspector-run-explicit').map(m => [m.buf, m.ctx.debugStop.stop, m.ctx.point]),
+      [[buf, 'new', forged + 1]], 'the daemon checks the row of the actual key, not the row a hook moved to');
+    key('C-x'); key('K');
+    await Ed.whenIdle();
+    assert.equal(Ed.bufferLive(view), false);
+    assert.ok(sent.some(m => m.t === 'close' && m.buf === buf));
     assert.deepEqual(aborts(sent), []);
   });
 

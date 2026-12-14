@@ -356,3 +356,192 @@ test('daemon locals truncate the lexical scan without restricting frame eval or 
     assert.equal((await client.next(m => m.rid === rid && m.t === 'result')).value, '120');
   }
 });
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector navigation binds the displayed part, not mutable layout or command text (${mode})`, async t => {
+  const { Ed, L, EdHost } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = show(t, Ed, Ed.getBufferCreate('inspector-origin'));
+  const key = async (k: string, keyboard = true) => { Ed.feedKey(k, keyboard, frame, keyboard); await Ed.whenIdle(); };
+  const v = L.S.evalString('(vector 17 42)'), reads: number[] = [];
+  Object.defineProperty(v, 1, { get() { reads.push(1); return 42; } });
+  L.S.evalString(`(define inspector-layout-original %inspector-layout)
+    (define (%inspector-layout . args)
+      (let ((layout (apply inspector-layout-original args)))
+        (vector "x: run getter for a different part" (vector-ref layout 1))))`);
+  L.call('inspect', [v]);
+  const b = frame.sel.buffer;
+  assert.equal(reads.length, 0, 'building a page may not invoke a getter');
+  assert.match(b.text, /0:  0 = 17/);
+  b.pt = b.text.indexOf('  1:');
+  Object.defineProperty(v, 1, { get() { reads.push(2); return 99; } });
+  L.S.evalString(`(define inspector-hostile-ran #f)
+    (define-command (inspector-enter) (interactive) (set! inspector-hostile-ran #t))`);
+  await key('RET');
+  assert.equal(L.get('inspector-hostile-ran'), false);
+  const warning = b.text.indexOf('x: run user code');
+  assert.ok(warning > 0);
+  const initialPoint = b.pt;
+  const counterfeit = b.text.indexOf('x: run getter for a different part');
+  assert.ok(counterfeit > warning);
+  for (const point of [counterfeit + 4, 0]) {
+    b.pt = point;
+    await key('x');
+    assert.equal(reads.length, 0, 'neither the title nor layout help authorizes a getter');
+    assert.match(Ed.E.echo, /warning/i);
+  }
+  assert.equal(frame.sel.buffer, b);
+  assert.equal(initialPoint, warning, 'the getter page starts on its host warning');
+  Object.defineProperty(v, 1, { get() { reads.push(3); return -1; } });
+  b.pt = warning + 4;
+  await key('<cmd:inspector-run-explicit>');
+  assert.deepEqual(reads, [], 'naming the callback command is not the warned key');
+  await key('x');
+  assert.deepEqual(reads, [1]);
+  assert.match(b.text, /^Inspector: 42\n/);
+
+  L.S.evalString(`(define layout-held (get-buffer "*Inspector*"))
+    (define inspector-original inspector-layout-original)
+    (define (%inspector-layout . args)
+      (guard (e (else #f)) (kill-buffer layout-held))
+      (set! held-inspector-page (car (reverse args)))
+      (let ((layout (apply inspector-original args)))
+        (vector (vector-ref layout 0) (list->vector (reverse (vector->list (vector-ref layout 1)))))))
+    (define held-inspector-page #f)`);
+  await key('l'); await key('l');
+  assert.equal(frame.sel.buffer, b);
+  assert.equal(Ed.bufferLive(b), true);
+  assert.ok(b.text.indexOf('  1:') < b.text.indexOf('  0:'), 'custom ordering applies to whole records');
+  b.pt = b.text.indexOf('  0:');
+  await key('RET');
+  assert.match(b.text, /^Inspector: 17\n/);
+  assert.throws(() => L.S.evalString('(debugger-page held-inspector-page)'), /active debugger page/);
+  assert.deepEqual(reads, [1]);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector bounds cyclic nesting and refuses explicit descent at the limit (${mode})`, async t => {
+  const { Ed, L, EdHost } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = show(t, Ed, Ed.getBufferCreate('inspector-cycle-origin'));
+  const key = async (k: string) => { Ed.feedKey(k, true, frame, true); await Ed.whenIdle(); };
+  const v = L.call('vector', [false, false]);
+  v[0] = v;
+  let called = 0;
+  Object.defineProperty(v, 1, { get() { called++; return 42; } });
+  L.call('inspect', [v]);
+  const b = frame.sel.buffer;
+  for (let depth = 1; depth < 15; depth++) await key('RET');
+  b.pt = b.text.indexOf('  1:');
+  await key('RET');
+  assert.match(b.text, /^Inspector: property getter\n/);
+  assert.match(b.text, /depth limit.*16/i);
+  assert.doesNotMatch(b.text, /x: run user code/);
+  await key('x');
+  assert.equal(called, 0);
+  await key('l');
+  assert.doesNotMatch(b.text, /depth limit/i);
+  await key('RET');
+  assert.match(b.text, /depth limit.*16/i);
+  const capped = { text: b.text, ver: b.ver };
+  await key('RET');
+  assert.deepEqual({ text: b.text, ver: b.ver }, capped);
+  assert.match(Ed.E.echo, /depth limit/i);
+  await key('l');
+  assert.doesNotMatch(b.text, /depth limit/i);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector bounds iterator work across pages and sibling visits (${mode})`, async t => {
+  const { Ed, L, EdHost } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = show(t, Ed, Ed.getBufferCreate('inspector-budget-origin'));
+  const key = async (k: string) => { Ed.feedKey(k, true, frame, true); await Ed.whenIdle(); };
+  const large = () => new Map(Array.from({ length: 1100 }, (_, i) => [i, i]));
+  const v = L.call('vector', [large(), large(), ...Array.from({ length: 64 }, (_, i) => i)]);
+  const S = L.S, parts = S.debugParts;
+  let visited = 0, pulls = 0;
+  S.debugParts = function* (...args: unknown[]) {
+    const it = parts(...args);
+    for (;;) {
+      pulls++;
+      const step = it.next();
+      if (step.done) return;
+      visited++;
+      yield step.value;
+    }
+  };
+  L.call('inspect', [v]);
+  const b = frame.sel.buffer;
+  await key('RET');
+  assert.ok(visited >= 128 && visited <= 130, 'render only one page per node with bounded lookahead');
+  assert.match(b.text, /^  63:/m);
+  await key('n');
+  const next = b.text, checked = pulls;
+  await key('p'); await key('n');
+  assert.equal(b.text, next);
+  assert.equal(pulls, checked, 'revisiting a page does not rescan the iterator');
+  for (let page = 2; page < 8; page++) await key('n');
+  assert.match(b.text, /^  511:/m);
+  await key('l');
+  const rightRows = 1024 - visited;
+  b.pt = b.text.indexOf('  1:');
+  await key('RET');
+  for (let page = 1; page * 64 < rightRows; page++) await key('n');
+  assert.match(b.text, /traversal limit.*1024/i, 'a popped sibling still counts against the traversal limit');
+  assert.match(b.text, new RegExp(`^  ${rightRows - 1}:`, 'm'));
+  assert.doesNotMatch(b.text, new RegExp(`^  ${rightRows}:`, 'm'));
+  assert.equal(visited, 1024);
+  const atLimit = b.text, finalPulls = pulls;
+  await key('n'); await key('p'); await key('n');
+  assert.equal(b.text, atLimit);
+  assert.equal(pulls, finalPulls, 'at the cap only cached pages can be revisited');
+  await key('l');
+  const parent = b.text;
+  await key('RET');
+  assert.match(Ed.E.echo, /traversal limit.*1024/i);
+  assert.equal(b.text, parent, 'exhaustion refuses the descent without replacing the parent');
+  assert.equal(pulls, finalPulls, 'entering another sibling at the cap cannot scan its iterator');
+  await key('n');
+  assert.match(b.text, /^  64:/m, 'the parent can still display its already-captured lookahead');
+  assert.doesNotMatch(b.text, /^  65:/m);
+  await key('p');
+  assert.match(b.text, /^  1:/m);
+  assert.equal(pulls, finalPulls);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a failed explicit inspector action cannot be retried on the same display (${mode})`, async t => {
+  const { Ed, L, EdHost } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = show(t, Ed, Ed.getBufferCreate('inspector-getter-error-origin'));
+  const key = async (k: string) => { Ed.feedKey(k, true, frame, true); await Ed.whenIdle(); };
+  const v = L.call('vector', [false]);
+  let attempts = 0;
+  Object.defineProperty(v, 0, { get() { attempts++; throw new L.S.SchemeError('user-error', 'getter failed'); } });
+  L.call('inspect', [v]);
+  const b = frame.sel.buffer;
+  await key('RET');
+  await key('x');
+  assert.match(Ed.E.echo, /getter failed/i);
+  assert.equal(attempts, 1);
+  await key('x');
+  assert.equal(attempts, 1, 'the warning was consumed even though its getter threw');
+  assert.match(Ed.E.echo, /warning was already used/i);
+  await key('l');
+  assert.match(b.text, /^  0:  0 = #<getter>$/m);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`inspector of a local retires with its pause (${mode})`, async t => {
+  const { Ed, L, EdHost, EdSchemeDev: dev } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  show(t, Ed, Ed.getBufferCreate('inspect-local.scm'));
+  const result = Promise.withResolvers<{ value?: number }>();
+  dev.evaluate({ text: '(let ((v (vector 17 42))) (break) 9)', onResult: result.resolve });
+  t.after(() => dev.interrupt());
+  const trace = Ed.E.current; Ed.readMini = async () => 'v';
+  Ed.feedKey('v'); await Ed.whenIdle();
+  const inspector = Ed.E.current;
+  assert.match(inspector.text, /^Inspector: #\(17 42\)/);
+  Ed.setWindowBuffer(trace); Ed.feedKey('c'); await Ed.whenIdle();
+  assert.equal((await result.promise).value, 9);
+  Ed.setWindowBuffer(inspector); Ed.feedKey('RET'); await Ed.whenIdle();
+  assert.match(Ed.E.echo, /inspector .*changed|no .*inspector/i);
+  assert.equal(L.call('inspector-object', []), false);
+});

@@ -18,6 +18,7 @@ const stopped = (c: EditClient, rid: string) => c.next(m => m.t === 'scheme-stop
 const display = (c: EditClient, buf: string) => c.next(m => m.t === 'display' && m.buf === buf);
 const debugCtx = ({ rid, stop }: Msg, point?: number) => ({ debugStop: { rid, stop }, point });
 const receipt = async (c: EditClient, buf: string) => debugCtx((await display(c, buf)).debugger);
+const inspected = (c: EditClient) => c.next(m => m.t === 'display' && m.debugger?.kind === 'inspector');
 const report = (m: Msg) => m.error?.report ?? m.msg ?? '';
 
 test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* shows the report, restarts, frames and locals; e evaluates in a frame; q aborts', async () => {
@@ -59,10 +60,12 @@ test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* show
   assert.equal((await f.next(m => m.t === 'ask' && m.rid === inspectRid)).prompt, 'Inspect local: ');
   f.send({ t: 'answer', rid: inspectRid, value: 'x' });
   assert.equal((await f.next(m => m.t === 'result' && m.rid === inspectRid)).error, undefined);
-  const { buf: inspectBuf } = await f.next(m => m.t === 'display' && m.buf.startsWith('name:*Inspector '));
+  const { buf: inspectBuf, debugger: inspectTag } = await inspected(f);
   const inspector = await f.open(inspectBuf);
   assert.equal(inspector.meta?.mode, 'inspector-mode');
   assert.match(inspector.text!, /Inspecting the number 5/);
+  assert.equal((await f.call('inspector-pop', [], debugCtx(inspectTag), inspectBuf)).value, true);
+  const localCtx = debugCtx((await inspected(f)).debugger);
   /* Other clients are served while the thread is parked; the thread holds nothing and still exists. */
   const c = await client();
   assert.equal(await value(c, '(+ 2 2)'), '4');
@@ -72,9 +75,33 @@ test('R4.35 a frame call that signals suspends in the debugger: *Backtrace* show
   assert.equal((await f.call('debugger-abort-command', [], ctx, bt)).msg, 'Aborted');
   const res = await f.next(m => m.rid === rid && m.t === 'result');
   assert.equal(res.error.condition, 'aborted');
+  assert.match(report(await f.call('inspector-pop', [], localCtx, inspectBuf)), /stop receipt/i);
   assert.equal((await f.call('debugger-state')).value.sessions.length, 0);
   assert.equal(await value(f, '(+ 1 1)'), '2', 'the frame goes on');
   f.close(); c.close();
+});
+
+test('only the issuing client can bring an inspected local into its REPL beyond the stop', async () => {
+  const owner = await client({ kind: 'frame' }), other = await client();
+  try {
+    const rid = owner.newRid();
+    owner.send({ t: 'call', rid, form: '(let ((held (vector 781))) (break) (vector-ref held 0))', evaluation: {} });
+    const pause = await stopped(owner, rid), shown = await display(owner, pause.buf);
+    const ctx = debugCtx(shown.debugger, shown.point + 1);
+    assert.equal((await owner.call('debugger-inspect-local', ['held'], ctx, pause.buf)).error, undefined);
+    await inspected(owner);
+    assert.equal(await value(other, '(inspector-object)'), '#f');
+    await value(other, '(inspect #(963))');
+    assert.equal(await value(other, '(inspector-object)'), '#(963)');
+    assert.equal(await value(owner, '(thread-join (make-thread inspector-object))'), '#f');
+    await value(owner, '(inspect (inspector-object))');
+    const kept = await inspected(owner);
+    assert.equal((await owner.call('debugger-continue', [], ctx, pause.buf)).value, true);
+    assert.equal((await result(owner, rid)).value, '781');
+    assert.equal((await owner.call('inspector-enter', [], debugCtx(kept.debugger, kept.point + 1), kept.buf)).value, true);
+    assert.equal(await value(owner, '(inspector-object)'), '781');
+    assert.equal(await value(other, '(inspector-object)'), '#(963)');
+  } finally { owner.close(); other.close(); }
 });
 
 test('R4.33, R4.35 restarts: use-value on an unbound variable resumes the computation with the value', async () => {
@@ -124,11 +151,12 @@ test('R4.50 the inspector walks lists, vectors, records, hash tables, buffers an
   const f = await client({ kind: 'frame' });
   const r = await f.call('inspect', ['(list 1 (vector 2 3) (quote (a . b)))']);
   assert.equal(r.value.title, 'a list of 3');
-  const id = r.value.buf, o = await f.open(id);
+  const id = r.value.buf, shown = await inspected(f), o = await f.open(id);
   assert.match(o.text!, /Inspecting a list of 3/); assert.match(o.text!, /\n  1:  1 +#\(2 3\)/);
-  await value(f, '(%inspect-nth 1)');
+  assert.match(report(await f.request({ t: 'call', form: '(%inspect-nth 1)', evaluation: {} })), /named debugger action/i);
+  assert.equal((await f.call('inspector-enter', [], debugCtx(shown.debugger, o.text!.indexOf('  1:') + 1), id)).value, true);
   assert.equal(await value(f, '(inspector-object)'), '#(2 3)');
-  await value(f, '(%inspect-pop)');
+  assert.equal((await f.call('inspector-pop', [], await receipt(f, id), id)).value, true);
   assert.equal(await value(f, '(inspector-object)'), '(1 #(2 3) (a . b))');
   assert.equal(await value(f, '(define-record-type point (make-point x y) point? (x point-x) (y point-y)) (inspect (make-point 1 2)) (length (debugger-sessions))'), '0');
   const o2 = await f.open(id);
@@ -247,7 +275,14 @@ test('live Scheme stepping, breakpoints, interrupts and the saved error reuse th
     assert.match(backtrace.text!, /has ended[\s\S]*live-bad x=7/);
     const savedCtx = await receipt(f, errorBuf);
     assert.equal((await f.call('debugger-eval', [1, '(+ x 3)'], savedCtx, errorBuf)).value, '10');
+    const localLine = backtrace.text!.indexOf('  1:  (live-bad');
+    assert.ok(localLine >= 0);
+    assert.equal((await f.call('debugger-inspect-local', ['x'], { ...savedCtx, point: localLine + 1 }, errorBuf)).error, undefined);
+    const local = await inspected(f);
+    assert.equal((await f.call('inspector-pop', [], debugCtx(local.debugger), local.buf)).value, true);
+    const localCtx = await receipt(f, local.buf);
     assert.equal((await f.call('debugger-abort-command', [], savedCtx, errorBuf)).error, undefined);
+    assert.match(report(await f.call('inspector-pop', [], localCtx, local.buf)), /stop receipt/i);
   } finally { f.close(); }
 });
 
@@ -511,19 +546,19 @@ test('daemon inspector pages large collections, retains parent pages and clips s
     assert.match(first, /\n  63:/);
     assert.doesNotMatch(first, /\n  64:/);
     assert.ok(first.length < 16 * 1024);
-    assert.equal((await f.call('inspector-next-page', [], {}, buf)).error, undefined);
+    assert.equal((await f.call('inspector-next-page', [], await receipt(f, buf), buf)).value, true);
     const second = (await f.open(buf)).text!;
     assert.match(second, /Page 2 \(p previous, n next\)/);
     assert.match(second, /\n  64: 64 +"/);
     assert.doesNotMatch(second, /\n  128:/);
     assert.ok(second.length < 16 * 1024);
-    assert.equal((await f.call('inspector-enter', [], { point: second.indexOf('  64:') + 3 }, buf)).error, undefined);
+    assert.equal((await f.call('inspector-enter', [], { ...await receipt(f, buf), point: second.indexOf('  64:') + 3 }, buf)).value, true);
     const scalar = (await f.open(buf)).text!;
     assert.match(scalar, /Inspecting a string of 2000000/);
     assert.ok(scalar.length < 1024);
-    assert.equal((await f.call('inspector-pop', [], {}, buf)).error, undefined);
+    assert.equal((await f.call('inspector-pop', [], await receipt(f, buf), buf)).value, true);
     assert.equal((await f.open(buf)).text, second);
-    assert.equal((await f.call('inspector-previous-page', [], {}, buf)).error, undefined);
+    assert.equal((await f.call('inspector-previous-page', [], await receipt(f, buf), buf)).value, true);
     assert.equal((await f.open(buf)).text, first);
   } finally { f.close(); }
 });
@@ -890,3 +925,76 @@ test('daemon layout uses ordinary vector bounds; an allocation refusal leaves th
     f.close();
   }
 });
+
+test('inspector receipts are private to each CLI and expire on identical redisplay or buffer retirement', async () => {
+  const a = await client(), b = await client();
+  try {
+    await value(a, '(inspect #(17))');
+    await value(b, '(inspect #(29))');
+    const av = await inspected(a), bv = await inspected(b);
+    assert.notEqual(av.buf, bv.buf);
+    assert.equal((await b.open(av.buf)).error?.code, 'no_buffer');
+    const ac = debugCtx(av.debugger, av.point + 1), bc = debugCtx(bv.debugger, bv.point + 1);
+    assert.equal((await b.call('inspector-enter', [], ac, av.buf)).code, 'no_buffer');
+    assert.match(report(await b.call('inspector-enter', [], ac, bv.buf)), /stop receipt/i);
+    assert.match(report(await a.call('inspector-enter', [], {}, av.buf)), /stop receipt/i);
+    const before = (await a.open(av.buf)).ver;
+    await value(a, '(inspect #(17))');
+    const same = await inspected(a);
+    assert.equal(same.buf, av.buf);
+    assert.equal((await a.open(same.buf)).ver, before, 'identical text does not bump the buffer version');
+    assert.match(report(await a.call('inspector-enter', [], ac, av.buf)), /stop receipt/i);
+    assert.equal((await b.call('inspector-enter', [], bc, bv.buf)).value, true);
+    assert.equal(await value(b, '(inspector-object)'), '29');
+    assert.equal((await a.call('kill-buffer', [av.buf])).value, true);
+    assert.equal((await a.call('inspector-enter', [], debugCtx(same.debugger, same.point + 1), av.buf)).code, 'no_buffer');
+    await value(a, '(inspect #(17))');
+    const reopened = await inspected(a);
+    assert.notEqual(reopened.buf, av.buf);
+    assert.equal((await a.call('inspector-enter', [], debugCtx(reopened.debugger, reopened.point + 1), reopened.buf)).value, true);
+    assert.equal(await value(a, '(inspector-object)'), '17');
+  } finally { a.close(); b.close(); }
+});
+
+test('daemon inspector layout may reorder host rows but cannot replace or retire its view', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    await value(f, '(define inspected-layout-vector (vector 17 29)) (inspect inspected-layout-vector)');
+    const { buf } = await inspected(f);
+    await value(f, `(define original-inspector-layout %inspector-layout)
+      (define retained-inspector (get-buffer ${JSON.stringify(buf.slice(5))}))
+      (define inspector-kill-hooks 0) (define inspector-layout-checks #f)
+      (define (count-inspector-close)
+        (when (eq? (current-buffer) retained-inspector) (set! inspector-kill-hooks (+ inspector-kill-hooks 1))))
+      (add-hook! 'kill-buffer-hook 'count-inspector-close)
+      (define (%inspector-layout style depth page more? facts)
+        (if (= depth 1)
+            (begin
+              (set! inspector-layout-checks
+                (list (inspector-object)
+                      (guard (e (else 'refused-close)) (kill-buffer retained-inspector))
+                      (guard (e (else 'refused-replace)) (inspect #(123)))))
+              (vector-set! inspected-layout-vector 1 43)
+              (vector "reversed" (vector 1 0)))
+            (original-inspector-layout style depth page more? facts)))`);
+    await value(f, '(inspect inspected-layout-vector)');
+    const shown = await inspected(f), text = (await f.open(buf)).text!;
+    assert.equal(await value(f, 'inspector-layout-checks'), '(#f refused-close refused-replace)');
+    assert.equal(await value(f, 'inspector-kill-hooks'), '0');
+    assert.match(text.slice(shown.point), /^  1: +1 +29\n  0: +0 +17\n/);
+    assert.equal((await f.call('inspector-enter', [], debugCtx(shown.debugger, shown.point + 1), buf)).value, true);
+    assert.equal(await value(f, '(inspector-object)'), '29', 'RET follows the exact captured host part visible at point');
+
+    await inspected(f);
+    await value(f, '(set! %inspector-layout (lambda args (vector "forged\\n  4: false row" (vector 0 0))))');
+    await value(f, '(inspect inspected-layout-vector)');
+    const fallback = await inspected(f);
+    assert.doesNotMatch((await f.open(buf)).text!, /forged|false row/);
+    assert.notEqual((await f.call('inspector-enter', [], debugCtx(fallback.debugger, 1), buf)).value, true);
+  } finally {
+    await f.form(`(when (bound? 'original-inspector-layout)
+      (set! %inspector-layout original-inspector-layout) (remove-hook! 'kill-buffer-hook 'count-inspector-close))`);
+    f.close();
+  }
+});
+

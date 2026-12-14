@@ -2516,3 +2516,30 @@ Generator pooled screen p95 changed by less than 1 ms in each case. Direct
 pooled screen p95 increased by 2.74–7.30 ms; its key-to-DOM p95 changed
 by at most 0.20 ms. Direct open had the largest screen difference, with
 7.00 ms key-to-DOM p95 on both versions.
+
+## Native startup: debugger and inspector
+
+The Linux x86-64 terminal snapshot was 12,416,375 bytes on `4c38d1e7`
+and 12,446,507 on `20da585e`. Windows x64 reported 12,609,121 on the
+latter: a 162,614-byte difference, larger than the old 128 KiB reserve.
+The cap remains 12 MiB; non-Windows builds now reserve 256 KiB for
+platform differences. This is a guard against the observed gap, not a
+substitute for the Windows test.
+
+Loading `scheme-dev`, `scheme-repl` and `debug.scm` after restore instead
+of serializing their startup state reduced the Linux snapshot to
+**12,227,433 bytes** (219,074 fewer). These still load before user init:
+commands, keymaps and their documentation are not delayed until first use.
+Safe mode also gets the shipped commands without evaluating user init.
+
+| Interleaved comparison | Linux terminal build | Median ms | p95 ms |
+|---|---|---:|---:|
+| Before trim | `4c38d1e7` | 178.28 | 188.19 |
+| Before trim | `20da585e` | 177.58 | 189.00 |
+| After trim | `4c38d1e7` | 177.24 | 180.00 |
+| After trim | Trimmed inspector | 182.14 | 184.39 |
+
+Same launch-to-first-draw PTY harness as above: 64 fresh processes per
+build per comparison, interleaved ABBA on four pinned i5-13500 P-cores,
+with an empty user configuration and warm OS file cache. The trim costs
+4.90 ms at the median and 4.39 ms at p95 relative to its paired main.

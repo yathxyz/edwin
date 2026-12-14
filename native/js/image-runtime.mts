@@ -149,7 +149,9 @@ export function installStandaloneImage(configDir: string, loadInit: () => void, 
       else if (unsettled >= 2) safe = `${unsettled} starts ended before replay finished`;
       const track = !!safe || store.entries.length > 0 || !N.pathAbsent(H.join(configRoot, 'init.scm'));
       if (track) storage.replace(boot, JSON.stringify({ unsettled: unsettled + 1 }));
-      if (!safe) {
+      // Safe mode skips user init and replay, not shipped commands named by -f.
+      if (safe) Ed.loadDeferredConfig();
+      else {
         loadInit();
         replaying = true;
         try {

@@ -801,10 +801,9 @@ fn gui_loop(
 mod tests {
     /// Restoring the startup snapshot costs time and memory at every start.
     const SNAPSHOT_MAX: usize = 12 << 20;
-    // At #142, the Windows x64 snapshot was 103,212 bytes larger than the
-    // Linux x64 terminal snapshot on the same sources. Reserve that margin
-    // (rounded up) on Linux, which cannot measure the MSVC V8 image.
-    const WINDOWS_MARGIN: usize = 128 << 10;
+    // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
+    // (terminal). Reserve more than that 162,614-byte gap for build variation.
+    const WINDOWS_MARGIN: usize = 256 << 10;
 
     #[test]
     fn the_snapshot_stays_within_its_size() {

@@ -1013,7 +1013,7 @@ Ed.freshBuffer = name => {
   return new Ed.Buffer(candidate);
 };
 function checkClose(b: EdBuffer) {
-  if (Ed.hooks.debuggerLayoutProtects?.(b)) signal('user-error', 'Debugger layout cannot close a backtrace buffer');
+  if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
   if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
   if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }
@@ -4508,7 +4508,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],
   ['buffer-lifecycle.scm', 'after-snapshot'], ['lifecycle-buffers.scm', 'after-snapshot'],
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'],
-  ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
+  ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
@@ -4584,6 +4584,7 @@ function loadDeferredConfig() {
     if (error) Ed.message(error);
   }
 }
+Ed.loadDeferredConfig = loadDeferredConfig;
 /* R4.11: after the shipped files, the user's own init.scm (~/.config/edwin/init.scm), when the host has one. */
 function loadUserInit() {
   const text = host.userConfig('init.scm');

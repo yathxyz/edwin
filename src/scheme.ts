@@ -105,10 +105,20 @@ function dataSlot(x: object, key: PropertyKey): SchemeValue {
   const d = Object.getOwnPropertyDescriptor(x, key);
   return d && 'value' in d ? d.value : opaque;
 }
+const inspectorGetters = new WeakMap<object, () => SchemeValue>();
+function inspectorSlot(x: object, key: PropertyKey): SchemeValue {
+  const d = Object.getOwnPropertyDescriptor(x, key);
+  if (!d || 'value' in d || !d.get) return d && 'value' in d ? d.value : opaque;
+  const token = Object.freeze(Object.create(null)), get = d.get;
+  inspectorGetters.set(token, () => Reflect.apply(get, x, []));
+  return token;
+}
+const inspectorGetter = (x: SchemeValue) => inspectorGetters.get(x as object);
 // Only Scheme constructors register records. An embedder can construct a Record
 // with a proxy for its field array; its parts must not be used by a preview.
 const debugRecordTypes = new WeakMap<SchemeRecordType, string[]>();
 const debugRecords = new WeakMap<object, { labels: string[]; fields: SchemeValue[]; name: string }>();
+const debugRecordName = (x: SchemeValue) => debugRecords.get(x as object)?.name;
 function schemeRecord(type: RecordType, fields: SchemeValue[]) {
   const record = new Record(type, fields), name = dataSlot(type, 'name');
   debugRecords.set(record, { labels: debugRecordTypes.get(type)!, fields, name: typeof name === 'string' ? name : '' });
@@ -866,16 +876,16 @@ const PREVIEW_BIGINT_LIMIT = 10n ** 128n;
 
 /* Shallow data children for debugger pages. No user printer, __inspect, property lookup
    on a foreign value, or user iterator. The explicit inspector is a separate operation. */
-function* debugParts(x: SchemeValue): Generator<[string, SchemeValue]> {
+function* debugParts(x: SchemeValue, read = dataSlot): Generator<[string, SchemeValue]> {
   if (x === null || typeof x !== 'object') return;
-  if (Pair.has(x)) { yield ['car', dataSlot(x, 'car')]; yield ['cdr', dataSlot(x, 'cdr')]; }
+  if (Pair.has(x)) { yield ['car', read(x, 'car')]; yield ['cdr', read(x, 'cdr')]; }
   else if (debugVector(x)) {
-    for (let i = 0; i < x.length; ++i) yield [String(i), dataSlot(x, i)];
+    for (let i = 0; i < x.length; ++i) yield [String(i), read(x, i)];
   } else if (debugRecords.has(x)) {
     const { labels, fields } = debugRecords.get(x)!;
     for (let i = 0; i < labels.length; ++i) {
       const label = dataSlot(labels, i);
-      if (typeof label === 'string') yield [label, dataSlot(fields, i)];
+      yield [typeof label === 'string' ? label : String(i), read(fields, i)];
     }
   } else {
     let entries: MapIterator<[SchemeValue, SchemeValue]>;
@@ -908,6 +918,7 @@ function debugText(value: SchemeValue, limit: number): string {
   }
   if (typeof value === 'function') return `#<procedure ${debugProcName(value)}>`.slice(0, limit);
   const record = value && typeof value === 'object' && debugRecords.get(value);
+  if (inspectorGetter(value)) return '#<getter>'.slice(0, limit);
   if (record) return `#<record ${record.name.slice(0, limit)}>`.slice(0, limit);
   return writePreview(copy(value, 0), limit);
 }
@@ -4414,7 +4425,7 @@ const Scheme = {
   Sym, Alias, Pair, Char, Nil, Param, Record, RecordType, Values, Box, SchemeError, Raise, Escape, TailCall, Unspecified,
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
-  debugText, debugProcName, debugParts, debugVector, debugLocals,
+  debugText, debugProcName, debugParts, debugVector, debugLocals, debugRecordName, inspectorSlot, inspectorGetter,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)

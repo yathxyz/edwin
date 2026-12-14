@@ -22,7 +22,7 @@ globalThis.SCHEME_MODE = 'gen';
 /* Install these after shipped Scheme. Restore-time modules keep their previous
    initialization order and are ready before the first frame or user init. */
 const AFTER_SNAPSHOT = ['vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
-  'file-tree', 'language-documents', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
+  'file-tree', 'language-documents', 'scheme-dev', 'scheme-repl', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
   'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply',
   'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 const LATE = ['multiple-cursors', 'inline-images', 'palette'];

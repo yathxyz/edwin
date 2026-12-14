@@ -18,12 +18,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
 import { ProtoError, isObj } from './proto.mts';
 import { randomId } from './journal.mts';
 import { Aborted, Thread, jsonToScheme } from './threads.mts';
 import type { Restart, Resume, SchemeGen, SchemeSymbol } from './threads.mts';
 import type { By, CallCtx, CallResult, DebugStopReceipt, DisplayMsg, SchemeLocation } from './proto.mts';
-import type { Client } from './session.mts';
+import { Client } from './session.mts';
 import type { SBuf } from './buffers.mts';
 import type { Ed as Edwin, Lisp, Log, SchemeValue, Server } from './main.mts';
 
@@ -35,11 +36,14 @@ interface DebugFrame {
   locals: () => Iterable<EdDebugFact>;
 }
 interface DebugPages {
-  duringDebugLayout<T>(protects: (b: SBuf['ed']) => boolean, run: () => T): T;
+  duringDebugLayout<T>(run: () => T): T;
   withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (page: SchemeValue) => T, check: () => void): T;
   debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
   renderDebugFrames(style: 'daemon', header: string, frames: Iterable<DebugFrame>,
     decorate: (page: SchemeValue) => SchemeValue, check: () => void): { text: string; point: number; rows: Map<number, number> };
+  renderInspector(style: 'daemon', title: string, depth: number, page: number, more: boolean,
+    parts: readonly Part[], line: string, check: () => void, call: (name: string, ...args: SchemeValue[]) => SchemeValue,
+    explicit?: boolean, partsExhausted?: boolean): { text: string; point: number; rows: Map<number, number>; warning?: number };
 }
 export type SourceLoc = SchemeLocation;
 function sourceFor(owner: Client, loc: SourceLoc | null) {
@@ -65,31 +69,46 @@ interface StepPause {
 export interface Suspension { condition: SchemeValue; continuable: boolean }
 type Part = [string, SchemeValue];
 const INSPECT_PAGE_SIZE = 64;
+const INSPECT_DEPTH = 16, INSPECT_PARTS = 1024;
+interface InspectionBudget { left: number }
+// Legacy hooks can return a generator. Advance that generator, not overridden iterator methods.
+const { next: nextReportPart, return: closeReport } = (function* (): Generator<unknown, void> {})();
 
 /* Pull one page and a lookahead entry; Prev and popping a child keep their visited pages. */
 class Inspection {
   private readonly iterator: Iterator<Part>;
   private readonly pages: Part[][] = [];
-  private pending: IteratorResult<Part>;
+  private pending: Part | undefined;
   private page = 0;
   readonly object: SchemeValue;
   readonly title: () => string;
   readonly line: string;
-  constructor(object: SchemeValue, title: () => string, parts: Iterable<Part>, line = '') {
-    this.object = object; this.title = title; this.line = line;
+  readonly budget: InspectionBudget;
+  readonly explicit?: () => Inspection;
+  constructor(object: SchemeValue, title: () => string, parts: Iterable<Part>, budget: InspectionBudget,
+      line = '', explicit?: () => Inspection) {
+    this.object = object; this.title = title; this.line = line; this.budget = budget; this.explicit = explicit;
     this.iterator = parts[Symbol.iterator]();
-    this.pending = this.iterator.next();
+    this.pending = this.pull();
     this.pullPage();
   }
   get index(): number { return this.page; }
   get offset(): number { return this.page * INSPECT_PAGE_SIZE; }
   get parts(): Part[] { return this.pages[this.page]; }
-  get more(): boolean { return this.page + 1 < this.pages.length || !this.pending.done; }
+  get more(): boolean { return this.page + 1 < this.pages.length || this.pending !== undefined; }
+  private pull(): Part | undefined {
+    if (!this.budget.left) return;
+    const next = this.iterator.next();
+    if (!next.done) {
+      this.budget.left--;
+      return next.value;
+    }
+  }
   private pullPage(): void {
     const parts: Part[] = [];
-    while (parts.length < INSPECT_PAGE_SIZE && !this.pending.done) {
-      parts.push(this.pending.value);
-      this.pending = this.iterator.next();
+    while (parts.length < INSPECT_PAGE_SIZE && this.pending) {
+      parts.push(this.pending);
+      this.pending = this.pull();
     }
     this.pages.push(parts);
   }
@@ -98,7 +117,10 @@ class Inspection {
     else if (this.more && ++this.page === this.pages.length) this.pullPage();
   }
 }
-interface Inspector { name: string; path: Inspection[] }
+interface Inspector {
+  name: string; path: Inspection[]; check?: () => void; source?: Session;
+  display?: Omit<DebugView, 'start' | 'count'> & { parts: readonly Part[]; warning?: number; run?: () => Inspection };
+}
 export interface AproposItem { name: string; kind: 'command' | 'function' | 'variable' | 'macro'; where: string; doc: string }
 export interface DefinitionLocation { file: string | null; line: number | null; col?: number; kind: 'procedure' | 'primitive' | 'macro' }
 export type RoomInfo = { heapUsedMiB: number; heapTotalMiB: number; rssMiB: number; externalMiB: number; buffers: number; chars: number; journalBytes: number; threads: number; clients: number; imageEntries: number };
@@ -117,7 +139,7 @@ export const BACKTRACE = '*Backtrace*', INSPECTOR = '*Inspector*', THREADS = '*T
 export async function showSpecial(server: Server, bufName: string, text: string, client: Client | null | undefined, point?: number): Promise<SBuf> {
   const { Ed, buffers } = server;
   const id = 'name:' + bufName;
-  const mode = bufName === BACKTRACE ? 'backtrace-mode' : bufName === INSPECTOR ? 'inspector-mode' : 'special-mode';
+  const mode = bufName === BACKTRACE ? 'backtrace-mode' : 'special-mode';
   let sb = buffers.byId.get(id);
   if (!sb) {
     const ed = Ed.getBufferCreate(bufName);
@@ -215,6 +237,7 @@ class Session {
   }
   releaseCommand(thread: Thread): void { this.commands?.delete(thread); }
   cancelCommands(): void {
+    this.dbg.releaseInspection(this);
     const commands = this.commands;
     this.commands = undefined;
     if (commands) for (const thread of commands) thread.revoke();
@@ -283,13 +306,11 @@ export class Debugger {
   declare sessions: Map<number, Session>;
   private readonly savedViews = new WeakMap<Client, Session>();
   private readonly viewOwners = new Map<string, Client>();
-  private readonly backtraces = new WeakSet<SBuf['ed']>();
   private readonly liveViews = new Set<number>();
   private readonly values = new WeakMap<Client, Map<string, { value: SchemeValue }>>();
   private readonly replValues = new WeakMap<Client, { rid: string; value: SchemeValue }>();
   private readonly errors = new WeakMap<Client, Map<string, Session>>();
   private readonly inspectors = new WeakMap<Client, Inspector>();
-  private readonly defaultInspector: Inspector = { name: INSPECTOR, path: [] };
   private nextInspectorId = 1;
   declare _sources: Map<string, string> | undefined;
   constructor(server: Server) {
@@ -360,34 +381,32 @@ export class Debugger {
     this.savedViews.set(client, saved);
     return this.showSession(saved);
   }
-  private renderPolicy<T>(s: Session, check: () => void,
+  private renderPolicy<T>(owner: Client | null, check: () => void,
       render: (call: (name: string, ...args: SchemeValue[]) => SchemeValue) => T): Promise<T | undefined> {
-    const { S, L, pages, backtraces, server: { threads: sched } } = this;
-    if (!s.owner) return Promise.resolve(undefined);
+    const { S, L, pages, server: { threads: sched } } = this;
+    if (!owner) return Promise.resolve(undefined);
     return sched.spawn(function* () {
       check();
       let output: T | undefined;
       try {
-        output = pages.duringDebugLayout(b => backtraces.has(b),
-          () => render((name, ...args) => S.driveSync(S.applyG(L.get(name), args))));
+        output = pages.duringDebugLayout(() => render((name, ...args) => S.driveSync(S.applyG(L.get(name), args))));
       } catch { /* A broken layout must not consume the pause or create actionable rows. */ }
       check();
       return output;
-    }, { kind: 'command', name: LAYOUT_THREAD, client: s.owner, buffer: this.Ed.E.minibuf,
-      by: sched.byFor(s.owner), deadlineMs: 500, debugOnError: false }).done;
+    }, { kind: 'command', name: LAYOUT_THREAD, client: owner, buffer: this.Ed.E.minibuf,
+      by: sched.byFor(owner), deadlineMs: 500, debugOnError: false }).done;
   }
   async showSession(s: Session, start = s.view?.start ?? 0, bound?: BoundView): Promise<SBuf> {
     const id = viewId(s.viewName), B = this.server.buffers, previous = s.view;
     if (s.owner) this.viewOwners.set(id, s.owner);
     const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode'), before = sb.ed.ver;
-    this.backtraces.add(sb.ed);
     const check = () => {
       bound?.check();
       if (s.owner?.closed || s.view !== previous || sb.ed.ver !== before || !this.viewIsCurrent(s, sb)) throw noReceipt();
     };
     check();
     const facts = s.header(), dev = this.pages;
-    const layout = await this.renderPolicy(s, check, call => {
+    const layout = await this.renderPolicy(s.owner, check, call => {
       const header = call('%debug-daemon-header', ...facts);
       if (typeof header !== 'string' || header.length > 32768 || !header.endsWith('\n') || /[\r\u2028\u2029]/.test(header)) this.fail('Invalid debugger header');
       return dev.renderDebugFrames('daemon', header, s.frameFacts(start), page => call('%debug-frame-lines', 'daemon', page), check);
@@ -420,7 +439,7 @@ export class Debugger {
     displayView(sb, s.owner, point, s.pause ? receipt : { ...receipt, kind: s.active ? 'condition' : 'saved' });
   }
   canAccessView(client: Client | null, id: string): boolean {
-    if (id === viewId(INSPECTOR)) return client?.kind === 'cli';
+    if (id === viewId(INSPECTOR)) return false;
     return !privateView.test(id) || this.viewOwners.get(id) === client;
   }
   checkViewAccess(client: Client, id: string): void {
@@ -582,7 +601,7 @@ export class Debugger {
     let msg: string | undefined;
     if (action === 'locals') {
       const dev = this.pages;
-      return this.renderPolicy(s, check, call => dev.withDebugPage(s.localFacts(row, 240), page => {
+      return this.renderPolicy(s.owner, check, call => dev.withDebugPage(s.localFacts(row, 240), page => {
         const text = call('%debug-local-lines', page, '; ', ' = ');
         if (typeof text !== 'string' || text.length > 16384 || /[\r\n\u2028\u2029]/.test(text)) this.fail('Invalid debugger locals');
         return text;
@@ -601,7 +620,7 @@ export class Debugger {
     } else {
       if (action === 'restart' && !s.restarts.length) throw new ProtoError('bad_request',
         s.active ? 'No active condition restarts in this backtrace' : 'A saved backtrace has no active restarts');
-      const prompt = args.length ? '' : await this.renderPolicy(s, check, call => call('%debug-prompt', action));
+      const prompt = args.length ? '' : await this.renderPolicy(s.owner, check, call => call('%debug-prompt', action));
       check();
       if (typeof prompt !== 'string' || prompt.length > 512 || /[\r\n\u2028\u2029]/.test(prompt))
         throw new ProtoError('bad_request', 'Debugger prompt unavailable');
@@ -620,7 +639,7 @@ export class Debugger {
           }
           if (action === 'inspect') {
             for (const [name, local] of s.locals(row)) if (name === text) {
-              yield new S.Block(dbg.inspect(local === undefined ? false : local, client, undefined, () => !thread.revoked), 'the display');
+              yield new S.Block(dbg.inspect(local === undefined ? false : local, client, undefined, check, s), 'the display');
               return { value: S.writePreview(S.UNSPEC) };
             }
             return dbg.fail(`No local named ${text} in this frame`);
@@ -635,132 +654,237 @@ export class Debugger {
   }
 
   /* ---------- the inspector ---------- */
-  describe(x: SchemeValue): Inspection {
+  describe(x: SchemeValue, budget: InspectionBudget = { left: INSPECT_PARTS }): Inspection {
     const { S, Ed } = this, server = this.server;
-    const make = (title: string, parts: Iterable<Part> = [], line = '') => new Inspection(x, () => inline(title, 256), parts, line);
+    const make = (title: string, parts: Iterable<Part> = [], line = '', explicit?: () => Inspection) =>
+      new Inspection(x, () => inline(title, 256), parts, budget, line, explicit);
+    if (types.isProxy(x)) return make('#<object>');
+    const read = S.inspectorGetter(x);
+    if (read) return make('an accessor', [], '', () => this.describe(read(), budget));
+    const slot = S.inspectorSlot as (obj: object, key: PropertyKey) => SchemeValue;
+    const prop = (k: PropertyKey, o = x) => o && !types.isProxy(o) ? Object.getOwnPropertyDescriptor(o, k)?.value : undefined;
+    const ids = (xs: unknown, key: 'id' | 'cid') => S.listOf(types.isSet(xs)
+      ? Array.from(Iterator.from(Set.prototype.values.call(xs)).take(INSPECT_PAGE_SIZE), item => prop(key, item ?? false)) : []);
     const irritants = S.liveConditionIrritants(x);
-    if (irritants) return make(`the condition ${S.liveConditionKind(x)}`, [['report', S.liveErrorMessage(x)], ['irritants', irritants]]);
+    const condition = S.liveConditionKind(x);
+    if (irritants && typeof condition === 'string') return make(`the condition ${clip(condition, 220)}`, [['report', S.liveErrorMessage(x)], ['irritants', irritants]]);
     if (x === S.NIL) return make('the empty list');
-    if (x instanceof S.Pair) {
+    if (x && typeof x === 'object' && S.Pair.has(x)) {
       let count = 0, title = 'a list';
       function* parts(): Generator<Part> {
         const seen = new Set<SchemeValue>();
         let p = x;
-        while (p instanceof S.Pair && !seen.has(p)) {
+        while (p && typeof p === 'object' && S.Pair.has(p) && !seen.has(p)) {
           seen.add(p);
-          yield [String(count++), p.car];
-          p = p.cdr;
+          yield [String(count++), slot(p, 'car')];
+          p = slot(p, 'cdr');
         }
-        title = `a list of ${count}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + inline(S.writePreview(p), 120) + ')'}`;
+        title = `a list of ${count}${p === S.NIL ? '' : seen.has(p) ? ' (circular)' : ' (improper, tail ' + S.debugText(p, 120) + ')'}`;
+        if (S.inspectorGetter(p)) yield ['tail', p];
       }
-      return new Inspection(x, () => title, parts());
+      return new Inspection(x, () => title, parts(), budget);
     }
     if (Array.isArray(x)) {
-      return make(`a vector of ${x.length}`, (function* (): Generator<Part> { for (let i = 0; i < x.length; i++) yield [String(i), x[i]]; })());
-    }
-    if (x instanceof Map) {
-      return make(`a hash table of ${x.size}`, (function* (): Generator<Part> { for (const [k, v] of x) yield [S.writePreview(k), v]; })());
-    }
-    if (x instanceof S.Record) {
-      return make(`a record of type ${x.type.name}`, (function* (): Generator<Part> {
-        for (const [i, f] of x.type.fieldNames.entries()) yield [typeof f === 'string' ? f : f instanceof S.Sym ? f.name : S.writePreview(f), x.fields[i]];
+      return make(`a vector of ${x.length}`, S.debugVector(x) ? S.debugParts(x, slot) : (function* (): Generator<Part> {
+        for (let i = 0; i < x.length; i++) yield [String(i), slot(x, i)];
       })());
     }
-    if (x instanceof S.RecordType) return make(`the record type ${x.name}`, [['fields', x.fieldNames]]);
-    if (x instanceof Ed.Buffer) {
-      const sb = server.buffers.ofEd(x);
-      const parts: Part[] = [['size', x.rope.length], ['point', x.pt + 1], ['mark', x.mark === null ? false : x.mark + 1], ['mode', S.intern(x.mode || 'fundamental-mode')], ['read-only', !!x.readOnly], ['modified', !!x.modified]];
-      if (x.file) parts.push(['file', x.file]);
-      if (sb) parts.push(['shared-id', sb.id], ['version', sb.ver], ['clients', S.listOf([...sb.clients])]);
-      if (x.locals?.size) parts.push(['locals', x.locals]);
-      return make(`the buffer ${x.name}`, parts);
+    if (types.isMap(x)) return make(`a hash table of ${Object.getOwnPropertyDescriptor(Map.prototype, 'size')!.get!.call(x)}`, S.debugParts(x));
+    const record = S.debugRecordName(x);
+    if (record !== undefined) return make(`a record of type ${clip(record, 220)}`, S.debugParts(x, slot));
+    const proto = x && typeof x === 'object' ? Object.getPrototypeOf(x) : null;
+    if (proto === S.Record.prototype) return make('a record');
+    if (proto === S.RecordType.prototype) {
+      const name = prop('name');
+      return make(`the record type ${typeof name === 'string' ? clip(name, 220) : ''}`, [['fields', slot(x, 'fieldNames')]]);
     }
-    if (x instanceof Thread) return make(`the thread ${x.id} (${x.name})`, Object.entries(x.info()).map(([k, v]) => [k, jsonToScheme(S, v)]));
-    if (x && x.constructor?.name === 'Client' && x.cid) {
-      return make(`the client ${x.cid.slice(0, 8)} (${x.kind})`, [['cid', x.cid], ['kind', S.intern(x.kind)], ['device', x.device], ['session', x.session || false], ['buffers', S.listOf([...x.buffers].map((sb: SBuf) => sb.id))], ['closed', !!x.closed]]);
+    if (Ed.bufferLive(x)) {
+      const sb = server.buffers.ofEd(x);
+      const point = prop('point'), mark = prop('pos', prop('_mark') ?? false), mode = prop('_mode'), name = prop('label');
+      const parts: Part[] = [['size', prop('len', prop('rope') ?? false)], ['point', typeof point === 'number' ? point + 1 : false], ['mark', typeof mark === 'number' ? mark + 1 : false], ['mode', S.intern(typeof mode === 'string' ? mode : 'fundamental-mode')], ['read-only', !!prop('readOnly')], ['modified', !!prop('dirty')]];
+      if (prop('path')) parts.push(['file', prop('path')]);
+      if (sb) parts.push(['shared-id', prop('id', sb)], ['version', prop('ver', sb)], ['clients', ids(prop('clients', sb), 'cid')]);
+      if (types.isMap(prop('locals'))) parts.push(['locals', prop('locals')]);
+      return make(`the buffer ${typeof name === 'string' ? clip(name, 230) : ''}`, parts);
+    }
+    if (x && typeof x === 'object' && server.threads?.threads.get(prop('id')) === x) {
+      const name = prop('name');
+      return make(`the thread ${prop('id')} (${typeof name === 'string' ? clip(name, 200) : ''})`, [
+        ...['id', 'name', 'kind', 'state', 'waiting', 'rid', 'runnableMs', 'remainingMs', 'startedAt'].map((k): Part => [k, prop(k)]),
+        ['client', prop('cid', prop('client') ?? false)], ['held', ids(prop('held'), 'id')]]);
+    }
+    if (server.clients.has(x)) {
+      const cid = prop('cid'), kind = prop('kind');
+      return make(`the client ${typeof cid === 'string' ? cid.slice(0, 8) : ''} (${typeof kind === 'string' ? clip(kind, 80) : ''})`, [['cid', cid], ['kind', typeof kind === 'string' ? S.intern(kind) : false], ['device', prop('device')], ['session', prop('session') || false], ['buffers', ids(prop('buffers'), 'id')], ['closed', !!prop('closed')]]);
     }
     if (typeof x === 'function') {
-      const parts: Part[] = [['kind', S.intern(typeof x.params === 'string' ? 'primitive' : 'compound')]];
-      if (x.params !== undefined) parts.push(['parameters', x.params]);
-      if (x.doc) parts.push(['documentation', x.doc]);
-      parts.push(['where', S.intern(x.where || 'both')]);
-      if (x.interactive !== undefined) parts.push(['interactive', x.interactive === '' ? true : x.interactive]);
-      if (x.loc) parts.push(['source', `${x.loc.file || ''}:${x.loc.line}`]);
-      if (x.src) parts.push(['definition', x.src]);
-      return make(x.procName ? `the procedure ${x.procName}` : 'an anonymous procedure', parts);
+      const parts: Part[] = [['kind', S.intern(typeof prop('params') === 'string' ? 'primitive' : 'compound')]];
+      for (const [label, key] of [['parameters', 'params'], ['documentation', 'doc'], ['interactive', 'interactive'], ['definition', 'src']])
+        if (Object.hasOwn(x, key)) parts.push([label, slot(x, key)]);
+      parts.push(['where', prop('where') ?? 'both']);
+      const loc = prop('loc') ?? false, file = prop('file', loc), line = prop('line', loc);
+      if (typeof line === 'number') parts.push(['source', `${typeof file === 'string' ? clip(file, 220) : ''}:${line}`]);
+      const name = S.debugProcName(x);
+      return make(name === 'anonymous' ? 'an anonymous procedure' : `the procedure ${name}`, parts);
     }
-    if (x instanceof S.Sym) {
-      const parts: Part[] = [], v = this.L.get(x.name), doc = S.gdoc.get(x.name), f = this.L.fnOrNull(x);
+    if (x && typeof x === 'object' && S.Sym.has(x)) {
+      const name = prop('name');
+      if (typeof name !== 'string') return make('a symbol', [['name', slot(x, 'name')]]);
+      const box = S.globals.get(name), parts: Part[] = [], v = box && slot(box, 'value'), doc = S.gdoc.get(name);
       if (v !== undefined) parts.push(['value', v]);
       if (doc) parts.push(['documentation', doc]);
-      if (f) parts.push(['procedure', f]);
-      return make(`the symbol ${x.name}`, parts);
+      if (typeof v === 'function') parts.push(['procedure', v]);
+      return make(`the symbol ${clip(name, 240)}`, parts);
     }
-    if (typeof x === 'string') return make(`a string of ${x.length}`, [], S.writePreview(x, 512));
-    if (typeof x === 'number' || typeof x === 'bigint' || typeof x === 'boolean' || x instanceof S.Char)
-      return make(`the ${typeof x === 'boolean' ? 'boolean' : x instanceof S.Char ? 'character' : 'number'} ${S.writePreview(x, 200)}`);
-    if (x && typeof x.__inspect === 'function') {
-      const d = x.__inspect();
-      return make(d.title || S.writePreview(x), d.parts || [], d.lines?.[0] ?? '');
+    if (typeof x === 'string') return make(`a string of ${x.length}`, [], S.debugText(x, 512));
+    const kind = typeof x === 'number' || typeof x === 'bigint' ? 'number' : typeof x === 'boolean' ? 'boolean'
+      : x && typeof x === 'object' && S.Char.has(x) ? 'character' : null;
+    if (kind) return make(`the ${kind} ${S.debugText(x, 200)}`);
+    const title = S.debugText(x, 200);
+    if (!x || typeof x !== 'object' || x === S.UNSPEC || x === S.EOF) return make(title);
+    let hook: PropertyDescriptor | undefined;
+    for (let p = x, depth = 0; p; p = Object.getPrototypeOf(p)) {
+      if (depth++ > 8 || types.isProxy(p) || p === Ed.Buffer.prototype || p === Thread.prototype || p === Client.prototype)
+        return make('#<object>');
+      hook ??= Object.getOwnPropertyDescriptor(p, '__inspect');
     }
-    if (x && typeof x === 'object') return make(S.writePreview(x), (function* (): Generator<Part> {
-      for (const k in x) if (Object.hasOwn(x, k) && typeof x[k] !== 'function') yield [k, x[k]];
-    })());
-    return make(S.writePreview(x));
+    if (hook?.get) {
+      const get = hook.get;
+      return make(title, [], '', () => this.describe(Reflect.apply(get, x, []), budget));
+    }
+    const fn = hook?.value;
+    return make(title, [], '', typeof fn === 'function' ? () => this.describeHook(x, title, fn, budget) : undefined);
   }
-  private inspectorFor(client: Client | null): Inspector {
-    if (!client || client.kind === 'cli') return this.defaultInspector;
-    let view = this.inspectors.get(client);
-    if (!view) this.inspectors.set(client, view = { name: `*Inspector ${this.nextInspectorId++}*`, path: [] });
-    return view;
-  }
-  private async showInspector(view: Inspector, client: Client | null, canDisplay?: () => boolean): Promise<SBuf> {
-    const page = view.path.at(-1);
-    const rows = page ? [`Inspecting ${page.title()}`, `Path depth ${view.path.length} (RET enters a part, l pops, q quits)`,
-      `Page ${page.index + 1}${page.index || page.more ? ` (${[page.index ? 'p previous' : '', page.more ? 'n next' : ''].filter(Boolean).join(', ')})` : ''}`, ''] : ['Nothing is being inspected.'];
-    if (page?.line) rows.push(inline(page.line, 512));
-    const point = page?.parts.length ? rows.join('\n').length + 1 : 0;
-    page?.parts.forEach(([label, value], i) => rows.push(`  ${pad(page.offset + i + ':', 4)}${pad(inline(label, 80), 18)} ${inline(this.S.writePreview(value, 100), 100)}`));
-    const text = rows.join('\n') + '\n';
-    if (view === this.defaultInspector) {
-      const sb = await showSpecial(this.server, INSPECTOR, text, null);
-      if (!client?.closed && canDisplay?.() !== false) displayView(sb, client, point);
-      return sb;
+  private describeHook(x: SchemeValue, fallback: string, hook: Function, budget: InspectionBudget): Inspection {
+    const data = (obj: SchemeValue, key: PropertyKey) =>
+      obj && typeof obj === 'object' && !types.isProxy(obj) ? Object.getOwnPropertyDescriptor(obj, key)?.value : undefined;
+    const report = Reflect.apply(hook, x, []), raw = data(report, 'parts'), parts: Part[] = [];
+    const limit = Math.min(INSPECT_PAGE_SIZE, budget.left);
+    const add = (part: SchemeValue) => {
+      const label = data(part, 0);
+      parts.push([typeof label === 'string' ? inline(label, 80) : 'part', data(part, 1)]);
+    };
+    // Snapshot the report under the explicit action; no foreign iteration during layout or paging.
+    if (limit && raw && !types.isProxy(raw)) {
+      if (Array.isArray(raw)) {
+        for (let i = 0; i < Math.min(limit, raw.length); i++) add(data(raw, i));
+      } else if (types.isGeneratorObject(raw)) {
+        while (parts.length < limit) {
+          const entry = nextReportPart.call(raw);
+          if (entry.done) break;
+          add(entry.value);
+        }
+        if (parts.length === limit) closeReport.call(raw, undefined);
+      }
     }
+    const title = data(report, 'title'), line = data(data(report, 'lines'), 0);
+    const truncated = parts.length === INSPECT_PAGE_SIZE && (!Array.isArray(raw) || raw.length > INSPECT_PAGE_SIZE);
+    return new Inspection(x, () => typeof title === 'string' && title ? inline(title, 256) : fallback, parts, budget,
+      (typeof line === 'string' ? inline(line, 420) : '') + (truncated ? ' [Truncated at 64 entries]' : ''));
+  }
+  private async showInspector(view: Inspector, client: Client, allowWarning = true): Promise<SBuf> {
+    view.display = undefined;
+    const page = view.path.at(-1)!, parts = page.parts;
+    const depth = view.path.length, exhausted = page.budget.left === 0;
+    const explicit = allowWarning && !!page.explicit;
     const id = viewId(view.name), B = this.server.buffers;
-    this.viewOwners.set(id, client!);
+    this.viewOwners.set(id, client);
     const sb = B.byId.get(id) ?? createView(this.server, view.name, 'inspector-mode');
-    await B.replaceText(sb, text, SERVER_BY, { plain: true });
+    let ver = sb.ed.ver;
+    const check = () => {
+      view.check?.();
+      if (client.closed || this.inspectors.get(client) !== view || B.byId.get(id) !== sb || sb.ed.ver !== ver)
+        throw noReceipt();
+    };
+    const layout = await this.renderPolicy(client, check, call =>
+      this.pages.renderInspector('daemon', page.title(), depth, page.index, page.more, parts, page.line, check, call, explicit, exhausted));
+    check();
+    const text = layout?.text ?? 'Inspector layout unavailable.\n';
+    const replace = B.replaceText(sb, text, SERVER_BY, { plain: true });
+    ver = sb.ed.ver;
+    await replace;
+    check();
     sb.savedText = text; sb.savedHash = null;
-    if (B.byId.get(id) === sb && !client?.closed && canDisplay?.() !== false) displayView(sb, client, point);
+    const receipt = { rid: id, stop: randomId(16) };
+    view.display = { sb, ver, parts, warning: layout?.warning, run: layout?.warning === undefined ? undefined : page.explicit,
+      rows: layout?.rows ?? new Map(), receipt };
+    displayView(sb, client, layout?.point ?? 0, { ...receipt, kind: 'inspector' });
     return sb;
   }
-  inspect(x: SchemeValue, client: Client | null, root = this.describe(x), canDisplay?: () => boolean): Promise<SBuf> {
-    const view = this.inspectorFor(client);
-    view.path = [root];
-    return this.showInspector(view, client, canDisplay);
+  releaseInspection(source: Session): void {
+    const view = source.owner && this.inspectors.get(source.owner);
+    if (view?.source !== source) return;
+    view.path = []; view.display = undefined; view.source = undefined;
+    view.check = () => { throw noReceipt(); };
   }
-  inspectNth(n: number, client: Client | null): Promise<SBuf> {
-    const view = this.inspectorFor(client), page = view.path.at(-1);
-    if (!page) this.fail('Nothing is being inspected');
-    const part = page.parts[n - page.offset];
-    if (!part) this.fail(`No part ${n} on this page`);
-    view.path.push(this.describe(part[1]));
+  inspect(x: SchemeValue, client: Client | null, root?: Inspection, check?: () => void, source?: Session): Promise<SBuf> {
+    if (!client || client.closed) this.fail('No client to display the inspector');
+    check?.();
+    const name = this.inspectors.get(client)?.name ?? `*Inspector ${this.nextInspectorId++}*`;
+    const view: Inspector = { name, path: [root ?? this.describe(x)], check, source };
+    this.inspectors.set(client, view);
     return this.showInspector(view, client);
   }
-  inspectPop(client: Client | null): Promise<SBuf> {
-    const view = this.inspectorFor(client);
-    if (view.path.length > 1) view.path.pop();
-    return this.showInspector(view, client);
-  }
-  inspectPage(client: Client | null, direction: 1 | -1): Promise<SBuf> {
-    const view = this.inspectorFor(client);
-    view.path.at(-1)?.turn(direction);
-    return this.showInspector(view, client);
+  async runInspector(client: Client, cmd: string, ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
+    if (!buf) throw noReceipt();
+    this.checkViewAccess(client, buf);
+    const view = this.inspectors.get(client), display = view?.display, origin = ctx.debugStop;
+    if (!view || !display || buf !== display.sb.id || origin?.rid !== display.receipt.rid || origin.stop !== display.receipt.stop)
+      throw noReceipt();
+    const { sb, ver, parts, rows } = display;
+    const check = () => {
+      view.check?.();
+      if (client.closed || ctx.editorFrame?.closed || this.inspectors.get(client) !== view || view.display !== display ||
+          this.server.buffers.byId.get(buf) !== sb || sb.ed.ver !== ver) throw noReceipt();
+    };
+    check();
+    const page = view.path.at(-1)!;
+    const rope = sb.ed.rope, pos = typeof ctx.point === 'number' && Number.isSafeInteger(ctx.point) ? ctx.point - 1 : -1;
+    const line = pos >= 0 && pos < rope.length ? rope.lineStart(rope.lineOf(pos)) : undefined;
+    const checkChild = () => {
+      if (view.path.length >= INSPECT_DEPTH) this.fail(`Inspector depth limit reached (${INSPECT_DEPTH} levels)`);
+      if (!page.budget.left) this.fail(`Inspector traversal limit reached (${INSPECT_PARTS} parts)`);
+    };
+    if (cmd === 'inspector-run-explicit') {
+      checkChild();
+      const run = display.run;
+      if (!run || display.warning === undefined || line !== display.warning)
+        this.fail('Use x on the warning row for the warned user code');
+      const dbg = this, { S, server: { threads: sched } } = this;
+      return sched.spawn(function* () {
+        check();
+        if (display.run !== run) dbg.fail('The warned user code has already been run');
+        display.run = undefined;
+        let result: Inspection;
+        try { result = run(); }
+        catch (error) {
+          check();
+          yield new S.Block(dbg.showInspector(view, client, false), 'the display');
+          throw error;
+        }
+        check();
+        view.path.push(result);
+        yield new S.Block(dbg.showInspector(view, client), 'the display');
+        return { value: true };
+      }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, buffer: sb.ed,
+        by: sched.byFor(client), deadlineMs: sched.deadlineFor(client), debugOnError: false }).done;
+    }
+    if (cmd === 'inspector-enter') {
+      checkChild();
+      const row = line === undefined ? undefined : rows.get(line);
+      if (row === undefined) this.fail('Point is not on an inspector part');
+      view.path.push(this.describe(parts[row][1], page.budget));
+    } else if (cmd === 'inspector-pop') {
+      if (view.path.length > 1) view.path.pop();
+    } else page.turn(cmd === 'inspector-next-page' ? 1 : -1);
+    await this.showInspector(view, client);
+    return { value: true };
   }
   inspectorObject(client: Client | null): SchemeValue {
-    const page = this.inspectorFor(client).path.at(-1);
-    return page ? page.object : false;
+    const view = client && this.inspectors.get(client);
+    if (!view?.display) return false;
+    view.check?.();
+    return view.path.at(-1)!.object;
   }
 
   /* ---------- introspection ---------- */
@@ -934,7 +1058,6 @@ export async function install(server: Server): Promise<void> {
   const cur = () => sched.current;
   const caller = () => cur()?.client ?? null;
   const frameClient = () => dbg.frameFor(cur() ?? { client: null });
-  const inspectorClient = () => caller() ?? frameClient();
   const blockOn = (p: Promise<unknown>) => new S.Block(p, 'the display');
   const namedActionOnly = (): never => dbg.fail('Use a named debugger action with the current debugger stop receipt');
   const num = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!Number.isInteger(n) || n < 0) throw new S.SchemeError('range-error', `${who}: expected a non-negative integer`, [x]); return n; };
@@ -944,7 +1067,7 @@ export async function install(server: Server): Promise<void> {
     const t = cur(), id = viewId(name);
     if (t?.name === LAYOUT_THREAD && privateView.test(id)) return false;
     if (t?.client) return dbg.canAccessView(t.client, id);
-    return !t || !backtraceView(id);
+    return !t || !privateView.test(id);
   };
   const { getBuffer, getBufferCreate, toBuffer } = Ed;
   Ed.getBuffer = (name: string) => visibleBuffer(name) ? getBuffer(name) : null;
@@ -968,12 +1091,13 @@ export async function install(server: Server): Promise<void> {
   D('debugger-abort', '[thread]', 'Abort a pause or dismiss a backtrace via the named debugger action.', namedActionOnly);
   D('%debugger-refresh', '', 'Refresh a backtrace via the named debugger action.', namedActionOnly);
   D('debugger-eval', 'frame form [thread]', 'Evaluate a form in a stack frame via the named debugger action.', namedActionOnly);
-  D('inspect', 'object', 'Open the inspector on OBJECT (R4.50).', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([x]) { yield blockOn(dbg.inspect(x, inspectorClient())); return S.UNSPEC; });
-  D('%inspect-nth', 'n', 'Enter part N of the inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([n]) { yield blockOn(dbg.inspectNth(num(n, 'inspect'), inspectorClient())); return S.UNSPEC; });
-  D('%inspect-pop', '', 'Back to the enclosing inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPop(inspectorClient())); return S.UNSPEC; });
-  D('%inspect-next', '', 'Show the next inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), 1)); return S.UNSPEC; });
-  D('%inspect-prev', '', 'Show the previous inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), -1)); return S.UNSPEC; });
-  D('inspector-object', '', 'The object the inspector shows, or #f.', () => cur()?.name === LAYOUT_THREAD ? false : dbg.inspectorObject(inspectorClient()));
+  D('inspect', 'object', 'Open the inspector on OBJECT (R4.50).', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([x]) {
+    if (cur()?.name === LAYOUT_THREAD) dbg.fail('Debugger layout cannot replace the inspector');
+    yield blockOn(dbg.inspect(x, caller())); return S.UNSPEC;
+  });
+  for (const [nm, args] of [['%inspect-nth', 'n'], ['%inspect-pop', ''], ['%inspect-next', ''], ['%inspect-prev', '']])
+    D(nm, args, 'Use the named action on the displayed inspector.', namedActionOnly);
+  D('inspector-object', '', 'The object the inspector shows, or #f.', () => cur()?.name === LAYOUT_THREAD ? false : dbg.inspectorObject(caller()));
   D('%show-special', 'name text', 'Render TEXT in the server special buffer NAME and display it in the calling frame.', () => { throw new S.SchemeError('cannot-block', '%show-special: cannot wait here', []); },
     function* ([nm, text]) {
       const name = S.str(nm, '%show-special');
@@ -1006,6 +1130,8 @@ export async function install(server: Server): Promise<void> {
   });
   for (const [cmd, action] of interactiveActions)
     server.defineCommand(cmd, (client, args, ctx, buf) => dbg.runInteractive(client, cmd, action, args, ctx, buf));
+  for (const cmd of ['inspector-enter', 'inspector-pop', 'inspector-next-page', 'inspector-previous-page', 'inspector-run-explicit'])
+    server.defineCommand(cmd, (client, _args, ctx, buf) => dbg.runInspector(client, cmd, ctx, buf));
   server.defineCommand('debugger-state', client => {
     const sessions = dbg.visible(client);
     return { value: { current: sessions.at(-1)?.thread.id ?? null, sessions: sessions.map(s => ({

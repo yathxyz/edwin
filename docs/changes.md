@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Inspector pages no longer invoke getters or custom inspection hooks while
+  drawing. Press `x` on the warning row to run the operation it describes.
+  Large or deeply nested inspections show where traversal stops. Each edwind
+  client, including CLI clients, gets its own inspector; navigational calls
+  need its display receipt.
+
 ## 0.13.1
 
 - `[` and `]` page through long Scheme backtraces. Their layout and prompt
