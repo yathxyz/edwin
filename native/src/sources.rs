@@ -171,6 +171,7 @@ pub(crate) fn load_ai(
 /// The shipped Scheme and release highlights, by file name (host.config).
 pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
+    ("agent-transcript.scm", include_str!("../../scm/agent-transcript.scm")),
     ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("appearance.scm", include_str!("../../scm/appearance.scm")),

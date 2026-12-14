@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Agent transcript folds, `] ]`/`[ [`, the tool-location picker (RET) and
+  the diff report (`d`) are now Scheme (`scm/agent-transcript.scm`), with
+  the same keys, messages and host-page calls. A fold or move made while
+  the transcript is being published starts again on the new text instead
+  of landing on the wrong block. A tool shows at most 64 locations and 64
+  diffs, and their paths are cut to 256 characters.
+
 - Agent permission and elicitation answers now take one fresh key press
   (or a trusted click on the echo-area choice) while the request is
   displayed: a digit picks a permission option, `a`/`d`/`c` accepts,
