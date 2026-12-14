@@ -261,6 +261,20 @@ for (const mode of ['direct', 'gen'] as const) test(`two frames of one owner edi
     assert.equal(beta().at(-1)!.body!.blocks[0].text, pressed + ' then B');
     assert.doesNotMatch(prompt(a.ed), /y or n/);
   });
+  await t.test('a device key typed just before C-c C-c sends without a question, while metadata still arrives', async () => {
+    for (let i = 0; i < 10; i++) {
+      const sid = `typed-${mode}-${i}`, to = () => hub.calls.filter(c => c.path === `/v1/sessions/${sid}/prompt`);
+      hub.add(sid); await value('agent-prompt-targets', [id, [target(sid)]]);
+      await until(() => da.meta?.locals?.agentPrompt?.targets?.[0]?.sid === sid, `A shows ${sid}`);
+      a.ed.setWindowBuffer(da); a.ed.E.current = da;
+      if (a.ed.E.evil) a.ed.feedKey('i', true, undefined, true);
+      for (const k of ['z', 'C-c', 'C-c']) a.ed.feedKey(k, true, undefined, true);
+      await until(() => to().length || /y or n/.test(prompt(a.ed)), `the send to ${sid}`);
+      assert.doesNotMatch(prompt(a.ed), /y or n/); assert.equal(to().length, 1);
+      assert.ok(to()[0].body!.blocks[0].text.endsWith('z'), 'the typed key is in what was sent');
+      await a.ed.whenIdle();
+    }
+  });
 });
 
 test('permission can be answered globally from another buffer and stale/competing outcomes remain errors', async () => {

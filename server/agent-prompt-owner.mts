@@ -140,7 +140,7 @@ export function installAgentPrompts(host: AgentPromptHost, backend: AgentBackend
   function update(d: Draft) { host.updateMeta(open(d)); }
   async function snapshot(d: Draft, confirmed?: string): Promise<Preview> {
     const id = open(d), body = await host.snapshot(id, s => {
-      if (confirmed !== undefined && s !== confirmed) fail('The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
+      if (confirmed !== undefined && backend.clean(s) !== backend.clean(confirmed)) fail('The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
       return save(d, s);
     });
     let blocks = d.blocks;

@@ -230,9 +230,10 @@ const record = (d: Json): SchemeValue => [handleFor(d.id) as unknown as SchemeVa
    refuses, sending nothing, when the draft no longer holds that text or those destinations. */
 const none = (x: unknown) => !Array.isArray(x) || !x.length;
 async function confirmSend(id: string, check: () => void, key?: EdFreshKey): Promise<Json | false> {
-  const m = key && metadata(key.buffer);
-  if (key && m?.id === id && key.buffer.ver === key.ver && key.buffer.meta?.locals === key.locals && E.buffers.includes(key.buffer) &&
-      !none(m.targets) && none(m.pending) && none(m.possiblySent)) {
+  // The draft as the key found it: its destinations then, and its text, unedited since.
+  const m = key && object(key.locals) && object((key.locals as Json).agentPrompt) ? (key.locals as Json).agentPrompt as Json : null;
+  if (key && m?.id === id && E.buffers.includes(key.buffer) && !none(m.targets) && none(m.pending) && none(m.possiblySent)) {
+    if (key.buffer.ver !== key.ver) signal('user-error', 'The prompt text changed since you confirmed; nothing was sent. Send again to send it as it is now');
     const text = key.buffer.text, targets = m.targets;
     await synced(id); check();
     return await rpc('agent-prompt-send', [id, targets, text]) as Json;
