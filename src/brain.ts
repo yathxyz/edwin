@@ -935,12 +935,13 @@ function inheritedPrivacy(j: BrainJournalDraft) {
   return tags.length ? `inherits hiding tags ${tags.join(', ')}` : 'inherits no hiding tags (open journal)';
 }
 
+/* The errors of copies refused before anything was sent: nothing was created, so the copy may be sent again. */
+const copyRefusals = new WeakSet<object>();
 /* The writer, not the editor's current preference, must recognize every original hiding tag.
    Never retry journal text on a fallback transport; errors can quote the submitted fields. */
 async function copyFromJournal(j: BrainJournalDraft, kind: 'task' | 'note', fields: Record<string, unknown>): Promise<string> {
   const required = copyTags(j), client = journalClient(j.route);
-  // A refusal is its own kind of error: nothing was created, so the copy may be sent again.
-  const noClearance = () => { throw new L.SchemeError('brain-refused', `Journal ${j.date}: could not verify destination hiding tags; nothing was created.`, []); };
+  const noClearance = () => { const e = new L.SchemeError('user-error', `Journal ${j.date}: could not verify destination hiding tags; nothing was created.`, []); copyRefusals.add(e); throw e; };
   if (client.key !== 'daemon' && required.length) {
     const hiding = await journalHiding(client).catch(() => null);
     if (!hiding || !required.every(t => Object.hasOwn(hiding, t))) return noClearance();
@@ -1620,7 +1621,7 @@ function taskHas(n: Record<string, unknown>, lost: Record<string, unknown>) {
 }
 /* A copy from a journal as a reply: refused when copyFromJournal says so, and otherwise of unknown outcome. */
 const journalCopy = (j: BrainJournalDraft, f: Record<string, unknown>): Promise<BrainReply> => copyFromJournal(j, 'task', f).then(value => ({ value }), e => {
-  const refused = e instanceof L.SchemeError && e.kind === 'brain-refused';
+  const refused = isObj(e) && copyRefusals.has(e);
   return { error: { condition: refused ? 'brain-refused' : 'brain-unavailable', report: Ed.errorText(e), unknownOutcome: !refused } };
 });
 /* A change the agenda is not read again after, its answer lost or its refresh skipped: a read asked before it does

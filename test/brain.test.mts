@@ -2822,6 +2822,15 @@ test('the fields a task draft is opened with are bounded: a task too long is ref
   await keys('q');
 });
 
+test('journal related new link refused for clearance writes nothing and says nothing was created', async t => {
+  const b = await selectionJournal(t, '2027-01-16'), files = fs.readdirSync(dir.dirs.notes), start = written.length, text = b.text, old = journalHiding.diary;
+  delete journalHiding.diary; // the notes writer no longer recognizes the entry's hiding tag
+  try {
+    await assert.rejects(Promise.resolve(Ed.callWithEditorIO(L.intern('brain-node-insert'), [false, journalSentence, 1, journalSentence.length + 1, journalSentence])),
+      (e: Error) => e.message === 'Journal 2027-01-16: could not verify destination hiding tags; nothing was created.');
+  } finally { journalHiding.diary = old; }
+  assert.equal(written.length, start); assert.deepEqual(fs.readdirSync(dir.dirs.notes), files); assert.equal(b.text, text);
+});
 test('journal related task draft refused for clearance is a refusal: the next save sends it, with no question', async t => {
   await selectionJournal(t, '2027-01-15');
   const b = await capture(); await keys('ESC');
