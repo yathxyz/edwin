@@ -25,7 +25,7 @@ const T = (n: number) => TASKS.find(t => t.number === n)!;
 const writes: string[][] = [], reads: string[] = [];
 /* Reads of these kinds fail; with staleOpen the next open-task read answers each task as it was at revision 1. */
 const fail = new Set<string>();
-let staleOpen = false;
+let staleOpen = false, lost = false;
 interface Hold { kind: string; arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; stopped: boolean }
 const holds: Hold[] = [];
 function hold(t: TestContext, kind: string) {
@@ -71,6 +71,7 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
     h.arrived.resolve(); await h.release.promise;
   }
   if (fail.has(kind)) return [L.intern('exited'), 1, '', `${kind} is away`, '', false];
+  if (kind === 'set' && lost) { lost = false; apply(TASKS.find(x => x.id === argv[argv.length - 1])!, argv, input); return [L.intern('exited'), 0, '{}', '', '', false]; }
   if (kind === 'set') {
     const t = TASKS.find(x => x.id === argv[argv.length - 1])!;
     apply(t, argv, input);
@@ -79,8 +80,8 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
   return snapshot === null ? [L.intern('exited'), 1, '', 'not in the fixture', '', false] : [L.intern('exited'), 0, JSON.stringify(snapshot), '', '', false];
 });
 L.set('brain-program', 'synthetic-brain');
-if ((await import('node:fs')).existsSync(new URL('../src/brain-status.ts', import.meta.url))) {
-  // Before the dashboard moved to Scheme it was loaded by the desktop program only.
+// The dashboard's host is loaded by the desktop program only.
+{
   const { coreSource } = await import('./headless.mts');
   const { text, filename } = coreSource('brain-status');
   (await import('node:vm')).runInThisContext(text, { filename });
@@ -209,4 +210,65 @@ test('closing the dashboard stops its reads; one opened again is not written by 
   read.release.resolve(); await sleep(50);
   assert.ok(lineOn('Alpha renamed', 'Today’s agenda'), 'the old read writes nothing');
   assert.equal(lineOf('Alpha agenda task', 'Today’s agenda'), -1);
+});
+
+test('the lines are Scheme’s; a line procedure that fails is reported once and the host’s own line shown', async t => {
+  reset(); await open();
+  assert.match(lineOn('Beta next task', 'Next tasks'), /^ {2}task:2 {2}NEXT {2}Beta next task$/);
+  const line = L.get('brain-status-item-line');
+  t.after(() => L.set('brain-status-item-line', line));
+  L.evalText(`(define (brain-status-item-line item) (string-append "> " (vector-ref item 4)))`);
+  await refresh();
+  assert.equal(lineOn('Beta next task', 'Next tasks'), '  > Beta next task');
+  const from = messages().length;
+  for (const bad of ['(lambda (item) 42)', '(lambda (item) (make-string 5000 #\\a))', '(lambda (item) (error "broken"))']) {
+    L.evalText(`(define brain-status-item-line ${bad})`);
+    await refresh();
+    assert.match(lineOn('Beta next task', 'Next tasks'), /^ {2}task:2 {2}NEXT {2}Beta next task$/, bad);
+  }
+  assert.equal(messages().slice(from).split('\n').filter(m => m.startsWith('brain-status-item-line:')).length, 3, 'once for each procedure');
+});
+
+test('a change takes only the tasks the host picked, with fields bounded as the agenda bounds them', async () => {
+  reset(); await open();
+  on('Beta next task', 'Next tasks');
+  const pick = L.call('%brain-status-pick', []) as unknown[];
+  assert.equal(pick[1], 1); assert.equal(pick[2], 'Beta next task');
+  assert.throws(() => L.call('%brain-status-change', [L.intern('beta-id'), L.listOf([L.S.cons('state', 'done')])]), /Expected the tasks/);
+  for (const fields of [[L.S.cons('body', 'x')], [L.S.cons('add_tags', L.listOf(['a'.repeat(65)]))], [L.S.cons('title', 't'.repeat(1025))], [L.S.cons('base_revision', 9)]])
+    assert.throws(() => L.call('%brain-status-change', [pick[0], L.listOf(fields)]));
+  assert.throws(() => L.call('%brain-status-add', [L.intern('task'), 'x'.repeat(1025)]), /at most 1024/);
+  assert.equal(writes.length, 0);
+  L.call('%brain-status-change', [pick[0], L.listOf([L.S.cons('state', 'done')])]);
+  await until(() => writes.length === 1, 'the change');
+  assert.deepEqual(writes[0].slice(-2), ['--', id(2)]);
+});
+
+test('? lists the keys below the dashboard and runs the one pressed, leaving no window or buffer behind', async () => {
+  reset(); await open();
+  const windows = Ed.windowList().length, n = reads.length;
+  void keys('?');
+  await until(() => Ed.getBuffer(' *Brain status keys*')?.text.includes('Mark done'), 'the menu');
+  assert.equal(Ed.windowList().length, windows + 1);
+  await keys('g');
+  await until(() => reads.length > n && ready(), 'the refresh the menu ran');
+  assert.equal(Ed.windowList().length, windows); assert.ok(!Ed.getBuffer(' *Brain status keys*'));
+  assert.equal(E.current, dash());
+});
+
+test('a change whose answer is lost is not sent again, and nothing changes until the dashboard is read again', async t => {
+  reset(); await open();
+  on('Beta next task', 'Next tasks');
+  lost = true;
+  const read = hold(t, 'tasks-open');
+  await saying(/Brain may have made it/, () => keys('x'));
+  await read.arrived.promise;
+  on('Gamma waiting task', 'Waiting');
+  await saying(/g reads the dashboard again/, () => keys('x'));
+  assert.equal(writes.length, 1, 'nothing is sent while the dashboard is unread');
+  read.release.resolve();
+  await until(() => ready() && lineOn('Beta next task', 'Recently done'), 'the read after it');
+  on('Gamma waiting task', 'Waiting');
+  await saying(/Saved 1\/1 Brain item/, () => keys('x'));
+  assert.equal(writes.length, 2, 'a change is sent once the dashboard was read again');
 });

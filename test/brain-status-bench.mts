@@ -34,8 +34,7 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
   return reply ? [L.intern('exited'), 0, JSON.stringify(reply), '', '', false] : [L.intern('exited'), 1, '', 'not in the bench', '', false];
 });
 L.set('brain-program', 'bench-brain');
-if ((await import('node:fs')).existsSync(new URL('../src/brain-status.ts', import.meta.url))) {
-  // Before the dashboard moved to Scheme it was loaded by the desktop program only.
+{ // The dashboard's host is loaded by the desktop program only.
   const { coreSource } = await import(root ? pathToFileURL(`${root}/test/headless.mts`).href : './headless.mts');
   const { text, filename } = coreSource('brain-status');
   (await import('node:vm')).runInThisContext(text, { filename });

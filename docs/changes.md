@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The Brain dashboard (`M-x brain-status`) is now Scheme (`scm/brain-agenda.scm`): its commands, keys, `?`
+  menu, section headings and item lines, which `brain-status-heading` and `brain-status-item-line` lay out
+  (a definition that fails or gives no line of text is reported once and the built-in line shown). It keeps
+  its keys and messages. A section that could not be read keeps its rows, but they take no change until `g`
+  reads it again; killing the dashboard stops its reads. A task change whose answer was lost is no longer
+  refetched: as on the agenda, the dashboard takes no change until it is read again, which it does at once.
+  A task being changed from the agenda cannot be changed from the dashboard meanwhile, nor the reverse. Its
+  state prompt (`t`) now also offers `d` for done.
 - The task draft (`*Task*`: `SPC o`, `a` and `RET` in the agenda), `brain-task-add`, and the agenda's `o`
   and `q` are now Scheme (`scm/brain-agenda.scm`), with the same keys, prompts and messages. A draft whose save
   answer was lost is no longer sent again: the next `C-c C-c` asks Brain whether it has the change (and says it

@@ -491,10 +491,133 @@
                                                #f (not (vector-ref d 2))))))
   (brain-task--set "tags" (if (string? tags) tags "")))
 
+;; The Brain dashboard (M-x brain-status), on the Brain CLI. The host reads it and makes its changes, each
+;; against the revision its row showed; these say what its keys ask for and how its lines read.
+(define brain-status--sections
+  '((agenda . "Today’s agenda") (next . "Next tasks") (waiting . "Waiting") (notes . "Recently changed notes") (done . "Recently done")))
+(define (brain-status-heading section count folded error)
+  "The heading of SECTION (agenda, next, waiting, notes or done) with COUNT rows, FOLDED or not; ERROR is why it could not be read, or #f."
+  (string-append (if folded "▸ " "▾ ") (cdr (assq section brain-status--sections)) " (" (number->string count) ")"
+                 (if error (string-append " ! " error) "")))
+(define (brain-status-item-line item)
+  "The line of ITEM, #(KIND REF STATE PRIORITY TITLE TAGS DUE SCHEDULED): KIND task or note, TAGS a list, the rest strings, \"\" for none."
+  (let* ((v (lambda (i) (vector-ref item i))) (task? (eq? (v 0) 'task))
+         (given (lambda (i prefix) (if (and task? (not (string-null? (v i)))) (list (string-append prefix (v i))) '()))))
+    (string-join (append (if task? (list (v 1) (string-upcase (v 2))) '("note"))
+                         (map (lambda (p) (string-append "[#" p "]")) (given 3 ""))
+                         (list (if (string-null? (v 4)) "(no title)" (v 4)))
+                         (if (null? (v 5)) '() (list (string-append ":" (string-join (v 5) ":") ":")))
+                         (given 6 "due ") (given 7 "scheduled "))
+                 "  ")))
+
+;; Change the tasks at point or in the region: READ is given #(PICK COUNT TITLE) and answers the fields to set.
+(define (brain-status--change read)
+  (let* ((pick (%brain-status-pick)) (fields (read pick)))
+    (if (null? fields) (message "No Brain changes") (%brain-status-change (vector-ref pick 0) fields))
+    #f))
+(define (brain-status--tags text)
+  (let loop ((words (filter (lambda (w) (not (string-null? w))) (regexp-split (regexp "\\s+") (string-downcase text))))
+             (add '()) (remove '()))
+    (if (null? words)
+        (append (if (null? add) '() (list (cons "add_tags" (reverse add))))
+                (if (null? remove) '() (list (cons "remove_tags" (reverse remove)))))
+        (let* ((w (car words)) (tag (if (memv (string-ref w 0) '(#\+ #\-)) (substring w 1 (string-length w)) w)))
+          (when (string-null? tag) (user-error "No tag in ~a" w))
+          (if (eqv? (string-ref w 0) #\-)
+              (loop (cdr words) add (cons tag remove))
+              (loop (cdr words) (cons tag add) remove))))))
+(define-command (brain-status)
+  "Show the Brain dashboard, read again from the Brain CLI."
+  (interactive)
+  (%brain-status-show))
+(define-command (brain-status-fold) "Fold or unfold the section at point (TAB)." (interactive) (%brain-status-fold))
+(define-command (brain-status-refresh) "Read the dashboard again (g)." (interactive) (%brain-status-refresh))
+(define-command (brain-status-done)
+  "Mark the tasks at point or in the region done (x)."
+  (interactive)
+  (brain-status--change (lambda (pick) '(("state" . "done")))))
+(define-command (brain-status-state)
+  "Set the state of the tasks at point or in the region (t)."
+  (interactive)
+  (brain-status--change (lambda (pick) (list (cons "state" (brain-task-read-state))))))
+(define-command (brain-status-priority)
+  "Set or clear the priority of the tasks at point or in the region (p)."
+  (interactive)
+  (brain-status--change (lambda (pick) (list (cons "priority" (brain-task-read-priority))))))
+(define-command (brain-status-due)
+  "Set or clear the due date of the tasks at point or in the region (d)."
+  (interactive)
+  (brain-status--change (lambda (pick) (list (cons "due" (notes--read-date-field "due"))))))
+(define-command (brain-status-schedule)
+  "Set or clear the scheduled date of the tasks at point or in the region (s)."
+  (interactive)
+  (brain-status--change (lambda (pick) (list (cons "scheduled" (notes--read-date-field "scheduled"))))))
+(define-command (brain-status-tag)
+  "Add tags to the tasks at point or in the region, or remove them: +a or a adds a, -b removes b (:)."
+  (interactive)
+  (brain-status--change (lambda (pick) (brain-status--tags (read-minibuffer-string "Tags (+tag -tag): " "")))))
+(define-command (brain-status-title)
+  "Give the tasks at point or in the region a title (e)."
+  (interactive)
+  (brain-status--change
+   (lambda (pick)
+     (let* ((prefill (or (vector-ref pick 2) "")) (input (read-minibuffer-string "Title: " prefill)))
+       (if (and (vector-ref pick 2) (equal? input prefill))
+           '()
+           (list (cons "title" (brain-task--given input "title"))))))))
+(define-command (brain-status-body) "Edit the body of the item at point in a buffer of its own; C-x C-s saves it (b)." (interactive) (%brain-status-body))
+(define (brain-status--add kind)
+  (%brain-status-ready)
+  (%brain-status-add kind (read-minibuffer-string (string-append "New " (symbol->string kind) " title: ") "")))
+(define-command (brain-status-add-task) "Add a next task (a)." (interactive) (brain-status--add 'task))
+(define-command (brain-status-add-note) "Add a note held by Brain (n)." (interactive) (brain-status--add 'note))
+(define-command (brain-status-undo) "Undo the last change made from the dashboard (u)." (interactive) (%brain-status-undo))
+(define-command (brain-status-open) "Open the item at point (RET)." (interactive) (%brain-status-visit))
+(define-command (brain-status-follow) "Follow the link of the item at point, or list them when it has several (o)." (interactive) (%brain-status-links #f))
+(define-command (brain-status-backlinks) "List the backlinks of the item at point (l)." (interactive) (%brain-status-links #t))
+(define-command (brain-status-quit) "Quit the dashboard's window (q)." (interactive) (quit-window) #f)
+(define brain-status--keys
+  '(("TAB" brain-status-fold "Fold or unfold section") ("g" brain-status-refresh "Refresh") ("x" brain-status-done "Mark done")
+    ("t" brain-status-state "Change state") ("p" brain-status-priority "Set priority") ("d" brain-status-due "Set or clear due date")
+    ("s" brain-status-schedule "Set or clear scheduled date") (":" brain-status-tag "Add or remove tags") ("e" brain-status-title "Edit title")
+    ("b" brain-status-body "Edit body") ("a" brain-status-add-task "Add task") ("n" brain-status-add-note "Add note")
+    ("u" brain-status-undo "Undo last Brain change") ("RET" brain-status-open "Open item") ("o" brain-status-follow "Follow outgoing link")
+    ("l" brain-status-backlinks "Show backlinks") ("q" brain-status-quit "Quit window") ("?" brain-status-help "Show this menu")))
+(define-command (brain-status-help)
+  "Show the dashboard's keys below it, and run the one pressed next (?)."
+  (interactive)
+  (let* ((entries (filter (lambda (k) (not (equal? (car k) "?"))) brain-status--keys))
+         (b (get-buffer-create " *Brain status keys*")) (origin (selected-window)) (before (window-list)))
+    (%brain-show b (let loop ((es entries) (rows '("Brain status keys   (ESC or C-g dismiss)" "")))
+                     (if (null? es)
+                         (string-append (string-join (reverse rows) "\n") "\n")
+                         (let ((cell (lambda (e) (string-pad-right (string-append (string-pad-right (car e) 4) " " (caddr e)) 33))))
+                           (loop (if (null? (cdr es)) '() (cddr es))
+                                 (cons (string-trim-right (string-append (cell (car es)) (if (null? (cdr es)) "" (cell (cadr es)))))
+                                       rows))))))
+    (split-window-below)
+    (let* ((w (find (lambda (x) (not (memq x before))) (window-list)))
+           (key (dynamic-wind (lambda () (set-window-buffer w b))
+                    (lambda () (vector-ref (read-editor-key "Brain action: ") 0))
+                    (lambda () (select-window w) (delete-window) (select-window origin) (kill-buffer b))))
+           (action (assoc key entries)))
+      (cond ((member key '("ESC" "C-g")) #f)
+            (action (call-interactively (cadr action)))
+            (else (user-error "No Brain action for ~a" key))))))
+(for-each (lambda (k)
+            (define-key brain-status-mode-map (car k) (cadr k))
+            (evil-define-key '(motion visual) 'brain-status-mode (car k) (cadr k)))
+          brain-status--keys)
+(evil-define-key 'visual 'brain-status-mode "ESC" '%brain-status-exit-visual "C-g" '%brain-status-exit-visual)
+
 (for-each (lambda (c) (put c 'evil-repeat 'abort) (set-command-cooperative! c))
           '(brain-agenda brain-agenda-redo brain-task-state brain-task-done brain-task-schedule brain-task-due
                          brain-task-priority brain-task-title brain-task-tag brain-agenda-open brain-agenda-quit
                          brain-task-add brain-task-capture brain-task-edit brain-capture-finalize brain-capture-kill
-                         brain-capture-state brain-capture-priority brain-capture-schedule brain-capture-due brain-capture-tags))
+                         brain-capture-state brain-capture-priority brain-capture-schedule brain-capture-due brain-capture-tags
+                         brain-status brain-status-fold brain-status-refresh brain-status-done brain-status-state brain-status-priority
+                         brain-status-due brain-status-schedule brain-status-tag brain-status-title brain-status-body brain-status-add-task
+                         brain-status-add-note brain-status-undo brain-status-open brain-status-follow brain-status-backlinks
+                         brain-status-quit brain-status-help))
 (put 'brain-task-add 'input-at-origin 'snapshot)
 (provide 'brain-agenda)

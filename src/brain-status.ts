@@ -1,9 +1,11 @@
-/* Native Brain dashboard. Reads replace snapshots; writes overlay only their own rows until Brain replies. */
+/* The Brain dashboard (*Brain Status*), on the desktop's Brain CLI only. Its commands, keys and lines are Scheme
+   (brain-agenda.scm); here are its reads, which replace snapshots, and its writes, which overlay only their own
+   rows until Brain replies. */
 (function () {
 'use strict';
-const { Ed, L, Notes, EvilCore: Evil, Brain } = globalThis;
-const { E } = Ed, { CMD, intern, signal } = L;
-const cli = Brain.status;
+const { Ed, L, EvilCore: Evil, Brain } = globalThis;
+const { E } = Ed, H = Ed.hooks, { CMD, intern, signal } = L;
+const cli = Brain.status, { open } = Brain, { TEXT } = cli, changeFields = cli.fields;
 const NAME = '*Brain Status*', MODE = 'brain-status-mode';
 const SECTIONS = { agenda: 'Today’s agenda', next: 'Next tasks', waiting: 'Waiting', notes: 'Recently changed notes', done: 'Recently done' } as const;
 type Section = keyof typeof SECTIONS;
@@ -34,6 +36,10 @@ interface Status {
   refreshQueued: boolean;
   undo: Plan[];
   undoNote: string;
+  /* A change's answer was lost: no change until the dashboard is read again. */
+  lost: boolean;
+  /* Stops the reads under way: a dashboard that is killed stops them. */
+  stops: Set<() => void>;
 }
 const models = new WeakMap<EdBuffer, Status>();
 const linkBuffers = new WeakSet<EdBuffer>();
@@ -49,6 +55,7 @@ function status() {
   return s;
 }
 
+/* The host's own line for ITEM, for when brain-status-item-line fails. */
 function formatItem(item: Item) {
   const parts = item.kind === 'task' ? [cli.refOfTask(item), String(stateOf(item)).toUpperCase()] : ['note'];
   if (item.kind === 'task' && item.props.priority) parts.push(`[#${item.props.priority}]`);
@@ -77,10 +84,13 @@ function render(s: Status) {
   line(`Brain · ${s.identity}${s.loading ? ' · Refreshing…' : ''}   [? keys]`);
   for (const section of sections) {
     const ids = s.rows[section], folded = s.folded.has(section), err = s.errors[section];
-    line(`${folded ? '▸' : '▾'} ${SECTIONS[section]} (${ids.length})${err ? ' ! ' + cli.oneLine(err) : ''}`, section);
+    const said = err === undefined ? false : cli.oneLine(err);
+    line(laid('brain-status-heading', JSON.stringify([section, ids.length, folded, said]), () => [intern(section), ids.length, folded, said],
+      () => `${folded ? '▸' : '▾'} ${SECTIONS[section]} (${ids.length})${said ? ' ! ' + said : ''}`), section);
     if (!folded) for (const id of ids) {
       const optimistic = s.pending.get(id), item = optimistic || s.items.get(id)!;
-      line(`  ${formatItem(item)}${optimistic ? '  [saving…]' : ''}`, section, id, !!id && item.kind === 'task');
+      line(`  ${laid('brain-status-item-line', itemKey(item), () => [itemData(item)], () => formatItem(item))}${optimistic ? '  [saving…]' : ''}`,
+        section, id, !!id && item.kind === 'task');
     }
   }
   function relocate(a: Anchor) {
@@ -91,6 +101,7 @@ function render(s: Status) {
       || (line?.id !== undefined && lines.find(same)) || lines.find(l => inSection(l) && l.id === undefined) || lines[0];
     return atEnd && to.id !== undefined && to.id === line?.id ? to.end : Math.min(to.end, to.start + column);
   }
+  for (const l of layouts.values()) if (l.now.size > 4 * lines.length + 256) { l.was = l.now; l.now = new Map(); }
   const nextPoint = relocate(point), nextMark = mark && relocate(mark);
   if (b.text !== text) b.text = text;
   s.lines = lines;
@@ -140,29 +151,32 @@ async function loadSnapshot(s: Status) {
     for (const section of group) s.errors[section] = Ed.errorText(err);
   };
   // Settle independently so an unavailable identity or one unsupported list does not erase other sections.
+  const stop = (cancel: () => void) => { s.stops.add(cancel); };
   const [identity, agenda, open, notes, done] = await Promise.allSettled([
-    cli.identity().then(value => {
+    cli.identity(stop).then(value => {
       if (!object(value) || typeof value.actor_name !== 'string' || !value.actor_name.trim())
         return signal('user-error', 'Brain did not report an identity');
       return cli.oneLine(value.actor_name + (typeof value.trust === 'string' ? ` (${value.trust})` : ''));
     }),
-    cli.request('brain-agenda', { from: day, days: 1 }).then(value => {
+    cli.request('brain-agenda', { from: day, days: 1 }, undefined, stop).then(value => {
       const dates = object(value) ? value.dated : null;
       if (!Array.isArray(dates)) return signal('user-error', 'Brain did not return an agenda');
       const today = dates.find(d => object(d) && d.date === day);
       return [...tasks((value as Fields).overdue, 'overdue tasks'), ...(today ? tasks(today.tasks, 'dated tasks') : [])];
     }),
-    cli.request('brain-tasks', { state: 'open', limit: PAGE }).then(value => tasks(object(value) && value.tasks, 'open tasks')),
-    cli.request('brain-titles', { q: '', kind: 'note', limit: RECENT }).then(value => {
+    cli.request('brain-tasks', { state: 'open', limit: PAGE }, undefined, stop).then(value => tasks(object(value) && value.tasks, 'open tasks')),
+    cli.request('brain-titles', { q: '', kind: 'note', limit: RECENT }, undefined, stop).then(value => {
       if (!object(value) || !Array.isArray(value.results)) return signal('user-error', 'Brain did not return recent notes');
       return value.results.filter(n => object(n) && n.kind === 'note' && typeof n.id === 'string' && n.id && typeof n.title === 'string')
         .slice(0, RECENT).map(n => ({ kind: 'note' as const, id: n.id as string, title: n.title as string,
           tags: Array.isArray(n.tags) ? n.tags.filter((tag: unknown): tag is string => typeof tag === 'string') : [] }));
     }),
-    cli.request('brain-tasks', { state: 'done', limit: PAGE }).then(value => tasks(object(value) && value.tasks, 'done tasks')),
+    cli.request('brain-tasks', { state: 'done', limit: PAGE }, undefined, stop).then(value => tasks(object(value) && value.tasks, 'done tasks')),
   ]);
+  if (s.refresh === generation) s.stops.clear();
   if (!live(s) || s.refresh !== generation) return;
   s.loading = false;
+  s.lost = false;
   const items = new Map<string, Item>();
   function newest(rows: Item[]) {
     for (const item of rows) {
@@ -206,17 +220,17 @@ function start(name: string, run: () => Promise<unknown>): false {
   return false;
 }
 
-function taskRegion(s: Status): Set<string> | null {
+/* The task lines of the region, or null without one. */
+function regionLines(s: Status): Line[] | null {
   const b = s.b, visual = Evil.stateOf(b) === 'visual';
   if (!b.markActive || b.mark === null || !visual && b.mark === b.pt) return null;
   const lo = Math.min(b.pt, b.mark), hi = Math.max(b.pt, b.mark) + (visual ? 1 : 0);
   const first = Ed.lineNoB(b, lo) - 1, last = Ed.lineNoB(b, Math.max(lo, hi - 1)) - 1;
-  const ids = new Set<string>();
-  for (let i = first; i <= last; i++) {
-    const row = s.lines[i];
-    if (row?.task && row.id) ids.add(row.id);
-  }
-  return ids;
+  return s.lines.slice(first, last + 1).filter(row => row.task && row.id);
+}
+function taskRegion(s: Status): Set<string> | null {
+  const lines = regionLines(s);
+  return lines && new Set(lines.map(row => row.id!));
 }
 
 function itemAt(s: Status) {
@@ -236,6 +250,7 @@ function ready(s: Status) {
   if (!live(s)) signal('user-error', 'Open Brain status before saving this change');
   if (!cli.enabled()) signal('user-error', 'Brain status requires the local Brain CLI');
   if (activeWrite) signal('user-error', 'A Brain status write is already running');
+  if (s.lost) signal('user-error', 'Brain may have made the last change; g reads the dashboard again before another');
 }
 
 function patched(before: Item, fields: Fields): Item {
@@ -348,11 +363,6 @@ function taskFieldsMatch(before: BrainTask, latest: BrainTask, fields: Fields) {
   });
 }
 
-async function reconcileItem(s: Status, before: Item) {
-  const n = await cli.node(before.id);
-  if (n.id !== before.id) throw new BrainWriteError('Brain returned a different item', false);
-  place(s, before.kind === 'task' ? taskReply(n, before.id) : noteReply(n, before, before.id));
-}
 
 async function change(s: Status, plans: Plan[], undo = false, draft?: EdBuffer, saved?: (item: Item) => void) {
   begin(s);
@@ -376,7 +386,7 @@ async function change(s: Status, plans: Plan[], undo = false, draft?: EdBuffer, 
         }
         sent = true;
         const value = before.kind === 'task'
-          ? await cli.write('brain-task-set', { ...fields, base_revision: before.revision }, before.id)
+          ? await cli.change(before, fields)
           : await cli.write('brain-note-set', { ...fields, expect_revision: before.revision }, before.id);
         const after = before.kind === 'task' ? taskReply(value, before.id) : noteReply(value, { ...before, body: fields.body as string }, before.id);
         place(s, after);
@@ -408,15 +418,11 @@ async function change(s: Status, plans: Plan[], undo = false, draft?: EdBuffer, 
         let report = `${cli.oneLine(before.title)}: ${message}`;
         if (draft) draft.modified = true;
         if (sent && e instanceof BrainWriteError && e.unknownOutcome) {
+          // As on the agenda: nothing is sent again, and nothing more changes, until the dashboard is read again.
           unknown = true;
-          s.pending.delete(before.id);
-          render(s);
-          report += '; write outcome unknown';
-          try { await reconcileItem(s, before); report += '; item refetched, check before retrying'; }
-          catch (readError) {
-            report += `; could not refetch: ${readError instanceof BrainWriteError ? readError.message : Ed.errorText(readError)}; refresh before retrying`;
-            s.refreshQueued = true;
-          }
+          s.lost = true;
+          s.refreshQueued = true;
+          report += '; Brain may have made it; nothing changes until the dashboard is read again';
         } else if (undo) failedUndos.push(plan);
         if (draft && e instanceof BrainWriteError && e.currentBody !== undefined)
           report += `; current body in ${bodyConflict(draft, e.currentBody)}`;
@@ -540,20 +546,158 @@ async function editBody(s: Status, item: Item) {
   Ed.scheduleRender();
 }
 
-interface MenuEntry { key: string; command: string; label: string }
-const menu: MenuEntry[] = [];
-const keymap = new Ed.Keymap(MODE + '-keys'), linksMap = new Ed.Keymap('brain-status-links');
-const visualMap = new Ed.Keymap('brain-status-visual');
-const previousMaps = Ed.hooks.stateMaps;
-Ed.hooks.stateMaps = b => {
-  const maps = previousMaps?.(b) || [];
-  const state = Evil.stateOf(b);
-  if (models.has(b) && b.mode === MODE) {
-    if (state === 'visual') return [visualMap, keymap, ...maps];
-    if (state === null || state === 'emacs' || state === 'motion') return [keymap, ...maps];
+/* What Scheme's line procedures gave, by what each line shows, while each is the same procedure: those used
+   lately, and before them, so a draw lays out only what changed, and at most a few times what it shows is kept. A procedure that fails or gives what is
+   not a line of text is reported once, and the host's own line shown instead. */
+const layouts = new Map<string, { by: SchemeValue; was: Map<string, string>; now: Map<string, string>; failed: boolean }>();
+function laid(name: string, key: string, args: () => SchemeValue[], fallback: () => string) {
+  const by = L.get(name);
+  let l = layouts.get(name);
+  if (!l || l.by !== by) layouts.set(name, l = { by, was: new Map(), now: new Map(), failed: false });
+  let text = l.now.get(key) ?? l.was.get(key);
+  if (text !== undefined) { l.now.set(key, text); return text; }
+  try {
+    const v = L.call(name, args());
+    if (typeof v !== 'string' || v.length > TEXT * 2) return signal('wrong-type-argument', `${name} did not give a line of at most ${TEXT * 2} characters`, v);
+    text = cli.oneLine(v);
+  } catch (e) {
+    if (!l.failed) { l.failed = true; Ed.message(`${name}: ${Ed.errorText(e)}; Brain status shows its own lines`); }
+    text = fallback();
   }
-  if (linkBuffers.has(b) && b.mode === 'brain-mode' && state !== 'normal') return [linksMap, ...maps];
-  return maps;
+  l.now.set(key, text);
+  return text;
+}
+/* An item as brain-status-item-line is given it (and its line kept by itemKey, what it shows): #(KIND REF STATE PRIORITY TITLE TAGS DUE SCHEDULED), KIND task or
+   note and the rest strings, "" for none, but TAGS a list of strings. */
+const itemKey = (item: Item) => {
+  const task = item.kind === 'task' ? item : null;
+  return JSON.stringify([item.kind, task && cli.refOfTask(task), task && stateOf(task), task?.props.priority, item.title, item.tags, task?.props.due, task?.props.scheduled]);
+};
+function itemData(item: Item): SchemeValue {
+  const text = (v: unknown) => (typeof v === 'string' ? cli.oneLine(v).slice(0, TEXT) : '');
+  const task = item.kind === 'task' ? item : null;
+  return [intern(item.kind), task ? cli.refOfTask(task) : '', task ? String(stateOf(task)) : '', text(task?.props.priority), text(item.title),
+    L.listOf(item.tags.slice(0, 64).map(text)), text(task?.props.due), text(task?.props.scheduled)];
+}
+
+/* The tasks a dashboard command was pressed on, issued here: Scheme hands it back and cannot make one. */
+class StatusPick implements SchemeForeign {
+  readonly s: Status; readonly shown: Item[]; readonly sections: Section[]; readonly epoch: number;
+  constructor(s: Status, shown: Item[], sections: Section[], epoch: number) { this.s = s; this.shown = shown; this.sections = sections; this.epoch = epoch; }
+  __print() { return '#<brain-status-pick>'; }
+}
+/* A section that could not be read keeps its rows to look at; they take no change until it is read again. */
+function readable(s: Status, sections: Section[]) {
+  const failed = sections.find(section => s.errors[section] !== undefined);
+  if (failed) signal('user-error', `${SECTIONS[failed]} could not be read; g reads it again before its rows can change`);
+}
+const prim = (name: string, args: string, doc: string, run: (args: SchemeValue[]) => SchemeValue) => L.D(name, args, `${doc} (internal).`, run);
+prim('%brain-status-show', '', 'Show the dashboard, made the first time, and read it again', () => {
+  if (!cli.enabled()) return signal('user-error', 'Brain status requires the local Brain CLI');
+  const b = Ed.getBufferCreate(NAME);
+  let s = models.get(b);
+  if (!s || b.mode !== MODE) {
+    Ed.switchMajorMode(b, MODE);
+    b.evilState = 'motion'; b.readOnly = true;
+    s = { b, identity: 'Identity not loaded', day: L.S.str(L.call('journal-day-string')), folded: new Set(),
+      rows: { agenda: [], next: [], waiting: [], notes: [], done: [] }, items: new Map(), lines: [], errors: {}, pending: new Map(), refresh: 0,
+      loading: false, reading: null, regionEpoch: 0, reselect: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo', lost: false, stops: new Set() };
+    models.set(b, s);
+  }
+  const window = Ed.windowFor(b), shown = s;
+  if (window) Ed.selectWindow(window); else Ed.setWindowBuffer(b);
+  return start('Brain refresh', () => refresh(shown));
+});
+const killed = H.bufferKilled;
+H.bufferKilled = b => {
+  const s = models.get(b);
+  if (s) { s.refresh++; for (const stop of s.stops) stop(); s.stops.clear(); }
+  killed?.(b);
+};
+prim('%brain-status-refresh', '', 'Read the dashboard again', () => { const s = status(); return start('Brain refresh', () => refresh(s)); });
+prim('%brain-status-fold', '', 'Fold or unfold the section at point', () => {
+  const s = status(), section = s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]?.section;
+  if (section === undefined) return signal('user-error', 'No section on this line');
+  if (!s.folded.delete(section)) s.folded.add(section);
+  E.noUndo = true;
+  render(s);
+  return false;
+});
+prim('%brain-status-ready', '', 'Refuse unless the dashboard is current and no write of it is under way', () => { ready(status()); return false; });
+prim('%brain-status-pick', '', 'The tasks of the region, or the task at point, as #(PICK COUNT TITLE), TITLE that of the only one or #f', () => {
+  const s = status();
+  ready(s);
+  const region = regionLines(s);
+  if (s.reselect && !region) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+  const lines = region ?? [s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]].filter(Boolean);
+  const ids = region ? [...new Set(region.map(l => l.id!))] : [itemAt(s)];
+  const shown = ids.map(id => existing(s, id)).filter(t => t.kind === 'task');
+  if (!shown.length) return signal('user-error', 'No task selected; the Brain CLI cannot change note titles or tags');
+  const sections = [...new Set(lines.map(l => l.section!).filter(Boolean))];
+  readable(s, sections);
+  s.reselect = false;
+  return [new StatusPick(s, shown, sections, s.regionEpoch), shown.length, shown.length === 1 ? cli.oneLine(shown[0].title).slice(0, TEXT) : false];
+});
+prim('%brain-status-change', 'PICK FIELDS', 'Change the tasks of PICK with FIELDS, an alist, each against the revision it showed', ([p, f]) => {
+  if (!(p instanceof StatusPick)) return signal('wrong-type-argument', 'Expected the tasks a Brain status key was pressed on', p);
+  const s = p.s, fields = changeFields(f);
+  if ('body' in fields) return signal('user-error', 'b edits a body in its own buffer');
+  ready(s);
+  if (s.regionEpoch !== p.epoch) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+  readable(s, p.sections);
+  const plans = p.shown.map(old => {
+    const before = existing(s, old.id);
+    if ('title' in fields && old.title !== before.title) return signal('user-error', 'Brain title changed while prompting; start the edit again');
+    return { before, fields };
+  }).filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
+  if (!plans.length) { Ed.message('No Brain changes'); return false; }
+  if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');
+  s.b.markActive = false;
+  return start('Brain write', () => change(s, plans));
+});
+prim('%brain-status-add', 'KIND TITLE', 'Add a task (KIND task) or a held note (KIND note) titled TITLE', ([kind, title]) => {
+  const s = status();
+  if (kind !== intern('task') && kind !== intern('note')) return signal('wrong-type-argument', 'Expected task or note', kind);
+  const t = typeof title === 'string' && title.length <= TEXT ? title.trim() : signal('wrong-type-argument', `Expected a title of at most ${TEXT} characters`, title);
+  if (!t) return signal('user-error', 'No title');
+  ready(s);
+  return start('Brain add', () => create(s, (kind as SchemeSym).name as Item['kind'], t));
+});
+prim('%brain-status-undo', '', 'Undo the last change made from the dashboard', () => {
+  const s = status();
+  ready(s);
+  if (!s.undo.length) return signal('user-error', s.undoNote);
+  return start('Brain undo', () => change(s, s.undo, true));
+});
+prim('%brain-status-body', '', 'Edit the body of the item at point', () => {
+  const s = status(), item = existing(s, itemAt(s));
+  return start('Brain body', () => editBody(s, item));
+});
+prim('%brain-status-visit', '', 'Open the item at point', () => {
+  const s = status(), id = itemAt(s), selected = selectedFrom(s);
+  return start('Brain open', async () => { await open(id, selected); Ed.scheduleRender(); });
+});
+prim('%brain-status-links', 'BACK', 'Follow the link of the item at point, or list its links; with BACK true its backlinks', ([back]) => {
+  const s = status(), id = itemAt(s), selected = selectedFrom(s), name = back === false ? 'follow' : 'backlinks';
+  return start(`Brain ${name}`, async () => {
+    const n = await cli.node(id);
+    if (!selected()) return;
+    const links = n.links.filter(l => (l.rel === 'linked from') === (back !== false));
+    if (!links.length) return signal('user-error', `No ${back === false ? 'outgoing links' : 'backlinks'}`);
+    if (links.length === 1 && back === false) await open(links[0].id, selected);
+    else {
+      const b = cli.showLinks(`*Brain ${name}*`, `${back === false ? 'Follow outgoing link' : 'Show backlinks'}: ${n.title}`, links);
+      linkBuffers.add(b);
+      Ed.popToBuffer(b, true);
+    }
+    Ed.scheduleRender();
+  });
+});
+CMD('%brain-status-exit-visual', '', '', 'Return from a Brain status region to Motion state.', () => { Evil.setState(E.current, 'motion'); return false; });
+const linksMap = new Ed.Keymap('brain-status-links'), previousMaps = H.stateMaps;
+H.stateMaps = b => {
+  const maps = previousMaps?.(b) || [];
+  return linkBuffers.has(b) && b.mode === 'brain-mode' && Evil.stateOf(b) !== 'normal' ? [linksMap, ...maps] : maps;
 };
 Ed.defineKey(linksMap, 'RET', intern('brain-status-follow-link'));
 Ed.defineKey(linksMap, 'q', intern('quit-window'));
@@ -563,166 +707,8 @@ CMD('brain-status-follow-link', '', '', 'Follow the link on this row of a Brain 
   const link = cli.linkOnLine(b);
   if (!link?.target.startsWith('brain:')) return signal('user-error', 'No Brain link on this line');
   return start('Brain link', async () => {
-    await Brain.open(link.target.slice(6), () => E.sel === w && w?.buffer === b && !E.mini);
+    await open(link.target.slice(6), () => E.sel === w && w?.buffer === b && !E.mini);
     Ed.scheduleRender();
   });
-});
-for (const key of ['ESC', 'C-g']) Ed.defineKey(visualMap, key, intern('%brain-status-exit-visual'));
-CMD('%brain-status-exit-visual', '', '', 'Return from a Brain status region to Motion state.', () => {
-  Evil.setState(E.current, 'motion');
-  return false;
-});
-Ed.MODE_NAMES[MODE] = 'Brain Status';
-
-function command(key: string, suffix: string, label: string, run: () => SchemeValue | Promise<SchemeValue>) {
-  const name = `brain-status-${suffix}`;
-  menu.push({ key, command: name, label });
-  CMD(name, '', '', `${label} in Brain status.`, run);
-  L.put(intern(name), 'evil-repeat', intern('abort'));
-  Ed.defineKey(keymap, key, intern(name));
-}
-
-CMD('brain-status', '', '', 'Open the local Brain CLI dashboard.', () => {
-  if (!cli.enabled()) return signal('user-error', 'Brain status requires the local Brain CLI');
-  const b = Ed.getBufferCreate(NAME);
-  let s = models.get(b);
-  if (!s || b.mode !== MODE) {
-    Ed.switchMajorMode(b, MODE);
-    b.evilState = 'motion'; b.readOnly = true;
-    s = { b, identity: 'Identity not loaded', day: L.S.str(L.call('journal-day-string')), folded: new Set(),
-      rows: { agenda: [], next: [], waiting: [], notes: [], done: [] }, items: new Map(), lines: [], errors: {}, pending: new Map(),
-      refresh: 0, loading: false, reading: null, regionEpoch: 0, reselect: false, refreshQueued: false, undo: [], undoNote: 'Nothing to undo' };
-    models.set(b, s);
-  }
-  const window = Ed.windowFor(b);
-  if (window) Ed.selectWindow(window); else Ed.setWindowBuffer(b);
-  return start('Brain refresh', () => refresh(s));
-});
-L.put(intern('brain-status'), 'evil-repeat', intern('abort'));
-command('TAB', 'fold', 'Fold or unfold section', () => {
-  const s = status(), section = s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]?.section;
-  if (section === undefined) return signal('user-error', 'No section on this line');
-  if (!s.folded.delete(section)) s.folded.add(section);
-  E.noUndo = true;
-  render(s);
-  return false;
-});
-command('g', 'refresh', 'Refresh', () => { const s = status(); return start('Brain refresh', () => refresh(s)); });
-
-function editTask(key: string, name: string, label: string, read: (tasks: BrainTask[]) => Fields | null | Promise<Fields | null>) {
-  command(key, name, label, async () => {
-    const s = status();
-    ready(s);
-    const region = taskRegion(s), epoch = s.regionEpoch;
-    if (s.reselect && !region) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
-    const ids = region ? [...region] : [itemAt(s)];
-    const shown = ids.map(id => existing(s, id)).filter((t): t is BrainTask & { kind: 'task' } => t.kind === 'task');
-    if (!shown.length) return signal('user-error', 'No task selected; the Brain CLI cannot change note titles or tags');
-    s.reselect = false;
-    const fields = await read(shown);
-    if (fields === null) { Ed.message('No Brain changes'); return false; }
-    if (s.regionEpoch !== epoch) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
-    const plans = shown.map(old => {
-      const before = existing(s, old.id);
-      if ('title' in fields && old.title !== before.title)
-        return signal('user-error', 'Brain title changed while prompting; start the edit again');
-      return { before, fields };
-    }).filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
-    if (!plans.length) { Ed.message('No Brain changes'); return false; }
-    if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');
-    s.b.markActive = false;
-    return start('Brain write', () => change(s, plans));
-  });
-}
-editTask('x', 'done', 'Mark done', () => ({ state: 'done' }));
-editTask('t', 'state', 'Change state', async () => {
-  const states: Record<string, string> = { t: 'todo', n: 'next', w: 'waiting', h: 'hold', s: 'someday', c: 'cancelled' };
-  const key = await Notes.keyOf('State: [t]odo [n]ext [w]aiting [h]old [s]omeday [c]ancelled ', Object.keys(states));
-  return { state: states[key] };
-});
-editTask('p', 'priority', 'Set priority', async () => {
-  const key = await Notes.keyOf('Priority: [a] [b] [c]; SPC clears ', ['a', 'b', 'c', 'A', 'B', 'C', ' ']);
-  return { priority: key === ' ' ? null : key.toUpperCase() };
-});
-for (const [key, name, field] of [['d', 'due', 'due'], ['s', 'schedule', 'scheduled']]) {
-  editTask(key, name, `Set or clear ${field} date`, async () => {
-    const date = await Ed.callWithEditorIO(intern('notes--read-date-field'), [field]);
-    return { [field]: date === false ? null : L.S.str(date) };
-  });
-}
-editTask(':', 'tag', 'Add or remove tags', async () => {
-  const add: string[] = [], remove: string[] = [];
-  for (const word of (await Ed.readMini('Tags (+tag -tag): ', '')).toLowerCase().split(/\s+/).filter(Boolean)) {
-    const tag = word.replace(/^[+-]/, '');
-    if (!tag) return signal('user-error', `No tag in ${word}`);
-    (word.startsWith('-') ? remove : add).push(tag);
-  }
-  return { ...(add.length ? { add_tags: add } : {}), ...(remove.length ? { remove_tags: remove } : {}) };
-});
-editTask('e', 'title', 'Edit title', async tasks => {
-  const prefill = tasks.length === 1 ? cli.oneLine(tasks[0].title) : '';
-  const input = await Ed.readMini('Title: ', prefill);
-  if (tasks.length === 1 && input === prefill) return null;
-  const title = input.trim();
-  if (!title) return signal('user-error', 'No title');
-  return { title };
-});
-command('b', 'body', 'Edit body', () => {
-  const s = status(), item = existing(s, itemAt(s));
-  return start('Brain body', () => editBody(s, item));
-});
-for (const [key, kind] of [['a', 'task'], ['n', 'note']] as const) command(key, `add-${kind}`, `Add ${kind}`, async () => {
-  const s = status();
-  ready(s);
-  const title = (await Ed.readMini(`New ${kind} title: `, '')).trim();
-  if (!title) return signal('user-error', 'No title');
-  return start('Brain add', () => create(s, kind, title));
-});
-command('u', 'undo', 'Undo last Brain change', () => {
-  const s = status();
-  ready(s);
-  if (!s.undo.length) return signal('user-error', s.undoNote);
-  return start('Brain undo', () => change(s, s.undo, true));
-});
-command('RET', 'open', 'Open item', () => {
-  const s = status(), id = itemAt(s), selected = selectedFrom(s);
-  return start('Brain open', async () => { await Brain.open(id, selected); Ed.scheduleRender(); });
-});
-for (const [key, name, label] of [['o', 'follow', 'Follow outgoing link'], ['l', 'backlinks', 'Show backlinks']]) {
-  command(key, name, label, () => {
-    const s = status(), id = itemAt(s), selected = selectedFrom(s);
-    return start(`Brain ${name}`, async () => {
-      const n = await cli.node(id);
-      if (!selected()) return;
-      const links = n.links.filter(l => (l.rel === 'linked from') === (name === 'backlinks'));
-      if (!links.length) return signal('user-error', `No ${name === 'backlinks' ? 'backlinks' : 'outgoing links'}`);
-      if (links.length === 1 && name === 'follow') await Brain.open(links[0].id, selected);
-      else {
-        const b = cli.showLinks(`*Brain ${name}*`, `${label}: ${n.title}`, links);
-        linkBuffers.add(b);
-        Ed.popToBuffer(b, true);
-      }
-      Ed.scheduleRender();
-    });
-  });
-}
-command('q', 'quit', 'Quit window', () => L.call('quit-window', []));
-command('?', 'help', 'Show this menu', async () => {
-  status();
-  const b = Ed.getBufferCreate(' *Brain status keys*');
-  const options = menu.filter(entry => entry.key !== '?');
-  const labels = options.map(({ key, label }) => `${key.padEnd(4)} ${label}`.padEnd(33));
-  const rows = ['Brain status keys   (ESC or C-g dismiss)', ''];
-  for (let i = 0; i < labels.length; i += 2) rows.push(labels.slice(i, i + 2).join('').trimEnd());
-  b.text = rows.join('\n') + '\n'; b.readOnly = true; b.modified = false; b.pt = 0;
-  const w = Ed.splitWindow(E.sel, 'below');
-  Ed.setWindowBuffer(b, w);
-  let key: string;
-  try { key = await Ed.readKeySeq('Brain action: '); }
-  finally { Ed.deleteWindow(w); }
-  if (key === 'ESC' || key === 'C-g') return false;
-  const action = options.find(entry => entry.key === key);
-  if (!action) return signal('user-error', `No Brain action for ${key}`);
-  return Ed.callInteractively(intern(action.command));
 });
 })();
