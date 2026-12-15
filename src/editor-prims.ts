@@ -1628,12 +1628,14 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
 blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
-  const owner = E.frame || E.implicit, saved = owner.prompt;
-  owner.prompt = L.absent(prompt) ? '' : str(prompt);
+  const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
+  owner.prompt = mine;
+  let shown = true;
+  const hide = () => { if (shown && owner.prompt === mine) owner.prompt = saved; shown = false; };
   try {
-    const key = await Ed.nextKey(), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
+    const key = await Ed.nextKey({ as, hide }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
     return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
-  } finally { owner.prompt = saved; }
+  } finally { hide(); }
 });
 D('unread-editor-key!', 'KEY REAL?', 'Return a raw KEY to the command loop without recording it twice.', ([key, real]) => {
   Ed.unreadKeys([str(key)], truthy(real));
@@ -3363,8 +3365,9 @@ function prepareList(view: EdBuffer, single: boolean, ctx: EdLifecycleContext): 
         const rest = targets.slice(i + 1);
         const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? ` +
           `(y, n, !${rest.length ? ' also saves ' + labels(rest) : ''}, or q) `;
+        const as = Ed.startKeyRead();
         for (;;) {
-          const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true))?.toLowerCase();
+          const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true, as))?.toLowerCase();
           checkPending(target, true);
           if (!open || consumed || view.pt !== point || view.ver !== version || atPoint && !atPoint())
             return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
@@ -3829,8 +3832,9 @@ function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
           const choose: SchemeProcedure = async ([policy]) => {
             if (!active || asked) return signal('user-error', 'No active exit choice');
             asked = true;
+            const as = Ed.startKeyRead();
             for (;;) {
-              const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true))?.toLowerCase();
+              const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true, as))?.toLowerCase();
               check();
               if (!active) return signal('user-error', 'Exit choice retired');
               if (k && ['y', ' ', 'n', '!', 'q'].includes(k)) {
@@ -4150,9 +4154,10 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false, cancel?: EdPromptCancel) {
+  const as = Ed.startKeyRead();
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly));
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly, as));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();

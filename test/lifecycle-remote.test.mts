@@ -98,11 +98,15 @@ for (const mode of ['direct', 'gen'] as const) {
   const visit = (p: string) => Ed.hooks.remoteFiles.visit('/ssh:fixture:' + p);
   const prepare = (b: Edwin, op: string) => L.call('buffer-lifecycle-prepare', [b, L.intern(op), false]);
   const apply = (p: Edwin, d = L.intern('apply')) => L.call('buffer-lifecycle-commit!', [p, d]);
+  // Run F from the command loop, which owns the keys: a question asked from outside it is refused.
+  const inLoop = <T,>(f: () => T | Promise<T>) =>
+    new Promise<T>((resolve, reject) => Ed.deferCommand(async () => { try { resolve(await f()); } catch (e) { reject(e); } }));
   const accept = async (p: Edwin, q: string) => {
-    const reading = L.call('%buffer-lifecycle-answer', [p, q]);
+    const reading = inLoop(() => L.call('%buffer-lifecycle-answer', [p, q]));
+    for (let i = 0; i < 100 && !Ed.E.prompt?.includes(q); i++) await new Promise(r => setTimeout(r, 5));
     assert.ok(Ed.E.prompt.includes(q)); Ed.feedKey('y', true); return await reading;
   };
-  const save = () => mode === 'gen' ? Ed.callInteractively(L.intern('save-buffer')) : L.call('save-buffer', []);
+  const save = () => inLoop(() => mode === 'gen' ? Ed.callInteractively(L.intern('save-buffer')) : L.call('save-buffer', []));
   const reviewedSave = async () => {
     const entered = Promise.withResolvers<string>();
     const ask = Ed.yesOrNo;
@@ -131,7 +135,7 @@ for (const mode of ['direct', 'gen'] as const) {
       return answer;
     };
     try {
-      const done = Ed.runCommand(L.intern('kill-current-buffer'));
+      const done = inLoop(() => Ed.runCommand(L.intern('kill-current-buffer')));
       assert.match(await Promise.race([asked[0].promise, done]), /discard its unsaved changes/);
       await rm(data); Ed.feedKey('y', true);
       assert.match(await Promise.race([asked[1].promise, done]), /vanishing-file.*missing/);

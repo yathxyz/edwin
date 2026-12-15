@@ -168,9 +168,11 @@ async function held(b: EdBufferLike, flush = true) {
   return await s.conn.request('fake/text', { uri: uriOf(b.file!) }) as { text: string; version: number; languageId: string } | null;
 }
 const run = (command: string, b: unknown, args: unknown[] = []) => { Ed.setWindowBuffer(b); return L.call(command, args); };
+// Run F from the command loop, which owns the keys: a question asked from outside it is refused.
+const inLoop = <T,>(f: () => T | Promise<T>) => new Promise<T>((resolve, reject) => Ed.deferCommand(async () => { try { resolve(await f()); } catch (e) { reject(e); } }));
 async function discard(b: EdBufferLike) {
   Ed.setWindowBuffer(b);
-  const done = Ed.runCommand(L.intern('kill-current-buffer'));
+  const done = inLoop(() => Ed.runCommand(L.intern('kill-current-buffer')));
   await until(() => E.prompt?.includes('discard'), 'the discard question');
   assert.ok(E.prompt.includes(b.name), E.prompt);
   Ed.feedKey('y', true); await done;

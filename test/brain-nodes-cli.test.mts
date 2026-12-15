@@ -61,7 +61,8 @@ async function until(pred: () => unknown, what: string) {
 const settle = async () => { await ioTurn(); await sleep(200); };
 const press = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k); await sleep(20); };
 async function pick() {
-  void Ed.callInteractively(L.intern('brain-node-find')).catch(() => {});
+  // From the command loop, which owns the keys: a read from outside it is refused.
+  Ed.deferCommand(() => Ed.callInteractively(L.intern('brain-node-find')));
   await until(() => E.mini && candidates().length === 3, 'the recent nodes');
 }
 const scratch = () => { if (E.mini) Ed.feedKey('C-g'); const b = Ed.getBufferCreate('*scratch*'); Ed.setWindowBuffer(b); return b; };

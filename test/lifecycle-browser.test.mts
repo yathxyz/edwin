@@ -69,7 +69,8 @@ for (const mode of ['direct', 'gen'] as const) test(`a browser file that changes
   };
   try {
     const b = await Ed.visit(path); Ed.setWindowBuffer(b); Ed.insertText(b, 'mine');
-    const done = Ed.runCommand(L.intern('kill-current-buffer'));
+    // From the command loop, which owns the keys: a question asked from outside it is refused.
+    const done = new Promise<Awaited<ReturnType<typeof Ed.runCommand>>>((resolve, reject) => Ed.deferCommand(async () => { try { resolve(await Ed.runCommand(L.intern('kill-current-buffer'))); } catch (e) { reject(e); } }));
     assert.match(await Promise.race([asked[0].promise, done]), /discard its unsaved changes/);
     revision = null;
     Ed.feedKey('y', true);
