@@ -632,11 +632,13 @@ function target(): ChangeTarget {
 /* The workspace each view a plan was made in showed, so that the views can be read again after its write even
    when that view was killed meanwhile. */
 const planned = new WeakMap<EdBuffer, VcRepo>();
+/* the buffer each view as the write interface sees it was taken of */
+const viewBuffers = new WeakMap<VcWriteView, EdBuffer>();
 (Ed.vcWriteViews ??= {}).jj = b => {
   if (b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return null;
   const pin = viewPin(), m = pin.model, kind = 'lines' in m ? checkedLog(b).kind : CHANGE_VIEW, version = b.ver;
   planned.set(b, pin.r);
-  return {
+  const view: VcWriteView = {
     repo: pin.r,
     op: pin.op,
     listing: () => Ed.bufferLive(b) && b.ver === version && b.mode === kind.mode && VcView.model(b, kind) === m &&
@@ -654,6 +656,8 @@ const planned = new WeakMap<EdBuffer, VcRepo>();
       return [{ value: revOf(line.commit), label: line.change.slice(0, 12) }];
     },
   };
+  viewBuffers.set(view, b);
+  return view;
 };
 
 /* Read R's log and change view again, one after the other: a change view whose change is gone (abandoned,
@@ -751,7 +755,7 @@ const asText = (d: string) => (d ? d.replace(/\n*$/, '\n') : '\n');
    r is on another change, the mark is no longer drawn and is taken by the jj-rebase plan made next in that view's
    listing (it ends there, whatever comes of the plan). */
 const sources = new Map<string, { rev: string; op: string }>();
-const taken = new Map<string, { rev: string; op: string; listing(): boolean }>();
+const taken = new Map<string, { rev: string; op: string; buffer: EdBuffer; listing(): boolean }>();
 /* Draw R's open log again, its source mark as it is now. */
 function markLog(r: VcRepo) {
   for (const b of E.buffers) {
@@ -790,15 +794,15 @@ async function readOp(r: VcRepo, args: string[]): Promise<{ id: string; descript
 /* @ refuses divergent operation heads instead of merging them during a read. Only an explicit write
    preflight snapshots disk edits: if that creates an operation, the old row cannot authorize a write. */
 const headArgs = (saveSnapshot: boolean) => ['op', 'log', '--limit', '1', atOp('@'), ...(saveSnapshot ? [] : ['--ignore-working-copy'])];
-async function currentOp(r: VcRepo, saveSnapshot = false): Promise<string> {
-  const x = await Vc.run(r, [...headArgs(saveSnapshot), '--no-graph', '-T', 'id'], { timeout: READ.timeout, maxBytes: 4096 });
+/* MARK, when given, is written into the command line (which jj records in a snapshot it makes) and nowhere else. */
+async function currentOp(r: VcRepo, saveSnapshot = false, mark?: string): Promise<string> {
+  const x = await Vc.run(r, [...headArgs(saveSnapshot), '--no-graph', '-T', mark ? `if(false, "${mark}") ++ id` : 'id'], { timeout: READ.timeout, maxBytes: 4096 });
   if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj op log');
   if (x.out.length !== 128 || !/^[0-9a-f]+$/.test(x.out)) return unreadable('jj op log');
   return x.out;
 }
-async function requireOp(r: VcRepo, op: string, saveSnapshot = false) {
-  if (await currentOp(r, saveSnapshot) !== op)
-    signal('stale-view-stream', 'The jj operation changed; refresh with g r before acting');
+async function requireOp(r: VcRepo, op: string, saveSnapshot = false, stale = 'The jj operation changed; refresh with g r before acting') {
+  if (await currentOp(r, saveSnapshot) !== op) signal('stale-view-stream', stale);
 }
 /* The operation an undo or redo restored to, from its description `undo: restore to operation ID`, read back
    and checked to be ID. */
@@ -815,7 +819,7 @@ async function restoredTo(r: VcRepo, description: string, prefix: string): Promi
    (`again`). A redo is undone as any operation, but named by the operation it did again (`redo`): its own
    description is only that operation's full id. */
 async function undoTarget(r: VcRepo): Promise<{ head: string; op: { id: string; description: string }; how: 'last' | 'again' | 'redo' }> {
-  const head = await readOp(r, headArgs(true));
+  const head = await readOp(r, headArgs(false));
   if (head.description.startsWith('undo: restore to operation ')) return { head: head.id, op: await restoredTo(r, head.description, 'undo: restore to operation '), how: 'again' };
   if (head.description.startsWith('redo: restore to operation ')) return { head: head.id, op: await restoredTo(r, head.description, 'redo: restore to operation '), how: 'redo' };
   return { head: head.id, op: head, how: 'last' };
@@ -832,26 +836,64 @@ async function undoTarget(r: VcRepo): Promise<{ head: string; op: { id: string; 
    recovery brings the checkout up to the new operation. */
 /* A child that ended without finishing: the write interface makes it unknown. */
 const cut = (x: EdProcResult) => !!(x.timedOut || x.signal || x.truncated || x.stdoutComplete === false);
-/* What a kind's PLAN reads for its write: the argv, given the message when it takes one (on stdin with STDIN); a
-   destructive kind's question, and the operation it is pinned to when not the view's (undo). */
-interface JjPlan { args(message?: string): string[]; stdin?: boolean; message?: VcWriteMessage; question?: string; op?: string }
-function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean,
-  plan: (r: VcRepo, op: string, operands: VcWriteOperand[]) => Promise<JjPlan>, { rest, destructive = false }: { rest?: VcWriteKind; destructive?: boolean } = {}): VcWriteOp {
+/* What a kind's PLAN reads for its write: the argv, given the message when it takes one (on stdin with STDIN); the
+   question when it asks one (the plan is then destructive), the operation it is pinned to when not the view's
+   (undo), and what its witness says when it finds the plan stale. */
+interface JjPlan { args(message?: string): string[]; stdin?: boolean; message?: VcWriteMessage; question?: string; op?: string; stale?: string }
+type JjPlanner = (r: VcRepo, op: string, operands: VcWriteOperand[]) => Promise<JjPlan>;
+/* The working-copy commit of the workspace at operation OP. */
+async function workingCopyAt(r: VcRepo, op: string): Promise<string> {
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', '@', '-T', 'commit_id ++ "\\n"', ...snapshot(op)], READ);
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
+  return COMMIT.test(x.out.trim()) ? x.out.trim() : unreadable('jj log');
+}
+/* Whether operation HEAD is the save the host made at the save question, of FILES, as jj saw it: one snapshot of
+   the working copy made on operation AT, by the read whose command line held MARK (jj records it), that changed
+   those files alone. */
+async function savedSnapshot(r: VcRepo, at: string, head: string, mark: string, files: string[]) {
+  const x = await Vc.run(r, ['op', 'show', head, '--no-op-diff', '--no-graph', '-T', record(['id', 'snapshot', 'parents.map(|p| p.id())', 'attributes']), ...snapshot(head)], READ);
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj op show');
+  const ls = x.out.split('\n').filter(l => l), f = ls.length === 1 ? fieldsOf(ls[0], 'sbls') : null;
+  if (!f || f[0] !== head || f[1] !== true || (f[2] as string[]).length !== 1 || (f[2] as string[])[0] !== at || !(f[3] as string).includes(mark)) return false;
+  const [was, now] = await Promise.all([workingCopyAt(r, at), workingCopyAt(r, head)]);
+  const d = await Vc.run(r, ['diff', '--from', revOf(was), '--to', revOf(now), '-T', record(['source.path()', 'target.path()']), ...snapshot(head)], READ);
+  if (d.code !== 0 || d.truncated || d.error || d.timedOut || d.stdoutComplete === false) failed(d, 'jj diff');
+  const under = r.root === '/' ? '/' : r.root + '/', saved = new Set(files.map(p => p.slice(under.length)));
+  return d.out.split('\n').every(l => !l || !!(fieldsOf(l, 'ss') as string[] | null)?.every(p => saved.has(p)));
+}
+function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean, plan: JjPlanner,
+  { rest, asks = false, more }: { rest?: VcWriteKind; asks?: boolean; more?(r: VcRepo, op: string, view: VcWriteView): VcWriteOperand[] } = {}): VcWriteOp {
   return {
     backend: 'jj', operands, rest,
     async prepare(r, given, options, view) {
       const op = view.op;
       if (!op || !/^[0-9a-f]{128}$/.test(op)) return signal('user-error', 'Not a jj log or change buffer') as never;
       if (options.length) signal('user-error', `jj ${verb} takes no options`);
+      const all = [...given, ...more?.(r, op, view) ?? []];
       /* a question is never asked about a listing jj has moved on from */
-      if (destructive) await requireOp(r, op);
-      const p = await plan(r, op, given), at = p.op ?? op;
-      let wrote = false;
+      if (asks) await requireOp(r, op);
+      let p = await plan(r, op, all), at = p.op ?? op, wrote = false;
       return {
-        class: destructive ? 'destructive' : 'plain', question: p.question,
+        class: p.question ? 'destructive' : 'plain', question: p.question,
         name: `jj ${verb}`, save: save ? `jj ${verb}` : undefined, refresh: () => rereadRoot(r.root), message: p.message,
+        /* The save just made is jj's snapshot, made by this read, of exactly the saved files on the pinned operation
+           (a snapshot another jj made first is not): the plan, made again
+           there with every change it names still visible (a change the save rewrote is not) and the same question,
+           is pinned to it. Otherwise the witness finds the plan stale. */
+        async saved(files) {
+          const mark = `edwin-save-${crypto.randomUUID()}`, head = await currentOp(r, true, mark);
+          if (head === at || !await savedSnapshot(r, at, head, mark, files)) return;
+          const changes = all.filter(x => x.kind === 'change').map(x => x.value);
+          if (changes.length) {
+            const x = await Vc.run(r, ['log', '--no-graph', '--limit', '1', '-r', `(${changes.join('|')}) ~ ::visible_heads()`, '-T', 'commit_id', ...snapshot(head)], READ);
+            if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false || x.out.trim()) return;
+          }
+          let q: JjPlan;
+          try { q = await plan(r, head, all); } catch (e) { return; }
+          if (q.question === p.question && !q.message === !p.message) { p = q; at = head; }
+        },
         /* After the write itself, its operation is the approved state: the checkout update runs on it. */
-        witness: async () => { if (!wrote) await requireOp(r, at, true); return true; },
+        witness: async () => { if (!wrote) await requireOp(r, at, true, p.stale); return true; },
         async run(child, message) {
           const x = await child(pinnedArgs(at, p.args(message)), p.stdin ? { ...OP, input: message } : OP);
           if (cut(x)) return x;
@@ -965,41 +1007,45 @@ const splitKind = writeKind('split', ['change'], true, async (r, op, [change, ..
 const abandonKind = writeKind('abandon', ['change'], true, async (r, op, [change]) => {
   const i = await rewritable(r, op, change.value, 'abandon');
   return { args: () => ['abandon', '-r', change.value], question: `Abandon ${askedChange(i)}?` };
-}, { destructive: true });
+}, { asks: true });
 /* r on a change other than the marked source: rebase the source and its descendants onto it, after the question,
-   jj rebase --source SRC --onto DEST. The source is the mark the view's r took (%jj-rebase-mark), at the operation
-   the destination's listing shows: marked at another, the plan is stale. A destination that is the source or one
-   of its descendants is refused. */
-const rebaseKind = writeKind('rebase', ['change'], true, async (r, op, [onto]) => {
-  const src = taken.get(r.root);
-  taken.delete(r.root);
-  if (!src || !src.listing()) return signal('user-error', 'No rebase source is marked: r on a change marks it') as never;
-  if (src.op !== op) signal('stale-view-stream', 'The jj operation changed; mark the source again');
-  if (src.rev === onto.value) signal('user-error', 'No rebase: the destination is the source');
-  const from = await rewritable(r, op, src.rev, 'rebase'), to = await read(r, op, onto.value);
+   jj rebase --source SRC --onto DEST. The source is the mark the view's r took (%jj-rebase-mark), given to the plan
+   made next in that view (MORE), at the operation the destination's listing shows: marked at another, the plan is
+   stale; in another view or listing, refused. A destination that is the source or one of its descendants is
+   refused. */
+const rebaseKind = writeKind('rebase', ['change'], true, async (r, op, [onto, src]) => {
+  if (src.value === onto.value) signal('user-error', 'No rebase: the destination is the source');
+  const from = await rewritable(r, op, src.value, 'rebase'), to = await read(r, op, onto.value);
   if (to.divergent) signal('user-error', `${named(to)} is divergent: Edwin does not rebase onto one side of it; use a terminal`);
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '1', '-r', `${onto.value} & ${src.rev}::`, '-T', 'commit_id', ...snapshot(op)], READ);
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '1', '-r', `${onto.value} & ${src.value}::`, '-T', 'commit_id', ...snapshot(op)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   if (x.out.trim()) signal('user-error', `${named(to)} descends from ${named(from)}: jj does not rebase a change onto its own descendant`);
-  return { args: () => ['rebase', '--source', src.rev, '--onto', onto.value],
+  return { args: () => ['rebase', '--source', src.value, '--onto', onto.value],
     question: `Rebase ${askedChange(from)} and its descendants onto ${askedChange(to)}?` };
-}, { destructive: true });
-/* u: undo jj's last operation, after a question naming it. The head is read with a snapshot of the working copy,
-   as jj would, so that files written since are the snapshot the question names; the write is pinned to that head,
-   and an operation made after it leaves the plan stale. When it is a snapshot, the question says that undoing it
-   puts those files back as they were; after an undo, it names the operation before, the one jj undo goes back over;
-   after a redo, the operation redone. */
+}, { asks: true, more(r, op, view) {
+  const src = taken.get(r.root);
+  taken.delete(r.root);
+  if (!src || src.buffer !== viewBuffers.get(view) || !src.listing()) return signal('user-error', 'No rebase source is marked: r on a change marks it') as never;
+  if (src.op !== op) signal('stale-view-stream', 'The jj operation changed; mark the source again');
+  return [{ kind: 'change', value: src.rev, label: '' }];
+} });
+/* u: undo jj's last operation, after a question naming it. The head is read without a snapshot of the working
+   copy (a plan reads, never writes); the write is pinned to it, so files written since (the witness's snapshot
+   records them) or an operation made after it leave the plan stale, and u again then names that snapshot. When the
+   head is a snapshot, the question says that undoing it puts those files back as they were; after an undo, it names
+   the operation before, the one jj undo goes back over; after a redo, the operation redone. */
 const undoKind = writeKind('undo', [], false, async r => {
   const { head, op, how } = await undoTarget(r), what = asked(op.description);
-  return { op: head, args: () => ['undo'], question: how === 'redo' ? `Undo jj's redo of ${what}?`
+  return { op: head, args: () => ['undo'], stale: 'The jj operation changed, or files were written, since the question; refresh with g r, then u again',
+    question: how === 'redo' ? `Undo jj's redo of ${what}?`
     : op.description === 'snapshot working copy'
     ? `Undo jj's snapshot of the working copy (the files written since jj last looked go back as they were)?`
     : how === 'again' ? `Undo jj's operation before that too, ${what}?` : `Undo jj's last operation, ${what}?` };
-}, { destructive: true });
+}, { asks: true });
 Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo'),
   'jj-describe': describeKind, 'jj-squash': squashKind, 'jj-split': splitKind, 'jj-abandon': abandonKind, 'jj-rebase': rebaseKind, 'jj-undo': undoKind });
 Ed.blockingEditorPrimitive('%jj-rebase-mark', '',
-  'r in a jj log or change view, on the change at point: with no rebase source marked in its workspace, mark it (refused when jj would not rebase it) and return how it is named; on the marked change, unmark it and return #f; on another, unmark it and return #t: the source is then taken by the jj-rebase plan made next in this view\'s listing.',
+  'r in a jj log or change view, on the change at point: with no rebase source marked in its workspace, mark it (refused when jj would not rebase it) and return how it is named; on the marked change, unmark it and return #f; on another, unmark it and return #t: the source is then taken by the jj-rebase plan made next, refused unless made in this view in this listing.',
   async args => {
     if (args.length) return signal('wrong-number-of-arguments', '%jj-rebase-mark', args.length);
     const pin = target(), { r, rev, op } = pin, src = sources.get(r.root);
@@ -1012,9 +1058,9 @@ Ed.blockingEditorPrimitive('%jj-rebase-mark', '',
     sources.delete(r.root);
     markLog(r);
     if (src.rev === rev) return false;
-    const view = Ed.vcWriteViews.jj!(cur());
+    const b = cur(), view = Ed.vcWriteViews.jj!(b);
     if (!view) return signal('user-error', 'Not a jj log or change buffer') as never;
-    taken.set(r.root, { ...src, listing: view.listing });
+    taken.set(r.root, { ...src, buffer: b, listing: view.listing });
     return true;
   });
 Ed.blockingEditorPrimitive('%jj-refresh-views', 'VIEW',

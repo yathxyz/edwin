@@ -44,6 +44,9 @@ interface VcWritePrepared {
   /* read the views again after a write the host says itself (its command was quit while it ran, or it waited
      for a message) */
   refresh?(): Promise<void>;
+  /* told the files the host saved at the save question, before the witness is checked: the kind may take that save
+     into the approved state, after reading it is no more than that save */
+  saved?(files: string[]): Promise<void>;
   message?: VcWriteMessage;
   witness(): Promise<boolean>;
   run(child: VcWriteChild, message?: string): Promise<EdProcResult | VcWriteOutcome>;

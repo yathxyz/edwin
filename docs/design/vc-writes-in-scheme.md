@@ -542,8 +542,8 @@ Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.
   write succeeds, its own operation is the approved state, so the checkout update is not stale.
 - The save question stays the host's: a kind names its phrase (`VcWritePrepared.save`), `prepare` lists the
   repository's changed buffers, and `vc-write-commit!` asks it fresh before the run and saves only those.
-  Saving them is a snapshot to jj, so a yes ends `stale` here, as it did natively (split already tests this).
-  A macro's or queued `y` is `refused`; `n` goes on unsaved.
+  Saving them is a snapshot to jj, a new operation; see the save-question follow-up below for how that is taken
+  into the plan. A macro's or queued `y` is `refused`; `n` goes on unsaved.
 - Outcomes: `done` with jj's first line (empty when jj said nothing; Scheme then says `jj new: done`);
   `failed` with today's text, `jj redo failed (exit 1): Nothing to redo (see *vc-process*)`, which Scheme
   signals as a `process-error`, or "completed, but the checkout was not updated" when only the update failed.
@@ -564,9 +564,18 @@ Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.
   `.git` and `.jj`.
 - A checkout update that fails, times out, is killed or is cut after a successful write says "jj new completed,
   but the checkout was not updated" (`failed`) or "... the checkout update did not finish" (`unknown`).
-- Follow-up, not done: answering `y` to the save question always ends `stale`, since the save is a snapshot jj
-  sees as a new operation. A save the host made itself could be folded into the approved state (re-read the
-  operation after the save, checking that only the saved files changed) so `y` goes on to the write.
+- Follow-up, done after row 5: after the host saved the listed buffers, `vc-write-commit!` tells the kind the
+  files it saved (`VcWritePrepared.saved`, called only when `Vc.offerSave`, which now returns whether it saved,
+  saved them). A JJ kind reads jj's head with a snapshot and takes it into the plan only when it is exactly one
+  new operation: a working-copy snapshot whose single parent is the pinned operation, made by that read (its
+  command line carries a random mark, and jj records the command line in the operation's attributes, so a
+  snapshot another jj made first is not taken), changing (by `jj diff` between the two working-copy commits) no
+  path but the saved files. The plan is then made again at that
+  operation with the same targets, every change target still visible there (a target the save rewrote, such as
+  the working-copy commit `S` splits, is not, so that stays `stale`), and must ask the same question; the write
+  is pinned to it. Anything else leaves the plan pinned where it was, and the witness gives `stale`. What it
+  cannot tell: a process that rewrote one of the saved files between the save and the host's snapshot (the
+  snapshot holds the file's bytes then, not the buffer's).
 
 Row 4 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.test.mts`
 and `test/vc-jj-rewrite.test.mts`):
@@ -624,7 +633,8 @@ Row 5 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests 
   (none) are `destructive` and take no options. Their argv is today's: `abandon -r REV`,
   `rebase --source SRC --onto DEST`, `undo`, each pinned with `--at-operation` and followed by
   `workspace update-stale`, as for row 3. Abandon and rebase offer to save first; undo does not, as before.
-  `writeKind` takes `{ rest, destructive }`; a plan gives its question and, for undo, the operation it pins to.
+  `writeKind` takes `{ rest, asks, more }`; a plan gives its question (a plan with one is `destructive`), for
+  undo the operation it pins to and its stale text.
 - A destructive `prepare` checks the view's operation is still jj's head (no snapshot) before it reads anything
   else, so a question is never asked about a listing jj has moved on from (natively `x` and `r` checked after
   the `y`). The witness, the pinned operation with a snapshot, is checked again before the child.
@@ -634,15 +644,20 @@ Row 5 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests 
   one. A subject or operation description is its first line, with control, format (bidi, zero-width) and
   separator characters escaped as `\u{…}`, cut at 120 characters with `…` (`asked`); natively only C0 controls
   were escaped, and the question check would refuse the rest.
-- Undo reads jj's head with a snapshot, as natively, so files written since are the snapshot its question
-  names; the write is pinned to that head, so an operation made while it asks is `stale`.
+- Undo reads jj's head without a snapshot (natively it took one, which records an operation without asking:
+  a plan reads, never writes), and the write is pinned to that head. Files written since are recorded by the
+  witness's snapshot after the `y`, so the plan is `stale` with "The jj operation changed, or files were
+  written, since the question; refresh with g r, then u again", as is an operation made while it asks; `u`
+  again then names that snapshot. Nothing in this design asks the question to name a pending snapshot.
 - The rebase source mark is not a target in a buffer-local variable, as this design first said: a target is
   valid only while its view shows the same listing, the mark is drawn into the log (a redraw), lives across
   `g r` and is set in a change view and used in the log. It stays the host's, by workspace root, with the
   operation it was taken at. The blocking primitive `%jj-rebase-mark` (no arguments, the view at point) marks
   the change and returns how it is named, unmarks it and returns `#f`, or, on another change, unmarks it and
   returns `#t`; the source is then taken (once) by the next `jj-rebase` plan made in that view's current
-  listing. `prepare` gives `refused` with no source taken or its listing gone, `stale` ("mark the source
+  listing (`writeKind`'s `more`, which adds it as a second change operand). `prepare` gives `refused` with no
+  source taken, its listing gone, or the plan made in another buffer than the one the mark was taken in (the
+  view is told by `VcWriteView`, mapped to its buffer by the JJ view factory), `stale` ("mark the source
   again") when the source was marked at another operation than the destination's listing, and `refused` when
   the destination is the source, is divergent, or descends from it (`DEST & SRC::` read at the pinned
   operation); natively jj refused that after the `y`.

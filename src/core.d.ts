@@ -3246,8 +3246,8 @@ interface VcApi {
   /* the changed buffers visiting files in the repository (none in .git or .jj), as they are now */
   saveTargets(r: VcRepo): VcSaveTarget[];
   /* ask once, fresh, whether to save TARGETS (by default saveTargets), named in the question, before DOING, and
-     save exactly them on y; CANCEL ends the question */
-  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<void>;
+     save exactly them on y (true once saved); CANCEL ends the question */
+  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<boolean>;
   /* the conflicts git's or jj's markers mark in a text, in order */
   conflicts(text: string): VcConflict[];
 }

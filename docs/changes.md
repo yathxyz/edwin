@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Answering `y` to the save question before a jj write (`o`, `e`, `s`, `S`, `x`, `r`) now goes on to the write
+  when jj's record of the save holds the saved files alone, rather than always saying the jj operation changed.
+  It still says so when anything else changed meanwhile, or when the save rewrote the change being acted on.
+- `u` no longer records jj's snapshot of the working copy while it asks: files written since the view was read
+  now make the `y` say "The jj operation changed, or files were written, since the question; refresh with g r,
+  then u again", and `u` again then asks about that snapshot.
 - `jj-new`, `jj-edit` and `jj-redo` are now Scheme in `scm/worktree-jj.scm`, with the same keys, questions and
   messages. The save question before `jj new` and `jj edit` covers the buffers that were changed when the command
   started. A jj child that times out is now reported as possibly done, to refresh, rather than failed, and the

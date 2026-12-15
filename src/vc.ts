@@ -1148,9 +1148,9 @@ function saveTargets(r: VcRepo): VcSaveTarget[] {
 /* Offer to save TARGETS, by default the changed buffers that visit a file in REPO, before DOING (`committing`,
    `jj new`), owner decision 12: ask. One question for them all; n goes on with what the files hold. A buffer
    changed since it was listed refuses before it is saved. The question names them (listedLabel), as many as fit
-   in 200 characters, and counts the rest. */
+   in 200 characters, and counts the rest. True once they are saved. */
 async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r), cancel?: EdPromptCancel) {
-  if (!targets.length) return;
+  if (!targets.length) return false;
   const under = r.root === '/' ? '/' : r.root + '/';
   let what = '', named = 0;
   for (const t of targets) {
@@ -1165,7 +1165,7 @@ async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r), can
       signal('user-error', 'The buffers to save changed; no further buffers saved');
   };
   const check = () => { atOrigin(); targets.forEach(checkTarget); };
-  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`, check, true, cancel)) { Ed.message('Nothing saved'); return; }
+  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`, check, true, cancel)) { Ed.message('Nothing saved'); return false; }
   check();
   for (const target of targets) {
     atOrigin();
@@ -1176,6 +1176,7 @@ async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r), can
     await result;
   }
   atOrigin();
+  return true;
 }
 
 /* ---------- conflict markers: vc-conflict-mode ----------

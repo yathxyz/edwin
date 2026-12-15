@@ -61,8 +61,9 @@ error as a `process-error` after `failed`. The host owns the rest: the argv
 pinned with `--at-operation` to the operation the view showed, the save
 question (fresh, naming the buffers changed when the plan was made, none
 under `.git` or `.jj`, and asked only when nothing else runs in the
-repository), the recheck of that operation with a snapshot before the child,
-and the outcome. Once `jj new` or `jj edit` has started, stopping the command
+repository), the recheck of that operation with a snapshot before the child
+(after a `y` to the save question, jj's snapshot of the saved files alone is
+taken into the plan), and the outcome. Once `jj new` or `jj edit` has started, stopping the command
 does not stop the checkout update after it.
 A redefinition must keep the command cooperative
 (`set-command-cooperative!`), since it waits for the write.
@@ -87,11 +88,13 @@ escaped and cut at 120 characters), and only a fresh key answers it; a
 macro's or queued `y` is `declined`, and `vc-write-commit!` with `apply`
 is `refused`. The rebase source mark stays the host's (`%jj-rebase-mark`):
 `r` marks the change at point, unmarks it, or hands the mark to the
-`jj-rebase` plan made next on another change in the same listing, whose
+`jj-rebase` plan made next on another change in the same view and listing
+(a plan made in another buffer is `refused`), whose
 `prepare` refuses a mark taken at another operation as `stale` and a
 destination that is the source or descends from it as `refused`. Scheme
 says the outcome, `Nothing abandoned`, `Nothing rebased` or `Nothing
-undone` after `declined`.
+undone` after `declined`. Undo's plan reads jj's head without a snapshot;
+files written since make its `y` `stale`.
 
 **Row 23, debugger.** `debug.scm` formats the backtrace, restart descriptions,
 locals and questions. `[` and `]` request frame pages. Each render reads
