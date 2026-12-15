@@ -7,7 +7,7 @@
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, { intern } = L;
 const frame = () => E.frame ?? E.implicit;
-Ed.vcWriteOps = Object.create(null);
+Ed.vcWriteOps ??= Object.create(null);
 Ed.vcWriteViews ??= {};
 const KINDS: readonly VcWriteKind[] = ['commit', 'ref', 'stash', 'file', 'change', 'bookmark', 'remote', 'operation'];
 const TEXT_BYTES = 4096, PLANS_PER_TASK = 16, TARGETS = 256, OPTIONS = 8, OPTION_BYTES = 1024;
@@ -129,6 +129,8 @@ interface Ticket {
   plan: Plan; thread: SchemeThreadState; frame: EdFrameState; view: EdBuffer; repo: VcRepo; listing(): boolean;
   origin(): void; binding(): void; release?: () => void;
   prepared?: VcWritePrepared; question: string | null; answer?: Answer;
+  /* the changed buffers listed at prepare, offered to save before the run */
+  saves?: VcSaveTarget[];
   busy: Busy; cancelled: boolean; abort?: () => void;
   /* how the plan ended while a call was using it, reported once by commit! */
   final?: Outcome;
@@ -193,12 +195,13 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
     plans.set(t.plan, t); live.add(t);
     try {
       identity(t);
-      const prepared = await kind.prepare(v.repo, resolved, text);
+      const prepared = await kind.prepare(v.repo, resolved, text, v);
       identity(t); bound(t);
       const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
       if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
         halt('refused', `${name}: no one-line question of at most ${QUESTION_LENGTH} characters without control characters`);
       t.prepared = prepared; t.question = asks ? prepared.question! : null; t.busy = 'idle';
+      if (prepared.save) t.saves = Vc.saveTargets(t.repo);
       return t.plan;
     } catch (e) { drop(t); throw e; }
   } catch (e) { return outcomeOf(e); }
@@ -282,6 +285,12 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
     if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
       return halt('refused', 'The decision does not authorize this plan');
     refusal(); identity(t); bound(t);
+    if (t.saves?.length) {
+      /* The save question is the host's and fresh; it saves only the buffers listed at prepare. */
+      t.busy = 'asking';
+      await Vc.offerSave(t.repo, t.prepared!.save!, t.saves);
+      refusal(); identity(t); bound(t);
+    }
     const running = Vc.busy.get(t.repo.root);
     if (running) return halt('refused', `${running} still runs in this repository; nothing done`);
     return await dispatch(t);

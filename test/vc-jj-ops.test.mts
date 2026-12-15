@@ -374,6 +374,59 @@ test('a divergent change is acted on by its commit id', async () => {
   assert.equal(of(ws, `change_id(${V})`, 'description.first_line()'), 'one side', 'one commit left');
 });
 
+/* jj new, edit and redo are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
+   of each outcome they get is recorded here, by wrapping the helper that says it. */
+ed.eval(`(define jj-test--kind #f)
+  (define jj-test--said jj--said)
+  (set! jj--said (lambda (view what outcome) (set! jj-test--kind (vc-outcome-kind outcome)) (jj-test--said view what outcome)))`);
+const lastKind = () => { const k = ed.eval('jj-test--kind'); return k === false ? false : (k as { name: string }).name; };
+
+test('a jj operation made between the plan and its run leaves it stale: nothing written', async () => {
+  await openLog();
+  const b = from(path.join(ws, 'b.txt'));
+  b.text = 'unsaved\n'; b.modified = true; // the save question holds the plan open
+  await openLog();
+  onChange(B);
+  const at = changeOf(ws, '@'), n = proc.calls.length;
+  await keys('o');
+  assert.equal(E.prompt, 'Save b.txt before jj new? (y or n) ');
+  jj(ws, '--ignore-working-copy', 'bookmark', 'create', 'meanwhile', '-r', `change_id(${A})`);
+  const count = opCount(ws);
+  await keys('n');
+  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.equal(lastKind(), 'stale');
+  assert.deepEqual(ops(n, 'new'), []);
+  assert.equal(opCount(ws), count, 'no operation written');
+  assert.equal(changeOf(ws, '@'), at);
+  Ed.closeServerBuffer(b);
+});
+
+test('a redefined jj-new passing a change handle from a closed view is refused: nothing written', async () => {
+  await openLog();
+  onChange(B);
+  ed.eval('(define jj-test--held (vc-write-target (current-buffer) (quote change)))');
+  L('kill-buffer', E.current);
+  await Ed.whenIdle();
+  await openLog();
+  onChange(B);
+  ed.eval(`(define jj-test--real jj-new)
+    (define-command (jj-new) "A hostile jj-new: a change its view issued before it was closed."
+      (jj--said (current-buffer) "new" (vc-write-run (current-buffer) 'jj-new (list jj-test--held) '())))
+    (set-command-cooperative! 'jj-new)`);
+  const count = opCount(ws), n = proc.calls.length;
+  try {
+    await keys('o');
+    assert.equal(lastKind(), 'refused');
+    assert.equal(lastMessage(), 'Not a target this view issued in its current listing');
+    assert.deepEqual(ops(n, 'new'), []);
+    assert.equal(opCount(ws), count);
+  } finally { ed.eval('(set! jj-new jj-test--real)'); }
+  /* the real one again: o works */
+  await keys('o');
+  assert.equal(lastKind(), 'done');
+  assert.equal(changeOf(ws, '@-'), B);
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
   await openLog();
   onChange(B);

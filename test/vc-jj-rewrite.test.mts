@@ -83,7 +83,7 @@ const onLine = (text: string) => {
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* An argv's part after the runner's fixed switches. */
-const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'rebase', 'undo', 'redo', 'split'].includes(a)))
+const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'rebase', 'undo', 'redo', 'split', 'new'].includes(a)))
   .filter(a => !/^--at-operation=[0-9a-f]{128}$/.test(a));
 const ops = (n: number, name: string) => proc.calls.slice(n).map(c => sub(c.argv)).filter(a => a[0] === name);
 const macroYes = async () => {
@@ -106,6 +106,13 @@ const finish = async (text: string, mode: string) => {
 };
 const openLog = async () => { from(path.join(ws, 'a.txt')); await keys('SPC g J'); assert.equal(E.current.mode, 'jj-log-mode'); };
 const showChange = async (id: string) => { await openLog(); onChange(id); await keys('RET'); assert.equal(E.current.mode, 'jj-change-mode'); };
+
+/* jj new, edit and redo are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
+   of each outcome they get is recorded here, by wrapping the helper that says it. */
+ed.eval(`(define jj-test--kind #f)
+  (define jj-test--said jj--said)
+  (set! jj--said (lambda (view what outcome) (set! jj-test--kind (vc-outcome-kind outcome)) (jj-test--said view what outcome)))`);
+const lastKind = () => { const k = ed.eval('jj-test--kind'); return k === false ? false : (k as { name: string }).name; };
 
 /* ---------- the fixture ---------- */
 /*  @  (empty)
@@ -191,6 +198,7 @@ test('r marks the source, r on another change rebases it and its descendants the
   const count = opCount(ws);
   await keys('C-r');
   assert.equal(lastMessage(), 'process-error: jj redo failed (exit 1): Nothing to redo (see *vc-process*)');
+  assert.equal(lastKind(), 'failed');
   assert.equal(opCount(ws), count);
   /* u after a redo names the operation redone, not the redo's own description (that operation's full id); n: nothing undone */
   n = proc.calls.length;
@@ -431,12 +439,60 @@ test('S offers to save first and refuses when the save rewrites the issued commi
   L('kill-buffer', m);
 });
 
+test('o offers to save the buffers listed when it was planned, in a question only a fresh key answers', async () => {
+  /* a workspace of its own: m.txt committed in "one", @ empty on it */
+  const w = mkdir('plain');
+  jj(w, 'git', 'init');
+  write(path.join(w, 'm.txt'), 'm\n');
+  jj(w, 'describe', '-m', 'one');
+  jj(w, 'new');
+  const one = changeOf(w, '@-'), at = changeOf(w, '@');
+  const m = from(path.join(w, 'm.txt'));
+  m.text = 'listed\n'; m.modified = true;
+  await keys('SPC g J');
+  onChange(one);
+  const count = opCount(w), n = proc.calls.length;
+  await keys('o');
+  assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+  await macroYes();
+  assert.equal(lastKind(), 'refused');
+  await keys('o y'); // a y queued before the question is no answer either
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'm\n', 'nothing saved');
+  /* a fresh y saves the buffers the plan listed, not one changed while it asks; jj then sees the save, so the
+     operation the log showed is gone and nothing is made */
+  await keys('o');
+  assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+  const later = Ed.getBufferCreate('later.txt (vc-jj-rewrite test)');
+  later.file = path.join(w, 'later.txt'); later.text = 'later\n'; later.modified = true;
+  await keys('y');
+  assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'listed\n', 'saved');
+  assert.equal(fs.existsSync(later.file), false, 'not listed, not saved');
+  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.equal(lastKind(), 'stale');
+  assert.deepEqual(ops(n, 'new'), []);
+  assert.equal(opCount(w), count + 1, 'only the snapshot of the save');
+  assert.equal(changeOf(w, '@'), at, 'no change made');
+  /* refreshed, with nothing left to save: o runs at once */
+  Ed.closeServerBuffer(later); L('kill-buffer', m);
+  await keys('g r');
+  onChange(one);
+  await keys('o');
+  assert.equal(lastKind(), 'done');
+  assert.equal(changeOf(w, '@-'), one);
+  assert.notEqual(changeOf(w, '@'), at);
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
   await openLog();
   onChange(B);
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
-  Ed.proc.replay(() => { for (const c of ['jj-rebase', 'jj-split', 'jj-undo', 'jj-redo']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
+  Ed.proc.replay(() => {
+    for (const c of ['jj-rebase', 'jj-split', 'jj-undo']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } }
+    /* jj-redo is Scheme that waits for its write: it runs as a command's task does. */
+    ps.push(Ed.callWithEditorIO(ed.L.intern('jj-redo'), []));
+  });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');

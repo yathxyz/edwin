@@ -1111,14 +1111,20 @@ const pathLabel = (s: string) => s.replace(/[\\>,:\u0000-\u001f\u007f-\u009f\u20
   if (n >= 0xdc80) return '\\x' + (n - 0xdc00).toString(16);
   return ch === '\\' || n < 32 ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
 });
-/* Offer to save the changed buffers that visit a file in REPO before DOING (`committing`, `jj new`), owner
-   decision 12: ask. One question for them all; n goes on with what the files hold. */
-async function offerSave(r: VcRepo, doing: string) {
+/* The changed buffers that visit a file in REPO, each as it is now. */
+function saveTargets(r: VcRepo): VcSaveTarget[] {
   const under = r.root === '/' ? '/' : r.root + '/';
-  const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file));
-  if (!bs.length) return;
-  const what = bs.length === 1 ? pathLabel(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${pathLabel(r.root)}`;
-  const atOrigin = origin(r), targets = bs.map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
+  return E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file))
+    .map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
+}
+/* Offer to save TARGETS, by default the changed buffers that visit a file in REPO, before DOING (`committing`,
+   `jj new`), owner decision 12: ask. One question for them all; n goes on with what the files hold. A buffer
+   changed since it was listed refuses before it is saved. */
+async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r)) {
+  if (!targets.length) return;
+  const under = r.root === '/' ? '/' : r.root + '/';
+  const what = targets.length === 1 ? pathLabel(targets[0].file!.slice(under.length)) : `${targets.length} changed buffers of ${pathLabel(r.root)}`;
+  const atOrigin = origin(r);
   const checkTarget = ({ b, file, ver, dirty }: typeof targets[number]) => {
     if (!Ed.bufferLive(b) || b.file !== file || b.ver !== ver || b.dirtyGeneration !== dirty)
       signal('user-error', 'The buffers to save changed; no further buffers saved');
@@ -1338,5 +1344,5 @@ for (const [side, key, keep] of [
 /* The write that runs in the background, by repository root: one at a time, whichever command started it. */
 const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, offerSave, conflicts, pathLabel, busy };
+  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy };
 })();

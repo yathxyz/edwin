@@ -3236,11 +3236,15 @@ interface VcApi {
   start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
   run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
   runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, select: (manifest: EdProcResult) => Promise<string[]>): Promise<EdProcResult | null>;
-  /* ask once whether to save the changed buffers visiting files in the repository before DOING, and save them on y */
-  offerSave(r: VcRepo, doing: string): Promise<void>;
+  /* the changed buffers visiting files in the repository, as they are now */
+  saveTargets(r: VcRepo): VcSaveTarget[];
+  /* ask once, fresh, whether to save TARGETS (by default saveTargets) before DOING, and save exactly them on y */
+  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[]): Promise<void>;
   /* the conflicts git's or jj's markers mark in a text, in order */
   conflicts(text: string): VcConflict[];
 }
+/* vc.ts: a changed buffer to offer to save, as it was when listed */
+interface VcSaveTarget { b: EdBuffer; file: string | null; ver: number; dirty: number }
 /* vc.ts: a conflict between markers, from its opening marker's line start to the end of its closing marker's
    line; its two sides as they are kept (jj's side #1 and #2), or, for one that is malformed, why (style null). */
 interface VcConflict {

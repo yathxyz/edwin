@@ -10,7 +10,8 @@
 
    The everyday operations (docs/steps.md, "jj new, describe, edit, abandon and squash") act on the change at point
    in the log, or the one the change view shows, by the issued commit and operation: o new, c describe, e edit, x abandon (after
-   asking), s squash into the parent. A description is written in vc-message-mode and given on standard input, or
+   asking), s squash into the parent. o, e and C-r (redo) are Scheme commands (scm/worktree-jj.scm) over the write
+   interface (src/vc-write.ts); this file registers their operation kinds. A description is written in vc-message-mode and given on standard input, or
    as one --message= argument; jj itself never opens an editor (JJ_EDITOR is false).
 
    The rewrites (docs/steps.md, "jj rebase, split by file, undo and redo"): r marks the change at point as the
@@ -632,6 +633,7 @@ function target(): ChangeTarget {
   const pin = viewPin(), m = pin.model, kind = 'lines' in m ? checkedLog(b).kind : CHANGE_VIEW, version = b.ver;
   return {
     repo: pin.r,
+    op: pin.op,
     listing: () => Ed.bufferLive(b) && b.ver === version && b.mode === kind.mode && VcView.model(b, kind) === m &&
       (logs.get(b)?.repo ?? Ed.vcViewRepo?.(b)) === pin.r,
     rows(k, selection) {
@@ -694,10 +696,13 @@ function jjError(x: EdProcResult): string {
    substitute another parent, set of descendants, bookmark or working-copy commit. JJ treats
    this like a concurrent operation: it does not check out the result. Let JJ's own stale-
    workspace recovery preserve any intervening disk edits and update the checkout separately. */
+function pinnedArgs(op: string, args: string[]) {
+  const end = args.indexOf('--'), boundary = end < 0 ? args.length : end;
+  return [...args.slice(0, boundary), atOp(op), ...args.slice(boundary)];
+}
 async function writeAt(pin: ViewPin, args: string[], opts: VcRunOptions & { input?: string } = OP) {
-  const cmd = args[0], end = args.indexOf('--'), boundary = end < 0 ? args.length : end;
-  const argv = [...args.slice(0, boundary), atOp(pin.op), ...args.slice(boundary)];
-  const x = await Vc.run(pin.r, argv, { ...opts, beforeWrite: async () => {
+  const cmd = args[0];
+  const x = await Vc.run(pin.r, pinnedArgs(pin.op, args), { ...opts, beforeWrite: async () => {
     if (opts.beforeWrite) await opts.beforeWrite();
     await verify(pin, true);
   } });
@@ -746,18 +751,6 @@ function withMessage(pin: ChangeTarget, kind: string, change: string, text: stri
 }
 const asText = (d: string) => (d ? d.replace(/\n*$/, '\n') : '\n');
 
-async function jjNew(): Promise<false> {
-  const pin = target();
-  await Vc.offerSave(pin.r, 'jj new');
-  await operate(pin, ['new', '-r', pin.rev], 'new');
-  return false;
-}
-async function jjEdit(): Promise<false> {
-  const pin = target();
-  await Vc.offerSave(pin.r, 'jj edit');
-  await operate(pin, ['edit', '-r', pin.rev], 'edit');
-  return false;
-}
 async function jjAbandon(): Promise<false> {
   const pin = target(), i = await pin.info();
   mutable(i, 'abandon');
@@ -939,11 +932,54 @@ async function jjUndo(): Promise<false> {
   await operate({ ...pin, op: head }, ['undo'], 'undo');
   return false;
 }
-/* C-r: jj redo, the operation the last undo undid done again. */
-async function jjRedo(): Promise<false> {
-  await operate(viewPin(), ['redo'], 'redo');
-  return false;
+
+/* ---------- jj new, edit and redo: operation kinds of the write interface ----------
+   The commands are Scheme (scm/worktree-jj.scm), through vc-write-prepare and vc-write-commit! (src/vc-write.ts).
+   Each kind is plain: it runs on the change a jj view issued (none for redo), pinned with --at-operation to the
+   operation that view's listing was read at; its witness is that operation, read with a snapshot of the working
+   copy right before the child, so a file written or a jj operation made since refuses it as stale. new and edit
+   first offer to save the workspace's changed buffers, as they were at prepare. Then jj's stale-workspace
+   recovery brings the checkout up to the new operation. */
+/* A child that ended without finishing: the write interface makes it unknown. */
+const cut = (x: EdProcResult) => !!(x.timedOut || x.signal || x.truncated || x.stdoutComplete === false);
+function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
+  return {
+    backend: 'jj', operands: verb === 'redo' ? [] : ['change'],
+    async prepare(r, [change], _options, view) {
+      const op = view.op;
+      if (!op || !/^[0-9a-f]{128}$/.test(op)) return signal('user-error', 'Not a jj log or change buffer') as never;
+      const args = change ? [verb, '-r', change.value] : [verb];
+      let wrote = false;
+      return {
+        class: 'plain', name: `jj ${verb}`, save: verb === 'redo' ? undefined : `jj ${verb}`,
+        /* After the write itself, its operation is the approved state: the checkout update runs on it. */
+        witness: async () => { if (!wrote) await requireOp(r, op, true); return true; },
+        async run(child) {
+          const x = await child(pinnedArgs(op, args), OP);
+          if (cut(x)) return x;
+          if (x.code !== 0 || x.error) return { kind: 'failed', text: `jj ${verb} failed (${x.error || `exit ${x.code}`})${jjError(x)} (see *vc-process*)` };
+          wrote = true;
+          const wc = await child(['workspace', 'update-stale', atOp('@')], OP);
+          if (cut(wc)) return wc;
+          if (wc.code !== 0 || wc.error)
+            return { kind: 'failed', text: `jj ${verb} completed, but the checkout was not updated${jjError(wc)}; inspect jj status` };
+          const said = (x.err.trim() ? x.err : wc.err.startsWith('Working copy') ? wc.err : '').split('\n').find(l => l.trim());
+          return { kind: 'done', text: said ? shown(said.trim()) : '' };
+        },
+      };
+    },
+  };
 }
+Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo') });
+Ed.blockingEditorPrimitive('%jj-refresh-views', 'VIEW',
+  'Read again every jj log and change view of the workspace of VIEW, a jj log or change buffer; #f when VIEW is no longer one.',
+  async ([b]) => {
+    if (!(b instanceof Ed.Buffer) || !Ed.bufferLive(b) || b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return false;
+    const r = logs.get(b)?.repo ?? Ed.vcViewRepo?.(b);
+    if (r?.vcs !== 'jj') return false;
+    await reread(r);
+    return true;
+  });
 
 /* ---------- bookmarks ---------- */
 /* NAME (a bookmark's or a remote's) as a jj string literal, `\` and `"` escaped, so that jj takes it as that name
@@ -1218,15 +1254,12 @@ CMD('jj-bookmark-untrack', '', '', 'Stop tracking a remote bookmark (b u).', () 
 CMD('jj-rebase', '', '', 'Rebase in jj\'s log (r): on a change, mark it as the source; on another, after asking, rebase the source and its descendants onto it (jj rebase -s -o); on the source again, unmark it.', () => jjRebase());
 CMD('jj-split', '', '', 'Split the file at point, or the files selected, off the change the change view shows (S): jj split by file, the new change\'s description written in a buffer first.', () => jjSplit());
 CMD('jj-undo', '', '', 'Undo jj\'s last operation, after saying which (u): jj undo.', () => jjUndo());
-CMD('jj-redo', '', '', 'Redo the operation the last jj undo undid (C-r): jj redo.', () => jjRedo());
 
-CMD('jj-new', '', '', 'Start a new change on the change at point in the jj log, or the one the change view shows (o): jj new, after offering to save the workspace\'s changed buffers.', () => jjNew());
 CMD('jj-describe', '', '', 'Describe the change at point (c): its description, written in a buffer (C-c C-c describes, C-c C-k aborts), given to jj describe --stdin.', () => jjDescribe());
-CMD('jj-edit', '', '', 'Make the change at point the working copy (e): jj edit, after offering to save the workspace\'s changed buffers.', () => jjEdit());
 CMD('jj-abandon', '', '', 'Abandon the change at point, after asking (x): jj abandon.', () => jjAbandon());
 CMD('jj-squash', '', '', 'Squash the change at point into its parent (s): jj squash; when both have a description, the one the result gets is written in a buffer.', () => jjSquash());
 
-for (const n of ['jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo', 'jj-redo',
+for (const n of ['jj-describe', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo',
   'jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted', 'jj-bookmark-create', 'jj-bookmark-set',
   'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';

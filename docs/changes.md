@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `jj-new`, `jj-edit` and `jj-redo` are now Scheme in `scm/worktree-jj.scm`, with the same keys, questions and
+  messages. The save question before `jj new` and `jj edit` covers the buffers that were changed when the command
+  started. A jj child that times out is now reported as possibly done, to refresh, rather than failed, and the
+  three are refused while a jj fetch or push runs in the same workspace.
+
 ## 0.16.0
 
 - Git and Jujutsu destructive confirmations, saving before VC operations, and project trust now require a fresh key. Mixed reset asks first; a changed reset target, file, branch or tag is left alone. Finishing a VC message or fetching, pulling or pushing forward without a fresh starting key asks for one.
