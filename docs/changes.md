@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.17.0
+
 - `jj-new`, `jj-edit` and `jj-redo` are now Scheme in `scm/worktree-jj.scm`, with the same keys, questions and
   messages. The save question before `jj new` and `jj edit` covers the buffers that were changed when the command
   started. A jj child that times out is now reported as possibly done, to refresh, rather than failed, and the
