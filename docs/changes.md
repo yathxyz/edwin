@@ -20,6 +20,14 @@
   finished there; aborting it keeps the text for the next try. A squash or split description with a NUL or over
   128 KiB is refused at `C-c C-c`, the buffer kept open. C-g while `c`, `s` or `S` checks the repository no
   longer opens the message buffer afterwards.
+- `jj-abandon` (`x`), `jj-rebase` (`r`) and `jj-undo` (`u`) are now Scheme in `scm/worktree-jj.scm`, with the same
+  keys, questions and messages. A `y` from a keyboard macro or typed ahead now says "Nothing abandoned" (or
+  rebased, undone) with the reason. A jj operation made since the view was read now refuses `x` and `r` before the
+  question rather than after the `y`, and `r` on a change that descends from the marked source is refused before
+  it asks rather than by jj. A source marked before a jj operation must be marked again. `x` and `r` now refuse a
+  divergent change. All three are refused while a jj fetch or push runs, before anything is asked. A change
+  subject or operation in their question has control, bidi and zero-width characters escaped and is cut at 120
+  characters.
 - The question to save changed buffers before a commit, `jj new` or `jj edit` now names the files (as many as
   fit, then a count) and never covers buffers visiting files under `.git` or `.jj`.
 - A question asked from outside the command loop (a timer, process output, or editor I/O) no longer stops Edwin reading keys. One asked while no command runs, or from editor I/O started then or for a background owner, is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. While a command runs, such a question is answered only if nothing else reads keys: it is refused when the command loop or one of its Scheme command threads asks, when a question that started before it (such as an open minibuffer) reads again, or when the command ends; editor I/O refused this way cannot ask again. A TypeScript command runs on no Scheme thread, so its questions count as outside the loop too: one that starts while an outside question waits is refused.

@@ -51,21 +51,28 @@
           (%call-with-editor-io-or-defer worktree--jj-open (%worktree-origin 'jj 'status filter) filter))
         (begin (message "No more changes") #f))))
 
-;; jj new, edit, redo, describe, squash and split: the host registers each as
-;; a plain operation and builds its command line; these commands choose the
-;; change (and split's files), say how it went and read the views again. new,
-;; edit, squash and split run after the host offers to save the workspace's
-;; changed buffers. They wait for the write, so they run as cooperative
-;; commands. describe, squash (when both changes have a description) and split
-;; take a message first: the host opens its buffer from the plan and the
-;; outcome is pending here; a fresh C-c C-c there runs the write, and the host
-;; says how it went.
+;; jj new, edit, redo, describe, squash, split, abandon, rebase and undo: the
+;; host registers each as an operation and builds its command line; these
+;; commands choose the change (and split's files), say how it went and read the
+;; views again. new, edit, squash, split, abandon and rebase run after the host
+;; offers to save the workspace's changed buffers. abandon, rebase and undo are
+;; destructive: the host words their question, which only a fresh key answers.
+;; They wait for the write, so they run as cooperative commands. describe,
+;; squash (when both changes have a description) and split take a message
+;; first: the host opens its buffer from the plan and the outcome is pending
+;; here; a fresh C-c C-c there runs the write, and the host says how it went.
+(define jj--not-done '(("abandon" . "abandoned") ("rebase" . "rebased") ("undo" . "undone")))
 (define (jj--said view what outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
       ((done) (%jj-refresh-views view)
        (message "~a" (if (string-null? text) (string-append "jj " what ": done") text)))
-      ((declined cancelled) (message "~a" text))
+      ;; n says what was not done; a key that was not fresh says why too
+      ((declined)
+       (let ((past (assoc what jj--not-done)))
+         (message "Nothing ~a~a" (if past (cdr past) "done")
+                  (if (string-null? text) "" (string-append ": " text)))))
+      ((cancelled) (message "~a" text))
       ((pending) #f)
       ;; a failed or unfinished checkout update follows a write that happened
       ((failed unknown) (%jj-refresh-views view) (signal 'process-error text))
@@ -108,7 +115,23 @@
     (when (null? files) (user-error "No file at point"))
     (jj--write view 'jj-split "split" (cons change files))))
 
-(define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split))
+(define-command (jj-abandon)
+  "Abandon the change at point, after asking (x): jj abandon, after offering to save the workspace's changed buffers."
+  (jj--on-change 'jj-abandon "abandon"))
+(define-command (jj-rebase)
+  "Rebase in jj's log (r): on a change, mark it as the source; on another, after asking, rebase the source and its descendants onto it (jj rebase -s -o); on the source again, unmark it. The mark goes once a destination is picked, whatever comes of it."
+  (jj--view)
+  (let ((marked (%jj-rebase-mark)))
+    (cond ((string? marked)
+           (message "Rebasing ~a and its descendants: r on the change to put them on, r on it again to stop" marked))
+          (marked (jj--on-change 'jj-rebase "rebase"))
+          (else (message "No rebase")))))
+(define-command (jj-undo)
+  "Undo jj's last operation, after saying which (u): jj undo."
+  (jj--write (jj--view) 'jj-undo "undo" '()))
+
+(define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split
+                              jj-abandon jj-rebase jj-undo))
 (for-each set-command-cooperative! jj--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) jj--commands)
 (provide 'worktree-jj)

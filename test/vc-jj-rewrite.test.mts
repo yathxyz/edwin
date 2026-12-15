@@ -223,7 +223,7 @@ test('r marks the source, r on another change rebases it and its descendants the
   jj(ws, 'status');
 });
 
-test('r on the source again unmarks it; n rebases nothing; an immutable source is refused; jj\'s refusal of a cycle is said', async () => {
+test('r on the source again unmarks it; n rebases nothing; an immutable source is refused; a destination descending from the source is refused before it asks', async () => {
   await openLog();
   const n = proc.calls.length;
   onChange(B);
@@ -245,16 +245,19 @@ test('r on the source again unmarks it; n rebases nothing; an immutable source i
   await keys('r');
   assert.equal(lastMessage(), `${shortOf(ws, `change_id(${A})`)} first is immutable: jj does not rebase it`);
   assert.ok(!lines().some(l => l.includes('[rebase source]')));
-  /* D onto its own descendant C: jj refuses, Edwin says why, no operation written */
+  /* D onto its own descendant C: refused by the plan, nothing asked, no operation written */
   const count = opCount(ws);
   onChange(D);
   await keys('r');
   onChange(C);
+  ed.eval('(set! jj-test--kind #f)');
   await keys('r');
-  await keys('y');
-  assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', commitRev(D), '--onto', commitRev(C)]]);
-  assert.match(lastMessage(), /^process-error: jj rebase failed \(exit 1\): Cannot rebase [0-9a-f]+ onto descendant [0-9a-f]+ \(see \*vc-process\*\)$/);
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), `${shortOf(ws, `change_id(${C})`)} third descends from ${shortOf(ws, `change_id(${D})`)} side: jj does not rebase a change onto its own descendant`);
+  assert.deepEqual(ops(n, 'rebase'), []);
   assert.equal(opCount(ws), count);
+  assert.ok(!lines().some(l => l.includes('[rebase source]')), 'the mark is gone');
   /* marked in the change view, put on from the log */
   await showChange(B);
   await keys('r');
@@ -264,6 +267,115 @@ test('r on the source again unmarks it; n rebases nothing; an immutable source i
   onChange(B);
   await keys('r');
   assert.equal(lastMessage(), 'No rebase');
+});
+
+test('a rebase source marked before a jj operation is stale, after g r as before it: nothing asked, nothing written', async () => {
+  await openLog();
+  for (const refresh of [false, true]) {
+    onChange(B);
+    await keys('r');
+    assert.ok(lineOf(B).endsWith(' [rebase source]'));
+    jj(ws, '--ignore-working-copy', 'bookmark', 'create', `meanwhile-${refresh}`, '-r', `change_id(${A})`);
+    if (refresh) { await keys('g r'); assert.ok(lineOf(B).endsWith(' [rebase source]'), 'the mark kept across g r'); }
+    const count = opCount(ws), n = proc.calls.length;
+    onChange(D);
+    ed.eval('(set! jj-test--kind #f)');
+    await keys('r');
+    assert.ok(!E.prompt, 'nothing asked');
+    assert.equal(lastKind(), 'stale');
+    assert.match(lastMessage(), refresh ? /The jj operation changed; mark the source again$/ : /The jj operation changed; refresh with g r before acting$/);
+    assert.deepEqual(ops(n, 'rebase'), []);
+    assert.equal(opCount(ws), count);
+    assert.ok(!lines().some(l => l.includes('[rebase source]')), 'the mark is gone');
+    jj(ws, '--ignore-working-copy', 'bookmark', 'delete', `meanwhile-${refresh}`);
+    await keys('g r');
+  }
+});
+
+test('r on one side of a divergent change is refused, as a source before it is marked and as a destination before it asks', async () => {
+  jj(ws, 'new', '--no-edit', '-m', 'start', `change_id(${B})`);
+  const V = changeOf(ws, `children(change_id(${B})) & description(exact:"start\\n")`);
+  const op = jj(ws, 'op', 'log', '--no-graph', '--limit', '1', '-T', 'id').trim();
+  jj(ws, '--ignore-working-copy', 'describe', '-r', `change_id(${V})`, '-m', 'one side');
+  jj(ws, '--ignore-working-copy', '--at-op', op, 'describe', '-r', `change_id(${V})`, '-m', 'other side');
+  const commits = of(ws, `change_id(${V})`, 'commit_id').split('\n');
+  assert.equal(commits.length, 2, 'divergent');
+  await openLog();
+  const onSide = () => { const i = lines().findIndex(l => l.includes('other side')); assert.ok(i >= 0, E.current.text); E.current.pt = Ed.lineStartB(E.current, i + 1); };
+  const n = proc.calls.length;
+  onSide();
+  await keys('r');
+  assert.match(lastMessage(), /^\S+ other side is divergent: Edwin does not rebase one side of it; use a terminal$/);
+  assert.ok(!lines().some(l => l.includes('[rebase source]')), 'no mark');
+  onChange(D);
+  await keys('r');
+  assert.ok(lineOf(D).endsWith(' [rebase source]'));
+  onSide();
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('r');
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.match(lastMessage(), /^\S+ other side is divergent: Edwin does not rebase onto one side of it; use a terminal$/);
+  assert.deepEqual(ops(n, 'rebase'), []);
+  for (const c of commits) jj(ws, '--ignore-working-copy', 'abandon', `commit_id(${c})`);
+  await keys('g r');
+});
+
+test('a redefined jj-rebase with no source marked, or planning after the view was read again, is refused: nothing asked or written', async () => {
+  await openLog();
+  ed.eval(`(define jj-test--rebase jj-rebase)
+    (define (jj-test--plan) (jj--said (current-buffer) "rebase" (vc-write-run (current-buffer) 'jj-rebase (list (vc-write-target (current-buffer) 'change)) '())))`);
+  const refused = async (k: string, text: string) => {
+    const count = opCount(ws), n = proc.calls.length;
+    ed.eval('(set! jj-test--kind #f)');
+    await keys(k);
+    assert.ok(!E.prompt, 'nothing asked');
+    assert.equal(lastKind(), 'refused', lastMessage());
+    assert.equal(lastMessage(), text);
+    assert.deepEqual(ops(n, 'rebase'), []);
+    assert.equal(opCount(ws), count);
+  };
+  try {
+    /* no mark */
+    ed.eval(`(define-command (jj-rebase) "A hostile jj-rebase: no mark." (jj-test--plan)) (set-command-cooperative! 'jj-rebase)`);
+    onChange(D);
+    await refused('r', 'No rebase source is marked: r on a change marks it');
+    /* the mark taken, then the views read again before the plan */
+    ed.eval('(set! jj-rebase jj-test--rebase)');
+    onChange(B);
+    await keys('r');
+    ed.eval(`(define-command (jj-rebase) "A hostile jj-rebase: takes the mark, plans nothing." (%jj-rebase-mark))
+      (set-command-cooperative! 'jj-rebase)`);
+    onChange(D);
+    await keys('r');
+    await keys('g r');
+    ed.eval(`(define-command (jj-rebase) "A hostile jj-rebase: plans in a later listing." (jj-test--plan))
+      (set-command-cooperative! 'jj-rebase)`);
+    onChange(D);
+    await refused('r', 'No rebase source is marked: r on a change marks it');
+  } finally { ed.eval('(set! jj-rebase jj-test--rebase)'); }
+  assert.ok(!lines().some(l => l.includes('[rebase source]')), 'the mark is gone');
+});
+
+test('u after another jj operation was added is stale: before its question, or while it waits', async () => {
+  await openLog();
+  const n = proc.calls.length;
+  jj(ws, '--ignore-working-copy', 'bookmark', 'create', 'before-u', '-r', `change_id(${A})`);
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('u');
+  assert.ok(!E.prompt, 'nothing asked about an operation the view does not show');
+  assert.equal(lastKind(), 'stale');
+  await keys('g r');
+  await keys('u');
+  assert.match(E.prompt!, /^Undo jj's last operation, create bookmark before-u pointing to commit [0-9a-f]+\? \(y or n\) $/);
+  jj(ws, '--ignore-working-copy', 'bookmark', 'create', 'during-u', '-r', `change_id(${A})`);
+  const count = opCount(ws);
+  await keys('y');
+  assert.equal(lastKind(), 'stale');
+  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.deepEqual(ops(n, 'undo'), []);
+  assert.equal(opCount(ws), count);
+  jj(ws, '--ignore-working-copy', 'bookmark', 'delete', 'before-u', 'during-u');
 });
 
 test('u on a snapshot of the working copy says so: undoing it puts the files written since back as they were', async () => {
@@ -618,9 +730,8 @@ test('under the image\'s replay none of them starts anything', async () => {
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => {
-    for (const c of ['jj-rebase', 'jj-undo']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } }
-    /* jj-redo and jj-split are Scheme that waits for its write: each runs as a command's task does. */
-    for (const c of ['jj-redo', 'jj-split']) ps.push(Ed.callWithEditorIO(ed.L.intern(c), []));
+    /* Scheme that waits for its write: each runs as a command's task does. */
+    for (const c of ['jj-rebase', 'jj-undo', 'jj-redo', 'jj-split']) ps.push(Ed.callWithEditorIO(ed.L.intern(c), []));
   });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);

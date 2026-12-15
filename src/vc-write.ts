@@ -149,6 +149,11 @@ function retire(t: Ticket) {
   if (t.abort) t.abort(); else t.cancelled = true;
 }
 function ended(t: Ticket, outcome: Outcome) { t.final = outcome; t.busy = 'idle'; free(t); }
+/* Refused while another write runs in the repository (the per-root slot): checked before each question and run. */
+function idle(t: Ticket) { const running = Vc.busy.get(t.repo.root); if (running) halt('refused', `${running} still runs in this repository; nothing done`); }
+/* The prompt's refusal of a key that is not fresh device input (a macro's or queued y): the user did not answer. */
+const NOT_FRESH = 'Confirmation requires fresh input in this frame';
+const notFresh = (e: unknown) => e instanceof L.SchemeError && e.kind === 'user-error' && Ed.errorText(e) === NOT_FRESH;
 /* The issuing frame, window, input generation and view at its listing: otherwise refused. */
 function bound(t: Ticket) {
   if (frame() !== t.frame || !t.listing()) halt('refused', 'The view or its listing changed; nothing done');
@@ -220,14 +225,15 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
   t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
   try {
     const check = () => { identity(t); bound(t); };
-    check();
+    check(); idle(t);
     const yes = await Ed.yesOrNo(t.question, check, true, cancel);
     check();
-    if (!yes) { ended(t, new Outcome('declined', 'Declined; nothing done')); return false; }
+    /* n: declined, with no text of its own (the command says what was not done) */
+    if (!yes) { ended(t, new Outcome('declined', '')); return false; }
     t.busy = 'idle'; return t.answer = new Answer();
   } catch (e) {
     ended(t, t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done')
-      : L.isQuit(e) ? new Outcome('declined', 'Declined; nothing done') : outcomeOf(e));
+      : notFresh(e) ? new Outcome('declined', NOT_FRESH) : outcomeOf(e)); // a quit: cancelled
     return false;
   } finally { t.abort = undefined; }
 }
@@ -292,16 +298,14 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
     if (decision === false || decision === intern('cancel')) return halt('cancelled', 'Nothing done');
     if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
       return halt('refused', 'The decision does not authorize this plan');
-    refusal(); identity(t); bound(t);
-    const idle = () => { const running = Vc.busy.get(t.repo.root); if (running) halt('refused', `${running} still runs in this repository; nothing done`); };
-    idle();
+    refusal(); identity(t); bound(t); idle(t);
     if (t.saves?.length) {
       /* The save question is the host's and fresh; it saves only the buffers listed at prepare, and goes when the
          plan is retired. */
       const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
       t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
       try { await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
-      refusal(); identity(t); bound(t); idle();
+      refusal(); identity(t); bound(t); idle(t);
     }
     if (t.prepared!.message) {
       /* refused or stale before anyone writes a message for nothing; a quit meanwhile cancels the plan */
@@ -346,9 +350,7 @@ async function finished(t: Ticket, msg: string) {
   try {
     refusal();
     if (!t.listing()) halt('refused', 'The view or its listing changed; nothing done');
-    identity(t);
-    const running = Vc.busy.get(t.repo.root);
-    if (running) halt('refused', `${running} still runs in this repository; nothing done`);
+    identity(t); idle(t);
     t.release = Ed.holdWorktreeRepo(t.repo); live.add(t);
     o = await dispatch(t, msg);
   } catch (e) { o = t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }

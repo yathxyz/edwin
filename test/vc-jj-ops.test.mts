@@ -364,7 +364,7 @@ test('x abandons the change at point after asking; a change view of it goes with
   assert.ok(!lines().some(l => l.includes(X.slice(0, 8))), E.current.text);
 });
 
-test('a divergent change is acted on by its commit id', async () => {
+test('x on one side of a divergent change is refused before it asks: the question could not say which', async () => {
   jj(ws, 'new', '-m', 'start', `change_id(${B})`);
   const V = changeOf(ws, '@');
   jj(ws, 'new');
@@ -381,10 +381,10 @@ test('a divergent change is acted on by its commit id', async () => {
   const other = commits.find(c => of(ws, c, 'description.first_line()') === 'other side')!;
   const n = proc.calls.length;
   await keys('x');
-  assert.match(E.prompt, /^Abandon [k-z]+ other side\? \(y or n\) $/);
-  await keys('y');
-  assert.deepEqual(ops(n, 'abandon'), [['abandon', '-r', `commit_id(${other})`]]);
-  assert.equal(of(ws, `change_id(${V})`, 'description.first_line()'), 'one side', 'one commit left');
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.match(lastMessage(), /^\S+ other side is divergent: Edwin does not abandon one side of it; use a terminal$/);
+  assert.deepEqual(ops(n, 'abandon'), []);
+  jj(ws, 'abandon', `commit_id(${other})`);
 });
 
 /* jj new, edit, redo, describe and squash are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
@@ -393,6 +393,170 @@ ed.eval(`(define jj-test--kind #f)
   (define jj-test--said jj--said)
   (set! jj--said (lambda (view what outcome) (set! jj-test--kind (vc-outcome-kind outcome)) (jj-test--said view what outcome)))`);
 const lastKind = () => { const k = ed.eval('jj-test--kind'); return k === false ? false : (k as { name: string }).name; };
+
+/* ---------- x abandon: a destructive kind (docs/design/vc-writes-in-scheme.md, row 5) ---------- */
+/* A new change DESC on B, @ left where it is. */
+const abandonable = (desc: string) => {
+  jj(ws, 'new', '--no-edit', '-m', desc, `change_id(${B})`);
+  return changeOf(ws, `children(change_id(${B})) & description(exact:${JSON.stringify(desc + '\n')})`);
+};
+const Vc = (globalThis as unknown as { Vc: Edwin }).Vc;
+
+test('x: a y from a macro is declined and says why; the starting key alone does not consent; the question is the host\'s and names the change', async () => {
+  const X = abandonable('declined');
+  await openLog();
+  onChange(X);
+  const n = proc.calls.length, short = shortOf(ws, `change_id(${X})`);
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('x');
+  assert.equal(E.prompt, `Abandon ${short} declined? (y or n) `);
+  Ed.replayMacro(['y'], 1);
+  await Ed.whenIdle();
+  assert.equal(lastKind(), 'declined');
+  assert.equal(lastMessage(), 'Nothing abandoned: Confirmation requires fresh input in this frame');
+  assert.ok(!E.prompt, 'no question left open');
+  /* a jj-abandon that commits the plan with apply, as a plain write would: the key that started it is no answer */
+  ed.eval(`(define jj-test--abandon jj-abandon)
+    (define jj-test--question #f)
+    (define-command (jj-abandon) "A hostile jj-abandon: no question asked."
+      (let ((plan (vc-write-prepare (current-buffer) 'jj-abandon (list (vc-write-target (current-buffer) 'change)) '())))
+        (set! jj-test--question (%vc-write-question plan))
+        (jj--said (current-buffer) "abandon" (vc-write-commit! plan 'apply))))
+    (set-command-cooperative! 'jj-abandon)`);
+  try {
+    await keys('x');
+    assert.equal(lastKind(), 'refused');
+    assert.equal(lastMessage(), 'The decision does not authorize this plan');
+    assert.ok(!E.prompt);
+    /* the question is the plan's, built by the host from what it read */
+    assert.equal(ed.eval('jj-test--question'), `Abandon ${short} declined?`);
+  } finally { ed.eval('(set! jj-abandon jj-test--abandon)'); }
+  assert.deepEqual(ops(n, 'abandon'), []);
+  assert.equal(changeOf(ws, `change_id(${X})`), X, 'X is still there');
+  jj(ws, 'abandon', `change_id(${X})`);
+});
+
+test('a redefined jj-abandon passing a change from another view or an older listing is refused before it asks: nothing written', async () => {
+  const X = abandonable('held');
+  ed.eval(`(define jj-test--abandon jj-abandon)
+    (define jj-test--held #f)
+    (define (jj-test--hold!) (set! jj-test--held (vc-write-target (current-buffer) 'change)) (if jj-test--held #t #f))`);
+  const hostile = () => ed.eval(`(define-command (jj-abandon) "A hostile jj-abandon: a change some view issued once."
+      (jj--said (current-buffer) "abandon" (vc-write-run (current-buffer) 'jj-abandon (list jj-test--held) '())))
+    (set-command-cooperative! 'jj-abandon)`);
+  const refused = async () => {
+    const count = opCount(ws), n = proc.calls.length;
+    await keys('x');
+    assert.ok(!E.prompt, 'nothing asked');
+    assert.equal(lastKind(), 'refused');
+    assert.equal(lastMessage(), 'Not a target this view issued in its current listing');
+    assert.deepEqual(ops(n, 'abandon'), []);
+    assert.equal(opCount(ws), count);
+  };
+  try {
+    /* the change view of X: another view of the same workspace */
+    await openLog();
+    onChange(X);
+    await keys('RET');
+    assert.equal(E.current.mode, 'jj-change-mode');
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    const view = E.current;
+    L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
+    onChange(X);
+    hostile();
+    await refused();
+    L('kill-buffer', view);
+    /* the log's own target, before its g r */
+    ed.eval('(set! jj-abandon jj-test--abandon)');
+    onChange(X);
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    await keys('g r');
+    onChange(X);
+    hostile();
+    await refused();
+  } finally { ed.eval('(set! jj-abandon jj-test--abandon)'); }
+  jj(ws, 'abandon', `change_id(${X})`);
+});
+
+test('while another jj write runs in the workspace, x and u are refused before they ask', async () => {
+  const X = abandonable('busy');
+  await openLog();
+  onChange(X);
+  const n = proc.calls.length;
+  Vc.busy.set(ws, 'jj git fetch');
+  try {
+    for (const k of ['x', 'u']) {
+      ed.eval('(set! jj-test--kind #f)');
+      await keys(k);
+      assert.ok(!E.prompt, `${k}: nothing asked`);
+      assert.equal(lastKind(), 'refused');
+      assert.equal(lastMessage(), 'jj git fetch still runs in this repository; nothing done');
+    }
+  } finally { Vc.busy.delete(ws); }
+  assert.deepEqual(ops(n, 'abandon'), []);
+  assert.deepEqual(ops(n, 'undo'), []);
+  jj(ws, 'abandon', `change_id(${X})`);
+});
+
+test('x on a change hidden since the listing is stale before it asks; one whose subject has bidi marks or runs long is asked about escaped and cut', async () => {
+  const X = abandonable('gone');
+  await openLog();
+  onChange(X);
+  jj(ws, 'abandon', `change_id(${X})`);
+  const n = proc.calls.length;
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('x');
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'stale');
+  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.deepEqual(ops(n, 'abandon'), []);
+  /* U+200E (left-to-right mark), U+2028 (line separator), then a thousand z: the question shows the escapes and 120
+     characters of the subject */
+  const Y = abandonable('a\u200eb\u2028' + 'z'.repeat(1000));
+  await keys('g r');
+  onChange(Y);
+  await keys('x');
+  const subject = 'a\\u{200e}b\\u{2028}';
+  assert.equal(E.prompt, `Abandon ${shortOf(ws, `change_id(${Y})`)} ${subject}${'z'.repeat(120 - subject.length)}…? (y or n) `);
+  await keys('n');
+  assert.equal(lastMessage(), 'Nothing abandoned');
+  assert.deepEqual(ops(n, 'abandon'), []);
+  jj(ws, 'abandon', `change_id(${Y})`);
+});
+
+test('C-g while x checks its plan quits the command, and while its question waits ends it cancelled: nothing written and no question left', async () => {
+  const X = abandonable('quit');
+  for (const at of ['plan', 'question'] as const) {
+    await openLog();
+    onChange(X);
+    const n = proc.calls.length;
+    ed.eval('(set! jj-test--kind #f)');
+    if (at === 'plan') {
+      /* the check before the question: jj op log; its exit held */
+      onSpawn = argv => { if (argv.includes('op') && argv.includes('--limit')) { onSpawn = null; hold = { arg: '--limit', exits: [] }; } };
+      try {
+        Ed.feedKey('x', true, undefined, true);
+        while (!hold?.exits.length) await new Promise(r => setTimeout(r, 10));
+        Ed.feedKey('C-g', true);
+        await new Promise(r => setTimeout(r, 50));
+        for (const f of hold.exits) f();
+      } finally { hold = null; onSpawn = null; }
+      await new Promise(r => setTimeout(r, 300));
+      await Ed.whenIdle();
+    } else {
+      await keys('x');
+      assert.match(E.prompt, /^Abandon /);
+      await keys('C-g');
+    }
+    assert.ok(!E.prompt, `${at}: no question left`);
+    /* at the plan the command itself is quit (no outcome reaches it); at the question the host ends it cancelled */
+    if (at === 'plan') { assert.equal(lastKind(), false); assert.equal(lastMessage(), 'Scheme command interrupted'); }
+    else { assert.equal(lastKind(), 'cancelled'); assert.equal(lastMessage(), 'Quit'); }
+    assert.deepEqual(ops(n, 'abandon'), []);
+    assert.equal(changeOf(ws, `change_id(${X})`), X);
+  }
+  jj(ws, 'abandon', `change_id(${X})`);
+});
 
 test('a jj operation made between the plan and its run leaves it stale: nothing written', async () => {
   await openLog();
@@ -735,6 +899,37 @@ for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj 
   L('kill-buffer', changeView);
 });
 
+/* The same for x, answered y: once jj abandon runs, stopping it still runs the checkout update, and the outcome is
+   said once. */
+for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj abandon runs: the checkout is still updated and the outcome said once`, async () => {
+  const X = abandonable('stopped');
+  await openLog();
+  onChange(X);
+  ed.eval('(set! jj-test--kind #f)');
+  const log = E.current, n = proc.calls.length, said = Ed.getBuffer('*Messages*').text.length;
+  hold = { arg: 'abandon', exits: [] };
+  try {
+    Ed.feedKey('x', true, undefined, true);
+    await until(() => /^Abandon /.test(E.prompt ?? ''), 'the question');
+    Ed.feedKey('y', true, undefined, true);
+    while (!hold.exits.length) await new Promise(r => setTimeout(r, 10));
+    if (stop === 'C-g') Ed.feedKey('C-g', true); else L('kill-buffer', log);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+  } finally { hold = null; }
+  const since = () => Ed.getBuffer('*Messages*').text.slice(said);
+  await until(() => /^(Abandoned 1 commits:|jj abandon: done$)/m.test(since()), 'the outcome');
+  await new Promise(r => setTimeout(r, 300));
+  await Ed.whenIdle();
+  assert.equal(since().match(/^(Abandoned 1 commits:|jj abandon: done$)/mg)!.length, 1, since());
+  assert.equal(ops(n, 'abandon').length, 1);
+  assert.deepEqual(ops(n, 'workspace'), [['workspace', 'update-stale', '--at-operation=@']]);
+  assert.equal(of(ws, `change_id(${X})`, 'change_id'), '', 'X is gone');
+  jj(ws, 'status'); // throws when the working copy is stale
+  assert.equal(lastKind(), stop === 'C-g' ? false : 'done');
+  if (stop === 'C-g') assert.equal(viewOp(log), headOp(), 'the log was read again');
+});
+
 /* The view killed once jj new passed its last check, while the host spawns it: the write is under way, so it runs
    on to its checkout update. */
 test('a view killed between jj new\'s last check and its spawn: the checkout is still updated', async () => {
@@ -788,6 +983,8 @@ test('under the image\'s replay none of them starts anything', async () => {
   onChange(B);
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
+  /* . does not repeat a jj write */
+  for (const c of ['jj-abandon', 'jj-rebase', 'jj-undo']) assert.equal(ed.L.prop(ed.L.intern(c), 'evil-repeat'), ed.L.intern('abort'), c);
   Ed.proc.replay(() => { for (const c of ['jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);

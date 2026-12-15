@@ -581,7 +581,7 @@ if (!GEN) {
     assert.equal(rev(work, 'refs/tags/moved'), '');
   });
 
-  test('a queued y is no answer at this layer', async () => {
+  test('a queued y is no answer at this layer: the plan is declined, saying why', async () => {
     await status(work);
     S(`(define-command (t-queued) (interactive)
          (unread-editor-key! "y" #f)
@@ -589,8 +589,8 @@ if (!GEN) {
        (set-command-cooperative! 't-queued) (global-set-key "<f15>" 't-queued) (set! t-result #f)`);
     await ed.keys('<f15>');
     const r = await result();
-    assert.equal(kind(r), 'refused', text(r));
-    assert.match(text(r), /fresh input/);
+    assert.equal(kind(r), 'declined', text(r));
+    assert.equal(text(r), 'Confirmation requires fresh input in this frame');
     assert.equal(E.prompt ?? null, null);
     assert.equal(rev(work, 'refs/tags/queued'), '');
   });
