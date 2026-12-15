@@ -3,6 +3,7 @@
 /// <reference path="./worktree.d.ts" />
 /// <reference path="./vc-policy.d.ts" />
 /// <reference path="./worktree-apply.d.ts" />
+/// <reference path="./vc-write.d.ts" />
 /// <reference path="./worktree-history.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />

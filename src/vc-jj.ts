@@ -625,6 +625,24 @@ function target(): ChangeTarget {
   } };
 }
 
+/* B as the write interface sees it (src/vc-write.ts): the change on point's line in the log, or the change the
+   change view shows, valid while B shows the model it showed when this was taken. */
+(Ed.vcWriteViews ??= {}).jj = b => {
+  if (b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return null;
+  const pin = viewPin(), m = pin.model, kind = 'lines' in m ? checkedLog(b).kind : CHANGE_VIEW, version = b.ver;
+  return {
+    repo: pin.r,
+    listing: () => Ed.bufferLive(b) && b.ver === version && b.mode === kind.mode && VcView.model(b, kind) === m &&
+      (logs.get(b)?.repo ?? Ed.vcViewRepo?.(b)) === pin.r,
+    rows(k, selection) {
+      if (k !== 'change' || selection) return [];
+      const line = 'lines' in m ? m.lines[Ed.lineNoB(b, b.pt) - 2] : m.show;
+      if (!line || 'lines' in m && VcView.at(b, kind)?.show !== revOf(line.commit)) return [];
+      return [{ value: revOf(line.commit), label: line.change.slice(0, 12) }];
+    },
+  };
+};
+
 /* Read R's log and change view again, one after the other: a change view whose change is gone (abandoned,
    squashed away) is killed. */
 async function reread(r: VcRepo) {

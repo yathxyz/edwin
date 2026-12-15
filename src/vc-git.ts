@@ -4049,6 +4049,32 @@ function selectedCommits(b: EdBuffer): string[] {
   }
   return commits;
 }
+/* B as the write interface sees it (src/vc-write.ts): the commit or stash on point's row, the commits of the
+   Visual selection, or a commit chosen in the minibuffer, valid while B shows the listing it showed when this
+   was taken. */
+(Ed.vcWriteViews ??= {}).git = b => {
+  const o = ownedViews.get(b);
+  if (!o || o.view.kind === 'ext') return null; // an ext view is another backend's (a jj log)
+  const v = viewOf(b), version = o.version, seq = v.seq;
+  const commit = (oid: string) => ({ value: oid, label: oid.slice(0, 7) });
+  return {
+    repo: v.repo,
+    listing: () => ownedViews.get(b) === o && ownsView(b, o) && o.view === v && o.version === version && v.seq === seq,
+    rows(kind, selection) {
+      if (selection) return kind === 'commit' ? selectedCommits(b).filter(c => OID.test(c)).map(commit) : [];
+      const row = here(b).row;
+      if (kind === 'stash' && row?.stash) return [{ value: row.stash.oid, name: row.stash.name, label: `${row.stash.name} ${shown(row.stash.subject)}` }];
+      return kind === 'commit' && row?.show && !row.stash && OID.test(row.show) ? [commit(row.show)] : [];
+    },
+    /* A commit only: a ref offered or a revision typed, given to git after --end-of-options and kept as the
+       full hash it names. */
+    async choose(kind, prompt, def) {
+      if (kind !== 'commit') return signal('user-error', `No ${kind} to choose from in a Git view`);
+      const refs = await readRefs(v.repo), rev = await ask(prompt, refNames(refs), def?.value);
+      return rev ? commit(await commitOf(v.repo, namedRef(refs, rev) ?? rev)) : null;
+    },
+  };
+};
 
 CMD('git-merge', '', '', 'Merge a branch or a revision into HEAD (m m), the one at point by default, with git\'s message; while a merge is in progress, commit it. In the background; a conflict is said with its files.', () => seqOp(mergePrep));
 CMD('git-merge-abort', '', '', 'Abort the merge in progress (m a), after asking: the index and the work tree back as HEAD has them.', () => seqOp(r => stepPrep(r, 'merge', 'abort')));

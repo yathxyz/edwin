@@ -475,7 +475,7 @@ before merge.
 | Row | Commands | Acceptance cases | Lines | Second reading |
 |---|---|---|---|---|
 | 1. Fresh confirmations in place (implemented) | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions; native fetch, pull and push; reset and ref-delete rechecks | A macro or queued `y` is refused; a device `n` declines and a fresh `y` works. A Scheme call of `vc-message-finish` asks; a macro's `y` leaves the message pending. A reset or deletion with a changed witness is stale. Pull sets its upstream only after consent. | Native TS only | yes |
-| 2. Host write interface | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
+| 2. Host write interface (implemented) | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
 | 3. JJ plain changes | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
 | 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
@@ -487,6 +487,39 @@ before merge.
 | 11. Git sequencer | `git-merge`, `-merge-abort`, `git-cherry-pick`, `-skip`, `-abort`, `git-revert`, `-skip`, `-abort`, `git-rebase`, `-rebase-upstream`, `-rebase-continue`, `-skip`, `-abort` | A conflict gives `stopped` naming the sequencer. Skip and abort ask fresh and recheck the sequencer state. Continue with markers left asks fresh. A Visual selection of commits passes only issued commit targets. A range `A..B` typed by the user resolves both ends before the plan. Rebase-todo commands are untouched. | +80/-220 TS, +150 Scheme | no |
 | 12. Git remotes | `git-fetch`, `-fetch-all`, `git-pull`, `git-push`, `-push-force` | Fetch, pull and plain push started by a device key run with no question. Started from a macro, queued keys, Scheme or a page script, they ask a fresh y naming the remote and refs. The upstream ref or local branch moved between that key and dispatch gives `stale`. Pull sets the upstream only at dispatch, after consent. When pull asks, the question says merge or rebase from the user's configuration. Force push asks fresh even on a device key, names the lost remote commits and sends `--force-with-lease`. A remote named `-x` or with `uploadpack` set is `refused`. Cancel during push gives `unknown`. | +90/-200 TS, +130 Scheme | yes |
 | 13. Conflict markers | `vc-conflict-*` | Run under both evaluators on a buffer with nested and unterminated markers. No Git child runs. | -160 TS, +140 Scheme | no |
+
+Row 2 as built (`src/vc-write.ts`, `scm/vc-write.scm`, `test/vc-write.test.mts`) took these readings where
+the design left a choice:
+
+- No operation kind is registered yet: `Ed.vcWriteOps` is empty in production, so every OP is `refused`
+  until rows 3–12 add theirs from host code. The tests register test-only kinds the same way (they write
+  refs with `git update-ref` in throwaway repositories); Scheme cannot reach the table.
+- Targets come from the views that list them today: the commit or stash on point's row and the commits of
+  the Visual selection in Git views, and the change on point's line in a JJ log or change view. The other
+  kinds (`ref`, `file`, `bookmark`, `remote`, `operation`) issue nothing until a row needs them.
+  `vc-write-choose` chooses a commit in a Git view: the refs are offered, and what is typed is resolved
+  by `rev-parse --verify` after `--end-of-options` to the full hash, which is all the target carries.
+  Choosing other kinds, and choosing in a JJ view, is refused until the rows that list them (6, 8, 12).
+- A target is valid while its view shows the listing it was issued from: a refresh, a new snapshot or a
+  redraw refuses it, even when the row is still there.
+- OPERANDS are targets only; OPTIONS is a list of at most 8 symbols, booleans or strings (at most 1 KiB,
+  no control character or U+FFFD). Each kind's prepare checks its own names further.
+- `vc-write-prepare` and `%vc-write-answer` wait as well as `vc-write-commit!`, so all three give
+  `cannot-block` under the direct evaluator; `vc-write-prepare` returns an outcome (`refused`, `stale`)
+  instead of signalling, and `vc-outcome-kind` of a plan is `#f`.
+- `%vc-write-question` is `#f` for a plain plan and for an outward one prepared on the starting key. Only
+  an outward kind takes that key, at prepare, so it is spent once per command.
+- A plan's checks split into `refused` (another task, frame, window, input generation or listing) and
+  `stale` (the repository's identity, or the kind's witness, changed). The witness is checked in
+  `beforeWrite` before every child the run starts.
+- A plan retired while a call is using it (the view killed or the frame closed while the question waits,
+  the task cancelled) ends `cancelled`; one retired while unused is gone, so a later use is `refused`.
+- `vc-write-commit!` runs the plan as a quiet job owned by the view and waits for it; one write at a time
+  per repository root. A local write is fenced from cancellation once its child is spawned; a remote one
+  is killed on cancel and ends `unknown`.
+- Of the outcome kinds, row 2 produces `done`, `declined`, `refused`, `stale`, `cancelled`, `failed` and
+  `unknown`. `untrusted`, `stopped`, `unreached` and `rejected` are defined for the rows whose operations
+  can end that way.
 
 ## Open questions
 
