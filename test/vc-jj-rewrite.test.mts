@@ -1,4 +1,5 @@
-// jj's rewrites from its log and change view (src/vc-jj.ts: r rebase, S split by file, u undo, C-r redo) in the
+// jj's rewrites from its log and change view (src/vc-jj.ts; S and C-r in scm/worktree-jj.scm: r rebase, S split by
+// file, u undo, C-r redo) in the
 // headless runtime, with real jj from PATH (the check brings nixpkgs' jujutsu) through Ed.proc over fake-proc.mts's
 // host.proc, in a throwaway workspace under a throwaway HOME. Each operation's argv is checked after the runner's
 // switches, and the graph it leaves read back with jj's own template.
@@ -108,7 +109,7 @@ const finish = async (text: string, mode: string) => {
 const openLog = async () => { from(path.join(ws, 'a.txt')); await keys('SPC g J'); assert.equal(E.current.mode, 'jj-log-mode'); };
 const showChange = async (id: string) => { await openLog(); onChange(id); await keys('RET'); assert.equal(E.current.mode, 'jj-change-mode'); };
 
-/* jj new, edit and redo are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
+/* jj new, edit, redo and split are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
    of each outcome they get is recorded here, by wrapping the helper that says it. */
 ed.eval(`(define jj-test--kind #f)
   (define jj-test--said jj--said)
@@ -389,13 +390,17 @@ test('S in Visual state splits every file of the selected lines; a rename takes 
   await keys('S');
   assert.equal(lastMessage(), `Every file of ${shortOf(ws, `change_id(${last})`)} fifth is picked: nothing would be left`);
   assert.equal(E.current.mode, 'jj-change-mode', 'no message buffer');
-  /* a file the change no longer changes: refused, g r asked for */
+  /* a file the change no longer changes since the view was read: stale before the message buffer, g r asked for */
   write(path.join(ws, 'other.txt'), 'x\n');
   jj(ws, 'squash', '--into', `change_id(${last})`);
-  jj(ws, 'restore', '--into', `change_id(${last})`, '--from', `change_id(${last})-`, 'keep.txt');
+  await showChange(last);
+  assert.ok(lines().includes('new file   other.txt'), E.current.text);
   onLine('new file   keep.txt');
+  jj(ws, 'restore', '--into', `change_id(${last})`, '--from', `change_id(${last})-`, 'keep.txt');
   await keys('S');
   assert.match(lastMessage(), /jj operation changed; refresh/);
+  assert.equal(lastKind(), 'stale');
+  assert.equal(E.current.mode, 'jj-change-mode', 'no message buffer');
   assert.deepEqual(ops(m, 'split'), []);
   /* the immutable first change */
   await showChange(A);
@@ -537,15 +542,85 @@ test('o names the files it offers to save, none in .git or .jj; while a jj fetch
   for (const b of bufs) Ed.closeServerBuffer(b);
 });
 
+test('the save question escapes bidi and zero-width marks, cuts no escape or surrogate pair, quotes names that could pass for its words and leaves out .JJ and .Git', async () => {
+  const w = mkdir('labels');
+  jj(w, 'git', 'init');
+  write(path.join(w, 'm.txt'), 'm\n');
+  jj(w, 'describe', '-m', 'one');
+  jj(w, 'new');
+  const one = changeOf(w, '@-');
+  const ask = async (names: string[]) => {
+    for (const f of names) write(path.join(w, f), 'x\n');
+    jj(w, 'status');
+    const bufs = names.map(f => { const b = from(path.join(w, f)); b.text += 'changed\n'; b.modified = true; return b; });
+    from(path.join(w, 'm.txt'));
+    await keys('SPC g J');
+    onChange(one);
+    await keys('o');
+    const q = E.prompt;
+    await keys('n');
+    assert.equal(lastKind(), 'done');
+    for (const b of bufs) Ed.closeServerBuffer(b);
+    return q;
+  };
+  assert.equal(await ask(['r\u200el\u200fm\u061cz\u200bw\ufeff.txt', 'x and 5 more', 'q"uote', path.join('.JJ', 'n'), path.join('sub', '.Git', 'n')]),
+    'Save "q\\"uote", "x and 5 more", r\\u200el\\u200fm\\u061cz\\u200bw\\ufeff.txt before jj new? (y or n) ');
+  assert.equal(await ask(['a'.repeat(198) + '\u{1F600}z']), `Save ${'a'.repeat(198)}… before jj new? (y or n) `);
+  assert.equal(await ask(['b'.repeat(195) + '\u200e.txt']), `Save ${'b'.repeat(195)}… before jj new? (y or n) `);
+});
+
+test('a jj-split given a file target the change view issued for another change is refused: nothing written', async () => {
+  ed.eval(`(define jj-test--file #f)
+    (define (jj-test--split-held) (vc-write-run (current-buffer) 'jj-split (list (vc-write-target (current-buffer) 'change) jj-test--file) '()))`);
+  await showChange(B);
+  onLine('new file   b.txt');
+  ed.eval(`(set! jj-test--file (vc-write-target (current-buffer) 'file))`);
+  assert.notEqual(ed.eval('jj-test--file'), false);
+  await showChange(C);
+  onLine('new file   c.txt');
+  const n = proc.calls.length, count = opCount(ws);
+  const o = await Ed.callWithEditorIO(ed.L.intern('jj-test--split-held'), []);
+  assert.equal((ed.L.call('vc-outcome-kind', [o]) as { name: string }).name, 'refused');
+  assert.equal(ed.L.call('vc-outcome-text', [o]), 'Not a target this view issued in its current listing');
+  assert.equal(E.current.mode, 'jj-change-mode', 'no message buffer');
+  assert.deepEqual(ops(n, 'split'), []);
+  assert.equal(opCount(ws), count);
+});
+
+test('a split message jj could not take as one argument is refused at finish and kept for the next S', async () => {
+  jj(ws, 'new', '-m', 'two files', `change_id(${C})`);
+  write(path.join(ws, 'x1.txt'), '1\n'); write(path.join(ws, 'x2.txt'), '2\n');
+  jj(ws, 'status');
+  const K = changeOf(ws, '@');
+  jj(ws, 'new');
+  await showChange(K);
+  onLine('new file   x1.txt');
+  const n = proc.calls.length;
+  await keys('S');
+  const b = await messageBuffer('*jj-split: ws*');
+  b.text = 'nul \0 here\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'jj split takes no NUL character in the description: remove it, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'split'), []);
+  await keys('C-c C-k');
+  await showChange(K);
+  onLine('new file   x1.txt');
+  await keys('S');
+  await messageBuffer('*jj-split: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'nul \0 here\n');
+  await keys('C-c C-k');
+  jj(ws, 'abandon', `change_id(${K})`);
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
-  await openLog();
-  onChange(B);
+  await showChange(B);
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => {
-    for (const c of ['jj-rebase', 'jj-split', 'jj-undo']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } }
-    /* jj-redo is Scheme that waits for its write: it runs as a command's task does. */
-    ps.push(Ed.callWithEditorIO(ed.L.intern('jj-redo'), []));
+    for (const c of ['jj-rebase', 'jj-undo']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } }
+    /* jj-redo and jj-split are Scheme that waits for its write: each runs as a command's task does. */
+    for (const c of ['jj-redo', 'jj-split']) ps.push(Ed.callWithEditorIO(ed.L.intern(c), []));
   });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);

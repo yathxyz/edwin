@@ -8,6 +8,18 @@
   three are refused while a jj fetch or push runs in the same workspace, before anything is asked or saved.
   Stopping `o` or `e` (C-g, or killing the log) once `jj new` or `jj edit` has started no longer leaves the
   working copy stale: the checkout update still runs. A checkout update that times out says the write was done.
+- `jj-describe` (`c`), `jj-squash` (`s`) and `jj-split` (`S`) are now Scheme in `scm/worktree-jj.scm`, with the
+  same keys, message buffers and messages. A divergent change is now refused by all three, before any buffer
+  opens. A jj operation made or a file written since the view was read now refuses them before the message
+  buffer opens, rather than at `C-c C-c`, and they are refused while a jj fetch or push runs in the workspace.
+  When `jj describe`, `squash` or `split` fails, the views are now read again, and the text is kept for the next
+  try as before. Finishing a message after its log or change view was refreshed or closed says "The view or its
+  listing changed; nothing done".
+- `C-c C-c` in a commit or jj message buffer is refused while the buffer is narrowed or has a closed fold, so
+  no hidden text is written as the message. A jj message whose window or frame went away can no longer be
+  finished there; aborting it keeps the text for the next try. A squash or split description with a NUL or over
+  128 KiB is refused at `C-c C-c`, the buffer kept open. C-g while `c`, `s` or `S` checks the repository no
+  longer opens the message buffer afterwards.
 - The question to save changed buffers before a commit, `jj new` or `jj edit` now names the files (as many as
   fit, then a count) and never covers buffers visiting files under `.git` or `.jj`.
 - A question asked from outside the command loop (a timer, process output, or editor I/O) no longer stops Edwin reading keys. One asked while no command runs, or from editor I/O started then or for a background owner, is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. While a command runs, such a question is answered only if nothing else reads keys: it is refused when the command loop or one of its Scheme command threads asks, when a question that started before it (such as an open minibuffer) reads again, or when the command ends; editor I/O refused this way cannot ask again. A TypeScript command runs on no Scheme thread, so its questions count as outside the loop too: one that starts while an outside question waits is refused.
