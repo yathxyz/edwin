@@ -489,7 +489,7 @@ test('an untrusted project saves without starting its formatter and remembers th
   L.call('format-on-save-mode', [1]);
   const save = keys('SPC f s');
   await until(() => /Trust this project to run its own tools/.test(E.prompt || ''), 'the trust prompt');
-  Ed.feedKey('n'); await save; await settled();
+  Ed.feedKey('n', true, undefined, true); await save; await settled();
   assert.equal(saved(b), 'abc\n');
   assert.match(E.echo, /project is untrusted/);
   assert.equal(proc.calls.length, calls);

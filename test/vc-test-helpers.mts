@@ -14,6 +14,23 @@ export async function afterReplay(proc: { replaying(): boolean }): Promise<void>
   while (proc.replaying()) await setTimeout(0, undefined, { signal });
 }
 
+/** Hold a background command before its dispatch checks, without replacing the real child. */
+export function pauseVcRun(matches: (args: string[]) => boolean) {
+  const { Vc } = globalThis as unknown as { Vc: Edwin };
+  const { run, start } = Vc, gate = Promise.withResolvers<void>();
+  let entered = false;
+  const hold = (dispatch: Edwin) => async (repo: Edwin, args: string[], opts: Edwin) => {
+    if (matches(args)) { entered = true; await gate.promise; }
+    return dispatch(repo, args, opts);
+  };
+  Vc.run = hold(run);
+  Vc.start = hold(start);
+  return {
+    get entered() { return entered; },
+    resume() { Vc.run = run; Vc.start = start; gate.resolve(); },
+  };
+}
+
 interface Listed { parentIdentity: string; entryRevision: string; referent?: string }
 interface ListedRoot { path: string; revision: string }
 const stats = { bigint: true, throwIfNoEntry: false } as const;

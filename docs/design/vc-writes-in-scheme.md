@@ -423,9 +423,9 @@ They are shown in the question when the class asks one.
 
 ## Weaknesses found
 
-All of these are older than this design. The delivery rows fix them as each
-command moves. Row 1 fixes the first, fifth, sixth and tenth for the native
-commands before anything moves.
+These weaknesses predate this design. Row 1 closes the native confirmation,
+outward-consent, reset, ref-delete, message-finish, save and trust gaps (1–7
+and 10); later rows retain those checks as commands move.
 
 1. **Confirmations do not require fresh input.** Every Git and JJ question
    calls `Ed.yesOrNo(q)` without `freshInputOnly`, so a keyboard macro or
@@ -474,7 +474,7 @@ before merge.
 
 | Row | Commands | Acceptance cases | Lines | Second reading |
 |---|---|---|---|---|
-| 1. Fresh confirmations in place | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions | A keyboard macro that types `y` at each question gets `declined`. Queued keys typed before the question do not answer it. A Scheme call of `vc-message-finish` with no fresh key asks, and a macro's `y` there leaves the message pending. Real keys still work. | +40/-15 TS | yes |
+| 1. Fresh confirmations in place (implemented) | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions; native fetch, pull and push; reset and ref-delete rechecks | A macro or queued `y` is refused; a device `n` declines and a fresh `y` works. A Scheme call of `vc-message-finish` asks; a macro's `y` leaves the message pending. A reset or deletion with a changed witness is stale. Pull sets its upstream only after consent. | Native TS only | yes |
 | 2. Host write interface | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
 | 3. JJ plain changes | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
 | 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |

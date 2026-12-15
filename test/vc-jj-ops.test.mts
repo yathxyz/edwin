@@ -15,7 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -332,6 +332,14 @@ test('x abandons the change at point after asking; a change view of it goes with
   assert.equal(E.prompt, `Abandon ${shortOf(ws, `change_id(${X})`)} doomed? (y or n) `);
   await keys('n');
   assert.equal(lastMessage(), 'Nothing abandoned');
+  assert.deepEqual(ops(n, 'abandon'), []);
+  await keys('x');
+  Ed.replayMacro(['y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.deepEqual(ops(n, 'abandon'), []);
+  await keys('x y'); // A physical y queued before the question is not an answer either.
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
   assert.deepEqual(ops(n, 'abandon'), []);
   await keys('x');
   await keys('y');

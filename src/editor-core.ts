@@ -5678,7 +5678,7 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
       || hooks.cancelFileNameStart?.(frame ?? E.implicit))) return;
   const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
-  const queued: EdQueuedKey = { k, real: true, frame, confirmation: reader, keyboard,
+  const queued: EdQueuedKey = { k, real: true, frame, confirmation: reader, keyboard, typeahead: keyboard && E.running > 0,
     pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined };
   if (hooks.captureCommandInput)
     queued.commandOrigin = hooks.captureCommandInput(E.mini ? E.minibuf : (selWin()?.buffer ?? E.current));
@@ -5772,9 +5772,6 @@ async function nextKey(opts?: KeyReadOpts) {
   for (;;) {
     if (m?.done && 'error' in m.done) throw m.done.error;
     if (opts?.cancel?.cancelled) quietQuit();
-    // A model frame can keep a passive picker open while its ranking finishes.
-    // Unwind before consuming actual input for the newly selected frame.
-    if (!opts?.topLevel && frame !== E.frame && (!m || queue.length)) quietQuit();
     if (opts?.confirmation && confirmationToken(frame) !== opts.confirmation) {
       // The window can have been replaced and restored before this reader
       // wakes. Discard its attempted answer, not the next window's typing.
@@ -5782,6 +5779,9 @@ async function nextKey(opts?: KeyReadOpts) {
       if (answer?.confirmation === opts.confirmation && keyChar(answer.k) !== null) queue.shift();
       changedConfirmation(opts.confirmation);
     }
+    // A model frame can keep a passive picker open while its ranking finishes.
+    // Unwind before consuming actual input for the newly selected frame.
+    if (!opts?.topLevel && frame !== E.frame && (!m || queue.length)) quietQuit();
     if (dispatchingParkedInput && dispatchingParkedInput.resumed !== selectionGeneration) quietQuit();
     requireInputTarget(origin, m);
     requireInputTarget(input, m);
@@ -7661,6 +7661,9 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
   }
   const owner = E.current, target = inlineTarget(owner);
   let continuation: KeyReadOpts | undefined = prompt, lastEvent = event;
+  const fromDevice = (key?: EdQueuedKey) => !!key?.keyboard && !key.typeahead && key.resumed === undefined &&
+    key.frame === E.frame && key.generation === selectionGeneration;
+  let deviceSequence = fromDevice(event);
   const discard = !E.depth && event && discardKeys.get(event);
   let seq = k;
   try {
@@ -7672,7 +7675,9 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
       if (def === undefined && seq === 'ESC') {
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
+        continuation ??= {};
         const k2 = await nextKey(continuation);
+        deviceSequence &&= fromDevice(continuation.event);
         requireInputTarget(continuation?.input, continuation?.mini);
         seq = normKey(k2.startsWith('M-') ? k2 : 'M-' + k2);
         continue;
@@ -7681,9 +7686,10 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
-        if (discard) continuation ??= {};
+        continuation ??= {};
         const k2 = await nextKey(continuation);
         lastEvent = continuation?.event;
+        deviceSequence &&= fromDevice(lastEvent);
         requireInputTarget(continuation?.input, continuation?.mini);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
@@ -7709,9 +7715,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
         lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
       // Like Z Q: every key of the sequence came from the device in this generation, none replayed or resumed.
-      const fresh = !E.depth && event?.keyboard && lastEvent?.keyboard && event.frame === E.frame && event.resumed === undefined &&
-        lastEvent.resumed === undefined && lastEvent.generation === event.generation && event.generation === selectionGeneration
-        ? freshKey() : undefined;
+      const fresh = !E.depth && deviceSequence && fromDevice(event) ? freshKey() : undefined;
       await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined, event, fresh);
       return;
     }

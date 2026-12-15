@@ -15,7 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
 import { checkedLocalFiles } from './checked-local-files.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f) (global-auto-revert-mode 0)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -86,6 +86,11 @@ const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { re
 const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'rebase', 'undo', 'redo', 'split'].includes(a)))
   .filter(a => !/^--at-operation=[0-9a-f]{128}$/.test(a));
 const ops = (n: number, name: string) => proc.calls.slice(n).map(c => sub(c.argv)).filter(a => a[0] === name);
+const macroYes = async () => {
+  Ed.replayMacro(['y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+};
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
   for (const t = Date.now(); !ok(); await new Promise(r => setTimeout(r, 10))) if (Date.now() - t > 20000) assert.fail(`timed out waiting for ${what}`);
@@ -143,6 +148,13 @@ test('r marks the source, r on another change rebases it and its descendants the
   onChange(D);
   await keys('r');
   assert.equal(E.prompt, `Rebase ${shortOf(ws, `change_id(${C})`)} third and its descendants onto ${shortOf(ws, `change_id(${D})`)} side? (y or n) `);
+  await macroYes();
+  assert.deepEqual(ops(n, 'rebase'), []);
+  assert.equal(graph(ws), before);
+  onChange(C);
+  await keys('r');
+  onChange(D);
+  await keys('r');
   await keys('y');
   assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', src, '--onto', dest]]);
   assert.equal(changeOf(ws, `change_id(${C})-`), D, "C's parent is D");
@@ -159,6 +171,10 @@ test('r marks the source, r on another change rebases it and its descendants the
   n = proc.calls.length;
   await keys('u');
   assert.match(E.prompt!, /^Undo jj's last operation, rebase commit [0-9a-f]+ and descendants\? \(y or n\) $/);
+  await macroYes();
+  assert.deepEqual(ops(n, 'undo'), []);
+  assert.equal(graph(ws), rebased);
+  await keys('u');
   await keys('y');
   assert.deepEqual(ops(n, 'undo'), [['undo']]);
   assert.equal(graph(ws), before, 'the graph as it was before the rebase, commit for commit');

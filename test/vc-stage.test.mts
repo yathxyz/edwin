@@ -270,10 +270,10 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   assert.equal(read(path.join(work, 'a.txt')), text(N.map(l => (l === 'l17' ? 'L17' : l)).filter(l => l !== 'l18')));
   /* a whole file: as the index has it */
   goTo('modified   b.txt…');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.equal(read(path.join(work, 'b.txt')), 'b\n');
   goTo('deleted    old.txt…');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.equal(read(path.join(work, 'old.txt')), 'renamed whole\n', 'a deletion undone');
   /* untracked: a file, by its literal name, and a directory */
   goTo('star*.txt');
@@ -283,11 +283,11 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   assert.equal(fs.existsSync(path.join(work, 'star*.txt')), false);
   assert.equal(fs.existsSync(path.join(work, 'starX.txt')), true, 'only the file named');
   goTo('dir/');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.equal(fs.existsSync(path.join(work, 'dir')), false);
   assert.deepEqual(lines().slice(lineOf('Untracked files (3)'), lineOf('Untracked files (3)') + 3), ['new.txt', 'starX.txt', 'u.txt']);
   goTo('Untracked files (3)');
-  await keys('x y');
+  await keys('x'); await keys('y');
   for (const f of ['new.txt', 'starX.txt', 'u.txt']) assert.equal(fs.existsSync(path.join(work, f)), false, f);
   // Inspect the result without letting Git refresh the index under the displayed receipt.
   assert.equal(git(work, '--no-optional-locks', 'status', '--porcelain'), ' M a.txt\n');
@@ -301,7 +301,7 @@ test('x on staged changes takes them out of the index and the work tree; refused
   E.current.pt = Ed.lineStartB(E.current, at);
   await keys('TAB');
   goTo('+L17');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assertIndex(work, 'a.txt', text(N), 'the hunk out of the index: as HEAD');
   assert.equal(read(path.join(work, 'a.txt')), text(N), 'and out of the work tree');
   /* the work tree has more of b.txt than the index: refused, nothing changed */
@@ -310,7 +310,7 @@ test('x on staged changes takes them out of the index and the work tree; refused
   const lastStaged = (s: string) => { E.current.pt = Ed.lineStartB(E.current, lines().lastIndexOf(s) + 1); };
   lastStaged('modified   b.txt…');
   assert.ok(Ed.lineNoB(E.current, E.current.pt) > lineOf(lines().find(l => l.startsWith('Staged changes'))!));
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.match(lastMessage(), /git apply failed \(exit 1\): see \*vc-process\*/);
   assertIndex(work, 'b.txt', 'B\n');
   assert.equal(read(path.join(work, 'b.txt')), 'BB\n');
@@ -319,14 +319,14 @@ test('x on staged changes takes them out of the index and the work tree; refused
   write(path.join(work, 'fresh.txt'), 'fresh\n'); git(work, 'add', 'fresh.txt');
   await keys('g r');
   goTo('new file   fresh.txt…');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.equal(fs.existsSync(path.join(work, 'fresh.txt')), false);
   assert.ok(!inIndex(work).includes('fresh.txt'));
   /* x on a staged rename's heading: both names back */
   git(work, 'mv', 'old.txt', 'new.txt');
   await keys('g r');
   goTo('renamed    old.txt -> new.txt');
-  await keys('x y');
+  await keys('x'); await keys('y');
   assert.equal(read(path.join(work, 'old.txt')), 'renamed whole\n');
   assert.equal(fs.existsSync(path.join(work, 'new.txt')), false);
   git(work, 'checkout', '-q', '--', '.');
@@ -502,6 +502,33 @@ test('discard rechecks the approved hunk, whole file and untracked directory aft
   assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('clean')));
   assert.equal(read(leaf), 'first\n');
   assert.equal(read(added), 'second\n');
+});
+
+test('fresh input: neither a macro nor device typeahead can discard; a live n and y are distinct', async () => {
+  const repo = mkdir('fresh-discard'), file = path.join(repo, 'a.txt');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(file, 'base\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+  write(file, 'precious\n');
+  from(file); await keys('SPC g g');
+  const heading = 'modified   a.txt…';
+  goTo(heading);
+  Ed.replayMacro(['x', 'y'], 1);
+  await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current);
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(read(file), 'precious\n', 'macro did not discard');
+
+  goTo(heading);
+  await keys('x y'); // Both physical keys are queued before the question is open.
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(read(file), 'precious\n', 'typeahead did not discard');
+
+  for (const key of ['n', 'y']) {
+    goTo(heading); await keys('x');
+    assert.equal(E.prompt, 'Discard the unstaged changes to a.txt? (y or n) ');
+    await keys(key);
+    assert.equal(read(file), key === 'n' ? 'precious\n' : 'base\n');
+    if (key === 'n') assert.equal(lastMessage(), 'Nothing discarded');
+  }
 });
 
 test('a staged gitlink is not discarded by the ordinary status action', async () => {

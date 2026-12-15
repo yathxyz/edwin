@@ -15,7 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 import { checkedLocalFiles } from './checked-local-files.mts';
 
-const ed = await startEdwin({ mode: process.env.EDWIN_SCHEME_MODE === 'gen' ? 'gen' : 'direct' });
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -73,7 +73,7 @@ const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, 
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
-  for (const t = Date.now(); !ok(); await new Promise(r => setTimeout(r, 10))) if (Date.now() - t > 20000) assert.fail(`timed out waiting for ${what}`);
+  for (const t = Date.now(); !ok(); await new Promise(r => setTimeout(r, 10))) if (Date.now() - t > 20000) assert.fail(`timed out waiting for ${what}: ${lastMessage()}`);
   await Ed.whenIdle();
 };
 const commits = () => proc.calls.filter(c => c.argv.includes('commit'));
@@ -279,6 +279,13 @@ test('save first: the changed buffers of the repository are offered, one questio
   const a = visit(path.join(work, 'a.txt'));
   a.text = 'saved\n'; a.modified = true;
   await keys('SPC g g');
+  const diskBefore = read(path.join(work, 'a.txt'));
+  await keys('c c');
+  Ed.replayMacro(['y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(read(path.join(work, 'a.txt')), diskBefore, 'the replay did not save');
+  assert.equal(Ed.getBuffer(NAME), null);
   await keys('c c');
   assert.equal(E.prompt, 'Save a.txt before committing? (y or n) ');
   await keys('y');
@@ -405,6 +412,12 @@ test('amend and reword need separate consent for a commit known to be published'
       assert.equal(commits().length, n, 'no write before consent');
     };
     await finishPublished();
+    Ed.feedKey('y', false);
+    await Ed.whenIdle();
+    assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+    assert.equal(commits().length, n);
+    assert.equal(E.current.text, subject + '\n');
+    await finishPublished();
     await keys('n');
     await until(() => /No commit rewritten; the message is kept/.test(lastMessage()), 'the declined rewrite');
     assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), old);
@@ -412,8 +425,10 @@ test('amend and reword need separate consent for a commit known to be published'
     assert.equal(E.current.mode, 'vc-message-mode', 'declining leaves the text open');
     assert.equal(E.current.text, subject + '\n');
     await finishPublished();
+    const mark = Ed.getBuffer('*Messages*').text.length;
     await keys('y');
-    await until(() => commits().length === n + 1 && !proc.running().length && messages(dir)[0] === subject + '\n', 'the approved rewrite');
+    await until(() => commits().length === n + 1 && Ed.getBuffer('*Messages*').text.length > mark && /^\[/.test(lastMessage()), 'the approved rewrite');
+    assert.equal(messages(dir)[0], subject + '\n');
     assert.notEqual(git(dir, 'rev-parse', 'HEAD').trim(), old);
     assert.equal(git(dir, 'rev-parse', 'refs/remotes/origin/main').trim(), old);
   }
@@ -438,4 +453,105 @@ test('incomplete HEAD verification refuses a rewrite even when the captured outp
     assert.equal(commits().length, n);
     assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), old);
   } finally { proc.spawn = spawn; }
+});
+
+test('fresh input: a Scheme finish asks, and replay leaves the commit message pending', async () => {
+  const dir = mkdir('pending-message'), file = path.join(dir, 'a.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'a\n'); git(dir, 'add', '.');
+  visit(file); await keys('SPC g g'); await keys('c c');
+  const b = await messageBuffer('*git-commit: pending-message*'), n = commits().length;
+  b.text = 'Pending subject\n';
+  Ed.replayMacro(['C-c', 'C-c', 'y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(E.current, b);
+  assert.equal(commits().length, n);
+
+  ed.eval(`(define-command (test-finish-pending-message) (interactive) (call-interactively 'vc-message-finish))
+    (set-command-cooperative! 'test-finish-pending-message)
+    (global-set-key "<f16>" 'test-finish-pending-message)`);
+  const ask = async () => {
+    await ed.keys('<f16>');
+    if (E.prompt === null) await until(() => messages(dir).length > 0, 'the unasked finish');
+    assert.equal(E.prompt, `Finish message "${b.text.trim()}"? (y or n) `);
+  };
+  await ask();
+  await keys('n');
+  assert.equal(lastMessage(), 'Message kept open');
+  await ask();
+  b.text = 'Edited while asking\n';
+  await keys('y');
+  assert.match(lastMessage(), /commit message changed while asking/);
+  assert.equal(E.current, b);
+  assert.equal(commits().length, n);
+  await ask();
+  await keys('y');
+  await until(() => messages(dir)[0] === 'Edited while asking\n', 'the approved commit');
+});
+
+test('fresh input: project trust cannot be granted by typeahead or a macro', async () => {
+  const dir = mkdir('trust-question'), file = path.join(dir, 'a.txt'), trust = 'project-trust:' + dir;
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'a\n'); git(dir, 'add', '.');
+  visit(file);
+  Ed.feedKey('<cmd:project-trust>');
+  Ed.feedKey('y', true, undefined, true);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(Ed.proc.projectTrusted(dir), false);
+
+  Ed.feedKey('<cmd:project-trust>');
+  await Ed.whenIdle();
+  assert.equal(E.prompt, `Trust this project to run its own tools? (${dir}) (y or n) `);
+  await keys('n');
+  assert.equal(lastMessage(), `Trust declined for ${dir}`);
+  assert.equal(Ed.proc.projectTrusted(dir), false);
+
+  const hook = path.join(dir, '.git/hooks/pre-commit'), ran = path.join(dir, 'ran');
+  write(hook, `#!/bin/sh\ntouch '${ran}'\n`); fs.chmodSync(hook, 0o755);
+  await keys('SPC g g'); await keys('c c');
+  const b = await messageBuffer('*git-commit: trust-question*'), n = commits().length;
+  b.text = 'With a hook\n';
+  await keys('C-c C-c');
+  await until(() => E.prompt === `Trust this project to run its own tools? (${dir}) (y or n) `, 'the hook trust question');
+  Ed.replayMacro(['y'], 1);
+  await until(() => /Confirmation requires fresh input in this frame/.test(lastMessage()) && E.prompt === null, 'the hook trust refusal');
+  assert.equal(Ed.proc.projectTrusted(dir), false);
+  assert.equal(commits().length, n);
+  assert.equal(fs.existsSync(ran), false);
+
+  Ed.feedKey('<cmd:project-trust>');
+  await Ed.whenIdle();
+  fs.renameSync(path.join(dir, '.git'), path.join(dir, '.git-old'));
+  try {
+    git(dir, 'init', '-q', '-b', 'main');
+    await keys('y');
+    assert.match(lastMessage(), /Project changed while asking for trust/);
+    assert.equal(Ed.proc.projectTrusted(dir), false);
+  } finally {
+    fs.rmSync(path.join(dir, '.git'), { recursive: true, force: true });
+    fs.renameSync(path.join(dir, '.git-old'), path.join(dir, '.git'));
+  }
+  Ed.feedKey('<cmd:project-trust>');
+  await Ed.whenIdle();
+  write(path.join(dir, 'build-output'), 'built\n');
+  git(dir, 'status', '--porcelain');
+  write(path.join(dir, '.git', 'test-lock'), '');
+  await keys('y');
+  assert.doesNotMatch(lastMessage(), /Project changed while asking for trust/);
+  assert.equal(Ed.host.storage.get(trust), 'yes');
+
+  Ed.host.storage.remove(trust);
+  await keys('SPC g g'); await keys('c c');
+  const again = await messageBuffer('*git-commit: trust-question*');
+  again.text = 'With an approved hook\n';
+  await keys('C-c C-c');
+  await until(() => E.prompt === `Trust this project to run its own tools? (${dir}) (y or n) `, 'the hook trust question');
+  write(path.join(dir, 'more-build-output'), 'built again\n');
+  git(dir, 'status', '--porcelain');
+  await keys('y');
+  assert.equal(Ed.proc.projectTrusted(dir), true, lastMessage());
+  await until(() => messages(dir)[0] === 'With an approved hook\n', 'the commit with the approved hook');
+  assert.equal(fs.existsSync(ran), true);
 });

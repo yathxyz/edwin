@@ -245,7 +245,7 @@ test('a detached project trust question waits until the current command releases
       assert.ok(!Ed.E.prompt, 'the background request cannot take the active command’s input');
     } finally { release(); }
     await until(() => Ed.E.prompt?.includes(`(${p.root})`), 'the deferred trust prompt');
-    Ed.feedKey('n');
+    Ed.feedKey('n', true, undefined, true);
     assert.equal(await queued, false);
     assert.equal(await Ed.proc.requestProjectTrust(p.deep), false);
   });
