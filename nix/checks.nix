@@ -664,7 +664,9 @@ in
   # with one description at once and with both through the buffer as one --message= (a message that starts like
   # -R and --config) and with a parent described by only a space through the buffer too, a merge, immutable
   # changes and a change on an immutable parent refused before anything is written, jj's refusal of the root
-  # said, a divergent change acted on by commit_id(); o stopped by C-g or a killed log while jj new runs still
+  # said, a divergent change acted on by commit_id() by x and refused by c and s; the message buffer opened from a
+  # plan only (options refused, a plan alone opens nothing, a buffer Scheme made finishes nothing), Scheme's
+  # vc-message-finish without a fresh key leaving it open, a describe that failed kept for the next; o stopped by C-g or a killed log while jj new runs still
   # updating the checkout; a timed-out checkout update said as such; nothing under the replay. jj's rewrites
   # (test/vc-jj-rewrite.test.mts): r on a change and r on another rebasing it with its descendants (rebase --source
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
@@ -672,8 +674,8 @@ in
   # copy, and refusing when an operation came while it asked; u after u naming the operation jj undo goes back
   # over each time, a snapshot among them, as jj then says it undid; S splitting a file at point and the files of a
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:
-  # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused;
-  # nothing under the replay.
+  # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused, a
+  # file target issued for another change refused; nothing under the replay.
   # Branches, checkout, reset, stash and tags (test/vc-history.test.mts): b b refused with the files named when local
   # changes are in the way and carrying them when not, detaching HEAD from a log line and naming the commit left
   # behind; b c, b n, b x (an unmerged branch after asking) and b m; O s, O m and O h (asking: n writes nothing);

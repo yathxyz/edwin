@@ -51,17 +51,22 @@
           (%call-with-editor-io-or-defer worktree--jj-open (%worktree-origin 'jj 'status filter) filter))
         (begin (message "No more changes") #f))))
 
-;; jj new, edit and redo: the host registers each as a plain operation and
-;; builds its command line; these commands choose the change, say how it went
-;; and read the views again. new and edit run on the change a jj view issued
-;; at point, after the host offers to save the workspace's changed buffers.
-;; They wait for the write, so they run as cooperative commands.
+;; jj new, edit, redo, describe, squash and split: the host registers each as
+;; a plain operation and builds its command line; these commands choose the
+;; change (and split's files), say how it went and read the views again. new,
+;; edit, squash and split run after the host offers to save the workspace's
+;; changed buffers. They wait for the write, so they run as cooperative
+;; commands. describe, squash (when both changes have a description) and split
+;; take a message first: the host opens its buffer from the plan and the
+;; outcome is pending here; a fresh C-c C-c there runs the write, and the host
+;; says how it went.
 (define (jj--said view what outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
       ((done) (%jj-refresh-views view)
        (message "~a" (if (string-null? text) (string-append "jj " what ": done") text)))
       ((declined cancelled) (message "~a" text))
+      ((pending) #f)
       ;; a failed or unfinished checkout update follows a write that happened
       ((failed unknown) (%jj-refresh-views view) (signal 'process-error text))
       (else (user-error "~a" text)))))
@@ -84,7 +89,26 @@
 (define-command (jj-redo)
   "Redo the operation the last jj undo undid (C-r): jj redo."
   (jj--write (jj--view) 'jj-redo "redo" '()))
+(define-command (jj-describe)
+  "Describe the change at point (c): its description, written in a buffer (C-c C-c describes, C-c C-k aborts), given to jj describe --stdin."
+  (jj--on-change 'jj-describe "describe"))
+(define-command (jj-squash)
+  "Squash the change at point into its parent (s): jj squash; when both have a description, the one the result gets is written in a buffer."
+  (jj--on-change 'jj-squash "squash"))
+(define-command (jj-split)
+  "Split the file at point, or the files selected, off the change the change view shows (S): jj split by file, the new change's description written in a buffer first."
+  (unless (eq? (major-mode) 'jj-change-mode)
+    (user-error "S splits from the change view: RET on a change, then S on its files"))
+  (let* ((view (current-buffer))
+         (files (if (evil-visual-state?)
+                    (vc-write-targets view 'file)
+                    (let ((file (vc-write-target view 'file))) (if file (list file) '()))))
+         (change (vc-write-target view 'change)))
+    (unless change (user-error "No change at point"))
+    (when (null? files) (user-error "No file at point"))
+    (jj--write view 'jj-split "split" (cons change files))))
 
-(for-each set-command-cooperative! '(jj-log jj-log-more jj-new jj-edit jj-redo))
-(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(jj-log jj-log-more jj-new jj-edit jj-redo))
+(define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split))
+(for-each set-command-cooperative! jj--commands)
+(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) jj--commands)
 (provide 'worktree-jj)

@@ -369,8 +369,10 @@ A Scheme caller cannot raise any limit in the table above.
 
 For `git-commit`, `jj-describe`, `jj-squash` (when both changes have a
 description) and `jj-split`, `commit!` opens the host message buffer:
-`Vc.message` with the host template and any kept failed message. The future
-settles when the message settles.
+`Vc.message` with the host template and any kept failed message. It returns
+`pending` at once, since a command that waited for the message would hold the
+keys the message is written with; the host runs the write on a fresh finish
+and says its outcome (row 4 as built).
 
 - **Finishing.** `vc-message-finish` must be started by a fresh device key
   (`Ed.takeFreshKey`). Otherwise it asks a fresh y that shows the summary
@@ -477,7 +479,7 @@ before merge.
 | 1. Fresh confirmations in place (implemented) | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions; native fetch, pull and push; reset and ref-delete rechecks | A macro or queued `y` is refused; a device `n` declines and a fresh `y` works. A Scheme call of `vc-message-finish` asks; a macro's `y` leaves the message pending. A reset or deletion with a changed witness is stale. Pull sets its upstream only after consent. | Native TS only | yes |
 | 2. Host write interface (implemented) | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
 | 3. JJ plain changes (implemented) | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
-| 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
+| 4. JJ messages (implemented) | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
 | 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
 | 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
@@ -565,6 +567,48 @@ Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.
 - Follow-up, not done: answering `y` to the save question always ends `stale`, since the save is a snapshot jj
   sees as a new operation. A save the host made itself could be folded into the approved state (re-read the
   operation after the save, checking that only the saved files changed) so `y` goes on to the write.
+
+Row 4 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.test.mts`
+and `test/vc-jj-rewrite.test.mts`):
+
+- The kinds `jj-describe` and `jj-squash` take one `change` target, `jj-split` a `change` target and then 1 to
+  256 `file` targets (`VcWriteOp.rest`). All three are plain, take no options (a plan with any is `refused`, so
+  Scheme cannot pass message text) and keep today's argv: `describe -r REV --stdin` with the message on
+  standard input, `squash -r REV` or `squash -r REV --message=TEXT`, `split -r REV --message=TEXT -- FILESETS`,
+  each pinned with `--at-operation` and followed by `workspace update-stale`, as for row 3. Squash and split
+  offer to save first; describe does not, as before.
+- A JJ change view issues `file` targets: the file of the line at point (`vc-write-target`), or the files of the
+  Visual selection (`vc-write-targets`, which leaves Visual state, as `S` did). The log issues none. A file
+  target is valid only while the change view shows the listing it came from, so a file of another change (the
+  view since moved on, or another view) is `refused` as any stale target. `prepare` also checks every file
+  against what the change changed at the pinned operation, and adds a rename's source.
+- `prepare` reads the change at the pinned operation and refuses an immutable change, an immutable parent and
+  a merge (squash), and now a divergent one (all three). The design asked for the refusal; natively the commit
+  id picked one side. `readInfo` reads jj's `divergent` flag for it.
+- The message (`VcWritePrepared.message`): the kind gives the buffer name, its text (its template or the text
+  kept from a try jj did not take) and the comment prefix. `vc-write-commit!` asks the save question, checks
+  the witness (the pinned operation, with a snapshot) and only then opens `Vc.message` in the selected window,
+  so a stale plan never asks for a message. Natively describe and squash checked the operation only at
+  `C-c C-c`.
+- The design said the future settles when the message settles. It cannot: a command waiting in
+  `vc-write-commit!` holds the keys the message is written with. So `vc-write-commit!` returns the new outcome
+  kind `pending` as soon as the buffer is open, and Scheme says nothing for it. On a fresh finish (the
+  existing `vc-message-finish` rule: a fresh key in that buffer, or a fresh y) in the window it opened in, the
+  host checks the view's listing, the repository, replay and the per-root slot, holds the repository again and
+  runs the write. It says the outcome itself, as for a quit command: after `done`, `failed` or `unknown` it reads
+  the views again; `done` is jj's first line or `jj describe: done`, `failed` and `unknown` are
+  `process-error`s, the rest user errors. The window, input generation and point are not checked at finish
+  (the message buffer has the window by then); the listing check covers a refresh, a kill or another change.
+- The text kept from a try is held by the kind (by workspace root, kind and change id), told through
+  `VcWriteMessage.keep`: dropped once a buffer opens with it, kept again when a finished message's run ends
+  other than `done` (any refusal at finish included). An abort or kill of the buffer drops it.
+- Only a plan opens a message buffer: no primitive opens one, a plan alone opens nothing, and a buffer Scheme
+  makes in `vc-message-mode` under the same name has no waiting write, so `C-c C-c` there does nothing and a
+  plan whose name is taken is `refused`.
+- These writes take the per-root slot, so they are refused while a jj fetch or push runs, at commit and again
+  at finish.
+- After `failed` and `unknown` the views are read again too (by Scheme for squash without a message, by the
+  host otherwise), since a failed checkout update follows a write that happened; row 3's commands do the same.
 
 ## Open questions
 
