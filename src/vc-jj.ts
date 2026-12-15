@@ -1058,22 +1058,29 @@ const nothingDone = (x: EdProcResult, what: string) => { const w = report(x).war
 /* Run the remote operation PREP readies (asking what it needs) on the current buffer's jj workspace: PREP gives
    what is starting (`Fetching`) and the operation, or null for nothing. The command ends once it has started; when
    it ends, the workspace's views are read again and what it did is said. */
-async function remoteOp(prep: (r: VcRepo, fresh: boolean) => Promise<[string, () => Promise<string>] | null>): Promise<false> {
-  const fresh = !!Ed.takeFreshKey(), r = workspace();
+type RemoteRun = [string, (checkRepo: () => void) => Promise<string>] | null;
+async function remoteOp(prep: (r: VcRepo, fresh: boolean, origin: () => void) => Promise<RemoteRun>): Promise<false> {
+  const key = Ed.takeFreshKey(), b = cur(), r = workspace();
+  const fresh = !!key && key.buffer === b && key.ver === b.ver;
   const running = remoteBusy.get(r.root);
   if (running) signal('user-error', `${running} still runs in ${shown(r.root)}: see *vc-process*`);
+  const origin = Vc.origin(r), checkRepo = Vc.repoBinding(r), release = Ed.holdWorktreeRepo(r);
   /* the slot taken before PREP's reads and questions, so that a second command started meanwhile is refused */
   remoteBusy.set(r.root, 'A remote command');
-  let op: [string, () => Promise<string>] | null = null;
-  try { op = await prep(r, fresh); } finally { if (!op) remoteBusy.delete(r.root); }
+  let op: RemoteRun = null;
+  try {
+    const ready = await prep(r, fresh, origin);
+    if (ready) origin();
+    op = ready;
+  } finally { if (!op) { release?.(); remoteBusy.delete(r.root); } }
   if (!op) return false;
   const [what, run] = op;
   remoteBusy.set(r.root, what);
   Ed.message(`${what}… (see *vc-process*)`);
   void (async () => {
     let msg = '', err: unknown = null;
-    try { msg = await run(); } catch (e) { err = e; }
-    remoteBusy.delete(r.root);
+    try { msg = await run(checkRepo); } catch (e) { err = e; }
+    finally { release?.(); remoteBusy.delete(r.root); }
     await reread(r);
     if (err) Ed.reportError(err); else Ed.message(msg);
     Ed.scheduleRender();
@@ -1096,19 +1103,19 @@ async function fetchRun(pin: ViewPin, all: boolean, beforeWrite?: VcRunOptions['
   const { changes, warnings } = report(x), from = all ? 'Fetched from every remote' : 'Fetched';
   return `${from}: ${changes.length ? changes.join('; ') : 'nothing new'}${warnings.length ? ` (${warnings.join('; ')})` : ''}`;
 }
-async function fetchPrep(r: VcRepo, all: boolean, fresh: boolean): Promise<[string, () => Promise<string>] | null> {
-  const pin = await remotePin(r), what = all ? 'Fetching from every remote' : 'Fetching';
-  if (fresh) return [what, () => fetchRun(pin, all)];
+async function fetchPrep(r: VcRepo, all: boolean, fresh: boolean, origin: () => void): Promise<RemoteRun> {
+  const pin = await remotePin(r, origin), what = all ? 'Fetching from every remote' : 'Fetching';
   const destinations = await remoteList(pin);
   const names = destinations.match(/^[\w.-]+(?=[ \t])/gm)?.map(shown).join(', ');
   // JJ selects the default fetch subset itself; show the set it can select from.
   const from = all ? 'every remote' : "jj's configured remotes";
-  if (!await confirmAt(pin, `Fetch from ${from}${names ? ` (${all ? '' : 'available: '}${names})` : ''}?`)) {
+  if (!fresh && !await confirmAt(pin, `Fetch from ${from}${names ? ` (${all ? '' : 'available: '}${names})` : ''}?`)) {
     Ed.message('Nothing fetched');
     return null;
   }
-  return [what, () => fetchRun(pin, all, async () => {
-    pin.check();
+  pin.check();
+  return [what, checkRepo => fetchRun({ r, op: pin.op, check: checkRepo }, all, async () => {
+    checkRepo();
     if (await remoteList(pin) !== destinations) signal('user-error', 'The jj fetch remotes changed; nothing fetched. Review them again');
   })];
 }
@@ -1128,23 +1135,24 @@ async function pushPlan(pin: ViewPin, args: string[]) {
 /* A destructive update always needs approval. Before the real push, require the same plan and JJ operation.
    Without that guard, --deleted could pick up a deletion made in another terminal during the question.
    JJ still supplies its remote lease. */
-async function pushPrep(pin: ViewPin, args: string[], what: string, fresh: boolean): Promise<[string, () => Promise<string>] | null> {
-  await verify(pin);
+async function pushPrep(pin: ViewPin, args: string[], what: string, fresh: boolean, origin: () => void): Promise<RemoteRun> {
+  const source = { r: pin.r, op: pin.op, check() { origin(); pin.check(); } };
+  await verify(source);
   const plan = await pushPlan(pin, args);
-  pin.check();
+  source.check();
   if (!plan.changes.length) { Ed.message(nothingDone(plan.dry, 'Nothing pushed')); return null; }
   if (!plan.remotes.length) unreadable('jj git push --dry-run');
   const remote = plan.remotes.map(shown).join(', ');
   const risky = plan.changes.some(c => /\[(move sideways|move backward|delete)(?: |\])/.test(c));
-  if ((risky || !fresh) && !await confirmAt(pin, `Push to ${remote}, ${plan.changes.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
-  return [`Pushing ${what} to ${remote}`, async () => {
+  if ((risky || !fresh) && !await confirmAt(source, `Push to ${remote}, ${plan.changes.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
+  return [`Pushing ${what} to ${remote}`, async checkRepo => {
     const beforeWrite = async () => {
-      pin.check();
+      checkRepo();
       if (await currentOp(pin.r) !== pin.op || (await pushPlan(pin, args)).signature !== plan.signature)
         signal('user-error', 'The jj push plan changed; nothing pushed. Review it again');
-      pin.check();
+      checkRepo();
     };
-    const x = await writeAt(pin, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
+    const x = await writeAt({ r: pin.r, op: pin.op, check: checkRepo }, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
     if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git push');
     const done = report(x);
     return done.changes.length ? `Pushed to ${remote}: ${done.changes.join('; ')}` : nothingDone(x, 'Nothing pushed');
@@ -1152,31 +1160,33 @@ async function pushPrep(pin: ViewPin, args: string[], what: string, fresh: boole
 }
 /* p p: the local bookmarks on the change at point, each by its name exactly (a new one is tracked on the
    remote as it is pushed). */
-async function pushBookmarks(_r: VcRepo, fresh: boolean) {
+async function pushBookmarks(_r: VcRepo, fresh: boolean, origin: () => void) {
   const pin = await atPoint(), { i, here } = pin;
   const names = here.filter(b => !b.remote && b.present && !b.conflict).map(b => b.name);
   if (!names.length) signal('user-error', `No bookmark on ${named(i)}: b c makes one, p c pushes it under a new one`);
-  return pushPrep(pin, names.map(n => '--bookmark=exact:' + quoted(n)), names.map(shown).join(', '), fresh);
+  return pushPrep(pin, names.map(n => '--bookmark=exact:' + quoted(n)), names.map(shown).join(', '), fresh, origin);
 }
 /* p c: the change at point under a bookmark jj names for it (templates.git_push_bookmark; push-CHANGE). */
-async function pushChange(_r: VcRepo, fresh: boolean) {
+async function pushChange(_r: VcRepo, fresh: boolean, origin: () => void) {
   const pin = target(), i = await pin.info();
-  return pushPrep(pin, ['--change', pin.rev], named(i), fresh);
+  return pushPrep(pin, ['--change', pin.rev], named(i), fresh, origin);
 }
 
 /* Remote commands also work from ordinary files. Capture that invocation before the first await. */
-async function remotePin(r: VcRepo): Promise<ViewPin> {
+async function remotePin(r: VcRepo, origin: () => void): Promise<ViewPin> {
   const b = cur();
-  if (b.mode === 'jj-log-mode' || b.mode === CHANGE_VIEW.mode) return viewPin();
-  const check = Vc.origin(r);
+  if (b.mode === 'jj-log-mode' || b.mode === CHANGE_VIEW.mode) {
+    const pin = viewPin();
+    return { r, op: pin.op, check() { origin(); pin.check(); } };
+  }
   const op = await currentOp(r);
-  check(); return { r, op, check };
+  origin(); return { r, op, check: origin };
 }
-CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp((r, fresh) => fetchPrep(r, false, fresh)));
-CMD('jj-git-fetch-all', '', '', 'Fetch from every remote (f a): jj git fetch --all-remotes, in the background.', () => remoteOp((r, fresh) => fetchPrep(r, true, fresh)));
+CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp((r, fresh, origin) => fetchPrep(r, false, fresh, origin)));
+CMD('jj-git-fetch-all', '', '', 'Fetch from every remote (f a): jj git fetch --all-remotes, in the background.', () => remoteOp((r, fresh, origin) => fetchPrep(r, true, fresh, origin)));
 CMD('jj-git-push', '', '', 'Push the bookmarks on the change at point (p p) to the remote jj\'s configuration names, in the background; a bookmark moved backwards or sideways there only after asking.', () => remoteOp(pushBookmarks));
 CMD('jj-git-push-change', '', '', 'Push the change at point under a bookmark jj names for it (p c): jj git push --change.', () => remoteOp(pushChange));
-CMD('jj-git-push-deleted', '', '', 'Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted.', () => remoteOp(async (r, fresh) => pushPrep(await remotePin(r), ['--deleted'], 'the deleted bookmarks', fresh)));
+CMD('jj-git-push-deleted', '', '', 'Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted.', () => remoteOp(async (r, fresh, origin) => pushPrep(await remotePin(r, origin), ['--deleted'], 'the deleted bookmarks', fresh, origin)));
 for (const n of ['jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted'])
   L.put(intern(n), 'cooperative-command', true);
 CMD('jj-bookmark-create', '', '', 'Create a bookmark on the change at point (b c), its name asked for.', () => bookmarkCreate());

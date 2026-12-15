@@ -299,7 +299,7 @@ async function rememberTrust(root: string, yes: boolean, onlyNew = false) {
 async function askProjectTrust(dir: string, root: string, current?: () => string) {
   const e = Ed.E, owner = e.frame ?? e.implicit, w = owner.sel, b = w?.buffer, generation = Ed.inputGeneration();
   const files = Ed.host.files!, identify = () => [root, root + '/.git', root + '/.jj']
-    .map(p => files.tree?.entry(p)?.revision);
+    .map(p => files.tree?.entry(p)?.revision?.split(':', 2).join(':'));
   const id = identify();
   const check = () => {
     if ((e.frame ?? e.implicit) !== owner || owner.sel !== w || w?.buffer !== b || Ed.inputGeneration() !== generation ||

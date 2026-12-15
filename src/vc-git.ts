@@ -3393,14 +3393,14 @@ async function fetchPrep(r: VcRepo, check: () => void, fresh: boolean, all: bool
   check();
   const targets = await Promise.all(names.map(n => fetchTarget(r, n)));
   check();
-  const from = all ? 'all remotes' : shown(names[0]);
+  const from = all ? 'all remotes' : shown(names[0]), checkRepo = Vc.repoBinding(r);
   const beforeWrite = async () => {
-    check();
+    checkRepo();
     const now = all ? await readRemotes(r) : names;
     if (JSON.stringify(now) !== JSON.stringify(names) ||
         JSON.stringify(await Promise.all(now.map(n => fetchTarget(r, n)))) !== JSON.stringify(targets))
-      signal('user-error', 'The fetch targets changed while asking; nothing fetched');
-    check();
+      signal('user-error', `The fetch targets changed ${fresh ? 'before dispatch' : 'while asking'}; nothing fetched`);
+    checkRepo();
   };
   if (!fresh) {
     const detail = names.slice(0, 5).map((n, i) => `${shown(n)}${targets[i][1] ? ` (${shown(targets[i][1].slice(0, 160).replaceAll('\0', ' ').trim())})` : ''}`);
@@ -3417,6 +3417,58 @@ async function fetchRun(r: VcRepo, args: string[], from: string, beforeWrite: No
   /* --porcelain: a line per ref it changed, `FLAG OLD NEW REF` */
   const n = x.out.split('\n').filter(l => /^. [0-9a-f]+ [0-9a-f]+ /.test(l)).length;
   return `Fetched ${from}: ${n ? `${n} ref${n === 1 ? '' : 's'} updated` : 'nothing new'}`;
+}
+
+/* The local values Git's --set-upstream-to can edit. Exclude includes and worktree overrides: Git
+   doesn't write to those files here. Read all values, including old merge refspecs with no usable upstream. */
+interface LocalUpstreamSettings { remote: string[]; merge: string[]; rebase: string[] }
+async function localUpstreamSettings(r: VcRepo, branch: string, branchPattern: string) {
+  const prefix = `branch.${branch}.`, pattern = `${branchPattern}(remote|merge|rebase)$`;
+  const x = await Vc.run(r, ['config', '--local', '--no-includes', '--null', '--get-regexp', pattern], READ);
+  if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
+  const values: LocalUpstreamSettings = { remote: [], merge: [], rebase: [] };
+  for (const entry of x.out.slice(0, -1).split('\0')) {
+    if (!entry) continue;
+    const nl = entry.indexOf('\n'), key = entry.slice(prefix.length, nl < 0 ? undefined : nl) as keyof typeof values;
+    values[key].push(nl < 0 ? 'true' : entry.slice(nl + 1)); // A valueless boolean is true.
+  }
+  return values;
+}
+
+async function restoreUpstream(r: VcRepo, branch: string, branchPattern: string, before: LocalUpstreamSettings, checkRepo: () => void) {
+  checkRepo();
+  const now = await localUpstreamSettings(r, branch, branchPattern);
+  const beforeWrite = async () => { checkRepo(); };
+  for (const field of ['remote', 'merge', 'rebase'] as const) {
+    if (JSON.stringify(now[field]) === JSON.stringify(before[field])) continue;
+    const key = `branch.${branch}.${field}`, args = ['config', '--local', '--no-includes'];
+    const [first, ...rest] = before[field];
+    const restore = first === undefined ? ['--unset-all', '--', key] : ['--replace-all', '--', key, first];
+    const x = await gitWrite(r, [...args, ...restore], beforeWrite);
+    if (x.code !== 0) refused(x, 'Could not restore the previous upstream settings');
+    for (const value of rest) {
+      const add = await gitWrite(r, [...args, '--add', '--', key, value], beforeWrite);
+      if (add.code !== 0) refused(add, 'Could not restore the previous upstream settings');
+    }
+  }
+}
+
+/* Asking for values alone cannot distinguish an implicit true from an explicit empty (false). */
+async function pullRebaseSettings(r: VcRepo, branchPattern: string) {
+  const x = await Vc.run(r, ['config', '--null', '--get-regexp', `${branchPattern}rebase$|^pull\\.rebase$`], READ);
+  if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
+  let branchRebase = '', rebaseDefault = '';
+  for (const entry of x.out.slice(0, -1).split('\0')) {
+    if (!entry) continue;
+    const nl = entry.indexOf('\n'), value = (nl < 0 ? 'true' : entry.slice(nl + 1)) + '\0';
+    if (entry.startsWith('branch.')) branchRebase = value; else rebaseDefault = value;
+  }
+  return { branchRebase, rebaseDefault };
+}
+
+function pullMode({ branchRebase, rebaseDefault, ff }: { branchRebase: string; rebaseDefault: string; ff: string }) {
+  const rebase = (branchRebase || rebaseDefault).replace(/\0$/, '');
+  return ff === 'only\0' ? 'fast-forward only' : !/^(?:false|no|off|0|)$/i.test(rebase) ? 'rebase' : 'merge';
 }
 
 /* F u: pull the current branch's upstream into it, merging or rebasing as the user's git configuration says
@@ -3438,44 +3490,68 @@ async function pullPrep(r: VcRepo, check: () => void, fresh: boolean): Promise<R
   }
   check();
   const tracking = up?.tracking ?? selected!, from = up ? upstreamName(up) : shown(shortRef(tracking));
+  const branchPattern = '^branch\\.' + branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.';
   // With no upstream yet, Git uses the fetch refspecs to assign the remote at dispatch.
   const capture = async () => {
     const remotes = up ? (up.remote === '.' ? [] : [up.remote]) : await readRemotes(r);
-    check();
-    const [branchNow, head, tip, upstream, targets, rebase, rebaseDefault, ff, conflicts] = await Promise.all([
+    const [branchNow, head, tip, upstream, targets, rebase, ff, conflicts, local, merge] = await Promise.all([
       currentBranch(r), resolve(r, 'HEAD'), resolve(r, tracking), upstreamOf(r, branch),
       Promise.all(remotes.map(n => fetchTarget(r, n))),
-      configValue(r, `branch.${branch}.rebase`), configValue(r, 'pull.rebase'), configValue(r, 'pull.ff'), conflicted(r),
+      pullRebaseSettings(r, branchPattern), configValue(r, 'pull.ff'), conflicted(r),
+      selected ? localUpstreamSettings(r, branch, branchPattern) : null, selected ? configValue(r, `branch.${branch}.merge`, true) : '',
     ]);
-    return { branchNow, head, tip, upstream, remotes, targets, rebase: rebase || rebaseDefault, ff, conflicts };
+    return { branchNow, head, tip, upstream, remotes, targets, ...rebase, ff, conflicts, local, merge };
   };
   const before = await capture();
   check();
-  const stale = () => signal('user-error', 'HEAD, the upstream or the pull settings changed while asking; nothing pulled');
+  const checkRepo = Vc.repoBinding(r);
+  let asked = false;
+  const stale = () => signal('user-error', `HEAD, the upstream or the pull settings changed ${asked ? 'while asking' : 'before dispatch'}; nothing pulled`);
   if (before.branchNow !== branch || JSON.stringify(before.upstream) !== JSON.stringify(up) || selected && !before.tip || before.conflicts.length) stale();
-  if (!fresh) {
-    const rebase = before.rebase.replace(/\0$/, ''), ff = before.ff.replace(/\0$/, '');
-    const how = ff === 'only' ? 'fast-forward only' : !/^(?:false|no|off|0|)$/i.test(rebase) ? 'rebase' : 'merge';
+  const how = fresh ? null : pullMode(before);
+  if (how !== null) {
+    asked = true;
     const setup = selected ? '; set it as upstream' : '';
     if (!await Ed.yesOrNo(`Pull ${from} into ${shown(branch)} (${how}${setup})?`, check, true)) { Ed.message('Nothing pulled'); return null; }
     check();
   }
-  let expectedUp = up;
+  let expected = before;
   const beforeWrite = async () => {
-    check();
+    checkRepo();
     const now = await capture();
-    check();
-    if (JSON.stringify(now) !== JSON.stringify({ ...before, upstream: expectedUp })) stale();
+    checkRepo();
+    if (JSON.stringify(now) !== JSON.stringify(expected)) stale();
   };
   return [`Pulling ${from} into ${shown(branch)}`, async () => {
-    if (selected) {
-      const x = await gitWrite(r, ['branch', '--set-upstream-to=' + selected, '--end-of-options', branch], beforeWrite);
+    const pull = () => pullRun(r, branch, from, before.head, beforeWrite);
+    if (!selected) return pull();
+    let setup = false;
+    try {
+      const x = await gitWrite(r, ['branch', '--set-upstream-to=' + selected, '--end-of-options', branch], async () => {
+        await beforeWrite();
+        setup = true;
+      });
       if (x.code !== 0) refused(x, 'No upstream set');
-      expectedUp = await upstreamOf(r, branch);
-      check();
-      if (expectedUp?.tracking !== selected || !before.remotes.includes(expectedUp.remote)) stale();
+      checkRepo();
+      const after = await capture();
+      checkRepo();
+      const { upstream, branchRebase, local, merge } = after;
+      if (upstream?.tracking !== selected || !before.remotes.includes(upstream.remote)) stale();
+      expected = { ...before, upstream, branchRebase, local, merge };
+      if (JSON.stringify(after) !== JSON.stringify(expected)) stale();
+      const mode = how === null ? null : pullMode(after);
+      if (mode !== how) signal('user-error', `Setting the upstream would change the pull mode from ${how} to ${mode}; nothing pulled`);
+      if (merge !== upstream!.ref + '\0') stale();
+      return await pull();
+    } catch (e) {
+      if (setup) {
+        try { await restoreUpstream(r, branch, branchPattern, before.local!, checkRepo); }
+        catch (rollback) {
+          signal('process-error', `${Ed.errorText(e)}; could not restore the previous upstream settings: ${Ed.errorText(rollback)}`);
+        }
+      }
+      throw e;
     }
-    return pullRun(r, branch, from, before.head, beforeWrite);
   }];
 }
 async function pullRun(r: VcRepo, branch: string, from: string, before: string | null, beforeWrite: NonNullable<VcRunOptions['beforeWrite']>): Promise<string> {
@@ -3530,16 +3606,16 @@ async function pushPrep(r: VcRepo, check: () => void, fresh: boolean, force: boo
     if (!await Ed.yesOrNo(`${force ? 'Force push' : 'Push'} ${shown(branch)} to ${to}${detail}?`, check, true)) { Ed.message('Nothing pushed'); return null; }
     check();
   }
+  const checkRepo = Vc.repoBinding(r), when = force || !fresh ? 'while asking' : 'before dispatch';
   const beforeWrite = async () => {
-    check();
+    checkRepo();
     const [urls, tracking, now, head, branchNow] = await Promise.all([remoteUrls(r, remote, true), up && resolve(r, up.tracking),
       upstreamOf(r, branch), force ? null : resolve(r, 'HEAD'), force ? null : currentBranch(r)]);
-    check();
-    if (urls !== destination) signal('user-error', `The push destination for ${to} changed while asking; nothing pushed`);
+    checkRepo();
+    if (urls !== destination) signal('user-error', `The push destination for ${to} changed ${when}; nothing pushed`);
     // Force-push uses the approved source OID even if the local branch has since moved.
     if (tracking !== lease || JSON.stringify(now) !== JSON.stringify(up) || !force && (head !== source || branchNow !== branch))
-      signal('user-error', `The refs for the push to ${to} changed while asking; nothing pushed`);
-    check();
+      signal('user-error', `The refs for the push to ${to} changed ${when}; nothing pushed`);
   };
   const extra = force ? ['--no-follow-tags', '--no-mirror', `--force-with-lease=${ref}:${lease}`] : up ? [] : ['--set-upstream'];
   return [`${force ? 'Force-pushing' : 'Pushing'} ${shown(branch)} to ${to}`, () => pushRun(r, branch, remote, ref, extra, to,
@@ -3744,13 +3820,15 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
   if (kind === 'rebase' && step !== 'abort') {
     if (!s!.rebase?.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
     if (s!.rebase?.exec) await requireExecTrust(r);
-  }
-  const beforeWrite = async () => {
     check();
+  }
+  const checkRepo = Vc.repoBinding(r);
+  const beforeWrite = async () => {
+    checkRepo();
     const [now, oid, branch, status] = await Promise.all([
       readSeq(r, kind === 'rebase'), resolve(r, 'HEAD'), symbolicHead(r), step === 'continue' ? readStatus(r) : null,
     ]);
-    check();
+    checkRepo();
     const expected = s!.rebase?.token;
     if (oid !== head || branch !== ref || (kind === 'rebase'
       ? !now?.rebase || !expected || !now.rebase.token.every((part, i) => part === expected[i])

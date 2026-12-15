@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities, pauseVcRun } from './vc-test-helpers.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -420,6 +420,138 @@ test('fresh input: macros and Scheme cannot fetch, pull, push or force-push by s
   await forged('push-force', 'p f', false);
   assert.equal(rev(endpoint, 'main'), pushed, 'the remote commits remained');
 });
+
+function trackedFixture(name: string) {
+  const endpoint = mkdir(name + '.git'), dir = mkdir(name);
+  git(endpoint, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'init', '-q', '-b', 'main');
+  commit(dir, 'a.txt', 'base\n', 'base');
+  git(dir, 'remote', 'add', 'origin', endpoint);
+  git(dir, 'push', '-qu', 'origin', 'main');
+  return { dir, endpoint, base: rev(dir, 'HEAD') };
+}
+
+for (const [sub, chord] of [['push', 'p u'], ['pull', 'F u'], ['fetch', 'f u']]) {
+  test(`fresh input: background ${sub} survives switching buffers and windows`, async () => {
+    const { dir, endpoint, base } = trackedFixture(`background-${sub}`);
+    commit(dir, 'a.txt', 'ahead\n', 'ahead');
+    const tip = rev(dir, 'HEAD');
+    if (sub !== 'push') {
+      git(dir, 'push', '-q');
+      git(dir, 'reset', '-q', '--hard', base);
+      git(dir, 'update-ref', 'refs/remotes/origin/main', base);
+    }
+    await status(dir);
+    const original = E.sel, spare = Ed.splitWindow(original, 'below'), mark = marked();
+    const gate = pauseVcRun(args => args[0] === sub);
+    try {
+      try {
+        await ed.keys(chord);
+        assert.equal(gate.entered, true, lastMessage());
+        Ed.setWindowBuffer(Ed.getBufferCreate('*background destination*'), spare);
+        Ed.selectWindow(spare);
+      } finally { gate.resume(); }
+      await done(mark);
+      assert.match(lastMessage(), /^(Pushed|Pulled|Fetched) /);
+      assert.equal(rev(sub === 'push' ? endpoint : dir, sub === 'fetch' ? 'origin/main' : 'main'), tip);
+    } finally { Ed.selectWindow(original); Ed.deleteWindow(spare); }
+  });
+
+  test(`fresh input: Scheme call-interactively on git-${sub} asks after a device start`, async () => {
+    const { dir, endpoint, base } = trackedFixture(`nested-${sub}`);
+    await status(dir);
+    ed.eval(`(define-command (test-nested-remote) (interactive) (call-interactively 'git-${sub}))
+      (set-command-cooperative! 'test-nested-remote)
+      (global-set-key "<f16>" 'test-nested-remote)`);
+    const mark = marked(), n = proc.calls.length;
+    await ed.keys('<f16>');
+    await until(() => E.prompt !== null || marked() > mark, `git-${sub} to ask or start`);
+    if (E.prompt === null) await done(mark);
+    assert.match(E.prompt ?? '', /^(Fetch from|Pull origin\/main into|Push main to) .* \(y or n\) $/, lastMessage());
+    await ed.keys('n');
+    assert.ok(!ran(n, sub));
+    assert.equal(rev(dir, 'HEAD'), base);
+    assert.equal(rev(endpoint, 'main'), base);
+  });
+}
+
+for (const [name, settings, fresh, how, refusedPull] of [
+  ['announced-merge', [], false, 'merge', true],
+  ['announced-merge-explicit', [['branch.main.rebase', 'off'], ['branch.main.remote', 'missing'],
+    ['branch.main.merge', 'refs/heads/old'], ['branch.main.merge', 'refs/heads/older']], false, 'merge', true],
+  ['announced-rebase', [['pull.rebase', 'yes']], false, 'rebase', false],
+  ['device-start', [], true, '', false],
+] as const) {
+  test(`fresh input: pull upstream setup with autoSetupRebase=always (${name})`, async () => {
+    const { dir, base } = trackedFixture(`autosetup-${name}`);
+    commit(dir, 'a.txt', 'ahead\n', 'ahead');
+    const tip = rev(dir, 'HEAD');
+    git(dir, 'push', '-q');
+    git(dir, 'reset', '-q', '--hard', base);
+    git(dir, 'branch', '--unset-upstream');
+    git(dir, 'config', 'branch.autoSetupRebase', 'always');
+    for (const [key, value] of settings) git(dir, 'config', '--add', key, value);
+    const branchConfig = () => git(dir, 'config', '--local', '--null', '--get-regexp', '^branch\\.main\\.')
+      .split('\0').sort((a, b) => a.split('\n')[0].localeCompare(b.split('\n')[0]));
+    const before = branchConfig();
+    await status(dir);
+    const mark = marked(), n = proc.calls.length;
+    if (fresh) await ed.keys('F u');
+    else { Ed.feedKey('<cmd:git-pull>'); await Ed.whenIdle(); }
+    await asked('Set upstream of main and pull from (origin/main): ');
+    await ed.keys('RET');
+    if (!fresh) {
+      await question(`Pull origin/main into main (${how}; set it as upstream)?`);
+      await ed.keys('y');
+    }
+    await done(mark);
+    if (refusedPull) {
+      assert.deepEqual(branchConfig(), before, lastMessage());
+      assert.equal(rev(dir, 'HEAD'), base);
+      assert.ok(!ran(n, 'pull'));
+      assert.match(lastMessage(), name === 'announced-merge' ? /would change the pull mode.*nothing pulled/i : /nothing pulled/i);
+    } else {
+      assert.equal(rev(dir, 'HEAD'), tip, lastMessage());
+      assert.equal(git(dir, 'config', 'branch.main.rebase').trim(), 'true');
+      assert.equal(git(dir, 'config', 'branch.main.merge').trim(), 'refs/heads/main');
+    }
+  });
+}
+
+for (const change of ['buffer', 'pull settings']) {
+  test(`fresh input: pull after upstream setup handles a change to ${change}`, async () => {
+    const { dir, base } = trackedFixture(`pull-after-setup-${change.replace(' ', '-')}`);
+    commit(dir, 'a.txt', 'ahead\n', 'ahead');
+    const tip = rev(dir, 'HEAD');
+    git(dir, 'push', '-q');
+    git(dir, 'reset', '-q', '--hard', base);
+    git(dir, 'branch', '--unset-upstream');
+    await status(dir);
+    const b = E.current, mark = marked(), n = proc.calls.length;
+    const gate = pauseVcRun(args => args[0] === 'pull');
+    try {
+      try {
+        await ed.keys('F u');
+        await asked('Set upstream of main and pull from (origin/main): ');
+        await ed.keys('RET');
+        await until(() => gate.entered, 'dispatch after upstream setup');
+        assert.equal(git(dir, 'config', 'branch.main.merge').trim(), 'refs/heads/main');
+        if (change === 'buffer') Ed.setWindowBuffer(Ed.getBufferCreate('*after upstream setup*'));
+        else git(dir, 'config', 'pull.ff', 'only');
+      } finally { gate.resume(); }
+      await done(mark);
+      if (change === 'buffer') assert.equal(rev(dir, 'HEAD'), tip, lastMessage());
+      else {
+        assert.match(lastMessage(), /pull settings changed before dispatch; nothing pulled/);
+        assert.ok(!ran(n, 'pull'));
+        assert.equal(rev(dir, 'HEAD'), base);
+        assert.equal(git(dir, 'config', 'branch.main.remote'), '');
+        assert.equal(git(dir, 'config', 'branch.main.merge'), '');
+        assert.equal(git(dir, 'config', 'pull.ff').trim(), 'only');
+      }
+    } finally { Ed.setWindowBuffer(b); }
+  });
+}
 
 /* ---------- the repository's own transport programs ---------- */
 const marks = mkdir('marks'), bin = mkdir('bin');

@@ -591,9 +591,11 @@ test('fresh input: a macro cannot grant exec trust or hand a rebase todo to Git'
 
     await keys('Z Z');
     await question(`Trust this project to run its own tools? (${work})`);
+    write(path.join(work, 'build-output'), 'built\n');
+    write(path.join(work, '.git', 'test-lock'), '');
     await keys('y');
+    assert.equal(Ed.proc.projectTrusted(work), true, lastMessage());
     await until(() => /^(Nothing rebased|Rebased main interactively):/.test(lastMessage()) && !proc.running().length, 'the approved rebase');
-    assert.equal(Ed.proc.projectTrusted(work), true);
     assert.equal(fs.readFileSync(ran, 'utf8'), 'approved\n');
     noRebase(work);
   } finally {

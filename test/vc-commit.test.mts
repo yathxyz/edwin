@@ -469,10 +469,11 @@ test('fresh input: a Scheme finish asks, and replay leaves the commit message pe
   assert.equal(commits().length, n);
 
   ed.eval(`(define-command (test-finish-pending-message) (interactive) (call-interactively 'vc-message-finish))
-    (set-command-cooperative! 'test-finish-pending-message)`);
+    (set-command-cooperative! 'test-finish-pending-message)
+    (global-set-key "<f16>" 'test-finish-pending-message)`);
   const ask = async () => {
-    Ed.feedKey('<cmd:test-finish-pending-message>');
-    await Ed.whenIdle();
+    await ed.keys('<f16>');
+    if (E.prompt === null) await until(() => messages(dir).length > 0, 'the unasked finish');
     assert.equal(E.prompt, `Finish message "${b.text.trim()}"? (y or n) `);
   };
   await ask();
@@ -534,6 +535,23 @@ test('fresh input: project trust cannot be granted by typeahead or a macro', asy
   }
   Ed.feedKey('<cmd:project-trust>');
   await Ed.whenIdle();
+  write(path.join(dir, 'build-output'), 'built\n');
+  git(dir, 'status', '--porcelain');
+  write(path.join(dir, '.git', 'test-lock'), '');
   await keys('y');
+  assert.doesNotMatch(lastMessage(), /Project changed while asking for trust/);
   assert.equal(Ed.host.storage.get(trust), 'yes');
+
+  Ed.host.storage.remove(trust);
+  await keys('SPC g g'); await keys('c c');
+  const again = await messageBuffer('*git-commit: trust-question*');
+  again.text = 'With an approved hook\n';
+  await keys('C-c C-c');
+  await until(() => E.prompt === `Trust this project to run its own tools? (${dir}) (y or n) `, 'the hook trust question');
+  write(path.join(dir, 'more-build-output'), 'built again\n');
+  git(dir, 'status', '--porcelain');
+  await keys('y');
+  assert.equal(Ed.proc.projectTrusted(dir), true, lastMessage());
+  await until(() => messages(dir)[0] === 'With an approved hook\n', 'the commit with the approved hook');
+  assert.equal(fs.existsSync(ran), true);
 });

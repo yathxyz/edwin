@@ -1512,6 +1512,8 @@ interactiveCall.gen = function* ([c]) {
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
   const args = immediateSpec(f);
   if (cooperative) {
+    // This call shares the outer command's thread, not its device-key authority.
+    Ed.takeFreshKey();
     if (args) return yield* L.S.applyG(f, args);
     if (f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi))
       return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;

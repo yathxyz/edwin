@@ -12,7 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities, pauseVcRun } from './vc-test-helpers.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -663,6 +663,35 @@ test('refused: a revision that would be a switch, a step with nothing in progres
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, j, 'no child started');
 });
+
+for (const [command, sub, chord, said] of [
+  ['merge', 'merge', 'm m', /^Merged /], ['rebase', 'rebase', 'r e', /^Rebased /],
+  ['skip', 'rebase', 'r s', /^Rebase done:/], ['abort', 'rebase', 'r a', /^Rebase aborted:/],
+] as const) {
+  test(`fresh input: background ${command} survives switching buffers`, async () => {
+    reset();
+    const starts = command === 'merge' || command === 'rebase';
+    if (starts) git(work, 'reset', '-q', '--hard', 'HEAD~');
+    else git(work, 'rebase', 'other');
+    await status();
+    const b = E.current, mark = marked(), gate = pauseVcRun(args => args[0] === sub);
+    try {
+      await ed.keys(chord);
+      if (starts) await answer('other');
+      else {
+        await until(() => /^(Skip|Abort) .*\(y or n\) $/.test(E.prompt ?? ''), `the ${command} question`);
+        await ed.keys('y');
+      }
+      await until(() => gate.entered, `background ${command} dispatch`);
+      Ed.setWindowBuffer(Ed.getBufferCreate('*background sequencer destination*'));
+    } finally { gate.resume(); }
+    try {
+      await done(mark);
+      assert.match(lastMessage(), said);
+      assert.equal(rev(work, 'HEAD'), command === 'abort' ? SECOND : rev(work, 'other'));
+    } finally { Ed.setWindowBuffer(b); reset(); }
+  });
+}
 
 test('sequencer metadata is read off the editor thread and refuses a todo beyond the row cap', async () => {
   const dir = mkdir('bounded-sequencer');

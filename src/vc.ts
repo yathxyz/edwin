@@ -199,7 +199,13 @@ const GIT_WRITE = new Set([...GIT_HOOKED, 'add', 'apply', 'bisect', 'branch', 'c
   'symbolic-ref', 'tag', 'update-index', 'update-ref', 'worktree']);
 /* Existing read-only calls to the mixed-purpose builtins. */
 function gitWrite(args: string[]): boolean {
-  const [sub, a, b, c, d] = args;
+  const [sub, a, b, c, d, e] = args;
+  // Upstream setup edits the real local config, not the isolated config used for ordinary reads.
+  if (sub === 'config' && a === '--local' && b === '--no-includes') {
+    if (c === '--null' && d === '--get-regexp' && args.length === 6) return true;
+    if (d === '--' && /^branch\..+\.(remote|merge|rebase)$/.test(e) &&
+        (c === '--unset-all' && args.length === 6 || (c === '--replace-all' || c === '--add') && args.length === 7)) return true;
+  }
   if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
   if (sub === 'symbolic-ref' && a === '--quiet' &&
       (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD')) return false;
@@ -1009,7 +1015,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
       if (checkedIndex || ['add', 'apply', 'restore', 'clean', 'rm', 'update-index', 'read-tree', 'checkout-index', 'mv'].includes(sub) ||
           sub === 'reset' && args[1] === '-q' && args[2] === '--' ||
           sub === 'checkout' && args[1] === '-q' && args[2] === '--no-recurse-submodules' && args[3] === '--') viewPlace = git;
-      const trusted = !viewPlace && await gitWriteTrust(r, git.hooks, sub, pin, command, env);
+      const trusted = sub !== 'config' && !viewPlace && await gitWriteTrust(r, git.hooks, sub, pin, command, env);
       trustedWrite = trusted;
       pre.splice(1, 0, '--no-lazy-fetch', ...pin);
       /* A trusted root does not confer trust on separate submodule worktrees. */
