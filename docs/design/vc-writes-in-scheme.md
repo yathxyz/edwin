@@ -1,0 +1,486 @@
+# Version-control writes in Scheme
+
+Design for [row 19](../scheme-moves.md). Git and Jujutsu status, log, blame,
+comparison panes and hunk staging are already Scheme commands over host
+reads, `%git-index-request` and `%git-apply-files!`. This design moves the
+commands that change a repository: commit, branch, reset, stash, tag,
+sequencer, fetch, pull and push for Git, and the 21 `jj-*` write commands.
+
+It proposes a small host interface. Scheme names one operation from a closed
+set and passes handles and bounded text. The host builds the argv, draws any
+question, takes the user's answer, checks that nothing changed, runs the
+child and returns an outcome. Rebase-todo editing, `git-rebase-interactive`
+and the time machine are out of scope, because another change is moving
+them now. The interfaces below are proposals; nothing here changes code.
+
+Assumptions. The host runner (`Vc.start`, `Vc.run`) is not rewritten. The
+existing confirmations keep their wording. A device key that started a
+command counts as fresh input exactly as `Ed.takeFreshKey` defines it today.
+
+## Starting point
+
+### The shared runner
+
+Every Git and JJ child goes through `src/vc.ts`.
+
+- **What can start.** `checkStart` (`src/vc.ts:812`) admits a subcommand
+  only if it matches `^[a-z][a-z0-9-]*$`. It refuses the switches in
+  `GIT_REFUSED` and `UNDOES` and empties the repository's alias for the
+  subcommand (`-c alias.SUB=`). `GIT_BASE` turns off fsmonitor, the pager
+  and external diff. `ENV` sets `GIT_EDITOR=false` and no terminal prompt
+  (`src/vc.ts:174-264`).
+- **Hooks and trust.** Only the commands in `GIT_HOOKED` (commit, push,
+  merge, rebase, cherry-pick, revert, am) keep hooks, and only in a trusted
+  project. `gitWriteTrust` (`src/vc.ts:466`) asks
+  `Ed.proc.requestProjectTrust` when the repository has local drivers,
+  filters, gpg settings or hooks. Every other write runs with `NO_HOOKS`
+  (`core.hooksPath=/dev/null` and `hook.*.enabled=false`) and
+  `submodule.recurse=false`. File and index writes run isolated with
+  `VIEW_ENV` and the private `viewSettings` config (`src/vc.ts:508`); a
+  configured filter is refused there.
+- **Transport.** `transportEnv` (`src/vc.ts:563`) drops repository-local
+  credential helpers, `sshCommand` and askpass. It refuses `uploadpack`,
+  `receivepack`, `gitProxy`, `alternateRefsCommand` and remotes whose name
+  starts with `-`, and sets `protocol.ext.allow=never`. `jjTransportEnv`
+  (`src/vc.ts:670`) does the same for `jj git`. `jjAdopts` and
+  `jjLocalPolicy` (`src/vc.ts:689`, `:728`) refuse settings a JJ repository
+  brings and point `git.subprocess-path` at `/dev/null`.
+- **Repository identity.** `gitPlace` (`src/vc.ts:436`) checks rev-parse's
+  toplevel, git dir, common dir and hooks path against the files on disk.
+  Before a write starts, `Ed.worktreeWriteBinding` (`src/worktree-repo.ts:87`)
+  re-reads the `.git` pointer, `commondir` and the `gitdir` backlink and
+  refuses on any change. `Vc.worktreeScopeOf` (`src/worktree-repo.ts:10`)
+  pins the working directory by descriptor and sets
+  `GIT_CEILING_DIRECTORIES`.
+- **Order inside `start`.** `start` (`src/vc.ts:903-1034`) prepares the
+  environment and then calls the caller's `beforeWrite` (at `:1004`). Then
+  `checkTrust` checks trust revocation, and the child spawns. `beforeWrite`
+  is the last point where a caller can refuse.
+- **Log and bounds.** Children log to `*vc-process*` (256 KiB, 8 KiB of
+  error kept per child, `src/vc.ts:295`). The per-call limits are:
+
+  | Call | Timeout | Output |
+  |---|---|---|
+  | read (`gitProbe`) | 5 s | 1 MiB |
+  | JJ write (`OP`) | 120 s | 1 MiB |
+  | Git commit and sequencer (`runLong`) | 600 s | 64 KiB head plus 64 KiB error tail |
+  | Git remote | 1800 s | 16 MiB |
+  | JJ remote | 1800 s | 1 MiB |
+
+### Pinning and fresh input
+
+- **Pinned repositories.** A published Git or JJ view holds its repository
+  through `Ed.retainWorktreeRepo`. A native command keeps it with
+  `Ed.holdWorktreeRepo` (`src/worktree.ts:88`).
+  `Ed.worktreeDisplay.require` (`src/worktree.ts:125`) refuses a row while
+  the view's freshness read is pending or failed.
+  `Ed.checkWorktreeRepo` (`src/worktree-repo.ts:58`) signals
+  `stale-view-stream` once the identity changes.
+- **Fresh device keys.** `Ed.takeFreshKey` (`src/editor-core.ts:5613`)
+  returns the device key that started the current command, once. It works
+  only on the command's own thread, and only while the frame, window and
+  selection generation are unchanged. The key is recorded only when every
+  key of the sequence came from the keyboard in this generation
+  (`src/editor-core.ts:7712`). Scheme calls, keyboard macros, repeats,
+  timers and injected keys never carry one.
+- **Fresh answers.** `Ed.yesOrNo(q, validate, true)`
+  (`src/editor-prims.ts:4150`) accepts only a fresh device key as the answer
+  (`Ed.readChar`, `src/editor-core.ts:6170`).
+- **Existing consent receipt.** Hunk staging already uses this shape.
+  `%worktree-apply-target` captures the issued row, and
+  `%worktree-confirm-apply!` asks with `yesOrNo(q, check, true)` and mints a
+  single-use `Consent` (`src/worktree-apply.ts:183`). `worktree-apply!`
+  refuses any other receipt (`src/worktree-apply.ts:195`). Row 16's
+  `buffer-lifecycle-prepare`, `%buffer-lifecycle-question`,
+  `%buffer-lifecycle-answer` and `buffer-lifecycle-commit!`
+  (`src/buffer-lifecycle.ts:197-287`) are the general form: a plan, then a
+  host-drawn question, then a fresh answer, then a commit that consumes the
+  plan once.
+
+### Commit messages
+
+`Vc.message` (`src/vc.ts:79`) opens a `vc-message-mode` buffer and returns
+a promise of the cleaned text. `vc-message-finish` and `vc-message-abort`
+(`src/vc.ts:101`, `:115`) settle it, and killing the buffer aborts. Scheme
+can finish or abort a message but cannot open one.
+
+`Vc.offerSave` (`src/vc.ts:1071`) asks before saving the repository's
+modified buffers.
+
+### Write operations today
+
+Git commands are in `src/vc-git.ts`, JJ commands in `src/vc-jj.ts`. "Ask"
+means a plain `Ed.yesOrNo` (no fresh-input check). "Recheck" means a
+`beforeWrite` that re-reads state before spawning.
+
+| Command | Line | Argv (essentials) | Loses or sends | Confirmation today |
+|---|---|---|---|---|
+| `git-status-discard` | 2577 | `clean -f -d -q --`, `checkout -q --`, or `apply --reverse [--index]` | working-tree changes, untracked files | ask; `checkPreimages` recheck |
+| `git-commit`, `-amend`, `-reword`, `-fixup` | 2702-2790 | `commit --cleanup=verbatim -F -` (reword: `--amend --only --no-verify`; fixup: `--fixup=OID`) | amend/reword replace HEAD | `checkRewrite` (HEAD ref and oid) at open, finish and spawn; asks "Rewrite published commit" only when known published (2730) |
+| `git-checkout` | 2940 | `switch --no-overwrite-ignore --no-guess --end-of-options B` or `--detach OID` | none (carried changes reported) | none |
+| `git-branch-create`, `-new` | 2961 | `switch -c N` or `branch N AT`; name via `check-ref-format` (2919) | none | none |
+| `git-branch-delete` | 2974 | `branch -d`, then `-D` | unmerged commits | ask before `-D` (2981); no oid recheck |
+| `git-branch-rename` | 2988 | `branch -m OLD NEW` | none | none |
+| `git-reset-soft`, `-mixed`, `-hard` | 2999 | `reset -q --MODE OID --` | mixed: staging; hard: uncommitted changes and overwritten untracked files | hard only: ask with the `overwritten` list (3008); no recheck |
+| `git-stash`, `-index` | 3079 | `stash push [--staged] [--message=M]` | none | none |
+| `git-stash-apply`, `-pop` | 3113 | `stash apply`/`pop --index`, retried without `--index` | pop drops the stash | `checkStash` recheck |
+| `git-stash-drop` | 3133 | `stash drop` | the stash | ask (3135); `checkStash` recheck |
+| `git-tag-create` | 3143 | `tag --no-sign` | none | none |
+| `git-tag-delete` | 3152 | `tag -d` | the tag | ask (3156); no oid recheck |
+| `git-fetch`, `-all` | 3272-3381 | `fetch --progress --porcelain [--all \| --end-of-options R]` | contacts a remote | none |
+| `git-pull` | 3292-3382 | optional `branch --set-upstream-to`, then `pull --progress` | contacts a remote; merges or rebases by user config | none |
+| `git-push` | 3335-3383 | `push --progress --porcelain [--set-upstream] --end-of-options R SRC:REF` | sends commits | none |
+| `git-push-force` | 3335-3384 | adds `--force-with-lease=REF:LEASE` | remote commits | ask naming lost commits (3352); `pushDestination` recheck |
+| `git-merge`, `-cherry-pick`, `-revert`, `-rebase`, `-rebase-upstream` | 3435-3494, 3784-3793 | `merge --no-edit`, `cherry-pick`/`revert` of commits or `A..B`, `rebase ONTO` | rewrites HEAD; may stop on conflict | none |
+| `*-continue`, `*-skip`, `*-abort` | 3526, 3785-3796 | `--continue`, `--skip`, `--abort` | skip and abort lose the stopped work | continue: offer to save, ask if markers remain (3535); skip/abort: ask (3545) |
+| `jj-new`, `jj-edit` | 725, 731 | `new REV`, `edit REV` | none | offer to save |
+| `jj-redo` | 917 | `redo` | none | none |
+| `jj-describe` | 745 | `describe -r REV --stdin` | old description | none |
+| `jj-squash` | 757 | `squash --message=` | merges two changes | none |
+| `jj-split` | 832 | `split` with `root-file:` filesets | none | none |
+| `jj-abandon` | 737 | `abandon REV` | the change | ask (740) |
+| `jj-rebase` | 785 | `rebase --source S --onto D` | none (recoverable) | ask (804) |
+| `jj-undo` | 904 | `undo`, pinned to the head operation | snapshot changes | ask naming the operation (912) |
+| `jj-bookmark-create`, `-rename`, `-track`, `-untrack` | 968-1011 | `bookmark create/rename/track/untrack` | none | none |
+| `jj-bookmark-set` | 976 | `bookmark set`, then `--allow-backwards` | old position | ask before backwards (982) |
+| `jj-bookmark-delete`, `-forget` | 999 | `bookmark delete`/`forget` | the bookmark | ask (1005) |
+| `jj-git-fetch`, `-fetch-all` | 1078 | `git fetch [--all-remotes]` | contacts a remote | none |
+| `jj-git-push`, `-push-change`, `-push-deleted` | 1086-1135 | dry-run plan, then `git push` | sends changes | ask only when risky (1112); plan and op recheck |
+
+Every JJ write goes through `writeAt` (`src/vc-jj.ts:673`), which pins
+`--at-operation=OP` and runs `workspace update-stale`. `requireOp` refuses
+with `stale-view-stream` when the head operation moved. `viewPin` and
+`target` (`src/vc-jj.ts:588`, `:607`) bind the change at point to the
+frame, window, buffer version and point. `mutable` (`:577`) refuses
+immutable changes, and `readInfo` (`:564`) refuses divergent ones.
+
+Git operands come from `readRefs` (`src/vc-git.ts:2845`), which drops names
+with control characters or a leading `-`, and from `namedRef` (`:2866`).
+Typed revisions go through `resolve`/`commitOf` (`:637`, `:2908`); git
+receives only full oids and listed ref names.
+
+## Boundary
+
+### What the interface guarantees
+
+The guarantee covers a Scheme caller whose only route to Git and JJ writes
+is the `vc-write-*` primitives. That caller cannot:
+
+- **Choose the command line.** There is no argv parameter.
+- **Choose a repository, ref or remote the host did not list.** An operand
+  is a handle issued by the host for that repository, or bounded text the
+  host validates and resolves before the question.
+- **Run a destructive or outward operation the user did not confirm.** The
+  host draws the question, and only a fresh device key answers it.
+
+That is true even when the caller is a redefined command, a keyboard macro,
+a page script, or a command fed text from an agent's buffer.
+
+### What it does not guarantee
+
+It does not sandbox Scheme. `make-process` (`src/process-registry.mts:284`),
+`%local-call-process` (`native/js/process-runtime.mts`), `shell-command` and
+`async-shell-command` (`src/compile.ts:1952`, `:1962`) run any shell line in
+the desktop program. `Ed.proc.refusal` (`src/proc.ts:26`) stops them only in
+a browser frame, without a process host, or during replay. Scheme that can
+reach them can run `git push --force`.
+
+This weakness is older than this design. It is listed below and in the open
+questions. The design does not make it worse: no new primitive takes an
+argv, a path or a remote URL.
+
+### Proposed primitives
+
+| Primitive | Role |
+|---|---|
+| `vc-write-target VIEW KIND` | Issued row under point in a Git or JJ view, as an opaque target. KIND is one of `commit`, `ref`, `stash`, `file`, `change`, `bookmark`, `remote`, `operation`. Refused while `worktreeDisplay.require` refuses. |
+| `vc-write-targets VIEW KIND` | The Visual selection as a list of targets, at most 256. |
+| `vc-write-choose VIEW KIND PROMPT [DEFAULT-TARGET]` | Host minibuffer completing over the host listing (`readRefs`, `readRemotes`, stashes, bookmarks). Returns a target or `#f`. A typed revision is resolved by the host to one commit oid with a read, never passed on as text. |
+| `vc-write-prepare VIEW OP OPERANDS OPTIONS` | Build a plan. It reads but never writes and never asks. It refuses an unknown OP, an operand of the wrong kind or another repository, and bad text. At most 16 plans may be outstanding per task. |
+| `%vc-write-question PLAN` | The exact host question, or `#f` for a plain operation. |
+| `%vc-write-answer PLAN QUESTION` | Takes the consent this plan's class needs and returns a single-use answer object, or `#f`. |
+| `vc-write-commit! PLAN DECISION` | Consume the plan once, recheck it and run. DECISION is the answer object, `'apply` when there was no question, or `#f`/`'cancel`. Returns an outcome. It suspends in generator mode (`L.S.Block`), and the direct evaluator refuses it with `cannot-block`. |
+| `vc-write-cancel! PLAN` | Cancel a plan that has not run, or ask the host to stop a running one (see Cancellation). |
+| `vc-outcome-kind OUTCOME`, `vc-outcome-text OUTCOME` | The outcome's symbol and its bounded host text. |
+
+A plan is bound to the issuing thread, task, frame and view, and to the
+pinned repository (`Ed.holdWorktreeRepo`). Killing the view, closing the
+frame, or a new snapshot of the view retires it, as `retire` does for
+worktree handles.
+
+### Operations
+
+OP is one symbol from this closed set. Bounded text is at most 255 bytes for
+a name and 1 KiB for a stash message. It may not contain NUL, a control
+character or U+FFFD, and a name may not start with `-`. Git checks names
+with `check-ref-format`; JJ wraps them with `quoted` (`src/vc-jj.ts:926`).
+
+| OP | Operands and text | Class |
+|---|---|---|
+| `git-checkout` | ref or commit | plain |
+| `git-branch-create` | new name, commit, `switch?` | plain |
+| `git-branch-rename` | ref, new name | plain |
+| `git-branch-delete` | ref | plain if merged, destructive if `-D` is needed |
+| `git-tag-create` | new name, commit | plain |
+| `git-tag-delete` | tag ref | destructive |
+| `git-stash-push` | message, `staged?` | plain |
+| `git-stash-apply` | stash, `pop?` | plain |
+| `git-stash-drop` | stash | destructive |
+| `git-reset` | commit, mode `soft` \| `mixed` \| `hard` | soft plain; mixed and hard destructive |
+| `git-discard` | file or hunk target | destructive |
+| `git-commit` | mode `new` \| `amend` \| `reword` \| `fixup`, fixup commit | plain; destructive when rewriting a published commit |
+| `git-merge`, `git-cherry-pick`, `git-revert`, `git-rebase` | commit, commits or upstream | plain |
+| `git-sequence-step` | `continue` \| `skip` \| `abort` | continue plain; skip and abort destructive |
+| `git-fetch` | remote or `all` | outward |
+| `git-pull` | none (current branch's upstream), or a remote to set as upstream | outward |
+| `git-push` | remote, `set-upstream?`, `force?` | outward; destructive and outward with `force?` |
+| `jj-new`, `jj-edit` | change | plain |
+| `jj-redo` | none | plain |
+| `jj-describe`, `jj-squash`, `jj-split` | change; split adds file targets | plain |
+| `jj-rebase` | source change, destination change | destructive |
+| `jj-abandon` | change | destructive |
+| `jj-undo` | none (head operation) | destructive |
+| `jj-bookmark-create`, `-rename`, `-track`, `-untrack` | change or bookmark, new name | plain |
+| `jj-bookmark-set` | bookmark, change | plain if forward, destructive if backwards or sideways |
+| `jj-bookmark-delete`, `-forget` | bookmark | destructive |
+| `jj-fetch` | `default` \| `all` | outward |
+| `jj-push` | `bookmarks` (on a change) \| `change` \| `deleted` | outward; destructive and outward when the dry run moves a bookmark sideways or backward, or deletes one |
+
+How an operation gets its class:
+- **Outward:** it contacts a remote.
+- **Destructive:** it does either of these:
+  - loses working-tree, index or stash content, a tag, an unmerged branch,
+    or remote commits;
+  - already asks a question today (JJ abandon, rebase, undo, bookmark
+    delete; Git sequencer skip and abort).
+
+  JJ operations can be undone from the operation log. They stay
+  destructive only where they already ask, so that no question disappears.
+- **Plain:** everything else. Git merge, cherry-pick, revert and rebase
+  rewrite HEAD but leave `ORIG_HEAD` and the reflog to restore it. They stay
+  plain, as today.
+
+`prepare` computes the class from the plan, not from the caller. A
+branch-delete plan probes `branch --merged`. A bookmark-set plan compares
+positions. A push plan runs the JJ dry run or reads the lease.
+
+## Authority rules
+
+| Rule | Today | Host enforcement |
+|---|---|---|
+| No argv from Scheme | Native commands build argv. | The host maps OP to argv in one table; `checkStart` still applies. Operands are handles; text is validated, then resolved or quoted. |
+| Only listed repositories, refs, remotes | `readRefs`, `readRemotes`, `target` and `viewPin` in native code. | A target carries its repository's pin and the listing generation that issued it. `prepare` refuses a target from another view or repository. Remotes come only from `readRemotes` or JJ's configured list. |
+| Plain operations | Run at once. | Run at once. `prepare` still pins the repository, and for JJ the operation. |
+| Outward operations | No question unless forced or risky. | Always ask `yesOrNo(q, check, true)` naming the remote, the refs and the commit count. The key that started the command does not count. It proves that the user pressed a key, not which command that key ran: Scheme can rebind `j` in a status buffer to a push. This adds one y to every push and fetch. |
+| Destructive operations | A plain yesOrNo, sometimes without recheck. | Always ask `yesOrNo(q, check, true)`, naming what is lost: oids, file list, stash subject, operation. The starting key does not count. The plan records the lost set, and `beforeWrite` recomputes it and compares. |
+| Destructive and outward | Force push and risky JJ push ask plainly. | The destructive rule, with the question naming the remote and the lost remote commits. |
+| Question text is host-owned | Built natively. | `%vc-write-question` returns it; the answer is refused unless QUESTION is that exact string. Scheme can decline to ask but cannot word the question. |
+| Project trust is not consent | Hooks run after `requestProjectTrust`. | Unchanged, and kept separate: a yes to the operation does not grant trust, and a trust question during dispatch cannot answer the operation. |
+| Message text is captured by the host | `Vc.message` buffer. | Same buffer. `vc-message-finish` settles a message only on a fresh device key, or a fresh y when it was called otherwise. Scheme cannot pass message text to a commit. |
+| Saving buffers is consent too | `offerSave` asks plainly. | The plan lists the modified buffers. The save question is fresh, and saving runs `save-buffer` on exactly those buffers. |
+
+### When the repository changes between question and dispatch
+
+`prepare` records a witness. After the answer, `commit!` checks it in
+`beforeWrite`, which runs after trust prompts and immediately before spawn:
+
+- the pinned identity (`Ed.checkWorktreeRepo`), then
+  `Ed.worktreeWriteBinding` inside `Vc.start`;
+- **Git:**
+  - HEAD's ref and oid;
+  - each operand ref's oid;
+  - the stash oid;
+  - the index revision for discard (`Ed.worktreeIndexMatches`);
+  - for a hard reset, the `overwritten` list and the dirty tracked paths;
+  - for push, `pushDestination` and the lease;
+- **JJ:** the operation id (`requireOp`), the change's commit id, the
+  bookmark target, and for push the dry-run plan.
+
+Any difference is the outcome `stale`. Nothing runs, and the answer is
+spent. Where Git or JJ can compare and swap themselves, the plan also uses
+that: `--force-with-lease`, `--at-operation`, and `update-ref -d REF OLD`
+for tag deletion. A recheck alone still leaves a window between the read
+and the child.
+
+### Outcomes
+
+| Kind | Meaning | Did anything run? |
+|---|---|---|
+| `done` | Exit 0 and the expected result. Text is the host summary (new HEAD, pushed refs, operation id). | yes |
+| `declined` | The user answered n or `C-g` at the operation's question. | no |
+| `refused` | `prepare` or the answer was invalid (wrong handle, bad name, no fresh input, immutable change). | no |
+| `stale` | The witness changed. | no |
+| `untrusted` | The project trust needed for hooks or exec was refused. | no |
+| `stopped` | A merge, cherry-pick, revert, rebase or stash apply stopped on conflicts. The sequencer state is named. | yes |
+| `unreached` | Transport failed before the remote answered (no route, authentication). It keeps the credential hint of `unreached` (`src/vc-git.ts:3230`). | contacted, nothing sent |
+| `rejected` | The remote or Git refused (non-fast-forward, hook, lease). | yes, without effect |
+| `failed` | Non-zero exit for another reason. Bounded error text. | maybe |
+| `cancelled` | Cancelled before spawn. | no |
+| `unknown` | Killed, timed out or truncated after spawn. The write may have happened, so refresh the view. | maybe |
+
+Scheme sees only the kind and at most 4 KiB of host text. The text has
+ANSI and control characters removed, and remote `remote:` lines are marked
+as remote. Full output stays in `*vc-process*` under its existing limits.
+A Scheme caller cannot raise any limit in the table above.
+
+### Cancellation and teardown
+
+- **Before spawn,** `vc-write-cancel!`, `C-g` during the question, killing
+  the view or closing the frame cancels the plan. The outcome is
+  `cancelled`, and nothing has run.
+- **After spawn,** every write is an `Ed.jobs` job owned by the view. Today
+  only foreground runs are; `backgroundOp` (`src/vc-git.ts:3243`) and JJ's
+  `remoteOp` have no cancel path.
+  - Remote operations can be cancelled from `list-jobs` or `C-g`. The host
+    kills the process group. The outcome is `unknown` unless the porcelain
+    output shows nothing was sent.
+  - Local writes (index, refs, sequencer) are not cancelled once spawned.
+    Killing `git` mid-write leaves `index.lock` or a half-applied
+    sequencer. The job shows as non-cancellable, and teardown waits for it
+    under its existing timeout.
+- **Busy slots.** The per-root busy slot (`busy`, `src/vc-git.ts:3185`;
+  `remoteBusy` in JJ) stays in the host. A second write on the same root is
+  `refused` while one runs.
+- **Exit and kill.** Editor exit and buffer kill never cancel a local write.
+  They kill remote ones, which yields `unknown`.
+
+### Commit messages and other buffers
+
+For `git-commit`, `jj-describe`, `jj-squash` (when both changes have a
+description) and `jj-split`, `commit!` opens the host message buffer:
+`Vc.message` with the host template and any kept failed message. The future
+settles when the message settles.
+
+- **Finishing.** `vc-message-finish` must be started by a fresh device key
+  (`Ed.takeFreshKey`). Otherwise it asks a fresh y that shows the summary
+  line. `beforeFinish` keeps `checkRewrite` and the JJ window check, and
+  its "Rewrite published commit" question becomes fresh.
+- **A rebound key can still finish.** Scheme can rebind a key to
+  `vc-message-finish`, and a fresh press of that key would then finish the
+  message. This is accepted because a commit or describe is local and can
+  be undone, and because the message is in a buffer the user is looking at.
+  Rewriting a published commit still asks a fresh question.
+- **What Scheme can do.** It can insert text into the buffer, as any
+  buffer allows. It cannot settle the buffer without the user's key, and it
+  cannot open a message buffer that is not tied to a plan.
+
+Stash messages and new names are short bounded text arguments, not buffers.
+They are shown in the question when the class asks one.
+
+## What stays in the host
+
+- **The runner.** `Vc.start`/`Vc.run`, `checkStart`, `GIT_REFUSED`,
+  `UNDOES`, hooks and `NO_HOOKS`, `viewSettings`, filters, transport
+  environments, `jjAdopts`/`jjLocalPolicy`, and `*vc-process*`.
+- **Identity, trust and plans.** Repository identity and pinning, project
+  trust and exec trust, the OP-to-argv table, witness reads and their
+  rechecks.
+- **Questions and consent.** Question text, fresh consent and the answer
+  objects.
+- **Reads that decide the class or the question.**
+  - `overwritten` (`src/vc-git.ts:3020`);
+  - `published`;
+  - `checkRewrite`, `checkStash` and `checkPreimages`;
+  - `pushPlan` (`src/vc-jj.ts:1086`) and `pushDestination`
+    (`src/vc-git.ts:3326`);
+  - `mutable` and `readInfo`;
+  - JJ's `filesOf` for split.
+- **The message buffer.** `Vc.message`, its kept-message map, and
+  `cleanMessage`.
+- **Running state.** Busy slots, jobs and cancel, and outcome parsing
+  (push porcelain, sequencer state).
+
+**Moves to Scheme:**
+- the commands and keys, and operand choice from rows and Visual selections;
+- the JJ rebase source mark, kept as a target in a buffer-local variable,
+  which goes `stale` when the operation moves;
+- the order of prompts, the messages shown for each outcome, and the
+  refresh of status and log after `done` or `stopped`;
+- the `vc-conflict-*` commands (`src/vc.ts:1117-1282`), which are buffer
+  edits and need no write interface.
+
+**Should not move at all:**
+- the rebase editor protocol (`rebaseEditor`, `src/vc-git.ts:3591`; the
+  frame as Git's editor, `src/vc.ts:852-897`);
+- transport and credential handling;
+- the trust question.
+
+## Weaknesses found
+
+All of these are older than this design. The delivery rows fix them as each
+command moves. Row 1 fixes the first, fifth, sixth and tenth for the native
+commands before anything moves.
+
+1. **Confirmations do not require fresh input.** Every Git and JJ question
+   calls `Ed.yesOrNo(q)` without `freshInputOnly`, so a keyboard macro or
+   queued keys can answer it. The affected questions are discard, hard
+   reset, `branch -D`, tag delete, stash drop, sequencer skip and abort, the
+   marker question at continue, force push, published rewrite, JJ abandon,
+   rebase, undo, bookmark backwards, delete and forget, and risky JJ push.
+2. **Outward operations ask nothing.** Git fetch, pull and plain push, and
+   JJ fetch and forward push, run with no question at all. A redefined or
+   macro-driven command reaches the network without user input. Pull can
+   also merge or rebase according to the user's configuration.
+3. **Hard reset is not rechecked.** It computes `overwritten` and asks, but
+   it has no `beforeWrite`: HEAD, the target and the overwritten list are
+   not rechecked before `reset --hard`. Mixed reset drops staging without a
+   question.
+4. **`branch -D` and `tag -d` are not rechecked.** They do not compare the
+   ref's oid between the question and the dispatch.
+5. **`vc-message-finish` takes any caller.** It is an ordinary command, so
+   Scheme or a macro can call it to complete a pending commit or describe.
+6. **`Vc.offerSave` asks plainly.** It uses a non-fresh yesOrNo and then
+   saves.
+7. **Pull writes during preparation.** It writes `--set-upstream-to`
+   (`src/vc-git.ts:3301`) before anything is confirmed.
+8. **Typed revisions are not shown.** Fixup, checkout, reset, merge and
+   rebase accept any revision expression through `resolve`/`commitOf`. Only
+   full oids reach the write, but the question names a description, not the
+   expression the user typed.
+9. **Background Git operations cannot be cancelled.** They are not jobs.
+10. **The trust questions are not fresh.** `Ed.proc.requestProjectTrust`
+    (`src/proc.ts:317`) and `requireExecTrust` (`src/vc-git.ts:382`) ask
+    with a non-fresh yesOrNo. A macro can therefore grant the trust that
+    lets hooks and rebase `exec` steps run.
+11. **Scheme can already run any Git command.** The process primitives
+    above take a shell line from any Scheme caller in the desktop program.
+
+## Delivery
+
+Each row:
+- deletes the TypeScript commands it replaces;
+- runs its tests under both evaluators, direct and generator, with a mock
+  `Ed.host.proc` and real throwaway Git and JJ repositories built by the
+  test;
+- redefines the moved command as a hostile procedure in at least one case;
+- has a line estimate: host TypeScript added/removed, plus Scheme.
+
+"Second reading" means an independent security reading by a second model
+before merge.
+
+| Row | Commands | Acceptance cases | Lines | Second reading |
+|---|---|---|---|---|
+| 1. Fresh confirmations in place | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions | A keyboard macro that types `y` at each question gets `declined`. Queued keys typed before the question do not answer it. A Scheme call of `vc-message-finish` with no fresh key asks, and a macro's `y` there leaves the message pending. Real keys still work. | +40/-15 TS | yes |
+| 2. Host write interface | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
+| 3. JJ plain changes | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
+| 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
+| 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
+| 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
+| 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | Every fetch and push asks a fresh y naming the remote and bookmarks; a macro's `y` is `declined`. `j` redefined in the log to push still gets the question, and the key that started it does not answer it. A sideways move or deletion names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
+| 8. Git branches, tags, checkout, stash | `git-checkout`, `git-branch-create`, `-new`, `-rename`, `-delete`, `git-tag-create`, `-delete`, `git-stash`, `-index`, `-apply`, `-pop`, `-drop` | A branch name rejected by `check-ref-format` or starting with `-` is `refused`. `-D` asks fresh with the unmerged count. The branch moved after the question gives `stale`. Tag delete uses `update-ref -d` with the old oid, so a moved tag is not deleted. A stash reordered after the plan gives `stale`. Pop with a conflict gives `stopped` and keeps the stash. | +90/-230 TS, +170 Scheme | no |
+| 9. Git reset and discard | `git-reset-soft`, `-mixed`, `-hard`, `git-status-discard` | Mixed and hard ask fresh. Hard lists overwritten untracked files. A file modified or created after the question gives `stale` and nothing changes. HEAD moved by another process gives `stale`. Discard of an unmerged path or gitlink is `refused`. A hostile `git-status-discard` passing a file target from another status view is `refused`. | +60/-110 TS, +80 Scheme | yes |
+| 10. Git commit | `git-commit`, `-amend`, `-reword`, `-fixup` | The message is only what the host buffer held at a fresh `C-c C-c`. Amend after HEAD moved gives `stale`. Rewriting a published commit asks fresh. Fixup with a typed revision shows the resolved short oid in the question. An untrusted project with hooks gives `untrusted`, and a commit-msg hook rejection gives `rejected` with bounded text. A timeout gives `unknown`. | +60/-150 TS, +110 Scheme | yes |
+| 11. Git sequencer | `git-merge`, `-merge-abort`, `git-cherry-pick`, `-skip`, `-abort`, `git-revert`, `-skip`, `-abort`, `git-rebase`, `-rebase-upstream`, `-rebase-continue`, `-skip`, `-abort` | A conflict gives `stopped` naming the sequencer. Skip and abort ask fresh and recheck the sequencer state. Continue with markers left asks fresh. A Visual selection of commits passes only issued commit targets. A range `A..B` typed by the user resolves both ends before the plan. Rebase-todo commands are untouched. | +80/-220 TS, +150 Scheme | no |
+| 12. Git remotes | `git-fetch`, `-fetch-all`, `git-pull`, `git-push`, `-push-force` | Same consent cases as row 7. Pull sets the upstream only at dispatch, after consent, and the question says merge or rebase from the user's configuration. Force push asks fresh, names the lost remote commits and sends `--force-with-lease`. A remote named `-x` or with `uploadpack` set is `refused`. Cancel during push gives `unknown`. | +90/-200 TS, +130 Scheme | yes |
+| 13. Conflict markers | `vc-conflict-*` | Run under both evaluators on a buffer with nested and unterminated markers. No Git child runs. | -160 TS, +140 Scheme | no |
+
+## Open questions
+
+| Question | Recommendation |
+|---|---|
+| Should the process primitives (`make-process`, `call-process`, `shell-command`) be gated, given they bypass this interface? | Yes, but as its own change under row 17, not here. Recommend they require the starting fresh key or a fresh y when the caller was not started by a device key. Until then, describe this interface as a guarantee for the write path, not a sandbox. |
+| Should a typed push or fetch keep today's one-key path, with no question? | No. Scheme can rebind any key, so the starting key does not show which command the user meant. A one-key path would be safe only for a key the host binds and Scheme cannot rebind, and no such keymap exists. Accept one y per push and fetch. |
+| Should Scheme be able to supply commit message text, for example from an agent? | No. Scheme may insert text into the host message buffer like any other buffer. The message stays in a buffer the user sees until a fresh key finishes it. That key may be a rebound one (see Commit messages), and the commit is local. |
+| Can `git pull` stay one child, or should it become fetch plus merge or rebase? | Keep `git pull`. The plan reads `pull.rebase` and `branch.NAME.rebase` and names the result in the question. Its upstream write moves to dispatch. |
+| Should branch delete use `update-ref -d` like tags? | No. `branch -D` also removes the branch's config section. Keep it and recheck the oid in `beforeWrite`; the remaining window is local and small. |
+| Should a local write be cancellable after spawn? | No. Killing Git mid-write leaves locks and half-applied state. Make it non-cancellable with its existing timeout; cancel remote operations only. |
