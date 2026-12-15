@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0
+
 - Git and Jujutsu destructive confirmations, saving before VC operations, and project trust now require a fresh key. Mixed reset asks first; a changed reset target, file, branch or tag is left alone. Finishing a VC message or fetching, pulling or pushing forward without a fresh starting key asks for one.
 - If a pull fails after setting the upstream, Edwin leaves any upstream setting changed in the meantime alone and names it in the error.
 - The rebase todo's line commands, the time machine's commands and the side-by-side commands `diff-files`,
