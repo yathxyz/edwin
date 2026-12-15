@@ -3279,8 +3279,9 @@ CMD('git-tag-delete', '', '', 'Delete a tag (t x), after asking.', () => history
    in a repository. */
 const REMOTE = { timeout: 1800000, maxBytes: MAX_BYTES, lossy: true, progress: true };
 const JJ_REMOTE = 'jj fetches and pushes with its own commands: f f, f a, p p, p c and p d in jj\'s log (SPC g J); SPC g G\'s status buffer works on its git repository';
-/* the remote, merge, cherry-pick, revert or rebase command that runs, by repository root */
-const busy = new Map<string, string>();
+/* the remote, merge, cherry-pick, revert or rebase command that runs, by repository root: the slot shared with
+   jj's remote commands and Scheme's writes */
+const busy = Vc.busy;
 
 /* R's remotes, by name: those its configuration (a read) gives a URL. A name that holds a control character, is
    not UTF-8 or starts with `-` is left out. */
@@ -4052,6 +4053,8 @@ function selectedCommits(b: EdBuffer): string[] {
 /* B as the write interface sees it (src/vc-write.ts): the commit or stash on point's row, the commits of the
    Visual selection, or a commit chosen in the minibuffer, valid while B shows the listing it showed when this
    was taken. */
+/* A name as a question may show it: no control, format (bidi, zero-width) or separator character either. */
+const asked = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 (Ed.vcWriteViews ??= {}).git = b => {
   const o = ownedViews.get(b);
   if (!o || o.view.kind === 'ext') return null; // an ext view is another backend's (a jj log)
@@ -4063,7 +4066,7 @@ function selectedCommits(b: EdBuffer): string[] {
     rows(kind, selection) {
       if (selection) return kind === 'commit' ? selectedCommits(b).filter(c => OID.test(c)).map(commit) : [];
       const row = here(b).row;
-      if (kind === 'stash' && row?.stash) return [{ value: row.stash.oid, name: row.stash.name, label: `${row.stash.name} ${shown(row.stash.subject)}` }];
+      if (kind === 'stash' && row?.stash) return [{ value: row.stash.oid, name: row.stash.name, label: `${row.stash.name} ${asked(row.stash.subject)}` }];
       return kind === 'commit' && row?.show && !row.stash && OID.test(row.show) ? [commit(row.show)] : [];
     },
     /* A commit only: a ref offered or a revision typed, given to git after --end-of-options and kept as the

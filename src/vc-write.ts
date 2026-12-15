@@ -21,13 +21,16 @@ class Outcome {
   constructor(kind: VcOutcomeKind, text: string) { this.kind = kind; this.text = bounded(text); }
   __print() { return `#<vc-outcome ${this.kind}>`; }
 }
+/* C0, C1, format (bidi marks and isolates, zero-width) and line or paragraph separators. */
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u, CONTROLS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const QUESTION_LENGTH = 512;
 const utf8 = (c: string) => { const n = c.codePointAt(0)!; return n < 0x80 ? 1 : n < 0x800 ? 2 : n < 0x10000 ? 3 : 4; };
 /* Host text as Scheme gets it: no ANSI sequence or control character but newline, a remote's own lines marked as
    the remote's, at most 4 KiB of UTF-8. */
 function bounded(text: string) {
   const clean = text.toWellFormed()
     .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])?/g, '').replace(/\r\n?/g, '\n').replace(/\t/g, ' ')
-    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '').replace(/^remote:/gm, '[remote]');
+    .split('\n').map(l => l.replace(CONTROLS, '')).join('\n').replace(/^remote:/gm, '[remote]');
   let bytes = 0, end = 0;
   for (const c of clean) {
     if ((bytes += utf8(c)) > TEXT_BYTES) break;
@@ -102,7 +105,7 @@ Ed.blockingEditorPrimitive('vc-write-choose', 'VIEW KIND PROMPT [DEFAULT-TARGET]
     try {
       refusal();
       const k = kind instanceof L.Sym && KINDS.includes(kind.name as VcWriteKind) ? kind.name as VcWriteKind : halt('refused', 'Unknown target kind');
-      if (typeof prompt !== 'string' || prompt.length > 200 || /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(prompt))
+      if (typeof prompt !== 'string' || prompt.length > 200 || CONTROL.test(prompt))
         halt('refused', 'PROMPT is one line of at most 200 characters');
       const v = selectedView(b), given = def instanceof Target ? targets.get(def) : undefined;
       if (def !== undefined && def !== false && (!given || given.view !== b || !given.listing() || given.operand.kind !== k))
@@ -127,10 +130,10 @@ interface Ticket {
   origin(): void; binding(): void; release?: () => void;
   prepared?: VcWritePrepared; question: string | null; answer?: Answer;
   busy: Busy; cancelled: boolean; abort?: () => void;
-  /* why the plan ended while a call was using it, reported once by commit! */
-  final?: VcOutcomeKind;
+  /* how the plan ended while a call was using it, reported once by commit! */
+  final?: Outcome;
 }
-const plans = new WeakMap<Plan, Ticket>(), live = new Set<Ticket>(), busyRoots = new Set<string>();
+const plans = new WeakMap<Plan, Ticket>(), live = new Set<Ticket>();
 function free(t: Ticket) { live.delete(t); t.release?.(); t.release = undefined; }
 function drop(t: Ticket) { plans.delete(t.plan); free(t); }
 /* A plan in use ends at that use's next check, as cancelled; an unused one is gone, so a later use is refused. */
@@ -138,7 +141,7 @@ function retire(t: Ticket) {
   if (t.busy === 'idle') return drop(t);
   t.cancelled = true; t.abort?.();
 }
-function ended(t: Ticket, kind: VcOutcomeKind) { t.final = kind; t.busy = 'idle'; free(t); }
+function ended(t: Ticket, outcome: Outcome) { t.final = outcome; t.busy = 'idle'; free(t); }
 /* The issuing frame, window, input generation and view at its listing: otherwise refused. */
 function bound(t: Ticket) {
   if (frame() !== t.frame || !t.listing()) halt('refused', 'The view or its listing changed; nothing done');
@@ -149,9 +152,9 @@ function identity(t: Ticket) {
   if (t.cancelled) halt('cancelled', 'The plan was cancelled; nothing done');
   try { t.binding(); Ed.checkWorktreeRepo(t.repo); } catch (e) { halt('stale', Ed.errorText(e)); }
 }
-function ticket(p: SchemeValue) {
+function ticket(p: SchemeValue, ending = false) {
   const t = p instanceof Plan ? plans.get(p) : undefined;
-  if (!t || t.busy !== 'idle') return halt('refused', 'Not an issued version-control plan (already used or retired)');
+  if (!t || t.busy !== 'idle' || t.final && !ending) return halt('refused', 'Not an issued version-control plan (already used or retired)');
   if (L.S.threadState !== t.thread) return halt('refused', 'The plan belongs to another task');
   return t;
 }
@@ -160,7 +163,7 @@ function options(v: SchemeValue) {
   if (list.length > OPTIONS) halt('refused', `More than ${OPTIONS} options`);
   for (const x of list) {
     if (typeof x === 'boolean' || x instanceof L.Sym) continue;
-    if (typeof x !== 'string' || !x.isWellFormed() || /[\x00-\x1f\x7f-\x9f\ufffd]/.test(x) || [...x].reduce((n, c) => n + utf8(c), 0) > OPTION_BYTES)
+    if (typeof x !== 'string' || !x.isWellFormed() || CONTROL.test(x) || x.includes('\ufffd') || [...x].reduce((n, c) => n + utf8(c), 0) > OPTION_BYTES)
       halt('refused', 'Options are symbols, booleans and text of at most 1 KiB without control characters');
   }
   return list;
@@ -193,7 +196,8 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
       const prepared = await kind.prepare(v.repo, resolved, text);
       identity(t); bound(t);
       const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
-      if (asks && !prepared.question) throw new Error(`${name}: no question for a ${prepared.class} operation`);
+      if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
+        halt('refused', `${name}: no one-line question of at most ${QUESTION_LENGTH} characters without control characters`);
       t.prepared = prepared; t.question = asks ? prepared.question! : null; t.busy = 'idle';
       return t.plan;
     } catch (e) { drop(t); throw e; }
@@ -210,10 +214,11 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
     check();
     const yes = await Ed.yesOrNo(t.question, check, true, cancel);
     check();
-    if (!yes) { ended(t, 'declined'); return false; }
+    if (!yes) { ended(t, new Outcome('declined', 'Declined; nothing done')); return false; }
     t.busy = 'idle'; return t.answer = new Answer();
   } catch (e) {
-    ended(t, t.cancelled ? 'cancelled' : L.isQuit(e) ? 'declined' : outcomeOf(e).kind);
+    ended(t, t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done')
+      : L.isQuit(e) ? new Outcome('declined', 'Declined; nothing done') : outcomeOf(e));
     return false;
   } finally { t.abort = undefined; }
 }
@@ -223,15 +228,16 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
    killed on cancel and ends unknown. */
 function dispatch(t: Ticket): Promise<Outcome> {
   const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
-  let started = false, spawned = false, killed = false, fence: (() => void) | undefined;
+  let started = false, spawned = false, fence: (() => void) | undefined;
   const children = new Set<EdProc>();
-  busyRoots.add(root); t.busy = 'running';
+  Vc.busy.set(root, prepared.name); t.busy = 'running';
   let job: EdJob<void>;
   try { job = Ed.jobs.start({ name: prepared.name, owner: t.view, quiet: true }, async ctx => {
     started = true;
     t.abort = () => {
-      if (!spawned) t.cancelled = true;
-      else if (prepared.remote) { killed = true; for (const c of children) c.kill('KILL'); }
+      if (spawned && !prepared.remote) return; // a local write runs to its end
+      t.cancelled = true; // every later beforeWrite refuses
+      for (const c of children) c.kill('KILL');
     };
     ctx.onCancel(() => t.abort?.());
     const beforeWrite = (outer?: () => Promise<void>) => async () => {
@@ -240,18 +246,19 @@ function dispatch(t: Ticket): Promise<Outcome> {
       if (!await prepared.witness()) halt('stale', 'The repository changed since the plan was made; nothing done');
       identity(t);
       if (!prepared.remote) fence ??= ctx.beginCommit();
-      spawned = true;
     };
+    /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process. */
     const child: VcWriteChild = async (args, opts = {}) => {
-      if (!prepared.remote) return Vc.run(t.repo, args, { ...opts, beforeWrite: beforeWrite(opts.beforeWrite) });
       const { input, onOut, onErr, ...rest } = opts, out: string[] = [], err: string[] = [];
       const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite),
         onOut: s => { out.push(s); onOut?.(s); }, onErr: s => { err.push(s); onErr?.(s); } });
-      children.add(p);
+      spawned = true; children.add(p);
       try {
-        if (killed) p.kill('KILL');
-        if (input) p.write(input);
-        p.closeStdin();
+        if (t.cancelled && prepared.remote) p.kill('KILL');
+        try {
+          if (input) { Vc.worktreeScopeOf?.(t.repo)?.check(); p.write(input); }
+          p.closeStdin();
+        } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
         return { ...await p.exit, out: out.join(''), err: err.join('') };
       } finally { children.delete(p); }
     };
@@ -260,22 +267,23 @@ function dispatch(t: Ticket): Promise<Outcome> {
       result.resolve('code' in r ? exited(r) : new Outcome(r.kind, r.text));
     } catch (e) {
       result.resolve(spawned ? new Outcome('unknown', `${Ed.errorText(e)}; the write may have happened: refresh the view`) : outcomeOf(e));
-    } finally { fence?.(); busyRoots.delete(root); t.abort = undefined; }
-  }); } catch (e) { busyRoots.delete(root); throw e; }
-  void job.promise.catch(() => { if (!started) { busyRoots.delete(root); result.resolve(new Outcome('cancelled', 'Cancelled before it started')); } });
+    } finally { fence?.(); Vc.busy.delete(root); t.abort = undefined; }
+  }); } catch (e) { Vc.busy.delete(root); throw e; }
+  void job.promise.catch(() => { if (!started) { Vc.busy.delete(root); result.resolve(new Outcome('cancelled', 'Cancelled before it started')); } });
   return result.promise;
 }
 async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
   let t: Ticket;
-  try { t = ticket(p); } catch (e) { return outcomeOf(e); }
+  try { t = ticket(p, true); } catch (e) { return outcomeOf(e); }
   plans.delete(t.plan); // consumed before any check or wait
-  if (t.final) return new Outcome(t.final, t.final === 'declined' ? 'Declined; nothing done' : 'The plan ended; nothing done');
+  if (t.final) return t.final;
   try {
     if (decision === false || decision === intern('cancel')) return halt('cancelled', 'Nothing done');
     if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
       return halt('refused', 'The decision does not authorize this plan');
     refusal(); identity(t); bound(t);
-    if (busyRoots.has(t.repo.root)) return halt('refused', 'Another version-control write runs in this repository');
+    const running = Vc.busy.get(t.repo.root);
+    if (running) return halt('refused', `${running} still runs in this repository; nothing done`);
     return await dispatch(t);
   } catch (e) { return outcomeOf(e); }
   finally { t.busy = 'idle'; free(t); }
@@ -295,7 +303,7 @@ Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
 Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
   'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome.',
   args => { arity('vc-write-commit!', args, 2); return commit(args); });
-L.D<SchemeProcedure>('vc-write-cancel!', 'PLAN', 'Cancel PLAN before it runs, or stop it running when it contacts a remote. #t when there was a plan to cancel.', args => {
+L.D<SchemeProcedure>('vc-write-cancel!', 'PLAN', 'Cancel PLAN, which has not run: #t when there was such a plan of this task. A running write stops (if it contacts a remote) when its view is killed or its job cancelled.', args => {
   arity('vc-write-cancel!', args, 1);
   const t = args[0] instanceof Plan ? plans.get(args[0]) : undefined;
   if (!t || t.final || L.S.threadState !== t.thread) return false;

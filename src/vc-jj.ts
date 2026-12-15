@@ -1049,8 +1049,8 @@ async function bookmarkTrack(track: boolean): Promise<false> {
 /* Each reaches a remote: so long at most, its error output in *vc-process* as it comes. It runs once the command
    has ended, so the frame takes keys meanwhile; one at a time in a workspace. */
 const REMOTE = { timeout: 1800000, maxBytes: 1024 * 1024, lossy: true, progress: true };
-/* what runs, by workspace root */
-const remoteBusy = new Map<string, string>();
+/* what runs, by workspace root: the slot shared with Git's background commands and Scheme's writes */
+const remoteBusy = Vc.busy;
 
 /* The lines of jj's report X: its changes (`bookmark: main@origin [new] untracked`, `bookmark: main [move forward
    from A to B]`), its warnings and whether it said `Nothing changed.`. */

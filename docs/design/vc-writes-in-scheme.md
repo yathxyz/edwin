@@ -514,9 +514,14 @@ the design left a choice:
   `beforeWrite` before every child the run starts.
 - A plan retired while a call is using it (the view killed or the frame closed while the question waits,
   the task cancelled) ends `cancelled`; one retired while unused is gone, so a later use is `refused`.
-- `vc-write-commit!` runs the plan as a quiet job owned by the view and waits for it; one write at a time
-  per repository root. A local write is fenced from cancellation once its child is spawned; a remote one
-  is killed on cancel and ends `unknown`.
+- `vc-write-commit!` runs the plan as a quiet job owned by the view and waits for it. It takes the same
+  per-root slot (`Vc.busy`) as Git's background commands and JJ's remote commands, so one of them at a
+  time runs in a repository. A local write is fenced from cancellation once its child exists; a remote
+  one is killed on cancel, no further child starts, and it ends `unknown`. A refusal inside `Vc.start`
+  before a process exists keeps its own outcome.
+- The host refuses a plan whose question is not one line of at most 512 characters free of control,
+  format (bidi, zero-width) and separator characters. A plan that ended at its question (declined,
+  refused, stale, cancelled) is not asked again, and `vc-write-commit!` reports how it ended.
 - Of the outcome kinds, row 2 produces `done`, `declined`, `refused`, `stale`, `cancelled`, `failed` and
   `unknown`. `untrusted`, `stopped`, `unreached` and `rejected` are defined for the rows whose operations
   can end that way.

@@ -33,6 +33,17 @@ for (const k of ['JJ_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT
 after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
+/* Exits of a child whose argv holds HOLD are held while HOLD is set, so a run can be caught between children;
+   kills are recorded. */
+let hold: { arg: string; exits: (() => void)[] } | null = null;
+const killed: number[] = [];
+{
+  const spawn = proc.spawn.bind(proc), kill = proc.kill.bind(proc);
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    if (kind === 'exit' && hold && argv.includes(hold.arg)) hold.exits.push(() => on(kind, data)); else on(kind, data);
+  });
+  proc.kill = (id, signal) => { killed.push(id); return kill(id, signal); };
+}
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
@@ -113,6 +124,22 @@ Object.assign(Ed.vcWriteOps, {
   'test-move': op('destructive'),
   'test-send': op('outward', { outward: true }),
   'test-two': op('plain', { operands: ['commit', 'commit'] }),
+  /* Two children: refs/tags/<name>-a, then refs/tags/<name>-b. */
+  'test-send-two': { backend: 'git', operands: ['commit'], outward: true, async prepare(_r: unknown, [c]: { value: string; label: string }[], [name]: { name: string }[]) {
+    return { class: 'outward', name: 'test send two', remote: true, question: `Send ${c.label} twice?`, witness: async () => true,
+      run: async (child: (args: string[]) => Promise<{ code: number | null }>) => {
+        const first = await child(['update-ref', `refs/tags/${name.name}-a`, c.value]);
+        return first.code === 0 ? child(['update-ref', `refs/tags/${name.name}-b`, c.value]) : first;
+      } };
+  } },
+  /* A question the kind words badly: the host refuses the plan. */
+  'test-bad-question': { backend: 'git', operands: ['commit'], async prepare(_r: unknown, _c: unknown, [q]: string[]) {
+    return { class: 'destructive', name: 'bad question', question: q, witness: async () => true, run: async () => ({ kind: 'done', text: '' }) };
+  } },
+  /* git add: a write Vc.start isolates through the host's gitView, which a test can take away. */
+  'test-add': { backend: 'git', operands: ['commit'], async prepare() {
+    return { class: 'plain', name: 'test add', witness: async () => true, run: (child: (args: string[]) => Promise<unknown>) => child(['add', '--', 'a.txt']) };
+  } },
   /* A jj kind that only records what it was given: no jj write is part of row 2. */
   'test-jj': { backend: 'jj', operands: ['change'], async prepare(_r: unknown, [c]: { value: string }[]) {
     prepared.push(c.value);
@@ -419,5 +446,116 @@ if (!GEN) {
     assert.equal(kind(r), false, kind(r) ? text(r) : '');
     assert.equal(prepared.at(-1), `commit_id(${commit})`);
     assert.equal(kind(await task('t-prepare', sym('test-tag'), S("(list (vc-write-target (current-buffer) 'change))"), sym('x'))), 'refused', 'a Git kind in a jj view');
+  });
+
+  test('a remote run cancelled between its children starts no further child and ends unknown', async () => {
+    const b = await status(work), n = proc.calls.length;
+    hold = { arg: 'refs/tags/pair-a', exits: [] };
+    try {
+      S(`(set! t-result #f)
+         (define-command (t-command) (interactive) (set! t-result (list (t-run 'test-send-two 'pair))))
+         (set-command-cooperative! 't-command) (global-set-key "<f16>" 't-command)`);
+      Ed.feedKey('<f16>', true, undefined, true); // not ed.keys: that waits for the command, which waits for the child
+      while (!hold.exits.length) await new Promise(r => setTimeout(r, 10)); // not until(): the command is not idle
+      Ed.jobs.cancelOwner(b); // the job cancelled, the view kept
+      for (const f of hold.exits) f();
+    } finally { hold = null; }
+    const r = await result();
+    assert.equal(kind(r), 'unknown', text(r));
+    assert.ok(killed.includes(proc.calls.find(c => c.argv.includes('refs/tags/pair-a'))!.id), 'the running child was killed');
+    assert.deepEqual(writes(n).map(a => a[1]), ['refs/tags/pair-a'], 'no second child');
+    assert.equal(rev(work, 'refs/tags/pair-b'), '');
+    git(work, 'update-ref', '-d', 'refs/tags/pair-a');
+  });
+
+  test('a write refused inside Vc.start before any process exists keeps its own outcome, not unknown', async () => {
+    await status(work);
+    const gitView = proc.gitView;
+    (proc as { gitView?: unknown }).gitView = undefined;
+    try {
+      S("(define (t-add) (vc-write-commit! (t-prepare 'test-add (list (t-target))) 'apply))");
+      const o = await task('t-add');
+      assert.equal(kind(o), 'failed', text(o));
+      assert.match(text(o), /cannot isolate/);
+    } finally { proc.gitView = gitView; }
+  });
+
+  test('a question that is not one plain bounded line refuses the plan', async () => {
+    await status(work);
+    for (const q of ['Drop it?\nReally', 'Drop ‮ti?', 'Drop ‎it?', 'Drop ؜it?', 'Drop \u0085it?', 'Drop⁦ it?', 'x'.repeat(513) + '?']) {
+      const r = await task('t-prepare', sym('test-bad-question'), S('(list (t-target))'), q);
+      assert.equal(kind(r), 'refused', JSON.stringify(q));
+    }
+    assert.equal(kind(await task('t-prepare', sym('test-bad-question'), S('(list (t-target))'), 'Drop it?')), false);
+  });
+
+  test('a plan declined at its question is not asked again; commit! reports why it ended', async () => {
+    await status(work);
+    const q = `Move ${HEAD.slice(0, 7)} to refs/tags/moved?`;
+    await command(`(let* ((p (t-prepare 'test-move (list (t-target)) 'moved)) (a (%vc-write-answer p ${JSON.stringify(q)})))
+                     (list a (%vc-write-question p) (%vc-write-answer p ${JSON.stringify(q)}) (vc-write-commit! p 'apply)))`);
+    await question(q); await keys('n');
+    const [a, again, second, r] = ed.L.arr(await result()) as unknown[];
+    assert.equal(a, false);
+    assert.equal(again, false, 'no question for an ended plan');
+    assert.equal(second, false, 'not asked again');
+    assert.equal(E.prompt ?? null, null);
+    assert.equal(kind(r), 'declined');
+    /* The window changed while the question waited: the refusal is kept with its reason. */
+    const view = E.current;
+    await command(`(t-ask 'test-move ${JSON.stringify(q)})`);
+    await question(q);
+    Ed.setWindowBuffer(Ed.getBufferCreate('*elsewhere*')); Ed.setWindowBuffer(view);
+    await keys('y');
+    const why = await result();
+    assert.equal(kind(why), 'refused', text(why));
+    assert.doesNotMatch(text(why), /The plan ended/);
+    assert.equal(rev(work, 'refs/tags/moved'), '');
+  });
+
+  test('a queued y is no answer at this layer', async () => {
+    await status(work);
+    S(`(define-command (t-queued) (interactive)
+         (unread-editor-key! "y" #f)
+         (set! t-result (list (t-run 'test-move 'queued))))
+       (set-command-cooperative! 't-queued) (global-set-key "<f15>" 't-queued) (set! t-result #f)`);
+    await ed.keys('<f15>');
+    const r = await result();
+    assert.equal(kind(r), 'refused', text(r));
+    assert.match(text(r), /fresh input/);
+    assert.equal(E.prompt ?? null, null);
+    assert.equal(rev(work, 'refs/tags/queued'), '');
+  });
+
+  test('one write at a time in a repository, shared with the native background commands', async () => {
+    const bare = path.join(root, 'origin.git');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    git(work, 'remote', 'add', 'origin', bare); git(work, 'push', '-q', 'origin', 'main');
+    await status(work);
+    hold = { arg: 'fetch', exits: [] };
+    try {
+      await keys('f a');
+      await until(() => hold!.exits.length > 0, 'the native fetch');
+      const r = await task('t-run', sym('test-tag'), sym('during-fetch'));
+      assert.equal(kind(r), 'refused', text(r));
+      assert.match(text(r), /still runs/);
+      assert.equal(rev(work, 'refs/tags/during-fetch'), '');
+      for (const f of hold.exits) f();
+    } finally { hold = null; }
+    await until(() => !proc.running().length, 'the fetch');
+    git(work, 'remote', 'remove', 'origin');
+  });
+
+  test('a repository replaced under a plan gives stale and writes nothing', async () => {
+    const third = repo('third');
+    await status(third);
+    const waiting = park(), run = task('t-hold', sym('test-tag'));
+    await waiting;
+    fs.rmSync(path.join(third, '.git'), { recursive: true });
+    git(third, 'init', '-q', '-b', 'main'); git(third, 'add', '.'); git(third, 'commit', '-q', '-m', 'again');
+    resume.resolve(true);
+    const r = await run;
+    assert.equal(kind(r), 'stale', text(r));
+    assert.equal(rev(third, 'refs/tags/held'), '');
   });
 }
