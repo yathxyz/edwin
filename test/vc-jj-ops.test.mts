@@ -1,4 +1,5 @@
-// jj's everyday operations from its log and change view (src/vc-jj.ts: o new, c describe, e edit, x abandon, s squash)
+// jj's everyday operations from its log and change view (src/vc-jj.ts, and scm/worktree-jj.scm for o new, c describe,
+// e edit and s squash over src/vc-write.ts: o new, c describe, e edit, x abandon, s squash)
 // in the headless runtime, with real jj from PATH (the check brings nixpkgs' jujutsu) through Ed.proc over
 // fake-proc.mts's host.proc, in a throwaway workspace under a throwaway HOME. Each operation's argv is checked after
 // the runner's switches, and its result read back with jj's own template.
@@ -33,14 +34,16 @@ after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
 /* Exits of a child whose argv holds HOLD are held while HOLD is set, so a run can be caught between children; a
-   child whose argv holds TIMEOUT is said to have timed out. */
-let hold: { arg: string; exits: (() => void)[] } | null = null, timeout: string | null = null;
+   child whose argv holds TIMEOUT is said to have timed out, one whose argv holds FAIL to have exited 1; ON_SPAWN sees
+   each argv as the host spawns it. */
+let hold: { arg: string; exits: (() => void)[] } | null = null, timeout: string | null = null, fail: string | null = null, onSpawn: ((argv: string[]) => void) | null = null;
 {
   const spawn = proc.spawn.bind(proc);
-  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+  proc.spawn = (argv, opts, on) => (onSpawn?.(argv), spawn(argv, opts, (kind, data) => {
     if (kind === 'exit' && timeout && argv.includes(timeout)) data = { ...data as ProcExit, code: null, timedOut: true };
+    if (kind === 'exit' && fail && argv.includes(fail)) data = { ...data as ProcExit, code: 1 };
     if (kind === 'exit' && hold && argv.includes(hold.arg)) hold.exits.push(() => on(kind, data)); else on(kind, data);
-  });
+  }));
 }
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
@@ -384,7 +387,7 @@ test('a divergent change is acted on by its commit id', async () => {
   assert.equal(of(ws, `change_id(${V})`, 'description.first_line()'), 'one side', 'one commit left');
 });
 
-/* jj new, edit and redo are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
+/* jj new, edit, redo, describe and squash are Scheme over the host write interface (scm/worktree-jj.scm, src/vc-write.ts). The kind
    of each outcome they get is recorded here, by wrapping the helper that says it. */
 ed.eval(`(define jj-test--kind #f)
   (define jj-test--said jj--said)
@@ -473,6 +476,220 @@ test('a redefined jj-new passing a change handle from a closed view, another wor
   assert.equal(changeOf(ws, '@-'), B);
 });
 
+/* jj describe, squash and split (row 4): the message is the host's buffer's, opened from a plan only. */
+const outcomeKind = (o: unknown) => { const k = L('vc-outcome-kind', o); return k === false ? false : (k as { name: string }).name; };
+/* PLAN prepared by Scheme in the selected view, as a command's task: jj-describe on the change at point, OPTIONS given. */
+ed.eval(`(define (jj-test--describe-plan options)
+  (vc-write-prepare (current-buffer) 'jj-describe (list (vc-write-target (current-buffer) 'change)) options))
+  (define (jj-test--describe-run) (vc-write-run (current-buffer) 'jj-describe (list (vc-write-target (current-buffer) 'change)) '()))`);
+const task = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(ed.L.intern(name), args);
+
+test('the message buffer opens from a plan only: Scheme gives it no text, a plan alone opens nothing, and a buffer Scheme made finishes nothing', async () => {
+  await openLog();
+  onChange(B);
+  const log = E.current, n = proc.calls.length, before = descriptionOf(ws, `change_id(${B})`);
+  /* text as an option is refused: the plan takes none */
+  assert.equal(outcomeKind(await task('jj-test--describe-plan', ed.L.list('-m injected'))), 'refused');
+  /* a plan prepared opens no buffer */
+  const plan = await task('jj-test--describe-plan', ed.L.list());
+  assert.equal(outcomeKind(plan), false, 'a plan');
+  assert.equal(E.current, log);
+  assert.equal(Ed.getBuffer('*jj-describe: ws*'), null);
+  /* a buffer Scheme made in vc-message-mode under the host's name: C-c C-c there finishes nothing */
+  ed.eval('(begin (switch-to-buffer "*jj-describe: ws*") (vc-message-mode) (insert "forged\n"))');
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'No commit waits for a message in this buffer');
+  /* and while it lives, a plan's buffer of that name does not open: refused */
+  L('switch-to-buffer', log); await Ed.whenIdle();
+  onChange(B);
+  assert.equal(outcomeKind(await task('jj-test--describe-run')), 'refused');
+  assert.equal(lastMessage(), 'No commit waits for a message in this buffer');
+  const forged = Ed.getBuffer('*jj-describe: ws*');
+  Ed.closeServerBuffer(forged); await Ed.whenIdle();
+  assert.equal(Ed.getBuffer('*jj-describe: ws*'), null);
+  /* the plan's commit! opens it, with the host's text, and returns pending at once */
+  L('switch-to-buffer', log); await Ed.whenIdle();
+  onChange(B);
+  const o = await task('jj-test--describe-run');
+  assert.equal(outcomeKind(o), 'pending');
+  assert.equal(E.current.name, '*jj-describe: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], before);
+  await keys('C-c C-k');
+  assert.deepEqual(ops(n, 'describe'), []);
+  assert.equal(descriptionOf(ws, `change_id(${B})`), before);
+});
+
+test('Scheme inserting text and calling vc-message-finish without a fresh key leaves the message pending', async () => {
+  await openLog();
+  onChange(B);
+  const n = proc.calls.length, before = descriptionOf(ws, `change_id(${B})`);
+  await keys('c');
+  const b = await messageBuffer('*jj-describe: ws*');
+  /* a key bound to Scheme that writes into the buffer and calls vc-message-finish: the key is fresh for that
+     command, not for the finish, which asks */
+  ed.eval(`(define-command (jj-test-finish) (interactive) (goto-char (point-min)) (insert "from Scheme\\n") (call-interactively 'vc-message-finish))
+    (set-command-cooperative! 'jj-test-finish)
+    (global-set-key "<f17>" 'jj-test-finish)`);
+  await ed.keys('<f17>');
+  await until(() => E.prompt === 'Finish message "from Scheme"? (y or n) ', 'the fresh question');
+  Ed.replayMacro(['y'], 1); // a macro's y is not an answer
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  await ed.keys('<f17>');
+  await until(() => E.prompt !== null, 'the question again');
+  await keys('n');
+  assert.equal(lastMessage(), 'Message kept open');
+  assert.ok(Ed.bufferLive(b) && b.mode === 'vc-message-mode', 'still open');
+  assert.match(b.text, /^from Scheme\n/);
+  assert.deepEqual(ops(n, 'describe'), []);
+  assert.equal(descriptionOf(ws, `change_id(${B})`), before);
+  L('switch-to-buffer', b); await Ed.whenIdle();
+  await keys('C-c C-k');
+});
+
+test('a divergent change is refused by c and s before any buffer opens', async () => {
+  jj(ws, 'new', '-m', 'split view', `change_id(${B})`);
+  const V = changeOf(ws, '@');
+  jj(ws, 'new');
+  const op = jj(ws, 'op', 'log', '--no-graph', '--limit', '1', '-T', 'id').trim();
+  jj(ws, 'describe', '-r', `change_id(${V})`, '-m', 'this side');
+  jj(ws, '--at-op', op, 'describe', '-r', `change_id(${V})`, '-m', 'that side');
+  jj(ws, 'status');
+  assert.equal(of(ws, `change_id(${V})`, 'commit_id').split('\n').length, 2, 'divergent');
+  await openLog();
+  const i = lines().findIndex(l => l.includes('that side'));
+  E.current.pt = Ed.lineStartB(E.current, i + 1);
+  const n = proc.calls.length;
+  for (const [k, doing] of [['c', 'describe'], ['s', 'squash']]) {
+    await keys(k);
+    assert.match(lastMessage(), new RegExp(`^[k-z]+ that side is divergent: Edwin does not ${doing} one side of it; use a terminal$`));
+    assert.equal(lastKind(), 'refused');
+    assert.equal(E.current.mode, 'jj-log-mode', 'no message buffer');
+  }
+  assert.deepEqual([...ops(n, 'describe'), ...ops(n, 'squash')], []);
+  jj(ws, 'abandon', `change_id(${V})`);
+});
+
+test('a describe jj fails keeps its text for the next try, and the views are read again; the next one done lets it go', async () => {
+  await openLog();
+  onChange(C);
+  const before = descriptionOf(ws, `change_id(${C})`);
+  await keys('c');
+  await messageBuffer('*jj-describe: ws*');
+  fail = 'describe';
+  try { await finish('kept for the next try\n'); } finally { fail = null; }
+  assert.match(lastMessage(), /^process-error: jj describe failed \(exit 1\)/);
+  onChange(C);
+  await keys('c');
+  await messageBuffer('*jj-describe: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'kept for the next try\n');
+  await finish(before);
+  assert.equal(descriptionOf(ws, `change_id(${C})`), before);
+  /* taken: the next c starts from the description */
+  onChange(C);
+  await keys('c');
+  await messageBuffer('*jj-describe: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], before);
+  await keys('C-c C-k');
+});
+
+test('a describe message partly hidden by narrowing or a closed fold is not finished', async () => {
+  await openLog();
+  onChange(C);
+  const n = proc.calls.length, before = descriptionOf(ws, `change_id(${C})`);
+  await keys('c');
+  const b = await messageBuffer('*jj-describe: ws*');
+  b.text = 'hidden\nshown\n';
+  ed.eval('(save-excursion (goto-char (point-min)) (forward-line 1) (narrow-to-region (point) (point-max)))');
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer is narrowed: widen it (C-x n w) to see the whole message, then finish');
+  assert.equal(E.current, b);
+  ed.eval('(widen)');
+  b.text = 'shown\nhidden\n';
+  Ed.setBufferFolds(b, [{ s: b.text.indexOf('\n'), e: b.text.lastIndexOf('\n') }]);
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer has closed folds: open them (z R) to see the whole message, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'describe'), []);
+  assert.equal(descriptionOf(ws, `change_id(${C})`), before);
+  Ed.setBufferFolds(b, []);
+  await keys('C-c C-k');
+});
+
+test('C-g while c checks its plan before the message: the plan is cancelled and no message buffer opens', async () => {
+  await openLog();
+  onChange(B);
+  const log = E.current, n = proc.calls.length;
+  /* the check before the buffer: jj op log with a snapshot; its exit held */
+  onSpawn = argv => { if (argv.includes('op') && argv.includes('--limit') && !argv.includes('--ignore-working-copy')) { onSpawn = null; hold = { arg: '--limit', exits: [] }; } };
+  try {
+    Ed.feedKey('c', true, undefined, true);
+    while (!hold?.exits.length) await new Promise(r => setTimeout(r, 10));
+    Ed.feedKey('C-g', true);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+  } finally { hold = null; onSpawn = null; }
+  await new Promise(r => setTimeout(r, 300));
+  await Ed.whenIdle();
+  assert.equal(Ed.getBuffer('*jj-describe: ws*'), null, 'no message buffer');
+  assert.equal(E.current, log);
+  assert.deepEqual(ops(n, 'describe'), []);
+});
+
+test('a message whose window went cannot be finished there, and its text is kept for the next try', async () => {
+  await openLog();
+  onChange(C);
+  await keys('c');
+  const b = await messageBuffer('*jj-describe: ws*');
+  b.text = 'written in a window that went\n';
+  /* another window, selected, shows the buffer: not the one the host opened it in */
+  const opened = E.sel;
+  await keys('C-x 2'); await keys('C-x o');
+  assert.notEqual(E.sel, opened);
+  assert.equal(E.current, b);
+  const n = proc.calls.length;
+  await keys('C-c C-c');
+  assert.match(lastMessage(), /^The message view changed; nothing done/);
+  assert.deepEqual(ops(n, 'describe'), []);
+  await keys('C-c C-k');
+  ed.eval('(delete-other-windows)');
+  await openLog();
+  onChange(C);
+  await keys('c');
+  await messageBuffer('*jj-describe: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'written in a window that went\n');
+  await keys('C-c C-k');
+});
+
+test('a squash message jj could not take as one argument is refused at finish and kept for the next s', async () => {
+  jj(ws, 'new', '-m', 'to squash', `change_id(${C})`);
+  write(path.join(ws, 'k.txt'), 'k\n');
+  jj(ws, 'status');
+  const K = changeOf(ws, '@');
+  jj(ws, 'new');
+  await openLog();
+  onChange(K);
+  const n = proc.calls.length;
+  await keys('s');
+  const b = await messageBuffer('*jj-squash: ws*');
+  b.text = 'with a \0 in it\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'jj squash takes no NUL character in the description: remove it, then finish');
+  assert.equal(E.current, b);
+  b.text = 'x'.repeat(128 * 1024) + '\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The description is too long for jj squash (at most 128 KiB): shorten it, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'squash'), []);
+  await keys('C-c C-k');
+  onChange(K);
+  await keys('s');
+  await messageBuffer('*jj-squash: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'x'.repeat(128 * 1024) + '\n', 'the last refused text');
+  await keys('C-c C-k');
+  jj(ws, 'abandon', `change_id(${K})`);
+});
+
 /* Stopping o while jj new runs: the write is local and already started, so it runs to its end, the checkout
    update included, and says so; the workspace is not left stale. The child jj new's exit is held so the stop
    comes between the two children. */
@@ -518,7 +735,24 @@ for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj 
   L('kill-buffer', changeView);
 });
 
-test('a checkout update that times out after jj new is said as such, not as a write that may have happened', async () => {
+/* The view killed once jj new passed its last check, while the host spawns it: the write is under way, so it runs
+   on to its checkout update. */
+test('a view killed between jj new\'s last check and its spawn: the checkout is still updated', async () => {
+  await openLog();
+  onChange(B);
+  const log = E.current, n = proc.calls.length;
+  ed.eval('(set! jj-test--kind #f)');
+  onSpawn = argv => { if (sub(argv)[0] === 'new') { onSpawn = null; L('kill-buffer', log); } };
+  try { await keys('o'); } finally { onSpawn = null; }
+  await until(() => lastKind() !== false, 'the outcome');
+  assert.equal(lastKind(), 'done', lastMessage());
+  assert.equal(Ed.bufferLive(log), false);
+  assert.equal(ops(n, 'new').length, 1);
+  assert.deepEqual(ops(n, 'workspace'), [['workspace', 'update-stale', '--at-operation=@']]);
+  jj(ws, 'status'); // throws when the working copy is stale
+});
+
+test('a checkout update that times out after jj new is said as such, not as a write that may have happened; the views are read again', async () => {
   await openLog();
   onChange(B);
   timeout = 'update-stale';
@@ -526,6 +760,27 @@ test('a checkout update that times out after jj new is said as such, not as a wr
   assert.equal(lastKind(), 'unknown');
   assert.equal(lastMessage(), 'process-error: jj new completed, but the checkout update did not finish (it took too long); inspect jj status');
   assert.equal(changeOf(ws, '@-'), B);
+  assert.equal(viewOp(E.current), headOp(), 'the log shows the operation jj new made');
+});
+
+test('C-g while jj new runs and its checkout update times out: the host says so and reads the views again', async () => {
+  await openLog();
+  onChange(B);
+  ed.eval('(set! jj-test--kind #f)');
+  const log = E.current, said = Ed.getBuffer('*Messages*').text.length;
+  hold = { arg: 'new', exits: [] };
+  timeout = 'update-stale';
+  try {
+    Ed.feedKey('o', true, undefined, true);
+    while (!hold.exits.length) await new Promise(r => setTimeout(r, 10));
+    Ed.feedKey('C-g', true);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+    hold = null;
+    await until(() => /^process-error: jj new completed, but the checkout update did not finish \(it took too long\); inspect jj status$/m.test(Ed.getBuffer('*Messages*').text.slice(said)), 'the outcome');
+  } finally { hold = null; timeout = null; }
+  assert.equal(lastKind(), false, 'no Scheme took it');
+  assert.equal(viewOp(log), headOp(), 'the log was read again');
 });
 
 test('under the image\'s replay none of them starts anything', async () => {

@@ -10,9 +10,10 @@
 
    The everyday operations (docs/steps.md, "jj new, describe, edit, abandon and squash") act on the change at point
    in the log, or the one the change view shows, by the issued commit and operation: o new, c describe, e edit, x abandon (after
-   asking), s squash into the parent. o, e and C-r (redo) are Scheme commands (scm/worktree-jj.scm) over the write
-   interface (src/vc-write.ts); this file registers their operation kinds. A description is written in vc-message-mode and given on standard input, or
-   as one --message= argument; jj itself never opens an editor (JJ_EDITOR is false).
+   asking), s squash into the parent. o, c, e, s, S and C-r (redo) are Scheme commands (scm/worktree-jj.scm) over the
+   write interface (src/vc-write.ts); this file registers their operation kinds. A description is written in the
+   host's vc-message-mode buffer and given on standard input, or as one --message= argument; jj itself never opens
+   an editor (JJ_EDITOR is false).
 
    The rewrites (docs/steps.md, "jj rebase, split by file, undo and redo"): r marks the change at point as the
    source and r on another rebases it and its descendants onto that one; S in the change view splits the files at
@@ -557,8 +558,8 @@ function workspace(): VcRepo {
 /* ---------- operations on a change ---------- */
 /* What the operations read of a change: its ids, its shortest id, its whole description, whether it is immutable,
    and its parents' descriptions and whether each is immutable. */
-const INFO_TEMPLATE = record(['change_id', 'commit_id', 'stringify(change_id.shortest(8))', 'description', 'immutable', 'parents.map(|c| c.description())', 'parents.map(|c| stringify(c.immutable()))']);
-interface JjInfo { change: string; commit: string; short: string; description: string; immutable: boolean; parents: string[]; parentsImmutable: boolean[] }
+const INFO_TEMPLATE = record(['change_id', 'commit_id', 'stringify(change_id.shortest(8))', 'description', 'immutable', 'parents.map(|c| c.description())', 'parents.map(|c| stringify(c.immutable()))', 'divergent']);
+interface JjInfo { change: string; commit: string; short: string; description: string; immutable: boolean; parents: string[]; parentsImmutable: boolean[]; divergent: boolean }
 /* An operation's run: its output is only said, never read. */
 const OP = { timeout: 120000, maxBytes: 1024 * 1024, lossy: true };
 
@@ -567,11 +568,11 @@ async function readInfo(r: VcRepo, rev: string, op: string): Promise<JjInfo> {
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   const ls = x.out.split('\n').filter(l => l);
   if (ls.length !== 1) signal('user-error', ls.length ? 'That change is divergent: it names more than one commit' : 'No such change');
-  const f = fieldsOf(ls[0], 'ssssbll');
+  const f = fieldsOf(ls[0], 'ssssbllb');
   if (!f || !CHANGE.test(f[0] as string) || !COMMIT.test(f[1] as string) || !/^[k-z]{1,64}$/.test(f[2] as string)) return unreadable('jj log');
-  const [change, commit, short, description, immutable, parents, flags] = f as [string, string, string, string, boolean, string[], string[]];
+  const [change, commit, short, description, immutable, parents, flags, divergent] = f as [string, string, string, string, boolean, string[], string[], boolean];
   if (flags.length !== parents.length || !flags.every(x => x === 'true' || x === 'false')) return unreadable('jj log');
-  return { change, commit, short, description, immutable, parents, parentsImmutable: flags.map(x => x === 'true') };
+  return { change, commit, short, description, immutable, parents, parentsImmutable: flags.map(x => x === 'true'), divergent };
 }
 const subjectOf = (description: string) => shown(description.split('\n')[0]) || '(no description set)';
 const named = (i: JjInfo) => `${i.short} ${subjectOf(i.description)}`;
@@ -582,7 +583,7 @@ function mutable(i: JjInfo, doing: string) {
 /* The change an operation acts on, and its workspace: in the log, the change on the line at point; in the change
    view, the change it shows. Always a revset Edwin built (revOf), checked again here. */
 interface ViewPin { r: VcRepo; op: string; check(): void }
-interface ChangeTarget extends ViewPin { rev: string; info(): Promise<JjInfo>; resume(): void }
+interface ChangeTarget extends ViewPin { rev: string; info(): Promise<JjInfo> }
 async function verify(pin: ViewPin, saveSnapshot = false) {
   pin.check(); await requireOp(pin.r, pin.op, saveSnapshot); pin.check();
 }
@@ -595,7 +596,7 @@ async function confirmAt(pin: ViewPin, q: string): Promise<boolean> {
 function viewPin() {
   refused();
   const b = cur(), owner = frame(), w = owner.sel, tab = owner.tab, pt = b.pt, version = b.ver, mode = b.mode;
-  let binding = w?.displayBinding;
+  const binding = w?.displayBinding;
   if (mode !== 'jj-log-mode' && mode !== CHANGE_VIEW.mode) return signal('user-error', 'Not a jj log or change buffer') as never;
   Ed.worktreeDisplay.require(b);
   const log = mode === 'jj-log-mode' ? checkedLog(b) : undefined;
@@ -609,7 +610,7 @@ function viewPin() {
     Ed.worktreeDisplay.require(b); Ed.checkWorktreeRepo(r);
   };
   check();
-  return { r, op: model.op, model, check, resume() { binding = w?.displayBinding; check(); } };
+  return { r, op: model.op, model, check };
 }
 function target(): ChangeTarget {
   const pin = viewPin(), b = cur(), m = pin.model;
@@ -627,7 +628,7 @@ function target(): ChangeTarget {
 }
 
 /* B as the write interface sees it (src/vc-write.ts): the change on point's line in the log, or the change the
-   change view shows, valid while B shows the model it showed when this was taken. */
+   change view shows, and the change view's files, valid while B shows the model it showed when this was taken. */
 /* The workspace each view a plan was made in showed, so that the views can be read again after its write even
    when that view was killed meanwhile. */
 const planned = new WeakMap<EdBuffer, VcRepo>();
@@ -641,6 +642,12 @@ const planned = new WeakMap<EdBuffer, VcRepo>();
     listing: () => Ed.bufferLive(b) && b.ver === version && b.mode === kind.mode && VcView.model(b, kind) === m &&
       (logs.get(b)?.repo ?? Ed.vcViewRepo?.(b)) === pin.r,
     rows(k, selection) {
+      /* the files of the change view's line at point, or of its Visual selection (which it then leaves) */
+      if (k === 'file') {
+        if (kind !== CHANGE_VIEW) return [];
+        const rows = selection ? EvilCore.stateOf(b) === 'visual' ? VcView.selected(b, CHANGE_VIEW) : [] : [VcView.at(b, CHANGE_VIEW)];
+        return [...new Set(rows.map(x => x?.visit?.path).filter((p): p is string => !!p))].map(p => ({ value: p, label: Vc.pathLabel(p) }));
+      }
       if (k !== 'change' || selection) return [];
       const line = 'lines' in m ? m.lines[Ed.lineNoB(b, b.pt) - 2] : m.show;
       if (!line || 'lines' in m && VcView.at(b, kind)?.show !== revOf(line.commit)) return [];
@@ -737,30 +744,6 @@ async function settle(r: VcRepo, x: EdProcResult, what: string) {
   Ed.message(said ? shown(said.trim()) : `jj ${what}: done`);
 }
 
-/* A message written in its buffer for an operation on a change jj refused: the next one of that kind on that
-   change starts from it, by workspace root, kind and change id. */
-const kept = new Map<string, string>();
-/* Write a message in `*jj-KIND: NAME*` from TEXT, the comment lines HEAD under it; then DONE with it. The command
-   ends once the buffer is open; DONE runs when the message comes, its failure reported as a command's would be,
-   and a refused message kept for the next. */
-function withMessage(pin: ChangeTarget, kind: string, change: string, text: string, head: string[], done: (msg: string) => Promise<void>): false {
-  const { r } = pin, owner = frame(), w = owner.sel!, tab = owner.tab;
-  pin.check();
-  const key = r.root + '\0' + kind + '\0' + change, last = kept.get(key);
-  const comments = head.map(l => 'JJ: ' + l).join('\n') + '\n';
-  const name = `*jj-${kind}: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`;
-  const pending = Vc.message({ name, text: (last ?? text) + '\n' + comments, comment: 'JJ:', beforeFinish: async () => {
-    if (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== message || w.displayBinding !== binding)
-      signal('user-error', 'The jj message view changed; nothing done');
-  } });
-  const message = w.buffer, binding = w.displayBinding;
-  kept.delete(key);
-  void pending.then(async msg => {
-    if (msg === null) return;
-    try { pin.resume(); await done(msg); } catch (e) { kept.set(key, msg); throw e; }
-  }).catch(Ed.reportError).finally(() => Ed.scheduleRender());
-  return false;
-}
 const asText = (d: string) => (d ? d.replace(/\n*$/, '\n') : '\n');
 
 async function jjAbandon(): Promise<false> {
@@ -772,32 +755,6 @@ async function jjAbandon(): Promise<false> {
   await operate(pin, ['abandon', '-r', pin.rev], 'abandon');
   return false;
 }
-async function jjDescribe(): Promise<false> {
-  const pin = target(), i = await pin.info(), { r, rev } = pin;
-  mutable(i, 'describe');
-  return withMessage(pin, 'describe', i.change, asText(i.description), [
-    `Describing ${i.short} in ${shown(r.root)}.`,
-    'C-c C-c describes, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(pin, ['describe', '-r', rev, '--stdin'], 'describe', msg));
-}
-/* Squash the change into its parent, refused before anything is written when the parent is immutable. When
-   both have a description (jj's rule: not the empty string, so one of only whitespace counts) jj would ask for
-   the one the result gets in an editor: it is written in a buffer instead, from the parent's and then the
-   change's, and given as one --message= argument (never a separate one, which jj could take as a switch). */
-async function jjSquash(): Promise<false> {
-  const pin = target(), i = await pin.info(), { r, rev } = pin;
-  mutable(i, 'squash');
-  if (i.parents.length !== 1) signal('user-error', `${named(i)} is a merge: squash it from a terminal, naming the parent with --into`);
-  if (i.parentsImmutable[0]) signal('user-error', `The parent of ${named(i)} is immutable: jj does not squash into it`);
-  await Vc.offerSave(r, 'jj squash');
-  const into = i.parents[0];
-  if (into === '' || i.description === '') { await operate(pin, ['squash', '-r', rev], 'squash'); return false; }
-  return withMessage(pin, 'squash', i.change, asText(into) + '\n' + asText(i.description), [
-    `Squashing ${i.short} into its parent in ${shown(r.root)}: the description of what it makes, the parent's above and ${i.short}'s below.`,
-    'C-c C-c squashes, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(pin, ['squash', '-r', rev, '--message=' + msg], 'squash'));
-}
-
 /* ---------- rewriting: rebase, split, undo and redo ---------- */
 /* The change r marked as a rebase's source, by workspace root: its revset and how it is named. */
 const sources = new Map<string, { rev: string; op: string; name: string }>();
@@ -854,36 +811,6 @@ async function filesOf(r: VcRepo, rev: string, op: string): Promise<{ path: stri
   try { a = JSON.parse(ls[0]); } catch (e) { return unreadable('jj log'); }
   if (!Array.isArray(a) || !a.every(f => Array.isArray(f) && f.length === 2 && f.every(x => typeof x === 'string'))) return unreadable('jj log');
   return (a as [string, string][]).map(([path, source]) => ({ path, source }));
-}
-
-/* S in the change view: split the files at point (in Visual state, those of the selected lines) off the change it
-   shows, into a change of their own before what is left: jj split -r REV --message=TEXT -- FILESETS, the files
-   checked against what the change changes now, its description written first in a buffer. A rename takes the name
-   it came from with it. */
-async function jjSplit(): Promise<false> {
-  refused();
-  const b = cur();
-  if (b.mode !== CHANGE_VIEW.mode) signal('user-error', 'S splits from the change view: RET on a change, then S on its files');
-  const picked = [...new Set(VcView.selected(b, CHANGE_VIEW).map(x => x.visit && x.visit.path).filter((p): p is string => !!p))];
-  const pin = target(), { r, rev } = pin;
-  if (!picked.length) signal('user-error', 'No file at point');
-  const i = await pin.info();
-  mutable(i, 'split');
-  await Vc.offerSave(r, 'jj split');
-  await verify(pin, true);
-  const files = await filesOf(r, rev, pin.op), sets: string[] = [];
-  for (const p of picked) {
-    const f = files.find(x => x.path === p);
-    if (!f) signal('user-error', `${Vc.pathLabel(p)} is not changed in ${named(i)} now: g r, then pick again`);
-    sets.push(fileset(f!.path));
-    if (f!.source !== f!.path) sets.push(fileset(f!.source));
-  }
-  if (picked.length === files.length) signal('user-error', `Every file of ${named(i)} is picked: nothing would be left`);
-  const list = picked.map(Vc.pathLabel).join(', ');
-  return withMessage(pin, 'split', i.change, asText(i.description), [
-    `Splitting ${list} off ${i.short} in ${shown(r.root)}: the description of the change that takes them; the rest keeps ${i.short}'s.`,
-    'C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(pin, ['split', '-r', rev, '--message=' + msg, '--', ...sets], 'split'));
 }
 
 /* One operation's id and description, read by the jj op command ARGS (op log, op show) with the template. */
@@ -945,29 +872,34 @@ async function jjUndo(): Promise<false> {
   return false;
 }
 
-/* ---------- jj new, edit and redo: operation kinds of the write interface ----------
+/* ---------- jj new, edit, redo, describe, squash and split: operation kinds of the write interface ----------
    The commands are Scheme (scm/worktree-jj.scm), through vc-write-prepare and vc-write-commit! (src/vc-write.ts).
    Each kind is plain: it runs on the change a jj view issued (none for redo), pinned with --at-operation to the
    operation that view's listing was read at; its witness is that operation, read with a snapshot of the working
-   copy right before the child, so a file written or a jj operation made since refuses it as stale. new and edit
-   first offer to save the workspace's changed buffers, as they were at prepare. Then jj's stale-workspace
+   copy right before the child, so a file written or a jj operation made since refuses it as stale. Some first
+   offer to save the workspace's changed buffers, as they were at prepare; describe, squash (when both changes have
+   a description) and split first take a message the user writes in the host's buffer. Then jj's stale-workspace
    recovery brings the checkout up to the new operation. */
 /* A child that ended without finishing: the write interface makes it unknown. */
 const cut = (x: EdProcResult) => !!(x.timedOut || x.signal || x.truncated || x.stdoutComplete === false);
-function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
+/* What a kind's PLAN reads for its write: the argv, given the message when it takes one (on stdin with STDIN). */
+interface JjPlan { args(message?: string): string[]; stdin?: boolean; message?: VcWriteMessage }
+function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean,
+  plan: (r: VcRepo, op: string, operands: VcWriteOperand[]) => Promise<JjPlan>, rest?: VcWriteKind): VcWriteOp {
   return {
-    backend: 'jj', operands: verb === 'redo' ? [] : ['change'],
-    async prepare(r, [change], _options, view) {
+    backend: 'jj', operands, rest,
+    async prepare(r, given, options, view) {
       const op = view.op;
       if (!op || !/^[0-9a-f]{128}$/.test(op)) return signal('user-error', 'Not a jj log or change buffer') as never;
-      const args = change ? [verb, '-r', change.value] : [verb];
+      if (options.length) signal('user-error', `jj ${verb} takes no options`);
+      const p = await plan(r, op, given);
       let wrote = false;
       return {
-        class: 'plain', name: `jj ${verb}`, save: verb === 'redo' ? undefined : `jj ${verb}`, refresh: () => rereadRoot(r.root),
+        class: 'plain', name: `jj ${verb}`, save: save ? `jj ${verb}` : undefined, refresh: () => rereadRoot(r.root), message: p.message,
         /* After the write itself, its operation is the approved state: the checkout update runs on it. */
         witness: async () => { if (!wrote) await requireOp(r, op, true); return true; },
-        async run(child) {
-          const x = await child(pinnedArgs(op, args), OP);
+        async run(child, message) {
+          const x = await child(pinnedArgs(op, p.args(message)), p.stdin ? { ...OP, input: message } : OP);
           if (cut(x)) return x;
           if (x.code !== 0 || x.error) return { kind: 'failed', text: `jj ${verb} failed (${x.error || `exit ${x.code}`})${jjError(x)} (see *vc-process*)` };
           wrote = true;
@@ -986,9 +918,85 @@ function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
     },
   };
 }
-Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo') });
+const plainKind = (verb: 'new' | 'edit' | 'redo') => writeKind(verb, verb === 'redo' ? [] : ['change'], verb !== 'redo',
+  async (_r, _op, [change]) => ({ args: () => change ? [verb, '-r', change.value] : [verb] }));
+
+/* The change CHANGE as it was at the pinned operation OP, refused when jj would not let DOING rewrite it or it is
+   divergent (the commit id would pick one side of it). */
+async function rewritable(r: VcRepo, op: string, change: VcWriteOperand, doing: string): Promise<JjInfo> {
+  const i = await readInfo(r, change.value, op);
+  if (revOf(i.commit) !== change.value) return unreadable('jj log');
+  mutable(i, doing);
+  if (i.divergent) signal('user-error', `${named(i)} is divergent: Edwin does not ${doing} one side of it; use a terminal`);
+  return i;
+}
+/* A message written in the host's `*jj-KIND: NAME*`, from TEXT, the comment lines HEAD under it. A message jj did
+   not take is kept, by workspace root, kind and change id: the next plan of that kind on that change starts from
+   it, until its buffer opens. The last KEPT are kept, the oldest let go. ARG: it is given as one argument, so it
+   has no NUL and fits the system's limit on one (128 KiB with the switch). */
+const kept = new Map<string, string>(), KEPT = 16, ARG = 128 * 1024 - 64;
+function jjMessage(r: VcRepo, kind: string, i: JjInfo, text: string, head: string[], arg = false): VcWriteMessage {
+  const key = r.root + '\0' + kind + '\0' + i.change;
+  return {
+    name: `*jj-${kind}: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`,
+    text: (kept.get(key) ?? text) + '\n' + head.map(l => 'JJ: ' + l).join('\n') + '\n', comment: 'JJ:',
+    keep: msg => {
+      kept.delete(key);
+      if (msg === null) return;
+      kept.set(key, msg);
+      if (kept.size > KEPT) kept.delete(kept.keys().next().value!);
+    },
+    check: arg ? msg => {
+      if (msg.includes('\0')) signal('user-error', `jj ${kind} takes no NUL character in the description: remove it, then finish`);
+      if (new TextEncoder().encode(msg).length > ARG) signal('user-error', `The description is too long for jj ${kind} (at most 128 KiB): shorten it, then finish`);
+    } : undefined,
+  };
+}
+/* c: the change's description, written in the buffer, given to jj describe --stdin. */
+const describeKind = writeKind('describe', ['change'], false, async (r, op, [change]) => {
+  const i = await rewritable(r, op, change, 'describe');
+  return { args: () => ['describe', '-r', change.value, '--stdin'], stdin: true, message: jjMessage(r, 'describe', i, asText(i.description), [
+    `Describing ${i.short} in ${shown(r.root)}.`,
+    'C-c C-c describes, C-c C-k aborts. Lines starting with JJ: are left out.',
+  ]) };
+});
+/* s: squash the change into its parent, refused when the parent is immutable. When both have a description (jj's
+   rule: not the empty string, so one of only whitespace counts) jj would ask for the one the result gets in an
+   editor: it is written in the buffer instead, from the parent's and then the change's, and given as one
+   --message= argument (never a separate one, which jj could take as a switch). */
+const squashKind = writeKind('squash', ['change'], true, async (r, op, [change]) => {
+  const i = await rewritable(r, op, change, 'squash'), rev = change.value;
+  if (i.parents.length !== 1) signal('user-error', `${named(i)} is a merge: squash it from a terminal, naming the parent with --into`);
+  if (i.parentsImmutable[0]) signal('user-error', `The parent of ${named(i)} is immutable: jj does not squash into it`);
+  const into = i.parents[0];
+  if (into === '' || i.description === '') return { args: () => ['squash', '-r', rev] };
+  return { args: msg => ['squash', '-r', rev, '--message=' + msg], message: jjMessage(r, 'squash', i, asText(into) + '\n' + asText(i.description), [
+    `Squashing ${i.short} into its parent in ${shown(r.root)}: the description of what it makes, the parent's above and ${i.short}'s below.`,
+    'C-c C-c squashes, C-c C-k aborts. Lines starting with JJ: are left out.',
+  ], true) };
+});
+/* S: split files the change view issued off the change it shows, into a change of their own before what is left:
+   jj split -r REV --message=TEXT -- FILESETS, the files checked against what the change changed at the pinned
+   operation, its description written first in the buffer. A rename takes the name it came from with it. */
+const splitKind = writeKind('split', ['change'], true, async (r, op, [change, ...picked]) => {
+  const i = await rewritable(r, op, change, 'split');
+  const files = await filesOf(r, change.value, op), paths = [...new Set(picked.map(f => f.value))], sets: string[] = [];
+  for (const p of paths) {
+    const f = files.find(x => x.path === p);
+    if (!f) return signal('user-error', `${Vc.pathLabel(p)} is not changed in ${named(i)} now: g r, then pick again`) as never;
+    sets.push(fileset(f.path));
+    if (f.source !== f.path) sets.push(fileset(f.source));
+  }
+  if (paths.length === files.length) signal('user-error', `Every file of ${named(i)} is picked: nothing would be left`);
+  return { args: msg => ['split', '-r', change.value, '--message=' + msg, '--', ...sets], message: jjMessage(r, 'split', i, asText(i.description), [
+    `Splitting ${paths.map(Vc.pathLabel).join(', ')} off ${i.short} in ${shown(r.root)}: the description of the change that takes them; the rest keeps ${i.short}'s.`,
+    'C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.',
+  ], true) };
+}, 'file');
+Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo'),
+  'jj-describe': describeKind, 'jj-squash': squashKind, 'jj-split': splitKind });
 Ed.blockingEditorPrimitive('%jj-refresh-views', 'VIEW',
-  'Read again every jj log and change view of the workspace VIEW showed when a write was planned in it, even if VIEW was killed since; #f when no write was planned in VIEW.',
+  'Read again every jj log and change view of the workspace VIEW showed when the write interface last read it (a target taken or a write planned in it), even if VIEW was killed since; #f when the write interface never read VIEW.',
   async ([b]) => {
     const was = b instanceof Ed.Buffer ? planned.get(b) : undefined;
     if (!was) return false;
@@ -1267,14 +1275,11 @@ CMD('jj-bookmark-track', '', '', 'Track a remote bookmark (b t), the one on the 
 CMD('jj-bookmark-untrack', '', '', 'Stop tracking a remote bookmark (b u).', () => bookmarkTrack(false));
 
 CMD('jj-rebase', '', '', 'Rebase in jj\'s log (r): on a change, mark it as the source; on another, after asking, rebase the source and its descendants onto it (jj rebase -s -o); on the source again, unmark it.', () => jjRebase());
-CMD('jj-split', '', '', 'Split the file at point, or the files selected, off the change the change view shows (S): jj split by file, the new change\'s description written in a buffer first.', () => jjSplit());
 CMD('jj-undo', '', '', 'Undo jj\'s last operation, after saying which (u): jj undo.', () => jjUndo());
 
-CMD('jj-describe', '', '', 'Describe the change at point (c): its description, written in a buffer (C-c C-c describes, C-c C-k aborts), given to jj describe --stdin.', () => jjDescribe());
 CMD('jj-abandon', '', '', 'Abandon the change at point, after asking (x): jj abandon.', () => jjAbandon());
-CMD('jj-squash', '', '', 'Squash the change at point into its parent (s): jj squash; when both have a description, the one the result gets is written in a buffer.', () => jjSquash());
 
-for (const n of ['jj-describe', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo',
+for (const n of ['jj-abandon', 'jj-rebase', 'jj-undo',
   'jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted', 'jj-bookmark-create', 'jj-bookmark-set',
   'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';

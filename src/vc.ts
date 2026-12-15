@@ -98,11 +98,18 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   return promise;
 }
 
+/* The message given is the whole buffer: refused while narrowing or a closed fold hides some of it. */
+function wholeShown(b: EdBuffer) {
+  if (b.restriction) signal('user-error', 'The message buffer is narrowed: widen it (C-x n w) to see the whole message, then finish');
+  if (b.folds?.length) signal('user-error', 'The message buffer has closed folds: open them (z R) to see the whole message, then finish');
+}
 CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', async () => {
-  const key = Ed.takeFreshKey(), b = cur(), p = pendingOf(b), text = b.text, ver = b.ver, msg = cleanMessage(text, p.comment);
+  const key = Ed.takeFreshKey(), b = cur(), p = pendingOf(b);
+  wholeShown(b);
+  const text = b.text, ver = b.ver, msg = cleanMessage(text, p.comment);
   if (!msg) signal('user-error', 'The message is empty: write one, or abort with C-c C-k');
   const atOrigin = origin(), check = () => {
-    atOrigin();
+    atOrigin(); wholeShown(b);
     if (b.vcMessage !== p || b.ver !== ver)
       signal('user-error', 'The commit message changed while asking; nothing committed');
   };
@@ -112,7 +119,7 @@ CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what
     return false;
   }
   check();
-  if (p.beforeFinish) { await p.beforeFinish(check); check(); }
+  if (p.beforeFinish) { await p.beforeFinish(check, p.raw ? text : msg); check(); }
   const owner = messageOwners.get(b)!;
   messageOwners.delete(b);
   settle(b, p.raw ? text : msg);
@@ -1105,30 +1112,49 @@ async function runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, se
   return run(r, ['cat-file', '--batch'], { ...opts, maxBytes: remaining, input: ids.join('\n') + '\n' }, proof);
 }
 
-// Reserve row/list punctuation as syntax, not filename bytes (arrows, fold marks, locations, lists).
-const pathLabel = (s: string) => s.replace(/[\\>,:\u0000-\u001f\u007f-\u009f\u2026\u2028-\u202e\u2066-\u2069\udc80-\udcff]/gu, ch => {
-  const n = ch.charCodeAt(0);
-  if (n >= 0xdc80) return '\\x' + (n - 0xdc00).toString(16);
-  return ch === '\\' || n < 32 ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
-});
+// Reserve row/list punctuation as syntax, not filename bytes (arrows, fold marks, locations, lists). Controls, format
+// characters (bidi marks and isolates, U+061C, zero-width), separators and lone surrogates are escaped too; a lone
+// low surrogate U+DC80-U+DCFF stands for a byte that is not UTF-8 and shows as \xNN. One escape or code point each.
+const RESERVED = /[\\>,:\u2026\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+function labelUnit(ch: string) {
+  const n = ch.codePointAt(0)!;
+  if (n >= 0xdc80 && n <= 0xdcff) return '\\x' + (n - 0xdc00).toString(16);
+  if (!RESERVED.test(ch)) return ch;
+  if (ch === '\\' || n < 32) return JSON.stringify(ch).slice(1, -1);
+  return n > 0xffff ? `\\u{${n.toString(16)}}` : '\\u' + n.toString(16).padStart(4, '0');
+}
+const labelUnits = (s: string) => Array.from(s, labelUnit);
+const pathLabel = (s: string) => labelUnits(s).join('');
+/* A name in a list of names: cut to 200 characters on whole units, and quoted, its " escaped, when it holds white
+   space or a quote, so that no name can pass for the list's own words (`and 3 more`). */
+function listedLabel(s: string) {
+  const units = labelUnits(s);
+  let label = units.join('');
+  if (label.length > 200) {
+    let k = 0, n = 0;
+    while (n + units[k].length <= 199) n += units[k++].length;
+    label = units.slice(0, k).join('') + '…';
+  }
+  return /[\s"]/u.test(label) ? `"${label.replace(/"/g, '\\"')}"` : label;
+}
 /* The changed buffers that visit a file in REPO, each as it is now. */
 function saveTargets(r: VcRepo): VcSaveTarget[] {
   const under = r.root === '/' ? '/' : r.root + '/';
   /* never a file of the repository's own store */
-  const store = (f: string) => f.slice(under.length).split('/').some(s => s === '.git' || s === '.jj');
+  const store = (f: string) => f.slice(under.length).split('/').some(s => /^\.(git|jj)$/i.test(s));
   return E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !store(b.file) && !H.remoteFiles?.isPath(b.file))
     .map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
 }
 /* Offer to save TARGETS, by default the changed buffers that visit a file in REPO, before DOING (`committing`,
    `jj new`), owner decision 12: ask. One question for them all; n goes on with what the files hold. A buffer
-   changed since it was listed refuses before it is saved. The question names them, as many as fit in 200
-   characters, and counts the rest. */
+   changed since it was listed refuses before it is saved. The question names them (listedLabel), as many as fit
+   in 200 characters, and counts the rest. */
 async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r), cancel?: EdPromptCancel) {
   if (!targets.length) return;
   const under = r.root === '/' ? '/' : r.root + '/';
   let what = '', named = 0;
   for (const t of targets) {
-    const l = pathLabel(t.file!.slice(under.length)), label = l.length > 200 ? l.slice(0, 199) + '…' : l;
+    const label = listedLabel(t.file!.slice(under.length));
     if (named && what.length + 2 + label.length > 200) break;
     what = named++ ? `${what}, ${label}` : label;
   }
