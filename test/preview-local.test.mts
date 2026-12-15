@@ -268,7 +268,9 @@ test('a saved assistant chat is configured after its asynchronous native visit',
   L.set(directoryKey, '/async-chat/');
   files.readForVisit = name => { reading.resolve(name); return opened.promise; };
   try {
-    const chat = L.call('gptel-chat', ['async fixture']);
+    const read = Ed.readMini;
+    Ed.readMini = async () => 'async fixture';
+    const chat = Ed.callInteractively(L.intern('gptel-chat')).finally(() => { Ed.readMini = read; });
     const name = await reading.promise;
     assert.match(name, /async_fixture\.md$/);
     const text = '# A saved chat\n\n## You\n\n';

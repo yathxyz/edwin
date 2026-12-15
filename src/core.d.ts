@@ -1062,7 +1062,6 @@ interface EdBuffer extends SchemeForeign {
   capture?: { journal?: BrainJournalDraft };
   /* ai.ts */
   _avail?: unknown;
-  gptel?: unknown;
 }
 interface EdBufferConstructor {
   new(name: string): EdBuffer;

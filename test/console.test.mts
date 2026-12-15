@@ -28,6 +28,7 @@ let openAIProviderCalls = 0;
 let openAIInput: unknown, cutInput: unknown;
 let contextInput: unknown;
 const chatInputs: unknown[] = [];
+const gateReached = Promise.withResolvers<void>(), gateRelease = Promise.withResolvers<void>();
 const sse = (x: unknown) => `data: ${JSON.stringify(x)}\n\n`;
 const provider = http.createServer((req, res) => {
   let body = ''; req.setEncoding('utf8'); req.on('data', d => { body += d; });
@@ -67,9 +68,13 @@ const provider = http.createServer((req, res) => {
       return;
     }
     if (req.url === '/ai-fixture-cut') { cutInput = input; res.end(); return; }
-    ev('content_block_stop', { index: 0 });
-    ev('message_delta', { delta: { stop_reason: req.url === '/ai-fixture-length' ? 'max_tokens' : 'end_turn' }, usage: { output_tokens: 2 } });
-    ev('message_stop', {}); res.end();
+    const finish = () => {
+      ev('content_block_stop', { index: 0 });
+      ev('message_delta', { delta: { stop_reason: req.url === '/ai-fixture-length' ? 'max_tokens' : 'end_turn' }, usage: { output_tokens: 2 } });
+      ev('message_stop', {}); res.end();
+    };
+    if (req.url === '/ai-fixture-chat-gate') { gateReached.resolve(); void gateRelease.promise.then(finish); return; }
+    finish();
   });
 });
 
@@ -159,7 +164,10 @@ test('SPC g j, C-c i and the Markdown chat key run gptel-send in edwind', async 
 });
 
 test('attached gptel saves and lists its Markdown chat notes', async () => {
-  const b = await L.call('gptel-chat', ['Saved console chat']);
+  const read = Ed.readMini;
+  Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'Chat topic: '); return 'Saved console chat'; };
+  let b: EdwinCore;
+  try { b = await Ed.callInteractively(L.intern('gptel-chat')); } finally { Ed.readMini = read; }
   assert.equal(b.mode, 'markdown-mode');
   assert.match(b.id, /^roam\/chats\/\d+-saved_console_chat\.md$/);
   assert.match(b.text, /^# Saved console chat\n[\s\S]*gptel-preset:: assistant\n[\s\S]*## You\n\n$/);
@@ -568,6 +576,41 @@ test('plain chat sends the session log, renders finalized turns and reopens read
     assert.equal(E.current.text, exported.value);
     assert.equal(!!E.current.readOnly, false);
   } finally { await c.form('(set! gptel-backend "anthropic")'); c.close(); }
+});
+
+test('a turn sent from a frame that then closes still reaches its chat, and no other frame receives it', { timeout: 10000 }, async () => {
+  const a = new EditClient(dir.cfg.socket, { kind: 'frame' }), b = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  await a.connect(); await a.hello(); await b.connect(); await b.hello();
+  try {
+    assert.equal((await a.form(`(begin
+      (ai-register-backend! (ai-backend "Gated chat fixture" 'anthropic "${origin}/ai-fixture-chat-gate" "fixture" #f '()))
+      (set! gptel-backend "Gated chat fixture"))`)).error, undefined);
+    const id = (await a.call('ai-chat-new-view', ['Gated chat'])).value;
+    await a.open(id);
+    const rid = a.newRid();
+    a.send({ t: 'call', cmd: 'ai-chat-send', rid, buf: id, ctx: {} });
+    await a.next(m => m.t === 'ask' && m.rid === rid);
+    a.send({ t: 'answer', rid, value: 'gated prompt' });
+    assert.equal((await a.next(m => m.t === 'result' && m.rid === rid)).error, undefined);
+    await gateReached.promise;
+    a.close();
+    gateRelease.resolve();
+    // The editor owner, not a frame, reads the view: the turn finished there with the frame gone.
+    const owner = new EditClient(dir.cfg.socket);
+    await owner.connect(); await owner.hello();
+    const view = JSON.stringify(id.slice(5));
+    let text = '';
+    for (let t0 = Date.now(); !/Assistant:\nHello/.test(text) && Date.now() - t0 < 8000; await sleep(20))
+      text = JSON.parse((await owner.form(`(with-current-buffer (get-buffer ${view}) (buffer-string))`)).value ?? '""');
+    owner.close();
+    assert.match(text, /You:\ngated prompt\n\nAssistant:\nHello/);
+    await sleep(50);
+    assert.deepEqual(b.queue.filter(m => m.buf === id), [], 'the other frame received nothing of the chat');
+  } finally {
+    a.close(); b.close();
+    const c = new EditClient(dir.cfg.socket);
+    await c.connect(); await c.hello(); await c.form('(set! gptel-backend "anthropic")'); c.close();
+  }
 });
 
 test('closing a chat cancels its active and queued turns without logging partial output', { timeout: 8000 }, async () => {

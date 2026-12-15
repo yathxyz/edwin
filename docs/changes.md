@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The plain chat and browser gptel commands are now Scheme: `ai-chat`, `ai-chat-open`, `ai-chat-import-pi`,
+  `ai-chat-export`, `gptel`, `gptel-chat`, `gptel-chat-open`, `gptel-edit-memory`, `gptel-rewrite`, the pickers and
+  both gptel menus in `scm/ai-commands.scm`, which loads after the native startup snapshot, and the browser's
+  `gptel-send` and `gptel-abort` in `scm/ai.scm`. They keep their prompts, keys and messages.
+  A chat view now opens only in the window its command started from, and not at all if another window was chosen
+  while the editor owner answered, and `ai-chat-open` from Scheme takes only a view `%ai-chat-views` listed, not a
+  chat id. `gptel-model-select` takes only a model the backend lists (empty still resets to the preset's). A chat
+  topic (for `ai-chat` and `gptel-chat`) or pi session name is 1 to 256 characters, a rewrite instruction at most
+  4096. A chat started, or an export made, after another window was chosen says where it is. A renamed `*gptel*`
+  buffer is no longer a chat buffer.
+
 ## 0.15.0
 
 - The Brain dashboard (`M-x brain-status`) is now Scheme (`scm/brain-agenda.scm`): its commands, keys, `?`

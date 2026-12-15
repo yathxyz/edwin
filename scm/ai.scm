@@ -76,5 +76,18 @@
   :memory #t
   :tools '("read_buffer" "list_buffers" "grep" "insert_text" "write_file" "remember"))
 
+;;; Commands.  The host keeps the request: keys, endpoints, the stream, its review and its cancellation.
+;;; Native Edwin and attached frames replace gptel-send and gptel-abort with edwind's (gptel.scm).
+
+(define-command (gptel-send)
+  "Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) and insert the answer."
+  (interactive)
+  (%gptel-page-send))
+(define-command (gptel-abort)
+  "Abort the gptel request running in this buffer (or any running request)."
+  (interactive)
+  (unless (%gptel-page-abort) (message "gptel: nothing to abort"))
+  #f)
+
 ;; Keys.  The leader keys SPC g j (send), SPC g l (preset menu) and SPC g L (menu) live in init.scm.
 (evil-define-key 'insert 'global "C-c i" 'gptel-send)
