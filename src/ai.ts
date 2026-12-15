@@ -850,7 +850,7 @@ const NEW_PROMPT = USER_HEADING + '\n\n';
 const chatRole = (line: string) => /^## You[ \t]*$/.test(line) ? 'user' : /^## Assistant(?: — .+)?[ \t]*$/.test(line) ? 'assistant' : null;
 function isChat(b: EdBuffer | null | undefined, notesRoot?: string) {
   if (!b) return false;
-  if (b.gptel === true || b.name === '*gptel*') return true;
+  if (b.name === '*gptel*') return true;
   if (!b.file || !MARKDOWN_FILE.test(b.file)) return false;
   const root = notesRoot ?? (b.shared ? String(L.get('notes-directory') || '') : '');
   const windows = /^[A-Za-z]:[/\\]/.test(root);
@@ -1260,29 +1260,10 @@ function rewriteDestination(target: AIRewriteTarget, original: string): AnswerDe
   };
 }
 
-/* ---------- commands ---------- */
-CMD('gptel-send', '', '', 'Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) and insert the answer.', () => {
-  requirePageAi();
-  const b = cur();
-  if (isChat(b)) sendChat(b);
-  else sendOneShot(b);
-  return false;
-});
-CMD('gptel-abort', '', '', 'Abort the gptel request running in this buffer (or any running request).', () => {
-  const jobs = runningAnswers(), job = jobs.find(x => x.owner === cur()) || jobs[0];
-  if (!job) { Ed.message('gptel: nothing to abort'); return false; }
-  job.cancel(); return false;
-});
-CMD('gptel', '', '', 'Open the *gptel* Markdown chat buffer (not file-backed).', () => {
-  const b = Ed.getBufferCreate('*gptel*');
-  b.mode = 'markdown-mode'; b.gptel = true;
-  if (!b.rope.length) { b.text = NEW_PROMPT; b.modified = false; }
-  Ed.setWindowBuffer(b); b.pt = b.rope.length;
-  if (E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
-  return false;
-});
-const slug = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'chat';
-const stamp = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
+/* ---------- primitives of the commands in scm/ai.scm ----------
+   The host keeps the model request, the chat owner's calls, the note store and the keys. Scheme gets chat VIEW
+   handles bound to the frame that listed them, labels of at most 256 units with controls blanked, at most 64
+   records a page, and every topic, name, file and instruction it passes is bounded before anything is asked. */
 async function visitGptelNote(name: string, initial: string) {
   if (!Ed.sync?.started) {
     if (Ed.Store.get(name) === null) saveNewChatFile(name, initial);
@@ -1295,38 +1276,18 @@ async function visitGptelNote(name: string, initial: string) {
   }
   return b;
 }
-CMD('gptel-chat', async () => [await Ed.readMini('Chat topic: ', '')], 'TOPIC', 'Start a saved assistant chat about TOPIC in roam/chats/.', async ([topic]: SchemeValue[]) => {
-  topic = str(topic).replace(/[\r\n]+/g, ' ').trim(); if (!topic) signal('user-error', 'No topic given');
-  if (!Ed.sync?.started) ensureMemory();
-  const name = `${chatDir()}${stamp()}-${slug(topic as string)}.md`;
-  const b = await visitGptelNote(name, `# ${topic}\n\ncreated:: ${today()}\ngptel-preset:: assistant\n\n#chat\n\n${NEW_PROMPT}`);
-  if (!b) return false;
-  b.pt = b.rope.length;
-  if (E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
-  return b;
-});
 type ChatFile = [path: string, title: string];
 async function chatFiles(): Promise<ChatFile[]> {
   if (Ed.sync?.started) return await chatRpc('gptel-note-files') as ChatFile[];
   return Ed.Store.list().filter(n => n.startsWith(chatDir()) && n !== memoryFile() && MARKDOWN_FILE.test(n)).sort().reverse().map(n =>
     [n, /^# (.+)$/m.exec((Ed.Store.get(n) || '').slice(0, 2000))?.[1].trim() || n]);
 }
-CMD('gptel-chat-open', async () => {
-  const files = await chatFiles(); if (!files.length) signal('user-error', 'No saved chats yet (gptel-chat starts one)');
-  const byTitle = new Map(files.map(([n, title]): [string, string] => [`${title}  (${n})`, n]));
-  const pick = await Ed.readMini('Chat: ', '', () => [...byTitle.keys()], { require: true, kind: 'gptel-chat', keepOrder: true });
-  return [byTitle.get(pick) || pick];
-}, 'FILE', 'Open a saved Markdown chat by title.', ([n]: SchemeValue[]) => Ed.visit(str(n)));
-
 /* The owning editor keeps the session log, independently of draft files. */
 function requireChatOwner() {
   if (!Ed.sync?.started && !Ed.hooks.localAi)
     return signal('user-error', 'Plain AI chat is unavailable in this view. Open it in Edwin or an attached frame.');
   if (Ed.sync?.started && Ed.sync.state !== 'online')
     return signal('user-error', 'The attached editor is disconnected; reconnect to continue this chat.');
-}
-function chatInput(prompt: string) {
-  return async () => { requireChatOwner(); return [await Ed.readMini(prompt, '')]; };
 }
 async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   requireChatOwner();
@@ -1335,55 +1296,108 @@ async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   if (result.error) return signal('user-error', result.error.report);
   return result.value;
 }
-async function openChatView(cmd: string, ...args: unknown[]) {
-  const id = await chatRpc(cmd, args) as string;
-  const b = !Ed.sync?.started && Ed.hooks.localAi ? Ed.hooks.localAi.buffer(id) : await Ed.sync.open(id);
-  if (!b) return signal('user-error', 'Could not open the AI chat view');
-  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender();
-  return false;
+const block = Ed.blockingEditorPrimitive, MOST = 64;
+const here = () => E.frame ?? E.implicit;
+const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
+const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const bounded = (x: SchemeValue, most: number, what: string) => {
+  const s = str(x); return s.length && s.length <= most ? s : signal('user-error', `${what} must be 1 to ${most} characters`) as never;
+};
+const count = (x: SchemeValue) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x) as never);
+/* Signals when the command's frame no longer has the keyboard; a later await in it must not act elsewhere. */
+function inFrame() {
+  const frame = here();
+  return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
 }
-CMD('ai-chat', chatInput('AI chat topic: '), 'TOPIC',
-  'Start a plain, log-backed chat.', ([topic]: SchemeValue[]) => openChatView('ai-chat-new-view', str(topic)));
-CMD('ai-chat-export', '', '', 'Open an editable Markdown copy of the finalized AI chat; use write-file to save it.', async () => {
-  const source = cur();
-  const text = await chatRpc('ai-chat-export-markdown', [source.shared ? source.id : `name:${source.name}`]) as string;
+interface ChatView { frame: object; id: string; __print(): string }
+const chatViews = new WeakSet<object>();
+function viewOf(x: SchemeValue): string {
+  if (!chatViews.has(x as object)) return signal('wrong-type-argument', 'Expected an AI chat view handle', x) as never;
+  const h = x as unknown as ChatView;
+  if (h.frame !== here() || !frameLive(h.frame)) return signal('user-error', 'This AI chat view handle belongs to another frame') as never;
+  return h.id;
+}
+D('%ai-chat-ready', '', 'Signal, telling which, when no editor owner keeps plain chats here or it is disconnected; else #t.', () => { requireChatOwner(); return true; });
+block('%ai-chat-views', 'FROM COUNT', 'Up to 64 plain chats from index FROM, newest first, as #(TOTAL RECORDS), each #(VIEW LABEL).', async ([from, n]) => {
+  const start = count(from), want = Math.min(count(n), MOST), check = inFrame(), ids = await chatRpc('ai-chat-view-list');
+  check();
+  const list = (Array.isArray(ids) ? ids : []).filter((id): id is string => typeof id === 'string' && id.startsWith('name:'));
+  return [list.length, listOf(list.slice(start, start + want).map(id => {
+    const h: ChatView = { frame: here(), id, __print: () => '#<ai-chat-view>' }; chatViews.add(h);
+    return [h as unknown as SchemeValue, label(id.slice(5))];
+  }))];
+});
+const showKinds: Record<string, [cmd: string, what: string]> = {
+  new: ['ai-chat-new-view', 'A chat topic'], 'import-pi': ['ai-chat-import-pi-view', 'A pi session name'], reopen: ['ai-chat-reopen-view', ''] };
+block('%ai-chat-show', 'KIND ARG WINDOW', 'Open a plain chat view: KIND new with a topic, import-pi with a saved pi session name (each 1 to 256 characters), or reopen with a VIEW. Show it in WINDOW while it is still selected; returns the buffer, or #f when WINDOW is no longer selected.', async ([kind, arg, w]) => {
+  const [cmd, what] = (kind instanceof Sym && Object.hasOwn(showKinds, kind.name) ? showKinds[kind.name] : signal('wrong-type-argument', 'Expected new, import-pi or reopen', kind)) as [string, string];
+  const value = what ? bounded(arg, 256, what) : viewOf(arg), check = inFrame();
+  const id = await chatRpc(cmd, [value]); check();
+  if (typeof id !== 'string') return signal('user-error', 'Could not open the AI chat view');
+  const b = !Ed.sync?.started && Ed.hooks.localAi ? Ed.hooks.localAi.buffer(id) : await Ed.sync.open(id); check();
+  if (!b || !alive(b)) return signal('user-error', 'Could not open the AI chat view');
+  if (E.sel !== w) return false;
+  Ed.setWindowBuffer(b, w as unknown as EdWindow); E.current = b; Ed.scheduleRender();
+  return b as unknown as SchemeValue;
+});
+block('%ai-chat-export', 'BUFFER WINDOW', 'An editable Markdown copy of the plain chat BUFFER views, shown in WINDOW while it is still selected. Returns the copy.', async ([x, w]) => {
+  const source = Ed.toBuffer(x), check = inFrame();
+  const text = await chatRpc('ai-chat-export-markdown', [source.shared ? source.id : `name:${source.name}`]); check();
+  if (typeof text !== 'string') return signal('user-error', 'The editor owner gave no Markdown for this chat');
   const draft = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`${source.name.slice(1, -1)}.md`]) as string);
   draft.mode = 'markdown-mode';
   draft.text = text;
-  Ed.setWindowBuffer(draft);
+  if (E.sel === w) Ed.setWindowBuffer(draft, w as unknown as EdWindow);
+  return draft as unknown as SchemeValue;
+});
+block('%gptel-visit-note', 'FILE [INITIAL]', 'Visit the saved chat or memory FILE (1 to 4096 characters), creating it with INITIAL (at most 65536) when missing. Returns the buffer or #f.', async ([f, init]) => {
+  const name = bounded(f, 4096, 'A chat file name'), initial = L.absent(init) ? null : str(init), check = inFrame();
+  if (initial !== null && initial.length > 65536) return signal('user-error', 'A new chat starts with at most 65536 characters');
+  if (initial !== null && !Ed.sync?.started) ensureMemory();
+  const b = await (initial === null ? Ed.visit(name) : visitGptelNote(name, initial)); check();
+  return b && alive(b) ? b as unknown as SchemeValue : false;
+});
+block('%gptel-chat-files', '', 'Up to 1024 saved chats, newest first, each #(FILE TITLE), the title a label.', async () => {
+  const check = inFrame(), files = await chatFiles(); check();
+  return listOf((Array.isArray(files) ? files : []).filter(f => Array.isArray(f) && typeof f[0] === 'string').slice(0, 1024)
+    .map(([n, title]) => [n, label(title)]));
+});
+D('%gptel-preset-description', 'NAME', 'The description of the preset NAME, a label.', ([n]: SchemeValue[]) => label(presetNamed(strOf(n) ?? str(n)).description));
+D('%gptel-backend-announce', 'NAME', 'Report in the echo area, once the transport answers, whether the backend NAME is usable here.', ([n]: SchemeValue[]) => {
+  const b = backendRef(n, 'gptel-backend-select'), transport = pageAdapters.get(b);
+  if (transport) void Promise.resolve(transport.available()).then(ok => Ed.message(ok === true ? `gptel backend: ${b.name}` : `gptel backend: ${b.name} (${label(ok)})`)).then(Ed.scheduleRender);
   return false;
 });
-CMD('ai-chat-open', async () => {
-  const ids = await chatRpc('ai-chat-view-list') as string[];
-  if (!ids.length) signal('user-error', 'No AI chats; use M-x ai-chat or import one');
-  const names = new Map(ids.map(id => [id.slice(5), id]));
-  const name = await Ed.readMini('AI chat: ', '', () => [...names.keys()], { require: true, kind: 'ai-chat', keepOrder: true });
-  return [names.get(name)];
-}, 'NAME', 'Reopen a plain chat without changing its history.', ([id]: SchemeValue[]) => openChatView('ai-chat-reopen-view', str(id)));
-CMD('ai-chat-import-pi', chatInput('Saved pi session name: '), 'NAME',
-  'Read a saved pi log into a new AI session; it remains available to pi.', ([name]: SchemeValue[]) =>
-    openChatView('ai-chat-import-pi-view', str(name)));
-CMD('gptel-edit-memory', '', '', 'Visit the assistant memory file.', () => visitGptelNote(memoryFile(), MEMORY_HEADING));
-CMD('gptel-set-preset', async () => [await Ed.readMini('Preset: ', '', () => Object.keys(presets), { require: true, kind: 'gptel-preset', annotate: n => presets[n].description || '' })], 'NAME', 'Make NAME the active preset.', ([n]: SchemeValue[]) => {
-  presetNamed(str(n)); L.set('gptel-preset', n); Ed.message(`gptel preset: ${n}`); return false;
-});
-const describeBackend = (n: string) => { const b = backends.get(n); return b ? `${b.adapter}${b.models.length ? '  ' + b.models.slice(0, 3).join(', ') + (b.models.length > 3 ? ', ...' : '') : ''}` : ''; };
-CMD('gptel-backend-select', async () => [await Ed.readMini('Backend: ', '', () => arr(L.call('gptel-backends', [])).map(String), { require: true, kind: 'gptel-backend', annotate: describeBackend })], 'NAME', 'Use backend NAME for gptel requests.', ([n]: SchemeValue[]) => {
-  const b = backendRef(n, 'gptel-backend-select');
-  if (b.adapter === 'llama-infill') return signal('user-error', 'Use an inline completion controller for llama-infill');
-  L.set('gptel-backend', b.name); L.set('gptel-model', false);
-  const transport = pageAdapters.get(b);
-  if (transport) void Promise.resolve(transport.available()).then(ok => Ed.message(ok === true ? `gptel backend: ${n}` : `gptel backend: ${n} (${ok})`)).then(Ed.scheduleRender);
+D('%gptel-page-send', '', 'Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) of the current buffer, and insert the answer.', () => {
+  requirePageAi();
+  const b = cur();
+  if (isChat(b)) sendChat(b);
+  else sendOneShot(b);
   return false;
 });
-CMD('gptel-model-select', async () => {
-  const b = backends.get(String(L.get('gptel-backend')));
-  return [await Ed.readMini(`Model for ${b ? b.name : L.get('gptel-backend')}: `, '', () => b ? b.models.slice() : [], { kind: 'gptel-model' })];
-}, 'NAME', 'Use model NAME with the current backend (free text allowed; empty resets to the preset’s choice).', ([n]: SchemeValue[]) => {
-  n = str(n).trim(); L.set('gptel-model', n || false); Ed.message(n ? `gptel model: ${n}` : 'gptel model: preset default'); return false;
+D('%gptel-page-abort', '', 'Abort the gptel request running in the current buffer, or else any running one. #f when none runs.', () => {
+  const jobs = runningAnswers(), job = jobs.find(x => x.owner === cur()) || jobs[0];
+  if (!job) return false;
+  job.cancel(); return true;
 });
-CMD('gptel-set-effort', async () => [await Ed.readMini('Effort (Claude): ', '', () => ['low', 'medium', 'high', 'none'], { require: true, kind: 'gptel-effort' })], 'LEVEL', 'Set the thinking effort for Claude backends.', ([n]: SchemeValue[]) => {
-  L.set('gptel-effort', n === 'none' ? false : str(n)); Ed.message(`gptel effort: ${n}`); return false;
+const rewriteTargets = new WeakSet<object>();
+D('%gptel-page-rewrite-target', '', 'Take the region of the current buffer as #(TARGET START END), deactivating it.', () => {
+  requirePageAi();
+  const b = cur(), ver = b.ver, r = takeRegion(b);
+  if (!r) return signal('user-error', 'gptel-rewrite needs a region');
+  const target: AIRewriteTarget = { b, ver, s: r[0], e: r[1] }; rewriteTargets.add(target);
+  return [target as unknown as SchemeValue, r[0], r[1]];
+});
+D('%gptel-page-rewrite', 'TARGET START END INSTRUCTION', 'Ask the model to rewrite TARGET, or else START to END of the current buffer, per INSTRUCTION (1 to 4096 characters); the answer replaces it after review.', ([t, s, e, ins]: SchemeValue[]) => {
+  requirePageAi();
+  const instruction = bounded(ins, 4096, 'A rewrite instruction');
+  if (t !== false) {
+    if (!rewriteTargets.has(t as object)) return signal('wrong-type-argument', 'Expected a gptel rewrite target', t);
+    sendRewrite(t as unknown as AIRewriteTarget, instruction); return false;
+  }
+  const b = cur(), start = count(s), end = count(e);
+  if (start > end || end > b.rope.length) return signal('user-error', 'gptel-rewrite: no such region in this buffer');
+  sendRewrite({ b, ver: b.ver, s: start, e: end }, instruction); return false;
 });
 /* The key is read with the echo area showing only asterisks; a paste is accepted as a whole. */
 async function readSecret(prompt: string) {
@@ -1438,36 +1452,6 @@ CMD('gptel-set-api-key', async () => {
   if (entry !== keyEntry) return signal('user-error', 'Use M-x gptel-set-api-key to enter a key interactively');
   return false;
 });
-async function pickMenu(title: string, items: string[][]) {
-  const labels = items.map(([k, label]) => `${k}  ${label}`);
-  const pick = await Ed.readMini(title, '', () => labels, { require: true, kind: 'gptel-menu' });
-  const it = items.find(([k, label]) => `${k}  ${label}` === pick || k === pick);
-  return it ? it[2] : null;
-}
-const PRESET_MENU = [
-  ['n', 'new assistant chat', 'gptel-chat'], ['o', 'open saved chat', 'gptel-chat-open'], ['M', 'edit memory', 'gptel-edit-memory'],
-  ['p', 'set preset', 'gptel-set-preset'], ['b', 'select backend', 'gptel-backend-select'], ['m', 'select model', 'gptel-model-select'],
-  ['k', 'set api key', 'gptel-set-api-key'], ['e', 'set effort (Claude)', 'gptel-set-effort']];
-const MAIN_MENU = [
-  ['s', 'send', 'gptel-send'], ['r', 'rewrite region', 'gptel-rewrite'], ['a', 'abort', 'gptel-abort'], ['c', 'new chat buffer', 'gptel'],
-  ['p', 'set preset', 'gptel-set-preset'], ['b', 'select backend', 'gptel-backend-select'], ['m', 'select model', 'gptel-model-select'],
-  ['k', 'set api key', 'gptel-set-api-key'], ['e', 'set effort (Claude)', 'gptel-set-effort']];
-const menuTitle = () => `gptel [${L.get('gptel-preset')} | ${L.get('gptel-backend')}${L.get('gptel-model') ? ' ' + L.get('gptel-model') : ''}]: `;
-CMD('gptel-preset-menu', async () => [await pickMenu(menuTitle(), PRESET_MENU)], 'COMMAND', 'Chat, preset, backend, model and key picks (SPC g l).', ([c]: SchemeValue[]) => c ? Ed.callInteractively(intern(String(c))) : false);
-CMD('gptel-menu', async () => [await pickMenu(menuTitle(), MAIN_MENU)], 'COMMAND', 'Send, rewrite, abort and settings (SPC g L).', ([c]: SchemeValue[]) => c ? Ed.callInteractively(intern(String(c))) : false);
-CMD('gptel-rewrite', async () => {
-  requirePageAi();
-  const b = cur(), ver = b.ver;
-  const r = takeRegion(b);
-  if (!r) signal('user-error', 'gptel-rewrite needs a region');
-  const [s, e] = r!, target: AIRewriteTarget = { b, ver, s, e };
-  return [s, e, await Ed.readMini('Rewrite instruction: ', ''), target];
-}, 'START END INSTRUCTION', 'Ask the model to rewrite the region per INSTRUCTION; the result replaces it after confirmation.', ([s, e, ins, target]: [number, number, SchemeValue, AIRewriteTarget?]) => {
-  requirePageAi();
-  if (!target) { const b = cur(); target = { b, ver: b.ver, s, e }; }
-  sendRewrite(target, str(ins)); return false;
-});
-
 /* ---------- gptel's compatibility constructors ---------- */
 function keywordArgs(args: SchemeValue[], who: string) {
   const o: Record<string, SchemeValue> = Object.create(null);
