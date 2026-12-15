@@ -20,8 +20,11 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
   EdHost.files = files;
   t.after(() => { frame.destroy(); rmSync(root, { force: true, recursive: true }); });
   const visit = (path: string) => { const b = L.call('find-file', [path]); Ed.setWindowBuffer(b); return b; };
+  // Revert from the command loop, which owns the keys: a question asked from outside it is refused.
+  const revert = () => new Promise<Awaited<ReturnType<typeof Ed.runCommand>>>((resolve, reject) =>
+    Ed.deferCommand(async () => { try { resolve(await Ed.runCommand(L.intern('revert-buffer'))); } catch (e) { reject(e); } }));
   const prompt = async (path: string) => {
-    const done = Ed.runCommand(L.intern('revert-buffer'));
+    const done = revert();
     for (let i = 0; i < 100 && !Ed.E.prompt?.includes('Discard edits'); i++) await sleep(5);
     assert.match(Ed.E.prompt ?? '', /Discard edits/);
     assert.ok(Ed.E.prompt.includes(path));
@@ -53,7 +56,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     const path = join(root, 'replaced-before-revert.txt'); writeFileSync(path, 'saved');
     const b = visit(path); Ed.insertText(b, 'mine');
     writeFileSync(path + '.new', 'replacement'); renameSync(path + '.new', path);
-    const done = Ed.runCommand(L.intern('revert-buffer'));
+    const done = revert();
     for (let i = 0; i < 100 && !Ed.E.prompt && !/changed.*revert/.test(Ed.E.echo ?? ''); i++) await sleep(5);
     const asked = Ed.E.prompt;
     if (asked) Ed.feedKey('y', true);

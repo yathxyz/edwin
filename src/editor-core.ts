@@ -70,6 +70,10 @@ const Store = {
 let checkedTransaction: LocalTextTransaction | undefined;
 /* ---------- buffers ---------- */
 let wake: (() => void) | null = null;
+/* The reader parked on wake, from parking until it runs again. Only one reader may hold it: a second reader would
+   overwrite wake and strand the first, which for the command loop stops the editor. */
+interface KeyReader { topLevel: boolean; refused?: boolean }
+let keyReader: KeyReader | null = null;
 interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
 interface PointRow { start: number; end: number }
@@ -5564,6 +5568,24 @@ const DEFERRED_COMMAND = '\u0000deferred-command';
 const deferredCommands: (() => void | Promise<void>)[] = [];
 function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
+function refuseKeyRead(): never {
+  return signal('user-error', 'Background tasks cannot read keys; defer a command (Ed.deferCommand) to ask');
+}
+/* Threads started by callWithEditorIO for a background owner (timers, process output); they never read keys. */
+const backgroundThreads = new WeakSet<SchemeThreadState>();
+/* A command's reads nest inside the loop's, so a reader that arrives while another waits is outside the loop
+   and is refused. The loop itself always reads: it refuses a reader left waiting from while a command ran. */
+function mayReadKeys(topLevel: boolean) {
+  const t = L.S.threadState;
+  return topLevel || !keyReader && !(t && backgroundThreads.has(t));
+}
+function claimKeyReader(topLevel: boolean): KeyReader {
+  if (!mayReadKeys(topLevel)) refuseKeyRead();
+  if (keyReader) { keyReader.refused = true; wakeUp(); }
+  return { topLevel };
+}
+/* Prompts refuse before they show their question. */
+function requireKeyReader() { if (!mayReadKeys(false)) refuseKeyRead(); }
 let commandSlices = 0;
 interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
 const foregroundWaits = new Map<EdFrameState, ForegroundWait[]>();
@@ -5761,6 +5783,7 @@ type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; canc
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
+  const reader = claimKeyReader(!!opts?.topLevel);
   if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
@@ -5850,7 +5873,10 @@ async function nextKey(opts?: KeyReadOpts) {
       E.idle = true;
       for (const r of idleWaiters.splice(0)) r();
     }
+    keyReader = reader;
     await new Promise<void>(r => { wake = r; });
+    if (keyReader === reader) keyReader = null;
+    if (reader.refused) refuseKeyRead();
     E.idle = false;
   }
 }
@@ -5870,6 +5896,7 @@ const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0,
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
   if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
+  requireKeyReader();
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
   const input = commandInput;
@@ -6154,6 +6181,7 @@ function historyMove(d: number) {
   m.histIdx = k; const v = k < 0 ? '' : m.history[k]; E.minibuf.text = v; E.minibuf.pt = v.length;
 }
 async function readKeySeq(prompt: string) {
+  requireKeyReader();
   const owner = FS(), saved = owner.prompt;
   owner.prompt = prompt;
   try {
@@ -6169,6 +6197,7 @@ async function readKeySeq(prompt: string) {
 const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>();
 async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly = false) {
   if (cancel?.cancelled) quietQuit();
+  requireKeyReader();
   const owner = FS(), saved = owner.prompt;
   const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration,
     window: owner.sel, buffer: owner.sel?.buffer, validate } : undefined;
@@ -6292,6 +6321,7 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
 async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue,
     key?: EdFreshKey): Promise<SchemeValue> {
   const state = new L.S.ThreadState(L.cmdName(f));
+  if (owner) backgroundThreads.add(state);
   if (key && canWait) freshKeys.set(state, key);
   try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
   finally { globalThis.Ed.finishLifecycleTask(state); }

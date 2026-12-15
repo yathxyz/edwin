@@ -162,6 +162,13 @@ in
     EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/side-diff.test.mts
     touch $out
   '';
+  # The key reader: a background task cannot take the command loop's keys, in both evaluators.
+  edwin-key-reader = pkgs.runCommand "edwin-key-reader" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/key-reader.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/key-reader.test.mts
+    touch $out
+  '';
 
   # Native module, worker lifecycle, tree-sitter and pseudo-terminal tests, including fake SSH, without the GUI.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.override {

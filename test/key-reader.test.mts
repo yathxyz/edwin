@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { startEdwin } from './headless.mts';
+
+// The command loop owns the key reader. A task outside it that asks while the loop waits is refused, and the
+// loop keeps dispatching keys.
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const { Ed, E, keys, eval: ev } = await startEdwin({ mode, workers: false });
+
+// Emacs keys, so an answer that reaches the loop is a plain insertion rather than an operator awaiting a motion.
+ev('(evil-emacs-state)');
+ev(`(define key-reader-hits 0)
+    (define-command (key-reader-probe) (set! key-reader-hits (+ key-reader-hits 1)))
+    (global-set-key "<f17>" 'key-reader-probe)
+    (define key-reader-answer 'unset)
+    (define-command (key-reader-ask) (set! key-reader-answer (y-or-n-p "In loop?")))
+    (set-command-cooperative! 'key-reader-ask)
+    (global-set-key "<f18>" 'key-reader-ask)`);
+
+const hits = () => ev('key-reader-hits') as number;
+// Feed a device key and wait for the loop to settle, failing instead of hanging when it never does.
+async function press(k: string) {
+  Ed.feedKey(k, true, undefined, true);
+  const idle = Ed.whenIdle().then(() => true);
+  const late = new Promise<boolean>(r => setTimeout(() => r(false), 2000));
+  assert.ok(await Promise.race([idle, late]), `the editor stopped reading keys after ${k}`);
+}
+// What a task came to: its error, or its value, or a timeout.
+async function settle(task: Promise<unknown>) {
+  const late = new Promise<string>(r => setTimeout(() => r('still waiting'), 2000));
+  return Promise.race([task.then(v => `returned ${String(v)}`, (e: unknown) => Ed.errorText(e)), late]);
+}
+const refusal = /Background tasks cannot read keys; defer a command \(Ed\.deferCommand\) to ask/;
+
+test('a question from callWithEditorIO is refused and the loop still dispatches keys', async () => {
+  await Ed.whenIdle();
+  const before = hits();
+  const task = Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Probe?"))'), []);
+  await press('y');
+  assert.match(await settle(task), refusal);
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+  assert.equal(E.mini, null);
+});
+
+test('a question from a brain debounce timer is refused and the loop still dispatches keys', async () => {
+  await Ed.whenIdle();
+  const before = hits();
+  const shown: string[] = [];
+  const message = Ed.message;
+  Ed.message = (s: string) => { shown.push(s); return message(s); };
+  try {
+    ev('(%brain-debounce 10 (lambda () (y-or-n-p "Bg?")))');
+    await new Promise(r => setTimeout(r, 50));
+    await press('y');
+    await press('<f17>');
+  } finally { Ed.message = message; }
+  assert.equal(hits(), before + 1);
+  assert.ok(shown.some(s => refusal.test(s)), shown.join('\n'));
+});
+
+test('a command still asks its question after a background question was refused', async () => {
+  await Ed.whenIdle();
+  assert.match(await settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Probe?"))'), [])), refusal);
+  await keys('<f18>');
+  assert.match(E.prompt, /In loop\?/);
+  await keys('y');
+  assert.equal(ev('key-reader-answer'), true);
+  await keys('<f18>');
+  await keys('n');
+  assert.equal(ev('key-reader-answer'), false);
+});
+
+test('a background question while a command waits is refused, and the command still asks', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  ev(`(define-command (key-reader-wait-ask) (key-reader-pause) (set! key-reader-answer (y-or-n-p "After wait?")))
+      (set-command-cooperative! 'key-reader-wait-ask)
+      (global-set-key "<f19>" 'key-reader-wait-ask)`);
+  const shown: string[] = [];
+  const message = Ed.message;
+  Ed.message = (s: string) => { shown.push(s); return message(s); };
+  try {
+    Ed.feedKey('<f19>', true, undefined, true);
+    await parked.promise;
+    // The loop is busy in the command, not waiting for a key: the background task is refused all the same.
+    ev('(%brain-debounce 1 (lambda () (y-or-n-p "Bg?")))');
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(shown.some(s => refusal.test(s)), shown.join('\n'));
+    resume.resolve(true);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(E.prompt, 'After wait? (y or n) ');
+    await press('n');
+  } finally { Ed.message = message; }
+  assert.equal(ev('key-reader-answer'), false);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});
+
+test('a task left asking when a command ends is refused once the loop reads again', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  ev(`(define-command (key-reader-wait) (key-reader-pause))
+      (set-command-cooperative! 'key-reader-wait)
+      (global-set-key "<f20>" 'key-reader-wait)`);
+  Ed.feedKey('<f20>', true, undefined, true);
+  await parked.promise;
+  // Nothing reads keys while the command waits, so this task may ask; the loop takes the reader back after.
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Left?"))'), []));
+  await new Promise(r => setTimeout(r, 10));
+  resume.resolve(true);
+  assert.match(await task, refusal);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});
