@@ -51,6 +51,39 @@
           (%call-with-editor-io-or-defer worktree--jj-open (%worktree-origin 'jj 'status filter) filter))
         (begin (message "No more changes") #f))))
 
-(for-each set-command-cooperative! '(jj-log jj-log-more))
-(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(jj-log jj-log-more))
+;; jj new, edit and redo: the host registers each as a plain operation and
+;; builds its command line; these commands choose the change, say how it went
+;; and read the views again. new and edit run on the change a jj view issued
+;; at point, after the host offers to save the workspace's changed buffers.
+;; They wait for the write, so they run as cooperative commands.
+(define (jj--said view what outcome)
+  (let ((text (vc-outcome-text outcome)))
+    (case (vc-outcome-kind outcome)
+      ((done) (%jj-refresh-views view)
+       (message "~a" (if (string-null? text) (string-append "jj " what ": done") text)))
+      ((declined cancelled) (message "~a" text))
+      ((failed unknown) (signal 'process-error text))
+      (else (user-error "~a" text)))))
+(define (jj--write view op what targets)
+  (jj--said view what (vc-write-run view op targets '())))
+(define (jj--view)
+  (unless (memq (major-mode) '(jj-log-mode jj-change-mode))
+    (user-error "Not a jj log or change buffer"))
+  (current-buffer))
+(define (jj--on-change op what)
+  (let* ((view (jj--view)) (change (vc-write-target view 'change)))
+    (unless change (user-error "No change at point"))
+    (jj--write view op what (list change))))
+(define-command (jj-new)
+  "Start a new change on the change at point in the jj log, or the one the change view shows (o): jj new, after offering to save the workspace's changed buffers."
+  (jj--on-change 'jj-new "new"))
+(define-command (jj-edit)
+  "Make the change at point the working copy (e): jj edit, after offering to save the workspace's changed buffers."
+  (jj--on-change 'jj-edit "edit"))
+(define-command (jj-redo)
+  "Redo the operation the last jj undo undid (C-r): jj redo."
+  (jj--write (jj--view) 'jj-redo "redo" '()))
+
+(for-each set-command-cooperative! '(jj-log jj-log-more jj-new jj-edit jj-redo))
+(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(jj-log jj-log-more jj-new jj-edit jj-redo))
 (provide 'worktree-jj)

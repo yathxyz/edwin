@@ -1,0 +1,370 @@
+/* Version-control writes requested by Scheme (docs/design/vc-writes-in-scheme.md). Scheme names one operation
+   kind from the host's table (Ed.vcWriteOps, filled by host code only) and passes targets the host issued for a
+   listed view, plus bounded text. The host builds every argv, words any question and takes the answer the
+   operation's class needs, rechecks the approved state right before each spawn, and returns an outcome. Targets,
+   plans and answers are unforgeable objects bound to their issue; none is authority by itself. */
+(function () {
+'use strict';
+const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, { intern } = L;
+const frame = () => E.frame ?? E.implicit;
+Ed.vcWriteOps ??= Object.create(null);
+Ed.vcWriteViews ??= {};
+const KINDS: readonly VcWriteKind[] = ['commit', 'ref', 'stash', 'file', 'change', 'bookmark', 'remote', 'operation'];
+const TEXT_BYTES = 4096, PLANS_PER_TASK = 16, TARGETS = 256, OPTIONS = 8, OPTION_BYTES = 1024;
+
+class Target { __print() { return '#<vc-write-target>'; } }
+class Plan { __print() { return '#<vc-write-plan>'; } }
+class Answer { __print() { return '#<vc-write-answer>'; } }
+class Outcome {
+  readonly kind: VcOutcomeKind;
+  readonly text: string;
+  constructor(kind: VcOutcomeKind, text: string) { this.kind = kind; this.text = bounded(text); }
+  __print() { return `#<vc-outcome ${this.kind}>`; }
+}
+/* C0, C1, format (bidi marks and isolates, zero-width) and line or paragraph separators. */
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u, CONTROLS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const QUESTION_LENGTH = 512;
+const utf8 = (c: string) => { const n = c.codePointAt(0)!; return n < 0x80 ? 1 : n < 0x800 ? 2 : n < 0x10000 ? 3 : 4; };
+/* Host text as Scheme gets it: no ANSI sequence or control character but newline, a remote's own lines marked as
+   the remote's, at most 4 KiB of UTF-8. */
+function bounded(text: string) {
+  const clean = text.toWellFormed()
+    .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])?/g, '').replace(/\r\n?/g, '\n').replace(/\t/g, ' ')
+    .split('\n').map(l => l.replace(CONTROLS, '')).join('\n').replace(/^remote:/gm, '[remote]');
+  let bytes = 0, end = 0;
+  for (const c of clean) {
+    if ((bytes += utf8(c)) > TEXT_BYTES) break;
+    end += c.length;
+  }
+  return clean.slice(0, end);
+}
+/* An outcome raised inside the host; outcomeOf turns it, or any other error, into its outcome. */
+const halt = (kind: VcOutcomeKind, text: string): never => { throw new L.SchemeError(`vc-write-${kind}`, text, []); };
+function outcomeOf(e: unknown) {
+  const kind = e instanceof L.SchemeError ? e.kind : '';
+  if (kind.startsWith('vc-write-')) return new Outcome(kind.slice(9) as VcOutcomeKind, Ed.errorText(e));
+  if (L.isQuit(e)) return new Outcome('cancelled', 'Quit');
+  return new Outcome(kind === 'stale-view-stream' ? 'stale' : kind === 'user-error' ? 'refused' : 'failed', Ed.errorText(e));
+}
+/* A child's end: done, failed, or unknown when it may have written without finishing (killed, timed out, cut). */
+function exited(x: EdProcResult): Outcome {
+  if (x.timedOut || x.signal || x.truncated || x.stdoutComplete === false)
+    return new Outcome('unknown', `${x.timedOut ? 'Timed out' : x.signal ? `Killed by ${x.signal}` : 'Output cut'}; the write may have happened: refresh the view`);
+  if (x.error) return new Outcome('failed', x.error);
+  return new Outcome(x.code === 0 ? 'done' : 'failed', x.err.trim() || x.out.trim() || `exit ${x.code}`);
+}
+function refusal() { const why = Ed.proc.refusal(); if (why) halt('refused', why); }
+
+/* ---------- targets ---------- */
+interface Issued { view: EdBuffer; repo: VcRepo; listing(): boolean; operand: VcWriteOperand }
+const targets = new WeakMap<Target, Issued>();
+function writeView(b: EdBuffer) {
+  for (const read of Object.values(Ed.vcWriteViews)) { const v = read?.(b); if (v) return v; }
+  return null;
+}
+/* The selected Git or JJ view, admitted only while its rows are verified. */
+function selectedView(b: SchemeValue) {
+  if (!(b instanceof Ed.Buffer) || b !== E.current || frame().sel?.buffer !== b || !Ed.bufferLive(b))
+    return halt('refused', 'Expected the selected Git or JJ view');
+  const v = writeView(b) ?? halt('refused', 'Not a Git or JJ view');
+  Ed.worktreeDisplay.require(b); Ed.checkWorktreeRepo(v.repo);
+  return v;
+}
+function issue([b, kind]: SchemeValue[], selection: boolean) {
+  refusal();
+  const k = kind instanceof L.Sym && KINDS.includes(kind.name as VcWriteKind) ? kind.name as VcWriteKind : halt('refused', 'Unknown target kind');
+  const v = selectedView(b), rows = v.rows(k, selection);
+  if (rows.length > TARGETS) halt('refused', `More than ${TARGETS} targets selected`);
+  return rows.map(row => {
+    const t = new Target();
+    targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: v.listing, operand: { ...row, kind: k } });
+    return t;
+  });
+}
+/* A refusal while issuing is the caller's error; any other error keeps its kind. */
+const signalled = <T>(fn: () => T) => {
+  try { return fn(); } catch (e) {
+    if (e instanceof L.SchemeError && e.kind.startsWith('vc-write-')) return L.signal('user-error', e.message);
+    throw e;
+  }
+};
+L.D<SchemeProcedure>('vc-write-target', 'VIEW KIND', 'The row of KIND under point in VIEW, the selected Git or JJ view, as an opaque target; #f when there is none.', args => {
+  if (args.length !== 2) L.signal('wrong-number-of-arguments', 'vc-write-target', args.length);
+  return signalled(() => issue(args, false)[0] ?? false);
+});
+L.D<SchemeProcedure>('vc-write-targets', 'VIEW KIND', 'The rows of KIND in the Visual selection of VIEW, the selected Git or JJ view, as a list of at most 256 targets.', args => {
+  if (args.length !== 2) L.signal('wrong-number-of-arguments', 'vc-write-targets', args.length);
+  return signalled(() => L.list(...issue(args, true)));
+});
+
+Ed.blockingEditorPrimitive('vc-write-choose', 'VIEW KIND PROMPT [DEFAULT-TARGET]',
+  'A target of KIND chosen in the minibuffer at PROMPT from what VIEW, the selected Git view, lists, DEFAULT-TARGET offered first; a typed revision is resolved by the host to one commit. #f when nothing is chosen.',
+  async args => {
+    if (args.length < 3 || args.length > 4) L.signal('wrong-number-of-arguments', 'vc-write-choose', args.length);
+    const [b, kind, prompt, def] = args;
+    try {
+      refusal();
+      const k = kind instanceof L.Sym && KINDS.includes(kind.name as VcWriteKind) ? kind.name as VcWriteKind : halt('refused', 'Unknown target kind');
+      if (typeof prompt !== 'string' || prompt.length > 200 || CONTROL.test(prompt))
+        halt('refused', 'PROMPT is one line of at most 200 characters');
+      const v = selectedView(b), given = def instanceof Target ? targets.get(def) : undefined;
+      if (def !== undefined && def !== false && (!given || given.view !== b || !given.listing() || given.operand.kind !== k))
+        halt('refused', 'Not a target this view issued in its current listing');
+      if (!v.choose) return halt('refused', `No ${k} to choose from in this view`);
+      const row = await v.choose(k, prompt as string, given?.operand);
+      if (!row) return false;
+      if (!v.listing()) halt('refused', 'The view or its listing changed; nothing chosen');
+      const t = new Target();
+      targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: v.listing, operand: { ...row, kind: k } });
+      return t;
+    } catch (e) {
+      if (e instanceof L.SchemeError && e.kind.startsWith('vc-write-')) return L.signal('user-error', e.message);
+      throw e;
+    }
+  });
+
+/* ---------- plans ---------- */
+type Busy = 'preparing' | 'idle' | 'asking' | 'running';
+interface Ticket {
+  plan: Plan; thread: SchemeThreadState; frame: EdFrameState; view: EdBuffer; repo: VcRepo; listing(): boolean;
+  origin(): void; binding(): void; release?: () => void;
+  prepared?: VcWritePrepared; question: string | null; answer?: Answer;
+  /* the changed buffers listed at prepare, offered to save before the run */
+  saves?: VcSaveTarget[];
+  busy: Busy; cancelled: boolean; abort?: () => void;
+  /* how the plan ended while a call was using it, reported once by commit! */
+  final?: Outcome;
+  /* the command waiting in commit! was quit: the host says the outcome itself */
+  orphaned?: boolean;
+}
+const plans = new WeakMap<Plan, Ticket>(), live = new Set<Ticket>();
+function free(t: Ticket) { live.delete(t); t.release?.(); t.release = undefined; }
+function drop(t: Ticket) { plans.delete(t.plan); free(t); }
+/* A plan in use ends at that use's next check, as cancelled; an unused one is gone, so a later use is refused. A use
+   that set abort decides there what cancelling means: a local write already spawned runs all its children. */
+function retire(t: Ticket) {
+  if (t.busy === 'idle') return drop(t);
+  if (t.abort) t.abort(); else t.cancelled = true;
+}
+function ended(t: Ticket, outcome: Outcome) { t.final = outcome; t.busy = 'idle'; free(t); }
+/* The issuing frame, window, input generation and view at its listing: otherwise refused. */
+function bound(t: Ticket) {
+  if (frame() !== t.frame || !t.listing()) halt('refused', 'The view or its listing changed; nothing done');
+  try { t.origin(); } catch (e) { halt('refused', Ed.errorText(e)); }
+}
+/* The pinned repository is still the one on disk: otherwise stale. */
+function identity(t: Ticket) {
+  if (t.cancelled) halt('cancelled', 'The plan was cancelled; nothing done');
+  try { t.binding(); Ed.checkWorktreeRepo(t.repo); } catch (e) { halt('stale', Ed.errorText(e)); }
+}
+function ticket(p: SchemeValue, ending = false) {
+  const t = p instanceof Plan ? plans.get(p) : undefined;
+  if (!t || t.busy !== 'idle' || t.final && !ending) return halt('refused', 'Not an issued version-control plan (already used or retired)');
+  if (L.S.threadState !== t.thread) return halt('refused', 'The plan belongs to another task');
+  return t;
+}
+function options(v: SchemeValue) {
+  const list = v === false ? [] : L.isList(v) ? L.arr(v) : halt('refused', 'OPTIONS must be a list');
+  if (list.length > OPTIONS) halt('refused', `More than ${OPTIONS} options`);
+  for (const x of list) {
+    if (typeof x === 'boolean' || x instanceof L.Sym) continue;
+    if (typeof x !== 'string' || !x.isWellFormed() || CONTROL.test(x) || x.includes('\ufffd') || [...x].reduce((n, c) => n + utf8(c), 0) > OPTION_BYTES)
+      halt('refused', 'Options are symbols, booleans and text of at most 1 KiB without control characters');
+  }
+  return list;
+}
+async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeValue> {
+  const thread = L.S.threadState!;
+  try {
+    refusal();
+    const v = selectedView(b), view = b as EdBuffer;
+    const name = op instanceof L.Sym ? op.name : '', kind = Object.hasOwn(Ed.vcWriteOps, name) ? Ed.vcWriteOps[name] : undefined;
+    if (!kind || kind.backend !== v.repo.vcs) return halt('refused', 'Unknown version-control operation for this view');
+    const given = L.isList(operands) ? L.arr(operands) : [];
+    if (given.length !== kind.operands.length) return halt('refused', `${name} takes ${kind.operands.length} target${kind.operands.length === 1 ? '' : 's'}`);
+    const resolved = given.map((x, i) => {
+      const issued = x instanceof Target ? targets.get(x) : undefined;
+      if (!issued || issued.view !== view || issued.repo !== v.repo || !issued.listing() || issued.operand.kind !== kind.operands[i])
+        return halt('refused', 'Not a target this view issued in its current listing');
+      return issued.operand;
+    });
+    const text = options(opts);
+    if ([...live].filter(t => t.thread === thread).length >= PLANS_PER_TASK) return halt('refused', `More than ${PLANS_PER_TASK} outstanding version-control plans`);
+    // Only an operation that may contact a remote takes the starting key; nothing else may consume it.
+    const key = kind.outward ? Ed.takeFreshKey() : undefined, fresh = !!key && key.buffer === view && key.ver === view.ver;
+    const t: Ticket = { plan: new Plan(), thread, frame: frame(), view, repo: v.repo, listing: v.listing,
+      origin: Vc.origin(), binding: Vc.repoBinding(v.repo), release: Ed.holdWorktreeRepo(v.repo),
+      question: null, busy: 'preparing', cancelled: false };
+    plans.set(t.plan, t); live.add(t);
+    try {
+      identity(t);
+      const prepared = await kind.prepare(v.repo, resolved, text, v);
+      identity(t); bound(t);
+      const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
+      if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
+        halt('refused', `${name}: no one-line question of at most ${QUESTION_LENGTH} characters without control characters`);
+      t.prepared = prepared; t.question = asks ? prepared.question! : null; t.busy = 'idle';
+      if (prepared.save) t.saves = Vc.saveTargets(t.repo);
+      return t.plan;
+    } catch (e) { drop(t); throw e; }
+  } catch (e) { return outcomeOf(e); }
+}
+async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
+  let t: Ticket;
+  try { t = ticket(p); } catch { return false; }
+  if (!t.question || q !== t.question || t.answer) { drop(t); return false; }
+  const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+  t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
+  try {
+    const check = () => { identity(t); bound(t); };
+    check();
+    const yes = await Ed.yesOrNo(t.question, check, true, cancel);
+    check();
+    if (!yes) { ended(t, new Outcome('declined', 'Declined; nothing done')); return false; }
+    t.busy = 'idle'; return t.answer = new Answer();
+  } catch (e) {
+    ended(t, t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done')
+      : L.isQuit(e) ? new Outcome('declined', 'Declined; nothing done') : outcomeOf(e));
+    return false;
+  } finally { t.abort = undefined; }
+}
+/* Run the prepared operation as a job of its view. Every child rechecks the repository and the witness in
+   beforeWrite, the last point before spawn; the window may change meanwhile, as for the native commands. A
+   local write is fenced from cancellation once spawned (killing Git mid-write leaves locks); a remote one is
+   killed on cancel and ends unknown. */
+function dispatch(t: Ticket): Promise<Outcome> {
+  const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
+  let started = false, spawned = false, fence: (() => void) | undefined;
+  const children = new Set<EdProc>();
+  Vc.busy.set(root, prepared.name); t.busy = 'running';
+  let job: EdJob<void>;
+  try { job = Ed.jobs.start({ name: prepared.name, owner: t.view, quiet: true }, async ctx => {
+    started = true;
+    t.abort = () => {
+      if (spawned && !prepared.remote) return; // a local write runs to its end
+      t.cancelled = true; // every later beforeWrite refuses
+      for (const c of children) c.kill('KILL');
+    };
+    ctx.onCancel(() => t.abort?.());
+    const beforeWrite = (outer?: () => Promise<void>) => async () => {
+      await outer?.();
+      identity(t);
+      if (!await prepared.witness()) halt('stale', 'The repository changed since the plan was made; nothing done');
+      identity(t);
+      if (!prepared.remote) fence ??= ctx.beginCommit();
+    };
+    /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process. */
+    const child: VcWriteChild = async (args, opts = {}) => {
+      const { input, onOut, onErr, ...rest } = opts, out: string[] = [], err: string[] = [];
+      const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite),
+        onOut: s => { out.push(s); onOut?.(s); }, onErr: s => { err.push(s); onErr?.(s); } });
+      spawned = true; children.add(p);
+      try {
+        if (t.cancelled && prepared.remote) p.kill('KILL');
+        try {
+          if (input) { Vc.worktreeScopeOf?.(t.repo)?.check(); p.write(input); }
+          p.closeStdin();
+        } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
+        return { ...await p.exit, out: out.join(''), err: err.join('') };
+      } finally { children.delete(p); }
+    };
+    try {
+      const r = await prepared.run(child);
+      result.resolve('code' in r ? exited(r) : new Outcome(r.kind, r.text));
+    } catch (e) {
+      result.resolve(spawned ? new Outcome('unknown', `${Ed.errorText(e)}; the write may have happened: refresh the view`) : outcomeOf(e));
+    } finally { fence?.(); Vc.busy.delete(root); t.abort = undefined; }
+  }); } catch (e) { Vc.busy.delete(root); throw e; }
+  void job.promise.catch(() => { if (!started) { Vc.busy.delete(root); result.resolve(new Outcome('cancelled', 'Cancelled before it started')); } });
+  return result.promise;
+}
+async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
+  let t: Ticket;
+  try { t = ticket(p, true); } catch (e) { return outcomeOf(e); }
+  plans.delete(t.plan); // consumed before any check or wait
+  committing.set(t.plan, t);
+  if (t.final) return t.final;
+  try {
+    if (decision === false || decision === intern('cancel')) return halt('cancelled', 'Nothing done');
+    if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
+      return halt('refused', 'The decision does not authorize this plan');
+    refusal(); identity(t); bound(t);
+    const idle = () => { const running = Vc.busy.get(t.repo.root); if (running) halt('refused', `${running} still runs in this repository; nothing done`); };
+    idle();
+    if (t.saves?.length) {
+      /* The save question is the host's and fresh; it saves only the buffers listed at prepare, and goes when the
+         plan is retired. */
+      const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+      t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
+      try { await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
+      refusal(); identity(t); bound(t); idle();
+    }
+    const outcome = await dispatch(t);
+    if (t.orphaned) await orphaned(t, outcome);
+    return outcome;
+  } catch (e) { return t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
+  finally { t.busy = 'idle'; free(t); }
+}
+
+const arity = (name: string, args: SchemeValue[], n: number) => { if (args.length !== n) L.signal('wrong-number-of-arguments', name, args.length); };
+Ed.blockingEditorPrimitive('vc-write-prepare', 'VIEW OP OPERANDS OPTIONS',
+  'Plan OP of the host\'s operations on OPERANDS, targets VIEW issued in its current listing, with OPTIONS (symbols, booleans, bounded text). Reads, never writes or asks. Returns the plan, or a refused or stale outcome.',
+  args => { arity('vc-write-prepare', args, 4); return prepare(args); });
+L.D<SchemeProcedure>('%vc-write-question', 'PLAN', 'The exact question the host asks for PLAN, or #f when its class asks none.', args => {
+  arity('%vc-write-question', args, 1);
+  try { return ticket(args[0]).question ?? false; } catch { return false; }
+});
+Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
+  'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
+  args => { arity('%vc-write-answer', args, 2); return answer(args); });
+/* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said by the host,
+   and its views read again when it was done, since no Scheme is left to do it. */
+const committing = new WeakMap<Plan, Ticket>();
+async function orphaned(t: Ticket, o: Outcome) {
+  if (o.kind !== 'done' && o.kind !== 'failed' && o.kind !== 'unknown') return;
+  if (o.kind === 'done') await t.prepared!.refresh?.();
+  Ed.message(o.text || `${t.prepared!.name}: done`);
+}
+const commitPrimitive = Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
+  'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome; when the command waiting for it is quit while the write runs on, the host says the outcome.',
+  args => { arity('vc-write-commit!', args, 2); return commit(args); });
+const waitCommit = commitPrimitive.gen!;
+commitPrimitive.gen = function* (args) {
+  try { return yield* waitCommit(args); }
+  catch (e) {
+    /* thrown into the wait (C-g, an interrupt): the outcome has no taker left */
+    const t = args[0] instanceof Plan ? committing.get(args[0]) : undefined;
+    if (t) t.orphaned = true;
+    throw e;
+  }
+};
+L.D<SchemeProcedure>('vc-write-cancel!', 'PLAN', 'Cancel PLAN, which has not run: #t when there was such a plan of this task. A running write stops (if it contacts a remote) when its view is killed or its job cancelled.', args => {
+  arity('vc-write-cancel!', args, 1);
+  const t = args[0] instanceof Plan ? plans.get(args[0]) : undefined;
+  if (!t || t.final || L.S.threadState !== t.thread) return false;
+  retire(t); return true;
+});
+L.D<SchemeProcedure>('vc-outcome-kind', 'OUTCOME', 'The kind of OUTCOME, a symbol; #f when OUTCOME is not an outcome (a plan).', args => {
+  arity('vc-outcome-kind', args, 1);
+  return args[0] instanceof Outcome ? intern(args[0].kind) : false;
+});
+L.D<SchemeProcedure>('vc-outcome-text', 'OUTCOME', 'The host\'s text for OUTCOME: at most 4 KiB, no control characters but newline.', args => {
+  arity('vc-outcome-text', args, 1);
+  return args[0] instanceof Outcome ? args[0].text : L.signal('wrong-type-argument', 'Expected a version-control outcome', args[0]);
+});
+
+/* A plan ends with its view, its frame and its task. */
+const priorKilled = Ed.hooks.bufferKilled;
+Ed.hooks.bufferKilled = b => {
+  for (const t of live) if (t.view === b) retire(t);
+  priorKilled?.(b);
+};
+Ed.onFrameEvent(({ type, frame: f }) => {
+  if (type !== 'blur' || !f || Ed.frameLive(f)) return;
+  for (const t of live) if (t.frame === f) retire(t);
+});
+const cancelTask = Ed.cancelLifecycleTask, finishTask = Ed.finishLifecycleTask;
+const retireTask = (state: SchemeThreadState) => { for (const t of live) if (t.thread === state) retire(t); };
+Ed.cancelLifecycleTask = state => { cancelTask(state); retireTask(state); };
+Ed.finishLifecycleTask = state => { finishTask(state); retireTask(state); };
+})();

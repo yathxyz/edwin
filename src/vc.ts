@@ -1111,20 +1111,35 @@ const pathLabel = (s: string) => s.replace(/[\\>,:\u0000-\u001f\u007f-\u009f\u20
   if (n >= 0xdc80) return '\\x' + (n - 0xdc00).toString(16);
   return ch === '\\' || n < 32 ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
 });
-/* Offer to save the changed buffers that visit a file in REPO before DOING (`committing`, `jj new`), owner
-   decision 12: ask. One question for them all; n goes on with what the files hold. */
-async function offerSave(r: VcRepo, doing: string) {
+/* The changed buffers that visit a file in REPO, each as it is now. */
+function saveTargets(r: VcRepo): VcSaveTarget[] {
   const under = r.root === '/' ? '/' : r.root + '/';
-  const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file));
-  if (!bs.length) return;
-  const what = bs.length === 1 ? pathLabel(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${pathLabel(r.root)}`;
-  const atOrigin = origin(r), targets = bs.map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
+  /* never a file of the repository's own store */
+  const store = (f: string) => f.slice(under.length).split('/').some(s => s === '.git' || s === '.jj');
+  return E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !store(b.file) && !H.remoteFiles?.isPath(b.file))
+    .map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
+}
+/* Offer to save TARGETS, by default the changed buffers that visit a file in REPO, before DOING (`committing`,
+   `jj new`), owner decision 12: ask. One question for them all; n goes on with what the files hold. A buffer
+   changed since it was listed refuses before it is saved. The question names them, as many as fit in 200
+   characters, and counts the rest. */
+async function offerSave(r: VcRepo, doing: string, targets = saveTargets(r), cancel?: EdPromptCancel) {
+  if (!targets.length) return;
+  const under = r.root === '/' ? '/' : r.root + '/';
+  let what = '', named = 0;
+  for (const t of targets) {
+    const l = pathLabel(t.file!.slice(under.length)), label = l.length > 200 ? l.slice(0, 199) + '…' : l;
+    if (named && what.length + 2 + label.length > 200) break;
+    what = named++ ? `${what}, ${label}` : label;
+  }
+  if (named < targets.length) what += ` and ${targets.length - named} more`;
+  const atOrigin = origin(r);
   const checkTarget = ({ b, file, ver, dirty }: typeof targets[number]) => {
     if (!Ed.bufferLive(b) || b.file !== file || b.ver !== ver || b.dirtyGeneration !== dirty)
       signal('user-error', 'The buffers to save changed; no further buffers saved');
   };
   const check = () => { atOrigin(); targets.forEach(checkTarget); };
-  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`, check, true)) { Ed.message('Nothing saved'); return; }
+  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`, check, true, cancel)) { Ed.message('Nothing saved'); return; }
   check();
   for (const target of targets) {
     atOrigin();
@@ -1335,6 +1350,8 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
+/* The write that runs in the background, by repository root: one at a time, whichever command started it. */
+const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, offerSave, conflicts, pathLabel };
+  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy };
 })();

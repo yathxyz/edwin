@@ -671,7 +671,8 @@ in
   # with one description at once and with both through the buffer as one --message= (a message that starts like
   # -R and --config) and with a parent described by only a space through the buffer too, a merge, immutable
   # changes and a change on an immutable parent refused before anything is written, jj's refusal of the root
-  # said, a divergent change acted on by commit_id(); nothing under the replay. jj's rewrites
+  # said, a divergent change acted on by commit_id(); o stopped by C-g or a killed log while jj new runs still
+  # updating the checkout; a timed-out checkout update said as such; nothing under the replay. jj's rewrites
   # (test/vc-jj-rewrite.test.mts): r on a change and r on another rebasing it with its descendants (rebase --source
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
   # kept across g r and cleared, n, an immutable source and a cycle jj refuses; u naming a snapshot of the working
@@ -761,9 +762,9 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off|save first:|separate consent' \
           ${edwin}/edwin/test/vc-{commit,history,remote,rebase,sequencer}.test.mts

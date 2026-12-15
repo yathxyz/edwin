@@ -1,6 +1,7 @@
 /// <reference path="../../src/lifecycle-files.d.ts" />
 /// <reference path="../../src/lifecycle-revert.d.ts" />
 /// <reference path="../../src/worktree-apply.d.ts" />
+/// <reference path="../../src/vc-write.d.ts" />
 /// <reference path="../../src/lifecycle-rename.d.ts" />
 /* The native host (DT1): the same names as host-browser.ts and host-node.cts (R4.1), for Edwin's core inside
    the desktop shell (native, a Rust program with V8 in it). The shell gives it __n, its natives:
