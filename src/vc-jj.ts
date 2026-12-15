@@ -932,14 +932,24 @@ async function rewritable(r: VcRepo, op: string, change: VcWriteOperand, doing: 
 }
 /* A message written in the host's `*jj-KIND: NAME*`, from TEXT, the comment lines HEAD under it. A message jj did
    not take is kept, by workspace root, kind and change id: the next plan of that kind on that change starts from
-   it, until its buffer opens. */
-const kept = new Map<string, string>();
-function jjMessage(r: VcRepo, kind: string, i: JjInfo, text: string, head: string[]): VcWriteMessage {
+   it, until its buffer opens. The last KEPT are kept, the oldest let go. ARG: it is given as one argument, so it
+   has no NUL and fits the system's limit on one (128 KiB with the switch). */
+const kept = new Map<string, string>(), KEPT = 16, ARG = 128 * 1024 - 64;
+function jjMessage(r: VcRepo, kind: string, i: JjInfo, text: string, head: string[], arg = false): VcWriteMessage {
   const key = r.root + '\0' + kind + '\0' + i.change;
   return {
     name: `*jj-${kind}: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`,
     text: (kept.get(key) ?? text) + '\n' + head.map(l => 'JJ: ' + l).join('\n') + '\n', comment: 'JJ:',
-    keep: msg => { if (msg === null) kept.delete(key); else kept.set(key, msg); },
+    keep: msg => {
+      kept.delete(key);
+      if (msg === null) return;
+      kept.set(key, msg);
+      if (kept.size > KEPT) kept.delete(kept.keys().next().value!);
+    },
+    check: arg ? msg => {
+      if (msg.includes('\0')) signal('user-error', `jj ${kind} takes no NUL character in the description: remove it, then finish`);
+      if (new TextEncoder().encode(msg).length > ARG) signal('user-error', `The description is too long for jj ${kind} (at most 128 KiB): shorten it, then finish`);
+    } : undefined,
   };
 }
 /* c: the change's description, written in the buffer, given to jj describe --stdin. */
@@ -963,7 +973,7 @@ const squashKind = writeKind('squash', ['change'], true, async (r, op, [change])
   return { args: msg => ['squash', '-r', rev, '--message=' + msg], message: jjMessage(r, 'squash', i, asText(into) + '\n' + asText(i.description), [
     `Squashing ${i.short} into its parent in ${shown(r.root)}: the description of what it makes, the parent's above and ${i.short}'s below.`,
     'C-c C-c squashes, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ]) };
+  ], true) };
 });
 /* S: split files the change view issued off the change it shows, into a change of their own before what is left:
    jj split -r REV --message=TEXT -- FILESETS, the files checked against what the change changed at the pinned
@@ -981,7 +991,7 @@ const splitKind = writeKind('split', ['change'], true, async (r, op, [change, ..
   return { args: msg => ['split', '-r', change.value, '--message=' + msg, '--', ...sets], message: jjMessage(r, 'split', i, asText(i.description), [
     `Splitting ${paths.map(Vc.pathLabel).join(', ')} off ${i.short} in ${shown(r.root)}: the description of the change that takes them; the rest keeps ${i.short}'s.`,
     'C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ]) };
+  ], true) };
 }, 'file');
 Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo'),
   'jj-describe': describeKind, 'jj-squash': squashKind, 'jj-split': splitKind });

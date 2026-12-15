@@ -304,8 +304,12 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
       refusal(); identity(t); bound(t); idle();
     }
     if (t.prepared!.message) {
-      /* refused or stale before anyone writes a message for nothing */
-      if (!await t.prepared!.witness()) halt('stale', 'The repository changed since the plan was made; nothing done');
+      /* refused or stale before anyone writes a message for nothing; a quit meanwhile cancels the plan */
+      t.busy = 'asking'; t.abort = () => { t.cancelled = true; };
+      let same: boolean;
+      try { same = await t.prepared!.witness(); } finally { t.abort = undefined; }
+      identity(t);
+      if (!same) halt('stale', 'The repository changed since the plan was made; nothing done');
       refusal(); identity(t); bound(t);
       return openMessage(t);
     }
@@ -322,9 +326,13 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
 function openMessage(t: Ticket): Outcome {
   const m = t.prepared!.message!, owner = frame(), w = owner.sel!, tab = owner.tab;
   let shown: EdBuffer | null = null, binding: unknown;
-  const message = Vc.message({ name: m.name, text: m.text, comment: m.comment, beforeFinish: async () => {
-    if (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== shown || w.displayBinding !== binding)
-      L.signal('user-error', 'The message view changed; nothing done');
+  /* a refusal here keeps the text for the next plan: a buffer whose window went can never be finished */
+  const message = Vc.message({ name: m.name, text: m.text, comment: m.comment, beforeFinish: async (_check, msg) => {
+    try {
+      if (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== shown || w.displayBinding !== binding)
+        L.signal('user-error', 'The message view changed; nothing done: abort it (C-c C-k), the next try starts from its text');
+      m.check?.(msg);
+    } catch (e) { m.keep(msg); throw e; }
   } });
   shown = w.buffer; binding = w.displayBinding;
   m.keep(null);
@@ -345,7 +353,7 @@ async function finished(t: Ticket, msg: string) {
     o = await dispatch(t, msg);
   } catch (e) { o = t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
   finally { t.busy = 'idle'; free(t); }
-  if (o.kind !== 'done') t.prepared!.message!.keep(msg);
+  t.prepared!.message!.keep(o.kind === 'done' ? null : msg);
   await say(t, o);
 }
 

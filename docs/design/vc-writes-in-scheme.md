@@ -599,9 +599,16 @@ and `test/vc-jj-rewrite.test.mts`):
   the views again; `done` is jj's first line or `jj describe: done`, `failed` and `unknown` are
   `process-error`s, the rest user errors. The window, input generation and point are not checked at finish
   (the message buffer has the window by then); the listing check covers a refresh, a kill or another change.
-- The text kept from a try is held by the kind (by workspace root, kind and change id), told through
-  `VcWriteMessage.keep`: dropped once a buffer opens with it, kept again when a finished message's run ends
-  other than `done` (any refusal at finish included). An abort or kill of the buffer drops it.
+- The text kept from a try is held by the kind (by workspace root, kind and change id, the last 16 only),
+  told through `VcWriteMessage.keep`: dropped once a buffer opens with it, kept again when a finish is refused
+  (the buffer stays open; aborting it then leaves the text for the next try, so a buffer whose window went is
+  not lost) or a finished message's run ends other than `done`. A run that ends `done` drops it.
+- `VcWriteMessage.check` refuses at finish a message the run could not give: squash and split pass it as one
+  argument, so a NUL or more than 128 KiB is refused there, the buffer kept open, rather than failing at spawn.
+- `vc-message-finish` refuses a buffer that is narrowed or has a closed fold (for every message, Git's
+  included): the message given is the whole buffer, so none of it may be hidden from the person finishing it.
+- A quit while `vc-write-commit!` checks the witness before the buffer opens cancels the plan, as during the
+  save question: no buffer opens after the command was interrupted.
 - Only a plan opens a message buffer: no primitive opens one, a plan alone opens nothing, and a buffer Scheme
   makes in `vc-message-mode` under the same name has no waiting write, so `C-c C-c` there does nothing and a
   plan whose name is taken is `refused`.

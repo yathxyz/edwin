@@ -98,11 +98,18 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   return promise;
 }
 
+/* The message given is the whole buffer: refused while narrowing or a closed fold hides some of it. */
+function wholeShown(b: EdBuffer) {
+  if (b.restriction) signal('user-error', 'The message buffer is narrowed: widen it (C-x n w) to see the whole message, then finish');
+  if (b.folds?.length) signal('user-error', 'The message buffer has closed folds: open them (z R) to see the whole message, then finish');
+}
 CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', async () => {
-  const key = Ed.takeFreshKey(), b = cur(), p = pendingOf(b), text = b.text, ver = b.ver, msg = cleanMessage(text, p.comment);
+  const key = Ed.takeFreshKey(), b = cur(), p = pendingOf(b);
+  wholeShown(b);
+  const text = b.text, ver = b.ver, msg = cleanMessage(text, p.comment);
   if (!msg) signal('user-error', 'The message is empty: write one, or abort with C-c C-k');
   const atOrigin = origin(), check = () => {
-    atOrigin();
+    atOrigin(); wholeShown(b);
     if (b.vcMessage !== p || b.ver !== ver)
       signal('user-error', 'The commit message changed while asking; nothing committed');
   };
@@ -112,7 +119,7 @@ CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what
     return false;
   }
   check();
-  if (p.beforeFinish) { await p.beforeFinish(check); check(); }
+  if (p.beforeFinish) { await p.beforeFinish(check, p.raw ? text : msg); check(); }
   const owner = messageOwners.get(b)!;
   messageOwners.delete(b);
   settle(b, p.raw ? text : msg);

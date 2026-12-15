@@ -593,6 +593,103 @@ test('a describe jj fails keeps its text for the next try, and the views are rea
   await keys('C-c C-k');
 });
 
+test('a describe message partly hidden by narrowing or a closed fold is not finished', async () => {
+  await openLog();
+  onChange(C);
+  const n = proc.calls.length, before = descriptionOf(ws, `change_id(${C})`);
+  await keys('c');
+  const b = await messageBuffer('*jj-describe: ws*');
+  b.text = 'hidden\nshown\n';
+  ed.eval('(save-excursion (goto-char (point-min)) (forward-line 1) (narrow-to-region (point) (point-max)))');
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer is narrowed: widen it (C-x n w) to see the whole message, then finish');
+  assert.equal(E.current, b);
+  ed.eval('(widen)');
+  b.text = 'shown\nhidden\n';
+  Ed.setBufferFolds(b, [{ s: b.text.indexOf('\n'), e: b.text.lastIndexOf('\n') }]);
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer has closed folds: open them (z R) to see the whole message, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'describe'), []);
+  assert.equal(descriptionOf(ws, `change_id(${C})`), before);
+  Ed.setBufferFolds(b, []);
+  await keys('C-c C-k');
+});
+
+test('C-g while c checks its plan before the message: the plan is cancelled and no message buffer opens', async () => {
+  await openLog();
+  onChange(B);
+  const log = E.current, n = proc.calls.length;
+  /* the check before the buffer: jj op log with a snapshot; its exit held */
+  onSpawn = argv => { if (argv.includes('op') && argv.includes('--limit') && !argv.includes('--ignore-working-copy')) { onSpawn = null; hold = { arg: '--limit', exits: [] }; } };
+  try {
+    Ed.feedKey('c', true, undefined, true);
+    while (!hold?.exits.length) await new Promise(r => setTimeout(r, 10));
+    Ed.feedKey('C-g', true);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+  } finally { hold = null; onSpawn = null; }
+  await new Promise(r => setTimeout(r, 300));
+  await Ed.whenIdle();
+  assert.equal(Ed.getBuffer('*jj-describe: ws*'), null, 'no message buffer');
+  assert.equal(E.current, log);
+  assert.deepEqual(ops(n, 'describe'), []);
+});
+
+test('a message whose window went cannot be finished there, and its text is kept for the next try', async () => {
+  await openLog();
+  onChange(C);
+  await keys('c');
+  const b = await messageBuffer('*jj-describe: ws*');
+  b.text = 'written in a window that went\n';
+  /* another window, selected, shows the buffer: not the one the host opened it in */
+  const opened = E.sel;
+  await keys('C-x 2'); await keys('C-x o');
+  assert.notEqual(E.sel, opened);
+  assert.equal(E.current, b);
+  const n = proc.calls.length;
+  await keys('C-c C-c');
+  assert.match(lastMessage(), /^The message view changed; nothing done/);
+  assert.deepEqual(ops(n, 'describe'), []);
+  await keys('C-c C-k');
+  ed.eval('(delete-other-windows)');
+  await openLog();
+  onChange(C);
+  await keys('c');
+  await messageBuffer('*jj-describe: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'written in a window that went\n');
+  await keys('C-c C-k');
+});
+
+test('a squash message jj could not take as one argument is refused at finish and kept for the next s', async () => {
+  jj(ws, 'new', '-m', 'to squash', `change_id(${C})`);
+  write(path.join(ws, 'k.txt'), 'k\n');
+  jj(ws, 'status');
+  const K = changeOf(ws, '@');
+  jj(ws, 'new');
+  await openLog();
+  onChange(K);
+  const n = proc.calls.length;
+  await keys('s');
+  const b = await messageBuffer('*jj-squash: ws*');
+  b.text = 'with a \0 in it\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'jj squash takes no NUL character in the description: remove it, then finish');
+  assert.equal(E.current, b);
+  b.text = 'x'.repeat(128 * 1024) + '\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The description is too long for jj squash (at most 128 KiB): shorten it, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'squash'), []);
+  await keys('C-c C-k');
+  onChange(K);
+  await keys('s');
+  await messageBuffer('*jj-squash: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'x'.repeat(128 * 1024) + '\n', 'the last refused text');
+  await keys('C-c C-k');
+  jj(ws, 'abandon', `change_id(${K})`);
+});
+
 /* Stopping o while jj new runs: the write is local and already started, so it runs to its end, the checkout
    update included, and says so; the workspace is not left stale. The child jj new's exit is held so the stop
    comes between the two children. */

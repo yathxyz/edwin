@@ -3180,8 +3180,9 @@ interface VcMessageOptions {
   /* the message given back as the buffer holds it, uncleaned, to a program that cleans it with its own comment
      character (a git rebase); whether it is empty is still judged without COMMENT lines */
   raw?: boolean;
-  /* Run inside the finish command before handing off the text; a rejection leaves the buffer open. */
-  beforeFinish?: (check: () => void) => Promise<void>;
+  /* Run inside the finish command with the message it would give, before handing it off; a rejection leaves the
+     buffer open. */
+  beforeFinish?: (check: () => void, msg: string) => Promise<void>;
 }
 interface VcPending {
   comment: string;

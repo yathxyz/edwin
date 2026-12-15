@@ -15,6 +15,11 @@
   When `jj describe`, `squash` or `split` fails, the views are now read again, and the text is kept for the next
   try as before. Finishing a message after its log or change view was refreshed or closed says "The view or its
   listing changed; nothing done".
+- `C-c C-c` in a commit or jj message buffer is refused while the buffer is narrowed or has a closed fold, so
+  no hidden text is written as the message. A jj message whose window or frame went away can no longer be
+  finished there; aborting it keeps the text for the next try. A squash or split description with a NUL or over
+  128 KiB is refused at `C-c C-c`, the buffer kept open. C-g while `c`, `s` or `S` checks the repository no
+  longer opens the message buffer afterwards.
 - The question to save changed buffers before a commit, `jj new` or `jj edit` now names the files (as many as
   fit, then a count) and never covers buffers visiting files under `.git` or `.jj`.
 

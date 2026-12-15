@@ -455,6 +455,33 @@ test('incomplete HEAD verification refuses a rewrite even when the captured outp
   } finally { proc.spawn = spawn; }
 });
 
+test('a message partly hidden by narrowing or a closed fold is not finished: what is given is only what the person can see whole', async () => {
+  const dir = mkdir('hidden-message'), file = path.join(dir, 'a.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'a\n'); git(dir, 'add', '.');
+  visit(file); await keys('SPC g g'); await keys('c c');
+  const b = await messageBuffer('*git-commit: hidden-message*'), n = commits().length;
+  /* text put at the top, then narrowed past it */
+  b.text = 'Hidden line\nShown subject\n';
+  ed.eval('(save-excursion (goto-char (point-min)) (forward-line 1) (narrow-to-region (point) (point-max)))');
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer is narrowed: widen it (C-x n w) to see the whole message, then finish');
+  assert.equal(E.current, b);
+  assert.equal(commits().length, n);
+  ed.eval('(widen)');
+  /* the hidden line under a closed fold */
+  b.text = 'Shown subject\n\nHidden body\n';
+  Ed.setBufferFolds(b, [{ s: b.text.indexOf('\n'), e: b.text.lastIndexOf('\n') }]);
+  assert.ok(b.folds?.length, 'a closed fold');
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'The message buffer has closed folds: open them (z R) to see the whole message, then finish');
+  assert.equal(commits().length, n);
+  Ed.setBufferFolds(b, []);
+  b.text = 'Shown subject\n';
+  await keys('C-c C-c');
+  await until(() => messages(dir)[0] === 'Shown subject\n', 'the commit');
+});
+
 test('fresh input: a Scheme finish asks, and replay leaves the commit message pending', async () => {
   const dir = mkdir('pending-message'), file = path.join(dir, 'a.txt');
   git(dir, 'init', '-q', '-b', 'main');

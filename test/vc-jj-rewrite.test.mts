@@ -587,6 +587,32 @@ test('a jj-split given a file target the change view issued for another change i
   assert.equal(opCount(ws), count);
 });
 
+test('a split message jj could not take as one argument is refused at finish and kept for the next S', async () => {
+  jj(ws, 'new', '-m', 'two files', `change_id(${C})`);
+  write(path.join(ws, 'x1.txt'), '1\n'); write(path.join(ws, 'x2.txt'), '2\n');
+  jj(ws, 'status');
+  const K = changeOf(ws, '@');
+  jj(ws, 'new');
+  await showChange(K);
+  onLine('new file   x1.txt');
+  const n = proc.calls.length;
+  await keys('S');
+  const b = await messageBuffer('*jj-split: ws*');
+  b.text = 'nul \0 here\n';
+  await keys('C-c C-c');
+  assert.equal(lastMessage(), 'jj split takes no NUL character in the description: remove it, then finish');
+  assert.equal(E.current, b);
+  assert.deepEqual(ops(n, 'split'), []);
+  await keys('C-c C-k');
+  await showChange(K);
+  onLine('new file   x1.txt');
+  await keys('S');
+  await messageBuffer('*jj-split: ws*');
+  assert.equal(E.current.text.split('\nJJ: ')[0], 'nul \0 here\n');
+  await keys('C-c C-k');
+  jj(ws, 'abandon', `change_id(${K})`);
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
   await showChange(B);
   const m = proc.calls.length;

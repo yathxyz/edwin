@@ -26,7 +26,9 @@ interface VcWriteOutcome { kind: VcOutcomeKind; text: string }
 /* The message an operation runs with, written by the user in the host's buffer NAME (vc-message-mode), from TEXT,
    its comment lines those starting with COMMENT. KEEP is told null once the buffer is open (what it kept is in
    the buffer now), and the message when a run with it ends other than done, for the next plan to start from. */
-interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void }
+/* The message buffer's name, text and comment prefix; KEEP keeps a message not taken for the next plan (null lets it
+   go); CHECK refuses a message the run could not give (it is kept and the buffer stays open). */
+interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void; check?(msg: string): void }
 /* What an operation's prepare read: its class, the question it asks when its class needs one, what its job is
    called, whether it contacts a remote (cancellable after spawn), what it offers to save first (the phrase of the
    save question: `jj new`; vc-write-commit! asks it fresh about the repository's changed buffers as they were at
