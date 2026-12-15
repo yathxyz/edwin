@@ -760,7 +760,7 @@ edit.sock client.
   These guards are the hub's: an older Workbench hub or another server at the configured URL may lack them,
   so keep `steer` off unless the hub is known to enforce them.
   If the hub refuses a guarded action, Edwin does not retry without the guard.
-  Revive has no hub-side guard: if the hub replaces the session after Edwin checks it, revive can act on the replacement.
+  Revive is refused: the hub's revive route cannot be bound to a session incarnation.
   `C-c C-c` then sends a draft and `C-c a !` answers permissions/elicitations. Resource attachments,
   named reuse and several destinations are `agent-prompt-*` commands. Drafts live under stateDir/agent-prompts.
   Only configured prompt-store writers take the exclusive lock. Without `agentHub`, startup, recovery

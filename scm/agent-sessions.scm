@@ -75,6 +75,66 @@
     (agent-list-expand! (vector-ref view 0) (not (vector-ref view 3))))
   #f)
 
+;; Steering the session the current transcript or session list row shows. The host takes only its VIEW or ROW handle,
+;; and a mode or value only as an index into the offers it gave for that handle. A device key pressed on the view or
+;; row sends at once; any other start asks a fresh y, and remove always asks. Gives (HANDLE . LABEL).
+(define (agent-sessions--here)
+  (let ((view (agent-view)) (lst (agent-list)))
+    (cond (view (cons (vector-ref view 0) (vector-ref view 1)))
+          ((and lst (agent-sessions--row-at lst (line-number-at-pos)))
+           => (lambda (r) (when (vector-ref r 3) (user-error "Reported session is read-only and cannot be steered"))
+                      (cons (vector-ref r 0) (vector-ref r 2))))
+          (else (user-error "No agent session here")))))
+;; The index of the label chosen from LABELS.
+(define (agent-sessions--choose prompt labels #!optional initial)
+  (let loop ((ls labels) (i 0) (input (completing-read prompt labels #f #t (or initial ""))))
+    (cond ((null? ls) (user-error "No such choice"))
+          ((equal? (car ls) input) i)
+          (else (loop (cdr ls) (+ i 1) input)))))
+(define agent-sessions--steering
+  '(agent-session-cancel agent-session-remove agent-session-mode agent-session-config agent-session-quick-prompt))
+(when (bound? 'agent-act)
+  (define-command (agent-session-cancel)
+    "Cancel the turn of the session shown here, without ending the session (c)."
+    (interactive)
+    (message (if (agent-act (car (agent-sessions--here)) 'cancel) "Asked the agent to cancel its turn" "Not cancelled"))
+    #f)
+  (define-command (agent-session-remove)
+    "End and forget the session shown here, after a fresh y (D)."
+    (interactive)
+    (message (if (agent-act (car (agent-sessions--here)) 'remove) "Session removed" "Not removed"))
+    #f)
+  (define-command (agent-session-mode)
+    "Choose one of the modes the session shown here offers (m)."
+    (interactive)
+    (let* ((h (car (agent-sessions--here))) (i (agent-sessions--choose "Mode: " (agent-offers h 'mode))))
+      (message (if (agent-act h 'mode i) "Mode change sent" "Mode not changed")))
+    #f)
+  (define-command (agent-session-config)
+    "Set one of the configuration options the session shown here offers (o)."
+    (interactive)
+    (let* ((h (car (agent-sessions--here))) (options (agent-offers h 'config))
+           (i (agent-sessions--choose "Option: " (map (lambda (o) (vector-ref o 0)) options)))
+           (o (list-ref options i))
+           (j (agent-sessions--choose (string-append (vector-ref o 0) ": ") (vector-ref o 2) (vector-ref o 1))))
+      (message (if (agent-act h 'config i j) "Option change sent" "Option not changed")))
+    #f)
+  (define-command (agent-session-quick-prompt #!optional text)
+    "Send a one-line prompt, or TEXT, to the session shown here through a durable draft (P): at once when a device RET
+ends the line, else after a fresh y. A failed or ambiguous delivery leaves the draft for agent-prompt-open."
+    (interactive)
+    (let ((here (agent-sessions--here)))
+      (message (if (agent-quick-prompt (car here) text)
+                   (string-append "Prompt sent to " (cdr here))
+                   "Prompt not sent; agent-prompt-open reopens its draft")))
+    #f)
+  (for-each (lambda (c) (set-command-cooperative! c) (put c 'evil-repeat 'abort)) agent-sessions--steering)
+  (for-each (lambda (binding) (define-key agent-transcript-mode-map (car binding) (cdr binding)))
+            '(("c" . agent-session-cancel) ("m" . agent-session-mode) ("o" . agent-session-config)
+              ("P" . agent-session-quick-prompt)))
+  (for-each (lambda (binding) (define-key agent-sessions-mode-map (car binding) (cdr binding)))
+            '(("c" . agent-session-cancel) ("D" . agent-session-remove))))
+
 (for-each set-command-cooperative! '(agent-sessions agent-session-open-row agent-sessions-refresh))
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
           '(agent-sessions agent-session-open-row agent-sessions-refresh agent-sessions-toggle-exited

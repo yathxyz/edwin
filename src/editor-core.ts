@@ -5608,7 +5608,7 @@ let commandKey: EdFreshKey | undefined;
 const freshKeys = new WeakMap<SchemeThreadState, EdFreshKey>();
 function freshKey(): EdFreshKey {
   const b = E.current;
-  return { frame: FS(), window: selWin(), generation: selectionGeneration, buffer: b, ver: b.ver, locals: b.meta?.locals };
+  return { frame: FS(), window: selWin(), generation: selectionGeneration, buffer: b, ver: b.ver, pt: b.pt, locals: b.meta?.locals };
 }
 function takeFreshKey(): EdFreshKey | undefined {
   const state = L.S.threadState, key = state && freshKeys.get(state);

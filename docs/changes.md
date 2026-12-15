@@ -11,6 +11,9 @@
   chat id. `gptel-model-select` takes only a model the backend lists (empty still resets to the preset's). A chat
   topic or pi session name is 1 to 256 characters, a rewrite instruction at most 4096. A renamed `*gptel*` buffer is
   no longer a chat buffer.
+
+## 0.15.0
+
 - The Brain dashboard (`M-x brain-status`) is now Scheme (`scm/brain-agenda.scm`): its commands, keys, `?`
   menu, section headings and item lines, which `brain-status-heading` and `brain-status-item-line` lay out
   (a definition that fails or gives no line of text is reported once and the built-in line shown). It keeps
@@ -39,6 +42,12 @@
   this frame (transcripts and the session list); they no longer take a
   typed session id, and the destination picker adds one session at a time.
   `R` recalls only from the transcript in the selected window.
+- Steering a session is now Scheme (`scm/agent-sessions.scm`): cancel (`c`), mode (`m`), configuration
+  (`o`) and the quick prompt (`P`) in a transcript, cancel (`c`) and remove (`D`) in the session list.
+  They act on the session shown there, never on a typed session id. A key pressed on that view or row acts
+  at once; reached any other way (`M-x`, a macro, a timer, Scheme) each asks `y or n` naming the session,
+  and remove always asks `y or n` (it asked for a typed `yes`). If the session was replaced before you
+  answer, nothing is sent and Edwin says so. A running turn is listed in `list-jobs`, where `c` cancels it.
 - The task draft (`*Task*`: `SPC o`, `a` and `RET` in the agenda), `brain-task-add`, and the agenda's `o`
   and `q` are now Scheme (`scm/brain-agenda.scm`), with the same keys, prompts and messages. A draft whose save
   answer was lost is no longer sent again: the next `C-c C-c` asks Brain whether it has the change (and says it
