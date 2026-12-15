@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { FakeAgentHub } from './fake-agent-hub.mts';
 import { EDWIN, MAIN, edwindEnv, makeDir, nodeFlags, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
-import type { TestDir } from './edit-client.mts';
+import type { Msg, TestDir } from './edit-client.mts';
 import { AgentSessions, validateAgentHub } from '../server/agent-sessions.mts';
 import { sessionsFixture } from './agent-render-fixture.mts';
 import type { Server } from '../server/main.mts';
@@ -184,6 +184,11 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
     () => checkListRendering(hub, c, Ed));
 });
 async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnType<typeof loadEdwin>) {
+  // The incarnation the row at point stands for, as a steering action would take it.
+  const atPoint = () => {
+    const L = (globalThis as any).L, b = Ed.E.current; // any: the loaded Scheme core
+    return Ed.agentSessions.target(L.call('agent-sessions--row-at', [L.call('agent-list', [b]), Ed.lineNoB(b, b.pt)])[0]);
+  };
   const fixture = sessionsFixture();
   hub.sessions.clear(); hub.journals.clear(); hub.observed.clear();
   for (const session of fixture.sessions) Object.assign(hub.add(session.sid), session);
@@ -220,7 +225,7 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   assert.match(exitedLine(), /8 of 8/);
   const hidden = frameList(Ed)!.rows.find(r => r.id === 'finished-8')!;
   b.pt = Ed.lineStartB(b, hidden.line);
-  assert.deepEqual(Ed.agentSessions.identity(), { sid: 'finished-8', epoch: 100 });
+  assert.deepEqual({ ...atPoint() }, { sid: 'finished-8', epoch: 100 });
   Ed.feedKey('RET'); await Ed.whenIdle();
   await until(() => Ed.E.current.id === 'name:*Agent: finished-8*');
   assert.equal(Ed.E.current.meta.locals.agentSession.sid, 'finished-8');
@@ -243,7 +248,7 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   for (const row of redrawn.rows)
     assert.equal(Ed.display.strWidth(row.text), headerWidth, 'wide and combining glyphs retain the same rendered column boundaries');
   b.pt = Ed.lineStartB(b, liveRow.line);
-  assert.deepEqual(Ed.agentSessions.identity(), { sid: longSid, epoch: live.createdAt }, 'display truncation preserves the full action identity');
+  assert.deepEqual({ ...atPoint() }, { sid: longSid, epoch: live.createdAt }, 'display truncation preserves the full action identity');
   b.pt = Ed.lineStartB(b, redrawn.groupLines[0]);
   assert.throws(() => Ed.agentSessions.selected(), /No agent session/, 'redraw group lines remain non-actionable');
   Ed.feedKey('e'); await Ed.whenIdle(); await until(() => frameList(Ed)!.expanded);
@@ -1343,4 +1348,25 @@ test('review 12: rejected streaming responses close immediately and stop destroy
   assert.equal(active, 0, 'a refusal is not a draining live connection during reconnect');
   backend.stop(); await until(() => backend.requests.size === 0);
   assert.equal(active, 0); assert.equal(backend.stream, null);
+});
+
+test('a running turn is a daemon job: a second frame connection cancels it from its job list, once, at its incarnation', async t => {
+  const hub = await new FakeAgentHub().start(), dir = makeDir();
+  const tokenFile = path.join(dir.root, 'api-token'); fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });
+  dir.cfg.agentHub = { url: hub.url, tokenFile, steer: true }; fs.writeFileSync(dir.file, JSON.stringify(dir.cfg));
+  const session = hub.add('busy', [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: 'work' }] }]);
+  const child = await startEdwind(dir), first = new EditClient(dir.cfg.socket, { kind: 'frame' }), second = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  t.after(async () => { first.close(); second.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  for (const c of [first, second]) { await c.connect(); await c.hello({ caps: { editorJobs: true } }); }
+  await first.call('agent-session-open', ['busy']);
+  second.send({ t: 'editor-jobs-subscribe' });
+  let row: Msg | undefined;
+  for (let i = 0; i < 400 && !row; i++) {
+    const m = await second.next(m => m.t === 'editor-jobs');
+    row = m.rows.find((r: Msg) => r.name === 'Agent turn busy' && r.state === 'running');
+  }
+  assert.ok(row, 'the turn is listed to the other connection');
+  assert.equal((await second.call('editor-job-cancel', [row!.id])).value, true);
+  await until(() => hub.forwarded.some(a => a.sid === 'busy' && a.action === 'cancel'));
+  assert.deepEqual(hub.forwarded, [{ sid: 'busy', epoch: session.createdAt, action: 'cancel' }]);
 });

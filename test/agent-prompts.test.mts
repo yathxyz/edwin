@@ -82,6 +82,14 @@ async function press(prompt: RegExp, key: string) {
   await until(() => prompt.test((E.frame ?? E.implicit).prompt ?? ''), `expected prompt ${prompt}`);
   Ed.feedKey(key, true); await Ed.whenIdle();
 }
+// A steering call from Scheme is not a device key: it asks, and a device y answers. Settles without a question too.
+async function steered(expr: string) {
+  let settled = false; const result = run(expr); result.then(() => { settled = true; }, () => { settled = true; });
+  await until(() => settled || /y or n/.test((E.frame ?? E.implicit).prompt ?? ''), `a question for ${expr}`);
+  if (!settled) { Ed.feedKey('y', true); await Ed.whenIdle(); }
+  return result;
+}
+const VIEW = '(vector-ref (agent-view) 0)';
 const withoutId = ({ submissionId, ...body }: Msg) => (assert.match(submissionId, /^[A-Za-z0-9_-]{1,64}$/), body);
 async function mini(text: string) {
   await until(() => E.mini, 'expected a minibuffer');
@@ -389,14 +397,14 @@ test('form elicitation preserves primitive types and arrays; decline/cancel and 
 
 test('offered mode/config values reach the API and an old hub reports config unsupported', async () => {
   await frame();
-  await Ed.agentSessions.open('alpha');
+  show(await Ed.agentSessions.open('alpha'));
   hub.append('alpha', { e: 'session', via: 'new', sessionId: 'agent-alpha', modes: { currentModeId: 'ask', availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Automatic' }] }, configOptions: [{ id: 'model', name: 'Model', type: 'select', currentValue: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] }] });
-  await L.call('agent-session-mode', ['auto', 'alpha']);
+  await steered(`(let ((v ${VIEW})) (agent-offers v 'mode) (agent-act v 'mode 1))`);
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/mode')).at(-1)!.body, { epoch: target('alpha').epoch, modeId: 'auto' });
-  await L.call('agent-session-config', ['model', 'large', 'alpha']);
+  await steered(`(let ((v ${VIEW})) (agent-offers v 'config) (agent-act v 'config 0 1))`);
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/config')).at(-1)!.body, { epoch: target('alpha').epoch, id: 'model', value: 'large' });
   hub.configSupported = false;
-  try { await assert.rejects(L.call('agent-session-config', ['model', 'small', 'alpha']), /unsupported|does not support/i); }
+  try { await assert.rejects(steered(`(let ((v ${VIEW})) (agent-offers v 'config) (agent-act v 'config 0 0))`), /unsupported|does not support/i); }
   finally { hub.configSupported = true; }
 });
 
@@ -405,12 +413,14 @@ test('mode and config choices carry the incarnation whose offered options were d
   const modes = { availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Automatic' }] }, configOptions = [{ id: 'model', name: 'Model', currentValue: 'small', options: [{ value: 'small' }, { value: 'large' }] }];
   for (const action of ['mode', 'config']) {
     const sid = `options-${action}-race`, old = hub.add(sid, [{ seq: 1, e: 'session', modes, configOptions }]);
-    await Ed.agentSessions.open(sid); show(Ed.getBufferCreate('*Option selection elsewhere*'));
-    const rejected = rejectingPicker(`agent-session-${action}`, action === 'mode' ? [undefined, sid] : ['model', undefined, sid]);
-    await until(() => E.mini?.prompt === (action === 'mode' ? 'Mode: ' : 'Model: '), 'offered steering value picker');
+    show(await Ed.agentSessions.open(sid));
+    const rejected = assert.rejects(run(`(agent-session-${action})`), /session.*replaced/i);
+    if (action === 'config') { await until(() => E.mini?.prompt === 'Option: ', 'offered options'); await mini('model: Model'); }
+    await until(() => E.mini?.prompt === (action === 'mode' ? 'Mode: ' : 'model: Model: '), 'offered steering value picker');
     const mark = hub.calls.length, replacement = hub.add(sid, [{ seq: 1, e: 'session', modes, configOptions }]);
     replacement.createdAt = Math.max(replacement.createdAt, old.createdAt + 1); hub.emit('session', replacement);
-    await mini(action === 'mode' ? 'auto: Automatic' : 'large'); await rejected;
+    // Started from Scheme, it asks; the hub refuses the incarnation that was shown.
+    await mini(action === 'mode' ? 'auto: Automatic' : 'large'); await press(/y or n/, 'y'); await rejected;
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST' && c.path.endsWith(`/${action}`)).length, 0);
   }
 });
@@ -423,8 +433,9 @@ test('quick, compose, named reuse and retarget keep the incarnation shown before
     const sid = `frame-${action}-race`, old = hub.add(sid), draft = action === 'targets' ? await value('agent-prompt-create', [{ text: 'retarget content' }]) : null;
     // A destination is an incarnation this frame shows.
     await Ed.agentSessions.open(sid);
-    show(Ed.getBufferCreate('*Prompt picker elsewhere*'));
-    const rejected = action === 'quick' ? rejectingPicker('agent-session-quick-prompt', [undefined, sid])
+    // The quick prompt goes to the session its window shows; the others pick from what the frame shows.
+    if (action !== 'quick') show(Ed.getBufferCreate('*Prompt picker elsewhere*'));
+    const rejected = action === 'quick' ? assert.rejects(run('(agent-session-quick-prompt)'), /session.*replaced/i)
       : assert.rejects(run(action === 'compose' ? '(agent-prompt-compose)' : action === 'named' ? '(agent-prompt-load)' : `(agent-prompt-targets (test--draft "${draft}"))`), /session.*replaced/i);
     if (action === 'named') { await until(() => E.mini?.prompt === 'Reuse prompt: ', 'named prompt picker'); await mini('picker identity fixture'); }
     const prompt = action === 'quick' ? `Prompt ${sid}: ` : action === 'targets' ? 'Add destination (0 chosen): ' : 'Agent session: ';
@@ -449,7 +460,7 @@ test('a quick prompt from displayed transcript metadata cannot silently bind to 
   hub.sessions.set(sid, replacement);
   try {
     const mark = hub.calls.length;
-    await assert.rejects(L.call('agent-session-quick-prompt', ['keep displayed identity']), /session.*replaced/i);
+    await assert.rejects(steered('(agent-session-quick-prompt "keep displayed identity")'), /session.*replaced/i);
     assert.equal(hub.calls.slice(mark).filter(c => c.method === 'POST' && c.path.endsWith('/prompt')).length, 0);
   } finally { hub.emit('session', replacement); show(Ed.getBufferCreate('*Prompt picker elsewhere*')); }
 });
@@ -922,9 +933,9 @@ test('a replaced incarnation is stale for cancel, remove, mode, config, revive a
     hub.sessions.set(sid, { ...structuredClone(old), createdAt: old.createdAt + 1 });
     const mark = hub.calls.length;
     if (action === 'revive') await assert.rejects(Ed.agentSessions.rpc('agent-session-revive', [sid, { epoch: old.createdAt }]), /session.*replaced/i);
-    else if (action === 'remove') { const rejected = rejectingPicker('agent-session-remove'); await mini('yes'); await rejected; }
-    else await assert.rejects(L.call(`agent-session-${action === 'send' ? 'quick-prompt' : action}`,
-      action === 'mode' ? ['auto'] : action === 'config' ? ['model', 'large'] : action === 'send' ? ['to the old incarnation'] : []), /session.*replaced/i);
+    else await assert.rejects(steered(action === 'send' ? '(agent-session-quick-prompt "to the old incarnation")'
+      : action === 'mode' || action === 'config' ? `(let ((v ${VIEW})) (agent-offers v '${action}) (agent-act v '${action} 0 0))`
+        : `(agent-act ${VIEW} '${action})`), /session.*replaced/i);
     assert.deepEqual(hub.calls.slice(mark).filter(c => c.method !== 'GET'), [], `${action} sent a mutation`);
     assert.deepEqual(hub.forwarded.filter(a => a.sid === sid), []);
   }
@@ -937,10 +948,9 @@ test('a SID given from Scheme must be displayed; Edwin never targets whatever th
   await value('agent-prompt-save', [await value('agent-prompt-create', [{ text: 'named for an undisplayed SID' }]), 'undisplayed SID fixture']);
   const noSid = await value('agent-prompt-create', [{ text: 'no SID' }]);
   const mark = hub.calls.length, drafts = (await value('agent-prompt-drafts') as Msg[]).length;
-  // Cancel, remove, diff, recall and visit-location take no SID: they act only on the view at point.
-  for (const [command, args] of [['agent-session-mode', ['auto', sid]], ['agent-session-config', ['model', 'large', sid]],
-    ['agent-session-quick-prompt', ['to whichever incarnation', sid]]] as const)
-    await assert.rejects(L.call(command, [...args]), /no displayed incarnation/i, command);
+  // Steering takes no SID: only a transcript view or a session list row this frame shows.
+  for (const expr of [`(agent-act "${sid}" 'cancel)`, `(agent-offers "${sid}" 'mode)`, `(agent-quick-prompt "${sid}" "to whichever incarnation")`])
+    await assert.rejects(run(expr), /Expected an agent/, expr);
   // Drafts take no SID at all: only a transcript view or a session list row this frame shows.
   for (const expr of [`(agent-draft "${sid}")`, `(agent-draft-targets (test--draft "${noSid}") '("${sid}"))`])
     await assert.rejects(run(expr), /Expected an agent/, expr);

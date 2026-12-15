@@ -53,7 +53,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
     locals: id => buffers.get(id)?.meta?.locals,
     updateLocals,
     notify: (_level, text) => Ed.message(text),
-    yieldTurn: () => new Promise(resolve => setTimeout(resolve, 0)),
+    yieldTurn: () => new Promise(resolve => setTimeout(resolve, 0)), jobs: Ed.jobs,
     publish(view) {
       if (!view.valid()) throw new Error('Agent view was closed; reopen it');
       const id = 'name:' + view.name, b = buffers.get(id) ?? make(id, view.name);

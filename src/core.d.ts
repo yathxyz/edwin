@@ -1255,7 +1255,7 @@ interface EdKeyEvent {
 /* What the selected buffer was when a device key started a command (Ed.takeFreshKey). */
 interface EdFreshKey {
   readonly frame: EdFrameState; readonly window: EdWindow | null | undefined; readonly generation: number;
-  readonly buffer: EdBuffer; readonly ver: number; readonly locals: unknown;
+  readonly buffer: EdBuffer; readonly ver: number; readonly pt: number; readonly locals: unknown;
 }
 /* An entry of the key queue: K, typed by the user (REAL) or replayed. */
 interface EdQueuedKey {
@@ -1860,11 +1860,14 @@ interface EdApi {
     show(id: string): Promise<EdBuffer>;
     open(sid: string, epoch?: number): Promise<EdBuffer>;
     selected(): string;
-    identity(sid?: string): { sid: string; epoch: number };
     isList(buffer: EdBuffer): boolean;
     state(buffer: EdBuffer): EdAgentSessionState;
     onChange(buffer: EdBuffer, fn: (state: EdAgentSessionState) => void): () => void;
     target(handle: SchemeValue): { sid: string; epoch: number };
+    /* signals that the session HANDLE showed was replaced or closed since WHEN, so nothing was sent */
+    still(handle: SchemeValue, when: string): void;
+    /* a check that signals once the command's frame no longer has the keyboard */
+    inFrame(): () => void;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };

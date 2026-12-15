@@ -43,7 +43,7 @@ export class AgentSessions extends AgentSessionOwner<SBuf> {
         for (const c of server.clients) if (c.hello && !c.closed && c.kind !== 'cli') c.send({ t: 'msg', level, text });
       },
       debug: (method, status) => server.log.debug('agent-api', { method, status }),
-      yieldTurn
+      yieldTurn, jobs: server.Ed?.jobs
     });
     this.server = server;
   }

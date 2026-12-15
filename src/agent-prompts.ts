@@ -4,30 +4,11 @@ globalThis.Ed.installAgentPrompts = function (steer: boolean) {
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, H = Ed.hooks;
 const { CMD, signal, intern } = L;
 type Json = Record<string, any>; // any: ACP and JSON Schema wire values
-type Target = { sid: string; epoch: number };
 const object = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
 const api = () => Ed.agentSessions;
 const rpc = (cmd: string, args: unknown[] = []) => api().rpc(cmd, args);
 const cur = () => E.current;
 const metadata = (b: EdBuffer): Json | null => { const m = b.meta?.locals?.agentPrompt; return object(m) ? m : null; };
-async function sessions(): Promise<Target[]> {
-  const v = await rpc('agent-session-list');
-  const rows = Array.isArray(v) ? v : object(v) && Array.isArray(v.sessions) ? v.sessions : [];
-  return rows.filter((s: Json) => (s.kind === 'acp' || s.kind === undefined) && typeof s.sid === 'string' && typeof s.createdAt === 'number').map((s: Json) => ({ sid: s.sid, epoch: s.createdAt }));
-}
-async function readSession(): Promise<Target> {
-  const targets = await sessions(), labels = targets.map(t => `${t.sid} (${t.epoch})`);
-  if (!targets.length) return signal('user-error', 'The configured agent hub has no ACP sessions to target. Start one on the hub first.');
-  const selected = await Ed.readMini('Agent session: ', '', () => labels, { require: true });
-  return targets[labels.indexOf(selected)];
-}
-async function targetOrRead(given?: SchemeValue): Promise<Target> {
-  // A given SID addresses the incarnation a view displays, never whatever the hub now lists under it.
-  if (typeof given === 'string' && given) return api().identity(given);
-  const locals = cur().meta?.locals;
-  if (locals?.agentSession || api().isList(cur())) return api().identity();
-  return readSession();
-}
 /* A draft consumer waits for the daemon's ack, not just for the local command to finish. */
 const pending = new Map<string, Set<(error?: string) => void>>();
 H.syncBufferState = m => {
@@ -75,38 +56,6 @@ H.bufferMeta = (b, locals, ver) => {
 }
 
 if (steer) {
-CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt through a durable draft: at once when a device RET submitted it, else after a fresh y. A failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
-  const check = inFrame(), target = await targetOrRead(sid); check();
-  let fresh = false;
-  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '', null, { onFreshSubmit: () => { fresh = true; } }); check();
-  const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string; check();
-  // The device RET confirmed this text for this destination; TEXT from Scheme asks like any draft's send.
-  const sent = fresh ? await rpc('agent-prompt-send', [id, [target], body]) : await confirmSend(id, check);
-  Ed.message(sent ? `Prompt sent to ${target.sid}` : 'Prompt not sent; agent-prompt-open reopens its draft');
-  return false;
-});
-CMD('agent-session-mode', '', '&optional MODE SID', 'Choose an offered ACP mode; hub errors remain errors.', async ([value, sid]: SchemeValue[]) => {
-  const target = await targetOrRead(sid), info = await rpc('agent-session-details', [target.sid, target.epoch]) as Json;
-  const modes = info.modes?.availableModes || info.availableModes || [];
-  if (!modes.length) signal('user-error', 'This session offers no modes');
-  const labels = modes.map((m: Json) => `${m.id}: ${m.name || m.id}`);
-  const mode = typeof value === 'string' ? value : modes[labels.indexOf(await Ed.readMini('Mode: ', '', () => labels, { require: true }))].id;
-  if (!modes.some((m: Json) => m.id === mode)) signal('user-error', 'That mode was not offered');
-  await rpc('agent-session-mode', [target.sid, { modeId: mode, epoch: target.epoch }]); return false;
-});
-CMD('agent-session-config', '', '&optional ID VALUE SID', 'Set an ACP configuration option; older hubs report this route as unsupported.', async ([id, value, sid]: SchemeValue[]) => {
-  const target = await targetOrRead(sid), info = await rpc('agent-session-details', [target.sid, target.epoch]) as Json, options = info.configOptions || [];
-  if (!options.length) signal('user-error', 'This session offers no configuration options');
-  const labels = options.map((o: Json) => `${o.id}: ${o.name || o.id}`);
-  const chosen = typeof id === 'string' ? options.find((o: Json) => o.id === id) : options[labels.indexOf(await Ed.readMini('Option: ', '', () => labels, { require: true }))];
-  if (!chosen) signal('user-error', 'That option was not offered');
-  const choices: Json[] = (chosen.options || []).flatMap((o: Json) => Array.isArray(o.options) ? o.options : [o]);
-  const values = choices.map(o => String(o.value));
-  const selected = value === undefined ? await Ed.readMini(`${chosen.name || chosen.id}: `, String(chosen.currentValue ?? ''), () => values, { require: true }) : value;
-  const option = choices.find(o => String(o.value) === String(selected));
-  if (!option) return signal('user-error', 'That value was not offered');
-  await rpc('agent-session-config', [target.sid, { id: chosen.id, value: option.value, epoch: target.epoch }]); return false;
-});
 async function fieldValue(name: string, schema: Json, required: boolean): Promise<unknown> {
   const label = `${schema.title || name}${required ? '' : ' (optional, blank skips)'} [${schema.type || 'string'}]: `;
   if (schema.type === 'boolean') {
@@ -218,11 +167,7 @@ function draftOf(x: SchemeValue): string {
   if (h.frame !== here()) return signal('user-error', 'This draft handle belongs to another frame') as never;
   return h.id;
 }
-/* Signals when the command's frame no longer has the keyboard; a later await in it must not act elsewhere. */
-function inFrame() {
-  const frame = here();
-  return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
-}
+const inFrame = () => api().inFrame();
 const record = (d: Json): SchemeValue => [handleFor(d.id) as unknown as SchemeValue, String(d.id).slice(20, -1), typeof d.name === 'string' && d.name ? label(d.name) : false,
   L.listOf(labels(d.targets)), L.listOf(labels(d.possiblySent)), L.listOf(labels(d.pending))];
 /* A send delivers the text and destinations as they were when the user confirmed them: the device key that
@@ -296,6 +241,18 @@ block('agent-draft-leave', 'DRAFT', 'Save DRAFT durably, unsent, once its edits 
   const id = draftOf(x), check = inFrame();
   await synced(id); check();
   await rpc('agent-prompt-abandon', [id]); return true;
+});
+/* A one-line prompt for the session TARGET shows, delivered through a new durable draft. The host reads the line, which
+   names the session: a device RET ending it sends at once; TEXT given by Scheme asks a fresh y like any draft's send. */
+if (steer) block('agent-quick-prompt', 'TARGET [TEXT]', 'Send TEXT, at most 65536 characters, or a line read in the minibuffer, to the session TARGET, a transcript VIEW or session list ROW of this frame, shows. Returns #t once sent, #f when declined; a failed or ambiguous delivery signals and leaves the draft recoverable.', async ([x, given]) => {
+  const target = api().target(x), frame = inFrame(), check = () => { frame(); api().still(x, 'you confirmed'); };
+  let fresh = false;
+  const text = L.absent(given) || given === false
+    ? await Ed.readMini(`Prompt ${label(target.sid)}: `, '', null, { onFreshSubmit: () => { fresh = true; } })
+    : bounded(given, 65536, 'Prompt');
+  frame(); api().still(x, 'you typed the prompt');
+  const id = await rpc('agent-prompt-create', [{ ...target, text }]) as string; check();
+  return !!(fresh ? await rpc('agent-prompt-send', [id, [target], text]) : await confirmSend(id, check));
 });
 if (steer) block('agent-draft-send', 'DRAFT', 'Send DRAFT as #(SENT REMAINING POSSIBLY-SENT), or #f when declined: at once when a device key started this command in DRAFT\'s buffer, unchanged since, else after a fresh y for the destinations shown. Delivery failures signal, the draft retained.', async ([x]) => {
   const key = Ed.takeFreshKey(), id = draftOf(x), r = await confirmSend(id, inFrame(), key);

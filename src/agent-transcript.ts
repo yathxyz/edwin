@@ -173,8 +173,7 @@ CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdo
   E.aux.set(MODE + ':motion', map); E.aux.set(MODE + ':normal', map);
   for (const [key, cmd] of [
     ['g r', 'agent-sessions-refresh'], ['q', 'quit-window'],
-    ...(steer ? [['P', 'agent-session-quick-prompt'], ['c', 'agent-session-cancel'], ['!', 'agent-session-answer'],
-      ['m', 'agent-session-mode'], ['o', 'agent-session-config']] : []),
+    ...(steer ? [['!', 'agent-session-answer']] : []),
   ]) {
     Ed.defineKey(map, key, intern(cmd));
   }

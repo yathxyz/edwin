@@ -276,6 +276,10 @@ function target(x: SchemeValue): { sid: string; epoch: number } {
   if (!s.row.sid || typeof h.epoch !== 'number') return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
   return { sid: s.row.sid, epoch: h.epoch };
 }
+/* Signals, distinctly from a handle already stale when the command began, that what was shown changed since WHEN. */
+function still(x: SchemeValue, when: string) {
+  try { target(x); } catch { signal('user-error', `The session shown was replaced or closed since ${when}; nothing was sent`); }
+}
 Ed.blockingEditorPrimitive('%agent-sessions-open', 'SHOW?', 'Open the session list, refreshed from the hub, and show it when SHOW? (internal).', async ([display]) => openList(L.truthy(display)));
 Ed.blockingEditorPrimitive('%agent-session-reopen', '', 'Open the session in the current transcript again and return #t, or #f when the current buffer shows no session (internal).', async () => {
   const b = E.current, frame = here(), s = b.meta?.locals?.agentSession as { sid: string } | undefined;
@@ -300,18 +304,13 @@ function selected(): string {
   const sid = r?.sid || s?.sid;
   return sid || signal('user-error', 'No agent session here') as never;
 }
-function identity(sid = selected()): { sid: string; epoch: number } {
-  // Prefer the selected view's displayed incarnation, not newer control-state metadata.
-  for (const b of [E.current, ...E.buffers.filter(b => b !== E.current)]) {
-    const session = b.meta?.locals?.agentSession as { sid: string; observed?: boolean; epoch?: number } | undefined;
-    if (session?.sid === sid && !session.observed && typeof session.epoch === 'number') return { sid, epoch: session.epoch };
-    const r = list?.buffer === b ? list.shown.find(s => s.row.sid === sid) : undefined;
-    if (typeof r?.row.epoch === 'number') return { sid, epoch: r.row.epoch };
-  }
-  return signal('user-error', 'No displayed incarnation for this session; select it explicitly') as never;
-}
 const isList = (b: EdBuffer) => list?.buffer === b;
-Ed.agentSessions = { rpc, show, open, selected, identity, isList, state, onChange, target };
+/* Signals when the command's frame no longer has the keyboard; a later await in it must not act elsewhere. */
+function inFrame() {
+  const frame = here();
+  return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
+}
+Ed.agentSessions = { rpc, show, open, selected, isList, state, onChange, target, still, inFrame };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
@@ -330,16 +329,85 @@ CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a di
   const cwd = await Ed.readMini('Agent directory (on ' + host + '): ', '', null);
   await show(await rpc('agent-session-start', [{ agent, host, cwd }]) as string); return false;
 });
-CMD('agent-session-cancel', '', '', 'Cancel the displayed session turn, without ending the session.', async () => { const shown = identity(); await rpc('agent-session-cancel', [shown.sid, { epoch: shown.epoch }]); return false; });
-CMD('agent-session-remove', '', '', 'End and forget the selected hub session, after confirmation.', async () => {
-  const shown = identity(); if (await Ed.readMini(`Remove ${shown.sid} (createdAt ${shown.epoch})? (yes/no) `, '', null) === 'yes') await rpc('agent-session-remove', [shown.sid, { epoch: shown.epoch }]); return false;
+/* ---------- steering for scm/agent-sessions.scm ----------
+   Scheme names a session only by a transcript VIEW or session list ROW handle of this frame, and a mode or value only
+   by its index in the offers last shown for that handle. Cancel, mode and config go out at once only when the device
+   key that started the command was pressed on that view or row (Ed.takeFreshKey); otherwise, and for remove always,
+   after a fresh y. What is confirmed is captured before the question, and the handle is checked again before dispatch. */
+interface Offer { id: string; label: string; current?: string; values?: { value: unknown; label: string }[] }
+/* THREAD is the command that was shown them; FRESH, whether the device key that started it was pressed on the handle's
+   view or row. Only that command's next mode or config action for the handle may use it, once. */
+const offers = new WeakMap<object, { frame: object; kind: string; list: Offer[]; thread: unknown; fresh: boolean }>();
+/* Whether KEY, the device key that started this command, was pressed on what handle X shows, unchanged since. */
+function under(x: SchemeValue, key: EdFreshKey | undefined): boolean {
+  if (!key) return false;
+  if (rows.has(x as object)) {
+    const h = x as unknown as Handle, s = list && list.buffer === key.buffer && key.buffer.ver === key.ver ? shownAt(list, Ed.lineNoB(key.buffer, key.pt)) : undefined;
+    return h.buffer === key.buffer && !!s && s.row.key === h.key && s.row.epoch === h.epoch;
+  }
+  const v = x as unknown as { buffer: EdBuffer; sid: string; epoch: number }, m = (key.locals as Wire | undefined)?.agentSession as Wire | undefined;
+  return v.buffer === key.buffer && m?.sid === v.sid && m?.epoch === v.epoch;
+}
+Ed.blockingEditorPrimitive('agent-offers', 'HANDLE KIND', 'What the session HANDLE shows offers: for KIND mode, up to 64 labels; for config, up to 64 options #(LABEL CURRENT VALUES), CURRENT a label or #f and VALUES up to 64 labels. Labels are at most 256 units.', async ([x, k]) => {
+  // The key is taken here, before any await, and serves only the mode or config choice from these offers.
+  const key = Ed.takeFreshKey(), thread = L.S.threadState, fresh = under(x, key);
+  const kind = L.S.sym(k).name, shown = target(x), frame = inFrame(), check = () => { frame(); target(x); };
+  if (kind !== 'mode' && kind !== 'config') return signal('wrong-type-argument', 'KIND is mode or config', k);
+  const info = await call('agent-session-details', [shown.sid, shown.epoch]) as Wire | undefined;
+  check();
+  const array = (v: unknown) => (Array.isArray(v) ? v.filter(object) : []).slice(0, PAGE);
+  const named = (o: Wire) => label(`${o.id}: ${o.name || o.id}`);
+  let list: Offer[];
+  if (kind === 'mode') {
+    list = array((info?.modes as Wire | undefined)?.availableModes ?? info?.availableModes).filter(m => typeof m.id === 'string').map(m => ({ id: m.id as string, label: named(m) }));
+    if (!list.length) return signal('user-error', 'This session offers no modes');
+  } else {
+    list = array(info?.configOptions).filter(o => typeof o.id === 'string').map(o => ({ id: o.id as string, label: named(o),
+      current: o.currentValue === undefined ? undefined : label(o.currentValue),
+      values: array(array(o.options).flatMap(v => Array.isArray(v.options) ? v.options : [v])).map(v => ({ value: v.value, label: label(v.value) })) }));
+    if (!list.length) return signal('user-error', 'This session offers no configuration options');
+  }
+  offers.set(x as object, { frame: here(), kind, list, thread, fresh });
+  return L.listOf(list.map(o => kind === 'mode' ? o.label : [o.label, o.current ?? false, L.listOf(o.values!.map(v => v.label))]));
+});
+Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the session HANDLE shows. ACTION is cancel (its turn), remove (end and forget it), mode (offer I) or config (option I, value J), as agent-offers last gave them for HANDLE; revive is refused. Returns #t once the hub accepted it, #f when declined at the question.', async ([x, a, i, j]) => {
+  // check signals once the frame lost the keyboard or the view or row no longer shows the incarnation asked about.
+  const key = Ed.takeFreshKey(), action = L.S.sym(a).name, shown = target(x), frame = inFrame(), check = () => { frame(); still(x, 'you confirmed'); };
+  const who = `${label(shown.sid)} (createdAt ${shown.epoch})`, offered = offers.get(x as object);
+  // A mode or config choice is fresh only through the key its offers took; a key is never used for another action.
+  let fresh = action === 'cancel' && under(x, key);
+  if (offered && (action === 'mode' || action === 'config')) {
+    fresh = offered.fresh && offered.thread === L.S.threadState; offered.fresh = false;
+  }
+  const pick = <T>(xs: T[] | undefined, n: SchemeValue, what: string) => (Number.isInteger(n) && xs?.[n as number]) || signal('user-error', `That ${what} was not offered`) as never;
+  let body: Wire = {}, question: string;
+  if (action === 'revive') return signal('user-error', 'Revive is refused: the agent hub has no incarnation-guarded revive route');
+  if (action === 'mode' || action === 'config') {
+    if (offered?.kind !== action || offered.frame !== here()) return signal('user-error', `Show the session's ${action} offers again first`);
+    const o = pick(offered.list, i, action === 'mode' ? 'mode' : 'option');
+    if (action === 'mode') { body = { modeId: o.id }; question = `Set ${who} to mode ${o.label}?`; }
+    else {
+      const v = pick(o.values, j, 'value');
+      if (typeof v.value !== 'string' && typeof v.value !== 'boolean') return signal('user-error', 'That value cannot be set from Edwin');
+      body = { id: o.id, value: v.value }; question = `Set ${o.label} of ${who} to ${v.label}?`;
+    }
+  } else if (action === 'cancel') question = `Cancel the turn of ${who}?`;
+  else if (action === 'remove') question = `Remove ${who}?`;
+  else return signal('wrong-type-argument', 'ACTION is cancel, remove, revive, mode or config', a);
+  if (!fresh) {
+    if (!await Ed.yesOrNo(question, check, true)) return false;
+    check();
+  }
+  // Checked before dispatch only: once sent, the hub's answer is reported whatever has the keyboard now.
+  await call(`agent-session-${action}`, [shown.sid, { ...body, epoch: shown.epoch }]);
+  return true;
 });
 }
 {
   const map = new Ed.Keymap(); L.set('agent-sessions-mode-map', map); Ed.modeParents.set('agent-sessions-mode', 'special-mode');
   E.aux.set('agent-sessions-mode:motion', map); E.aux.set('agent-sessions-mode:normal', map);
   Ed.defineKey(map, Ed.kbd('q'), intern('quit-window'));
-  if (steer) for (const [key, cmd] of [['a', 'agent-session-start'], ['c', 'agent-session-cancel'], ['D', 'agent-session-remove'], ['!', 'agent-session-answer']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
+  if (steer) for (const [key, cmd] of [['a', 'agent-session-start'], ['!', 'agent-session-answer']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
 }
 const prevMeta = H.bufferMeta;
 H.bufferMeta = (b, locals, ver) => {

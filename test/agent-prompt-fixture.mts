@@ -42,7 +42,7 @@ export async function promptFrame(mode: 'direct' | 'gen', fake: FakeAgentHub, st
     http, readCredential: () => fake.token, hash: (s: string) => s,
     onKill(fn) { kills.add(fn); return () => { kills.delete(fn); }; },
     locals: id => buffers.get(id)?.meta?.locals, updateLocals, notify() {},
-    yieldTurn: () => new Promise(resolve => setTimeout(resolve, 0)),
+    yieldTurn: () => new Promise(resolve => setTimeout(resolve, 0)), jobs: Ed.jobs,
     publish(view) {
       if (!view.valid()) throw new Error('Agent view was closed; reopen it');
       const id = 'name:' + view.name, b = buffers.get(id) ?? make(id, view.name);
