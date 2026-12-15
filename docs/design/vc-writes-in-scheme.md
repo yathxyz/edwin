@@ -481,7 +481,7 @@ before merge.
 | 3. JJ plain changes (implemented) | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
 | 4. JJ messages (implemented) | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive (implemented) | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
-| 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
+| 6. JJ bookmarks (implemented) | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
 | 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
 | 8. Git branches, tags, checkout, stash | `git-checkout`, `git-branch-create`, `-new`, `-rename`, `-delete`, `git-tag-create`, `-delete`, `git-stash`, `-index`, `-apply`, `-pop`, `-drop` | A branch name rejected by `check-ref-format` or starting with `-` is `refused`. `-D` asks fresh with the unmerged count. The branch moved after the question gives `stale`. Tag delete uses `update-ref -d` with the old oid, so a moved tag is not deleted. A stash reordered after the plan gives `stale`. Pop with a conflict gives `stopped` and keeps the stash. | +90/-230 TS, +170 Scheme | no |
 | 9. Git reset and discard | `git-reset-soft`, `-mixed`, `-hard`, `git-status-discard` | Mixed and hard ask fresh. Hard lists overwritten untracked files. A file modified or created after the question gives `stale` and nothing changes. HEAD moved by another process gives `stale`. Discard of an unmerged path or gitlink is `refused`. A hostile `git-status-discard` passing a file target from another status view is `refused`. | +60/-110 TS, +80 Scheme | yes |
@@ -673,6 +673,50 @@ Row 5 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests 
 - `C-g` while `prepare` reads quits the command itself (no outcome reaches Scheme) and retires the plan, as for
   row 4; at the question it ends `cancelled`. Once the child has started, stopping the command (`C-g`, killing
   the view) leaves the write and the checkout update to run, and the host says the outcome once.
+
+Row 6 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-remote.test.mts` and
+`test/vc-jj-ops.test.mts`):
+
+- The kinds `jj-bookmark-create` and `jj-bookmark-set` take one `change` target and one name; `-rename` no
+  target and two names (old, new); `-delete` and `-forget` no target and one name; `-track` and `-untrack` no
+  target and two (the bookmark and its remote). The table above gave rename, delete, forget and track a `bookmark`
+  target; the simplest reading that keeps authority in the host passes the typed name as an option instead and
+  has the host check it against what jj lists at the view's operation, so no `bookmark` targets are issued yet.
+  `writeKind` takes `takes`, the number of names; any other count, or an option that is not text, is `refused`.
+- A name is refused (`refused`, "NAME: Edwin does not give this name to jj; use a terminal") when it is empty,
+  has a space at either end, starts with `-`, or is over 255 bytes; control and format characters and U+FFFD are
+  already refused by `vc-write-prepare`'s option check. This also refuses deleting or forgetting a bookmark so
+  named that jj made elsewhere: the design's rule is for every name. Natively `-lead` was created, quoted.
+- The argv is today's, pinned with `--at-operation` and followed by `workspace update-stale`, as row 3:
+  `bookmark create -r REV -- "NAME"`, `bookmark set -r REV [--allow-backwards] -- "NAME"`, `bookmark rename --
+  "OLD" "NEW"`, `bookmark delete|forget -- exact:"NAME"`, `bookmark track|untrack -- "NAME"@"REMOTE"`. jj 0.45.1
+  takes a quoted name with no prefix as a glob where it takes a pattern (`delete -- '"ab*"'` deleted `ab*`, `abc`
+  and `abd`), hence `exact:`; create, set and rename take a quoted name literally, and `NAME@REMOTE` is resolved
+  exactly (`"ab*"@"origin"` matched nothing beside `abc@origin`). The tests make `a|b`, `glob:*`, `x@origin`,
+  `sp ace`, `q"x`, `ab*` and `abc`, and delete `ab*` alone.
+- Classes: create, rename, track and untrack are plain. Set is plain when the bookmark is new here, or its target
+  is an ancestor of the change (`commit_id(OLD) & ::REV`, read at the pinned operation), else destructive with
+  `Move bookmark NAME backwards or sideways to ID SUBJECT?` (a conflicted bookmark counts as sideways). Natively
+  `b s` ran jj first and asked only after jj refused; now nothing runs before the `y`. Delete and forget always ask:
+  `Delete bookmark NAME, on ID SUBJECT (p d then deletes it on its remotes)?` and `Forget bookmark NAME, on ID
+  SUBJECT (jj stops knowing it here; its remotes keep it)?`, `conflicted` or `deleted here` in place of `on ID
+  SUBJECT`. Name and subject are escaped and cut by `asked`. A kind's class now follows from whether its plan has
+  a question (`writeKind`'s `asks` only adds the no-snapshot head check before the plan reads, for set, delete,
+  forget and the row 5 kinds).
+- Checks at prepare, against `jj bookmark list --all-remotes` at the pinned operation: rename's old name and
+  delete's name must be present local bookmarks, forget's a local one (present or deleted here), track's pair an
+  untracked remote bookmark and untrack's a tracked one; otherwise `refused` ("The local bookmark NAME is not in
+  this listing; nothing done"). The witness is the pinned operation with a snapshot, so a bookmark moved by another
+  jj between plan and write gives `stale`, at the question or after it.
+- The prompts and completion stay the host's: the new blocking primitive `%jj-bookmark-read WHICH` reads, in the
+  current jj view, what `b WHICH` needs with today's prompts and candidates (the change at point's bookmarks
+  first) and returns the names as a list, which the command passes to `vc-write-run` as the options. It refuses
+  while the per-root slot is held, so nothing is asked then. The plan checks every name again, so a redefined
+  command passing its own text gains nothing a typed name would not.
+- Nothing is offered for saving: bookmarks change no files.
+- The commands join `jj--commands` (cooperative, `evil-repeat` `abort`); `n` says `Nothing moved`, `Nothing
+  deleted` or `Nothing forgotten`. They now take the per-root slot, so they are refused while a jj fetch or push
+  runs, before any prompt.
 
 ## Open questions
 

@@ -712,7 +712,14 @@ in
   # uploadpack refused (receivepack also in a non-colocated workspace, a secondary one and one whose .jj/repo is a
   # symlink), its sshCommand and ext:: remote running
   # nothing, the user's sshCommand instead, fetch's reference-transaction hook off, each with plain jj as the
-  # control; a second remote command while a push runs, and the replay, refused.
+  # control; a second remote command while a push runs, and the replay, refused. The bookmark commands are Scheme over
+  # the write interface: names that would be a switch, are too long, or have a control, format or replacement character
+  # refused; names like a revset, glob, remote bookmark or quoted string made exactly, and ab* deleted without abc; b s
+  # forward at once, backwards or sideways asked before jj runs, stale when the bookmark moved meanwhile; b d and b f
+  # always asked (a macro's y and a name typed by a macro declined); a remote bookmark not listed refused for b t. In
+  # the ops suite: b d refused before any prompt while a write runs, its question escaped and cut, C-g there
+  # cancelled, a bookmark moved meanwhile stale, a name not listed refused; a redefined b c with a change from another
+  # view or an older listing refused; C-g or a killed log while jj bookmark create runs still updating the checkout.
   # Merge, cherry-pick, revert and rebase (test/vc-sequencer.test.mts), in throwaway repositories: m m, A A (a
   # range and a single commit), _ _ (one asked, two selected in the log), r e and r u each through a conflict to
   # its end and to its abort, the status header and its todo compared at every step; going on refused while a

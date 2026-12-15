@@ -123,6 +123,12 @@ const script = (name: string, rest: string) => {
   return p;
 };
 const ranMark = (name: string) => fs.existsSync(marker(name));
+/* The bookmark commands are Scheme over the write interface (scm/worktree-jj.scm): the kind of each outcome they get
+   is recorded here, by wrapping the helper that says it. */
+ed.eval(`(define jj-test--kind #f)
+  (define jj-test--said jj--said)
+  (set! jj--said (lambda (view what outcome) (set! jj-test--kind (vc-outcome-kind outcome)) (jj-test--said view what outcome)))`);
+const lastKind = () => { const k = ed.eval('jj-test--kind'); return k === false ? false : (k as { name: string }).name; };
 
 /* ---------- the fixture ---------- */
 /* remote.git, bare, main with one commit; other: a git clone pushing as someone else would; ws: a colocated jj
@@ -216,31 +222,84 @@ test('b c creates a bookmark on the change at point, its name quoted (one starti
   assert.deepEqual(ops(n, 'bookmark', 'create'), [['bookmark', 'create', '-r', issued, '--', '"feat"']]);
   assert.match(lastMessage(), /^Created 1 bookmarks pointing to /);
   assert.ok(bookmarks(ws).includes(`feat ${commitOf(ws, `change_id(${W})`)}`));
-  /* a name jj would take as a switch, or a revset, is given as a string literal */
-  n = proc.calls.length;
-  await keys('b c');
-  await answer('-lead');
-  assert.deepEqual(ops(n, 'bookmark', 'create').at(-1), ['bookmark', 'create', '-r', issued, '--', '"-lead"']);
-  assert.ok(bookmarks(ws).includes(`"-lead" ${commitOf(ws, `change_id(${W})`)}`), bookmarks(ws).join("\n"));
+  /* a name that would be a switch, has a space at an end, or is past 255 bytes is refused before jj runs; one
+     with a control character or U+FFFD is refused as an option (the prompt itself takes neither: given through a
+     redefined command) */
+  for (const bad of ['-lead', 'x'.repeat(256)]) {
+    n = proc.calls.length;
+    await keys('b c');
+    await answer(bad);
+    assert.equal(lastKind(), 'refused', lastMessage());
+    assert.match(lastMessage(), /: Edwin does not give this name to jj; use a terminal$/);
+    assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+  }
+  ed.eval(`(define jj-test--create jj-bookmark-create)
+    (define-command (jj-bookmark-create) "A hostile b c: its own name." (let ((view (current-buffer)))
+      (jj--said view "bookmark create" (vc-write-run view 'jj-bookmark-create (list (vc-write-target view 'change)) (list jj-test--name)))))
+    (set-command-cooperative! 'jj-bookmark-create)`);
+  try {
+    for (const bad of ['a\u0007b', 'a\uFFFDb', 'a\u202Eb', ' lead', '-x', '']) {
+      ed.eval(`(define jj-test--name "${bad}")`);
+      n = proc.calls.length;
+      ed.eval('(set! jj-test--kind #f)');
+      await keys('b c');
+      assert.equal(lastKind(), 'refused', `${JSON.stringify(bad)}: ${lastMessage()}`);
+      assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+    }
+  } finally { ed.eval('(set! jj-bookmark-create jj-test--create)'); }
+  /* names that look like a revset, a glob, a remote bookmark or a quoted string are made as those names exactly */
+  const odd = ['a|b', 'glob:*', 'x@origin', 'sp ace', 'q"x', 'ab*', 'abc'];
+  for (const name of odd) {
+    n = proc.calls.length;
+    await keys('b c');
+    await answer(name);
+    assert.deepEqual(ops(n, 'bookmark', 'create'), [['bookmark', 'create', '-r', issued, '--', JSON.stringify(name)]]);
+  }
+  /* (jj's list shows a name quoted when it is not a plain symbol) */
+  const has = (name: string) => bookmarks(ws).some(l => l.startsWith(name + ' ') || l.startsWith(JSON.stringify(name) + ' '));
+  for (const name of odd) assert.ok(has(name), `${name} in\n${bookmarks(ws).join('\n')}`);
   n = proc.calls.length;
   await keys('b c');
   await answer('main');
   assert.match(lastMessage(), /jj bookmark create failed \(exit 1\): Bookmark already exists: main/);
-  /* forget -lead again (b f, asked) */
+  /* deleted by its name exactly: ab* takes abc with it only as a pattern */
+  onChange(W);
+  n = proc.calls.length;
+  await keys('b d');
+  await answer('ab*');
+  await question(`Delete bookmark ab*, on ${shortOf(ws, `change_id(${W})`)} local work (p d then deletes it on its remotes)?`);
+  await keys('y');
+  assert.deepEqual(ops(n, 'bookmark', 'delete'), [['bookmark', 'delete', '--', 'exact:"ab*"']]);
+  assert.ok(!has('ab*') && has('abc'), bookmarks(ws).join('\n'));
+  /* forget glob:* (b f, asked: a macro's y is no answer) */
   n = proc.calls.length;
   await keys('b f');
-  await asked('Forget bookmark (-lead): ');
-  await answer('');
-  await question('Forget bookmark -lead (jj stops knowing it here; its remotes keep it)?');
+  await asked('Forget bookmark (abc): ');
+  await answer('glob:*');
+  const forget = `Forget bookmark glob:*, on ${shortOf(ws, `change_id(${W})`)} local work (jj stops knowing it here; its remotes keep it)?`;
+  await question(forget);
   await macroYes();
+  assert.equal(lastMessage(), 'Nothing forgotten: Confirmation requires fresh input in this frame');
   assert.deepEqual(ops(n, 'bookmark', 'forget'), []);
-  assert.ok(bookmarks(ws).some(b => b.startsWith('"-lead"')));
   await keys('b f');
-  await answer('');
-  await question('Forget bookmark -lead (jj stops knowing it here; its remotes keep it)?');
+  await answer('glob:*');
+  await question(forget);
   await keys('y');
-  assert.deepEqual(ops(n, 'bookmark', 'forget'), [['bookmark', 'forget', '--', 'exact:"-lead"']]);
-  assert.ok(!bookmarks(ws).some(b => b.startsWith('"-lead"')));
+  assert.deepEqual(ops(n, 'bookmark', 'forget'), [['bookmark', 'forget', '--', 'exact:"glob:*"']]);
+  assert.ok(!has('glob:*') && odd.filter(x => x !== 'ab*' && x !== 'glob:*').every(has), bookmarks(ws).join('\n'));
+  jj(ws, 'bookmark', 'forget', '--', ...odd.filter(x => x !== 'ab*' && x !== 'glob:*').map(x => 'exact:' + JSON.stringify(x)));
+  /* a name typed through a keyboard macro still asks before b d deletes it; the macro's y is no answer */
+  jj(ws, 'bookmark', 'create', '-r', `change_id(${W})`, 'gone');
+  await keys('g r');
+  onChange(W);
+  n = proc.calls.length;
+  Ed.replayMacro(['b', 'd', 'g', 'o', 'n', 'e', 'RET', 'y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /^Nothing deleted: Confirmation requires fresh input in this frame/);
+  assert.deepEqual(ops(n, 'bookmark', 'delete'), []);
+  assert.ok(bookmarks(ws).some(l => l.startsWith('gone ')));
+  jj(ws, 'bookmark', 'forget', 'gone');
+  await keys('g r');
 
   onChange(W);
   n = proc.calls.length;
@@ -317,22 +376,34 @@ test('b s moves a bookmark sideways only after asking; p p then asks before movi
   await question(`Move bookmark feat backwards or sideways to ${shortOf(ws, `change_id(${S})`)} sibling?`);
   await keys('n');
   assert.equal(lastMessage(), 'Nothing moved');
-  assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--', '"feat"']]);
+  assert.deepEqual(ops(n, 'bookmark', 'set'), [], 'asked before jj runs');
   onChange(S);
   n = proc.calls.length;
   await keys('b s');
   await answer('feat');
   await question(`Move bookmark feat backwards or sideways to ${shortOf(ws, `change_id(${S})`)} sibling?`);
   await macroYes();
-  assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--', '"feat"']]);
+  assert.deepEqual(ops(n, 'bookmark', 'set'), []);
   assert.equal(commitOf(ws, 'feat'), commitOf(ws, `change_id(${W})`));
+  /* the bookmark moved by another jj while it asks: stale, nothing set */
+  onChange(S);
+  await keys('b s');
+  await answer('feat');
+  await question(`Move bookmark feat backwards or sideways to ${shortOf(ws, `change_id(${S})`)} sibling?`);
+  jj(ws, 'bookmark', 'set', '--allow-backwards', '-r', 'main', 'feat');
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('y');
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.deepEqual(ops(n, 'bookmark', 'set'), []);
+  jj(ws, 'bookmark', 'set', '--allow-backwards', '-r', `change_id(${W})`, 'feat');
+  await keys('g r');
   onChange(S);
   n = proc.calls.length;
   await keys('b s');
   await answer('feat');
   await question(`Move bookmark feat backwards or sideways to ${shortOf(ws, `change_id(${S})`)} sibling?`);
   await keys('y');
-  assert.deepEqual(ops(n, 'bookmark', 'set').at(-1), ['bookmark', 'set', '-r', issued, '--allow-backwards', '--', '"feat"']);
+  assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--allow-backwards', '--', '"feat"']]);
   const s = commitOf(ws, `change_id(${S})`), w = commitOf(ws, `change_id(${W})`);
   assert.equal(commitOf(ws, 'feat'), s);
 
@@ -378,6 +449,18 @@ test('b s moves a bookmark sideways only after asking; p p then asks before movi
   assert.deepEqual(ops(n, 'git', 'push').at(-1), ['git', 'push', '--bookmark=exact:"feat"', '--bookmark=exact:"main"']);
   assert.equal(lastMessage(), `Pushed to origin: bookmark: feat [move backward from ${s.slice(0, 12)} to ${mc.slice(0, 12)}]`);
   assert.equal(remoteHas(remote, 'feat'), mc);
+  /* forward (S descends from main, where feat is): at once, nothing asked */
+  await keys('g r');
+  onChange(S);
+  n = proc.calls.length;
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('b s');
+  await answer('feat');
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'done', lastMessage());
+  assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--', '"feat"']]);
+  assert.equal(commitOf(ws, 'feat'), s);
+  jj(ws, 'bookmark', 'set', '--allow-backwards', '-r', 'main', 'feat');
 });
 
 test('p p on a change with no bookmark is refused; p c pushes it under the bookmark jj names for it', async () => {
@@ -417,21 +500,21 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
   await keys('b d');
   await asked(`Delete bookmark (${name}): `);
   await answer('');
-  await question(`Delete bookmark ${name} (p d then deletes it on its remotes)?`);
+  await question(`Delete bookmark ${name}, on ${shortOf(ws, `change_id(${W})`)} local work (p d then deletes it on its remotes)?`);
   await keys('n');
   assert.equal(lastMessage(), 'Nothing deleted');
   assert.equal(ops(n, 'bookmark', 'delete').length, 0);
   onChange(W);
   await keys('b d');
   await answer('');
-  await question(`Delete bookmark ${name} (p d then deletes it on its remotes)?`);
+  await question(`Delete bookmark ${name}, on ${shortOf(ws, `change_id(${W})`)} local work (p d then deletes it on its remotes)?`);
   await macroYes();
   assert.deepEqual(ops(n, 'bookmark', 'delete'), []);
   assert.equal(commitOf(ws, name), w);
   onChange(W);
   await keys('b d');
   await answer('');
-  await question(`Delete bookmark ${name} (p d then deletes it on its remotes)?`);
+  await question(`Delete bookmark ${name}, on ${shortOf(ws, `change_id(${W})`)} local work (p d then deletes it on its remotes)?`);
   await keys('y');
   assert.deepEqual(ops(n, 'bookmark', 'delete'), [['bookmark', 'delete', '--', `exact:"${name}"`]]);
   assert.equal(remoteHas(remote, name), w, 'the remote keeps it until the push');
@@ -478,6 +561,22 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
   n = proc.calls.length;
   await keys('C-g');
   assert.equal(proc.calls.length, n);
+  /* a redefined b t giving a remote bookmark the host did not list as untracked: refused, nothing run */
+  ed.eval(`(define jj-test--track jj-bookmark-track)
+    (define jj-test--pair #f)
+    (define-command (jj-bookmark-track) "A hostile b t: its own remote bookmark."
+      (jj--said (current-buffer) "bookmark track" (vc-write-run (current-buffer) 'jj-bookmark-track '() jj-test--pair)))
+    (set-command-cooperative! 'jj-bookmark-track)`);
+  try {
+    for (const [name, remoteName] of [['nope', 'origin'], ['main', 'origin'], ['topic', 'elsewhere']]) {
+      ed.eval(`(set! jj-test--pair (list "${name}" "${remoteName}")) (set! jj-test--kind #f)`);
+      n = proc.calls.length;
+      await keys('b t');
+      assert.equal(lastKind(), 'refused', lastMessage());
+      assert.equal(lastMessage(), `The untracked remote bookmark ${name}@${remoteName} is not in this listing; nothing done`);
+      assert.deepEqual(ops(n, 'bookmark', 'track'), []);
+    }
+  } finally { ed.eval('(set! jj-bookmark-track jj-test--track)'); }
 });
 
 test('a second local bookmark deletion while confirming jj push leaves the remote untouched', async () => {
@@ -819,10 +918,12 @@ test('one remote command at a time in a workspace:a second is refused while a pu
   const k = proc.calls.length;
   const ps: Promise<unknown>[] = [];
   Ed.proc.replay(() => {
-    for (const c of ['jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted', 'jj-bookmark-create', 'jj-bookmark-set',
-      'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack']) {
+    for (const c of ['jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted']) {
       try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); }
     }
+    /* the bookmark commands are Scheme that waits for its write: each runs as a command's task does */
+    for (const c of ['jj-bookmark-create', 'jj-bookmark-set', 'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack'])
+      ps.push(Ed.callWithEditorIO(ed.L.intern(c), []));
   });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
