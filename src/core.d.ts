@@ -3236,10 +3236,11 @@ interface VcApi {
   start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
   run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
   runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, select: (manifest: EdProcResult) => Promise<string[]>): Promise<EdProcResult | null>;
-  /* the changed buffers visiting files in the repository, as they are now */
+  /* the changed buffers visiting files in the repository (none in .git or .jj), as they are now */
   saveTargets(r: VcRepo): VcSaveTarget[];
-  /* ask once, fresh, whether to save TARGETS (by default saveTargets) before DOING, and save exactly them on y */
-  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[]): Promise<void>;
+  /* ask once, fresh, whether to save TARGETS (by default saveTargets), named in the question, before DOING, and
+     save exactly them on y; CANCEL ends the question */
+  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<void>;
   /* the conflicts git's or jj's markers mark in a text, in order */
   conflicts(text: string): VcConflict[];
 }

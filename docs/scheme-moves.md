@@ -59,8 +59,11 @@ commands that pass a change target the jj view issued (none for redo) to
 workspace's log and change views (`%jj-refresh-views`) after `done`, jj's
 error as a `process-error` after `failed`. The host owns the rest: the argv
 pinned with `--at-operation` to the operation the view showed, the save
-question (fresh, about the buffers changed when the plan was made), the
-recheck of that operation with a snapshot before the child, and the outcome.
+question (fresh, naming the buffers changed when the plan was made, none
+under `.git` or `.jj`, and asked only when nothing else runs in the
+repository), the recheck of that operation with a snapshot before the child,
+and the outcome. Once `jj new` or `jj edit` has started, stopping the command
+does not stop the checkout update after it.
 A redefinition must keep the command cooperative
 (`set-command-cooperative!`), since it waits for the write.
 

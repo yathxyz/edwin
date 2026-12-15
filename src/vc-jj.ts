@@ -628,9 +628,13 @@ function target(): ChangeTarget {
 
 /* B as the write interface sees it (src/vc-write.ts): the change on point's line in the log, or the change the
    change view shows, valid while B shows the model it showed when this was taken. */
+/* The workspace each view a plan was made in showed, so that the views can be read again after its write even
+   when that view was killed meanwhile. */
+const planned = new WeakMap<EdBuffer, VcRepo>();
 (Ed.vcWriteViews ??= {}).jj = b => {
   if (b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return null;
   const pin = viewPin(), m = pin.model, kind = 'lines' in m ? checkedLog(b).kind : CHANGE_VIEW, version = b.ver;
+  planned.set(b, pin.r);
   return {
     repo: pin.r,
     op: pin.op,
@@ -647,6 +651,14 @@ function target(): ChangeTarget {
 
 /* Read R's log and change view again, one after the other: a change view whose change is gone (abandoned,
    squashed away) is killed. */
+/* Read again the views of the workspace at ROOT through one still open, the repository a killed view held being
+   closed with it. */
+async function rereadRoot(root: string) {
+  for (const b of E.buffers) {
+    const r = logs.get(b)?.repo ?? (b.mode === CHANGE_VIEW.mode ? Ed.vcViewRepo?.(b) : undefined);
+    if (r?.vcs === 'jj' && r.root === root) return reread(r);
+  }
+}
 async function reread(r: VcRepo) {
   const owner = frame();
   let fresh: JjLog | undefined;
@@ -951,7 +963,7 @@ function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
       const args = change ? [verb, '-r', change.value] : [verb];
       let wrote = false;
       return {
-        class: 'plain', name: `jj ${verb}`, save: verb === 'redo' ? undefined : `jj ${verb}`,
+        class: 'plain', name: `jj ${verb}`, save: verb === 'redo' ? undefined : `jj ${verb}`, refresh: () => rereadRoot(r.root),
         /* After the write itself, its operation is the approved state: the checkout update runs on it. */
         witness: async () => { if (!wrote) await requireOp(r, op, true); return true; },
         async run(child) {
@@ -959,10 +971,14 @@ function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
           if (cut(x)) return x;
           if (x.code !== 0 || x.error) return { kind: 'failed', text: `jj ${verb} failed (${x.error || `exit ${x.code}`})${jjError(x)} (see *vc-process*)` };
           wrote = true;
-          const wc = await child(['workspace', 'update-stale', atOp('@')], OP);
-          if (cut(wc)) return wc;
-          if (wc.code !== 0 || wc.error)
-            return { kind: 'failed', text: `jj ${verb} completed, but the checkout was not updated${jjError(wc)}; inspect jj status` };
+          /* The write is done: whatever ends the checkout update, the outcome says so. */
+          const stale = (kind: 'failed' | 'unknown', why: string): VcWriteOutcome =>
+            ({ kind, text: `jj ${verb} completed, but the checkout ${kind === 'failed' ? 'was not updated' : 'update did not finish'}${why}; inspect jj status` });
+          let wc: EdProcResult;
+          try { wc = await child(['workspace', 'update-stale', atOp('@')], OP); }
+          catch (e) { return stale('failed', ': ' + shown(String(Ed.errorText(e))).slice(0, 200)); }
+          if (cut(wc)) return stale('unknown', wc.timedOut ? ' (it took too long)' : wc.signal ? ` (killed by ${shown(wc.signal)})` : ' (its output was cut)');
+          if (wc.code !== 0 || wc.error) return stale('failed', jjError(wc));
           const said = (x.err.trim() ? x.err : wc.err.startsWith('Working copy') ? wc.err : '').split('\n').find(l => l.trim());
           return { kind: 'done', text: said ? shown(said.trim()) : '' };
         },
@@ -972,12 +988,11 @@ function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
 }
 Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo') });
 Ed.blockingEditorPrimitive('%jj-refresh-views', 'VIEW',
-  'Read again every jj log and change view of the workspace of VIEW, a jj log or change buffer; #f when VIEW is no longer one.',
+  'Read again every jj log and change view of the workspace VIEW showed when a write was planned in it, even if VIEW was killed since; #f when no write was planned in VIEW.',
   async ([b]) => {
-    if (!(b instanceof Ed.Buffer) || !Ed.bufferLive(b) || b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return false;
-    const r = logs.get(b)?.repo ?? Ed.vcViewRepo?.(b);
-    if (r?.vcs !== 'jj') return false;
-    await reread(r);
+    const was = b instanceof Ed.Buffer ? planned.get(b) : undefined;
+    if (!was) return false;
+    await rereadRoot(was.root);
     return true;
   });
 

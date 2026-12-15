@@ -299,7 +299,7 @@ test('save first: the changed buffers of the repository are offered, one questio
   c.text = 'c\n'; c.modified = true;
   await keys('SPC g g');
   await keys('c c');
-  assert.equal(E.prompt, `Save 2 changed buffers of ${work} before committing? (y or n) `);
+  assert.equal(E.prompt, 'Save c.txt, a.txt before committing? (y or n) ');
   await keys('n');
   await messageBuffer(NAME);
   await finish('B5\n');

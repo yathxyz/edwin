@@ -18,6 +18,7 @@ import { checkedLocalFiles } from './checked-local-files.mts';
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f) (global-auto-revert-mode 0)');
+const Vc = (globalThis as unknown as { Vc: Edwin }).Vc;
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-vc-jj-rewrite-')));
@@ -481,6 +482,59 @@ test('o offers to save the buffers listed when it was planned, in a question onl
   assert.equal(lastKind(), 'done');
   assert.equal(changeOf(w, '@-'), one);
   assert.notEqual(changeOf(w, '@'), at);
+});
+
+test('o names the files it offers to save, none in .git or .jj; while a jj fetch runs it is refused before asking; killing the view ends its question', async () => {
+  const w = mkdir('named');
+  jj(w, 'git', 'init');
+  write(path.join(w, 'm.txt'), 'm\n');
+  jj(w, 'describe', '-m', 'one');
+  jj(w, 'new');
+  const one = changeOf(w, '@-');
+  const changed = (file: string) => { const b = from(path.join(w, file)); b.text += 'changed\n'; b.modified = true; return b; };
+  write(path.join(w, 'n\tq.txt'), 'n\n');
+  write(path.join(w, '.jj', 'note'), 'store\n');
+  write(path.join(w, 'sub', '.git', 'note'), 'store\n');
+  const bufs = ['m.txt', 'n\tq.txt', path.join('.jj', 'note'), path.join('sub', '.git', 'note')].map(changed);
+  from(path.join(w, 'm.txt'));
+  await keys('SPC g J');
+  const log = E.current;
+  onChange(one);
+  const count = opCount(w), n = proc.calls.length;
+  /* a jj fetch of this workspace runs: refused before anything is asked or saved */
+  const busy: Map<string, string> = Vc.busy, root = fs.realpathSync(w);
+  busy.set(root, 'jj git fetch');
+  try { await keys('o'); } finally { busy.delete(root); }
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), 'jj git fetch still runs in this repository; nothing done');
+  assert.equal(E.prompt ?? null, null, 'nothing was asked');
+  assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'm\n', 'nothing saved');
+  /* the question names the two files of the working copy, not the stores' */
+  await keys('o');
+  assert.equal(E.prompt, `Save m.txt, ${Vc.pathLabel('n\tq.txt')} before jj new? (y or n) `);
+  /* killing the view ends the question: nothing saved, nothing written */
+  L('kill-buffer', log);
+  await until(() => E.prompt == null, 'the question to go');
+  await Ed.whenIdle();
+  assert.equal(lastKind(), 'cancelled');
+  assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'm\n', 'nothing saved');
+  assert.deepEqual(ops(n, 'new'), []);
+  assert.equal(opCount(w), count);
+  /* many files: as many named as fit, the rest counted */
+  const many = Array.from({ length: 30 }, (_, i) => `file-with-a-long-name-${String(i).padStart(2, '0')}.txt`);
+  for (const f of many) write(path.join(w, f), 'x\n');
+  jj(w, 'status'); // the files in the working copy before the log is read
+  bufs.push(...many.map(changed));
+  from(path.join(w, 'm.txt'));
+  await keys('SPC g J');
+  onChange(one);
+  await keys('o');
+  const q = E.prompt!;
+  assert.match(q, /^Save m\.txt, .*, file-with-a-long-name-\d\d\.txt and \d+ more before jj new\? \(y or n\) $/);
+  assert.ok(q.length < 300, q);
+  await keys('n');
+  assert.equal(lastKind(), 'done');
+  for (const b of bufs) Ed.closeServerBuffer(b);
 });
 
 test('under the image\'s replay none of them starts anything', async () => {

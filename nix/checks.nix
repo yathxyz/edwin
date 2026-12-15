@@ -664,7 +664,8 @@ in
   # with one description at once and with both through the buffer as one --message= (a message that starts like
   # -R and --config) and with a parent described by only a space through the buffer too, a merge, immutable
   # changes and a change on an immutable parent refused before anything is written, jj's refusal of the root
-  # said, a divergent change acted on by commit_id(); nothing under the replay. jj's rewrites
+  # said, a divergent change acted on by commit_id(); o stopped by C-g or a killed log while jj new runs still
+  # updating the checkout; a timed-out checkout update said as such; nothing under the replay. jj's rewrites
   # (test/vc-jj-rewrite.test.mts): r on a change and r on another rebasing it with its descendants (rebase --source
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
   # kept across g r and cleared, n, an immutable source and a cycle jj refuses; u naming a snapshot of the working

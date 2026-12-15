@@ -34,6 +34,8 @@ interface VcWritePrepared {
   name: string;
   remote?: boolean;
   save?: string;
+  /* read the views again after done, when the command that waited for the write was quit while it ran */
+  refresh?(): Promise<void>;
   witness(): Promise<boolean>;
   run(child: VcWriteChild): Promise<EdProcResult | VcWriteOutcome>;
 }

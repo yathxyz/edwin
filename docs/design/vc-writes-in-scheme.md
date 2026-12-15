@@ -551,6 +551,20 @@ Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.
   `refused`.
 - The commands are cooperative and do not defer: a caller that cannot wait gets `cannot-block`, and nothing
   runs after an image replay ends.
+- Retiring a plan (killing its view, C-g) once a local write has spawned does not cancel it: `retire` leaves
+  the decision to the running use's abort, so `jj new` and its checkout update both run and the outcome is
+  what they did. The views are read again through any still-open view of the workspace recorded when the plan
+  was made, so a killed view still refreshes the others. When C-g interrupts the command waiting in
+  `vc-write-commit!`, no Scheme is left to take the outcome: the host says it, and after `done` calls the
+  kind's `refresh` (`VcWritePrepared.refresh`), as the command would have.
+- `vc-write-commit!` checks the per-root slot before the save question and again after it; the question goes
+  when the plan is retired (`cancelled`). It names the files to save, bounded, and leaves out buffers under
+  `.git` and `.jj`.
+- A checkout update that fails, times out, is killed or is cut after a successful write says "jj new completed,
+  but the checkout was not updated" (`failed`) or "... the checkout update did not finish" (`unknown`).
+- Follow-up, not done: answering `y` to the save question always ends `stale`, since the save is a snapshot jj
+  sees as a new operation. A save the host made itself could be folded into the approved state (re-read the
+  operation after the save, checking that only the saved files changed) so `y` goes on to the write.
 
 ## Open questions
 

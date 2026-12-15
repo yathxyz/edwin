@@ -134,14 +134,17 @@ interface Ticket {
   busy: Busy; cancelled: boolean; abort?: () => void;
   /* how the plan ended while a call was using it, reported once by commit! */
   final?: Outcome;
+  /* the command waiting in commit! was quit: the host says the outcome itself */
+  orphaned?: boolean;
 }
 const plans = new WeakMap<Plan, Ticket>(), live = new Set<Ticket>();
 function free(t: Ticket) { live.delete(t); t.release?.(); t.release = undefined; }
 function drop(t: Ticket) { plans.delete(t.plan); free(t); }
-/* A plan in use ends at that use's next check, as cancelled; an unused one is gone, so a later use is refused. */
+/* A plan in use ends at that use's next check, as cancelled; an unused one is gone, so a later use is refused. A use
+   that set abort decides there what cancelling means: a local write already spawned runs all its children. */
 function retire(t: Ticket) {
   if (t.busy === 'idle') return drop(t);
-  t.cancelled = true; t.abort?.();
+  if (t.abort) t.abort(); else t.cancelled = true;
 }
 function ended(t: Ticket, outcome: Outcome) { t.final = outcome; t.busy = 'idle'; free(t); }
 /* The issuing frame, window, input generation and view at its listing: otherwise refused. */
@@ -211,7 +214,7 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
   try { t = ticket(p); } catch { return false; }
   if (!t.question || q !== t.question || t.answer) { drop(t); return false; }
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
-  t.busy = 'asking'; t.abort = () => { cancel.cancelled = true; cancel.onCancel?.(); };
+  t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
   try {
     const check = () => { identity(t); bound(t); };
     check();
@@ -279,22 +282,27 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
   let t: Ticket;
   try { t = ticket(p, true); } catch (e) { return outcomeOf(e); }
   plans.delete(t.plan); // consumed before any check or wait
+  committing.set(t.plan, t);
   if (t.final) return t.final;
   try {
     if (decision === false || decision === intern('cancel')) return halt('cancelled', 'Nothing done');
     if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
       return halt('refused', 'The decision does not authorize this plan');
     refusal(); identity(t); bound(t);
+    const idle = () => { const running = Vc.busy.get(t.repo.root); if (running) halt('refused', `${running} still runs in this repository; nothing done`); };
+    idle();
     if (t.saves?.length) {
-      /* The save question is the host's and fresh; it saves only the buffers listed at prepare. */
-      t.busy = 'asking';
-      await Vc.offerSave(t.repo, t.prepared!.save!, t.saves);
-      refusal(); identity(t); bound(t);
+      /* The save question is the host's and fresh; it saves only the buffers listed at prepare, and goes when the
+         plan is retired. */
+      const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+      t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
+      try { await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
+      refusal(); identity(t); bound(t); idle();
     }
-    const running = Vc.busy.get(t.repo.root);
-    if (running) return halt('refused', `${running} still runs in this repository; nothing done`);
-    return await dispatch(t);
-  } catch (e) { return outcomeOf(e); }
+    const outcome = await dispatch(t);
+    if (t.orphaned) await orphaned(t, outcome);
+    return outcome;
+  } catch (e) { return t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
   finally { t.busy = 'idle'; free(t); }
 }
 
@@ -309,9 +317,27 @@ L.D<SchemeProcedure>('%vc-write-question', 'PLAN', 'The exact question the host 
 Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
-Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
-  'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome.',
+/* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said by the host,
+   and its views read again when it was done, since no Scheme is left to do it. */
+const committing = new WeakMap<Plan, Ticket>();
+async function orphaned(t: Ticket, o: Outcome) {
+  if (o.kind !== 'done' && o.kind !== 'failed' && o.kind !== 'unknown') return;
+  if (o.kind === 'done') await t.prepared!.refresh?.();
+  Ed.message(o.text || `${t.prepared!.name}: done`);
+}
+const commitPrimitive = Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
+  'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome; when the command waiting for it is quit while the write runs on, the host says the outcome.',
   args => { arity('vc-write-commit!', args, 2); return commit(args); });
+const waitCommit = commitPrimitive.gen!;
+commitPrimitive.gen = function* (args) {
+  try { return yield* waitCommit(args); }
+  catch (e) {
+    /* thrown into the wait (C-g, an interrupt): the outcome has no taker left */
+    const t = args[0] instanceof Plan ? committing.get(args[0]) : undefined;
+    if (t) t.orphaned = true;
+    throw e;
+  }
+};
 L.D<SchemeProcedure>('vc-write-cancel!', 'PLAN', 'Cancel PLAN, which has not run: #t when there was such a plan of this task. A running write stops (if it contacts a remote) when its view is killed or its job cancelled.', args => {
   arity('vc-write-cancel!', args, 1);
   const t = args[0] instanceof Plan ? plans.get(args[0]) : undefined;

@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
-import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { fakeProc, type FakeProc, type ProcExit } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
@@ -32,6 +32,16 @@ for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'JJ_CONFIG', 'GIT
 after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
+/* Exits of a child whose argv holds HOLD are held while HOLD is set, so a run can be caught between children; a
+   child whose argv holds TIMEOUT is said to have timed out. */
+let hold: { arg: string; exits: (() => void)[] } | null = null, timeout: string | null = null;
+{
+  const spawn = proc.spawn.bind(proc);
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    if (kind === 'exit' && timeout && argv.includes(timeout)) data = { ...data as ProcExit, code: null, timedOut: true };
+    if (kind === 'exit' && hold && argv.includes(hold.arg)) hold.exits.push(() => on(kind, data)); else on(kind, data);
+  });
+}
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
@@ -401,29 +411,120 @@ test('a jj operation made between the plan and its run leaves it stale: nothing 
   Ed.closeServerBuffer(b);
 });
 
-test('a redefined jj-new passing a change handle from a closed view is refused: nothing written', async () => {
-  await openLog();
-  onChange(B);
-  ed.eval('(define jj-test--held (vc-write-target (current-buffer) (quote change)))');
-  L('kill-buffer', E.current);
-  await Ed.whenIdle();
-  await openLog();
-  onChange(B);
+test('a redefined jj-new passing a change handle from a closed view, another workspace\'s live view or an older listing is refused: nothing written', async () => {
   ed.eval(`(define jj-test--real jj-new)
-    (define-command (jj-new) "A hostile jj-new: a change its view issued before it was closed."
+    (define jj-test--held #f)
+    (define (jj-test--hold!) (set! jj-test--held (vc-write-target (current-buffer) 'change)) (if jj-test--held #t #f))`);
+  const hostile = () => ed.eval(`(define-command (jj-new) "A hostile jj-new: a change some view issued once."
       (jj--said (current-buffer) "new" (vc-write-run (current-buffer) 'jj-new (list jj-test--held) '())))
     (set-command-cooperative! 'jj-new)`);
-  const count = opCount(ws), n = proc.calls.length;
-  try {
+  const refused = async () => {
+    const count = opCount(ws), n = proc.calls.length;
     await keys('o');
     assert.equal(lastKind(), 'refused');
     assert.equal(lastMessage(), 'Not a target this view issued in its current listing');
     assert.deepEqual(ops(n, 'new'), []);
     assert.equal(opCount(ws), count);
-  } finally { ed.eval('(set! jj-new jj-test--real)'); }
+  };
+  /* a second workspace of the same repository, its log left open: B is a change there too */
+  const ws2 = path.join(root, 'ws2');
+  jj(ws, 'workspace', 'add', '--name', 'second', ws2);
+  try {
+    /* a closed view */
+    await openLog();
+    onChange(B);
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    L('kill-buffer', E.current);
+    await Ed.whenIdle();
+    await openLog();
+    onChange(B);
+    hostile();
+    await refused();
+    /* the live log of another workspace */
+    ed.eval('(set! jj-new jj-test--real)');
+    from(path.join(ws2, 'a.txt'));
+    await keys('SPC g J');
+    const log2 = E.current;
+    assert.equal(log2.name, '*jj-log: ws2*');
+    onChange(B);
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    await openLog();
+    onChange(B);
+    hostile();
+    assert.ok(Ed.bufferLive(log2), 'the other view is still open');
+    await refused();
+    /* the same view, before its refresh */
+    ed.eval('(set! jj-new jj-test--real)');
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    await keys('g r');
+    onChange(B);
+    hostile();
+    await refused();
+    L('kill-buffer', log2);
+  } finally {
+    ed.eval('(set! jj-new jj-test--real)');
+    jj(ws, 'workspace', 'forget', 'second');
+  }
   /* the real one again: o works */
+  await openLog();
+  onChange(B);
   await keys('o');
   assert.equal(lastKind(), 'done');
+  assert.equal(changeOf(ws, '@-'), B);
+});
+
+/* Stopping o while jj new runs: the write is local and already started, so it runs to its end, the checkout
+   update included, and says so; the workspace is not left stale. The child jj new's exit is held so the stop
+   comes between the two children. */
+/* The operation a jj view was last read at, as a write planned in it would be pinned to. */
+const viewOp = (b: Edwin): string => { const was = E.current; L('switch-to-buffer', b); try { return Ed.vcWriteViews.jj(b).op; } finally { L('switch-to-buffer', was); } };
+const headOp = () => jj(ws, 'op', 'log', '--limit', '1', '--no-graph', '--ignore-working-copy', '-T', 'id');
+for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj new runs: the checkout is still updated, the outcome says done and the views are read again`, async () => {
+  /* a second view of the workspace: the change view of B */
+  await openLog();
+  onChange(B);
+  await keys('RET');
+  const changeView = E.current;
+  assert.equal(changeView.mode, 'jj-change-mode');
+  await openLog();
+  onChange(B);
+  ed.eval('(set! jj-test--kind #f)');
+  const log = E.current, n = proc.calls.length, said = Ed.getBuffer('*Messages*').text.length;
+  hold = { arg: 'new', exits: [] };
+  try {
+    Ed.feedKey('o', true, undefined, true); // not keys(): that waits for the command, which waits for the child
+    while (!hold.exits.length) await new Promise(r => setTimeout(r, 10));
+    if (stop === 'C-g') Ed.feedKey('C-g', true); else L('kill-buffer', log);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+  } finally { hold = null; }
+  /* the outcome is said after the views are read again: jj's line, or done when the checkout update found nothing
+     left to do */
+  const since = () => Ed.getBuffer('*Messages*').text.slice(said);
+  await until(() => /^(Working copy +\(@\) now at: |jj new: done$)/m.test(since()), 'the outcome');
+  await Ed.whenIdle();
+  assert.equal(ops(n, 'new').length, 1);
+  assert.deepEqual(ops(n, 'workspace'), [['workspace', 'update-stale', '--at-operation=@']]);
+  assert.equal(changeOf(ws, '@-'), B);
+  jj(ws, 'status'); // throws when the working copy is stale
+  assert.ok(!/nothing done/.test(since()), since());
+  /* killed, the command still waits and says it; quit, the host says it */
+  assert.equal(lastKind(), stop === 'C-g' ? false : 'done');
+  /* every live view of the workspace shows the operation the write made */
+  const head = headOp();
+  assert.equal(viewOp(changeView), head, 'the change view was read again');
+  if (stop === 'C-g') assert.equal(viewOp(log), head, 'the log was read again');
+  else assert.equal(Ed.bufferLive(log), false);
+  L('kill-buffer', changeView);
+});
+
+test('a checkout update that times out after jj new is said as such, not as a write that may have happened', async () => {
+  await openLog();
+  onChange(B);
+  timeout = 'update-stale';
+  try { await keys('o'); } finally { timeout = null; }
+  assert.equal(lastKind(), 'unknown');
+  assert.equal(lastMessage(), 'process-error: jj new completed, but the checkout update did not finish (it took too long); inspect jj status');
   assert.equal(changeOf(ws, '@-'), B);
 });
 
