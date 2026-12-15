@@ -518,7 +518,7 @@ for (const [name, settings, fresh, how, refusedPull] of [
   });
 }
 
-for (const change of ['buffer', 'pull settings']) {
+for (const change of ['buffer', 'pull settings', 'remote', 'merge', 'rebase', 'implicit rebase']) {
   test(`fresh input: pull after upstream setup handles a change to ${change}`, async () => {
     const { dir, base } = trackedFixture(`pull-after-setup-${change.replace(' ', '-')}`);
     commit(dir, 'a.txt', 'ahead\n', 'ahead');
@@ -526,6 +526,9 @@ for (const change of ['buffer', 'pull settings']) {
     git(dir, 'push', '-q');
     git(dir, 'reset', '-q', '--hard', base);
     git(dir, 'branch', '--unset-upstream');
+    const external = change === 'remote' ? 'another-remote' : change === 'merge' ? 'refs/heads/another-branch' : change === 'rebase' ? 'merges' : null;
+    if (external || change === 'implicit rebase') git(dir, 'config', 'branch.autoSetupRebase', 'always');
+    if (change === 'implicit rebase') fs.appendFileSync(path.join(dir, '.git/config'), '[branch "main"]\n\trebase\n');
     await status(dir);
     const b = E.current, mark = marked(), n = proc.calls.length;
     const gate = pauseVcRun(args => args[0] === 'pull');
@@ -537,6 +540,7 @@ for (const change of ['buffer', 'pull settings']) {
         await until(() => gate.entered, 'dispatch after upstream setup');
         assert.equal(git(dir, 'config', 'branch.main.merge').trim(), 'refs/heads/main');
         if (change === 'buffer') Ed.setWindowBuffer(Ed.getBufferCreate('*after upstream setup*'));
+        else if (external) git(dir, 'config', `branch.main.${change}`, external);
         else git(dir, 'config', 'pull.ff', 'only');
       } finally { gate.resume(); }
       await done(mark);
@@ -545,9 +549,16 @@ for (const change of ['buffer', 'pull settings']) {
         assert.match(lastMessage(), /pull settings changed before dispatch; nothing pulled/);
         assert.ok(!ran(n, 'pull'));
         assert.equal(rev(dir, 'HEAD'), base);
-        assert.equal(git(dir, 'config', 'branch.main.remote'), '');
-        assert.equal(git(dir, 'config', 'branch.main.merge'), '');
-        assert.equal(git(dir, 'config', 'pull.ff').trim(), 'only');
+        for (const field of ['remote', 'merge', 'rebase']) {
+          const key = `branch.main.${field}`;
+          assert.equal(git(dir, 'config', '--null', '--get-regexp', `^branch\\.main\\.${field}$`),
+            field === change ? `${key}\n${external}\0` : change === 'implicit rebase' && field === 'rebase' ? `${key}\ntrue\0` : '');
+        }
+        if (external) assert.match(lastMessage(), new RegExp(`left branch\\.main\\.${change} unchanged.*changed`));
+        else {
+          assert.equal(git(dir, 'config', 'pull.ff').trim(), 'only');
+          if (change === 'implicit rebase') assert.match(lastMessage(), /left branch\.main\.rebase unchanged.*valueless/);
+        }
       }
     } finally { Ed.setWindowBuffer(b); }
   });

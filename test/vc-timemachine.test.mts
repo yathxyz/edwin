@@ -418,3 +418,62 @@ test('a repository whose own configuration names programs runs none of them for 
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
   await keys('q');
 });
+
+test('a time machine read kills its child and reports a failure closing stdin', async t => {
+  const { spawn, closeStdin, kill } = proc;
+  let child: number | undefined, killed = false;
+  const start: FakeProc['spawn'] = (argv, opts, on) => argv.includes('log')
+    ? child = spawn([process.execPath, '-e', 'process.stdin.resume()'], opts, on)
+    : spawn(argv, opts, on);
+  const close: FakeProc['closeStdin'] = id => {
+    if (id === child) throw new Error('test: could not close stdin');
+    closeStdin(id);
+  };
+  const stop: FakeProc['kill'] = (id, signal) => {
+    const sent = kill(id, signal);
+    if (id === child && signal === 'KILL') killed = sent;
+    return sent;
+  };
+  t.mock.method(proc, 'spawn', start);
+  t.mock.method(proc, 'closeStdin', close);
+  t.mock.method(proc, 'kill', stop);
+  visit(G);
+  try {
+    await keys('SPC g t');
+    await until(() => lastMessage().includes('test: could not close stdin'), 'the stdin error');
+    assert.ok(killed, 'the read should kill the child blocked on stdin');
+  } finally {
+    if (child !== undefined && !killed) kill(child, 'KILL');
+    await settled();
+    await keys('q');
+  }
+});
+
+test('a time machine message drops an astral character that straddles the subject limit', async () => {
+  const file = path.join(hist, 'astral.txt'), prefix = 's'.repeat(1023);
+  write(file, 'astral\n');
+  const oid = commitAs(hist, 'Test', '2026-09-01T00:00:00Z', prefix + '😃');
+  visit(file);
+  try {
+    await keys('SPC g t');
+    await shows('astral\n', oid);
+    assert.ok(lastMessage().endsWith(`Test: ${prefix}`), 'the message must keep the prefix without a lone high surrogate');
+  } finally { await keys('q'); }
+});
+
+test('a malformed git log date cannot overflow the default time machine message', async t => {
+  const long = 'a'.repeat(1024), day = 'd'.repeat(1024), relative = `${'p'.repeat(255)}/`.repeat(3) + 'p'.repeat(254) + '/x';
+  const file = path.join(hist, relative);
+  write(file, 'long fields\n');
+  const oid = commitAs(hist, long, '2026-09-01T00:00:00Z', long);
+  const { spawn } = proc;
+  const withMalformedDate: FakeProc['spawn'] = (argv, opts, on) => spawn(
+    argv.includes('log') ? argv.map(arg => arg.startsWith('--format=') ? arg.replace('%as', day) : arg) : argv, opts, on);
+  t.mock.method(proc, 'spawn', withMalformedDate);
+  visit(file);
+  try {
+    await keys('SPC g t');
+    await shows('long fields\n');
+    assert.equal(lastMessage(), `${relative} at ${s8(oid)} (1 of 1), ${day.slice(0, 32)}, ${long}: ${long}`);
+  } finally { await keys('q'); }
+});
