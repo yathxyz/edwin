@@ -131,7 +131,7 @@
   (jj--write (jj--view) 'jj-undo "undo" '()))
 
 (define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split
-                       jj-abandon jj-rebase jj-undo))
+                              jj-abandon jj-rebase jj-undo))
 (for-each set-command-cooperative! jj--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) jj--commands)
 (provide 'worktree-jj)
