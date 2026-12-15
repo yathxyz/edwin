@@ -50,6 +50,30 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(other.buffer, scratch, 'the window chosen meanwhile is left alone');
     assert.equal(started.buffer, scratch);
     assert.equal(E.current, scratch);
+    assert.match(String(E.echo), /AI chat \*AI Chat 2: second\* was started but not shown.*ai-chat-open/, 'where the chat is');
+  });
+
+  test(`a chat or export asked for in a window that is not selected is refused before the owner is asked; an export the window lost says where it is (${mode})`, async () => {
+    const f = pageFrame(mode), { Ed, E, L } = f;
+    let open = Promise.resolve();
+    const chats = fakeChats(Ed, () => open), run = schemeRunner(Ed, L), id = chats.view('one'), view = chats.views.get(id);
+    Ed.setWindowBuffer(view); E.current = view;
+    const started = E.sel;
+    Ed.splitWindow(E.sel, 'below');
+    const other = Ed.windowList().find((w: Core) => w !== started);
+    L.set('test-window', other);
+    await assert.rejects(run(`(%ai-chat-show 'new "x" test-window)`), /window that is not selected/);
+    await assert.rejects(run(`(%ai-chat-export (current-buffer) test-window)`), /window that is not selected/);
+    assert.deepEqual(chats.calls, []);
+
+    const gate = Promise.withResolvers<void>(); open = gate.promise;
+    Ed.feedKey('<cmd:ai-chat-export>', true);
+    for (let i = 0; i < 200 && chats.calls.length < 1; i++) await new Promise(r => setTimeout(r, 5));
+    Ed.selectWindow(other);
+    gate.resolve(); await f.settle(); await f.settle();
+    assert.ok(Ed.getBuffer('AI Chat 1: one.md'), 'the copy was made');
+    assert.equal(started.buffer, view);
+    assert.match(String(E.echo), /The Markdown copy is in the buffer AI Chat 1: one\.md/, 'where the copy is');
   });
 
   test(`ai-chat-open reopens by the label it lists, never by a view id given from Scheme (${mode})`, async () => {
@@ -105,8 +129,9 @@ for (const mode of ['direct', 'gen'] as const) {
     const f = pageFrame(mode), { Ed, E, L } = f, chats = fakeChats(Ed), run = schemeRunner(Ed, L);
     chats.view(`first\n${'x'.repeat(300)}`);
     for (let i = 0; i < 69; i++) chats.view(`chat ${i}`);
-    assert.equal(L.write(await run(`(let ((p (%ai-chat-views 0 100))) (list (vector-ref p 0) (length (vector-ref p 1))))`)), '(70 64)');
-    const last = await run(`(vector-ref (car (vector-ref (%ai-chat-views 69 64) 1)) 1)`);
+    L.set('test-listing', await run(`(%ai-chat-listing)`));
+    assert.equal(L.write(await run(`(list (length (%ai-chat-views test-listing 0 100)) (length (%ai-chat-views test-listing 64 64)))`)), '(64 6)');
+    const last = await run(`(vector-ref (car (%ai-chat-views test-listing 69 64)) 1)`);
     assert.equal(last.length, 256);
     assert.match(last, /^\*AI Chat 1: first x+$/);
     Ed.feedKey('<cmd:ai-chat-open>', true); await f.until(() => /AI chat: /.test(f.prompt()), 'the picker');
@@ -114,7 +139,18 @@ for (const mode of ['direct', 'gen'] as const) {
     await f.until(() => E.current.name.startsWith('*AI Chat 1: first'), 'the oldest chat');
   });
 
-  test(`rewrite instructions, chat file names and a new chat's text are bounded before anything is done (${mode})`, async () => {
+  test(`a chat made or ended elsewhere while ai-chat-open pages through the list is not offered twice or lost (${mode})`, async () => {
+    const f = pageFrame(mode), { Ed, L } = f, chats = fakeChats(Ed), run = schemeRunner(Ed, L);
+    for (let i = 0; i < 70; i++) chats.view(`chat ${i}`);
+    const call = Ed.hooks.localAi.call;
+    Ed.hooks.localAi.call = (cmd: string, args: Core[]) => { if (cmd === 'ai-chat-view-list') chats.view('made meanwhile'); return call(cmd, args); };
+    const labels = String(await run(`(apply string-append (map (lambda (r) (string-append (vector-ref r 1) "\\n")) (ai-chat--views)))`)).split('\n').slice(0, -1);
+    assert.equal(new Set(labels).size, labels.length, 'no chat twice');
+    assert.equal(labels.length, 71);
+    assert.equal(chats.calls.filter(c => c[0] === 'ai-chat-view-list').length, 1, 'one listing');
+  });
+
+  test(`rewrite instructions, chat file names and gptel-chat topics are bounded by the host before anything is done (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, E, L } = f, run = schemeRunner(Ed, L);
     f.backend('page');
     const b = Ed.getBufferCreate('notes.txt');
@@ -122,11 +158,16 @@ for (const mode of ['direct', 'gen'] as const) {
     await assert.rejects(run(`(gptel-rewrite 0 4 (make-string 4097 #\\a))`), /1 to 4096/);
     await assert.rejects(run(`(gptel-rewrite 0 4 "")`), /1 to 4096/);
     await assert.rejects(run(`(%gptel-visit-note (make-string 4097 #\\a))`), /1 to 4096/);
-    await assert.rejects(run(`(%gptel-visit-note "roam/chats/new.md" (make-string 65537 #\\a))`), /65536/);
-    assert.equal(Ed.Store.get('roam/chats/new.md'), null);
+    const before = Ed.Store.list().length;
+    await assert.rejects(run(`(gptel-chat (make-string 257 #\\a))`), /A chat topic must be 1 to 256/);
+    await assert.rejects(run(`(%gptel-new-chat "roam/chats/new.md" (make-string 257 #\\a))`), /A chat topic must be 1 to 256/);
+    await assert.rejects(run(`(%gptel-new-chat (make-string 4097 #\\a) "topic")`), /A chat file name must be 1 to 4096/);
+    assert.equal(Ed.Store.list().length, before, 'nothing saved');
     assert.equal(f.posts.length, 0);
-    const made = await run(`(buffer-name (%gptel-visit-note "roam/chats/new.md" (make-string 65536 #\\a)))`);
-    assert.equal(Ed.Store.get('roam/chats/new.md')?.length, 65536, made);
+    await run(`(%gptel-new-chat "roam/chats/new.md" "two\\nlines")`);
+    assert.match(Ed.Store.get('roam/chats/new.md'), /^# two lines\n\ncreated:: \d{4}-\d\d-\d\d\ngptel-preset:: assistant\n\n#chat\n\n## You\n\n$/);
+    await run(`(gptel-chat (make-string 256 #\\a))`);
+    assert.ok(Ed.Store.list().some((n: string) => n.endsWith(`-${'a'.repeat(256)}.md`)));
   });
 
   test(`gptel opens *gptel* at its prompt in Insert state; gptel-send there sends the turns after review (${mode})`, async () => {

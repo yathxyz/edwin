@@ -9,8 +9,9 @@
   A chat view now opens only in the window its command started from, and not at all if another window was chosen
   while the editor owner answered, and `ai-chat-open` from Scheme takes only a view `%ai-chat-views` listed, not a
   chat id. `gptel-model-select` takes only a model the backend lists (empty still resets to the preset's). A chat
-  topic or pi session name is 1 to 256 characters, a rewrite instruction at most 4096. A renamed `*gptel*` buffer is
-  no longer a chat buffer.
+  topic (for `ai-chat` and `gptel-chat`) or pi session name is 1 to 256 characters, a rewrite instruction at most
+  4096. A chat started, or an export made, after another window was chosen says where it is. A renamed `*gptel*`
+  buffer is no longer a chat buffer.
 
 ## 0.15.0
 

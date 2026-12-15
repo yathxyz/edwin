@@ -43,12 +43,11 @@
   (interactive (list (read-minibuffer-string "Chat topic: " "" #f #t)))
   (let ((topic (string-trim (regexp-replace (regexp "[\\r\\n]+") topic " "))))
     (when (string=? topic "") (user-error "No topic given"))
-    (let* ((now (current-time)) (local (decode-wall-time now 'local)) (utc (decode-wall-time now 'utc))
-           (today (string-append (number->string (vector-ref utc 0)) "-" (gptel--digits utc 1 2) "-" (gptel--digits utc 2 3))))
+    (let ((local (decode-wall-time (current-time) 'local)))
       (gptel--show-note
-       (%gptel-visit-note (string-append gptel-chat-directory (number->string (vector-ref local 0)) (gptel--digits local 1 6)
-                                         "-" (gptel--slug topic) ".md")
-                          (string-append "# " topic "\n\ncreated:: " today "\ngptel-preset:: assistant\n\n#chat\n\n## You\n\n"))))))
+       (%gptel-new-chat (string-append gptel-chat-directory (number->string (vector-ref local 0)) (gptel--digits local 1 6)
+                                       "-" (gptel--slug topic) ".md")
+                        topic)))))
 (define-command (gptel-chat-open file)
   "Open a saved Markdown chat by title."
   (interactive (let ((files (map (lambda (f) (cons (string-append (vector-ref f 1) "  (" (vector-ref f 0) ")") (vector-ref f 0)))
@@ -60,7 +59,7 @@
 (define-command (gptel-edit-memory)
   "Visit the assistant memory file."
   (interactive)
-  (%gptel-visit-note gptel-memory-file "# Assistant memory\n\n#memory\n\n"))
+  (%gptel-visit-memory))
 
 ;; Plain chats live with the editor owner (native Edwin or edwind); a frame holds view handles only.
 (define-command (ai-chat topic)
@@ -68,11 +67,12 @@
   (interactive (begin (%ai-chat-ready) (list (read-minibuffer-string "AI chat topic: " "" #f #t))))
   (%ai-chat-show 'new topic (selected-window))
   #f)
-;; Every listed chat as #(VIEW LABEL), at most 1024, a page of 64 at a time.
+;; Every listed chat as #(VIEW LABEL), out of one listing of at most 1024, a page of 64 at a time.
 (define (ai-chat--views)
-  (let loop ((acc '()))
-    (let* ((page (%ai-chat-views (length acc) 64)) (records (vector-ref page 1)) (acc (append acc records)))
-      (if (or (null? records) (>= (length acc) (min 1024 (vector-ref page 0)))) acc (loop acc)))))
+  (let ((listing (%ai-chat-listing)))
+    (let loop ((acc '()))
+      (let ((records (%ai-chat-views listing (length acc) 64)))
+        (if (null? records) acc (loop (append acc records)))))))
 (define-command (ai-chat-open #!optional view)
   "Reopen a plain chat without changing its history."
   (interactive)
