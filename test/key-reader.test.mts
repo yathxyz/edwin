@@ -117,3 +117,72 @@ test('a task left asking when a command ends is refused once the loop reads agai
   await press('<f17>');
   assert.equal(hits(), before + 1);
 });
+
+test('a command asks after an outside task started asking while it waited: the command gets the answer', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  ev(`(define-command (key-reader-wait-ask) (key-reader-pause) (set! key-reader-answer (y-or-n-p "After wait?")))
+      (set-command-cooperative! 'key-reader-wait-ask)
+      (global-set-key "<f19>" 'key-reader-wait-ask)`);
+  Ed.feedKey('<f19>', true, undefined, true);
+  await parked.promise;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await new Promise(r => setTimeout(r, 10));
+  resume.resolve(true);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.match(await task, refusal);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});
+
+test('a completing-read survives an outside question asked while a command run from it waited', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  ev(`(define key-reader-choice #f)
+      (define-command (key-reader-choose) (set! key-reader-choice (completing-read "Pick: " '("alpha" "beta"))))
+      (set-command-cooperative! 'key-reader-choose)
+      (global-set-key "<f21>" 'key-reader-choose)
+      (define-command (key-reader-wait) (key-reader-pause))
+      (set-command-cooperative! 'key-reader-wait)
+      (global-set-key "<f20>" 'key-reader-wait)`);
+  await keys('<f21>');
+  assert.ok(E.mini);
+  await keys('b e');
+  Ed.feedKey('<f20>', true, undefined, true);
+  await parked.promise;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await new Promise(r => setTimeout(r, 10));
+  resume.resolve(true);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(E.mini, 'the minibuffer is still open');
+  await press('RET');
+  assert.equal(ev('key-reader-choice'), 'beta');
+  assert.match(await task, refusal);
+});
+
+test('a task started while the editor was idle is refused when it asks during a command', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  const later = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  Ed.blockingEditorPrimitive('key-reader-later', '', '', () => later.promise);
+  ev(`(define-command (key-reader-wait) (key-reader-pause))
+      (set-command-cooperative! 'key-reader-wait)
+      (global-set-key "<f20>" 'key-reader-wait)`);
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (key-reader-later) (y-or-n-p "Idle start?"))'), []));
+  Ed.feedKey('<f20>', true, undefined, true);
+  await parked.promise;
+  // Nothing reads keys while the command waits, but this task did not start for the command.
+  later.resolve(true);
+  assert.match(await task, refusal);
+  resume.resolve(true);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});

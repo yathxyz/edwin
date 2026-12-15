@@ -72,7 +72,7 @@ let checkedTransaction: LocalTextTransaction | undefined;
 let wake: (() => void) | null = null;
 /* The reader parked on wake, from parking until it runs again. Only one reader may hold it: a second reader would
    overwrite wake and strand the first, which for the command loop stops the editor. */
-interface KeyReader { topLevel: boolean; refused?: boolean }
+interface KeyReader { topLevel: boolean; guest: boolean; refused?: boolean }
 let keyReader: KeyReader | null = null;
 interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
@@ -5571,21 +5571,35 @@ function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 function refuseKeyRead(): never {
   return signal('user-error', 'Background tasks cannot read keys; defer a command (Ed.deferCommand) to ask');
 }
-/* Threads started by callWithEditorIO for a background owner (timers, process output); they never read keys. */
-const backgroundThreads = new WeakSet<SchemeThreadState>();
-/* A command's reads nest inside the loop's, so a reader that arrives while another waits is outside the loop
-   and is refused. The loop itself always reads: it refuses a reader left waiting from while a command ran. */
-function mayReadKeys(topLevel: boolean) {
-  const t = L.S.threadState;
-  return topLevel || !keyReader && !(t && backgroundThreads.has(t));
+/* Threads callWithEditorIO starts: true for a background owner's or one started while no command runs, which never
+   read keys; false for one started while a command runs, which may be that command's (a guest). */
+const ioThreads = new WeakMap<SchemeThreadState, boolean>();
+/* The command loop and what nests in it own the keys: the loop, command threads and TypeScript callers (commands,
+   prompts, key readers). A guest reads only while no one else waits, and an owner that arrives refuses a waiting
+   guest, as the loop refuses any reader left waiting. Everything else is refused. */
+function keyReaderFor(topLevel: boolean): KeyReader | null {
+  if (topLevel) return { topLevel, guest: false };
+  const t = L.S.threadState, io = t ? ioThreads.get(t) : undefined;
+  if (io) return null;
+  const guest = io === false;
+  return !keyReader || !guest && keyReader.guest ? { topLevel, guest } : null;
+}
+function evictKeyReader() {
+  if (!keyReader) return false;
+  keyReader.refused = true; wakeUp();
+  return true;
 }
 function claimKeyReader(topLevel: boolean): KeyReader {
-  if (!mayReadKeys(topLevel)) refuseKeyRead();
-  if (keyReader) { keyReader.refused = true; wakeUp(); }
-  return { topLevel };
+  const reader = keyReaderFor(topLevel) ?? refuseKeyRead();
+  evictKeyReader();
+  return reader;
 }
-/* Prompts refuse before they show their question. */
-function requireKeyReader() { if (!mayReadKeys(false)) refuseKeyRead(); }
+/* Prompts refuse before they show their question. One that refuses a waiting guest lets it unwind (and restore
+   its prompt) first. */
+function requireKeyReader() {
+  if (!keyReaderFor(false)) refuseKeyRead();
+  return evictKeyReader() ? new Promise<void>(r => setTimeout(r, 0)) : undefined;
+}
 let commandSlices = 0;
 interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
 const foregroundWaits = new Map<EdFrameState, ForegroundWait[]>();
@@ -5896,7 +5910,8 @@ const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0,
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
   if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
-  requireKeyReader();
+  const evicted = requireKeyReader();
+  if (evicted) await evicted;
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
   const input = commandInput;
@@ -6181,7 +6196,8 @@ function historyMove(d: number) {
   m.histIdx = k; const v = k < 0 ? '' : m.history[k]; E.minibuf.text = v; E.minibuf.pt = v.length;
 }
 async function readKeySeq(prompt: string) {
-  requireKeyReader();
+  const evicted = requireKeyReader();
+  if (evicted) await evicted;
   const owner = FS(), saved = owner.prompt;
   owner.prompt = prompt;
   try {
@@ -6197,7 +6213,8 @@ async function readKeySeq(prompt: string) {
 const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>();
 async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly = false) {
   if (cancel?.cancelled) quietQuit();
-  requireKeyReader();
+  const evicted = requireKeyReader();
+  if (evicted) await evicted;
   const owner = FS(), saved = owner.prompt;
   const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration,
     window: owner.sel, buffer: owner.sel?.buffer, validate } : undefined;
@@ -6319,9 +6336,9 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
   try { return globalThis.Ed.callDirectCommand(f, args); } finally { threads.delete(thread); }
 }
 async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue,
-    key?: EdFreshKey): Promise<SchemeValue> {
+    key?: EdFreshKey, background?: boolean): Promise<SchemeValue> {
   const state = new L.S.ThreadState(L.cmdName(f));
-  if (owner) backgroundThreads.add(state);
+  if (background !== undefined) ioThreads.set(state, background);
   if (key && canWait) freshKeys.set(state, key);
   try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
   finally { globalThis.Ed.finishLifecycleTask(state); }
@@ -6409,7 +6426,7 @@ async function driveCommandThread(state: SchemeThreadState, f: SchemeProcedure, 
 }
 /* Only a host that owns the wait starts a new thread. */
 function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'background') {
-  return runCooperativeCommand(L.toFn(proc), args, true, owner);
+  return runCooperativeCommand(L.toFn(proc), args, true, owner, undefined, undefined, owner === 'background' || !E.running);
 }
 
 async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand,

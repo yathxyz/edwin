@@ -10,7 +10,7 @@
   working copy stale: the checkout update still runs. A checkout update that times out says the write was done.
 - The question to save changed buffers before a commit, `jj new` or `jj edit` now names the files (as many as
   fit, then a count) and never covers buffers visiting files under `.git` or `.jj`.
-- A question asked from a background task (a timer, process output, or editor I/O started outside a command) no longer stops Edwin reading keys: it is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. Questions from commands are unchanged.
+- A question asked from a background task (a timer, process output, or editor I/O started outside a command) no longer stops Edwin reading keys: it is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. Questions asked by commands (including from a minibuffer, a keyboard macro or `:normal`) still work, also when a task outside the command asked while the command waited: that task is the one refused.
 
 ## 0.16.0
 
