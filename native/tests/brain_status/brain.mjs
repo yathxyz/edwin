@@ -38,6 +38,7 @@ function gate(key) {
   if (!existsSync(`release-${key}`)) refuse(`fixture gate ${key} timed out`);
 }
 if (command === 'tasks') gate(option('state'));
+if (command === 'edit' && option('body-file') === '-') gate('body-write');
 if (command === 'task' && sub === 'set') {
   if (option('body-file') === '-') gate('body-write');
   if (option('priority') === 'none') gate(`undo-${positional[0]}`);

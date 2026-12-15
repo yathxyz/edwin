@@ -123,6 +123,7 @@ fn go(t: &mut Pty, title: &str) {
     t.keys(&format!("\x18P{title}\r"));
 }
 
+#[track_caller]
 fn action(t: &mut Pty, keys: &str, confirmation: &[u8]) {
     let from = t.out.len();
     t.keys(keys);
@@ -277,7 +278,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
 
     action(&mut t, "b", b"Original task body");
     t.keys("0iChanged: \x1b[27u");
-    action(&mut t, "\x18\x13", saved);
+    action(&mut t, "\x18\x13", b"Saved the text of: Renamed task");
     argv(&dir, r#"["--json","task","set","--base-revision=8","--body-file=-","--","alpha-id"]"#);
     assert_eq!(read(dir.join("alpha-id.stdin")), "Changed: Original task body");
     action(&mut t, "\x18B\x18T", b"Dashboard selected");
@@ -320,15 +321,18 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Original note body");
     t.keys("0iEdited: \x1b[27u");
-    action(&mut t, "\x18\x13", saved);
+    action(&mut t, "\x18\x13", b"Saved brain note: Recent note");
     argv(&dir, r#"["--json","edit","--expect-revision=1","--body-file=-","--","note-id"]"#);
     assert_eq!(read(dir.join("note-id.stdin")), "Edited: Original note body");
     action(&mut t, "\x18B\x18T", b"Dashboard selected");
-    action(&mut t, "a-new task\r", b"Added Brain task");
+    // a and n write in the task draft and a note's draft; their saves add.
+    action(&mut t, "a", b"C-c C-c adds");
+    t.keys("-new task\x1b[27u");
+    action(&mut t, "\x03\x03", b" added");
     argv(&dir, r#"["--json","task","add","--state=next","--tag=default-tag","--","-new task"]"#);
-    action(&mut t, "nNew note\r", b"Added Brain note");
+    action(&mut t, "nNew note\r", b"brain note: New note");
+    action(&mut t, "\x18\x13", b"Saved brain note: New note");
     argv(&dir, r#"["--json","add","--tag=hidden","--body-file=-","--","note","New note"]"#);
-    action(&mut t, "u", b"creation cannot be undone");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
@@ -413,7 +417,7 @@ fn body_save_refuses_a_stale_draft_and_preserves_remote_text() {
     action(&mut t, "b", b"Original task body");
     t.keys("0iLocal: ").esc();
     remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Remote body version"}}"#);
-    action(&mut t, "\x18\x13", b"no write sent");
+    action(&mut t, "\x18\x13", b"no write sent \xe2\x80\x94 current text shown");
     assert_eq!(calls(&dir, "\"set\""), 0);
     action(&mut t, "\x18J", b"Wrote conflict.out");
     assert_eq!(read(dir.join("conflict.out")), "Remote body version");
@@ -424,7 +428,7 @@ fn body_save_refuses_a_stale_draft_and_preserves_remote_text() {
 }
 
 #[test]
-fn body_merge_clash_keeps_the_draft_dirty_and_shows_the_replaced_text() {
+fn body_merge_clash_saves_the_draft_and_shows_the_replaced_text() {
     let (dir, mut t) = fixture("brain-body-clash");
     go(&mut t, "Alpha next task");
     action(&mut t, "b", b"Original task body");
@@ -434,11 +438,14 @@ fn body_merge_clash_keeps_the_draft_dirty_and_shows_the_replaced_text() {
     wait_file(&mut t, &dir, "held-body-write");
     remote(&dir, r#"{"alpha-id":{"revision":2,"body":"Won the preflight race"}}"#);
     mark(&dir, "release-body-write");
-    t.wait_for(0, b"replaced what had changed since");
+    t.wait_for(0, b"it replaced a text changed meanwhile");
     action(&mut t, "\x18J", b"Wrote conflict.out");
     assert_eq!(read(dir.join("conflict.out")), "Won the preflight race");
+    // Brain has the draft's text: the draft is saved, and saving again sends nothing.
     action(&mut t, "\x18I", b"Wrote info.out");
-    assert!(read(dir.join("info.out")).starts_with("dirty\n"));
+    assert!(read(dir.join("info.out")).starts_with("clean\n"));
+    action(&mut t, "\x18\x13", b"(No changes need to be saved)");
+    assert_eq!(calls(&dir, "--body-file=-"), 1);
 }
 
 #[test]
@@ -460,22 +467,31 @@ fn batch_undo_checks_each_task_immediately_before_its_own_write() {
 
 #[test]
 fn dirty_and_saving_drafts_block_kill_and_terminal_exit() {
-    let (dir, mut t) = fixture("brain-draft-quit");
-    go(&mut t, "Alpha next task");
-    action(&mut t, "b", b"Original task body");
-    t.keys("0iUnsaved: ").esc();
-    action(&mut t, "\x18Y", b"unsaved Brain draft; not killing buffer");
-    action(&mut t, "\x18\x03", b"unsaved Brain draft; not exiting");
-    mark(&dir, "hold-body-write");
-    t.keys("\x18\x13");
-    wait_file(&mut t, &dir, "held-body-write");
-    action(&mut t, "\x18Y", b"Brain save in progress; not killing buffer");
-    action(&mut t, "\x18\x03", b"Brain save in progress; not exiting");
-    mark(&dir, "release-body-write");
-    t.wait_for(0, b"Saved 1/1 Brain item(s)");
-    assert_eq!(read(dir.join("alpha-id.stdin")), "Unsaved: Original task body");
-    t.keys("\x18Y\x18\x03");
-    assert_eq!(t.exit(), 0);
+    // A task's text by b and a held note by RET: each saves in the foreground, as any draft's save does.
+    for (row, open, shown, saved, stdin) in [
+        ("Alpha next task", "b", "Original task body", "Saved the text of: Alpha next task", "alpha-id.stdin"),
+        ("Recent note", "\r", "Original note body", "Saved brain note: Recent note", "note-id.stdin"),
+    ] {
+        let (dir, mut t) = fixture("brain-draft-quit");
+        go(&mut t, row);
+        action(&mut t, open, shown.as_bytes());
+        t.keys("0iUnsaved: ").esc();
+        // Unsaved, it is closed only interactively, which asks first.
+        action(&mut t, "\x18Y", b"close the buffer interactively");
+        mark(&dir, "hold-body-write");
+        t.keys("\x18\x13");
+        wait_file(&mut t, &dir, "held-body-write");
+        // Being saved, an exit waits for the save; C-g gives the editor back and the write goes on: it
+        // neither exits nor closes until the write has settled.
+        t.keys("\x18\x03");
+        action(&mut t, "\x07", b"Brain save in progress; not exiting");
+        action(&mut t, "\x18Y", b"Brain save in progress; not killing buffer");
+        mark(&dir, "release-body-write");
+        t.wait_for(0, saved.as_bytes());
+        assert_eq!(read(dir.join(stdin)), format!("Unsaved: {shown}"));
+        t.keys("\x18Y\x18\x03");
+        assert_eq!(t.exit(), 0);
+    }
 }
 
 #[test]
@@ -486,7 +502,7 @@ fn reopened_dashboard_waits_for_the_existing_write() {
     replace_title(&mut t, "Alpha next task", "Delayed title", "[saving…]".as_bytes());
     wait_file(&mut t, &dir, "held-title-write");
     t.keys("\x18Y\x18B");
-    action(&mut t, "a", b"A Brain status write is already running");
+    action(&mut t, "x", b"A Brain status write is already running");
     let from = t.out.len();
     mark(&dir, "release-title-write");
     t.wait_for(from, b"Delayed title");
@@ -574,7 +590,7 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
 }
 
 #[test]
-fn unusable_write_replies_read_the_dashboard_again_or_refetch_the_creation_list() {
+fn unusable_write_replies_are_never_sent_again_and_an_add_asks_first() {
     let (dir, mut t) = fixture("brain-unknown");
     go(&mut t, "Alpha next task");
     // As on the agenda: a change whose answer is lost is never sent again, nor refetched on its own.
@@ -585,13 +601,18 @@ fn unusable_write_replies_read_the_dashboard_again_or_refetch_the_creation_list(
     dump(&mut t);
     let text = read(dir.join("status.out"));
     assert!(text.contains("Unconfirmed edit") && !text.contains("[saving"));
-    let open_reads = calls(&dir, "--state=open");
-    action(&mut t, "aUnconfirmed task\r", b"check refreshed status before retrying");
-    assert!(calls(&dir, "--state=open") > open_reads);
-    dump(&mut t);
-    let text = read(dir.join("status.out"));
-    assert_eq!(text.matches("Unconfirmed task").count(), 1);
-    assert!(!text.contains("[saving"));
+    // An add whose answer is lost is made again only after a y to the question; n adds nothing.
+    action(&mut t, "a", b"C-c C-c adds");
+    t.keys("Unconfirmed task\x1b[27u");
+    action(&mut t, "\x03\x03", b"C-c C-c asks before adding it again");
+    action(&mut t, "\x03\x03", b"(y or n)");
+    t.keys("n");
+    assert_eq!(calls(&dir, "\"add\""), 1);
+    // The question asked again draws the same text: clear it first.
+    action(&mut t, "\x07", b"Quit");
+    action(&mut t, "\x03\x03", b"(y or n)");
+    t.keys("n");
+    action(&mut t, "\x07", b"Quit");
     assert_eq!(calls(&dir, "\"add\""), 1);
 }
 

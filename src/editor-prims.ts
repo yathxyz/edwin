@@ -1012,8 +1012,8 @@ Ed.freshBuffer = name => {
     return signal('user-error', `Not a fresh buffer name for ${name}`);
   return new Ed.Buffer(candidate);
 };
-/* A held note's draft is discarded like any changed buffer, once the user has confirmed it or typed the discard. */
-const heldDraft = (b: EdBuffer) => !!b.brainNote && !b.brainNote.journal;
+/* A held note's draft, or a task's text, is discarded like any changed buffer, once the user has confirmed it or typed the discard. */
+const heldDraft = (b: EdBuffer) => !!b.brainBody || !!b.brainNote && !b.brainNote.journal;
 function checkClose(b: EdBuffer, reviewed = false) {
   if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
   if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);

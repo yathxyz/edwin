@@ -1055,7 +1055,7 @@ interface EdBuffer extends SchemeForeign {
   brain?: unknown;
   brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft; unconfirmed?: string };
   brainJournalComparison?: BrainJournalDraft;
-  brainBody?: { id: string; save: () => false };
+  brainBody?: { id: string; save: () => Promise<false> };
   agenda?: unknown;
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (brain-task-capture) */
@@ -1634,6 +1634,8 @@ interface EdHooks {
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
+  /* brain.ts: a save of a Brain draft may have changed Brain, to the record TOOK when Brain answered; brain-status.ts shows it and reads its dashboard again. */
+  brainChanged?: (took?: Record<string, unknown>) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
   interruptEvaluation?: () => void;
