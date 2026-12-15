@@ -149,13 +149,15 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
     };
     w.view?.addEventListener('scroll', invalidate);
     // The reader owns C-g even on a cooperative command thread.
-    const owner = E.frame || E.implicit, saved = owner.prompt;
+    const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt;
     owner.prompt = '';
+    let shown = true;
+    const hide = () => { if (shown && owner.prompt === '') owner.prompt = saved; shown = false; };
     E.avy = { win: w, labels };
     let typed = '';
     try {
       while (labels.size > 1) {
-        const k = await Ed.nextKey({ input });
+        const k = await Ed.nextKey({ as, hide, input });
         if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
         const ch = Ed.keyChar(k);
         if (!ch) continue;
@@ -169,7 +171,7 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
       return labels.keys().next().value! + 1;
     } finally {
       w.view?.removeEventListener('scroll', invalidate);
-      w.onVisibleRows = watch; E.avy = null; owner.prompt = saved;
+      w.onVisibleRows = watch; E.avy = null; hide();
     }
   });
 function pulse(b: EdBuffer) { E.pulse = { b, ls: Ed.lineStartB(b, Ed.lineNoB(b, b.pt)), t: Date.now() }; setTimeout(() => { if (E.pulse && Date.now() - E.pulse.t >= 350) { E.pulse = null; Ed.render(); } }, 400); }
