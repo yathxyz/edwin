@@ -675,7 +675,8 @@ in
   # (test/vc-jj-rewrite.test.mts): r on a change and r on another rebasing it with its descendants (rebase --source
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
   # kept across g r and cleared, n, an immutable source, a destination descending from the source refused before it
-  # asks, a source marked before another jj operation stale; u naming a snapshot of the working copy, stale when an
+  # asks, a divergent source or destination refused, a source marked before another jj operation stale, a
+  # redefined jj-rebase with no mark or in a later listing refused; u naming a snapshot of the working copy, stale when an
   # operation came before it asked or while it asked; u after u naming the operation jj undo goes back
   # over each time, a snapshot among them, as jj then says it undid; S splitting a file at point and the files of a
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:

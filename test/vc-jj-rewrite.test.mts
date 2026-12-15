@@ -292,6 +292,35 @@ test('a rebase source marked before a jj operation is stale, after g r as before
   }
 });
 
+test('r on one side of a divergent change is refused, as a source before it is marked and as a destination before it asks', async () => {
+  jj(ws, 'new', '--no-edit', '-m', 'start', `change_id(${B})`);
+  const V = changeOf(ws, `children(change_id(${B})) & description(exact:"start\\n")`);
+  const op = jj(ws, 'op', 'log', '--no-graph', '--limit', '1', '-T', 'id').trim();
+  jj(ws, '--ignore-working-copy', 'describe', '-r', `change_id(${V})`, '-m', 'one side');
+  jj(ws, '--ignore-working-copy', '--at-op', op, 'describe', '-r', `change_id(${V})`, '-m', 'other side');
+  const commits = of(ws, `change_id(${V})`, 'commit_id').split('\n');
+  assert.equal(commits.length, 2, 'divergent');
+  await openLog();
+  const onSide = () => { const i = lines().findIndex(l => l.includes('other side')); assert.ok(i >= 0, E.current.text); E.current.pt = Ed.lineStartB(E.current, i + 1); };
+  const n = proc.calls.length;
+  onSide();
+  await keys('r');
+  assert.match(lastMessage(), /^\S+ other side is divergent: Edwin does not rebase one side of it; use a terminal$/);
+  assert.ok(!lines().some(l => l.includes('[rebase source]')), 'no mark');
+  onChange(D);
+  await keys('r');
+  assert.ok(lineOf(D).endsWith(' [rebase source]'));
+  onSide();
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('r');
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.match(lastMessage(), /^\S+ other side is divergent: Edwin does not rebase onto one side of it; use a terminal$/);
+  assert.deepEqual(ops(n, 'rebase'), []);
+  for (const c of commits) jj(ws, '--ignore-working-copy', 'abandon', `commit_id(${c})`);
+  await keys('g r');
+});
+
 test('a redefined jj-rebase with no source marked, or planning after the view was read again, is refused: nothing asked or written', async () => {
   await openLog();
   ed.eval(`(define jj-test--rebase jj-rebase)

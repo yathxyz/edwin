@@ -524,7 +524,7 @@ test('x on a change hidden since the listing is stale before it asks; one whose 
   jj(ws, 'abandon', `change_id(${Y})`);
 });
 
-test('C-g while x checks its plan, or while its question waits, cancels it: nothing written and no question left', async () => {
+test('C-g while x checks its plan quits the command, and while its question waits ends it cancelled: nothing written and no question left', async () => {
   const X = abandonable('quit');
   for (const at of ['plan', 'question'] as const) {
     await openLog();
@@ -983,6 +983,8 @@ test('under the image\'s replay none of them starts anything', async () => {
   onChange(B);
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
+  /* . does not repeat a jj write */
+  for (const c of ['jj-abandon', 'jj-rebase', 'jj-undo']) assert.equal(ed.L.prop(ed.L.intern(c), 'evil-repeat'), ed.L.intern('abort'), c);
   Ed.proc.replay(() => { for (const c of ['jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
