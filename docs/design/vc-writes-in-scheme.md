@@ -328,8 +328,8 @@ and the child.
 | Kind | Meaning | Did anything run? |
 |---|---|---|
 | `done` | Exit 0 and the expected result. Text is the host summary (new HEAD, pushed refs, operation id). | yes |
-| `declined` | The user answered n or `C-g` at the operation's question. | no |
-| `refused` | `prepare` or the answer was invalid (wrong handle, bad name, no fresh input, immutable change). | no |
+| `declined` | The user answered n at the operation's question, or it was answered by a key that was not fresh (a macro's or queued `y`; the text says so). `C-g` there gives `cancelled` (row 5 as built). | no |
+| `refused` | `prepare` or the answer was invalid (wrong handle, bad name, no fresh input at the save question, immutable change). | no |
 | `stale` | The witness changed. | no |
 | `untrusted` | The project trust needed for hooks or exec was refused. | no |
 | `stopped` | A merge, cherry-pick, revert, rebase or stash apply stopped on conflicts. The sequencer state is named. | yes |
@@ -410,8 +410,8 @@ They are shown in the question when the class asks one.
 
 **Moves to Scheme:**
 - the commands and keys, and operand choice from rows and Visual selections;
-- the JJ rebase source mark, kept as a target in a buffer-local variable,
-  which goes `stale` when the operation moves;
+- the JJ rebase source mark's command (the mark itself stays the host's, see
+  row 5 as built), which goes `stale` when the operation moves;
 - the order of prompts, the messages shown for each outcome, and the
   refresh of status and log after `done` or `stopped`;
 - the `vc-conflict-*` commands (`src/vc.ts:1117-1282`), which are buffer
@@ -480,7 +480,7 @@ before merge.
 | 2. Host write interface (implemented) | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
 | 3. JJ plain changes (implemented) | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
 | 4. JJ messages (implemented) | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
-| 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
+| 5. JJ destructive (implemented) | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
 | 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
 | 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
 | 8. Git branches, tags, checkout, stash | `git-checkout`, `git-branch-create`, `-new`, `-rename`, `-delete`, `git-tag-create`, `-delete`, `git-stash`, `-index`, `-apply`, `-pop`, `-drop` | A branch name rejected by `check-ref-format` or starting with `-` is `refused`. `-D` asks fresh with the unmerged count. The branch moved after the question gives `stale`. Tag delete uses `update-ref -d` with the old oid, so a moved tag is not deleted. A stash reordered after the plan gives `stale`. Pop with a conflict gives `stopped` and keeps the stash. | +90/-230 TS, +170 Scheme | no |
@@ -616,6 +616,48 @@ and `test/vc-jj-rewrite.test.mts`):
   at finish.
 - After `failed` and `unknown` the views are read again too (by Scheme for squash without a message, by the
   host otherwise), since a failed checkout update follows a write that happened; row 3's commands do the same.
+
+Row 5 as built (`src/vc-write.ts`, `src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.test.mts`,
+`test/vc-jj-rewrite.test.mts` and `test/vc-write.test.mts`):
+
+- The kinds `jj-abandon` (one `change` target), `jj-rebase` (one `change` target, the destination) and `jj-undo`
+  (none) are `destructive` and take no options. Their argv is today's: `abandon -r REV`,
+  `rebase --source SRC --onto DEST`, `undo`, each pinned with `--at-operation` and followed by
+  `workspace update-stale`, as for row 3. Abandon and rebase offer to save first; undo does not, as before.
+  `writeKind` takes `{ rest, destructive }`; a plan gives its question and, for undo, the operation it pins to.
+- A destructive `prepare` checks the view's operation is still jj's head (no snapshot) before it reads anything
+  else, so a question is never asked about a listing jj has moved on from (natively `x` and `r` checked after
+  the `y`). The witness, the pinned operation with a snapshot, is checked again before the child.
+- The questions are the host's, built from what `prepare` read: `Abandon ID SUBJECT?`, `Rebase ID SUBJECT and
+  its descendants onto ID SUBJECT?`, and undo's four, as natively: `Undo jj's last operation, DESC?`, `Undo
+  jj's operation before that too, DESC?` after an undo, `Undo jj's redo of DESC?` after a redo, and the snapshot
+  one. A subject or operation description is its first line, with control, format (bidi, zero-width) and
+  separator characters escaped as `\u{…}`, cut at 120 characters with `…` (`asked`); natively only C0 controls
+  were escaped, and the question check would refuse the rest.
+- Undo reads jj's head with a snapshot, as natively, so files written since are the snapshot its question
+  names; the write is pinned to that head, so an operation made while it asks is `stale`.
+- The rebase source mark is not a target in a buffer-local variable, as this design first said: a target is
+  valid only while its view shows the same listing, the mark is drawn into the log (a redraw), lives across
+  `g r` and is set in a change view and used in the log. It stays the host's, by workspace root, with the
+  operation it was taken at. The blocking primitive `%jj-rebase-mark` (no arguments, the view at point) marks
+  the change and returns how it is named, unmarks it and returns `#f`, or, on another change, unmarks it and
+  returns `#t`; the source is then taken (once) by the next `jj-rebase` plan made in that view's current
+  listing. `prepare` gives `refused` with no source taken or its listing gone, `stale` ("mark the source
+  again") when the source was marked at another operation than the destination's listing, and `refused` when
+  the destination is the source, is divergent, or descends from it (`DEST & SRC::` read at the pinned
+  operation); natively jj refused that after the `y`.
+- Divergent changes are refused for abandon and for both ends of a rebase, as row 4 does for its kinds:
+  natively `x` acted on one side by its commit id, and the question could not say which.
+- `%vc-write-answer`: `n` is `declined` with no text (the command says "Nothing abandoned", "Nothing rebased"
+  or "Nothing undone"); a key that was not fresh is `declined` with the reason ("Confirmation requires fresh
+  input in this frame"), which the command adds after its "Nothing …"; `C-g` is `cancelled` ("Quit"). Row 2
+  gave `refused` for a non-fresh key; this row's acceptance names it `declined`. The save question keeps
+  `refused`.
+- `%vc-write-answer` checks the per-root slot before it asks, so a question is never asked while a jj fetch or
+  push runs in the workspace; `vc-write-commit!` still checks it again.
+- `C-g` while `prepare` reads quits the command itself (no outcome reaches Scheme) and retires the plan, as for
+  row 4; at the question it ends `cancelled`. Once the child has started, stopping the command (`C-g`, killing
+  the view) leaves the write and the checkout update to run, and the host says the outcome once.
 
 ## Open questions
 

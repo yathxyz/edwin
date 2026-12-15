@@ -664,14 +664,19 @@ in
   # with one description at once and with both through the buffer as one --message= (a message that starts like
   # -R and --config) and with a parent described by only a space through the buffer too, a merge, immutable
   # changes and a change on an immutable parent refused before anything is written, jj's refusal of the root
-  # said, a divergent change acted on by commit_id() by x and refused by c and s; the message buffer opened from a
+  # said, a divergent change refused by x before it asks and by c and s; x's question the host's, naming the change
+  # (bidi marks escaped, a long subject cut), a macro's y declined, apply without the question refused, a change
+  # from another view or an older listing refused, a hidden change stale, a jj write running refused before it
+  # asks, C-g while it checks or asks writing nothing, C-g or a killed log while jj abandon runs still updating the
+  # checkout and saying it once; the message buffer opened from a
   # plan only (options refused, a plan alone opens nothing, a buffer Scheme made finishes nothing), Scheme's
   # vc-message-finish without a fresh key leaving it open, a describe that failed kept for the next; o stopped by C-g or a killed log while jj new runs still
   # updating the checkout; a timed-out checkout update said as such; nothing under the replay. jj's rewrites
   # (test/vc-jj-rewrite.test.mts): r on a change and r on another rebasing it with its descendants (rebase --source
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
-  # kept across g r and cleared, n, an immutable source and a cycle jj refuses; u naming a snapshot of the working
-  # copy, and refusing when an operation came while it asked; u after u naming the operation jj undo goes back
+  # kept across g r and cleared, n, an immutable source, a destination descending from the source refused before it
+  # asks, a source marked before another jj operation stale; u naming a snapshot of the working copy, stale when an
+  # operation came before it asked or while it asked; u after u naming the operation jj undo goes back
   # over each time, a snapshot among them, as jj then says it undid; S splitting a file at point and the files of a
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:
   # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused, a
