@@ -3320,17 +3320,22 @@ operations and bookmark handling from jj's log and change view, tested against a
 - **Bookmarks** act on the change at point (in the log, its line; in the change view, the change shown), its
   revset Edwin's own (git-jj-log's revOf). `b c` asks a name (`Create bookmark at ID SUBJECT: `), `bookmark create
   -r REV -- "NAME"`. `b s` asks a name among the local bookmarks not already there (a new name creates one),
-  `bookmark set -r REV -- "NAME"`; when jj refuses a backwards or sideways move it asks `Move bookmark NAME
-  backwards or sideways to ID SUBJECT?` and on y runs it again with `--allow-backwards` (n: `Nothing moved`). `b r`
+  `bookmark set -r REV -- "NAME"`; a backwards or sideways move (the bookmark not among the change's ancestors) is
+  asked first, `Move bookmark NAME backwards or sideways to ID SUBJECT?`, and on y runs with `--allow-backwards` (n:
+  `Nothing moved`). `b r`
   asks the bookmark (the one at point by default) and the new name, `bookmark rename -- "OLD" "NEW"`. `b d` and `b
-  f` ask the bookmark, then `Delete bookmark NAME (p d then deletes it on its remotes)?` or `Forget bookmark NAME
-  (jj stops knowing it here; its remotes keep it)?`, `bookmark delete -- exact:"NAME"` (or forget; n: `Nothing
+  f` ask the bookmark, then `Delete bookmark NAME, on ID SUBJECT (p d then deletes it on its remotes)?` or `Forget
+  bookmark NAME, on ID SUBJECT (any remote copies stay, untracked)?` (deleted here: `(p d then no longer deletes it on
+  its remotes)`), `bookmark delete -- exact:"NAME"`
+  (or forget; n: `Nothing
   deleted`, `Nothing forgotten`). `b t` and `b u` ask among the remote bookmarks not tracked, or tracked (the one at
   point by default), `bookmark track -- "NAME"@"REMOTE"` (or untrack). jj's first line is said (`Created 1
   bookmarks pointing to ...`).
 - **Nothing typed becomes a switch, a glob or a revset.** Every name goes to jj as a jj string literal, `\` and `"`
   escaped, after `--`; where jj takes a pattern (glob by default) it is `exact:"NAME"`; a remote bookmark is the
-  symbol `"NAME"@"REMOTE"`. A name with a control character or U+FFFD is never given to jj. The bookmarks offered
+  symbol `"NAME"@"REMOTE"`. A name with a control or format character or U+FFFD, a space at either end or a leading
+  `-`, or past 255 bytes, is never given to jj. Since the write interface's row 6 these are Scheme commands over
+  it (docs/design/vc-writes-in-scheme.md). The bookmarks offered
   are read by `jj bookmark list --all-remotes` with a JSON template, the `git` pseudo-remote left out.
 - **The transport's programs (owner decision 12), in the runner.** jj 0.45 fetches and pushes by starting git, and
   that git reads the configuration of the git repository jj keeps its commits in: plain jj runs a repository's

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- The jj bookmark commands (`b c`, `b s`, `b r`, `b d`, `b f`, `b t`, `b u`) are now Scheme in
+  `scm/worktree-jj.scm`, with the same keys, prompts and completion. `b s` now asks before a backwards or sideways
+  move rather than after jj refused it, and `b d` and `b f` name the change the bookmark is on in their question.
+  A bookmark name that starts with `-`, has a space at either end or is over 255 bytes is refused, as are names
+  with control or format characters. A bookmark moved by another jj while `b s`, `b d` or `b f` asks says to
+  refresh, and nothing is written. The bookmark commands are refused while a jj fetch or push runs in the
+  workspace, before anything is asked, and a `y` from a keyboard macro says why nothing was done.
+- The jj bookmark commands work again while a bookmark is deleted here and not yet pushed; they said "jj bookmark
+  list printed what Edwin cannot read". `b f` on such a bookmark says it drops the deletion, and on another that
+  its remote copies stay, untracked. `b d`, `b f` and `b s` name the bookmark whole in their question.
+- Answering `y` to the save question before a jj write (`o`, `e`, `s`, `S`, `x`, `r`) now goes on to the write
+  when jj's record of the save holds the saved files alone, rather than always saying the jj operation changed.
+  It still says so when anything else changed meanwhile, when the save rewrote the change being acted on, or
+  when jj's record of it moved a bookmark or rebased other changes with the working copy.
+- `u` no longer records jj's snapshot of the working copy while it asks: files written since the view was read
+  now make the `y` say "The jj operation changed, or files were written, since the question; refresh with g r,
+  then u again", and `u` again then asks about that snapshot.
+
 ## 0.17.0
 
 - `jj-new`, `jj-edit` and `jj-redo` are now Scheme in `scm/worktree-jj.scm`, with the same keys, questions and

@@ -3225,6 +3225,8 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
   /* Only apply --cached: its transaction owns a private index in the validated Git directory. */
   checkedIndex?: { dir: string; prepare(checkTrust: () => void): Promise<string> };
   proofIndex?: string; // read-only semantic proof of a sealed, private index
+  /* Given the argv as the child is spawned with it (the program by its name). */
+  spawned?(argv: readonly string[]): void;
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
@@ -3246,8 +3248,8 @@ interface VcApi {
   /* the changed buffers visiting files in the repository (none in .git or .jj), as they are now */
   saveTargets(r: VcRepo): VcSaveTarget[];
   /* ask once, fresh, whether to save TARGETS (by default saveTargets), named in the question, before DOING, and
-     save exactly them on y; CANCEL ends the question */
-  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<void>;
+     save exactly them on y (true once saved); CANCEL ends the question */
+  offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<boolean>;
   /* the conflicts git's or jj's markers mark in a text, in order */
   conflicts(text: string): VcConflict[];
 }

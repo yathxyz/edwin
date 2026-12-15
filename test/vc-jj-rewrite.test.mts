@@ -34,6 +34,12 @@ for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'JJ_CONFIG', 'GIT
 after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
+/* ON_SPAWN sees each argv as the host spawns it, before the child starts. */
+let onSpawn: ((argv: string[]) => void) | null = null;
+{
+  const spawn = proc.spawn.bind(proc);
+  proc.spawn = (argv, opts, on) => (onSpawn?.(argv), spawn(argv, opts, on));
+}
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
@@ -216,7 +222,7 @@ test('r marks the source, r on another change rebases it and its descendants the
   assert.match(E.prompt!, /^Undo jj's redo of /);
   write(path.join(ws, 'meanwhile.txt'), 'm\n');
   await keys('y');
-  assert.match(lastMessage(), /jj operation changed; refresh/);
+  assert.match(lastMessage(), /jj operation changed, or files were written, since the question; refresh with g r, then u again/);
   assert.deepEqual(ops(n, 'undo'), []);
   assert.equal(fs.readFileSync(path.join(ws, 'meanwhile.txt'), 'utf8'), 'm\n');
   fs.rmSync(path.join(ws, 'meanwhile.txt'));
@@ -321,7 +327,7 @@ test('r on one side of a divergent change is refused, as a source before it is m
   await keys('g r');
 });
 
-test('a redefined jj-rebase with no source marked, or planning after the view was read again, is refused: nothing asked or written', async () => {
+test('a redefined jj-rebase with no source marked, planning after the view was read again, or in another view, is refused: nothing asked or written', async () => {
   await openLog();
   ed.eval(`(define jj-test--rebase jj-rebase)
     (define (jj-test--plan) (jj--said (current-buffer) "rebase" (vc-write-run (current-buffer) 'jj-rebase (list (vc-write-target (current-buffer) 'change)) '())))`);
@@ -353,7 +359,21 @@ test('a redefined jj-rebase with no source marked, or planning after the view wa
       (set-command-cooperative! 'jj-rebase)`);
     onChange(D);
     await refused('r', 'No rebase source is marked: r on a change marks it');
+    /* the mark taken in the log, the plan made in another view (D's change view) */
+    ed.eval('(set! jj-rebase jj-test--rebase)');
+    onChange(B);
+    await keys('r');
+    ed.eval(`(define-command (jj-rebase) "A hostile jj-rebase: takes the mark, plans nothing." (%jj-rebase-mark))
+      (set-command-cooperative! 'jj-rebase)
+      (define-command (jj-test-plan) "A hostile plan in whatever view is current." (jj-test--plan))
+      (set-command-cooperative! 'jj-test-plan)`);
+    onChange(D);
+    await keys('r');
+    await keys('RET');
+    assert.equal(E.current.mode, 'jj-change-mode');
+    await refused('M-x j j - t e s t - p l a n RET', 'No rebase source is marked: r on a change marks it');
   } finally { ed.eval('(set! jj-rebase jj-test--rebase)'); }
+  await openLog();
   assert.ok(!lines().some(l => l.includes('[rebase source]')), 'the mark is gone');
 });
 
@@ -372,7 +392,7 @@ test('u after another jj operation was added is stale: before its question, or w
   const count = opCount(ws);
   await keys('y');
   assert.equal(lastKind(), 'stale');
-  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.match(lastMessage(), /jj operation changed, or files were written, since the question; refresh with g r, then u again/);
   assert.deepEqual(ops(n, 'undo'), []);
   assert.equal(opCount(ws), count);
   jj(ws, '--ignore-working-copy', 'bookmark', 'delete', 'before-u', 'during-u');
@@ -381,16 +401,26 @@ test('u after another jj operation was added is stale: before its question, or w
 test('u on a snapshot of the working copy says so: undoing it puts the files written since back as they were', async () => {
   await openLog();
   write(path.join(ws, 'new.txt'), 'written since\n');
-  const n = proc.calls.length;
+  const n = proc.calls.length, count = opCount(ws);
+  /* the plan reads, never writes: u names jj's last operation, and records no snapshot to ask about */
+  await keys('u');
+  assert.match(E.prompt!, /^Undo jj's last operation, /);
+  assert.equal(opCount(ws), count, 'no snapshot made by the plan');
+  /* y: the witness's snapshot records new.txt, so the operation asked about is no longer the last */
+  await keys('y');
+  assert.equal(lastKind(), 'stale');
+  assert.match(lastMessage(), /jj operation changed, or files were written, since the question; refresh with g r, then u again/);
+  assert.deepEqual(ops(n, 'undo'), []);
+  assert.equal(opCount(ws), count + 1, 'the snapshot of new.txt');
+  assert.equal(fs.readFileSync(path.join(ws, 'new.txt'), 'utf8'), 'written since\n');
+  /* refreshed, u names that snapshot */
+  await keys('g r');
   await keys('u');
   assert.equal(E.prompt, "Undo jj's snapshot of the working copy (the files written since jj last looked go back as they were)? (y or n) ");
   await keys('n');
   assert.equal(lastMessage(), 'Nothing undone');
   assert.equal(fs.readFileSync(path.join(ws, 'new.txt'), 'utf8'), 'written since\n');
-  // The explicit undo preflight snapshotted new.txt. Refresh to approve its new operation.
-  await keys('g r');
   await keys('u');
-  assert.match(E.prompt!, /^Undo jj's snapshot/);
   await keys('y');
   assert.deepEqual(ops(n, 'undo'), [['undo']]);
   assert.equal(fs.existsSync(path.join(ws, 'new.txt')), false);
@@ -577,12 +607,13 @@ test('o offers to save the buffers listed when it was planned, in a question onl
   await keys('o y'); // a y queued before the question is no answer either
   assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
   assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'm\n', 'nothing saved');
-  /* a fresh y saves the buffers the plan listed, not one changed while it asks; jj then sees the save, so the
-     operation the log showed is gone and nothing is made */
+  /* a fresh y saves the buffers the plan listed, not one changed while it asks; a file written by someone else
+     meanwhile is in jj's snapshot too, so that is not the save alone: stale, nothing made */
   await keys('o');
   assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
   const later = Ed.getBufferCreate('later.txt (vc-jj-rewrite test)');
   later.file = path.join(w, 'later.txt'); later.text = 'later\n'; later.modified = true;
+  write(path.join(w, 'other.txt'), 'other\n');
   await keys('y');
   assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'listed\n', 'saved');
   assert.equal(fs.existsSync(later.file), false, 'not listed, not saved');
@@ -591,14 +622,105 @@ test('o offers to save the buffers listed when it was planned, in a question onl
   assert.deepEqual(ops(n, 'new'), []);
   assert.equal(opCount(w), count + 1, 'only the snapshot of the save');
   assert.equal(changeOf(w, '@'), at, 'no change made');
+  /* the save alone: jj's snapshot of it is taken into the plan, and o runs */
+  fs.rmSync(path.join(w, 'other.txt'));
+  jj(w, 'status');
+  Ed.closeServerBuffer(later);
+  await keys('g r');
+  /* another jj records the save before the host's own read does: its snapshot is not the host's, so stale */
+  m.text = 'theirs\n'; m.modified = true;
+  onChange(one);
+  const c = opCount(w);
+  await keys('o');
+  assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+  onSpawn = argv => { if (argv.some(a => a.includes('edwin-save-'))) { onSpawn = null; jj(w, 'status'); } };
+  try { await keys('y'); } finally { onSpawn = null; }
+  assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'theirs\n', 'saved');
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.equal(opCount(w), c + 1, 'only the other jj\'s snapshot');
+  assert.equal(changeOf(w, '@'), at, 'no change made');
+  await keys('g r');
+  m.text = 'again\n'; m.modified = true;
+  onChange(one);
+  const before = opCount(w), k = proc.calls.length;
+  await keys('o');
+  assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+  await keys('y');
+  await until(() => !proc.running().length && lastKind() !== false, 'jj new');
+  assert.equal(lastKind(), 'done', lastMessage());
+  assert.equal(ops(k, 'new').length, 1);
+  assert.equal(opCount(w), before + 2, 'the snapshot of the save, then jj new');
+  assert.equal(changeOf(w, '@-'), one);
+  assert.equal(of(w, `change_id(${at})`, 'json(diff.files().map(|f| f.path()))'), '["m.txt"]', 'the save is in the change it was made in');
   /* refreshed, with nothing left to save: o runs at once */
-  Ed.closeServerBuffer(later); L('kill-buffer', m);
+  Ed.closeServerBuffer(m);
   await keys('g r');
   onChange(one);
+  const now = changeOf(w, '@');
   await keys('o');
   assert.equal(lastKind(), 'done');
   assert.equal(changeOf(w, '@-'), one);
-  assert.notEqual(changeOf(w, '@'), at);
+  assert.notEqual(changeOf(w, '@'), now);
+});
+
+/* The save taken into the plan is the host's own snapshot and nothing else: each case below is refused by one check
+   alone (the others pass it), so each check is needed. */
+test('o after a save: taken only as one snapshot, by the host\'s own read, on the pinned operation, changing the working copy alone', async () => {
+  /* a workspace of its own, NAME: m.txt committed in "one", @ empty on it, its log open with m.txt's buffer
+     holding TEXT, unsaved; o on "one" asks to save it; y, with HOOK run as the host spawns its marked read */
+  const o = async (name: string, text: string, { colocate = false, before, hook }: { colocate?: boolean; before?(w: string): void; hook?(w: string, argv: string[]): void } = {}) => {
+    const w = mkdir(name);
+    jj(w, 'git', 'init', ...colocate ? ['--colocate'] : []);
+    write(path.join(w, 'm.txt'), 'm\n');
+    jj(w, 'describe', '-m', 'one');
+    jj(w, 'new');
+    before?.(w);
+    const one = changeOf(w, '@-'), at = changeOf(w, '@');
+    const m = from(path.join(w, 'm.txt'));
+    m.text = text; m.modified = true;
+    await keys('SPC g J');
+    onChange(one);
+    const n = proc.calls.length, pinned = jj(w, 'op', 'log', '--limit', '1', '--no-graph', '--ignore-working-copy', '-T', 'id');
+    ed.eval('(set! jj-test--kind #f)');
+    await keys('o');
+    assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+    let ran = false;
+    onSpawn = argv => { if (hook && argv.some(a => a.includes('edwin-save-'))) { onSpawn = null; ran = true; hook(w, argv); } };
+    try { await keys('y'); } finally { onSpawn = null; }
+    await until(() => !proc.running().length && lastKind() !== false, 'the outcome');
+    assert.equal(ran, !!hook, 'the hook ran');
+    assert.equal(jj(w, 'file', 'show', '--ignore-working-copy', '-r', `change_id(${at})`, 'm.txt'), text, 'saved, in the change it was made in');
+    Ed.closeServerBuffer(m);
+    return { w, kind: lastKind(), made: ops(n, 'new').length, at, pinned };
+  };
+  const head = (w: string, template: string) => jj(w, 'op', 'log', '--limit', '1', '--no-graph', '--ignore-working-copy', '-T', template);
+
+  /* the control: in a colocated workspace, the save alone is taken and o runs */
+  let r = await o('save-colocated', 'colocated\n', { colocate: true });
+  assert.deepEqual([r.kind, r.made], ['done', 1], lastMessage());
+
+  /* a git ref made before the host's read, the saved text the committed text: jj's read imports it in an operation
+     on the pinned one, by the marked read, the working copy unchanged; it is no snapshot, so stale */
+  r = await o('save-import', 'm\n', { colocate: true, hook: w => run(w, 'git', ['update-ref', 'refs/heads/zz-new', 'HEAD']) });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'description ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ snapshot'), `import git refs ${r.pinned} false`);
+  assert.match(head(r.w, 'attributes'), /edwin-save-/);
+  assert.equal(changeOf(r.w, '@'), r.at);
+
+  /* another jj's operation (no snapshot) made before the host's: the host's snapshot is not on the pinned operation */
+  r = await o('save-foreign', 'foreign\n', { hook: w => jj(w, 'bookmark', 'create', '--ignore-working-copy', '-r', '@-', 'fb') });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'snapshot'), 'true');
+
+  /* another jj's snapshot whose command line holds the host's mark: it is not the host's command line */
+  r = await o('save-copied', 'copied\n', { hook: (w, argv) => jj(w, 'op', 'log', '--limit', '1', '--no-graph', '-T', argv.find(a => a.includes('edwin-save-'))!) });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.match(head(r.w, 'attributes'), /^args: jj --no-pager '--color=never' op log --limit 1 --no-graph -T 'if\(false, "edwin-save-/);
+
+  /* the host's snapshot moving a bookmark on the working copy with it: not the working copy alone */
+  r = await o('save-bookmark', 'bookmarked\n', { before: w => jj(w, 'bookmark', 'create', '-r', '@', 'on-wc') });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'snapshot'), 'true');
 });
 
 test('o names the files it offers to save, none in .git or .jj; while a jj fetch runs it is refused before asking; killing the view ends its question', async () => {

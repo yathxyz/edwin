@@ -61,7 +61,8 @@
 ;; squash (when both changes have a description) and split take a message
 ;; first: the host opens its buffer from the plan and the outcome is pending
 ;; here; a fresh C-c C-c there runs the write, and the host says how it went.
-(define jj--not-done '(("abandon" . "abandoned") ("rebase" . "rebased") ("undo" . "undone")))
+(define jj--not-done '(("abandon" . "abandoned") ("rebase" . "rebased") ("undo" . "undone")
+                       ("bookmark set" . "moved") ("bookmark delete" . "deleted") ("bookmark forget" . "forgotten")))
 (define (jj--said view what outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -130,8 +131,43 @@
   "Undo jj's last operation, after saying which (u): jj undo."
   (jj--write (jj--view) 'jj-undo "undo" '()))
 
+;; b c, b s, b r, b d, b f, b t and b u: the host reads the names in the
+;; minibuffer (%jj-bookmark-read), with its prompts and completion, and checks
+;; them again when they come back as the plan's options. create and set act on
+;; the change at point. A set that moves the bookmark backwards or sideways,
+;; delete and forget ask the host's question.
+(define (jj--bookmark op what which on-change)
+  (let* ((view (jj--view))
+         (change (and on-change (vc-write-target view 'change))))
+    (when (and on-change (not change)) (user-error "No change at point"))
+    (let ((names (%jj-bookmark-read which)))
+      (jj--said view what (vc-write-run view op (if change (list change) '()) names)))))
+(define-command (jj-bookmark-create)
+  "Create a bookmark on the change at point (b c), its name asked for: jj bookmark create."
+  (jj--bookmark 'jj-bookmark-create "bookmark create" 'create #t))
+(define-command (jj-bookmark-set)
+  "Set a bookmark, existing or new, to the change at point (b s); one moved backwards or sideways only after asking."
+  (jj--bookmark 'jj-bookmark-set "bookmark set" 'set #t))
+(define-command (jj-bookmark-rename)
+  "Rename a local bookmark (b r), the one on the change at point by default."
+  (jj--bookmark 'jj-bookmark-rename "bookmark rename" 'rename #f))
+(define-command (jj-bookmark-delete)
+  "Delete a local bookmark (b d), after asking; p d then deletes it on its remotes."
+  (jj--bookmark 'jj-bookmark-delete "bookmark delete" 'delete #f))
+(define-command (jj-bookmark-forget)
+  "Forget a local bookmark (b f), after asking: any remote copies stay, untracked; a deletion not yet pushed is dropped."
+  (jj--bookmark 'jj-bookmark-forget "bookmark forget" 'forget #f))
+(define-command (jj-bookmark-track)
+  "Track a remote bookmark (b t), the one on the change at point by default: it becomes the local bookmark of that name."
+  (jj--bookmark 'jj-bookmark-track "bookmark track" 'track #f))
+(define-command (jj-bookmark-untrack)
+  "Stop tracking a remote bookmark (b u)."
+  (jj--bookmark 'jj-bookmark-untrack "bookmark untrack" 'untrack #f))
+
 (define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split
-                              jj-abandon jj-rebase jj-undo))
+                              jj-abandon jj-rebase jj-undo jj-bookmark-create jj-bookmark-set
+                              jj-bookmark-rename jj-bookmark-delete jj-bookmark-forget
+                              jj-bookmark-track jj-bookmark-untrack))
 (for-each set-command-cooperative! jj--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) jj--commands)
 (provide 'worktree-jj)

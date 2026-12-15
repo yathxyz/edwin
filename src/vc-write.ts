@@ -302,10 +302,17 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
     if (t.saves?.length) {
       /* The save question is the host's and fresh; it saves only the buffers listed at prepare, and goes when the
          plan is retired. */
-      const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+      const cancel: EdPromptCancel = { cancelled: false, onCancel: null }, files = t.saves.flatMap(x => x.file ? [x.file] : []);
       t.busy = 'asking'; t.abort = () => { t.cancelled = true; cancel.cancelled = true; cancel.onCancel?.(); };
-      try { await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
+      let saved = false;
+      try { saved = await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
       refusal(); identity(t); bound(t); idle(t);
+      /* the kind may take the host's own save into the approved state; a quit meanwhile cancels the plan */
+      if (saved && t.prepared!.saved) {
+        t.busy = 'asking'; t.abort = () => { t.cancelled = true; };
+        try { await t.prepared!.saved(files); } finally { t.abort = undefined; }
+        refusal(); identity(t); bound(t); idle(t);
+      }
     }
     if (t.prepared!.message) {
       /* refused or stale before anyone writes a message for nothing; a quit meanwhile cancels the plan */

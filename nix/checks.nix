@@ -683,8 +683,10 @@ in
   # --onto), the whole graph read back, u restoring it commit for commit and C-r the rebased one, the source mark
   # kept across g r and cleared, n, an immutable source, a destination descending from the source refused before it
   # asks, a divergent source or destination refused, a source marked before another jj operation stale, a
-  # redefined jj-rebase with no mark or in a later listing refused; u naming a snapshot of the working copy, stale when an
-  # operation came before it asked or while it asked; u after u naming the operation jj undo goes back
+  # redefined jj-rebase with no mark, in a later listing or in another view refused; u taking no snapshot to plan,
+  # stale after files were written, then naming that snapshot, stale when an operation came before it asked or while
+  # it asked; o's save question taken into the plan when jj's snapshot holds the saved file alone, stale when another
+  # file was written meanwhile; u after u naming the operation jj undo goes back
   # over each time, a snapshot among them, as jj then says it undid; S splitting a file at point and the files of a
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:
   # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused, a
@@ -710,7 +712,14 @@ in
   # uploadpack refused (receivepack also in a non-colocated workspace, a secondary one and one whose .jj/repo is a
   # symlink), its sshCommand and ext:: remote running
   # nothing, the user's sshCommand instead, fetch's reference-transaction hook off, each with plain jj as the
-  # control; a second remote command while a push runs, and the replay, refused.
+  # control; a second remote command while a push runs, and the replay, refused. The bookmark commands are Scheme over
+  # the write interface: names that would be a switch, are too long, or have a control, format or replacement character
+  # refused; names like a revset, glob, remote bookmark or quoted string made exactly, and ab* deleted without abc; b s
+  # forward at once, backwards or sideways asked before jj runs, stale when the bookmark moved meanwhile; b d and b f
+  # always asked (a macro's y and a name typed by a macro declined); a remote bookmark not listed refused for b t. In
+  # the ops suite: b d refused before any prompt while a write runs, its question escaped and cut, C-g there
+  # cancelled, a bookmark moved meanwhile stale, a name not listed refused; a redefined b c with a change from another
+  # view or an older listing refused; C-g or a killed log while jj bookmark create runs still updating the checkout.
   # Merge, cherry-pick, revert and rebase (test/vc-sequencer.test.mts), in throwaway repositories: m m, A A (a
   # range and a single commit), _ _ (one asked, two selected in the log), r e and r u each through a conflict to
   # its end and to its abort, the status header and its todo compared at every step; going on refused while a

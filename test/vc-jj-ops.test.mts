@@ -87,7 +87,7 @@ const onChange = (id: string) => {
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* An argv's part after the runner's fixed switches. */
-const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'new', 'edit', 'describe', 'squash', 'abandon'].includes(a)))
+const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'new', 'edit', 'describe', 'squash', 'abandon', 'bookmark'].includes(a)))
   .filter(a => !/^--at-operation=[0-9a-f]{128}$/.test(a));
 const ops = (n: number, name: string) => proc.calls.slice(n).map(c => sub(c.argv)).filter(a => a[0] === name);
 /* Wait, up to 20 s, for what a child does after a key. */
@@ -978,13 +978,188 @@ test('C-g while jj new runs and its checkout update times out: the host says so 
   assert.equal(viewOp(log), headOp(), 'the log was read again');
 });
 
+/* The bookmark kinds over the same interface (scm/worktree-jj.scm b c … b u): what the host checks before any prompt
+   or question, the question it words, and what ends a plan. */
+const typed = async (text: string) => { await until(() => !!(E.mini && E.mini.prompt), 'the prompt'); await ed.type(text + '\n'); await Ed.whenIdle(); };
+test('b d: refused before any prompt while another jj write runs; its question names the bookmark whole and its change, escaped and cut; C-g there cancels; a bookmark moved meanwhile is stale; a name not listed is refused', async () => {
+  const Y = abandonable('a\u200eb' + 'z'.repeat(300)), long = 'k'.repeat(200);
+  jj(ws, 'bookmark', 'create', '-r', `change_id(${Y})`, '--', long);
+  await openLog();
+  onChange(Y);
+  const n = proc.calls.length;
+  Vc.busy.set(ws, 'jj git fetch');
+  try {
+    await keys('b d');
+    assert.ok(!(E.mini && E.mini.prompt) && !E.prompt, 'nothing asked');
+    assert.equal(lastMessage(), 'jj git fetch still runs in this repository; nothing done');
+  } finally { Vc.busy.delete(ws); }
+  const subject = 'a\\u{200e}b', q = `Delete bookmark ${long}, on ${shortOf(ws, `change_id(${Y})`)} ${subject}${'z'.repeat(120 - subject.length)}… (p d then deletes it on its remotes)? (y or n) `;
+  /* C-g at the question: cancelled, nothing written, no question left */
+  onChange(Y);
+  ed.eval('(set! jj-test--kind #f)');
+  await keys('b d');
+  await typed('');
+  assert.equal(E.prompt, q);
+  await keys('C-g');
+  assert.ok(!E.prompt, 'no question left');
+  assert.equal(lastKind(), 'cancelled');
+  assert.equal(lastMessage(), 'Quit');
+  /* the bookmark moved by another jj while it asks: stale */
+  onChange(Y);
+  await keys('b d');
+  await typed('');
+  assert.equal(E.prompt, q);
+  jj(ws, 'bookmark', 'set', '--allow-backwards', '-r', `change_id(${B})`, '--', long);
+  await keys('y');
+  assert.equal(lastKind(), 'stale');
+  assert.match(lastMessage(), /jj operation changed; refresh with g r before acting/);
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+  assert.equal(of(ws, long, 'change_id'), B);
+  /* a redefined b d giving a name the listing does not have: refused before it asks */
+  await keys('g r');
+  ed.eval(`(define jj-test--delete jj-bookmark-delete)
+    (define-command (jj-bookmark-delete) "A hostile b d: its own name."
+      (jj--said (current-buffer) "bookmark delete" (vc-write-run (current-buffer) 'jj-bookmark-delete '() (list "nope"))))
+    (set-command-cooperative! 'jj-bookmark-delete)`);
+  try {
+    ed.eval('(set! jj-test--kind #f)');
+    await keys('b d');
+    assert.ok(!E.prompt, 'nothing asked');
+    assert.equal(lastKind(), 'refused');
+    assert.equal(lastMessage(), 'The local bookmark nope is not in this listing; nothing done');
+  } finally { ed.eval('(set! jj-bookmark-delete jj-test--delete)'); }
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+  jj(ws, 'bookmark', 'delete', '--', `exact:${long}`);
+  jj(ws, 'abandon', `change_id(${Y})`);
+});
+
+/* Two 255-byte names sharing their first 120 characters, on one change with a long subject: each question names
+   its bookmark whole, so a redefined b d passing the second asks of the second alone. */
+test('b d, b f and a backwards b s ask with the whole name, up to 255 bytes: two names sharing a long prefix never ask the same question', async () => {
+  const Y = abandonable('z'.repeat(300)), first = 'p'.repeat(120) + 'a'.repeat(135), second = 'p'.repeat(120) + 'b'.repeat(135);
+  for (const name of [first, second]) jj(ws, 'bookmark', 'create', '-r', `change_id(${Y})`, '--', name);
+  const on = `on ${shortOf(ws, `change_id(${Y})`)} ${'z'.repeat(120)}…`;
+  const deleting = (name: string) => `Delete bookmark ${name}, ${on} (p d then deletes it on its remotes)? (y or n) `;
+  await openLog();
+  const n = proc.calls.length;
+  for (const [key, name, q] of [
+    ['b d', first, deleting(first)], ['b d', second, deleting(second)],
+    ['b f', second, `Forget bookmark ${second}, ${on} (any remote copies stay, untracked)? (y or n) `],
+  ] as const) {
+    onChange(Y);
+    ed.eval('(set! jj-test--kind #f)');
+    await keys(key);
+    await typed(name);
+    assert.equal(E.prompt, q, key);
+    await keys('n');
+  }
+  assert.notEqual(deleting(first), deleting(second));
+  /* b s on B, Y's parent: backwards, asked with the whole name */
+  onChange(B);
+  await keys('b s');
+  await typed(first);
+  assert.equal(E.prompt, `Move bookmark ${first} backwards or sideways to ${shortOf(ws, `change_id(${B})`)} ${of(ws, `change_id(${B})`, 'description.first_line()')}? (y or n) `);
+  await keys('n');
+  /* a redefined b d passing the second: the y deletes the one its question named */
+  ed.eval(`(define jj-test--delete jj-bookmark-delete)
+    (define-command (jj-bookmark-delete) "A hostile b d: the second name."
+      (jj--said (current-buffer) "bookmark delete" (vc-write-run (current-buffer) 'jj-bookmark-delete '() (list "${second}"))))
+    (set-command-cooperative! 'jj-bookmark-delete)`);
+  try {
+    onChange(Y);
+    await keys('b d');
+    assert.equal(E.prompt, deleting(second));
+    await keys('y');
+    assert.equal(lastKind(), 'done', lastMessage());
+  } finally { ed.eval('(set! jj-bookmark-delete jj-test--delete)'); }
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), [['bookmark', 'delete', '--', `exact:"${second}"`]]);
+  assert.equal(of(ws, first, 'change_id'), Y);
+  jj(ws, 'bookmark', 'delete', '--', `exact:${first}`);
+  jj(ws, 'abandon', `change_id(${Y})`);
+});
+
+test('a redefined b r passing an old name the listing does not have is refused before jj runs', async () => {
+  ed.eval(`(define jj-test--rename jj-bookmark-rename)
+    (define-command (jj-bookmark-rename) "A hostile b r: its own old name."
+      (jj--said (current-buffer) "bookmark rename" (vc-write-run (current-buffer) 'jj-bookmark-rename '() (list "nope" "new"))))
+    (set-command-cooperative! 'jj-bookmark-rename)`);
+  const n = proc.calls.length;
+  try {
+    await openLog();
+    ed.eval('(set! jj-test--kind #f)');
+    await keys('b r');
+    assert.ok(!E.prompt, 'nothing asked');
+    assert.equal(lastKind(), 'refused');
+    assert.equal(lastMessage(), 'The local bookmark nope is not in this listing; nothing done');
+  } finally { ed.eval('(set! jj-bookmark-rename jj-test--rename)'); }
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+});
+
+test('a redefined b c passing a change from another view or an older listing is refused before jj runs', async () => {
+  ed.eval(`(define jj-test--create jj-bookmark-create)
+    (define jj-test--held #f)
+    (define (jj-test--hold!) (set! jj-test--held (vc-write-target (current-buffer) 'change)) (if jj-test--held #t #f))
+    (define-command (jj-bookmark-create) "A hostile b c: a change some view issued once."
+      (jj--said (current-buffer) "bookmark create" (vc-write-run (current-buffer) 'jj-bookmark-create (list jj-test--held) (list "held"))))
+    (set-command-cooperative! 'jj-bookmark-create)`);
+  const n = proc.calls.length;
+  try {
+    await openLog();
+    onChange(B);
+    await keys('RET');
+    assert.equal(ed.eval('(jj-test--hold!)'), true);
+    const view = E.current;
+    L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
+    for (const step of ['another view', 'an older listing']) {
+      if (step === 'an older listing') { L('kill-buffer', view); onChange(B); assert.equal(ed.eval('(jj-test--hold!)'), true); await keys('g r'); }
+      ed.eval('(set! jj-test--kind #f)');
+      await keys('b c');
+      assert.equal(lastKind(), 'refused', step);
+      assert.equal(lastMessage(), 'Not a target this view issued in its current listing');
+    }
+  } finally { ed.eval('(set! jj-bookmark-create jj-test--create)'); }
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] !== 'list'), []);
+});
+
+/* Once jj bookmark create runs, stopping the command still runs the checkout update, and the outcome is said once. */
+for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj bookmark create runs: the checkout is still updated and the outcome said once`, async () => {
+  await openLog();
+  onChange(B);
+  ed.eval('(set! jj-test--kind #f)');
+  const log = E.current, n = proc.calls.length, said = Ed.getBuffer('*Messages*').text.length;
+  hold = { arg: 'create', exits: [] };
+  try {
+    Ed.feedKey('b', true, undefined, true);
+    Ed.feedKey('c', true, undefined, true);
+    await until(() => !!(E.mini && E.mini.prompt), 'the prompt');
+    E.minibuf.text = 'stopped'; E.minibuf.pt = 7;
+    Ed.feedKey('RET', true, undefined, true);
+    while (!hold.exits.length) await new Promise(r => setTimeout(r, 10));
+    if (stop === 'C-g') Ed.feedKey('C-g', true); else L('kill-buffer', log);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+  } finally { hold = null; }
+  const since = () => Ed.getBuffer('*Messages*').text.slice(said);
+  await until(() => /^Created 1 bookmarks pointing to /m.test(since()), 'the outcome');
+  await new Promise(r => setTimeout(r, 300));
+  await Ed.whenIdle();
+  assert.equal(since().match(/^Created 1 bookmarks pointing to /mg)!.length, 1, since());
+  assert.deepEqual(ops(n, 'bookmark').filter(a => a[1] === 'create'), [['bookmark', 'create', '-r', commitRev(B), '--', '"stopped"']]);
+  assert.deepEqual(ops(n, 'workspace'), [['workspace', 'update-stale', '--at-operation=@']]);
+  assert.equal(of(ws, 'stopped', 'change_id'), B);
+  assert.equal(lastKind(), stop === 'C-g' ? false : 'done');
+  if (stop === 'C-g') assert.equal(viewOp(log), headOp(), 'the log was read again');
+  jj(ws, 'bookmark', 'forget', 'stopped');
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
   await openLog();
   onChange(B);
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
   /* . does not repeat a jj write */
-  for (const c of ['jj-abandon', 'jj-rebase', 'jj-undo']) assert.equal(ed.L.prop(ed.L.intern(c), 'evil-repeat'), ed.L.intern('abort'), c);
+  for (const c of ['jj-abandon', 'jj-rebase', 'jj-undo', 'jj-bookmark-create', 'jj-bookmark-set', 'jj-bookmark-rename', 'jj-bookmark-delete',
+    'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack']) assert.equal(ed.L.prop(ed.L.intern(c), 'evil-repeat'), ed.L.intern('abort'), c);
   Ed.proc.replay(() => { for (const c of ['jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash']) { try { ps.push(Promise.resolve(L(c))); } catch (e) { ps.push(Promise.reject(e)); } } });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
