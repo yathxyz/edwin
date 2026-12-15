@@ -45,8 +45,9 @@ class BrainWriteError extends Error {
 interface BrainStatusApi {
   enabled(): boolean;
   request(cmd: string, fields: Record<string, unknown>, ref?: string, onCancel?: (cancel: () => void) => void): Promise<unknown>;
-  write(cmd: string, fields: Record<string, unknown>, ref?: string): Promise<unknown>;
   draft(id: string): EdBuffer | undefined;
+  /* A buffer of its own for the text of task N; C-x C-s saves it. */
+  taskText(n: BrainNode): EdBuffer;
   prepareNoteDraft(n: BrainNode): Promise<() => EdBuffer>;
   identity(onCancel?: (cancel: () => void) => void): Promise<unknown>;
   /* A task change's fields from Scheme, bounded as the agenda's are; TEXT is the longest title. */
@@ -628,7 +629,6 @@ async function prepareJournal(record: unknown, id: string, date: string, client:
 function displayJournal(b: EdBuffer, hidden: boolean, readOnly: boolean) {
   const j = b.brainNote!.journal!;
   b.readOnly = readOnly;
-  delete b.brainBody; // The dashboard must never install a generic writer on a journal record.
   Ed.isolateYanks(b);
   const name = `*Journal ${j.date} (${hidden ? 'private' : 'open'}${j.multiple ? '; multiple entries' : ''})*`;
   if (b.name !== name) b.name = L.call('generate-new-buffer-name', [name]) as string;
@@ -699,7 +699,7 @@ function showNoteConflict(b: EdBuffer, text: string) {
   const prior = Ed.windowList().find(w => comparisonDrafts.get(w.buffer)?.source === b &&
     w.buffer.readOnly && !w.buffer.modified && w.buffer.text === text);
   if (prior) return;
-  const j = b.brainNote!.journal, label = j ? `*Journal current: ${j.date}*` : `*brain current: ${b.name}*`;
+  const j = b.brainNote?.journal, label = j ? `*Journal current: ${j.date}*` : `*brain current: ${b.name}*`;
   const current = Ed.getBufferCreate(L.call('generate-new-buffer-name', [label]) as string);
   if (j) { current.brainJournalComparison = j; Ed.isolateYanks(current); }
   Ed.switchMajorMode(current, 'markdown-mode');
@@ -727,6 +727,13 @@ interface HeldKind<T> {
 /* A write as text that is the same for the same fields in any order. */
 const canon = (x: unknown) => JSON.stringify(x, isObj(x) ? Object.keys(x).sort() : undefined);
 async function saveHeld<T>(d: Held<T>, k: HeldKind<T>, sent: T, again: boolean): Promise<SchemeValue[]> {
+  let took: Record<string, unknown> | undefined;
+  const outcome = await sendHeld(d, { ...k, saved: (x, v, kind) => { took = v; return k.saved(x, v, kind); } }, sent, again);
+  // A view of Brain, the dashboard, shows what Brain took and reads it again once Brain may have the write.
+  if (['saved', 'confirmed', 'rebased', 'unknown'].includes((outcome[0] as SchemeSym).name)) H.brainChanged?.(took);
+  return outcome;
+}
+async function sendHeld<T>(d: Held<T>, k: HeldKind<T>, sent: T, again: boolean): Promise<SchemeValue[]> {
   const lost = d.unconfirmed;
   if (lost !== undefined && d.id === null) {
     if (!again) return [intern('unknown'), `Brain did not confirm creating this ${k.noun}`, true];
@@ -785,21 +792,24 @@ function saveNoteDraft(b: EdBuffer, again: boolean): Promise<SchemeValue[]> {
   }, b.text, again);
 }
 
+/* Save draft B with SAVE, then have PRESENTER, a Scheme procedure, show its outcome in the frame it was asked in. */
+async function saveDraft(b: EdBuffer, noun: string, presenter: string, save: () => Promise<SchemeValue[]>): Promise<false> {
+  const frame = Ed.frameContext();
+  if (b.saving) return signal('user-error', `The brain ${noun} is already being saved`);
+  let outcome: SchemeValue[];
+  b.saving = true;
+  try { outcome = await save(); } finally { b.saving = false; }
+  if (frame === E.implicit || E.frames.some(f => f === frame)) Ed.withFrame(frame, () => { L.call(presenter, [b, outcome]); });
+  // Whatever the presenter did, only a save Brain took succeeds.
+  if (!['saved', 'unchanged', 'confirmed'].includes((outcome[0] as SchemeSym).name)) signal('user-error', outcome[1] as string);
+  return false;
+}
 async function saveNote(b: EdBuffer, again = false): Promise<false> {
   const note = b.brainNote!, j = note.journal, frame = Ed.frameContext();
   const present = (fn: () => void) => {
     if (frame === E.implicit || E.frames.some(f => f === frame)) Ed.withFrame(frame, fn);
   };
-  if (!j) {
-    if (b.saving) return signal('user-error', 'The brain note is already being saved');
-    let outcome: SchemeValue[];
-    b.saving = true;
-    try { outcome = await saveNoteDraft(b, again); } finally { b.saving = false; }
-    present(() => { L.call('brain-note-save-outcome', [b, outcome]); });
-    // Whatever the presenter did, only a save Brain took succeeds.
-    if (!['saved', 'unchanged', 'confirmed'].includes((outcome[0] as SchemeSym).name)) signal('user-error', outcome[1] as string);
-    return false;
-  }
+  if (!j) return saveDraft(b, 'note', 'brain-note-save-outcome', () => saveNoteDraft(b, again));
   if (!Ed.lifecycleDirty(b) && note.id) { Ed.message('(No changes need to be saved)'); return false; }
   if (b.saving) return Ed.userErrorInFrame(frame, `Journal ${j.date}: save already in progress`);
   const body = b.text;
@@ -986,9 +996,9 @@ L.D('%brain-note-draft', 'TITLE', 'A new, empty held-note draft titled TITLE tha
   requireBrain();
   return noteBuffer(titleOf(title), '', null, 0);
 });
-L.D('%brain-show-current', 'DRAFT TEXT', 'Show TEXT, what Brain has now for the held note DRAFT, read-only in another window (internal).', ([d, text]: SchemeValue[]) => {
+L.D('%brain-show-current', 'DRAFT TEXT', 'Show TEXT, what Brain has now for the held note or task text DRAFT, read-only in another window (internal).', ([d, text]: SchemeValue[]) => {
   const b = Ed.toBuffer(d);
-  if (!b.brainNote || b.brainNote.journal) return signal('wrong-type-argument', 'Expected a held-note draft', d);
+  if (!b.brainBody && (!b.brainNote || b.brainNote.journal)) return signal('wrong-type-argument', 'Expected a held-note or task-text draft', d);
   showNoteConflict(b, L.S.str(text));
   return false;
 });
@@ -1448,6 +1458,54 @@ async function changeTask<T>(task: BrainTask, fields: Record<string, unknown>, t
     return await then(r);
   } finally { changing.delete(task.id); }
 }
+/* The text of task N in a buffer of its own (b on the dashboard), saved with C-x C-s as saveHeld saves a held
+   note, against the revision it was read at. Brain merges a change sent against an older revision, so a text
+   Brain has changed since is first looked for, and not overwritten. */
+function taskText(n: BrainNode): EdBuffer {
+  const b = Ed.freshBuffer(`*Brain body: ${oneLine(n.title)}*`), title = oneLine(n.title);
+  Ed.registerBuffer(b);
+  Ed.switchMajorMode(b, 'markdown-mode');
+  b.text = typeof n.body === 'string' ? n.body : ''; b.pt = 0;
+  Ed.clearUndo(b); Ed.markSaved(b);
+  const d: Held<string> & { id: string; text: string } = { id: n.id, revision: n.revision, text: b.text };
+  const sameText = (x: unknown, y: string) => (typeof x === 'string' ? x.trim() : '') === y.trim();
+  b.brainBody = { id: n.id, save: () => saveDraft(b, 'task text', 'brain-task-text-save-outcome', async () => {
+    if (d.unconfirmed === undefined && !Ed.lifecycleDirty(b)) return [intern('unchanged'), title, false];
+    if (changing.has(d.id)) return signal('user-error', `${title} is being changed`);
+    changing.add(d.id);
+    try {
+      let replaced: string | false = false;
+      const outcome = await saveHeld(d, {
+        noun: 'task', mine: x => x.kind === 'task', has: (x, lost) => sameText(x.body, lost), now: x => (typeof x.body === 'string' ? x.body : ''),
+        async send(body) {
+          const r = await reply('brain-node', d.id), x = r.value;
+          // Nothing was sent: a read that failed is not a write whose outcome is unknown.
+          if (r.error) return { error: { ...r.error, unknownOutcome: false } };
+          if (!isObj(x) || x.kind !== 'task' || x.id !== d.id || !validRevision(x.revision) || x.revision < d.revision)
+            return { error: { condition: 'brain-refused', report: 'Brain no longer has this task at its revision', unknownOutcome: false } };
+          if (x.revision !== d.revision && !sameText(x.body, d.text))
+            return { error: { condition: 'brain-note-conflict', report: 'Brain task text changed since it was opened; no write sent', currentBody: typeof x.body === 'string' ? x.body : '' } };
+          if (!Ed.bufferLive(b)) return { error: { condition: 'brain-refused', report: 'The task text buffer was closed; nothing sent', unknownOutcome: false } };
+          return reply('brain-task-set', d.id, { body, base_revision: d.revision });
+        },
+        receipt: v => tasksOf([v]).length > 0 && (v as { id?: unknown }).id === d.id,
+        saved(body, v, kind) {
+          d.revision = v.revision as number; d.text = body;
+          const clash = (Array.isArray(v.clashes) ? v.clashes : []).find(c => isObj(c) && c.field === 'body');
+          if (clash) replaced = typeof clash.was === 'string' ? clash.was : '';
+          // Brain has the buffer's text even when it replaced a change made meanwhile: that text is shown, not kept dirty.
+          if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
+          return [intern(kind), title, replaced];
+        },
+      }, b.text, false);
+      const kind = (outcome[0] as SchemeSym).name;
+      if (kind !== 'conflict' && kind !== 'refused' && kind !== 'unavailable' && kind !== 'not-saved') unread();
+      return outcome;
+    } finally { changing.delete(d.id); }
+  }) };
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+  return b;
+}
 /* Send FIELDS against the revision ROW showed, unless the agenda is stale, another change to the task is
    unanswered, or a task that repeats changed since. A lost answer makes the agenda stale; nothing is resent.
    Answers #(saved TASK REPLACED REFRESH-ERROR); otherwise brain-task-change-outcome sees #(KIND REPORT) and the
@@ -1767,15 +1825,12 @@ globalThis.Brain = {
   status: {
 
       enabled: useCli,
+      // Reads only: the dashboard writes through changeTask, a held note's draft and the task draft.
       async request(cmd, fields, ref, onCancel) {
+        if (!['brain-agenda', 'brain-tasks', 'brain-titles'].includes(cmd)) return signal('user-error', `The dashboard only reads Brain; not ${cmd}`);
         return replyValue(await cliReply(cmd, ref, fields, onCancel));
       },
-      async write(cmd, fields, ref) {
-        const r = cmd === 'brain-note-set' ? await setHeldNote(ref, fields) : await cliReply(cmd, ref, fields);
-        if (r.error) throw new BrainWriteError(r.error.report, r.error.unknownOutcome === true, r.error.currentBody);
-        return r.value;
-      },
-      draft, prepareNoteDraft,
+      draft, prepareNoteDraft, taskText,
       async identity(onCancel) { return replyValue(jsonReply(await whoami(onCancel), 'whoami')); },
       node: ref => node(ref, async (cmd, id) => replyValue(await cliReply(cmd, id, null))),
       showLinks(name, title, links) {

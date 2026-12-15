@@ -565,12 +565,37 @@
        (if (and (vector-ref pick 2) (equal? input prefill))
            '()
            (list (cons "title" (brain-task--given input "title"))))))))
-(define-command (brain-status-body) "Edit the body of the item at point in a buffer of its own; C-x C-s saves it (b)." (interactive) (%brain-status-body))
-(define (brain-status--add kind)
-  (%brain-status-ready)
-  (%brain-status-add kind (read-minibuffer-string (string-append "New " (symbol->string kind) " title: ") "")))
-(define-command (brain-status-add-task) "Add a next task (a)." (interactive) (brain-status--add 'task))
-(define-command (brain-status-add-note) "Add a note held by Brain (n)." (interactive) (brain-status--add 'note))
+(define-command (brain-status-body)
+  "Edit the body of the item at point in a buffer of its own: a note's draft, or the task's text. C-x C-s saves it, whether or not the dashboard is open (b)."
+  (interactive) (%brain-status-body))
+;; What the host did with a save of the task text BUFFER, as #(KIND TEXT EXTRA), TEXT the task's title or why
+;; nothing was saved: saved or confirmed, EXTRA the text Brain replaced, changed there between its check and the
+;; write, or #f; conflict, EXTRA what Brain has now; unknown, rebased, not-saved, refused or unavailable. A save
+;; Brain did not take fails whatever this returns.
+(define (brain-task-text-save-outcome buffer outcome)
+  (let ((kind (vector-ref outcome 0)) (text (vector-ref outcome 1)) (extra (vector-ref outcome 2)))
+    (case kind
+      ((saved confirmed)
+       (when extra (%brain-show-current buffer extra))
+       (message "~a: ~a~a" (if (eq? kind 'saved) "Saved the text of" "Brain had saved the text of") (brain--one-line text)
+                (cond (extra "; it replaced a text changed meanwhile, shown in another window")
+                      ((buffer-modified-p buffer) "; later edits are not saved yet")
+                      (else ""))))
+      ((unchanged) (message "(No changes need to be saved)"))
+      ((conflict) (%brain-show-current buffer extra) (user-error "~a — current text shown in another window" text))
+      ((unknown) (user-error "~a — the text may have been saved; the next save checks Brain before writing" text))
+      ((not-saved) (user-error "~a; save again to send it" text))
+      (else (user-error "~a" text)))))
+(define-command (brain-status-add-task)
+  "Write a next task in the task draft, as SPC o does; C-c C-c adds it, C-c C-k drops it (a)."
+  (interactive)
+  (unless (brain-task--resumed)
+    (brain-task--write (list (cons "state" "next") (cons "tags" (string-join (brain-task--named-tags) " "))) "" #f))
+  #f)
+(define-command (brain-status-add-note)
+  "Write a note held by Brain in a draft of its own, as brain-new-note does; its first save creates it (n)."
+  (interactive)
+  (call-interactively 'brain-new-note))
 (define-command (brain-status-undo) "Undo the last change made from the dashboard (u)." (interactive) (%brain-status-undo))
 (define-command (brain-status-open) "Open the item at point (RET)." (interactive) (%brain-status-visit))
 (define-command (brain-status-follow) "Follow the link of the item at point, or list them when it has several (o)." (interactive) (%brain-status-links #f))

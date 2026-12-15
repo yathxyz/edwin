@@ -2,7 +2,9 @@
 // program and records only: no process, no Brain. Each section is read on its own and keeps its last rows when
 // its read fails, and those rows take no change; a read that was asked before a change cannot install over it;
 // a confirmed change shows at its revision; undo is refused once the task changed since; a dashboard that is
-// closed stops its reads, and one opened again is not written by them.
+// closed stops its reads, and one opened again is not written by them. b, a and n save through a held note's draft,
+// the task text's saveHeld kind and the task draft: a lost answer is never sent again, an add is made again only
+// after a fresh yes, and each draft can be left.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
@@ -14,8 +16,10 @@ interface Task { id: string; kind: 'task'; title: string; tags: string[]; trust:
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const task = (n: number, title: string, props: Props): Task => ({ id: id(n), kind: 'task', title, tags: [], trust: 'owner', revision: 1, number: n, props, body: null });
 let TASKS: Task[] = [];
-const NOTE = { id: id(90), kind: 'note', title: 'Recent note', tags: [], revision: 1, body: 'Note text', props: {} };
+interface Note { id: string; kind: 'note'; title: string; tags: string[]; revision: number; body: string; props: Props }
+let NOTES: Note[] = [];
 function reset() {
+  NOTES = [{ id: id(90), kind: 'note', title: 'Recent note', tags: [], revision: 1, body: 'Note text', props: {} }];
   TASKS = [task(1, 'Alpha agenda task', { state: 'next', due: '2000-01-01' }), task(2, 'Beta next task', { state: 'next' }),
     task(3, 'Gamma waiting task', { state: 'waiting' }), task(4, 'Delta done task', { state: 'done', closed: '2026-01-01T10:00:00Z' })];
   writes.length = 0; reads.length = 0; fail.clear(); staleOpen = false;
@@ -25,7 +29,7 @@ const T = (n: number) => TASKS.find(t => t.number === n)!;
 const writes: string[][] = [], reads: string[] = [];
 /* Reads of these kinds fail; with staleOpen the next open-task read answers each task as it was at revision 1. */
 const fail = new Set<string>();
-let staleOpen = false, lost = false;
+let staleOpen = false, lost = false, clash: string | null = null;
 interface Hold { kind: string; arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; stopped: boolean }
 const holds: Hold[] = [];
 function hold(t: TestContext, kind: string) {
@@ -59,8 +63,8 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
     if (kind === 'agenda') return { overdue: TASKS.filter(t => t.props.state !== 'done' && String(t.props.due ?? '9') < opt('from')!), dated: [{ date: opt('from'), tasks: [] }], next: [] };
     if (kind === 'tasks-open') { const old = staleOpen; staleOpen = false; return { tasks: TASKS.filter(t => t.props.state !== 'done').map(t => old ? { ...t, revision: 1, title: t.title, props: { state: t.props.state } } : t) }; }
     if (kind === 'tasks-done') return { tasks: TASKS.filter(t => t.props.state === 'done') };
-    if (kind === 'recent') return { results: [NOTE] };
-    if (kind === 'show') return TASKS.find(t => t.id === argv[argv.length - 1]) ?? NOTE;
+    if (kind === 'recent') return { results: NOTES };
+    if (kind === 'show') return [...TASKS, ...NOTES].find(t => t.id === argv[argv.length - 1]) ?? null;
     return null;
   };
   const snapshot = json(answer());
@@ -71,11 +75,17 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
     h.arrived.resolve(); await h.release.promise;
   }
   if (fail.has(kind)) return [L.intern('exited'), 1, '', `${kind} is away`, '', false];
-  if (kind === 'set' && lost) { lost = false; apply(TASKS.find(x => x.id === argv[argv.length - 1])!, argv, input); return [L.intern('exited'), 0, '{}', '', '', false]; }
-  if (kind === 'set') {
-    const t = TASKS.find(x => x.id === argv[argv.length - 1])!;
-    apply(t, argv, input);
-    return [L.intern('exited'), 0, JSON.stringify(t), '', '', false];
+  if (kind === 'set' || kind === 'add' || kind === 'edit') {
+    // A write is made; with lost, its answer does not arrive.
+    const last = argv[argv.length - 1], tags = argv.filter(a => a.startsWith('--tag=')).map(a => a.slice(6));
+    let made: Task | Note;
+    if (kind === 'set') apply(made = TASKS.find(x => x.id === last)!, argv, input);
+    else if (kind === 'edit') { made = NOTES.find(x => x.id === last)!; made.body = String(input); made.revision++; }
+    else if (argv[0] === 'task') TASKS.push(made = { ...task(TASKS.length + 10, last, { state: opt('state') ?? 'todo' }), tags, body: input === false ? null : String(input) });
+    else NOTES.unshift(made = { id: id(91 + NOTES.length), kind: 'note', title: last, tags, revision: 1, body: String(input), props: {} });
+    const answer = lost ? {} : clash === null ? made : { ...made, clashes: [{ field: 'body', was: clash }] };
+    lost = false; clash = null;
+    return [L.intern('exited'), 0, JSON.stringify(answer), '', '', false];
   }
   return snapshot === null ? [L.intern('exited'), 1, '', 'not in the fixture', '', false] : [L.intern('exited'), 0, JSON.stringify(snapshot), '', '', false];
 });
@@ -239,7 +249,6 @@ test('a change takes only the tasks the host picked, with fields bounded as the 
   assert.throws(() => L.call('%brain-status-change', [L.intern('beta-id'), L.listOf([L.S.cons('state', 'done')])]), /Expected the tasks/);
   for (const fields of [[L.S.cons('body', 'x')], [L.S.cons('add_tags', L.listOf(['a'.repeat(65)]))], [L.S.cons('title', 't'.repeat(1025))], [L.S.cons('base_revision', 9)]])
     assert.throws(() => L.call('%brain-status-change', [pick[0], L.listOf(fields)]));
-  assert.throws(() => L.call('%brain-status-add', [L.intern('task'), 'x'.repeat(1025)]), /at most 1024/);
   assert.equal(writes.length, 0);
   L.call('%brain-status-change', [pick[0], L.listOf([L.S.cons('state', 'done')])]);
   await until(() => writes.length === 1, 'the change');
@@ -276,7 +285,7 @@ test('a change whose answer is lost is not sent again, and nothing changes until
   assert.equal(writes.length, 2, 'a change is sent once the dashboard was read again');
 });
 
-test('after a lost answer only a read of every section lets changes through, and a body save is refused meanwhile', async () => {
+test('after a lost answer only a read of every section lets changes through; a task\'s text saves on its own revision meanwhile', async () => {
   reset(); await open();
   on('Beta next task', 'Next tasks');
   lost = true;
@@ -286,19 +295,20 @@ test('after a lost answer only a read of every section lets changes through, and
   await refresh();
   on('Gamma waiting task', 'Waiting');
   await saying(/g reads the dashboard again/, () => keys('x'));
-  // The body of a task, opened now, is not saved either.
+  // A task's text, read when it is opened, is saved against that revision, as the agenda's task draft is.
   await keys('b');
   await until(() => E.current.name.startsWith('*Brain body'), 'the body buffer');
   const body = E.current;
   Ed.insertText(body, 'More text. ');
-  await saying(/g reads the dashboard again/, () => keys('C-x C-s'));
-  assert.equal(writes.length, 1, 'nothing more is sent');
-  Ed.markSaved(body); L.call('kill-buffer', [body]); E.current = dash();
+  await saying(/Saved the text of: Gamma waiting task/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 2);
+  L.call('kill-buffer', [body]); E.current = dash();
+  await saying(/g reads the dashboard again/, () => keys('x'));
   fail.clear();
   await refresh();
   on('Gamma waiting task', 'Waiting');
   await saying(/Saved 1\/1 Brain item/, () => keys('x'));
-  assert.equal(writes.length, 2);
+  assert.equal(writes.length, 3);
 });
 
 test('a read under way when a change\'s answer is lost is dropped and does not let changes through', async t => {
@@ -320,4 +330,147 @@ test('a read under way when a change\'s answer is lost is dropped and does not l
   on('Gamma waiting task', 'Waiting');
   await saying(/Saved 1\/1 Brain item/, () => keys('x'));
   assert.equal(writes.length, 2);
+});
+
+/* b on the task or note at point, and the draft it opens. */
+async function body(title: string, section: string) {
+  on(title, section);
+  await keys('b');
+  await until(() => E.current !== dash() && E.current.text.length >= 0 && (E.current.brainBody || E.current.brainNote), 'the body');
+  return E.current;
+}
+/* An answer typed by the user, as a question that wants fresh input takes it. */
+const answer = async (k: string) => { Ed.feedKey(k, true); await Ed.whenIdle(); };
+
+test('a task text save whose answer is lost is not sent again: the next save confirms it, or sends the rest when edited since', async () => {
+  reset(); await open();
+  Object.assign(T(2), { body: 'Beta text' });
+  for (const edited of [false, true]) {
+    E.current = dash();
+    const b = await body('Beta next task', 'Next tasks'), n = writes.length;
+    Ed.insertText(b, 'Lost. ');
+    lost = true;
+    await saying(/may have been saved; the next save checks Brain/, () => keys('C-x C-s'));
+    assert.equal(writes.length, n + 1);
+    if (edited) {
+      b.pt = b.text.length; Ed.insertText(b, ' More.');
+      await saying(/(^|\n)Brain has the earlier save of this task, and the draft has changed since; the next save sends the rest(\n|$)/, () => keys('C-x C-s'));
+      assert.equal(writes.length, n + 1, 'the rest waits for the next save');
+      await saying(/Saved the text of: Beta next task/, () => keys('C-x C-s'));
+      assert.equal(writes.length, n + 2);
+      assert.ok(writes.at(-1)!.includes(`--base-revision=${T(2).revision - 1}`), 'sent against the revision Brain gave the lost save');
+    } else {
+      await saying(/Brain had saved the text of: Beta next task/, () => keys('C-x C-s'));
+      assert.equal(writes.length, n + 1, 'nothing is sent again');
+    }
+    assert.ok(!Ed.lifecycleDirty(b));
+    assert.equal(T(2).body, b.text);
+    L.call('kill-buffer', [b]);
+  }
+});
+
+test('a task text save that replaced a text changed meanwhile is saved: the next save sends nothing', async () => {
+  reset(); await open();
+  Object.assign(T(2), { body: 'Beta text' });
+  const b = await body('Beta next task', 'Next tasks');
+  Ed.insertText(b, 'Mine. ');
+  clash = 'Theirs';
+  await saying(/it replaced a text changed meanwhile/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 1);
+  assert.ok(!Ed.lifecycleDirty(b), 'Brain has the draft text');
+  await saying(/No changes need to be saved/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 1, 'nothing is sent again');
+  L.call('kill-buffer', [b]);
+});
+
+test('a note body save whose answer is lost is confirmed by the next save, without the dashboard', async () => {
+  reset(); await open();
+  const b = await body('Recent note', 'Recently changed notes');
+  Ed.insertText(b, 'Lost. ');
+  lost = true;
+  await saying(/may have been saved; the next save checks Brain/, () => keys('C-x C-s'));
+  L.call('kill-buffer', [dash()]);
+  E.current = b;
+  await saying(/Brain had saved this note: Recent note/, () => keys('C-x C-s'));
+  assert.equal(writes.filter(w => w[0] === 'edit').length, 1);
+  assert.equal(NOTES[0].body, 'Lost. Note text');
+});
+
+test('a and n add through the task draft and the note draft, which ask before adding again what may have been added', async () => {
+  reset(); await open();
+  await keys('a');
+  await until(() => E.current.name === '*Task*', 'the task draft');
+  for (const c of 'Added task') Ed.feedKey(c === ' ' ? 'SPC' : c);
+  await keys('<escape>');
+  lost = true;
+  await saying(/C-c C-c asks before adding it again/, () => keys('C-c C-c'));
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].slice(0, 3), ['task', 'add', '--state=next']);
+  await keys('C-c C-c'); await until(() => E.mini || E.prompt, 'the question');
+  await answer('n'); await sleep(50);
+  assert.equal(writes.length, 1, 'n adds nothing');
+  await keys('C-c C-c'); await until(() => E.mini || E.prompt, 'the question');
+  await saying(/added/i, () => answer('y'));
+  assert.equal(writes.length, 2);
+  // n: the note is created by its draft's first save.
+  E.current = dash(); Ed.setWindowBuffer(dash());
+  await keys('n'); await until(() => E.mini, 'the title prompt');
+  for (const c of 'New note') Ed.feedKey(c === ' ' ? 'SPC' : c);
+  await keys('RET');
+  await until(() => E.current.brainNote?.id === null, 'the note draft');
+  const note = E.current;
+  assert.equal(writes.length, 2, 'n alone adds nothing');
+  lost = true;
+  await saying(/may have been created/, () => keys('C-x C-s'));
+  await keys('C-x C-s'); await until(() => E.mini || E.prompt, 'the question');
+  await answer('n'); await sleep(50);
+  assert.equal(writes.length, 3, 'n adds nothing');
+  assert.equal(NOTES.filter(x => x.title === 'New note').length, 1);
+  assert.ok(Ed.bufferLive(note));
+});
+
+test('the dashboard closed, a task text being edited still saves, and is not dropped unasked', async () => {
+  reset(); await open();
+  const b = await body('Beta next task', 'Next tasks');
+  Ed.insertText(b, 'Kept. ');
+  L.call('kill-buffer', [dash()]);
+  E.current = b;
+  await saying(/Saved the text of: Beta next task/, () => keys('C-x C-s'));
+  assert.equal(T(2).body, 'Kept. ');
+  Ed.insertText(b, 'Dropped. ');
+  assert.throws(() => L.call('kill-buffer', [b]), /unsaved changes/, 'not dropped unasked');
+  assert.ok(Ed.bufferLive(b));
+});
+
+test('a task text, a note draft and the task draft can each be left, also after a save whose answer was lost', async () => {
+  const physical = async (k: string) => { for (const x of Ed.kbd(k).split(' ')) Ed.feedKey(x, true, undefined, true); await Ed.whenIdle(); await sleep(20); };
+  const from = async () => { reset(); await open(); Ed.deleteOtherWindows(); Ed.setWindowBuffer(dash()); };
+  const drafts: Record<string, () => Promise<typeof E.current>> = {
+    text: async () => { await from(); const b = await body('Beta next task', 'Next tasks'); Ed.insertText(b, 'x'); return b; },
+    note: async () => {
+      await from(); await keys('n'); await until(() => E.mini, 'the title prompt');
+      for (const c of 'Left') Ed.feedKey(c);
+      await keys('RET'); await until(() => E.current.brainNote, 'the note draft'); return E.current;
+    },
+    task: async () => { await from(); await keys('a'); await until(() => E.current.name === '*Task*', 'the task draft'); for (const c of 'Left') Ed.feedKey(c); await keys('<escape>'); return E.current; },
+  };
+  for (const lostFirst of [false, true]) for (const [kind, make] of Object.entries(drafts))
+    for (const way of [...kind === 'task' ? ['C-c C-k'] : [], 'kill-buffer', ': q ! RET', 'Z Q']) {
+      const b = await make(), what = `${kind} ${way}${lostFirst ? ' after a lost answer' : ''}`;
+      if (lostFirst) { lost = true; await saying(/may have|asks before/, () => keys(kind === 'task' ? 'C-c C-c' : 'C-x C-s')); }
+      const sent = writes.length;
+      if (way === 'kill-buffer') {
+        await physical('<cmd:kill-buffer> RET');
+        await until(() => /discard its unsaved changes/.test((E.frame ?? E.implicit).prompt ?? ''), `the kill confirmation: ${what}`);
+        await physical('y');
+      } else {
+        await physical(way);
+        if (way === 'C-c C-k') { await until(() => (E.frame ?? E.implicit).prompt, `the question: ${what}`); await physical('y'); }
+      }
+      assert.ok(!Ed.windowFor(b), `${what}: the draft is left`);
+      // The task draft left by :q! or ZQ stays to be taken up again; the others are gone.
+      assert.equal(Ed.bufferLive(b), kind === 'task' && (way === ': q ! RET' || way === 'Z Q'), what);
+      assert.equal(writes.length, sent, `${what}: nothing is sent`);
+      if (Ed.bufferLive(b)) { await keys('a'); assert.equal(E.current, b, `${what}: a takes it up again`); await physical('C-c C-k'); await physical('y'); }
+    }
 });

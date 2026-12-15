@@ -1565,7 +1565,7 @@ test('opening a journal by node ID before a daily visit enforces the open-entry 
 });
 
 test('the dashboard body command opens a first-seen journal under journal policy, not its generic CLI writer', async () => {
-  const ctx = freshFrame(), { Ed: ed, L: l, EdHost: host, Brain: brain } = ctx;
+  const ctx = freshFrame(), { Ed: ed, L: l, EdHost: host } = ctx;
   const n = { id: id(9, 'dd1'), kind: 'note', title: 'Synthetic dashboard row', body: 'Open record', tags: ['journal'],
     revision: 1, props: { journal: { date: '2026-04-22', tz: WEST } } };
   host.runProgram = () => { throw new Error('Expected the fixture Brain program'); };
@@ -1593,7 +1593,6 @@ test('the dashboard body command opens a first-seen journal under journal policy
   assert.equal(b.text, n.body); assert.equal(b.readOnly, true);
   l.call('set-buffer-read-only!', [false]); ed.insertText(b, 'Local addition');
   await assert.rejects(async () => l.call('save-buffer', []));
-  await assert.rejects(() => brain.status.write('brain-note-set', { tags: [], body: b.text, expect_revision: 1 }, n.id));
   assert.ok(!commands.includes('edit'), 'no generic CLI edit of this journal');
 });
 
