@@ -155,7 +155,7 @@
   "Delete a local bookmark (b d), after asking; p d then deletes it on its remotes."
   (jj--bookmark 'jj-bookmark-delete "bookmark delete" 'delete #f))
 (define-command (jj-bookmark-forget)
-  "Forget a local bookmark (b f), after asking: jj stops knowing it here, its remotes keep it."
+  "Forget a local bookmark (b f), after asking: any remote copies stay, untracked; a deletion not yet pushed is dropped."
   (jj--bookmark 'jj-bookmark-forget "bookmark forget" 'forget #f))
 (define-command (jj-bookmark-track)
   "Track a remote bookmark (b t), the one on the change at point by default: it becomes the local bookmark of that name."

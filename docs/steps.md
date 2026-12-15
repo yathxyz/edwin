@@ -3325,7 +3325,8 @@ operations and bookmark handling from jj's log and change view, tested against a
   `Nothing moved`). `b r`
   asks the bookmark (the one at point by default) and the new name, `bookmark rename -- "OLD" "NEW"`. `b d` and `b
   f` ask the bookmark, then `Delete bookmark NAME, on ID SUBJECT (p d then deletes it on its remotes)?` or `Forget
-  bookmark NAME, on ID SUBJECT (jj stops knowing it here; its remotes keep it)?`, `bookmark delete -- exact:"NAME"`
+  bookmark NAME, on ID SUBJECT (any remote copies stay, untracked)?` (deleted here: `(p d then no longer deletes it on
+  its remotes)`), `bookmark delete -- exact:"NAME"`
   (or forget; n: `Nothing
   deleted`, `Nothing forgotten`). `b t` and `b u` ask among the remote bookmarks not tracked, or tracked (the one at
   point by default), `bookmark track -- "NAME"@"REMOTE"` (or untrack). jj's first line is said (`Created 1

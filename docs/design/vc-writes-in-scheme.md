@@ -568,9 +568,12 @@ Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.
   files it saved (`VcWritePrepared.saved`, called only when `Vc.offerSave`, which now returns whether it saved,
   saved them). A JJ kind reads jj's head with a snapshot and takes it into the plan only when it is exactly one
   new operation: a working-copy snapshot whose single parent is the pinned operation, made by that read (its
-  command line carries a random mark, and jj records the command line in the operation's attributes, so a
-  snapshot another jj made first is not taken), changing (by `jj diff` between the two working-copy commits) no
-  path but the saved files. The plan is then made again at that
+  command line carries a random mark, and jj records the command line in the operation's attributes, compared
+  whole with the argv the host spawned, escaped as jj escapes it, so a snapshot another jj made first is not
+  taken, even with the mark in its own command line), that changed nothing but the working-copy commit (`jj op
+  show` lists that commit and that working copy alone: no bookmark, tag, git ref or other commit, so a bookmark on
+  it or a descendant rebased with it is not taken either), changing (by `jj diff` between the two working-copy
+  commits) no path but the saved files. The plan is then made again at that
   operation with the same targets, every change target still visible there (a target the save rewrote, such as
   the working-copy commit `S` splits, is not, so that stays `stale`), and must ask the same question; the write
   is pinned to it. Anything else leaves the plan pinned where it was, and the witness gives `stale`. What it
@@ -699,14 +702,20 @@ Row 6 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-remo
   `Move bookmark NAME backwards or sideways to ID SUBJECT?` (a conflicted bookmark counts as sideways). Natively
   `b s` ran jj first and asked only after jj refused; now nothing runs before the `y`. Delete and forget always ask:
   `Delete bookmark NAME, on ID SUBJECT (p d then deletes it on its remotes)?` and `Forget bookmark NAME, on ID
-  SUBJECT (jj stops knowing it here; its remotes keep it)?`, `conflicted` or `deleted here` in place of `on ID
-  SUBJECT`. Name and subject are escaped and cut by `asked`. A kind's class now follows from whether its plan has
+  SUBJECT (any remote copies stay, untracked)?`, `conflicted` or `deleted here` in place of `on ID SUBJECT`; a
+  bookmark deleted here is asked about with `(p d then no longer deletes it on its remotes)` instead, since jj
+  0.45.1 drops the pending deletion with it (and forgetting a tracked bookmark leaves `NAME@REMOTE` known,
+  untracked). The name is shown whole, so two names never ask the same question: a checked name has no control or
+  format character, and 255 bytes fit the 512-character limit beside the id (up to 64) and the subject, escaped
+  and cut by `asked` at 120. A kind's class now follows from whether its plan has
   a question (`writeKind`'s `asks` only adds the no-snapshot head check before the plan reads, for set, delete,
   forget and the row 5 kinds).
 - Checks at prepare, against `jj bookmark list --all-remotes` at the pinned operation: rename's old name and
   delete's name must be present local bookmarks, forget's a local one (present or deleted here), track's pair an
   untracked remote bookmark and untrack's a tracked one; otherwise `refused` ("The local bookmark NAME is not in
-  this listing; nothing done"). The witness is the pinned operation with a snapshot, so a bookmark moved by another
+  this listing; nothing done"). `b t` on a remote bookmark whose local namesake points elsewhere makes the local
+  bookmark conflicted, with no question, as the native command did. The listing reads a bookmark's target with
+  `stringify(if(normal_target, ...))`: jj 0.45.1's `json()` of that `if` fails on a bookmark deleted here. The witness is the pinned operation with a snapshot, so a bookmark moved by another
   jj between plan and write gives `stale`, at the question or after it.
 - The prompts and completion stay the host's: the new blocking primitive `%jj-bookmark-read WHICH` reads, in the
   current jj view, what `b WHICH` needs with today's prompts and candidates (the change at point's bookmarks

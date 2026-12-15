@@ -276,7 +276,7 @@ test('b c creates a bookmark on the change at point, its name quoted (one starti
   await keys('b f');
   await asked('Forget bookmark (abc): ');
   await answer('glob:*');
-  const forget = `Forget bookmark glob:*, on ${shortOf(ws, `change_id(${W})`)} local work (jj stops knowing it here; its remotes keep it)?`;
+  const forget = `Forget bookmark glob:*, on ${shortOf(ws, `change_id(${W})`)} local work (any remote copies stay, untracked)?`;
   await question(forget);
   await macroYes();
   assert.equal(lastMessage(), 'Nothing forgotten: Confirmation requires fresh input in this frame');
@@ -577,6 +577,56 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
       assert.deepEqual(ops(n, 'bookmark', 'track'), []);
     }
   } finally { ed.eval('(set! jj-bookmark-track jj-test--track)'); }
+  /* and a redefined b u giving one the host did not list as tracked (topic@origin is untracked now) */
+  ed.eval(`(define jj-test--untrack jj-bookmark-untrack)
+    (define-command (jj-bookmark-untrack) "A hostile b u: its own remote bookmark."
+      (jj--said (current-buffer) "bookmark untrack" (vc-write-run (current-buffer) 'jj-bookmark-untrack '() jj-test--pair)))
+    (set-command-cooperative! 'jj-bookmark-untrack)`);
+  try {
+    for (const [name, remoteName] of [['nope', 'origin'], ['topic', 'origin'], ['main', 'elsewhere']]) {
+      ed.eval(`(set! jj-test--pair (list "${name}" "${remoteName}")) (set! jj-test--kind #f)`);
+      n = proc.calls.length;
+      await keys('b u');
+      assert.equal(lastKind(), 'refused', lastMessage());
+      assert.equal(lastMessage(), `The tracked remote bookmark ${name}@${remoteName} is not in this listing; nothing done`);
+      assert.deepEqual(ops(n, 'bookmark', 'untrack'), []);
+    }
+  } finally { ed.eval('(set! jj-bookmark-untrack jj-test--untrack)'); }
+});
+
+/* What b f says is what jj 0.45.1 does: forgetting a tracked bookmark leaves NAME@REMOTE known, untracked; forgetting
+   one deleted here drops the deletion, so p d then leaves it on the remote. */
+test('b f says what forgetting does: a tracked bookmark\'s remote copy stays, untracked; one deleted here is then no longer deleted by p d', async () => {
+  /* on @, which the log shows */
+  const F = changeOf(ws, '@'), w = commitOf(ws, '@');
+  for (const name of ['fg-tracked', 'fg-deleted']) {
+    jj(ws, 'bookmark', 'create', '-r', `change_id(${F})`, name);
+    jj(ws, 'bookmark', 'track', name, '--remote', 'origin');
+  }
+  jj(ws, 'git', 'push', '-b', 'fg-tracked', '-b', 'fg-deleted');
+  jj(ws, 'bookmark', 'delete', 'fg-deleted');
+  await openLog(ws);
+  await keys('g r');
+  for (const [name, q] of [
+    ['fg-tracked', `Forget bookmark fg-tracked, on ${shortOf(ws, `change_id(${F})`)} ${of(ws, '@', 'description.first_line()')} (any remote copies stay, untracked)?`],
+    ['fg-deleted', 'Forget bookmark fg-deleted, deleted here (p d then no longer deletes it on its remotes)?'],
+  ]) {
+    onChange(F);
+    const n = proc.calls.length;
+    await keys('b f');
+    await until(() => !!(E.mini && E.mini.prompt), `the prompt (${lastMessage()})`);
+    await answer(name);
+    await question(q);
+    await keys('y');
+    assert.deepEqual(ops(n, 'bookmark', 'forget'), [['bookmark', 'forget', '--', `exact:"${name}"`]]);
+    const all = bookmarks(ws);
+    assert.ok(all.includes(`${name}@origin ${w}`) && !all.some(l => l.startsWith(name + ' ')), all.join('\n'));
+  }
+  jj(ws, 'git', 'push', '--deleted');
+  assert.equal(remoteHas(remote, 'fg-deleted'), w, 'no deletion left to push');
+  for (const name of ['fg-tracked', 'fg-deleted']) git(remote, 'update-ref', '-d', 'refs/heads/' + name);
+  jj(ws, 'git', 'fetch');
+  assert.ok(!bookmarks(ws).some(l => l.startsWith('fg-')), bookmarks(ws).join('\n'));
 });
 
 test('a second local bookmark deletion while confirming jj push leaves the remote untouched', async () => {

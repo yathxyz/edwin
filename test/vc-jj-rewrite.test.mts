@@ -663,6 +663,66 @@ test('o offers to save the buffers listed when it was planned, in a question onl
   assert.notEqual(changeOf(w, '@'), now);
 });
 
+/* The save taken into the plan is the host's own snapshot and nothing else: each case below is refused by one check
+   alone (the others pass it), so each check is needed. */
+test('o after a save: taken only as one snapshot, by the host\'s own read, on the pinned operation, changing the working copy alone', async () => {
+  /* a workspace of its own, NAME: m.txt committed in "one", @ empty on it, its log open with m.txt's buffer
+     holding TEXT, unsaved; o on "one" asks to save it; y, with HOOK run as the host spawns its marked read */
+  const o = async (name: string, text: string, { colocate = false, before, hook }: { colocate?: boolean; before?(w: string): void; hook?(w: string, argv: string[]): void } = {}) => {
+    const w = mkdir(name);
+    jj(w, 'git', 'init', ...colocate ? ['--colocate'] : []);
+    write(path.join(w, 'm.txt'), 'm\n');
+    jj(w, 'describe', '-m', 'one');
+    jj(w, 'new');
+    before?.(w);
+    const one = changeOf(w, '@-'), at = changeOf(w, '@');
+    const m = from(path.join(w, 'm.txt'));
+    m.text = text; m.modified = true;
+    await keys('SPC g J');
+    onChange(one);
+    const n = proc.calls.length, pinned = jj(w, 'op', 'log', '--limit', '1', '--no-graph', '--ignore-working-copy', '-T', 'id');
+    ed.eval('(set! jj-test--kind #f)');
+    await keys('o');
+    assert.equal(E.prompt, 'Save m.txt before jj new? (y or n) ');
+    let ran = false;
+    onSpawn = argv => { if (hook && argv.some(a => a.includes('edwin-save-'))) { onSpawn = null; ran = true; hook(w, argv); } };
+    try { await keys('y'); } finally { onSpawn = null; }
+    await until(() => !proc.running().length && lastKind() !== false, 'the outcome');
+    assert.equal(ran, !!hook, 'the hook ran');
+    assert.equal(jj(w, 'file', 'show', '--ignore-working-copy', '-r', `change_id(${at})`, 'm.txt'), text, 'saved, in the change it was made in');
+    Ed.closeServerBuffer(m);
+    return { w, kind: lastKind(), made: ops(n, 'new').length, at, pinned };
+  };
+  const head = (w: string, template: string) => jj(w, 'op', 'log', '--limit', '1', '--no-graph', '--ignore-working-copy', '-T', template);
+
+  /* the control: in a colocated workspace, the save alone is taken and o runs */
+  let r = await o('save-colocated', 'colocated\n', { colocate: true });
+  assert.deepEqual([r.kind, r.made], ['done', 1], lastMessage());
+
+  /* a git ref made before the host's read, the saved text the committed text: jj's read imports it in an operation
+     on the pinned one, by the marked read, the working copy unchanged; it is no snapshot, so stale */
+  r = await o('save-import', 'm\n', { colocate: true, hook: w => run(w, 'git', ['update-ref', 'refs/heads/zz-new', 'HEAD']) });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'description ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ snapshot'), `import git refs ${r.pinned} false`);
+  assert.match(head(r.w, 'attributes'), /edwin-save-/);
+  assert.equal(changeOf(r.w, '@'), r.at);
+
+  /* another jj's operation (no snapshot) made before the host's: the host's snapshot is not on the pinned operation */
+  r = await o('save-foreign', 'foreign\n', { hook: w => jj(w, 'bookmark', 'create', '--ignore-working-copy', '-r', '@-', 'fb') });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'snapshot'), 'true');
+
+  /* another jj's snapshot whose command line holds the host's mark: it is not the host's command line */
+  r = await o('save-copied', 'copied\n', { hook: (w, argv) => jj(w, 'op', 'log', '--limit', '1', '--no-graph', '-T', argv.find(a => a.includes('edwin-save-'))!) });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.match(head(r.w, 'attributes'), /^args: jj --no-pager '--color=never' op log --limit 1 --no-graph -T 'if\(false, "edwin-save-/);
+
+  /* the host's snapshot moving a bookmark on the working copy with it: not the working copy alone */
+  r = await o('save-bookmark', 'bookmarked\n', { before: w => jj(w, 'bookmark', 'create', '-r', '@', 'on-wc') });
+  assert.deepEqual([r.kind, r.made], ['stale', 0], lastMessage());
+  assert.equal(head(r.w, 'snapshot'), 'true');
+});
+
 test('o names the files it offers to save, none in .git or .jj; while a jj fetch runs it is refused before asking; killing the view ends its question', async () => {
   const w = mkdir('named');
   jj(w, 'git', 'init');

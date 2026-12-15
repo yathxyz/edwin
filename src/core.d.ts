@@ -3225,6 +3225,8 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
   /* Only apply --cached: its transaction owns a private index in the validated Git directory. */
   checkedIndex?: { dir: string; prepare(checkTrust: () => void): Promise<string> };
   proofIndex?: string; // read-only semantic proof of a sealed, private index
+  /* Given the argv as the child is spawned with it (the program by its name). */
+  spawned?(argv: readonly string[]): void;
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;

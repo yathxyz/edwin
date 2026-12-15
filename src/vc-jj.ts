@@ -783,9 +783,10 @@ async function readOp(r: VcRepo, args: string[]): Promise<{ id: string; descript
 /* @ refuses divergent operation heads instead of merging them during a read. Only an explicit write
    preflight snapshots disk edits: if that creates an operation, the old row cannot authorize a write. */
 const headArgs = (saveSnapshot: boolean) => ['op', 'log', '--limit', '1', atOp('@'), ...(saveSnapshot ? [] : ['--ignore-working-copy'])];
-/* MARK, when given, is written into the command line (which jj records in a snapshot it makes) and nowhere else. */
-async function currentOp(r: VcRepo, saveSnapshot = false, mark?: string): Promise<string> {
-  const x = await Vc.run(r, [...headArgs(saveSnapshot), '--no-graph', '-T', mark ? `if(false, "${mark}") ++ id` : 'id'], { timeout: READ.timeout, maxBytes: 4096 });
+/* MARK, when given, is written into the command line (which jj records in a snapshot it makes) and nowhere else;
+   SPAWNED is given that command line. */
+async function currentOp(r: VcRepo, saveSnapshot = false, mark?: string, spawned?: (argv: readonly string[]) => void): Promise<string> {
+  const x = await Vc.run(r, [...headArgs(saveSnapshot), '--no-graph', '-T', mark ? `if(false, "${mark}") ++ id` : 'id'], { timeout: READ.timeout, maxBytes: 4096, spawned });
   if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj op log');
   if (x.out.length !== 128 || !/^[0-9a-f]+$/.test(x.out)) return unreadable('jj op log');
   return x.out;
@@ -836,15 +837,31 @@ async function workingCopyAt(r: VcRepo, op: string): Promise<string> {
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   return COMMIT.test(x.out.trim()) ? x.out.trim() : unreadable('jj log');
 }
+/* What jj records of the command line ARGV (its attributes; cli_util.rs, command_args_to_transaction_attribute):
+   `jj`, then each argument after the program as it is when it is made of [A-Za-z0-9,-./:@_] alone, else in single
+   quotes with each ' as \'. */
+const jjArgs = (argv: readonly string[]) =>
+  'args: ' + ['jj', ...argv.slice(1).map(a => /^[A-Za-z0-9,\-./:@_]*$/.test(a) ? a : `'${a.replaceAll("'", "\\'")}'`)].join(' ');
+/* Whether operation HEAD changed the working-copy commit WAS into NOW and nothing else, as jj shows it: one commit
+   rewritten, and one workspace's working copy with it. No bookmark, tag, git ref or other commit; anything Edwin
+   does not read as that is not. */
+async function onlyWorkingCopy(r: VcRepo, head: string, was: string, now: string) {
+  const x = await Vc.run(r, ['op', 'show', head, '--no-graph', '-T', '""', ...snapshot(head)], { timeout: READ.timeout, maxBytes: 16384 });
+  if (cut(x) || x.code !== 0 || x.error) return false;
+  const l = x.out.split('\n'), to = /^\+ [k-z]+ ([0-9a-f]{8,}) /.exec(l[2] ?? ''), from = /^- [k-z]+(?:\/\d+)? ([0-9a-f]{8,}) /.exec(l[3] ?? '');
+  return l.length === 9 && l[0] === '' && l[1] === 'Changed commits:' && l[4] === '' && /^Changed working copy .+@:$/.test(l[5]) &&
+    l[6] === l[2] && l[7] === l[3] && l[8] === '' && !!to && !!from && now.startsWith(to[1]) && was.startsWith(from[1]);
+}
 /* Whether operation HEAD is the save the host made at the save question, of FILES, as jj saw it: one snapshot of
-   the working copy made on operation AT, by the read whose command line held MARK (jj records it), that changed
-   those files alone. */
-async function savedSnapshot(r: VcRepo, at: string, head: string, mark: string, files: string[]) {
+   the working copy made on operation AT, by the read whose command line was ARGS exactly (jj records it), that
+   changed the working-copy commit alone, and in it those files alone. */
+async function savedSnapshot(r: VcRepo, at: string, head: string, args: string, files: string[]) {
   const x = await Vc.run(r, ['op', 'show', head, '--no-op-diff', '--no-graph', '-T', record(['id', 'snapshot', 'parents.map(|p| p.id())', 'attributes']), ...snapshot(head)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj op show');
   const ls = x.out.split('\n').filter(l => l), f = ls.length === 1 ? fieldsOf(ls[0], 'sbls') : null;
-  if (!f || f[0] !== head || f[1] !== true || (f[2] as string[]).length !== 1 || (f[2] as string[])[0] !== at || !(f[3] as string).includes(mark)) return false;
+  if (!f || f[0] !== head || f[1] !== true || (f[2] as string[]).length !== 1 || (f[2] as string[])[0] !== at || f[3] !== args) return false;
   const [was, now] = await Promise.all([workingCopyAt(r, at), workingCopyAt(r, head)]);
+  if (!await onlyWorkingCopy(r, head, was, now)) return false;
   const d = await Vc.run(r, ['diff', '--from', revOf(was), '--to', revOf(now), '-T', record(['source.path()', 'target.path()']), ...snapshot(head)], READ);
   if (d.code !== 0 || d.truncated || d.error || d.timedOut || d.stdoutComplete === false) failed(d, 'jj diff');
   const under = r.root === '/' ? '/' : r.root + '/', saved = new Set(files.map(p => p.slice(under.length)));
@@ -872,8 +889,9 @@ function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean
            there with every change it names still visible (a change the save rewrote is not) and the same question,
            is pinned to it. Otherwise the witness finds the plan stale. */
         async saved(files) {
-          const mark = `edwin-save-${crypto.randomUUID()}`, head = await currentOp(r, true, mark);
-          if (head === at || !await savedSnapshot(r, at, head, mark, files)) return;
+          let argv: readonly string[] | undefined;
+          const head = await currentOp(r, true, `edwin-save-${crypto.randomUUID()}`, a => { argv = a; });
+          if (head === at || !argv || !await savedSnapshot(r, at, head, jjArgs(argv), files)) return;
           const changes = all.filter(x => x.kind === 'change').map(x => x.value);
           if (changes.length) {
             const x = await Vc.run(r, ['log', '--no-graph', '--limit', '1', '-r', `(${changes.join('|')}) ~ ::visible_heads()`, '-T', 'commit_id', ...snapshot(head)], READ);
@@ -1074,10 +1092,11 @@ function quoted(name: string): string {
 }
 /* A bookmark as jj's bookmark list gives it: local (remote ''), or a remote's (`NAME@REMOTE`), whether it is
    there (a deleted local bookmark whose remote one is tracked is listed, not present), tracked, conflicted, and
-   the commit it points to ('' when conflicted). The `git` remote (jj's view of the git repository's own
-   branches) is left out. */
+   the commit it points to ('' when conflicted or deleted). The `git` remote (jj's view of the git repository's own
+   branches) is left out. (jj 0.45.1's json() of the target's `if` fails on a deleted one; its stringify() does
+   not.) */
 interface JjBookmark { name: string; remote: string; present: boolean; tracked: boolean; conflict: boolean; commit: string }
-const BOOKMARK_TEMPLATE = record(['name', 'if(remote, remote, "")', 'present', 'tracked', 'conflict', 'if(normal_target, normal_target.commit_id(), "")']);
+const BOOKMARK_TEMPLATE = record(['name', 'if(remote, remote, "")', 'present', 'tracked', 'conflict', 'stringify(if(normal_target, normal_target.commit_id(), ""))']);
 async function readBookmarks(r: VcRepo, op: string): Promise<JjBookmark[]> {
   const x = await Vc.run(r, ['bookmark', 'list', '--all-remotes', '-T', BOOKMARK_TEMPLATE, ...snapshot(op)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj bookmark list');
@@ -1122,7 +1141,9 @@ const notListed = (what: string) => signal('user-error', `${what} is not in this
    the other kinds do. create and set act on a change target. set is plain when it moves the bookmark forward (or
    makes it), else destructive, with --allow-backwards; delete and forget always ask, naming what the bookmark
    points to. A name goes to jj quoted (create, set, rename, NAME@REMOTE), or exact: (delete and forget, which
-   take a pattern), never as a pattern. */
+   take a pattern), never as a pattern. A question names the bookmark whole: a name has no control or format
+   character (as every option), and at most 255 bytes fits the question's 512 characters with the change's id
+   (up to 64) and cut subject (121). */
 const bookmarkKinds: Record<string, VcWriteOp> = {
   'jj-bookmark-create': writeKind('bookmark create', ['change'], false, async (_r, _op, [change], [name]) =>
     ({ args: () => ['bookmark', 'create', '-r', change.value, '--', quoted(name)] }), { takes: 1 }),
@@ -1136,7 +1157,7 @@ const bookmarkKinds: Record<string, VcWriteOp> = {
       forward = !!x.out.trim();
     }
     return { args: () => ['bookmark', 'set', '-r', change.value, ...forward ? [] : ['--allow-backwards'], '--', quoted(name)],
-      question: forward ? undefined : `Move bookmark ${asked(name)} backwards or sideways to ${askedChange(i)}?` };
+      question: forward ? undefined : `Move bookmark ${name} backwards or sideways to ${askedChange(i)}?` };
   }, { takes: 1, asks: true }),
   'jj-bookmark-rename': writeKind('bookmark rename', [], false, async (r, op, _, [old, name]) => {
     if (!locals(await readBookmarks(r, op)).includes(old)) notListed(`The local bookmark ${asked(old)}`);
@@ -1148,8 +1169,8 @@ const bookmarkKinds: Record<string, VcWriteOp> = {
       if (!b) return notListed(`The local bookmark ${asked(name)}`);
       const at = b.conflict ? 'conflicted' : !b.present ? 'deleted here' : `on ${askedChange(await read(r, op, revOf(b.commit)))}`;
       return { args: () => ['bookmark', forget ? 'forget' : 'delete', '--', 'exact:' + quoted(name)],
-        question: forget ? `Forget bookmark ${asked(name)}, ${at} (jj stops knowing it here; its remotes keep it)?`
-          : `Delete bookmark ${asked(name)}, ${at} (p d then deletes it on its remotes)?` };
+        question: forget ? `Forget bookmark ${name}, ${at} (${b.present ? 'any remote copies stay, untracked' : 'p d then no longer deletes it on its remotes'})?`
+          : `Delete bookmark ${name}, ${at} (p d then deletes it on its remotes)?` };
     }, { takes: 1, asks: true })])),
   ...Object.fromEntries([true, false].map(track => [track ? 'jj-bookmark-track' : 'jj-bookmark-untrack',
     writeKind(track ? 'bookmark track' : 'bookmark untrack', [], false, async (r, op, _, [name, remote]) => {

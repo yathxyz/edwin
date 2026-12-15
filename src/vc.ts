@@ -953,7 +953,7 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    is refused. */
 interface ProofRead { place?: GitPlace }
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proof?: ProofRead): Promise<EdProc> {
-  const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, spawned, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
@@ -1079,6 +1079,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
     if (!view) return signal('process-error', 'This host cannot isolate the jj configuration registry');
     env = { ...env, XDG_CONFIG_HOME: view.path };
   }
+  spawned?.(argv.slice());
   try {
     const p = opts.edit ? editing(o => spawnLogged(r, argv, env, o, EDIT_WRAP), opts) : spawnLogged(r, argv, env, opts, [], isolated);
     return view ? { ...p, exit: p.exit.finally(view.close) } : p;
