@@ -111,8 +111,8 @@ test('journal CLI refuses to update a node no longer listed for the draft’s da
 
 test('generic CLI updates cannot bypass the journal writer', async () => {
   const f = fixture(true);
-  const { Brain } = globalThis as unknown as { Brain: { status: { write(cmd: string, fields: unknown, id: string): Promise<unknown> } } };
-  await assert.rejects(() => Brain.status.write('brain-note-set', { body: 'Synthetic body', expect_revision: 1 }, f.n.id), /journal/i);
+  const { Brain } = globalThis as unknown as { Brain: { status: { request(cmd: string, fields: unknown, id: string): Promise<unknown> } } };
+  await assert.rejects(() => Brain.status.request('brain-note-set', { body: 'Synthetic body', expect_revision: 1 }, f.n.id), /only reads/);
   assert.equal(f.patches, 0);
 });
 
@@ -123,10 +123,14 @@ test('ordinary CLI update conflicts do not expose a journal body when the record
     if (args[1] === 'edit') { f.patches++; return new Error('HTTP 409'); }
     throw new Error('Unexpected fixture command');
   };
-  const { Brain } = globalThis as unknown as { Brain: { status: { write(cmd: string, fields: unknown, id: string): Promise<unknown> } } };
-  await assert.rejects(() => Brain.status.write('brain-note-set', { body: 'Synthetic body', expect_revision: 1 }, f.n.id),
-    (error: Error & { currentBody?: string }) => error.currentBody === undefined);
+  // A held note's draft of the ordinary record, saved after it became a journal entry.
+  const { Brain } = globalThis as unknown as { Brain: { status: { prepareNoteDraft(n: unknown): Promise<() => typeof E.current> } } };
+  const b = (await Brain.status.prepareNoteDraft(ordinary))(), shown = () => E.buffers.filter((x: { name: string }) => x.name.startsWith('*brain current')).length;
+  const before = shown();
+  Ed.insertText(b, 'Synthetic edit ');
+  assert.match(await save(), /changed; reopen it in Brain/);
   assert.equal(f.patches, 1);
+  assert.equal(shown(), before, 'the journal body is not shown');
 });
 
 for (const stage of ['whoami', 'edit']) test(`journal diagnostic redacts a synthetic CLI timeout during ${stage}`, async () => {

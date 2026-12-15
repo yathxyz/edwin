@@ -10,6 +10,13 @@
   refetched: as on the agenda, the dashboard takes no change until it is read again, which it does at once.
   A task being changed from the agenda cannot be changed from the dashboard meanwhile, nor the reverse. Its
   state prompt (`t`) now also offers `d` for done.
+- The dashboard's `b`, `a` and `n` now save as the rest of Brain does. `b` on a note opens its held-note
+  draft; on a task, a buffer of the task's text, which `C-x C-s` saves without the dashboard, refusing when
+  Brain's text changed since it was opened. `a` writes a next task in the task draft (`C-c C-c` adds it,
+  `C-c C-k` drops it) and `n` a note in its own draft, which its first save creates. A save whose answer was
+  lost is never sent again: the next save checks Brain, and a task or note that may have been added is added
+  again only after a `y` typed to the question. Each of these can be left with `kill-buffer` (which asks),
+  `:q!` or `ZQ`, also after such a save.
 - Agent prompt drafts are now Scheme (`scm/agent-prompts.scm`), with the
   same commands and keys. `C-c C-c` pressed in a draft, or `RET` ending a
   quick prompt, still sends at once; a send reached any other way (a
