@@ -2203,7 +2203,8 @@ async function timeRead(t: GitTime, args: string[]): Promise<EdProcResult> {
   t.children.add(p);
   try {
     if (!E.buffers.some(b => timeMachines.get(b) === t)) p.kill('KILL');
-    p.closeStdin();
+    try { p.closeStdin(); }
+    catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
     return { ...await p.exit, out: out.join(''), err: err.join('') };
   } finally { t.children.delete(p); }
 }
@@ -2217,8 +2218,8 @@ H.bufferKilled = b => { timeEnd(b); beforeTimeKill?.(b); };
 /* Revision K for Scheme: display strings only, each bounded; Scheme names a revision by its index alone. */
 const TIME_FIELD = 1024;
 const timeRow = (t: GitTime, k: number) => {
-  const r = t.revs![k], cut = (s: string) => shown(s).slice(0, TIME_FIELD);
-  return [k, cut(r.path), r.oid.slice(0, 8), cut(r.date), cut(r.author), cut(r.subject)];
+  const r = t.revs![k], cut = (s: string, limit = TIME_FIELD) => shown(s).slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+  return [k, cut(r.path), r.oid.slice(0, 8), cut(r.date, 32), cut(r.author), cut(r.subject)];
 };
 const timeIndex = (t: GitTime, k: SchemeValue) =>
   Number.isInteger(k) && (k as number) >= 0 && (k as number) < t.revs!.length ? k as number : signal('args-out-of-range', 'Not a revision of this time machine', k);
@@ -3421,7 +3422,7 @@ async function fetchRun(r: VcRepo, args: string[], from: string, beforeWrite: No
 
 /* The local values Git's --set-upstream-to can edit. Exclude includes and worktree overrides: Git
    doesn't write to those files here. Read all values, including old merge refspecs with no usable upstream. */
-interface LocalUpstreamSettings { remote: string[]; merge: string[]; rebase: string[] }
+interface LocalUpstreamSettings { remote: (string | null)[]; merge: (string | null)[]; rebase: (string | null)[] }
 async function localUpstreamSettings(r: VcRepo, branch: string, branchPattern: string) {
   const prefix = `branch.${branch}.`, pattern = `${branchPattern}(remote|merge|rebase)$`;
   const x = await Vc.run(r, ['config', '--local', '--no-includes', '--null', '--get-regexp', pattern], READ);
@@ -3430,19 +3431,28 @@ async function localUpstreamSettings(r: VcRepo, branch: string, branchPattern: s
   for (const entry of x.out.slice(0, -1).split('\0')) {
     if (!entry) continue;
     const nl = entry.indexOf('\n'), key = entry.slice(prefix.length, nl < 0 ? undefined : nl) as keyof typeof values;
-    values[key].push(nl < 0 ? 'true' : entry.slice(nl + 1)); // A valueless boolean is true.
+    values[key].push(nl < 0 ? null : entry.slice(nl + 1));
   }
   return values;
 }
 
-async function restoreUpstream(r: VcRepo, branch: string, branchPattern: string, before: LocalUpstreamSettings, checkRepo: () => void) {
+async function restoreUpstream(r: VcRepo, branch: string, branchPattern: string, before: LocalUpstreamSettings, written: LocalUpstreamSettings, checkRepo: () => void) {
   checkRepo();
   const now = await localUpstreamSettings(r, branch, branchPattern);
   const beforeWrite = async () => { checkRepo(); };
+  const left: string[] = [];
   for (const field of ['remote', 'merge', 'rebase'] as const) {
-    if (JSON.stringify(now[field]) === JSON.stringify(before[field])) continue;
-    const key = `branch.${branch}.${field}`, args = ['config', '--local', '--no-includes'];
-    const [first, ...rest] = before[field];
+    const key = `branch.${branch}.${field}`, old = before[field], current = JSON.stringify(now[field]);
+    if (current !== JSON.stringify(written[field])) {
+      left.push(`left ${shown(key)} unchanged because it changed after setup`);
+      continue;
+    }
+    if (current === JSON.stringify(old)) continue;
+    if (!old.every(value => value !== null)) {
+      left.push(`left ${shown(key)} unchanged because its previous value was valueless`);
+      continue;
+    }
+    const args = ['config', '--local', '--no-includes'], [first, ...rest] = old;
     const restore = first === undefined ? ['--unset-all', '--', key] : ['--replace-all', '--', key, first];
     const x = await gitWrite(r, [...args, ...restore], beforeWrite);
     if (x.code !== 0) refused(x, 'Could not restore the previous upstream settings');
@@ -3451,6 +3461,7 @@ async function restoreUpstream(r: VcRepo, branch: string, branchPattern: string,
       if (add.code !== 0) refused(add, 'Could not restore the previous upstream settings');
     }
   }
+  if (left.length) signal('process-error', left.join('; '));
 }
 
 /* Asking for values alone cannot distinguish an implicit true from an explicit empty (false). */
@@ -3526,15 +3537,17 @@ async function pullPrep(r: VcRepo, check: () => void, fresh: boolean): Promise<R
     const pull = () => pullRun(r, branch, from, before.head, beforeWrite);
     if (!selected) return pull();
     let setup = false;
+    let written: LocalUpstreamSettings | null = null;
     try {
       const x = await gitWrite(r, ['branch', '--set-upstream-to=' + selected, '--end-of-options', branch], async () => {
         await beforeWrite();
         setup = true;
       });
-      if (x.code !== 0) refused(x, 'No upstream set');
       checkRepo();
       const after = await capture();
       checkRepo();
+      written = after.local;
+      if (x.code !== 0) refused(x, 'No upstream set');
       const { upstream, branchRebase, local, merge } = after;
       if (upstream?.tracking !== selected || !before.remotes.includes(upstream.remote)) stale();
       expected = { ...before, upstream, branchRebase, local, merge };
@@ -3545,7 +3558,10 @@ async function pullPrep(r: VcRepo, check: () => void, fresh: boolean): Promise<R
       return await pull();
     } catch (e) {
       if (setup) {
-        try { await restoreUpstream(r, branch, branchPattern, before.local!, checkRepo); }
+        try {
+          if (!written) signal('process-error', 'left upstream settings unchanged because the values written could not be read');
+          await restoreUpstream(r, branch, branchPattern, before.local!, written!, checkRepo);
+        }
         catch (rollback) {
           signal('process-error', `${Ed.errorText(e)}; could not restore the previous upstream settings: ${Ed.errorText(rollback)}`);
         }
