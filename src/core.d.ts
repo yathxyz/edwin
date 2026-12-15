@@ -3,6 +3,7 @@
 /// <reference path="./worktree.d.ts" />
 /// <reference path="./vc-policy.d.ts" />
 /// <reference path="./worktree-apply.d.ts" />
+/// <reference path="./vc-write.d.ts" />
 /// <reference path="./worktree-history.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
@@ -3225,6 +3226,9 @@ interface VcApi {
   origin(repo?: VcRepo): () => void;
   repoBinding(repo: VcRepo): () => void;
   pathLabel(path: string): string;
+  /* what runs in the background, by repository root: Git's remote and sequencer commands, jj's remote
+     commands and Scheme's writes (src/vc-write.ts) take the one slot */
+  busy: Map<string, string>;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;

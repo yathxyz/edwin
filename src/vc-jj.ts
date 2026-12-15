@@ -625,6 +625,24 @@ function target(): ChangeTarget {
   } };
 }
 
+/* B as the write interface sees it (src/vc-write.ts): the change on point's line in the log, or the change the
+   change view shows, valid while B shows the model it showed when this was taken. */
+(Ed.vcWriteViews ??= {}).jj = b => {
+  if (b.mode !== 'jj-log-mode' && b.mode !== CHANGE_VIEW.mode) return null;
+  const pin = viewPin(), m = pin.model, kind = 'lines' in m ? checkedLog(b).kind : CHANGE_VIEW, version = b.ver;
+  return {
+    repo: pin.r,
+    listing: () => Ed.bufferLive(b) && b.ver === version && b.mode === kind.mode && VcView.model(b, kind) === m &&
+      (logs.get(b)?.repo ?? Ed.vcViewRepo?.(b)) === pin.r,
+    rows(k, selection) {
+      if (k !== 'change' || selection) return [];
+      const line = 'lines' in m ? m.lines[Ed.lineNoB(b, b.pt) - 2] : m.show;
+      if (!line || 'lines' in m && VcView.at(b, kind)?.show !== revOf(line.commit)) return [];
+      return [{ value: revOf(line.commit), label: line.change.slice(0, 12) }];
+    },
+  };
+};
+
 /* Read R's log and change view again, one after the other: a change view whose change is gone (abandoned,
    squashed away) is killed. */
 async function reread(r: VcRepo) {
@@ -1031,8 +1049,8 @@ async function bookmarkTrack(track: boolean): Promise<false> {
 /* Each reaches a remote: so long at most, its error output in *vc-process* as it comes. It runs once the command
    has ended, so the frame takes keys meanwhile; one at a time in a workspace. */
 const REMOTE = { timeout: 1800000, maxBytes: 1024 * 1024, lossy: true, progress: true };
-/* what runs, by workspace root */
-const remoteBusy = new Map<string, string>();
+/* what runs, by workspace root: the slot shared with Git's background commands and Scheme's writes */
+const remoteBusy = Vc.busy;
 
 /* The lines of jj's report X: its changes (`bookmark: main@origin [new] untracked`, `bookmark: main [move forward
    from A to B]`), its warnings and whether it said `Nothing changed.`. */

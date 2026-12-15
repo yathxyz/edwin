@@ -14,7 +14,7 @@ declare var EdFinishNativeBoot: (() => void) | undefined;
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'excerpt-list', 'multiple-cursors', 'buffer-lifecycle', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'grep-publication', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'language-documents', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'worktree', 'worktree-apply', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'excerpt-list', 'multiple-cursors', 'buffer-lifecycle', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'grep-publication', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'language-documents', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'worktree', 'worktree-apply', 'vc-write', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
@@ -23,7 +23,7 @@ globalThis.SCHEME_MODE = 'gen';
    initialization order and are ready before the first frame or user init. */
 const AFTER_SNAPSHOT = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
   'file-tree', 'language-documents', 'scheme-dev', 'scheme-repl', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
-  'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply',
+  'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply', 'vc-write',
   'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !AFTER_SNAPSHOT.includes(f)) N.load(f);

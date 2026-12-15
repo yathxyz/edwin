@@ -1335,6 +1335,8 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
+/* The write that runs in the background, by repository root: one at a time, whichever command started it. */
+const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, offerSave, conflicts, pathLabel };
+  runIndexProof, offerSave, conflicts, pathLabel, busy };
 })();
