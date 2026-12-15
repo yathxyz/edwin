@@ -10,7 +10,7 @@
   working copy stale: the checkout update still runs. A checkout update that times out says the write was done.
 - The question to save changed buffers before a commit, `jj new` or `jj edit` now names the files (as many as
   fit, then a count) and never covers buffers visiting files under `.git` or `.jj`.
-- A question asked from outside the command loop (a timer, process output, or editor I/O) no longer stops Edwin reading keys. One asked while no command runs, or from editor I/O started then or for a background owner, is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. While a command runs, such a question is answered only if nothing else reads keys: it is refused when the command loop or one of its Scheme command threads asks, or when the command ends, and editor I/O refused this way cannot ask again. A TypeScript command runs on no Scheme thread, so its questions count as outside the loop too: one asked while an outside question waits is refused.
+- A question asked from outside the command loop (a timer, process output, or editor I/O) no longer stops Edwin reading keys. One asked while no command runs, or from editor I/O started then or for a background owner, is refused with an error saying to defer a command (`Ed.deferCommand`) to ask. While a command runs, such a question is answered only if nothing else reads keys: it is refused when the command loop or one of its Scheme command threads asks, when a question that started before it (such as an open minibuffer) reads again, or when the command ends; editor I/O refused this way cannot ask again. A TypeScript command runs on no Scheme thread, so its questions count as outside the loop too: one that starts while an outside question waits is refused.
 
 ## 0.16.0
 

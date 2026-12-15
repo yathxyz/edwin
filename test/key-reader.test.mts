@@ -315,3 +315,26 @@ test('a command an outside task runs asks as the outside task does', async () =>
   assert.equal(ev('key-reader-answer'), true);
   assert.match(await task, refusal);
 });
+
+test('a TypeScript minibuffer keeps the keys over an outside question asked while a command run from it waited', async () => {
+  await Ed.whenIdle();
+  let answer: unknown = 'unset';
+  L.CMD('key-reader-ts-mini', '', '', '', async () => {
+    answer = await Ed.readMini('TS mini: ').catch((e: unknown) => Ed.errorText(e));
+    return false;
+  });
+  ev(`(global-set-key "<f24>" 'key-reader-ts-mini)`);
+  await keys('<f24>');
+  assert.ok(E.mini);
+  await keys('a');
+  const cmd = waitingCommand('key-reader-wait', '<f20>', '#t');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await turn(10);
+  cmd.resume();
+  await turn(30);
+  assert.ok(E.mini, 'the minibuffer is still open');
+  await press('RET');
+  assert.equal(answer, 'a');
+  assert.match(await task, refusal);
+});

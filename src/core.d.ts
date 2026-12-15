@@ -1306,8 +1306,9 @@ interface EdLocalized {
 /* A completion table: the candidates for the input. */
 type EdCompleter = (input: string) => string[];
 interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
-/* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, and its thread. */
-interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null }
+/* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, its thread, and
+   when its read started (of two guests the earlier reads). */
+interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number }
 interface EdMiniOpts {
   cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */

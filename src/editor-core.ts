@@ -5573,20 +5573,22 @@ function refuseKeyRead(): never {
 }
 /* Who reads keys, decided once where a read starts, while L.S.threadState is still the reader's thread (after an
    await it is not): the command loop and the command threads it runs own the keys. Any other reader is a guest: it
-   reads only while no one else waits, and gives way to an owner that arrives. Threads started outside a command
+   gives way to an owner that arrives, and of two guests the one whose read started first reads (a minibuffer keeps
+   the keys over a question asked while a command run from it worked). Threads started outside a command
    (or for a background owner) never read, nor does a guest thread once it gave way. */
 type ThreadClass = 'owner' | 'guest' | 'refused';
 const threadClass = new WeakMap<SchemeThreadState, ThreadClass>();
-const LOOP_READER: EdKeyReaderClass = { guest: false, thread: null };
+const LOOP_READER: EdKeyReaderClass = { guest: false, thread: null, started: 0 };
+let readsStarted = 0;
 function keyReaderClass(): EdKeyReaderClass {
   const thread = L.S.threadState, cls = thread && threadClass.get(thread);
   if (cls === 'refused') refuseKeyRead();
-  return { guest: cls !== 'owner', thread };
+  return { guest: cls !== 'owner', thread, started: ++readsStarted };
 }
 /* Take the keys for AS (from keyReaderClass, by default), refusing it if it may not, before it shows a prompt.
    A displaced guest's prompt goes at once, so the new reader's own prompt is the one it later puts back. */
 function startKeyRead(as = keyReaderClass(), topLevel = false) {
-  if (!topLevel && keyReader && !(keyReader.guest && !as.guest)) refuseKeyRead();
+  if (!topLevel && keyReader && !(keyReader.guest && (!as.guest || as.started < keyReader.started))) refuseKeyRead();
   const out = keyReader;
   if (out) {
     keyReader = null; out.refused = true; out.hide?.();
