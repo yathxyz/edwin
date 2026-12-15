@@ -1306,6 +1306,8 @@ interface EdLocalized {
 /* A completion table: the candidates for the input. */
 type EdCompleter = (input: string) => string[];
 interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
+/* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, and its thread. */
+interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null }
 interface EdMiniOpts {
   cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */
@@ -2047,7 +2049,10 @@ interface EdApi {
   withKeyOrigin<T>(read: () => Promise<T>): Promise<T>;
   wakeInput(): void;
   flushReplay(): void;
-  nextKey(opts?: { sentinel?: boolean; input?: () => boolean }): Promise<string>;
+  /* AS from startKeyRead, when the read began earlier; HIDE takes its prompt down if another reader displaces it. */
+  nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolean; input?: () => boolean }): Promise<string>;
+  /* Begin a key read, before showing its prompt: refused if it may not read now; a guest it displaces goes first. */
+  startKeyRead(as?: EdKeyReaderClass): EdKeyReaderClass;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
@@ -2067,7 +2072,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly?: boolean): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly?: boolean, reader?: EdKeyReaderClass): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];

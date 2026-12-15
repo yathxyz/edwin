@@ -5,7 +5,7 @@ import { startEdwin } from './headless.mts';
 // The command loop owns the key reader. A task outside it that asks while the loop waits is refused, and the
 // loop keeps dispatching keys.
 const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
-const { Ed, E, keys, eval: ev } = await startEdwin({ mode, workers: false });
+const { Ed, E, L, keys, eval: ev } = await startEdwin({ mode, workers: false });
 
 // Emacs keys, so an answer that reaches the loop is a plain insertion rather than an operator awaiting a motion.
 ev('(evil-emacs-state)');
@@ -185,4 +185,133 @@ test('a task started while the editor was idle is refused when it asks during a 
   const before = hits();
   await press('<f17>');
   assert.equal(hits(), before + 1);
+});
+
+// A command that waits on a primitive, then reads; and a hook to let it go on.
+function waitingCommand(name: string, key: string, then: string) {
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+  Ed.blockingEditorPrimitive('key-reader-pause', '', '', () => { parked.resolve(); return resume.promise; });
+  ev(`(define-command (${name}) (key-reader-pause) (set! key-reader-answer ${then}))
+      (set-command-cooperative! '${name})
+      (global-set-key "${key}" '${name})`);
+  Ed.feedKey(key, true, undefined, true);
+  return { parked: parked.promise, resume: () => resume.resolve(true) };
+}
+const turn = (ms = 20) => new Promise(r => setTimeout(r, ms));
+
+test('an outside question that rereads after a wrong key stays outside: the command asking later wins', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-ask', '<f19>', '(y-or-n-p "After wait?")');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await turn(10);
+  Ed.feedKey('x', true, undefined, true); // not y or n: it dings and asks again
+  await turn();
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.match(await task, refusal);
+});
+
+test('an outside completing-read that has read a key stays outside: the command asking later wins', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-ask', '<f19>', '(y-or-n-p "After wait?")');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev(`(lambda () (completing-read "Outside: " '("alpha" "beta")))`), []));
+  await turn(10);
+  Ed.feedKey('a', true, undefined, true);
+  await turn();
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.match(await task, refusal);
+  assert.equal(E.mini, null);
+});
+
+test('a question from a plain timer while a command waits is outside: the command asking later wins', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-ask', '<f19>', '(y-or-n-p "After wait?")');
+  await cmd.parked;
+  const task = settle(new Promise((resolve, reject) => setTimeout(() => Ed.yesOrNo('Timer?').then(resolve, reject), 0)));
+  await turn(10);
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.match(await task, refusal);
+});
+
+test('a command reading a raw key over an outside question shows its own prompt, and leaves none behind', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-key', '<f22>', '(read-editor-key "Key? ")');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await turn(10);
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'Key? ');
+  await press('a');
+  assert.equal(E.prompt, null);
+  assert.match(await task, refusal);
+});
+
+test('an outside task refused for a command cannot ask again while the command asks', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-ask', '<f19>', '(y-or-n-p "After wait?")');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (ignore-errors (y-or-n-p "Outside?")) (y-or-n-p "Again?"))'), []));
+  await turn(10);
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.equal(E.prompt, null);
+  assert.match(await task, refusal);
+});
+
+// A TypeScript command runs on no Scheme thread, so it cannot be told from a timer: it asks as a guest.
+// Asking after an outside question is waiting, it is refused; when it ends the loop refuses the outside question too.
+// Neither question is answered, but nothing hangs.
+test('a TypeScript command asking after an outside question is refused, and the loop still dispatches keys', async () => {
+  await Ed.whenIdle();
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  let answer: unknown = 'unset';
+  L.CMD('key-reader-ts-ask', '', '', '', async () => {
+    parked.resolve();
+    await resume.promise;
+    answer = await Ed.yesOrNo('TS?').catch((e: unknown) => Ed.errorText(e));
+    return false;
+  });
+  ev(`(global-set-key "<f23>" 'key-reader-ts-ask)`);
+  Ed.feedKey('<f23>', true, undefined, true);
+  await parked.promise;
+  const task = settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Outside?"))'), []));
+  await turn(10);
+  resume.resolve();
+  assert.match(await task, refusal);
+  assert.match(String(answer), refusal);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+  assert.equal(E.prompt, null);
+});
+
+test('a command an outside task runs asks as the outside task does', async () => {
+  await Ed.whenIdle();
+  const cmd = waitingCommand('key-reader-wait-ask', '<f19>', '(y-or-n-p "After wait?")');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev(`(lambda () (call-interactively 'key-reader-ask))`), []));
+  await turn(10);
+  cmd.resume();
+  await turn(30);
+  assert.equal(E.prompt, 'After wait? (y or n) ');
+  await press('y');
+  assert.equal(ev('key-reader-answer'), true);
+  assert.match(await task, refusal);
 });

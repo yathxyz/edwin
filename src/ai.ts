@@ -1432,10 +1432,13 @@ async function readSecret(prompt: string) {
   /* Like read-passwd, keep the key out of keyboard macros, the . register and the repeat record:
      everything nextKey records while it is typed is dropped again. */
   const recs = [E.macro && E.macro.keys, E.ins && E.ins.keys, E.dotCand && E.dotCand.keys].filter(Array.isArray).map((a): [string[], number] => [a, a.length]);
+  const as = Ed.startKeyRead();
+  let shown: string | null = null;
+  const hide = () => { if (shown !== null && E.prompt === shown) E.prompt = null; shown = null; };
   try {
     for (;;) {
-      E.prompt = prompt + '*'.repeat(s.length);
-      const k = await Ed.nextKey();
+      shown = E.prompt = prompt + '*'.repeat(s.length);
+      const k = await Ed.nextKey({ as, hide });
       if (k === 'C-g' || k === 'ESC') Ed.quietQuit();
       if (k === 'RET') return s;
       if (k === 'DEL' || k === 'C-h') { s = s.slice(0, -1); continue; }
@@ -1447,7 +1450,7 @@ async function readSecret(prompt: string) {
       const ch = Ed.keyChar(k);
       if (ch && ch !== '\n' && ch !== '\t') s += ch;
     }
-  } finally { E.prompt = null; for (const [a, n] of recs) if (a.length > n) a.length = n; }
+  } finally { hide(); for (const [a, n] of recs) if (a.length > n) a.length = n; }
 }
 const keyEntry = {};
 CMD('gptel-set-api-key', async () => {
