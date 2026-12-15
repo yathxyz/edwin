@@ -135,4 +135,159 @@
             jj-compare-side-by-side jj-compare-side-by-side-conflict
             diff-file-revision diff-file-index diff-file-conflict))
 
+;; A rebase's todo: its line commands are plain edits of the host's todo
+;; buffer. The host checks the whole text when C-c C-c hands it to Git.
+(define git-rebase-todo--commit-line
+  "^\\(\\s-*\\)\\(pick\\|p\\|reword\\|r\\|edit\\|e\\|squash\\|s\\|fixup\\|f\\|drop\\|d\\)\\(?:\\s-+-[cC]\\)?\\s-+\\([0-9a-f]\\{4,64\\}\\b.*\\)$")
+(define (git-rebase-todo--line) (buffer-substring (line-beginning-position) (line-end-position)))
+(define (git-rebase-todo--step? line) (eqv? 0 (string-match-p "^\\s-*[a-z]" line)))
+(define (git-rebase-todo--check)
+  (unless (%git-rebase-todo-p) (user-error "No rebase waits for this todo")))
+;; The commit line at point given VERB (its fixup flag dropped); point to the next line.
+(define (git-rebase-todo--set verb)
+  (git-rebase-todo--check)
+  (let ((start (line-beginning-position)) (line (git-rebase-todo--line)))
+    (unless (eqv? 0 (string-match git-rebase-todo--commit-line line))
+      (user-error "Not a commit's line: only pick, reword, edit, squash, fixup and drop lines change"))
+    (replace-region start (+ start (match-end 3)) (string-append (match-string 1 line) verb " " (match-string 3 line)))
+    (goto-char start)
+    (forward-line 1)
+    (unless (bolp) (goto-char start))
+    #f))
+;; The step at point moved past the step before it (UP?) or after it; point stays on it, in its column.
+(define (git-rebase-todo--move up?)
+  (git-rebase-todo--check)
+  (unless (git-rebase-todo--step? (git-rebase-todo--line)) (user-error "Not a step of the todo"))
+  (let* ((here (line-beginning-position)) (column (- (point) here))
+         (there (save-excursion
+                  (let next ()
+                    (cond ((not (= 0 (forward-line (if up? -1 1)))) #f)
+                          ((git-rebase-todo--step? (git-rebase-todo--line)) (line-beginning-position))
+                          (else (next)))))))
+    (unless there (user-error (if up? "The first step already" "The last step already")))
+    (let* ((a (if up? there here)) (z (if up? here there))
+           (a-end (save-excursion (goto-char a) (line-end-position)))
+           (z-end (save-excursion (goto-char z) (line-end-position)))
+           (moved (if up? a (- z-end (- a-end a)))))
+      (replace-region a z-end (string-append (buffer-substring z z-end) (buffer-substring a-end z) (buffer-substring a a-end)))
+      (goto-char (min (+ moved column) (if up? (+ a (- z-end z)) z-end)))
+      #f)))
+(define-command (git-rebase-todo-pick)
+  "Pick the commit on this todo line (p): use it as it is."
+  (git-rebase-todo--set "pick"))
+(define-command (git-rebase-todo-reword)
+  "Reword the commit on this todo line (r): use it, its message written in a buffer."
+  (git-rebase-todo--set "reword"))
+(define-command (git-rebase-todo-edit)
+  "Edit the commit on this todo line (e): use it, and stop there for amending."
+  (git-rebase-todo--set "edit"))
+(define-command (git-rebase-todo-squash)
+  "Squash the commit on this todo line into the one before it (s), the two messages written as one in a buffer."
+  (git-rebase-todo--set "squash"))
+(define-command (git-rebase-todo-fixup)
+  "Fix up the one before with the commit on this todo line (f): melded into it, its message left out."
+  (git-rebase-todo--set "fixup"))
+(define-command (git-rebase-todo-drop)
+  "Drop the commit on this todo line (d): leave it out."
+  (git-rebase-todo--set "drop"))
+(define-command (git-rebase-todo-move-up)
+  "Move the step at point above the one before it (M-k, M-p)."
+  (git-rebase-todo--move #t))
+(define-command (git-rebase-todo-move-down)
+  "Move the step at point below the one after it (M-j, M-n)."
+  (git-rebase-todo--move #f))
+
+;; The time machine: the host reads the revisions and shows the one asked
+;; for; a revision is named by its index in the host's list.
+(define-command (git-timemachine)
+  "Step through the revisions of the file the current buffer visits (SPC g t): its newest committed revision in this window, read in the background; p and n (C-k and C-j) show the older and the newer one, point kept on its line; q leaves."
+  (%git-timemachine-open!))
+;; Each press goes on from the revision asked for last, so p p reads the one
+;; two back even while the first is still being read.
+(define (git-timemachine--step older?)
+  (let ((state (%git-timemachine-state)))
+    (unless state (user-error "Not a git time machine buffer"))
+    (let ((count (vector-ref state 0)) (want (vector-ref state 1)))
+      (unless count (user-error "Still reading the revisions"))
+      (when (< want 0) (user-error "No revision is shown"))
+      (let ((k (+ want (if older? 1 -1))))
+        (cond ((>= k count) (user-error "This is the oldest revision"))
+              ((< k 0) (user-error "This is the newest revision")))
+        (%git-timemachine-show! k)))))
+;; What the echo area says once revision ROW, #(INDEX PATH HASH DAY AUTHOR SUBJECT), is shown.
+(define (git-timemachine-revision-message row total)
+  (string-append (vector-ref row 1) " at " (vector-ref row 2)
+                 " (" (number->string (- total (vector-ref row 0))) " of " (number->string total) "), "
+                 (vector-ref row 3) ", " (vector-ref row 4) ": " (vector-ref row 5)))
+(define-command (git-timemachine-show-previous-revision)
+  "Show the file's revision before this one (p, C-k), point kept on its line."
+  (git-timemachine--step #t))
+(define-command (git-timemachine-show-next-revision)
+  "Show the file's revision after this one (n, C-j), point kept on its line."
+  (git-timemachine--step #f))
+(define-command (git-timemachine-quit)
+  "Leave the time machine (q): its buffer killed, the file's buffer shown."
+  (unless (%git-timemachine-state) (user-error "Not a git time machine buffer"))
+  (let ((b (current-buffer)) (source (%git-timemachine-source)))
+    (when source
+      (for-each (lambda (w) (when (eq? (window-buffer w) b) (set-window-buffer w source))) (window-list)))
+    (kill-buffer b)
+    #f))
+(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort))
+          '(git-timemachine git-timemachine-show-previous-revision git-timemachine-show-next-revision git-timemachine-quit))
+
+;; Side-by-side comparisons of files and buffers. The host opens them and
+;; applies each change against the texts its comparison was computed from.
+(define-command (diff-files left right)
+  "Compare two files side by side in their own tab."
+  (interactive (list (read-file-name "Compare file: ") (read-file-name "With file: ")))
+  (%diff-open-files left right))
+(define-command (diff-buffers left right)
+  "Compare two live buffers in their own tab."
+  (interactive "bCompare buffer: \nbWith buffer: ")
+  (%diff-open-buffers left right))
+(define-command (diff-buffer-with-file #!optional buffer)
+  "Compare the buffer with a read-only snapshot of its file on disk."
+  (%diff-buffer-with-file (if (default-object? buffer) #f buffer)))
+(define (diff--merged n)
+  (when (= n 0) (user-error "No change at point or in the region"))
+  (message "Merged ~a ~a" n (if (= n 1) "change" "changes"))
+  #f)
+;; Between three panes, either side's pane takes its own side of the conflict.
+(define (diff--take push?)
+  (let* ((pane (%diff-pane)) (column (vector-ref pane 0)))
+    (diff--merged
+     (cond ((< (vector-ref pane 1) 3) (%diff-merge! push?))
+           ((= column 1) (user-error "Choose ours, theirs or both (C-c 1, C-c 2, C-c 3)"))
+           (else (%diff-choose! (if (= column 0) 'ours 'theirs)))))))
+(define-command (diff-take-change)
+  "Take the other pane’s hunk at point, or all hunks intersecting the region."
+  (diff--take #f))
+(define-command (diff-push-change)
+  "Push this pane’s hunk at point, or all hunks intersecting the region."
+  (diff--take #t))
+(define-command (diff-take-ours)
+  "Resolve the conflict at point or in the region with ours."
+  (diff--merged (%diff-choose! 'ours)))
+(define-command (diff-take-theirs)
+  "Resolve the conflict at point or in the region with theirs."
+  (diff--merged (%diff-choose! 'theirs)))
+(define-command (diff-take-both)
+  "Resolve the conflict at point or in the region with both."
+  (diff--merged (%diff-choose! 'both)))
+(define (diff--toggle what)
+  (let ((on (%diff-toggle-ignore! what)))
+    (message (if on "Ignoring ~a" "Comparing ~a") what)
+    on))
+(define-command (diff-toggle-ignore-whitespace)
+  "Toggle ignoring whitespace in this comparison."
+  (diff--toggle 'whitespace))
+(define-command (diff-toggle-ignore-case)
+  "Toggle ignoring case in this comparison."
+  (diff--toggle 'case))
+(set-command-cooperative! 'diff-files)
+(for-each (lambda (cmd) (put cmd 'multiple-cursors 'once))
+          '(diff-files diff-buffers diff-buffer-with-file diff-take-change diff-push-change diff-take-ours
+                       diff-take-theirs diff-take-both diff-toggle-ignore-whitespace diff-toggle-ignore-case))
+
 (provide 'worktree-history)

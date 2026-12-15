@@ -14,7 +14,7 @@ import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };

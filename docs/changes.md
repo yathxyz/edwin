@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The rebase todo's line commands, the time machine's commands and the side-by-side commands `diff-files`,
+  `diff-buffers`, `diff-buffer-with-file`, take/push, `diff-take-ours`/`-theirs`/`-both` and the ignore toggles
+  are now Scheme in `scm/worktree-history.scm`, with the same keys, prompts and messages. `C-c C-c` now refuses a
+  todo over 1 MiB or holding a NUL before handing it to Git, `diff-files` offers recent files like `find-file`,
+  and killing a time machine buffer ends its running Git read.
 - The plain chat and browser gptel commands are now Scheme: `ai-chat`, `ai-chat-open`, `ai-chat-import-pi`,
   `ai-chat-export`, `gptel`, `gptel-chat`, `gptel-chat-open`, `gptel-edit-memory`, `gptel-rewrite`, the pickers and
   both gptel menus in `scm/ai-commands.scm`, which loads after the native startup snapshot, and the browser's

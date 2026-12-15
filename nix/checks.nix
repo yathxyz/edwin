@@ -159,6 +159,7 @@ in
   } ''
     export HOME=$TMPDIR
     node --test ${edwin}/edwin/test/side-diff*.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/side-diff.test.mts
     touch $out
   '';
 
@@ -736,6 +737,8 @@ in
   # submodule left out, under a repository configuration that would change git grep's output or run a program;
   # RET visiting, s, u and x refused, g j, C-k, TAB and g r; none; more than 200; git grep failing; c c with no
   # git grep; the image's replay.
+  # The todo's line commands, the time machine and the side-by-side commands in Scheme
+  # (test/vc-moves-scheme.test.mts), in both evaluators: the host's checks of what Scheme writes and returns.
   # fast-check from the dev dependencies, for this suite alone: the edwind suites keep edwind's own module
   # resolution.
   edwin-vc =
@@ -751,9 +754,9 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='sequencer metadata is read off' ${edwin}/edwin/test/vc-sequencer.test.mts
         touch $out

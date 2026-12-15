@@ -564,7 +564,7 @@ function fileMergeText(b: EdBuffer, at: number, end: number, text: string) {
 }
 function apply(s: Session, target: number, ops: EdEditOp[]) {
   if (!checkIntact(s)) return fail(invalid);
-  if (!ops.length) return fail('No change at point or in the region');
+  if (!ops.length) return 0;
   const b = s.buffers[target];
   if (s.roles?.snapshots.includes(b)) return signal('buffer-read-only', b);
   requireSingleCursor(s.windows[target]);
@@ -579,8 +579,7 @@ function apply(s: Session, target: number, ops: EdEditOp[]) {
   if (E.current.visual) EvilCore.setState(E.current, 'normal');
   else E.current.markActive = false;
   s.jump = undefined;
-  Ed.message(`Merged ${ops.length} ${ops.length === 1 ? 'change' : 'changes'}`);
-  return false;
+  return ops.length;
 }
 function choose(which: 'ours' | 'theirs' | 'both') {
   const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
@@ -595,10 +594,7 @@ function choose(which: 'ours' | 'theirs' | 'both') {
 }
 function merge(push: boolean) {
   const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
-  if (s.buffers.length === 3) {
-    if (i === 1) return fail('Choose ours, theirs or both (C-c 1, C-c 2, C-c 3)');
-    return choose(i === 0 ? 'ours' : 'theirs');
-  }
+  if (s.buffers.length === 3) return fail('Not a two-pane comparison');
   const other = s.buffers[1 - i], c = p.columns[i], j = s.jump;
   const region = selection(b), row = j?.window === w && j.point === b.pt ? j.row : rowOf(c, b, b.pt);
   const pair = s.pairs[0];
@@ -614,11 +610,18 @@ function merge(push: boolean) {
   }));
 }
 
-const pickFile = (prompt: string) => Ed.hooks.readFileName?.(prompt) ?? Ed.readMini(prompt, '', () => Ed.Store.list(), { kind: 'file', annotate: Ed.annotateFile });
-CMD('diff-files', async () => [await pickFile('Compare file: '), await pickFile('With file: ')], 'LEFT RIGHT', 'Compare two files side by side in their own tab.', async ([a, b]: SchemeValue[]) => { await openFiles(String(a), String(b)); return false; });
-CMD('diff-buffers', 'bCompare buffer: \nbWith buffer: ', 'LEFT RIGHT', 'Compare two live buffers in their own tab.', async ([a, b]: SchemeValue[]) => { await open([{ buffer: Ed.toBuffer(a) }, { buffer: Ed.toBuffer(b) }]); return false; });
-CMD('diff-buffer-with-file', '', '&optional BUFFER', 'Compare the buffer with a read-only snapshot of its file on disk.', async ([arg]: SchemeValue[]) => {
-  const b = Ed.toBuffer(L.absent(arg) ? false : arg);
+/* The commands, prompts and messages are Scheme's (scm/worktree-history.scm). Each change is chosen and applied
+   in one call, against the texts the comparison was computed from. */
+D('%diff-open-files', 'LEFT RIGHT', 'Compare the files LEFT and RIGHT side by side in their own tab.', async ([a, b]: SchemeValue[]) => {
+  await openFiles(String(a), String(b));
+  return false;
+});
+D('%diff-open-buffers', 'LEFT RIGHT', 'Compare the live buffers LEFT and RIGHT in their own tab.', async ([a, b]: SchemeValue[]) => {
+  await open([{ buffer: Ed.toBuffer(a) }, { buffer: Ed.toBuffer(b) }]);
+  return false;
+});
+D('%diff-buffer-with-file', 'BUFFER', 'Compare BUFFER with a read-only snapshot of its file on disk.', async ([arg]: SchemeValue[]) => {
+  const b = Ed.toBuffer(arg);
   if (!b.file) return fail('Buffer is not visiting a file');
   const f = frame(), tab = f.tab;
   let text: string | null;
@@ -647,9 +650,17 @@ CMD('evil-diffsplit', '<a>', 'FILE', 'Compare the current buffer with FILE (:dif
 L.put(intern('evil-diffsplit'), 'evil-ex-address', intern('none'));
 CMD('diff-next-change', 'p', '&optional COUNT', 'Go to the next change in the comparison.', ([n]: SchemeValue[]) => navigate(1, n));
 CMD('diff-previous-change', 'p', '&optional COUNT', 'Go to the previous change in the comparison.', ([n]: SchemeValue[]) => navigate(-1, n));
-CMD('diff-take-change', '', '', 'Take the other pane’s hunk at point, or all hunks intersecting the region.', () => merge(false));
-CMD('diff-push-change', '', '', 'Push this pane’s hunk at point, or all hunks intersecting the region.', () => merge(true));
-for (const choice of ['ours', 'theirs', 'both'] as const) CMD(`diff-take-${choice}`, '', '', `Resolve the conflict at point or in the region with ${choice}.`, () => choose(choice));
+D('%diff-pane', '', 'The selected comparison pane, when its comparison is ready: #(COLUMN PANES).', () => {
+  const { session: s, column } = current();
+  ready(s);
+  return [column, s.buffers.length];
+});
+D('%diff-merge!', 'PUSH', 'Take the other pane’s changes at point or in the region, or with PUSH give this pane’s; the number merged.',
+  ([push]: SchemeValue[]) => merge(L.truthy(push)));
+D('%diff-choose!', 'SIDE', 'Resolve the conflicts at point or in the region with ours, theirs or both; the number merged.', ([side]: SchemeValue[]) => {
+  const which = side === intern('ours') ? 'ours' : side === intern('theirs') ? 'theirs' : side === intern('both') ? 'both' : null;
+  return which ? choose(which) : signal('wrong-type-argument', 'expected ours, theirs or both', side);
+});
 CMD('diff-close', '', '', 'Close the comparison tab and restore its previous layout.', () => {
   const f = frame();
   if (!tabs.has(f.tab)) return fail('Not in a comparison tab');
@@ -658,13 +669,13 @@ CMD('diff-close', '', '', 'Close the comparison tab and restore its previous lay
 });
 L.defvar('diff-ignore-whitespace', false, 'Ignore whitespace in new side-by-side comparisons.');
 L.defvar('diff-ignore-case', false, 'Ignore case in new side-by-side comparisons.');
-for (const [name, flag] of [['whitespace', 'ignoreWhitespace'], ['case', 'ignoreCase']] as const)
-  CMD(`diff-toggle-ignore-${name}`, '', '', `Toggle ignoring ${name} in this comparison.`, () => {
-    const { session: s } = current();
-    s[flag] = !s[flag]; queue(s);
-    Ed.message(s[flag] ? `Ignoring ${name}` : `Comparing ${name}`);
-    return s[flag];
-  });
+D('%diff-toggle-ignore!', 'WHAT', 'Toggle ignoring whitespace or case in this comparison; whether it is now ignored.', ([what]: SchemeValue[]) => {
+  const flag = what === intern('whitespace') ? 'ignoreWhitespace' : what === intern('case') ? 'ignoreCase' : null;
+  if (!flag) return signal('wrong-type-argument', 'expected whitespace or case', what);
+  const { session: s } = current();
+  s[flag] = !s[flag]; queue(s);
+  return s[flag];
+});
 D('diff-start', 'LEFT RIGHT', 'Compare buffers or buffer names LEFT and RIGHT; returns the two buffers.', async ([left, right]: SchemeValue[]) =>
   L.listOf(await open([{ buffer: Ed.toBuffer(left) }, { buffer: Ed.toBuffer(right) }])));
 D('diff-changes', '', 'List current changes as hunks, each a list of (START END) positions in pane order; positions are one-based, end-exclusive.', () => {
@@ -675,9 +686,7 @@ D('diff-changes', '', 'List current changes as hunks, each a list of (START END)
   ])));
   return L.listOf(p.hunks.map(h => L.listOf(p.columns.map((c, i) => L.listOf(rowRange(c, s.buffers[i], h.from, h.to).map(n => n + 1))))));
 });
-for (const name of ['diff-files', 'diff-buffers', 'diff-buffer-with-file', 'evil-diffsplit', 'diff-next-change',
-  'diff-previous-change', 'diff-take-change', 'diff-push-change', 'diff-take-ours', 'diff-take-theirs',
-  'diff-take-both', 'diff-close', 'diff-toggle-ignore-whitespace', 'diff-toggle-ignore-case'])
+for (const name of ['evil-diffsplit', 'diff-next-change', 'diff-previous-change', 'diff-close'])
   L.put(intern(name), 'multiple-cursors', intern('once'));
 Ed.host.page.addStyle('edwin-side-diff', `
 .edwin-frame .text.diff-pane { overflow-wrap: normal; }
