@@ -215,3 +215,60 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.stop();
   });
 }
+
+for (const mode of ['direct', 'gen'] as const) {
+  test(`${mode}: the key that showed a session's offers serves only that choice, never a cancel or remove`, async () => {
+    const s = await setup(mode), { L } = s;
+    L.evalText(`(define-command (test-offers-then-cancel) (interactive)
+        (let ((h (vector-ref (agent-view) 0))) (agent-offers h 'mode) (agent-act h 'cancel)))
+      (define-command (test-offers-then-mode) (interactive)
+        (let ((h (vector-ref (agent-view) 0))) (agent-offers h 'mode) (agent-act h 'mode 1) (agent-act h 'mode 0)))
+      (define test-h #f)
+      (define-command (test-offers-abandoned) (interactive)
+        (set! test-h (vector-ref (agent-view) 0)) (agent-offers test-h 'mode) (completing-read "Abandon: " '("x")))
+      (set-command-cooperative! 'test-offers-then-cancel) (set-command-cooperative! 'test-offers-then-mode)
+      (set-command-cooperative! 'test-offers-abandoned) (define-key agent-transcript-mode-map "M" 'test-offers-abandoned)
+      (define-key agent-transcript-mode-map "m" 'test-offers-then-cancel) (define-key agent-transcript-mode-map "o" 'test-offers-then-mode)`);
+    s.show(s.transcript); await s.keys('m', true);
+    await s.until(s.asking, 'a question for the cancel');
+    assert.match(s.frame().prompt, /Cancel the turn of/); await s.keys('n', true);
+    assert.deepEqual(s.sent('cancel'), []);
+    // The first mode choice uses the key; the second asks.
+    await s.keys('o', true); await s.until(() => s.sent('mode').length === 1, 'the first mode change');
+    await s.until(s.asking, 'a question for the second'); assert.match(s.frame().prompt, /to mode m0/);
+    await s.keys('n', true); assert.equal(s.sent('mode').length, 1);
+    // Offers shown to a command that was abandoned give no later command their key.
+    s.show(s.transcript); await s.keys('M', true); await s.until(() => s.E.mini, 'the abandoned prompt'); await s.keys('C-g', true);
+    const running = s.run(`(agent-act test-h 'mode 1)`);
+    await s.until(s.asking, 'a question from another command'); await s.keys('n', true); await running;
+    assert.equal(s.sent('mode').length, 1);
+    await s.stop();
+  });
+
+  test(`${mode}: once the hub has the action, a frame change during the round trip still reports it done`, async () => {
+    const s = await setup(mode), { Ed } = s, gate = Promise.withResolvers<void>(), handle = fake.handle.bind(fake);
+    let held = false;
+    fake.handle = async (req, res) => { if (req.method === 'DELETE' && req.url?.includes(s.sid)) { held = true; await gate.promise; } return handle(req, res); };
+    try {
+      s.show(s.transcript);
+      const running = s.run(`(agent-act (vector-ref (agent-view) 0) 'remove)`);
+      await s.until(s.asking, 'the remove question'); s.Ed.feedKey('y', true, undefined, true);
+      // Not s.until: settling waits for the command, which waits for the hub.
+      for (let i = 0; i < 1000 && !held; i++) await new Promise(r => setTimeout(r, 5));
+      assert.ok(held, 'the remove on its way');
+      const other = Ed.makeFrame(null, { buffer: s.transcript, backend: { size: () => ({ cols: 80, rows: 20 }), draw: () => {} } });
+      Ed.selectFrame(other); gate.resolve();
+      assert.equal(await running, true);
+      assert.equal(s.sent('remove').length, 1);
+    } finally { gate.resolve(); fake.handle = handle; }
+    await s.stop();
+  });
+
+  test(`${mode}: a session opened as reported, read-only, has no turn job to cancel`, async () => {
+    const s = await setup(mode), { Ed } = s, id = `o_${mode}${++serial}`;
+    fake.observed.set(id, { id, host: 'remote', harness: 'codex', project: 'demo', state: 'running', model: 'm', title: 'Reported work', lastAt: 1, pending: null });
+    await Ed.agentSessions.open(id); await s.settle();
+    assert.ok(!Ed.jobs.list().some((j: Core) => j.name === `Agent turn ${id}`));
+    await s.stop();
+  });
+}

@@ -335,7 +335,9 @@ CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a di
    key that started the command was pressed on that view or row (Ed.takeFreshKey); otherwise, and for remove always,
    after a fresh y. What is confirmed is captured before the question, and the handle is checked again before dispatch. */
 interface Offer { id: string; label: string; current?: string; values?: { value: unknown; label: string }[] }
-const offers = new WeakMap<object, { frame: object; kind: string; list: Offer[] }>();
+/* THREAD is the command that was shown them; FRESH, whether the device key that started it was pressed on the handle's
+   view or row. Only that command's next mode or config action for the handle may use it, once. */
+const offers = new WeakMap<object, { frame: object; kind: string; list: Offer[]; thread: unknown; fresh: boolean }>();
 /* Whether KEY, the device key that started this command, was pressed on what handle X shows, unchanged since. */
 function under(x: SchemeValue, key: EdFreshKey | undefined): boolean {
   if (!key) return false;
@@ -347,6 +349,8 @@ function under(x: SchemeValue, key: EdFreshKey | undefined): boolean {
   return v.buffer === key.buffer && m?.sid === v.sid && m?.epoch === v.epoch;
 }
 Ed.blockingEditorPrimitive('agent-offers', 'HANDLE KIND', 'What the session HANDLE shows offers: for KIND mode, up to 64 labels; for config, up to 64 options #(LABEL CURRENT VALUES), CURRENT a label or #f and VALUES up to 64 labels. Labels are at most 256 units.', async ([x, k]) => {
+  // The key is taken here, before any await, and serves only the mode or config choice from these offers.
+  const key = Ed.takeFreshKey(), thread = L.S.threadState, fresh = under(x, key);
   const kind = L.S.sym(k).name, shown = target(x), frame = inFrame(), check = () => { frame(); target(x); };
   if (kind !== 'mode' && kind !== 'config') return signal('wrong-type-argument', 'KIND is mode or config', k);
   const info = await call('agent-session-details', [shown.sid, shown.epoch]) as Wire | undefined;
@@ -363,13 +367,18 @@ Ed.blockingEditorPrimitive('agent-offers', 'HANDLE KIND', 'What the session HAND
       values: array(array(o.options).flatMap(v => Array.isArray(v.options) ? v.options : [v])).map(v => ({ value: v.value, label: label(v.value) })) }));
     if (!list.length) return signal('user-error', 'This session offers no configuration options');
   }
-  offers.set(x as object, { frame: here(), kind, list });
+  offers.set(x as object, { frame: here(), kind, list, thread, fresh });
   return L.listOf(list.map(o => kind === 'mode' ? o.label : [o.label, o.current ?? false, L.listOf(o.values!.map(v => v.label))]));
 });
 Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the session HANDLE shows. ACTION is cancel (its turn), remove (end and forget it), mode (offer I) or config (option I, value J), as agent-offers last gave them for HANDLE; revive is refused. Returns #t once the hub accepted it, #f when declined at the question.', async ([x, a, i, j]) => {
   // check signals once the frame lost the keyboard or the view or row no longer shows the incarnation asked about.
   const key = Ed.takeFreshKey(), action = L.S.sym(a).name, shown = target(x), frame = inFrame(), check = () => { frame(); still(x, 'you confirmed'); };
   const who = `${label(shown.sid)} (createdAt ${shown.epoch})`, offered = offers.get(x as object);
+  // A mode or config choice is fresh only through the key its offers took; a key is never used for another action.
+  let fresh = action === 'cancel' && under(x, key);
+  if (offered && (action === 'mode' || action === 'config')) {
+    fresh = offered.fresh && offered.thread === L.S.threadState; offered.fresh = false;
+  }
   const pick = <T>(xs: T[] | undefined, n: SchemeValue, what: string) => (Number.isInteger(n) && xs?.[n as number]) || signal('user-error', `That ${what} was not offered`) as never;
   let body: Wire = {}, question: string;
   if (action === 'revive') return signal('user-error', 'Revive is refused: the agent hub has no incarnation-guarded revive route');
@@ -385,12 +394,13 @@ Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the sess
   } else if (action === 'cancel') question = `Cancel the turn of ${who}?`;
   else if (action === 'remove') question = `Remove ${who}?`;
   else return signal('wrong-type-argument', 'ACTION is cancel, remove, revive, mode or config', a);
-  if (action === 'remove' || !under(x, key)) {
+  if (!fresh) {
     if (!await Ed.yesOrNo(question, check, true)) return false;
     check();
   }
+  // Checked before dispatch only: once sent, the hub's answer is reported whatever has the keyboard now.
   await call(`agent-session-${action}`, [shown.sid, { ...body, epoch: shown.epoch }]);
-  frame(); return true;
+  return true;
 });
 }
 {
