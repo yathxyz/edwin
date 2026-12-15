@@ -476,7 +476,7 @@ before merge.
 |---|---|---|---|---|
 | 1. Fresh confirmations in place (implemented) | All native commands listed in weakness 1; `vc-message-finish`; `offerSave`; both trust questions; native fetch, pull and push; reset and ref-delete rechecks | A macro or queued `y` is refused; a device `n` declines and a fresh `y` works. A Scheme call of `vc-message-finish` asks; a macro's `y` leaves the message pending. A reset or deletion with a changed witness is stale. Pull sets its upstream only after consent. | Native TS only | yes |
 | 2. Host write interface (implemented) | none moved; adds the primitives, targets, witnesses, outcomes, jobs | A target from another view, another repository or an older listing is `refused`. A plan is used once; a second `commit!` is `refused`. A plan from another thread or task is `refused`. QUESTION differing by one character is `refused`. More than 16 plans is `refused`. Killing the view while a plan waits gives `cancelled`. The direct evaluator gets `cannot-block`. | +480 TS, +60 Scheme | yes |
-| 3. JJ plain changes | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
+| 3. JJ plain changes (implemented) | `jj-new`, `jj-edit`, `jj-redo` | A redefined `jj-new` passing a change handle from a closed view is `refused`. An operation made by another `jj` between plan and commit gives `stale`. Unsaved buffers are listed in a fresh save question. `jj-redo` with nothing to redo gives `failed` with JJ's text. | +30/-60 TS, +70 Scheme | no |
 | 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
 | 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
@@ -491,9 +491,9 @@ before merge.
 Row 2 as built (`src/vc-write.ts`, `scm/vc-write.scm`, `test/vc-write.test.mts`) took these readings where
 the design left a choice:
 
-- No operation kind is registered yet: `Ed.vcWriteOps` is empty in production, so every OP is `refused`
-  until rows 3–12 add theirs from host code. The tests register test-only kinds the same way (they write
-  refs with `git update-ref` in throwaway repositories); Scheme cannot reach the table.
+- Operation kinds are registered from host code only; an OP no row registered yet is `refused`. The tests
+  register test-only kinds the same way (they write refs with `git update-ref` in throwaway repositories);
+  Scheme cannot reach the table.
 - Targets come from the views that list them today: the commit or stash on point's row and the commits of
   the Visual selection in Git views, and the change on point's line in a JJ log or change view. The other
   kinds (`ref`, `file`, `bookmark`, `remote`, `operation`) issue nothing until a row needs them.
@@ -525,6 +525,46 @@ the design left a choice:
 - Of the outcome kinds, row 2 produces `done`, `declined`, `refused`, `stale`, `cancelled`, `failed` and
   `unknown`. `untrusted`, `stopped`, `unreached` and `rejected` are defined for the rows whose operations
   can end that way.
+
+Row 3 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-ops.test.mts` and
+`test/vc-jj-rewrite.test.mts`):
+
+- The kinds `jj-new` and `jj-edit` take one `change` target, `jj-redo` none; all three are plain. The argv is
+  today's (`new -r REV`, `edit -r REV`, `redo`) with `--at-operation` set to the operation the view's listing
+  was read at, then `workspace update-stale`, as `writeAt` runs it. To give that operation to `prepare`, a
+  view now names it (`VcWriteView.op`) and `prepare` gets the view; a kind does not read the current operation
+  at prepare, so an operation made after the listing is caught too.
+- The witness is that operation, read with a snapshot of the working copy right before the child, as before:
+  a file written or a jj operation made since gives `stale` with jj's "refresh with g r" text. The commit id
+  needs no witness of its own: the target is `commit_id(...)`, resolved at the pinned operation. After the
+  write succeeds, its own operation is the approved state, so the checkout update is not stale.
+- The save question stays the host's: a kind names its phrase (`VcWritePrepared.save`), `prepare` lists the
+  repository's changed buffers, and `vc-write-commit!` asks it fresh before the run and saves only those.
+  Saving them is a snapshot to jj, so a yes ends `stale` here, as it did natively (split already tests this).
+  A macro's or queued `y` is `refused`; `n` goes on unsaved.
+- Outcomes: `done` with jj's first line (empty when jj said nothing; Scheme then says `jj new: done`);
+  `failed` with today's text, `jj redo failed (exit 1): Nothing to redo (see *vc-process*)`, which Scheme
+  signals as a `process-error`, or "completed, but the checkout was not updated" when only the update failed.
+  A timeout, kill or cut output is now `unknown` (it was a failure), as the outcome table says.
+- Scheme refreshes the log and change views of the workspace (`%jj-refresh-views`) only after `done`.
+- These writes now take the per-root slot, so `jj new` while a JJ fetch or push runs in the repository is
+  `refused`.
+- The commands are cooperative and do not defer: a caller that cannot wait gets `cannot-block`, and nothing
+  runs after an image replay ends.
+- Retiring a plan (killing its view, C-g) once a local write has spawned does not cancel it: `retire` leaves
+  the decision to the running use's abort, so `jj new` and its checkout update both run and the outcome is
+  what they did. The views are read again through any still-open view of the workspace recorded when the plan
+  was made, so a killed view still refreshes the others. When C-g interrupts the command waiting in
+  `vc-write-commit!`, no Scheme is left to take the outcome: the host says it, and after `done` calls the
+  kind's `refresh` (`VcWritePrepared.refresh`), as the command would have.
+- `vc-write-commit!` checks the per-root slot before the save question and again after it; the question goes
+  when the plan is retired (`cancelled`). It names the files to save, bounded, and leaves out buffers under
+  `.git` and `.jj`.
+- A checkout update that fails, times out, is killed or is cut after a successful write says "jj new completed,
+  but the checkout was not updated" (`failed`) or "... the checkout update did not finish" (`unknown`).
+- Follow-up, not done: answering `y` to the save question always ends `stale`, since the save is a snapshot jj
+  sees as a new operation. A save the host made itself could be folded into the approved state (re-read the
+  operation after the save, checking that only the saved files changed) so `y` goes on to the write.
 
 ## Open questions
 
