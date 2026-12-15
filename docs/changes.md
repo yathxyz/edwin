@@ -16,7 +16,8 @@
   `C-c C-k` drops it) and `n` a note in its own draft, which its first save creates. A save whose answer was
   lost is never sent again: the next save checks Brain, and a task or note that may have been added is added
   again only after a `y` typed to the question. Each of these can be left with `kill-buffer` (which asks),
-  `:q!` or `ZQ`, also after such a save.
+  `:q!` or `ZQ`, also after such a save. A task text's save, like a held note's, runs in the foreground: an
+  exit or `kill-buffer` typed during it waits for it, and after `C-g` refuses while the write goes on.
 - Agent prompt drafts are now Scheme (`scm/agent-prompts.scm`), with the
   same commands and keys. `C-c C-c` pressed in a draft, or `RET` ending a
   quick prompt, still sends at once; a send reached any other way (a

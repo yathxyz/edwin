@@ -1493,7 +1493,8 @@ function taskText(n: BrainNode): EdBuffer {
           d.revision = v.revision as number; d.text = body;
           const clash = (Array.isArray(v.clashes) ? v.clashes : []).find(c => isObj(c) && c.field === 'body');
           if (clash) replaced = typeof clash.was === 'string' ? clash.was : '';
-          if (b.text === body && !clash) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
+          // Brain has the buffer's text even when it replaced a change made meanwhile: that text is shown, not kept dirty.
+          if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
           return [intern(kind), title, replaced];
         },
       }, b.text, false);

@@ -29,7 +29,7 @@ const T = (n: number) => TASKS.find(t => t.number === n)!;
 const writes: string[][] = [], reads: string[] = [];
 /* Reads of these kinds fail; with staleOpen the next open-task read answers each task as it was at revision 1. */
 const fail = new Set<string>();
-let staleOpen = false, lost = false;
+let staleOpen = false, lost = false, clash: string | null = null;
 interface Hold { kind: string; arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; stopped: boolean }
 const holds: Hold[] = [];
 function hold(t: TestContext, kind: string) {
@@ -83,8 +83,8 @@ L.D('%brain-spawn', 'PROGRAM ARGS INPUT TIMEOUT OUTPUT CANCEL', 'Synthetic Brain
     else if (kind === 'edit') { made = NOTES.find(x => x.id === last)!; made.body = String(input); made.revision++; }
     else if (argv[0] === 'task') TASKS.push(made = { ...task(TASKS.length + 10, last, { state: opt('state') ?? 'todo' }), tags, body: input === false ? null : String(input) });
     else NOTES.unshift(made = { id: id(91 + NOTES.length), kind: 'note', title: last, tags, revision: 1, body: String(input), props: {} });
-    const answer = lost ? {} : made;
-    lost = false;
+    const answer = lost ? {} : clash === null ? made : { ...made, clashes: [{ field: 'body', was: clash }] };
+    lost = false; clash = null;
     return [L.intern('exited'), 0, JSON.stringify(answer), '', '', false];
   }
   return snapshot === null ? [L.intern('exited'), 1, '', 'not in the fixture', '', false] : [L.intern('exited'), 0, JSON.stringify(snapshot), '', '', false];
@@ -354,7 +354,7 @@ test('a task text save whose answer is lost is not sent again: the next save con
     assert.equal(writes.length, n + 1);
     if (edited) {
       b.pt = b.text.length; Ed.insertText(b, ' More.');
-      await saying(/the next save sends the rest/, () => keys('C-x C-s'));
+      await saying(/(^|\n)Brain has the earlier save of this task, and the draft has changed since; the next save sends the rest(\n|$)/, () => keys('C-x C-s'));
       assert.equal(writes.length, n + 1, 'the rest waits for the next save');
       await saying(/Saved the text of: Beta next task/, () => keys('C-x C-s'));
       assert.equal(writes.length, n + 2);
@@ -367,6 +367,20 @@ test('a task text save whose answer is lost is not sent again: the next save con
     assert.equal(T(2).body, b.text);
     L.call('kill-buffer', [b]);
   }
+});
+
+test('a task text save that replaced a text changed meanwhile is saved: the next save sends nothing', async () => {
+  reset(); await open();
+  Object.assign(T(2), { body: 'Beta text' });
+  const b = await body('Beta next task', 'Next tasks');
+  Ed.insertText(b, 'Mine. ');
+  clash = 'Theirs';
+  await saying(/it replaced a text changed meanwhile/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 1);
+  assert.ok(!Ed.lifecycleDirty(b), 'Brain has the draft text');
+  await saying(/No changes need to be saved/, () => keys('C-x C-s'));
+  assert.equal(writes.length, 1, 'nothing is sent again');
+  L.call('kill-buffer', [b]);
 });
 
 test('a note body save whose answer is lost is confirmed by the next save, without the dashboard', async () => {

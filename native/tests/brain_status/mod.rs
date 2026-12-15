@@ -428,7 +428,7 @@ fn body_save_refuses_a_stale_draft_and_preserves_remote_text() {
 }
 
 #[test]
-fn body_merge_clash_keeps_the_draft_dirty_and_shows_the_replaced_text() {
+fn body_merge_clash_saves_the_draft_and_shows_the_replaced_text() {
     let (dir, mut t) = fixture("brain-body-clash");
     go(&mut t, "Alpha next task");
     action(&mut t, "b", b"Original task body");
@@ -441,8 +441,11 @@ fn body_merge_clash_keeps_the_draft_dirty_and_shows_the_replaced_text() {
     t.wait_for(0, b"it replaced a text changed meanwhile");
     action(&mut t, "\x18J", b"Wrote conflict.out");
     assert_eq!(read(dir.join("conflict.out")), "Won the preflight race");
+    // Brain has the draft's text: the draft is saved, and saving again sends nothing.
     action(&mut t, "\x18I", b"Wrote info.out");
-    assert!(read(dir.join("info.out")).starts_with("dirty\n"));
+    assert!(read(dir.join("info.out")).starts_with("clean\n"));
+    action(&mut t, "\x18\x13", b"(No changes need to be saved)");
+    assert_eq!(calls(&dir, "--body-file=-"), 1);
 }
 
 #[test]
