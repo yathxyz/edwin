@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { type Edwin, startEdwin } from './headless.mts';
 
-const { Ed, E, L, keys } = await startEdwin();
+const { Ed, E, L, keys } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 // The headless harness loads the classic-script globals outside this TypeScript project.
 const globals = globalThis as unknown as { EdSideDiff: Edwin };
 const sideDiff = globals.EdSideDiff;
