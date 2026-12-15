@@ -634,8 +634,8 @@ function summaryReads(r: VcRepo, m: GitModel, reads: (() => Promise<void>)[]) {
    an unknown extension, dubious ownership, a corrupt HEAD), and is raised as one, not taken for an empty history.
    REV is given to git only after `--end-of-options`, as one argument, so what a user types never reaches git as a
    switch. */
-async function resolve(r: VcRepo, rev: string): Promise<string | null> {
-  const x = await Vc.run(r, ['rev-parse', '--verify', '--quiet', '--end-of-options', rev + '^{commit}'], { ...READ, lossy: true });
+async function resolve(r: VcRepo, rev: string, commit = true): Promise<string | null> {
+  const x = await Vc.run(r, ['rev-parse', '--verify', '--quiet', '--end-of-options', commit ? rev + '^{commit}' : rev], { ...READ, lossy: true });
   if (x.code === 1 && !badRead(x)) return null;
   const hash = x.out.trim();
   if (x.code !== 0 || badRead(x) || !OID.test(hash)) failed(x, 'git rev-parse');
@@ -2618,10 +2618,10 @@ CMD('git-status-discard', '', '', 'Discard what is at point, after asking (x): d
       patch = p;
       args = t.part === 'staged' ? applyArgs('--reverse', '--index') : applyArgs('--reverse');
     }
-    const beforeWrite = checkPreimages(v, t.part, files);
-    const it = named(v, t);
-    if (!await Ed.yesOrNo(`${t.part === 'untracked' ? 'Delete' : 'Discard'} ${it}?`)) { Ed.message('Nothing discarded'); return; }
-    await git(v, args, beforeWrite, patch);
+    const r = v.repo, check = Vc.origin(r), preimages = checkPreimages(v, t.part, files), it = named(v, t);
+    if (!await Ed.yesOrNo(`${t.part === 'untracked' ? 'Delete' : 'Discard'} ${it}?`, check, true)) { Ed.message('Nothing discarded'); return; }
+    check();
+    await git(v, args, async () => { check(); await preimages(); check(); }, patch);
   }));
 
 /* ---------- committing ---------- */
@@ -2730,9 +2730,10 @@ async function published(r: VcRepo, head: RewriteHead): Promise<boolean> {
 
 /* Commit, amend or reword with a message written in the message buffer. */
 async function commit(kind: CommitKind): Promise<false> {
-  const r = commitRepo();
-  if (kind !== 'reword') await Vc.offerSave(r, 'committing');
-  const m = await ready(r, kind);
+  const r = commitRepo(), check = Vc.origin(r);
+  const checkRepo = Vc.repoBinding(r);
+  if (kind !== 'reword') { await Vc.offerSave(r, 'committing'); check(); }
+  const m = await ready(r, kind); check();
   const head: RewriteHead | null = kind === 'commit' ? null : { ref: m.branch === null ? null : `refs/heads/${m.branch}`, oid: m.oid! };
   if (head) await checkRewrite(r, head);
   let summary = '';
@@ -2742,6 +2743,7 @@ async function commit(kind: CommitKind): Promise<false> {
     // The title and initial message must describe the same checked commit, not a mutable display row.
     const format = last === undefined ? '%h %s%x00%B' : '%h %s%x00';
     const x = await Vc.run(r, ['log', '-1', '--format=' + format, head.oid, '--'], READ);
+    check();
     if (x.code !== 0 || badRead(x)) failed(x, 'git log');
     const end = x.out.indexOf('\0');
     if (end < 0) signal('process-error', 'Git did not identify the commit to rewrite');
@@ -2751,24 +2753,30 @@ async function commit(kind: CommitKind): Promise<false> {
   const name = `*git-commit: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`;
   /* The command ends once the buffer is open (commands run one at a time, and C-c C-c is one): the commit runs
      when the message comes, its failure reported as a command's would be. */
+  check();
   let approvedPublication = false;
-  const beforeFinish = head ? async () => {
+  const beforeFinish = async (checkBuffer: () => void) => {
+    const checkMessage = () => { checkBuffer(); checkRepo(); };
+    checkMessage();
+    if (!head) return;
     approvedPublication = false;
-    await checkRewrite(r, head);
-    const known = await published(r, head);
-    await checkRewrite(r, head);
-    if (known && !await Ed.yesOrNo(`Rewrite published commit ${head.oid.slice(0, 7)}?`))
+    await checkRewrite(r, head); checkMessage();
+    const known = await published(r, head); checkMessage();
+    await checkRewrite(r, head); checkMessage();
+    if (known && !await Ed.yesOrNo(`Rewrite published commit ${head.oid.slice(0, 7)}?`, checkMessage, true))
       signal('user-error', 'No commit rewritten; the message is kept');
-    await checkRewrite(r, head);
+    await checkRewrite(r, head); checkMessage();
     approvedPublication = known;
-  } : undefined;
+  };
   const pending = Vc.message({ name, text: text + '\n' + template(r, m, kind, summary), comment: '#', beforeFinish });
+  const release = Ed.holdWorktreeRepo(r);
   kept.delete(key);   // taken: an abort lets it go
-  void pending.then(msg => (msg === null ? undefined : commitMessage(r, kind, key, msg, head, approvedPublication))).catch(Ed.reportError).finally(() => Ed.scheduleRender());
+  void pending.then(msg => (msg === null ? undefined : commitMessage(r, kind, key, msg, head, approvedPublication, checkRepo)))
+    .catch(Ed.reportError).finally(() => { release?.(); Ed.scheduleRender(); });
   return false;
 }
 /* git commit of MSG in R as KIND says. A commit git refuses (a hook said no) keeps MSG under KEY for the next. */
-async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: string, head: RewriteHead | null, approvedPublication: boolean) {
+async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: string, head: RewriteHead | null, approvedPublication: boolean, check: () => void) {
   /* The message on standard input, as written: it is cleaned already, and the repository's commit.cleanup or
      core.commentChar must not clean it again. */
   const args = ['--cleanup=verbatim', '-F', '-'];
@@ -2777,13 +2785,17 @@ async function commitMessage(r: VcRepo, kind: CommitKind, key: string, msg: stri
   if (kind === 'reword') args.unshift('--amend', '--only', '--no-verify');
   let x: EdProcResult;
   try {
-    if (head) await checkRewrite(r, head);
-    x = await commitWith(r, args, msg, head ? async () => {
-      await checkRewrite(r, head);
-      if (!approvedPublication && await published(r, head))
-        signal('user-error', 'The commit is now known to be published; no commit rewritten. Reopen the message to confirm');
-      await checkRewrite(r, head);
-    } : undefined);
+    check();
+    x = await commitWith(r, args, msg, async () => {
+      check();
+      if (head) {
+        await checkRewrite(r, head);
+        if (!approvedPublication && await published(r, head))
+          signal('user-error', 'The commit is now known to be published; no commit rewritten. Reopen the message to confirm');
+        await checkRewrite(r, head);
+      }
+      check();
+    });
   }
   catch (e) { kept.set(key, msg); throw e; }
   if (x.code !== 0 || x.error || x.timedOut) {
@@ -3002,14 +3014,23 @@ async function branchCreate(r: VcRepo, place: HistoryPlace, checkout: boolean) {
 }
 /* b x: a local branch deleted; one not merged into HEAD or its upstream only after asking, as magit does. */
 async function branchDelete(r: VcRepo, place: HistoryPlace) {
+  const check = Vc.origin(r);
   const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]);
   const at = await revAt(r, place, refs, current), others = [...refs.heads.keys()].filter(n => n !== current);
   const name = await ask('Delete branch', others, at !== undefined && at !== current && refs.heads.has(at) ? at : undefined, true);
   if (!name || !refs.heads.has(name)) signal('user-error', `Not a branch: ${shown(name)}`);
-  let x = await gitWrite(r, ['branch', '-d', '--end-of-options', name]);
+  const ref = `refs/heads/${name}`, oid = refs.heads.get(name);
+  const beforeWrite = async () => {
+    check();
+    if (await resolve(r, ref, false) !== oid) signal('user-error', `Branch ${shown(name)} changed while asking; nothing deleted`);
+    check();
+  };
+  let x = await gitWrite(r, ['branch', '-d', '--end-of-options', name], beforeWrite);
   if (x.code !== 0 && /is not fully merged/.test(x.err)) {
-    if (!await Ed.yesOrNo(`Branch ${shown(name)} is not fully merged: delete it anyway?`)) { Ed.message('Nothing deleted'); return; }
-    x = await gitWrite(r, ['branch', '-D', '--end-of-options', name]);
+    check();
+    if (!await Ed.yesOrNo(`Branch ${shown(name)} is not fully merged: delete it anyway?`, check, true)) { Ed.message('Nothing deleted'); return; }
+    check();
+    x = await gitWrite(r, ['branch', '-D', '--end-of-options', name], beforeWrite);
   }
   if (x.code !== 0) refused(x, 'Not deleted');
   Ed.message(firstLine(x.out) || `Deleted branch ${shown(name)}`);
@@ -3024,20 +3045,48 @@ async function branchRename(r: VcRepo) {
   if (x.code !== 0) refused(x, 'Not renamed');
   Ed.message(`Branch ${shown(old)} renamed to ${shown(name)}`);
 }
-/* O s, O m and O h: HEAD (its branch) reset to a revision, point's or HEAD. A hard reset asks first, naming the
-   branch and the commit. */
+/* O s, O m and O h: only the soft reset leaves both the index and work tree alone. */
 async function reset(r: VcRepo, place: HistoryPlace, mode: 'soft' | 'mixed' | 'hard') {
-  const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]);
-  const head = current === null ? 'HEAD' : shown(current), Mode = mode[0].toUpperCase() + mode.slice(1);
-  const oid = await commitOf(r, await ask(`${Mode} reset ${head} to`, refNames(refs), place.commit ?? 'HEAD'));
-  const what = await described(r, oid);
-  if (mode === 'hard') {
-    const lost = await overwritten(r, oid);
+  const check = Vc.origin(r), [refs, initialRef] = await Promise.all([readRefs(r), symbolicHead(r)]);
+  check();
+  const head = initialRef === null ? 'HEAD' : shown(shortRef(initialRef)), Mode = mode[0].toUpperCase() + mode.slice(1);
+  const rev = await ask(`${Mode} reset ${head} to`, refNames(refs), place.commit ?? 'HEAD');
+  check();
+  const oid = await commitOf(r, rev), what = await described(r, oid);
+  check();
+  let beforeWrite: VcRunOptions['beforeWrite'];
+  if (mode !== 'soft') {
+    const capture = async () => {
+      const [m, damage] = await Promise.all([readStatus(r), mode === 'hard' ? overwritten(r, oid) : null]);
+      check();
+      const tracked = mode === 'hard' ? [...m.staged, ...m.unmerged, ...m.unstaged] : [...m.staged, ...m.unmerged];
+      return { m, damage, tracked, records: JSON.stringify(tracked.map(f => [f.path, f.orig, f.record])) };
+    };
+    const before = await capture(), paths = new Set(filePaths(before.tracked)), places: GitModel['places'] = new Map();
+    if (before.m.ref !== initialRef) signal('user-error', 'HEAD changed while preparing the reset; nothing reset');
+    for (const p of before.damage?.files ?? []) paths.add(gitPath(p));
+    if (mode === 'hard') await statusPlaces(r, paths, places);
+    check();
+    const lost = before.damage?.lost ?? [];
     const also = lost.length === 0 ? ''
       : `, and overwriting ${lost.length === 1 ? 'the untracked ' + (lost[0].endsWith('/') ? 'directory' : 'file') : lost.length + ' untracked files'} ${lost.slice(0, 3).map(p => pathLabel(gitPath(p))).join(', ')}${lost.length > 3 ? ', …' : ''}`;
-    if (!await Ed.yesOrNo(`Hard reset ${head} to ${what}, discarding every uncommitted change to tracked files${also}?`)) { Ed.message('Nothing reset'); return; }
+    const q = mode === 'hard' ? `Hard reset ${head} to ${what}, discarding every uncommitted change to tracked files${also}?`
+      : `Mixed reset ${head} to ${what}, discarding staged changes from the index (leaving the work tree as is)?`;
+    if (!await Ed.yesOrNo(q, check, true)) { Ed.message('Nothing reset'); return; }
+    beforeWrite = async () => {
+      check();
+      const [now, target] = await Promise.all([capture(), resolve(r, rev)]);
+      check();
+      if (now.m.ref !== before.m.ref || now.m.oid !== before.m.oid || target !== oid)
+        signal('user-error', 'HEAD or the reset target changed while asking; nothing reset');
+      if (now.records !== before.records || JSON.stringify(now.damage) !== JSON.stringify(before.damage))
+        signal('user-error', 'The files or index affected by the reset changed while asking; nothing reset');
+      if (mode === 'hard') await statusPlaces(r, paths, places, true);
+      check();
+    };
   }
-  const x = await gitWrite(r, ['reset', '-q', '--' + mode, oid, '--']);
+  check();
+  const x = await gitWrite(r, ['reset', '-q', '--' + mode, oid, '--'], beforeWrite);
   if (x.code !== 0) refused(x, 'Not reset');
   Ed.message(`${head} reset to ${what} (${mode})`);
 }
@@ -3047,7 +3096,7 @@ async function reset(r: VcRepo, place: HistoryPlace, mode: 'soft' | 'mixed' | 'h
    directory). ls-files names a wholly untracked directory with a trailing / (and not at all one standing where the
    index has a file, which diff calls deleted): the files of those a path of OID is in are read one by one. A
    directory named is lost whole. Reads only. */
-async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
+async function overwritten(r: VcRepo, oid: string) {
   const list = async (args: string[], what: string) => {
     const x = await Vc.run(r, args, { ...READ, rawStdout: true, lossy: true });
     if (x.code !== 0 || badRead(x)) failed(x, what);
@@ -3074,7 +3123,11 @@ async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
   /* ls-files does not look into a nested repository and lists it as a directory (its / kept): one a path of OID
      is in is named whole. */
   if (read.length) for (const p of await list(['ls-files', '-z', '--others', '--full-name', '--', ...read.map(d => ':(top,literal)' + d)], 'git ls-files')) if (under(p) || dirs.has(p.endsWith('/') ? p : p + '/')) lost.add(p);
-  return [...lost].sort();
+  const paths = [...lost].sort(), dirsLost = paths.filter(p => p.endsWith('/') && gitPath(p).isWellFormed());
+  // Keep the existing directory labels, but also witness their contents.
+  const filesLost = dirsLost.length ? await list(['ls-files', '-z', '--others', '--full-name', '--',
+    ...dirsLost.map(p => ':(top,literal)' + gitPath(p))], 'git ls-files') : [];
+  return { lost: paths, files: [...new Set([...paths, ...filesLost])].sort() };
 }
 /* The files git left in conflict. */
 async function conflicted(r: VcRepo): Promise<string[]> {
@@ -3161,9 +3214,11 @@ async function stashApply(r: VcRepo, place: HistoryPlace, pop: boolean) {
 }
 /* z k: a stash dropped, after asking. */
 async function stashDrop(r: VcRepo, place: HistoryPlace) {
-  const s = await stashPick(r, place, 'Drop');
-  if (!await Ed.yesOrNo(`Drop ${s.name} ${shown(s.subject)}?`)) { Ed.message('Nothing dropped'); return; }
-  const x = await gitWrite(r, ['stash', 'drop', 'refs/' + s.name], () => checkStash(r, s));
+  const check = Vc.origin(r), s = await stashPick(r, place, 'Drop');
+  check();
+  if (!await Ed.yesOrNo(`Drop ${s.name} ${shown(s.subject)}?`, check, true)) { Ed.message('Nothing dropped'); return; }
+  check();
+  const x = await gitWrite(r, ['stash', 'drop', 'refs/' + s.name], async () => { await checkStash(r, s); check(); });
   if (x.code !== 0) refused(x, `${s.name} not dropped`);
   Ed.message(firstLine(x.out).replace(/^Dropped refs\/stash@/, 'Dropped stash@') || `Dropped ${s.name}`);
 }
@@ -3180,13 +3235,25 @@ async function tagCreate(r: VcRepo, place: HistoryPlace) {
 }
 /* t x: a tag deleted, after asking (a tag has no reflog to bring it back from). */
 async function tagDelete(r: VcRepo) {
-  const refs = await readRefs(r);
+  const check = Vc.origin(r), refs = await readRefs(r);
+  check();
   const name = await ask('Delete tag', refs.tags, undefined, true);
   if (!name || !refs.tags.includes(name)) signal('user-error', `Not a tag: ${shown(name)}`);
-  if (!await Ed.yesOrNo(`Delete tag ${shown(name)}?`)) { Ed.message('Nothing deleted'); return; }
-  const x = await gitWrite(r, ['tag', '-d', '--end-of-options', name]);
-  if (x.code !== 0) refused(x, 'Not deleted');
-  Ed.message(firstLine(x.out) || `Deleted tag ${shown(name)}`);
+  const ref = `refs/tags/${name}`, oid = await resolve(r, ref, false);
+  const stale = () => signal('user-error', `Tag ${shown(name)} changed while asking; nothing deleted`);
+  check();
+  if (!oid) return stale();
+  if (!await Ed.yesOrNo(`Delete tag ${shown(name)}?`, check, true)) { Ed.message('Nothing deleted'); return; }
+  check();
+  const x = await gitWrite(r, ['update-ref', '--no-deref', '-d', ref, oid], async () => {
+    if (await resolve(r, ref, false) !== oid) stale();
+    check();
+  });
+  if (x.code !== 0) {
+    if (await resolve(r, ref, false) !== oid) stale();
+    refused(x, 'Not deleted');
+  }
+  Ed.message(`Deleted tag '${shown(name)}' (was ${oid.slice(0, 7)})`);
 }
 
 CMD('git-checkout', '', '', 'Check out a branch or a revision (b b), the branch or commit at point by default: a local branch becomes HEAD, anything else is checked out detached. Local changes git would overwrite stop it.', () => historyOp(checkout));
@@ -3195,7 +3262,7 @@ CMD('git-branch-new', '', '', 'Create a branch without checking it out (b n), st
 CMD('git-branch-delete', '', '', 'Delete a local branch (b x), the one at point by default; one not fully merged only after asking.', () => historyOp(branchDelete));
 CMD('git-branch-rename', '', '', 'Rename a local branch (b m), the current one by default.', () => historyOp(r => branchRename(r)));
 CMD('git-reset-soft', '', '', 'Reset HEAD to the commit at point, or one asked for (O s): the index and the work tree stay.', () => historyOp((r, b) => reset(r, b, 'soft')));
-CMD('git-reset-mixed', '', '', 'Reset HEAD and the index to the commit at point, or one asked for (O m): the work tree stays.', () => historyOp((r, b) => reset(r, b, 'mixed')));
+CMD('git-reset-mixed', '', '', 'Reset HEAD and the index to the commit at point, or one asked for (O m), after asking: the work tree stays.', () => historyOp((r, b) => reset(r, b, 'mixed')));
 CMD('git-reset-hard', '', '', 'Reset HEAD, the index and the work tree to the commit at point, or one asked for (O h), after asking: uncommitted changes to tracked files are lost.', () => historyOp((r, b) => reset(r, b, 'hard')));
 CMD('git-stash', '', '', 'Stash the local changes, staged and unstaged (z z), under a message asked for. Untracked files stay.', () => historyOp(r => stashPush(r, false)));
 CMD('git-stash-index', '', '', 'Stash the staged changes alone (z i), under a message asked for.', () => historyOp(r => stashPush(r, true)));
@@ -3295,21 +3362,56 @@ async function backgroundOp(jj: string, starting: string, prep: (r: VcRepo, at: 
   })();
   return false;
 }
-const remoteOp = (prep: (r: VcRepo) => Promise<[string, () => Promise<string>] | null>) => backgroundOp(JJ_REMOTE, 'A remote command', prep);
+type RemoteRun = [string, () => Promise<string>] | null;
+type RemotePrep = (r: VcRepo, check: () => void, fresh: boolean) => Promise<RemoteRun>;
+const remoteOp = (prep: RemotePrep) => {
+  const key = Ed.takeFreshKey();
+  return backgroundOp(JJ_REMOTE, 'A remote command', r => prep(r, Vc.origin(r), !!key && key.buffer === cur() && key.ver === cur().ver));
+};
+
+async function configValue(r: VcRepo, key: string, all = false) {
+  const x = await Vc.run(r, ['config', '--null', all ? '--get-all' : '--get', key], READ);
+  if (x.code === 1 && !badRead(x)) return '';
+  if (x.code !== 0 || badRead(x)) failed(x, 'git config');
+  return x.out;
+}
+
+/* Read both the effective URLs (never shown) and the configured destination refs. */
+async function fetchTarget(r: VcRepo, name: string) {
+  return Promise.all([remoteUrls(r, name), configValue(r, `remote.${name}.fetch`, true)]);
+}
 
 /* f u and f a: fetch from the current branch's upstream's remote (one asked for when it has none), or from every
    remote. */
-async function fetchPrep(r: VcRepo, all: boolean): Promise<[string, () => Promise<string>]> {
-  if (all) {
-    if (!(await readRemotes(r)).length) signal('user-error', `${shown(r.root)} has no remote (git remote add NAME URL adds one)`);
-    return ['Fetching all remotes', () => fetchRun(r, ['--all'], 'all remotes')];
+async function fetchPrep(r: VcRepo, check: () => void, fresh: boolean, all: boolean): Promise<RemoteRun> {
+  check();
+  const branch = all ? null : await currentBranch(r);
+  const up = branch === null ? null : await upstreamOf(r, branch);
+  check();
+  const names = all ? await readRemotes(r) : [up && up.remote !== '.' ? up.remote : await askRemote(r, 'Fetch from remote')];
+  if (!names.length) signal('user-error', `${shown(r.root)} has no remote (git remote add NAME URL adds one)`);
+  check();
+  const targets = await Promise.all(names.map(n => fetchTarget(r, n)));
+  check();
+  const from = all ? 'all remotes' : shown(names[0]);
+  const beforeWrite = async () => {
+    check();
+    const now = all ? await readRemotes(r) : names;
+    if (JSON.stringify(now) !== JSON.stringify(names) ||
+        JSON.stringify(await Promise.all(now.map(n => fetchTarget(r, n)))) !== JSON.stringify(targets))
+      signal('user-error', 'The fetch targets changed while asking; nothing fetched');
+    check();
+  };
+  if (!fresh) {
+    const detail = names.slice(0, 5).map((n, i) => `${shown(n)}${targets[i][1] ? ` (${shown(targets[i][1].slice(0, 160).replaceAll('\0', ' ').trim())})` : ''}`);
+    const from = detail.join(', ') + (names.length > detail.length ? ` and ${names.length - detail.length} more` : '');
+    if (!await Ed.yesOrNo(`Fetch from ${from}?`, check, true)) { Ed.message('Nothing fetched'); return null; }
+    check();
   }
-  const branch = await currentBranch(r), up = branch === null ? null : await upstreamOf(r, branch);
-  const remote = up && up.remote !== '.' ? up.remote : await askRemote(r, 'Fetch from remote');
-  return [`Fetching ${shown(remote)}`, () => fetchRun(r, ['--end-of-options', remote], shown(remote))];
+  return [`Fetching ${from}`, () => fetchRun(r, all ? ['--all'] : ['--end-of-options', names[0]], from, beforeWrite)];
 }
-async function fetchRun(r: VcRepo, args: string[], from: string): Promise<string> {
-  const x = await Vc.run(r, ['fetch', '--progress', '--porcelain', ...args], REMOTE);
+async function fetchRun(r: VcRepo, args: string[], from: string, beforeWrite: NonNullable<VcRunOptions['beforeWrite']>): Promise<string> {
+  const x = await Vc.run(r, ['fetch', '--progress', '--porcelain', ...args], { ...REMOTE, beforeWrite });
   if (x.error || x.timedOut || x.truncated) failed(x, 'git fetch');
   if (x.code !== 0) unreached(x, `Not fetched from ${from}`);
   /* --porcelain: a line per ref it changed, `FLAG OLD NEW REF` */
@@ -3319,25 +3421,65 @@ async function fetchRun(r: VcRepo, args: string[], from: string): Promise<string
 
 /* F u: pull the current branch's upstream into it, merging or rebasing as the user's git configuration says
    (pull.rebase, pull.ff). A branch with no upstream is given one first, asked for among the remote branches. */
-async function pullPrep(r: VcRepo): Promise<[string, () => Promise<string>]> {
+async function pullPrep(r: VcRepo, check: () => void, fresh: boolean): Promise<RemoteRun> {
   const branch = await branchFor(r, 'pull into it');
+  check();
   await unmerged(r, 'Not pulled');
-  let up = await upstreamOf(r, branch);
+  check();
+  const up = await upstreamOf(r, branch);
+  let selected: string | null = null;
   if (!up) {
     const refs = await readRefs(r), mine = refs.remotes.find(n => n.endsWith('/' + branch));
     if (!refs.remotes.length) signal('user-error', `${shown(branch)} has no upstream, and there is no remote branch to pull from: f u fetches them`);
+    check();
     const name = await ask(`Set upstream of ${shown(branch)} and pull from`, refs.remotes, mine, true);
     if (!refs.remotes.includes(name)) signal('user-error', `Not a remote branch: ${shown(name)}`);
-    const x = await gitWrite(r, ['branch', '--set-upstream-to=refs/remotes/' + name, '--end-of-options', branch]);
-    if (x.code !== 0) refused(x, 'No upstream set');
-    up = (await upstreamOf(r, branch)) || signal('user-error', `${shown(name)} is no branch git can pull ${shown(branch)} from`) as never;
+    selected = `refs/remotes/${name}`;
   }
-  const from = upstreamName(up);
-  return [`Pulling ${from} into ${shown(branch)}`, () => pullRun(r, branch, from)];
+  check();
+  const tracking = up?.tracking ?? selected!, from = up ? upstreamName(up) : shown(shortRef(tracking));
+  // With no upstream yet, Git uses the fetch refspecs to assign the remote at dispatch.
+  const capture = async () => {
+    const remotes = up ? (up.remote === '.' ? [] : [up.remote]) : await readRemotes(r);
+    check();
+    const [branchNow, head, tip, upstream, targets, rebase, rebaseDefault, ff, conflicts] = await Promise.all([
+      currentBranch(r), resolve(r, 'HEAD'), resolve(r, tracking), upstreamOf(r, branch),
+      Promise.all(remotes.map(n => fetchTarget(r, n))),
+      configValue(r, `branch.${branch}.rebase`), configValue(r, 'pull.rebase'), configValue(r, 'pull.ff'), conflicted(r),
+    ]);
+    return { branchNow, head, tip, upstream, remotes, targets, rebase: rebase || rebaseDefault, ff, conflicts };
+  };
+  const before = await capture();
+  check();
+  const stale = () => signal('user-error', 'HEAD, the upstream or the pull settings changed while asking; nothing pulled');
+  if (before.branchNow !== branch || JSON.stringify(before.upstream) !== JSON.stringify(up) || selected && !before.tip || before.conflicts.length) stale();
+  if (!fresh) {
+    const rebase = before.rebase.replace(/\0$/, ''), ff = before.ff.replace(/\0$/, '');
+    const how = ff === 'only' ? 'fast-forward only' : !/^(?:false|no|off|0|)$/i.test(rebase) ? 'rebase' : 'merge';
+    const setup = selected ? '; set it as upstream' : '';
+    if (!await Ed.yesOrNo(`Pull ${from} into ${shown(branch)} (${how}${setup})?`, check, true)) { Ed.message('Nothing pulled'); return null; }
+    check();
+  }
+  let expectedUp = up;
+  const beforeWrite = async () => {
+    check();
+    const now = await capture();
+    check();
+    if (JSON.stringify(now) !== JSON.stringify({ ...before, upstream: expectedUp })) stale();
+  };
+  return [`Pulling ${from} into ${shown(branch)}`, async () => {
+    if (selected) {
+      const x = await gitWrite(r, ['branch', '--set-upstream-to=' + selected, '--end-of-options', branch], beforeWrite);
+      if (x.code !== 0) refused(x, 'No upstream set');
+      expectedUp = await upstreamOf(r, branch);
+      check();
+      if (expectedUp?.tracking !== selected || !before.remotes.includes(expectedUp.remote)) stale();
+    }
+    return pullRun(r, branch, from, before.head, beforeWrite);
+  }];
 }
-async function pullRun(r: VcRepo, branch: string, from: string): Promise<string> {
-  const before = await resolve(r, 'HEAD');
-  const x = await Vc.run(r, ['pull', '--progress'], REMOTE);
+async function pullRun(r: VcRepo, branch: string, from: string, before: string | null, beforeWrite: NonNullable<VcRunOptions['beforeWrite']>): Promise<string> {
+  const x = await Vc.run(r, ['pull', '--progress'], { ...REMOTE, beforeWrite });
   if (x.error || x.timedOut || x.truncated) failed(x, 'git pull');
   if (x.code !== 0) {
     if (/^CONFLICT /m.test(x.out + '\n' + x.err)) {
@@ -3352,9 +3494,10 @@ async function pullRun(r: VcRepo, branch: string, from: string): Promise<string>
   return `Pulled ${from} into ${shown(branch)}: now at ${await described(r, after)}${/^Fast-forward$/m.test(x.out) ? ' (fast-forward)' : ''}`;
 }
 
-/* Git's effective push URLs are internal to the comparison, not logged or displayed. */
-async function pushDestination(r: VcRepo, remote: string): Promise<string> {
-  const x = await Vc.run(r, ['remote', 'get-url', '--push', '--all', '--end-of-options', remote], READ);
+/* Effective URLs are internal to the comparison. */
+async function remoteUrls(r: VcRepo, remote: string, push = false) {
+  const x = await Vc.run(r, ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', '--end-of-options', remote], READ);
+  if (x.code === 2 && !badRead(x)) return null; // No remote of that name.
   if (x.code !== 0 || badRead(x) || !x.out) failed(x, 'git remote get-url');
   return x.out;
 }
@@ -3362,29 +3505,45 @@ async function pushDestination(r: VcRepo, remote: string): Promise<string> {
 /* p u and p f: push the current branch to its upstream (p u to a remote asked for, setting it as the upstream,
    when it has none); p f force-pushes after asking, its lease the commit the remote-tracking branch is at when
    asked, so what is overwritten is what the question named. */
-async function pushPrep(r: VcRepo, force: boolean): Promise<[string, () => Promise<string>] | null> {
+async function pushPrep(r: VcRepo, check: () => void, fresh: boolean, force: boolean): Promise<RemoteRun> {
   const branch = await branchFor(r, 'push it'), up = await upstreamOf(r, branch);
-  if (up && up.remote === '.') signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(up)}: nothing to push to a remote`);
-  if (!up) {
-    if (force) signal('user-error', `${shown(branch)} has no upstream: p u pushes it and sets one`);
-    const remote = await askRemote(r, `Set upstream of ${shown(branch)} and push to remote`), to = `${shown(remote)}/${shown(branch)}`;
-    return [`Pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, remote, 'refs/heads/' + branch, ['--set-upstream'], to)];
+  check();
+  if (up?.remote === '.') signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(up)}: nothing to push to a remote`);
+  if (!up && force) return signal('user-error', `${shown(branch)} has no upstream: p u pushes it and sets one`);
+  const remote = up?.remote ?? await askRemote(r, `Set upstream of ${shown(branch)} and push to remote`);
+  check();
+  const local = `refs/heads/${branch}`, ref = up?.ref ?? local, to = up ? upstreamName(up) : `${shown(remote)}/${shown(branch)}`;
+  const [lease, source, destination] = await Promise.all([up ? resolve(r, up.tracking) : null, resolve(r, local), remoteUrls(r, remote, true)]);
+  check();
+  if (!destination) signal('user-error', `No push remote named ${shown(remote)}`);
+  if (force && !lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
+  if (!source) return signal('user-error', `${shown(branch)} has no commit to push`);
+  if (force || !fresh) {
+    let detail = '';
+    if (force) {
+      const x = await Vc.run(r, ['rev-list', '--count', `${source}..${lease}`, '--'], { ...READ, lossy: true });
+      if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
+      const n = +x.out.trim();
+      if (n) detail = `, discarding ${n} commit${n === 1 ? '' : 's'} of ${to} not in ${shown(branch)} (the last ${await described(r, lease!)})`;
+    } else detail = ` at ${source.slice(0, 7)}${up ? '' : ', setting its upstream'}`;
+    check();
+    if (!await Ed.yesOrNo(`${force ? 'Force push' : 'Push'} ${shown(branch)} to ${to}${detail}?`, check, true)) { Ed.message('Nothing pushed'); return null; }
+    check();
   }
-  const to = upstreamName(up);
-  if (!force) return [`Pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, up.remote, up.ref, [], to)];
-  const [lease, source, destination] = await Promise.all([resolve(r, up.tracking), resolve(r, `refs/heads/${branch}`), pushDestination(r, up.remote)]);
-  if (!lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
-  if (!source) signal('user-error', `${shown(branch)} has no commit to push`);
-  const x = await Vc.run(r, ['rev-list', '--count', `${source}..${lease}`, '--'], { ...READ, lossy: true });
-  if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
-  const n = +x.out.trim();
-  const lost = n ? `, discarding ${n} commit${n === 1 ? '' : 's'} of ${to} not in ${shown(branch)} (the last ${await described(r, lease!)})` : '';
-  if (!await Ed.yesOrNo(`Force push ${shown(branch)} to ${to}${lost}?`)) { Ed.message('Nothing pushed'); return null; }
   const beforeWrite = async () => {
-    if (await pushDestination(r, up.remote) !== destination) signal('user-error', `The push destination for ${to} changed while asking; nothing pushed`);
+    check();
+    const [urls, tracking, now, head, branchNow] = await Promise.all([remoteUrls(r, remote, true), up && resolve(r, up.tracking),
+      upstreamOf(r, branch), force ? null : resolve(r, 'HEAD'), force ? null : currentBranch(r)]);
+    check();
+    if (urls !== destination) signal('user-error', `The push destination for ${to} changed while asking; nothing pushed`);
+    // Force-push uses the approved source OID even if the local branch has since moved.
+    if (tracking !== lease || JSON.stringify(now) !== JSON.stringify(up) || !force && (head !== source || branchNow !== branch))
+      signal('user-error', `The refs for the push to ${to} changed while asking; nothing pushed`);
+    check();
   };
-  return [`Force-pushing ${shown(branch)} to ${to}`, () => pushRun(r, branch, up.remote, up.ref,
-    ['--no-follow-tags', '--no-mirror', `--force-with-lease=${up.ref}:${lease}`], to, { source: source!, beforeWrite })];
+  const extra = force ? ['--no-follow-tags', '--no-mirror', `--force-with-lease=${ref}:${lease}`] : up ? [] : ['--set-upstream'];
+  return [`${force ? 'Force-pushing' : 'Pushing'} ${shown(branch)} to ${to}`, () => pushRun(r, branch, remote, ref, extra, to,
+    { source: force ? source : local, beforeWrite })];
 }
 async function pushRun(r: VcRepo, branch: string, remote: string, ref: string, extra: string[], to: string,
                        { source = `refs/heads/${branch}`, beforeWrite }: Pick<VcRunOptions, 'beforeWrite'> & { source?: string } = {}): Promise<string> {
@@ -3407,11 +3566,12 @@ async function pushRun(r: VcRepo, branch: string, remote: string, ref: string, e
   return `${flag === '+' ? 'Force-pushed' : 'Pushed'} ${shown(branch)} to ${to} (${shown(summary)})${upstream}`;
 }
 
-CMD('git-fetch', '', '', 'Fetch from the current branch\'s upstream\'s remote, or one asked for (f u), in the background: its progress in *vc-process*.', () => remoteOp(r => fetchPrep(r, false)));
-CMD('git-fetch-all', '', '', 'Fetch from every remote (f a), in the background.', () => remoteOp(r => fetchPrep(r, true)));
-CMD('git-pull', '', '', 'Pull the current branch\'s upstream into it (F u), merging or rebasing as your git configuration says; a branch with no upstream is given one first. In the background: its progress in *vc-process*.', () => remoteOp(r => pullPrep(r)));
-CMD('git-push', '', '', 'Push the current branch to its upstream (p u), or to a remote asked for, which becomes its upstream. In the background: its progress in *vc-process*.', () => remoteOp(r => pushPrep(r, false)));
-CMD('git-push-force', '', '', 'Force push the current branch to its upstream (p f), after asking, with the commits it would discard named: --force-with-lease, so a push someone made since is not overwritten.', () => remoteOp(r => pushPrep(r, true)));
+CMD('git-fetch', '', '', 'Fetch from the current branch\'s upstream\'s remote, or one asked for (f u), in the background: its progress in *vc-process*.', () => remoteOp((r, check, fresh) => fetchPrep(r, check, fresh, false)));
+CMD('git-fetch-all', '', '', 'Fetch from every remote (f a), in the background.', () => remoteOp((r, check, fresh) => fetchPrep(r, check, fresh, true)));
+CMD('git-pull', '', '', 'Pull the current branch\'s upstream into it (F u), merging or rebasing as your git configuration says; a branch with no upstream is given one first. In the background: its progress in *vc-process*.', () => remoteOp(pullPrep));
+CMD('git-push', '', '', 'Push the current branch to its upstream (p u), or to a remote asked for, which becomes its upstream. In the background: its progress in *vc-process*.', () => remoteOp((r, check, fresh) => pushPrep(r, check, fresh, false)));
+CMD('git-push-force', '', '', 'Force push the current branch to its upstream (p f), after asking, with the commits it would discard named: --force-with-lease, so a push someone made since is not overwritten.', () => remoteOp((r, check) => pushPrep(r, check, false, true)));
+for (const n of ['git-fetch', 'git-fetch-all', 'git-pull', 'git-push']) L.put(intern(n), 'cooperative-command', true);
 
 /* ---------- merge, cherry-pick, revert and rebase ---------- */
 /* Each runs as a commit does (runLong: no bound on its output, which would kill git partway through a rebase),
@@ -3554,15 +3714,20 @@ async function rebasePrep(r: VcRepo, place: HistoryPlace, upstream: boolean): Pr
    buffers and asks when a staged file still holds a conflict marker; a skip and an abort ask first, naming what
    they discard. */
 async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' | 'abort'): Promise<[string, () => Promise<string>] | null> {
-  const S = SEQ[kind], s = await readSeq(r);
+  const check = Vc.origin(r), S = SEQ[kind], [s, head, ref] = await Promise.all([readSeq(r), resolve(r, 'HEAD'), symbolicHead(r)]);
+  check();
   if (!s || s.op !== kind) signal('user-error', `No ${S.name} in progress${!s ? '' : s.op === 'am' ? `: git am is (${AM})` : `: a ${SEQ[s.op].name} is (${SEQ[s.op].keys})`}`);
   const at = s!.current ? commitText(s!.current) : null;
+  let staged: string | undefined;
   if (step === 'continue') {
     const files = await conflicted(r), them = files.length === 1 ? 'it' : 'them';
     if (files.length) signal('user-error', `${listed(files)} ${files.length === 1 ? 'is' : 'are'} still in conflict: resolve ${them} and stage ${them} (s) first`);
     await Vc.offerSave(r, `going on with the ${S.name}`);
-    const marked = await markers(r);
-    if (marked.length && !await Ed.yesOrNo(`${listed(marked)} still hold${marked.length === 1 ? 's' : ''} a conflict marker: go on with the ${S.name}, committing ${marked.length === 1 ? 'it' : 'them'} as staged?`)) {
+    check();
+    const [marked, status] = await Promise.all([markers(r), readStatus(r)]);
+    check();
+    staged = JSON.stringify(status.staged.map(f => f.record));
+    if (marked.length && !await Ed.yesOrNo(`${listed(marked)} still hold${marked.length === 1 ? 's' : ''} a conflict marker: go on with the ${S.name}, committing ${marked.length === 1 ? 'it' : 'them'} as staged?`, check, true)) {
       Ed.message(`Nothing done: the ${S.name} is where it was`);
       return null;
     }
@@ -3572,21 +3737,32 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
     else if (kind === 'merge') q = `Abort the merge${at ? ' of ' + at : ''}, putting the index and the work tree back as HEAD has them (your resolutions discarded)?`;
     else if (kind === 'rebase') q = `Abort the rebase, putting ${s!.branch !== null ? shown(s!.branch) : 'HEAD'} back at ${s!.orig ? await described(r, s!.orig) : 'where it was'} (the commits rebased so far and your resolutions discarded)?`;
     else q = `Abort the ${S.name}, putting HEAD back where it was before it (the commits it made and your resolutions discarded)?`;
-    if (!await Ed.yesOrNo(q)) { Ed.message(`Nothing done: the ${S.name} is where it was`); return null; }
+    check();
+    if (!await Ed.yesOrNo(q, check, true)) { Ed.message(`Nothing done: the ${S.name} is where it was`); return null; }
   }
+  check();
   if (kind === 'rebase' && step !== 'abort') {
     if (!s!.rebase?.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
     if (s!.rebase?.exec) await requireExecTrust(r);
   }
-  const beforeWrite = kind === 'rebase' ? async () => {
-    const now = (await readSeq(r, true))?.rebase;
+  const beforeWrite = async () => {
+    check();
+    const [now, oid, branch, status] = await Promise.all([
+      readSeq(r, kind === 'rebase'), resolve(r, 'HEAD'), symbolicHead(r), step === 'continue' ? readStatus(r) : null,
+    ]);
+    check();
     const expected = s!.rebase?.token;
-    if (!now || !expected || !now.token.every((part, i) => part === expected[i])) signal('user-error', 'The rebase changed while asking; no rebase step run');
-    if (step === 'abort') return;
-    if (!now!.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
-    if (now!.exec && !Ed.proc.projectTrusted(r.root))
-      signal('user-error', 'Executable rebase todo steps require a trusted project; the todo was not run');
-  } : undefined;
+    if (oid !== head || branch !== ref || (kind === 'rebase'
+      ? !now?.rebase || !expected || !now.rebase.token.every((part, i) => part === expected[i])
+      : JSON.stringify(now) !== JSON.stringify(s)) ||
+        status && (status.unmerged.length || staged !== undefined && JSON.stringify(status.staged.map(f => f.record)) !== staged))
+      signal('user-error', `The ${S.name} changed while asking; no ${S.name} step run`);
+    if (kind === 'rebase' && step !== 'abort') {
+      if (!now!.rebase?.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
+      if (now!.rebase?.exec && !Ed.proc.projectTrusted(r.root))
+        signal('user-error', 'Executable rebase todo steps require a trusted project; the todo was not run');
+    }
+  };
   const doing = step === 'continue' ? `Going on with the ${S.name}` : step === 'skip' ? `Skipping ${at ?? 'a commit'} in the ${S.name}` : `Aborting the ${S.name}`;
   return [doing, async () => {
     /* a rebase going on or skipping may come to a reword or a squash, whose message is written in the frame */
@@ -3637,12 +3813,15 @@ function rebaseEditor(r: VcRepo, interactive = false): RebaseEditor {
     const base = `*git-rebase-message: ${repoName(r)}*`, b = Ed.getBuffer(base) ? L.call('generate-new-buffer-name', [base]) as string : base;
     const disk = files.readDisk?.(f);
     if (disk?.binary) return signal('file-error', `Not a text message: ${shown(f)}`);
-    const pending = Vc.message({ name: b, text: (files.readDisk ? disk?.text : files.read(f)) ?? '', comment: '#', raw: true });
+    const check = Vc.repoBinding(r);
+    const pending = Vc.message({ name: b, text: (files.readDisk ? disk?.text : files.read(f)) ?? '', comment: '#', raw: true,
+      beforeFinish: async () => { check(); } });
     const mb = Ed.getBuffer(b);
     if (mb) ed.open.add(mb);
     const m = await pending;
     if (mb) ed.open.delete(mb);
     if (m === null) { ed.aborted = 'message'; return false; }
+    check();
     files.write(f, m, disk ?? undefined);
     return true;
   } };
@@ -3736,7 +3915,11 @@ CMD('git-rebase-todo-finish', '', '', 'Hand the todo back to git as it is (C-c C
   const b = cur(), pending = todoOfBuffer(b), text = b.text;
   if (new TextEncoder().encode(text).length > REBASE_TODO_MAX) signal('user-error', 'The rebase todo is too long for Git to be read back; nothing handed to Git');
   if (text.includes('\0')) signal('user-error', 'The rebase todo holds a NUL character; nothing handed to Git');
-  if (hasExec(text)) await requireExecTrust(pending.repo);
+  if (hasExec(text)) {
+    const check = Vc.origin(pending.repo);
+    await requireExecTrust(pending.repo);
+    check();
+  }
   if (b.gitTodo !== pending || b.text !== text) signal('user-error', 'The rebase todo changed while asking; nothing handed to Git');
   finishTodo(b, pending, text);
   return false;

@@ -15,7 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 const { Vc } = globalThis as unknown as { Vc: Edwin };
 ed.eval('(set! corfu-auto #f)');
@@ -84,6 +84,11 @@ const until = async (ok: () => boolean, what: string) => {
 const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt) === p, `the prompt ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
+const macroYes = async () => {
+  Ed.replayMacro(['y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+};
 /* The operation done: a message said since MARK that is not the one saying it started, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const done = async (mark: number) => {
@@ -144,6 +149,14 @@ const W = changeOf(ws, '@');
 test('f f fetches from jj\'s remote and says what moved, in the background; f a from every remote; the git jj starts gets the hardening in its environment', async () => {
   const pushed = otherCommit('b.txt', 'second');
   await openLog(ws);
+  for (const key of ['f', 'a']) {
+    const n = proc.calls.length;
+    Ed.replayMacro(['f', key, 'y'], 1);
+    await Ed.whenIdle();
+    assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+    assert.deepEqual(ops(n, 'git', 'fetch'), []);
+    assert.notEqual(commitOf(ws, 'main@origin'), pushed);
+  }
   const fetchOp = atHead(ws);
   let n = proc.calls.length, m = marked();
   await keys('f f');
@@ -170,6 +183,26 @@ test('f f fetches from jj\'s remote and says what moved, in the background; f a 
   await done(m);
   assert.deepEqual(ops(n, 'git'), [['git', 'fetch', '--all-remotes']]);
   assert.equal(lastMessage(), 'Fetched from every remote: nothing new');
+});
+
+test('non-device fetches ask about the remotes; a changed URL is refused', async () => {
+  await openLog(ws);
+  let n = proc.calls.length, m = marked();
+  Ed.unreadKeys(['f', 'f']);
+  await question("Fetch from jj's configured remotes (available: origin)?");
+  await keys('y');
+  await done(m);
+  assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch']]);
+  n = proc.calls.length; m = marked();
+  Ed.unreadKeys(['f', 'a']);
+  await question('Fetch from every remote (origin)?');
+  git(ws, 'remote', 'set-url', 'origin', other);
+  try {
+    await keys('y');
+    await done(m);
+    assert.match(lastMessage(), /The jj fetch remotes changed; nothing fetched/);
+    assert.deepEqual(ops(n, 'git', 'fetch'), []);
+  } finally { git(ws, 'remote', 'set-url', 'origin', remote); }
 });
 
 test('b c creates a bookmark on the change at point, its name quoted (one starting with - too); p p pushes it, a new bookmark there, tracked', async () => {
@@ -199,11 +232,23 @@ test('b c creates a bookmark on the change at point, its name quoted (one starti
   await asked('Forget bookmark (-lead): ');
   await answer('');
   await question('Forget bookmark -lead (jj stops knowing it here; its remotes keep it)?');
+  await macroYes();
+  assert.deepEqual(ops(n, 'bookmark', 'forget'), []);
+  assert.ok(bookmarks(ws).some(b => b.startsWith('"-lead"')));
+  await keys('b f');
+  await answer('');
+  await question('Forget bookmark -lead (jj stops knowing it here; its remotes keep it)?');
   await keys('y');
   assert.deepEqual(ops(n, 'bookmark', 'forget'), [['bookmark', 'forget', '--', 'exact:"-lead"']]);
   assert.ok(!bookmarks(ws).some(b => b.startsWith('"-lead"')));
 
   onChange(W);
+  n = proc.calls.length;
+  Ed.replayMacro(['p', 'p', 'y'], 1);
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--bookmark=exact:"feat"', '--dry-run']]);
+  assert.equal(remoteHas(remote, 'feat'), '');
   n = proc.calls.length;
   const m = marked(), at = commitOf(ws, `change_id(${W})`);
   const pushOp = atHead(ws);
@@ -273,6 +318,13 @@ test('b s moves a bookmark sideways only after asking; p p then asks before movi
   await keys('n');
   assert.equal(lastMessage(), 'Nothing moved');
   assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--', '"feat"']]);
+  onChange(S);
+  n = proc.calls.length;
+  await keys('b s');
+  await answer('feat');
+  await question(`Move bookmark feat backwards or sideways to ${shortOf(ws, `change_id(${S})`)} sibling?`);
+  await macroYes();
+  assert.deepEqual(ops(n, 'bookmark', 'set'), [['bookmark', 'set', '-r', issued, '--', '"feat"']]);
   assert.equal(commitOf(ws, 'feat'), commitOf(ws, `change_id(${W})`));
   onChange(S);
   n = proc.calls.length;
@@ -290,6 +342,12 @@ test('b s moves a bookmark sideways only after asking; p p then asks before movi
   await question(`Push to origin, bookmark: feat [move sideways from ${w.slice(0, 12)} to ${s.slice(0, 12)}]?`);
   await keys('n');
   assert.equal(lastMessage(), 'Nothing pushed');
+  assert.equal(ops(n, 'git', 'push').length, 1, 'the dry run alone');
+  onChange(S);
+  n = proc.calls.length;
+  await keys('p p');
+  await question(`Push to origin, bookmark: feat [move sideways from ${w.slice(0, 12)} to ${s.slice(0, 12)}]?`);
+  await macroYes();
   assert.equal(ops(n, 'git', 'push').length, 1, 'the dry run alone');
   assert.equal(remoteHas(remote, 'feat'), w);
   onChange(S);
@@ -367,9 +425,22 @@ test('b r renames, b d deletes after asking and p d pushes the deletion after na
   await keys('b d');
   await answer('');
   await question(`Delete bookmark ${name} (p d then deletes it on its remotes)?`);
+  await macroYes();
+  assert.deepEqual(ops(n, 'bookmark', 'delete'), []);
+  assert.equal(commitOf(ws, name), w);
+  onChange(W);
+  await keys('b d');
+  await answer('');
+  await question(`Delete bookmark ${name} (p d then deletes it on its remotes)?`);
   await keys('y');
   assert.deepEqual(ops(n, 'bookmark', 'delete'), [['bookmark', 'delete', '--', `exact:"${name}"`]]);
   assert.equal(remoteHas(remote, name), w, 'the remote keeps it until the push');
+  n = proc.calls.length;
+  await keys('p d');
+  await question(`Push to origin, bookmark: ${name} [delete from ${w.slice(0, 12)}]?`);
+  await macroYes();
+  assert.deepEqual(ops(n, 'git', 'push'), [['git', 'push', '--deleted', '--dry-run']]);
+  assert.equal(remoteHas(remote, name), w);
   n = proc.calls.length;
   let m = marked();
   await keys('p d');

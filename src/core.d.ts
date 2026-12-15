@@ -1267,6 +1267,7 @@ interface EdQueuedKey {
   pasteText?: string;
   confirmation?: object;
   keyboard?: boolean; // A raw host key, not even trusted composed text or a prompt button.
+  typeahead?: boolean; // A device key queued while another command was running.
   commandOrigin?: object; // Host authority captured at ingress, never reconstructed from a replay.
   commandPoint?: number; // At dequeue: earlier queued motion applies, this key's hooks cannot redirect its row.
   clipboard?: EdQueuedClipboardCommand;
@@ -3179,7 +3180,7 @@ interface VcMessageOptions {
      character (a git rebase); whether it is empty is still judged without COMMENT lines */
   raw?: boolean;
   /* Run inside the finish command before handing off the text; a rejection leaves the buffer open. */
-  beforeFinish?: () => Promise<void>;
+  beforeFinish?: (check: () => void) => Promise<void>;
 }
 interface VcPending {
   comment: string;
@@ -3221,6 +3222,8 @@ interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
   abortMessage(buffer: EdBuffer): void;
   cleanMessage(text: string, comment: string): string;
+  origin(repo?: VcRepo): () => void;
+  repoBinding(repo: VcRepo): () => void;
   pathLabel(path: string): string;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */

@@ -15,7 +15,7 @@ import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -319,6 +319,108 @@ test('F u on diverged branches: git\'s refusal said when nothing says how to rec
   git(work, 'config', '--unset', 'pull.rebase');
 });
 
+test('fresh input: macros and Scheme cannot fetch, pull, push or force-push by supplying y', async () => {
+  const endpoint = mkdir('fresh-remote.git'), dir = mkdir('fresh-remote-work');
+  git(endpoint, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'init', '-q', '-b', 'main');
+  commit(dir, 'a.txt', 'base\n', 'base');
+  const base = rev(dir, 'HEAD');
+  commit(dir, 'a.txt', 'ahead\n', 'ahead');
+  git(dir, 'remote', 'add', 'origin', endpoint); git(dir, 'push', '-q', 'origin', 'main');
+  const ahead = rev(endpoint, 'main');
+  git(dir, 'reset', '-q', '--hard', base);
+  git(dir, 'update-ref', '-d', 'refs/remotes/origin/main');
+  await status(dir);
+
+  const noUpstream = (n: number) => {
+    for (const name of ['remote', 'merge']) assert.equal(git(dir, 'config', `branch.main.${name}`), '');
+    assert.ok(proc.calls.slice(n).every(({ argv }) => !argv.some(arg => arg.startsWith('--set-upstream'))));
+  };
+  const forged = async (command: string, chord: string, select = true) => {
+    const sub = command.split('-')[0];
+    const sequence = `${chord}${select ? ' RET' : ''} y`;
+    const refuse = async (start: () => void, source: string) => {
+      const m = marked(), n = proc.calls.length;
+      start(); await done(m);
+      assert.match(lastMessage(), /Confirmation requires fresh input in this frame/, source);
+      assert.ok(!ran(n, sub), `${source}: no ${sub} ran`);
+      if (select) noUpstream(n);
+    };
+    await refuse(() => Ed.replayMacro(Ed.kbd(sequence).split(' '), 1), `macro ${sequence}`);
+    await refuse(() => ed.eval(`(unread-editor-key! "y" #t)
+      ${select ? '(unread-editor-key! "RET" #t)' : ''}
+      (unread-editor-key! "<cmd:git-${command}>" #t)`), `Scheme ${command}`);
+  };
+  const open = async (sub: string, selection: string, confirm: RegExp) => {
+    Ed.feedKey(`<cmd:git-${sub}>`); // Not a device start.
+    await asked(selection);
+    await ed.keys('RET');
+    assert.match(E.prompt ?? '', confirm);
+  };
+  await forged('fetch', 'f u');
+  await forged('fetch-all', 'f a', false);
+  assert.equal(rev(dir, 'origin/main'), '', 'nothing fetched');
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  ed.L.CMD('hold-for-fetch-typeahead', '', '', 'Hold the command loop while device keys queue.', async () => {
+    entered.resolve(); await finish.promise;
+  });
+  Ed.feedKey('<cmd:hold-for-fetch-typeahead>');
+  await entered.promise;
+  for (const k of ['f', 'a', 'y']) Ed.feedKey(k, true, undefined, true);
+  finish.resolve();
+  await Ed.whenIdle();
+  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+  assert.equal(rev(dir, 'origin/main'), '', 'a queued starting chord did not authorize fetch');
+  await open('fetch', 'Fetch from remote (origin): ', /^Fetch from origin.* \(y or n\) $/);
+  let m = marked();
+  await keys('y'); await done(m);
+  assert.equal(rev(dir, 'origin/main'), ahead);
+
+  await forged('pull', 'F u');
+  assert.equal(rev(dir, 'HEAD'), base, 'nothing pulled');
+  let n = proc.calls.length;
+  const openPull = () => open('pull', 'Set upstream of main and pull from (origin/main): ', /^Pull origin\/main into main.* \(y or n\) $/);
+  await openPull(); noUpstream(n);
+  await keys('n');
+  assert.equal(lastMessage(), 'Nothing pulled');
+  assert.ok(!ran(n, 'pull'));
+  noUpstream(n);
+  await openPull();
+  git(dir, 'update-ref', 'refs/remotes/origin/main', base);
+  m = marked();
+  await keys('y'); await done(m);
+  assert.match(lastMessage(), /HEAD, the upstream or the pull settings changed while asking/);
+  noUpstream(n);
+  assert.ok(!ran(n, 'pull'));
+  git(dir, 'update-ref', 'refs/remotes/origin/main', ahead);
+  await openPull(); noUpstream(n);
+  m = marked(); await keys('y'); await done(m);
+  assert.equal(rev(dir, 'HEAD'), ahead);
+  assert.equal(git(dir, 'config', 'branch.main.merge').trim(), 'refs/heads/main');
+
+  git(dir, 'branch', '--unset-upstream');
+  commit(dir, 'a.txt', 'pushed\n', 'pushed');
+  const pushed = rev(dir, 'HEAD');
+  await keys('g r');
+  await forged('push', 'p u');
+  assert.equal(rev(endpoint, 'main'), ahead, 'nothing pushed');
+  n = proc.calls.length;
+  await open('push', 'Set upstream of main and push to remote (origin): ', /^Push main to origin\/main.* \(y or n\) $/);
+  noUpstream(n);
+  assert.equal(rev(endpoint, 'main'), ahead);
+  m = marked(); await keys('y'); await done(m);
+  assert.equal(rev(endpoint, 'main'), pushed);
+  assert.equal(git(dir, 'config', 'branch.main.merge').trim(), 'refs/heads/main');
+
+  for (const [command, chord] of [['fetch', 'f u'], ['pull', 'F u'], ['push', 'p u']])
+    await forged(command, chord, false); // The configured-upstream paths have no selector.
+
+  git(dir, 'reset', '-q', '--hard', base);
+  await keys('g r');
+  await forged('push-force', 'p f', false);
+  assert.equal(rev(endpoint, 'main'), pushed, 'the remote commits remained');
+});
+
 /* ---------- the repository's own transport programs ---------- */
 const marks = mkdir('marks'), bin = mkdir('bin');
 /* A script that notes it ran (with its arguments) in marks/NAME, and fails. */
@@ -507,10 +609,12 @@ test('refused: a detached HEAD, p f with no upstream, a local upstream, a second
   }
   assert.ok(!ran(q, 'fetch'), 'no fetch ran');
   git(work, 'switch', '-q', 'main');
-  /* one at a time in a repository: from the start, while the first still reads its upstream, and while it runs */
-  const m = marked(), first = L('git-fetch');
+  /* The repository stays busy both while the fetch asks and while it runs. */
+  const m = marked();
+  Ed.feedKey('<cmd:git-fetch>');
+  await until(() => /^Fetch from origin.* \(y or n\) $/.test(E.prompt ?? ''), 'fresh fetch question');
   assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), /^A remote command still runs in .*: see \*vc-process\*$/);
-  await first;
+  await ed.keys('y');
   assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), /^Fetching origin still runs in .*: see \*vc-process\*$/);
   await done(m);
   assert.match(lastMessage(), /^Fetched origin: /);

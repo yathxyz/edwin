@@ -296,6 +296,23 @@ async function rememberTrust(root: string, yes: boolean, onlyNew = false) {
   if (trustDecision(root) !== value) signal('process-error', 'Could not save project trust in the editor state directory');
   return value === 'yes';
 }
+async function askProjectTrust(dir: string, root: string, current?: () => string) {
+  const e = Ed.E, owner = e.frame ?? e.implicit, w = owner.sel, b = w?.buffer, generation = Ed.inputGeneration();
+  const files = Ed.host.files!, identify = () => [root, root + '/.git', root + '/.jj']
+    .map(p => files.tree?.entry(p)?.revision);
+  const id = identify();
+  const check = () => {
+    if ((e.frame ?? e.implicit) !== owner || owner.sel !== w || w?.buffer !== b || Ed.inputGeneration() !== generation ||
+        b && !Ed.bufferLive(b) || trustRoot(dir) !== root || current && current() !== root ||
+        !identify().every((part, i) => part === id[i]))
+      signal('user-error', 'Project changed while asking for trust; trust not granted');
+  };
+  check();
+  const yes = await Ed.yesOrNo(`Trust this project to run its own tools? (${root})`, check, true);
+  check();
+  if (!yes) Ed.message(`Trust declined for ${root}`);
+  return yes;
+}
 async function requestProjectTrust(dir: string, command?: number): Promise<boolean> {
   allowed();
   const root = trustRoot(dir);
@@ -314,8 +331,7 @@ async function requestProjectTrust(dir: string, command?: number): Promise<boole
         const known = trustDecision(root);
         if (known === 'yes' || known === 'no') { resolve(known === 'yes'); return; }
         if (trustRoot(dir) !== root) signal('process-error', 'Project changed before asking for trust');
-        const yes = await Ed.yesOrNo(`Trust this project to run its own tools? (${root})`);
-        if (trustRoot(dir) !== root) signal('process-error', 'Project changed while asking for trust');
+        const yes = await askProjectTrust(dir, root);
         resolve(await rememberTrust(root, yes, true));
       } catch (e) { reject(e); }
       finally { pendingTrust.delete(root); }
@@ -337,7 +353,7 @@ function currentTrustRoot() {
 }
 L.CMD('project-trust', '', '', 'Allow project-controlled tools for the current local project.', async () => {
   const root = currentTrustRoot();
-  if (await Ed.yesOrNo(`Trust this project to run its own tools? (${root})`)) {
+  if (await askProjectTrust(root, root, currentTrustRoot)) {
     await rememberTrust(root, true);
     Ed.message(`Trusted ${root}`);
   }

@@ -758,7 +758,9 @@ in
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
           ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-name-pattern='sequencer metadata is read off' ${edwin}/edwin/test/vc-sequencer.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off|save first:|separate consent' \
+          ${edwin}/edwin/test/vc-{commit,history,remote,rebase,sequencer}.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';
 

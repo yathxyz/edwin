@@ -479,6 +479,30 @@ test('a rebase skip or abort refuses to act if the stopped step or the operation
   reset();
 });
 
+test('fresh input: macro answers cannot skip, abort or continue with staged conflict markers', async t => {
+  reset();
+  t.after(reset);
+  git(work, 'cherry-pick', 'main..other');
+  const picked = rev(work, 'CHERRY_PICK_HEAD');
+  assert.equal(picked, rev(work, 'other~1'));
+  await status();
+  const refuse = async (sequence: string, flag: string) => {
+    const m = marked(), n = proc.calls.length;
+    Ed.replayMacro(Ed.kbd(sequence).split(' '), 1);
+    await done(m);
+    assert.match(lastMessage(), /Confirmation requires fresh input in this frame/, sequence);
+    assert.ok(proc.calls.slice(n).every(({ argv }) => !argv.includes(flag)), sequence);
+    assert.equal(rev(work, 'HEAD'), SECOND);
+    assert.equal(rev(work, 'CHERRY_PICK_HEAD'), picked);
+  };
+  await refuse('A s y', '--skip');
+  await refuse('A a y', '--abort');
+  const staged = marker('a2\n', 'other\n', 'other');
+  await resolve('a.txt', staged);
+  await refuse('A A y', '--continue');
+  assert.equal(git(work, 'show', ':a.txt'), staged);
+});
+
 test('a linked worktree: its own merge shown and aborted, the main work tree\'s status untouched', async () => {
   reset();
   const wt = path.join(root, 'wt');

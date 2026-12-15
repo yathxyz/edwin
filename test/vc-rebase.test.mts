@@ -571,3 +571,38 @@ test('continue refuses a shell step in an untrusted existing rebase before launc
     reset();
   }
 });
+
+test('fresh input: a macro cannot grant exec trust or hand a rebase todo to Git', async () => {
+  reset();
+  const store = Ed.host.storage, key = 'project-trust:' + work;
+  await rebaseFrom('c3');
+  const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), original = fs.readFileSync(todo, 'utf8');
+  const ran = path.join(root, 'exec-trust-ran');
+  store.remove(key);
+  try {
+    E.current.text = `${stepOf('c3')}\nexec echo approved > '${ran}'\n`;
+    Ed.replayMacro(['Z', 'Z', 'y'], 1);
+    await Ed.whenIdle();
+    assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
+    assert.equal(Ed.proc.projectTrusted(work), false);
+    assert.equal(fs.readFileSync(todo, 'utf8'), original);
+    assert.equal(fs.existsSync(ran), false);
+    assert.equal(E.current.mode, 'git-rebase-todo-mode');
+
+    await keys('Z Z');
+    await question(`Trust this project to run its own tools? (${work})`);
+    await keys('y');
+    await until(() => /^(Nothing rebased|Rebased main interactively):/.test(lastMessage()) && !proc.running().length, 'the approved rebase');
+    assert.equal(Ed.proc.projectTrusted(work), true);
+    assert.equal(fs.readFileSync(ran, 'utf8'), 'approved\n');
+    noRebase(work);
+  } finally {
+    store.set(key, 'yes');
+    if (E.current.mode === 'git-rebase-todo-mode') {
+      const m = marked();
+      await keys('C-c C-k');
+      await done(m);
+    }
+    reset();
+  }
+});

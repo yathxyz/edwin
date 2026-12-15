@@ -99,13 +99,20 @@ function message(opts: VcMessageOptions): Promise<string | null> {
 }
 
 CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', async () => {
-  const b = cur(), p = pendingOf(b), text = b.text, msg = cleanMessage(text, p.comment);
+  const key = Ed.takeFreshKey(), b = cur(), p = pendingOf(b), text = b.text, ver = b.ver, msg = cleanMessage(text, p.comment);
   if (!msg) signal('user-error', 'The message is empty: write one, or abort with C-c C-k');
-  if (p.beforeFinish) {
-    await p.beforeFinish();
-    if (cur() !== b || b.vcMessage !== p || b.text !== text)
+  const atOrigin = origin(), check = () => {
+    atOrigin();
+    if (b.vcMessage !== p || b.ver !== ver)
       signal('user-error', 'The commit message changed while asking; nothing committed');
+  };
+  if ((!key || key.buffer !== b || key.ver !== ver) &&
+      !await Ed.yesOrNo(`Finish message ${JSON.stringify(msg.split('\n', 1)[0].slice(0, 120))}?`, check, true)) {
+    Ed.message('Message kept open');
+    return false;
   }
+  check();
+  if (p.beforeFinish) { await p.beforeFinish(check); check(); }
   const owner = messageOwners.get(b)!;
   messageOwners.delete(b);
   settle(b, p.raw ? text : msg);
@@ -128,6 +135,7 @@ L.D('vc--message-killed', '', 'kill-buffer-hook: a commit message buffer killed 
 });
 L.addHook('kill-buffer-hook', intern('vc--message-killed'));
 for (const n of ['vc-message-finish', 'vc-message-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
+L.put(intern('vc-message-finish'), 'cooperative-command', true);
 
 /* ---------- faces ---------- */
 const FACES = ['', 'vc-message-summary', 'vc-message-warning', 'cm'];
@@ -195,7 +203,9 @@ function gitWrite(args: string[]): boolean {
   if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
   if (sub === 'symbolic-ref' && a === '--quiet' &&
       (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD')) return false;
-  if (sub === 'remote' && args.length === 6 && a === 'get-url' && b === '--push' && c === '--all' && d === '--end-of-options') return false;
+  if (sub === 'remote' && a === 'get-url' &&
+      (args.length === 5 && b === '--all' && c === '--end-of-options' ||
+       args.length === 6 && b === '--push' && c === '--all' && d === '--end-of-options')) return false;
   return GIT_WRITE.has(sub);
 }
 /* Transport commands retain only the user's trusted helpers and cannot use the ext:: transport. */
@@ -289,6 +299,35 @@ function repo(dir: string, only?: 'git'): VcRepo | null {
     if (g && g.kind !== 'other') return { vcs: 'git', root: d };
     if (d === '/') return null;
   }
+}
+
+function repoBinding(r: VcRepo) {
+  const marker = inDir(r.root, '.' + r.vcs);
+  const identity = (p: string) => {
+    const e = entryOf(p);
+    // Directory timestamps change with normal Git writes such as upstream setup.
+    // Listed revisions begin with device and inode. Keep the full revision for a .git pointer file.
+    return e && JSON.stringify([e.kind, e.kind === 'dir' ? e.revision?.split(':', 2) : e.revision,
+      e.dir ? e.referent?.split(':', 2) : e.referent, e.target]);
+  };
+  const root = identity(r.root), id = identity(marker);
+  return () => {
+    Vc.worktreeScopeOf?.(r)?.check();
+    if (identity(r.root) !== root || identity(marker) !== id) signal('user-error', 'The repository changed; nothing done');
+  };
+}
+/* Confirmation stays with the issuing window and repository, including legacy callers without a worktree view. */
+function origin(r?: VcRepo) {
+  const f = E.frame ?? E.implicit, w = f.sel, b = E.current, tab = f.tab, binding = w?.displayBinding;
+  const generation = Ed.inputGeneration(), file = b.file, mode = b.mode, dir = b.directory?.dir, view = b.gitView;
+  const checkRepo = r && repoBinding(r);
+  return () => {
+    if ((E.frame ?? E.implicit) !== f || f.tab !== tab || f.sel !== w || w?.buffer !== b || w.displayBinding !== binding ||
+        Ed.inputGeneration() !== generation || !Ed.bufferLive(b) || b.file !== file || b.mode !== mode ||
+        b.directory?.dir !== dir || b.gitView !== view)
+      signal('user-error', 'The command origin changed; nothing done');
+    checkRepo?.();
+  };
 }
 
 /* ---------- *vc-process* ---------- */
@@ -493,7 +532,7 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
 // Only declarative settings used to interpret tracked data and display upstream/remote names
 // cross into the private config. Never forward includes, command names, helper-specific
 // subsections or extension switches that could cause another config file to be opened.
-const DATA_KEYS = '^(core\\.(filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)|log\\.diffmerges|branch\\..+\\.(remote|merge|pushremote)|remote\\..+\\.(url|pushurl|fetch)|url\\..+\\.(insteadof|pushinsteadof))$';
+const DATA_KEYS = '^(core\\.(filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)|log\\.diffmerges|branch\\..+\\.(remote|merge|pushremote|rebase)|pull\\.(rebase|ff)|remote\\..+\\.(url|pushurl|fetch)|url\\..+\\.(insteadof|pushinsteadof))$';
 const DATA_KEY = new RegExp(DATA_KEYS);
 // Keep real local scope: e.g. remote get-url does not recognize command-scope URLs as
 // configured remotes. Only DATA_KEY-matched keys enter this encoder. Section and variable
@@ -1073,14 +1112,23 @@ async function offerSave(r: VcRepo, doing: string) {
   const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file));
   if (!bs.length) return;
   const what = bs.length === 1 ? pathLabel(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${pathLabel(r.root)}`;
-  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`)) return;
-  for (const b of bs) {
-    if (!E.buffers.includes(b)) continue;
-    const was = E.current; E.current = b;
+  const atOrigin = origin(r), targets = bs.map(b => ({ b, file: b.file, ver: b.ver, dirty: b.dirtyGeneration }));
+  const checkTarget = ({ b, file, ver, dirty }: typeof targets[number]) => {
+    if (!Ed.bufferLive(b) || b.file !== file || b.ver !== ver || b.dirtyGeneration !== dirty)
+      signal('user-error', 'The buffers to save changed; no further buffers saved');
+  };
+  const check = () => { atOrigin(); targets.forEach(checkTarget); };
+  if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`, check, true)) { Ed.message('Nothing saved'); return; }
+  check();
+  for (const target of targets) {
+    atOrigin();
+    checkTarget(target);
+    const was = E.current; E.current = target.b;
     let result: SchemeValue;
     try { result = L.call('save-buffer', []); } finally { E.current = was; }
     await result;
   }
+  atOrigin();
 }
 
 /* ---------- conflict markers: vc-conflict-mode ----------
@@ -1281,6 +1329,6 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
-globalThis.Vc = { message, abortMessage, cleanMessage, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
+globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
   runIndexProof, offerSave, conflicts, pathLabel };
 })();

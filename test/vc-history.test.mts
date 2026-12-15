@@ -317,6 +317,8 @@ test('O s, O m and O h reset to the commit at point or one typed; the hard reset
   await keys('O m');
   await asked('Mixed reset main to (HEAD): ');
   await keys('RET');
+  assert.match(E.prompt ?? '', /^Mixed reset main to .* \(y or n\) $/);
+  await keys('y');
   await done(m);
   assert.deepEqual(porcelain(work), [' M a.txt']);
   assert.equal(read(path.join(work, 'a.txt')), 'a3\n');
@@ -867,4 +869,75 @@ test('a branch command keeps its issued commit and repository across log publica
     await answer('issued-commit'); await done(m);
     assert.equal(rev(repo, 'issued-commit'), first);
   } finally { release(); proc.spawn = spawn; t.signal.removeEventListener('abort', release); }
+});
+
+test('fresh input: reset, forced branch deletion, tag deletion and stash drop refuse a macro answer', async () => {
+  const dir = mkdir('fresh-history'), file = path.join(dir, 'a.txt');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'base\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base');
+  git(dir, 'switch', '-qc', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'unmerged');
+  git(dir, 'switch', '-q', 'main');
+  git(dir, 'tag', 'v');
+  write(file, 'stashed\n'); git(dir, 'stash', 'push', '-qm', 'kept');
+  write(file, 'staged\n'); git(dir, 'add', 'a.txt'); write(file, 'worktree\n');
+  visit(file); await keys('SPC g g');
+
+  for (const [sequence, writeFlag] of [
+    ['O h RET y', '--hard'], ['O m RET y', '--mixed'],
+    ['b x f o r k RET y', '-D'], ['t x v RET y', '-d'], ['z k RET y', 'drop'],
+  ]) {
+    goTo('');
+    const m = marked(), n = proc.calls.length;
+    Ed.replayMacro(Ed.kbd(sequence).split(' '), 1);
+    await done(m);
+    assert.match(lastMessage(), /Confirmation requires fresh input in this frame/, sequence);
+    assert.ok(proc.calls.slice(n).every(({ argv }) => !argv.includes(writeFlag)), sequence);
+  }
+  assert.equal(git(dir, 'show', ':a.txt'), 'staged\n');
+  assert.equal(read(file), 'worktree\n');
+  assert.deepEqual(branches(dir), ['fork', 'main']);
+  assert.deepEqual(tags(dir), ['v']);
+  assert.deepEqual(stashes(dir), ['stash@{0} On main: kept']);
+});
+
+test('fresh input: hard reset and ref deletion refuse state changed while asking', async () => {
+  const dir = mkdir('stale-history'), file = path.join(dir, 'a.txt'), collision = path.join(dir, 'collision');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(file, 'base\n'); write(collision, 'tracked\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base');
+  const base = rev(dir, 'HEAD');
+  git(dir, 'tag', 'v', base);
+  git(dir, 'switch', '-qc', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'unmerged');
+  git(dir, 'switch', '-q', 'main'); git(dir, 'rm', '-q', 'collision'); git(dir, 'commit', '-qm', 'removed');
+  visit(file); await keys('SPC g g');
+  for (const change of [
+    () => git(dir, 'commit', '--allow-empty', '-qm', 'another client moved HEAD'),
+    () => write(collision, 'precious\n'),
+  ]) {
+    goTo('');
+    await keys('O h'); await asked('Hard reset main to (HEAD): '); await answer(base);
+    await question(`Hard reset main to ${short(dir, base)} base, discarding every uncommitted change to tracked files?`);
+    change();
+    const m = marked(), n = proc.calls.length, head = rev(dir, 'HEAD');
+    await keys('y'); await done(m);
+    assert.match(lastMessage(), /changed/i);
+    assert.ok(!writes(n).includes('reset'));
+    assert.equal(rev(dir, 'HEAD'), head);
+  }
+  assert.equal(read(collision), 'precious\n', 'the newly lost path was never approved');
+
+  for (const [key, prompt, name, ref, flag, confirm] of [
+    ['b x', 'Delete branch: ', 'fork', 'refs/heads/fork', '-D', 'Branch fork is not fully merged: delete it anyway?'],
+    ['t x', 'Delete tag: ', 'v', 'refs/tags/v', '-d', 'Delete tag v?'],
+  ]) {
+    goTo('');
+    await keys(key); await asked(prompt); await answer(name); await question(confirm);
+    const m = marked(), n = proc.calls.length, replacement = rev(dir, 'HEAD');
+    assert.notEqual(rev(dir, ref), replacement);
+    git(dir, 'update-ref', ref, replacement);
+    await keys('y'); await done(m);
+    assert.match(lastMessage(), /changed/i, ref);
+    assert.ok(proc.calls.slice(n).every(({ argv }) => !argv.includes(flag)), ref);
+    assert.equal(rev(dir, ref), replacement);
+  }
 });
