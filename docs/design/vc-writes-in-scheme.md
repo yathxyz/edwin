@@ -170,11 +170,16 @@ is the `vc-write-*` primitives. That caller cannot:
 - **Choose a repository, ref or remote the host did not list.** An operand
   is a handle issued by the host for that repository, or bounded text the
   host validates and resolves before the question.
-- **Run a destructive or outward operation the user did not confirm.** The
-  host draws the question, and only a fresh device key answers it.
+- **Run a destructive or outward operation the user did not confirm.** A
+  destructive operation, a force push or a rewrite of published history
+  always gets a host-drawn question that only a fresh device key answers.
+  Any other outward operation either runs on the device key sequence that
+  started the command, or gets that same question.
 
-That is true even when the caller is a redefined command, a keyboard macro,
-a page script, or a command fed text from an agent's buffer.
+That is true even when the caller is a keyboard macro, a page script, or a
+command fed text from an agent's buffer. A command redefined or rebound by
+Scheme and started by a real key can fetch, pull or push forward unasked.
+The design accepts this; see "Outward operations and the starting key".
 
 ### What it does not guarantee
 
@@ -247,7 +252,11 @@ with `check-ref-format`; JJ wraps them with `quoted` (`src/vc-jj.ts:926`).
 | `jj-push` | `bookmarks` (on a change) \| `change` \| `deleted` | outward; destructive and outward when the dry run moves a bookmark sideways or backward, or deletes one |
 
 How an operation gets its class:
-- **Outward:** it contacts a remote.
+- **Outward:** it contacts a remote and rewrites nothing published: Git
+  fetch, pull and forward push, JJ fetch and forward push.
+- **Destructive and outward:** a force push, a JJ push that moves a
+  bookmark sideways or backward or deletes one, or any other rewrite of
+  published history.
 - **Destructive:** it does either of these:
   - loses working-tree, index or stash content, a tag, an unmerged branch,
     or remote commits;
@@ -264,6 +273,18 @@ How an operation gets its class:
 branch-delete plan probes `branch --merged`. A bookmark-set plan compares
 positions. A push plan runs the JJ dry run or reads the lease.
 
+### Outward operations and the starting key
+
+A fresh starting key proves the user pressed a real key, not which command
+it ran: Scheme can rebind `j` in a status buffer to a push. That gap is
+accepted on purpose, and it rests on one dependency. While `make-process`
+and `shell-command` stay open to Scheme, the same Scheme can run `git push`
+with no key at all, so a question on every fetch and push would cost a `y`
+without closing a real path. The agent send path accepted the same trade.
+If row 17 later gates the process calls, revisit this rule. Destructive
+operations, force pushes and rewrites of published history never use the
+starting key; they always ask a question needing fresh input.
+
 ## Authority rules
 
 | Rule | Today | Host enforcement |
@@ -271,7 +292,7 @@ positions. A push plan runs the JJ dry run or reads the lease.
 | No argv from Scheme | Native commands build argv. | The host maps OP to argv in one table; `checkStart` still applies. Operands are handles; text is validated, then resolved or quoted. |
 | Only listed repositories, refs, remotes | `readRefs`, `readRemotes`, `target` and `viewPin` in native code. | A target carries its repository's pin and the listing generation that issued it. `prepare` refuses a target from another view or repository. Remotes come only from `readRemotes` or JJ's configured list. |
 | Plain operations | Run at once. | Run at once. `prepare` still pins the repository, and for JJ the operation. |
-| Outward operations | No question unless forced or risky. | Always ask `yesOrNo(q, check, true)` naming the remote, the refs and the commit count. The key that started the command does not count. It proves that the user pressed a key, not which command that key ran: Scheme can rebind `j` in a status buffer to a push. This adds one y to every push and fetch. |
+| Outward operations | No question unless forced or risky. | The rule of the agent send path (row 21). If `Ed.takeFreshKey()` returns the key sequence that started the command, the operation runs unasked. That sequence must have come from the device in this frame and window, in this input generation. `prepare` captures the repository, remote and refs at that key, and `beforeWrite` rechecks them. Otherwise the host asks `yesOrNo(q, check, true)` naming the remote, the refs and the commit count. Otherwise covers a macro, queued keys, a Scheme call without a fresh key, and a page script. |
 | Destructive operations | A plain yesOrNo, sometimes without recheck. | Always ask `yesOrNo(q, check, true)`, naming what is lost: oids, file list, stash subject, operation. The starting key does not count. The plan records the lost set, and `beforeWrite` recomputes it and compares. |
 | Destructive and outward | Force push and risky JJ push ask plainly. | The destructive rule, with the question naming the remote and the lost remote commits. |
 | Question text is host-owned | Built natively. | `%vc-write-question` returns it; the answer is refused unless QUESTION is that exact string. Scheme can decline to ask but cannot word the question. |
@@ -377,16 +398,11 @@ They are shown in the question when the class asks one.
   rechecks.
 - **Questions and consent.** Question text, fresh consent and the answer
   objects.
-- **Reads that decide the class or the question.**
-  - `overwritten` (`src/vc-git.ts:3020`);
-  - `published`;
-  - `checkRewrite`, `checkStash` and `checkPreimages`;
-  - `pushPlan` (`src/vc-jj.ts:1086`) and `pushDestination`
-    (`src/vc-git.ts:3326`);
-  - `mutable` and `readInfo`;
-  - JJ's `filesOf` for split.
-- **The message buffer.** `Vc.message`, its kept-message map, and
-  `cleanMessage`.
+- **Reads that decide the class or the question.** `overwritten`
+  (`src/vc-git.ts:3020`), `published`, `checkRewrite`, `checkStash`,
+  `checkPreimages`, `pushPlan` (`src/vc-jj.ts:1086`), `pushDestination`
+  (`src/vc-git.ts:3326`), `mutable`, `readInfo`, and JJ's `filesOf`.
+- **The message buffer.** `Vc.message`, its kept map, `cleanMessage`.
 - **Running state.** Busy slots, jobs and cancel, and outcome parsing
   (push porcelain, sequencer state).
 
@@ -418,9 +434,7 @@ commands before anything moves.
    marker question at continue, force push, published rewrite, JJ abandon,
    rebase, undo, bookmark backwards, delete and forget, and risky JJ push.
 2. **Outward operations ask nothing.** Git fetch, pull and plain push, and
-   JJ fetch and forward push, run with no question at all. A redefined or
-   macro-driven command reaches the network without user input. Pull can
-   also merge or rebase according to the user's configuration.
+   JJ fetch and forward push, run unasked even from a macro or a timer.
 3. **Hard reset is not rechecked.** It computes `overwritten` and asks, but
    it has no `beforeWrite`: HEAD, the target and the overwritten list are
    not rechecked before `reset --hard`. Mixed reset drops staging without a
@@ -466,20 +480,19 @@ before merge.
 | 4. JJ messages | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
 | 6. JJ bookmarks | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
-| 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | Every fetch and push asks a fresh y naming the remote and bookmarks; a macro's `y` is `declined`. `j` redefined in the log to push still gets the question, and the key that started it does not answer it. A sideways move or deletion names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
+| 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
 | 8. Git branches, tags, checkout, stash | `git-checkout`, `git-branch-create`, `-new`, `-rename`, `-delete`, `git-tag-create`, `-delete`, `git-stash`, `-index`, `-apply`, `-pop`, `-drop` | A branch name rejected by `check-ref-format` or starting with `-` is `refused`. `-D` asks fresh with the unmerged count. The branch moved after the question gives `stale`. Tag delete uses `update-ref -d` with the old oid, so a moved tag is not deleted. A stash reordered after the plan gives `stale`. Pop with a conflict gives `stopped` and keeps the stash. | +90/-230 TS, +170 Scheme | no |
 | 9. Git reset and discard | `git-reset-soft`, `-mixed`, `-hard`, `git-status-discard` | Mixed and hard ask fresh. Hard lists overwritten untracked files. A file modified or created after the question gives `stale` and nothing changes. HEAD moved by another process gives `stale`. Discard of an unmerged path or gitlink is `refused`. A hostile `git-status-discard` passing a file target from another status view is `refused`. | +60/-110 TS, +80 Scheme | yes |
 | 10. Git commit | `git-commit`, `-amend`, `-reword`, `-fixup` | The message is only what the host buffer held at a fresh `C-c C-c`. Amend after HEAD moved gives `stale`. Rewriting a published commit asks fresh. Fixup with a typed revision shows the resolved short oid in the question. An untrusted project with hooks gives `untrusted`, and a commit-msg hook rejection gives `rejected` with bounded text. A timeout gives `unknown`. | +60/-150 TS, +110 Scheme | yes |
 | 11. Git sequencer | `git-merge`, `-merge-abort`, `git-cherry-pick`, `-skip`, `-abort`, `git-revert`, `-skip`, `-abort`, `git-rebase`, `-rebase-upstream`, `-rebase-continue`, `-skip`, `-abort` | A conflict gives `stopped` naming the sequencer. Skip and abort ask fresh and recheck the sequencer state. Continue with markers left asks fresh. A Visual selection of commits passes only issued commit targets. A range `A..B` typed by the user resolves both ends before the plan. Rebase-todo commands are untouched. | +80/-220 TS, +150 Scheme | no |
-| 12. Git remotes | `git-fetch`, `-fetch-all`, `git-pull`, `git-push`, `-push-force` | Same consent cases as row 7. Pull sets the upstream only at dispatch, after consent, and the question says merge or rebase from the user's configuration. Force push asks fresh, names the lost remote commits and sends `--force-with-lease`. A remote named `-x` or with `uploadpack` set is `refused`. Cancel during push gives `unknown`. | +90/-200 TS, +130 Scheme | yes |
+| 12. Git remotes | `git-fetch`, `-fetch-all`, `git-pull`, `git-push`, `-push-force` | Fetch, pull and plain push started by a device key run with no question. Started from a macro, queued keys, Scheme or a page script, they ask a fresh y naming the remote and refs. The upstream ref or local branch moved between that key and dispatch gives `stale`. Pull sets the upstream only at dispatch, after consent. When pull asks, the question says merge or rebase from the user's configuration. Force push asks fresh even on a device key, names the lost remote commits and sends `--force-with-lease`. A remote named `-x` or with `uploadpack` set is `refused`. Cancel during push gives `unknown`. | +90/-200 TS, +130 Scheme | yes |
 | 13. Conflict markers | `vc-conflict-*` | Run under both evaluators on a buffer with nested and unterminated markers. No Git child runs. | -160 TS, +140 Scheme | no |
 
 ## Open questions
 
 | Question | Recommendation |
 |---|---|
-| Should the process primitives (`make-process`, `call-process`, `shell-command`) be gated, given they bypass this interface? | Yes, but as its own change under row 17, not here. Recommend they require the starting fresh key or a fresh y when the caller was not started by a device key. Until then, describe this interface as a guarantee for the write path, not a sandbox. |
-| Should a typed push or fetch keep today's one-key path, with no question? | No. Scheme can rebind any key, so the starting key does not show which command the user meant. A one-key path would be safe only for a key the host binds and Scheme cannot rebind, and no such keymap exists. Accept one y per push and fetch. |
+| Should the process primitives (`make-process`, `call-process`, `shell-command`) be gated, given they bypass this interface? | Yes, but as its own change under row 17, not here. Recommend they require the starting fresh key or a fresh y when the caller was not started by a device key. Until then, describe this interface as a guarantee for the write path, not a sandbox. Once they are gated, revisit the starting-key rule for outward operations. |
 | Should Scheme be able to supply commit message text, for example from an agent? | No. Scheme may insert text into the host message buffer like any other buffer. The message stays in a buffer the user sees until a fresh key finishes it. That key may be a rebound one (see Commit messages), and the commit is local. |
 | Can `git pull` stay one child, or should it become fetch plus merge or rebase? | Keep `git pull`. The plan reads `pull.rebase` and `branch.NAME.rebase` and names the result in the question. Its upstream write moves to dispatch. |
 | Should branch delete use `update-ref -d` like tags? | No. `branch -D` also removes the branch's config section. Keep it and recheck the oid in `beforeWrite`; the remaining window is local and small. |
