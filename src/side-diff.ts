@@ -613,7 +613,8 @@ function merge(push: boolean) {
 /* The commands, prompts and messages are Scheme's (scm/worktree-history.scm). Each change is chosen and applied
    in one call, against the texts the comparison was computed from. */
 D('%diff-open-files', 'LEFT RIGHT', 'Compare the files LEFT and RIGHT side by side in their own tab.', async ([a, b]: SchemeValue[]) => {
-  await openFiles(String(a), String(b));
+  if (typeof a !== 'string' || typeof b !== 'string') return signal('wrong-type-argument', 'expected two file names', [a, b]);
+  await openFiles(a, b);
   return false;
 });
 D('%diff-open-buffers', 'LEFT RIGHT', 'Compare the live buffers LEFT and RIGHT in their own tab.', async ([a, b]: SchemeValue[]) => {

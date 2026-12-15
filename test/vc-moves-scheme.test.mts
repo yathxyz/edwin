@@ -25,9 +25,9 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 /* Exits of git log are held while HOLD is set, so a read can be caught running; kills are recorded. */
 const proc = fakeProc(), killed: number[] = [];
-let hold: (() => void)[] | null = null;
+let hold: (() => void)[] | null = null, holdArg = 'log';
 const spawn = proc.spawn.bind(proc), kill = proc.kill.bind(proc);
-proc.spawn = (argv, opts, on) => spawn(argv, opts, argv.includes('log') && hold ? ((kind, data) => {
+proc.spawn = (argv, opts, on) => spawn(argv, opts, argv.includes(holdArg) && hold ? ((kind, data) => {
   if (kind === 'exit' && hold) hold.push(() => on(kind, data)); else on(kind, data);
 }) as ProcHandler : on);
 proc.kill = (id, signal) => { killed.push(id); return kill(id, signal); };
@@ -117,6 +117,10 @@ test('whatever Scheme writes, the host checks the whole todo before handing it t
     b.text = 'pick aaaa one\n' + '#'.repeat(1 << 20);
     assert.match(await errorText('<cmd:git-rebase-todo-finish>'), /too long for Git to be read back; nothing handed to Git/);
     assert.equal(handed.length, 0);
+    b.text = 'pick aaaa one\n# ' + 'é'.repeat(600000);
+    assert.ok(b.text.length < 1 << 20);
+    assert.match(await errorText('<cmd:git-rebase-todo-finish>'), /too long for Git to be read back/, 'counted in bytes, not characters');
+    assert.equal(handed.length, 0);
     b.text = 'pick aaaa one\n';
     await run('<cmd:git-rebase-todo-finish>');
     assert.deepEqual(handed, ['pick aaaa one\n']);
@@ -180,6 +184,59 @@ test('killing a time machine buffer ends the Git read it started', async () => {
   assert.equal(machine(), null);
 });
 
+test('the host ends the reads in its own buffer lifecycle, with no Scheme hook, a read still starting included', async () => {
+  ed.L.call('find-file', [path.join(repo, 'f.txt')]);
+  ed.eval("(%remove-hook 'kill-buffer-hook '%git-timemachine-killed)");
+  hold = [];
+  try {
+    await run('<cmd:git-timemachine>');
+    await until(() => hold!.length > 0, 'the log read');
+    const id = proc.calls.findLast(c => c.argv.includes('log'))!.id;
+    ed.L.call('kill-buffer', [machine()]);
+    assert.ok(killed.includes(id), 'the read was ended');
+    ed.L.call('find-file', [path.join(repo, 'f.txt')]);
+    const before = proc.calls.length;
+    ed.L.call('git-timemachine', []);
+    ed.L.call('kill-buffer', [machine()]);
+    await until(() => proc.calls.length > before, 'the read started after the kill');
+    await until(() => killed.includes(proc.calls.at(-1)!.id), 'that read ended');
+  } finally { for (const f of hold!) f(); hold = null; }
+  await Ed.whenIdle();
+});
+
+test('a read lands only in the preview as the host left it, and its message only while its revision is shown', async () => {
+  await open();
+  const b = machine();
+  hold = []; holdArg = 'cat-file';
+  try {
+    await run('p');
+    await until(() => hold!.length > 0, 'the revision read');
+    b.readOnly = false; Ed.insertText(b, 'mine ');
+  } finally { for (const f of hold!) f(); hold = null; holdArg = 'log'; }
+  await until(() => !proc.running().length, 'the read');
+  await new Promise(r => setTimeout(r, 300)); await Ed.whenIdle();   // the read's answer has been taken by now
+  assert.equal(b.text, 'mine rev 2\n', 'a repurposed preview is left alone');
+  b.text = ''; ed.L.call('kill-buffer', [b]);   // an empty draft closes without a question
+  await open();
+  ed.eval('(define saved-message git-timemachine-revision-message)');
+  try {
+    ed.eval('(set! git-timemachine-revision-message (lambda (row total) (kill-buffer "*git-timemachine: f.txt*") "stale"))');
+    await run('p');
+    await until(() => machine() === null && !proc.running().length, 'the formatter to kill the preview');
+    assert.notEqual(lastMessage(), 'stale');
+  } finally { ed.eval('(set! git-timemachine-revision-message saved-message)'); }
+});
+
+test('the source of a time machine is a buffer visiting its file', async () => {
+  await open();
+  const src = E.buffers.find((x: Edwin) => x.file === path.join(repo, 'f.txt') && !x.gitView), was = src.file;
+  fs.writeFileSync(path.join(repo, 'g.txt'), 'g\n');
+  src.file = path.join(repo, 'g.txt');
+  try { assert.equal(ed.eval('(%git-timemachine-source)'), false); } finally { src.file = was; }
+  assert.equal(ed.eval('(%git-timemachine-source)'), src);
+  ed.L.call('kill-buffer', [machine()]);
+});
+
 /* ---------- side by side ---------- */
 const left = Ed.getBufferCreate('moves-left'), right = Ed.getBufferCreate('moves-right');
 const ready = async () => until(() => { try { ed.L.call('diff-changes', []); return true; } catch { return false; } }, 'the comparison');
@@ -211,5 +268,6 @@ test('diff-buffers asks for two buffers; take and push say what they merged and 
   assert.equal(lastMessage(), 'Comparing case');
   assert.throws(() => ed.eval("(%diff-toggle-ignore! 'colour)"), /expected whitespace or case/);
   assert.throws(() => ed.eval("(%diff-choose! 'mine)"), /expected ours, theirs or both/);
+  await assert.rejects(async () => ed.eval('(%diff-open-files 42 "moves-left")'), /expected two file names/);
   ed.L.call('diff-close', []);
 });

@@ -2109,10 +2109,13 @@ interface GitTimeRev { oid: string; path: string; author: string; date: string; 
 /* A time machine buffer's state: FILE (absolute, its true name) is PATH in REPO; its revisions (null until read),
    the one shown (-1: none yet) and the one asked for, the read that wins, and where point goes in the first one
    shown (the line and column point was on in the file). */
-interface GitTime { repo: VcRepo; src: EdBuffer; file: string; path: string; revs: GitTimeRev[] | null; at: number; want: number; seq: number; line: number; col: number; children: Set<EdProc> }
+interface GitTime { repo: VcRepo; src: EdBuffer; file: string; path: string; revs: GitTimeRev[] | null; at: number; want: number; seq: number; line: number; col: number; children: Set<EdProc>; ver: number }
 const timeMachines = new WeakMap<EdBuffer, GitTime>();
 const timeOf = (b: EdBuffer) => timeMachines.get(b) || signal('user-error', 'Not a git time machine buffer') as never;
 const timeMode = 'git-timemachine-mode';
+/* Whether B is still T's preview, as the host last wrote it: live, its time machine T, the mode on, not edited since. */
+const timeOwned = (b: EdBuffer, t: GitTime) => timeMachines.get(b) === t && E.buffers.includes(b) && b.ver === t.ver &&
+  Ed.minorOn(b, Ed.minorModes.get(timeMode)!);
 Ed.defineMinorMode({ name: timeMode, lighter: ' Timemachine', keymap: new Ed.Keymap(timeMode + '-map'), pretty: 'Git time machine',
   doc: 'Toggle git-timemachine-mode, on in a buffer git-timemachine made: p and n (C-k and C-j) show the file\'s older and newer revision, point kept on its line, q leaves. The state is git-timemachine-enabled.' });
 
@@ -2134,6 +2137,8 @@ function readRevs(out: string): GitTimeRev[] {
 /* The note B shows in place of a revision: while its revisions are read, or why none is shown. */
 function timeNote(b: EdBuffer, text: string) {
   b.text = `(${text})\n`; b.modified = false; Ed.clearUndo(b); b.pt = 0;
+  const t = timeMachines.get(b);
+  if (t) t.ver = b.ver;
   Ed.scheduleRender();
 }
 
@@ -2141,7 +2146,7 @@ function timeNote(b: EdBuffer, text: string) {
    revision shown before (on the file's line in the first), as near as the revision has one. A read asked for
    later wins; a buffer killed meanwhile is left. */
 async function timeShow(b: EdBuffer, k: number) {
-  const t = timeOf(b), rev = t.revs![k], seq = ++t.seq, live = () => seq === t.seq && timeMachines.get(b) === t && E.buffers.includes(b);
+  const t = timeOf(b), rev = t.revs![k], seq = ++t.seq, live = () => seq === t.seq && timeOwned(b, t);
   try {
     /* the hash first: a path with a leading - is no option; cat-file runs no filter or textconv */
     const x = await timeRead(t, ['cat-file', 'blob', `${rev.oid}:${rev.path}`]);
@@ -2151,6 +2156,7 @@ async function timeShow(b: EdBuffer, k: number) {
     let line = t.line, col = t.col;
     if (t.at >= 0) { const w = E.sel && E.sel.buffer === b ? null : Ed.windowFor(b), pt = w ? w.pt : b.pt; line = lineNoB(b, pt); col = pt - lineStartB(b, line); }
     b.text = x.out; b.modified = false; Ed.clearUndo(b);
+    t.ver = b.ver;
     const s = lineStartB(b, Math.max(1, Math.min(line, Ed.lineCountB(b))));
     b.pt = Math.min(s + col, Ed.eol(b.rope, s));
     if (H.clampPoint) H.clampPoint(b);   // in Normal state, on the last character, as evil keeps it
@@ -2159,7 +2165,7 @@ async function timeShow(b: EdBuffer, k: number) {
     Ed.scheduleRender();
     const said = L.call('git-timemachine-revision-message', [timeRow(t, k), t.revs!.length]);
     if (typeof said !== 'string' || said.length > 4096) return signal('wrong-type-argument', 'git-timemachine-revision-message: expected a string of at most 4096 characters', said);
-    Ed.message(said);
+    if (live() && t.at === k) Ed.message(said);
   } catch (e) {
     if (live()) {
       t.want = t.at;
@@ -2171,7 +2177,7 @@ async function timeShow(b: EdBuffer, k: number) {
 
 /* Read B's revisions, in the background, then show the newest. */
 async function timeLoad(b: EdBuffer) {
-  const t = timeOf(b), seq = ++t.seq, live = () => seq === t.seq && timeMachines.get(b) === t && E.buffers.includes(b);
+  const t = timeOf(b), seq = ++t.seq, live = () => seq === t.seq && timeOwned(b, t);
   try {
     const x = await timeRead(t, ['log', '--no-color', '--encoding=UTF-8', '--format=%x01%H%x00%an%x00%as%x00%s', '-z', '--name-only', '--follow', '--diff-filter=d', '--diff-merges=first-parent',
       '--', `:(literal)${t.path}`]);
@@ -2189,7 +2195,8 @@ async function timeLoad(b: EdBuffer) {
   await timeShow(b, 0);
 }
 
-/* Git's reads for B's time machine, each ended when the buffer is killed. */
+/* Git's reads for T, each ended when its buffer is killed or its time machine started over: one started meanwhile
+   is ended as soon as it has started. */
 async function timeRead(t: GitTime, args: string[]): Promise<EdProcResult> {
   const out: string[] = [], err: string[] = [];
   const p = await Vc.start(t.repo, args, { ...READ, lossy: true, onOut: s => out.push(s), onErr: s => err.push(s) });
@@ -2200,12 +2207,12 @@ async function timeRead(t: GitTime, args: string[]): Promise<EdProcResult> {
     return { ...await p.exit, out: out.join(''), err: err.join('') };
   } finally { t.children.delete(p); }
 }
-L.D('%git-timemachine-killed', '', 'kill-buffer-hook: end the Git reads of a time machine buffer.', () => {
-  const t = timeMachines.get(cur());
-  if (t) { timeMachines.delete(cur()); for (const p of t.children) p.kill('KILL'); }
-  return false;
-});
-L.addHook('kill-buffer-hook', intern('%git-timemachine-killed'));
+const timeEnd = (b: EdBuffer) => {
+  const t = timeMachines.get(b);
+  if (t) { timeMachines.delete(b); for (const p of t.children) p.kill('KILL'); }
+};
+const beforeTimeKill = H.bufferKilled;
+H.bufferKilled = b => { timeEnd(b); beforeTimeKill?.(b); };
 
 /* Revision K for Scheme: display strings only, each bounded; Scheme names a revision by its index alone. */
 const TIME_FIELD = 1024;
@@ -2227,8 +2234,8 @@ L.D('%git-timemachine-show!', 'INDEX', 'Read and show revision INDEX of the curr
   return false;
 });
 L.D('%git-timemachine-source', '', 'The live buffer of the file the current time machine shows, or #f.', () => {
-  const t = timeOf(cur());
-  return (E.buffers.includes(t.src) ? t.src : E.buffers.find(x => !!x.file && !x.gitView && !H.remoteFiles?.isPath(x.file) && truename(x.file) === t.file)) ?? false;
+  const t = timeOf(cur()), visits = (x: EdBuffer) => !!x.file && !x.gitView && !H.remoteFiles?.isPath(x.file) && truename(x.file) === t.file;
+  return (E.buffers.includes(t.src) && visits(t.src) ? t.src : E.buffers.find(visits)) ?? false;
 });
 
 /* Show the file the current buffer visits as it was committed, in `*git-timemachine: PATH*` in this window:
@@ -2244,7 +2251,9 @@ function openTime(): false {
   const dir = file.slice(0, file.lastIndexOf('/')) || '/', r = Vc.repo(dir, 'git');
   if (!r) signal('user-error', `Not in a git repository: ${shown(dir)}`);
   const path = file.slice(r!.root === '/' ? 1 : r!.root.length + 1), line = lineNoB(src, src.pt);
-  const t: GitTime = { repo: r!, src, file, path, revs: null, at: -1, want: -1, seq: 0, line, col: src.pt - lineStartB(src, line), children: new Set() };
+  const t: GitTime = { repo: r!, src, file, path, revs: null, at: -1, want: -1, seq: 0, line, col: src.pt - lineStartB(src, line), children: new Set(), ver: -1 };
+  /* a preview repurposed since is the user's now: its time machine ends there */
+  for (const x of E.buffers) { const o = timeMachines.get(x); if (o?.file === file && !timeOwned(x, o)) timeEnd(x); }
   let b = E.buffers.find(x => timeMachines.get(x)?.file === file);
   if (!b) {
     const name = `*git-timemachine: ${shown(path)}*`;
@@ -2254,7 +2263,7 @@ function openTime(): false {
     const was = E.current; E.current = b;
     try { L.call(timeMode, [1]); } finally { E.current = was; }
   }
-  timeMachines.get(b)?.children.forEach(p => p.kill('KILL'));
+  timeEnd(b);
   timeMachines.set(b, t);
   timeNote(b, `reading the revisions of ${shown(path)}…`);
   Ed.setWindowBuffer(b);
@@ -3725,7 +3734,7 @@ L.D('%git-rebase-todo-p', '', 'Whether a rebase waits for the current buffer, it
 const REBASE_TODO_MAX = 1 << 20;
 CMD('git-rebase-todo-finish', '', '', 'Hand the todo back to git as it is (C-c C-c, Z Z): the rebase goes on with it.', async () => {
   const b = cur(), pending = todoOfBuffer(b), text = b.text;
-  if (text.length > REBASE_TODO_MAX) signal('user-error', 'The rebase todo is too long for Git to be read back; nothing handed to Git');
+  if (new TextEncoder().encode(text).length > REBASE_TODO_MAX) signal('user-error', 'The rebase todo is too long for Git to be read back; nothing handed to Git');
   if (text.includes('\0')) signal('user-error', 'The rebase todo holds a NUL character; nothing handed to Git');
   if (hasExec(text)) await requireExecTrust(pending.repo);
   if (b.gitTodo !== pending || b.text !== text) signal('user-error', 'The rebase todo changed while asking; nothing handed to Git');
