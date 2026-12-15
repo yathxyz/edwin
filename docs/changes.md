@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.0
+
 - The Brain dashboard (`M-x brain-status`) is now Scheme (`scm/brain-agenda.scm`): its commands, keys, `?`
   menu, section headings and item lines, which `brain-status-heading` and `brain-status-item-line` lay out
   (a definition that fails or gives no line of text is reported once and the built-in line shown). It keeps
