@@ -988,7 +988,7 @@ function plainKind(verb: 'new' | 'edit' | 'redo'): VcWriteOp {
 }
 Object.assign(Ed.vcWriteOps ??= Object.create(null), { 'jj-new': plainKind('new'), 'jj-edit': plainKind('edit'), 'jj-redo': plainKind('redo') });
 Ed.blockingEditorPrimitive('%jj-refresh-views', 'VIEW',
-  'Read again every jj log and change view of the workspace VIEW showed when a write was planned in it, even if VIEW was killed since; #f when no write was planned in VIEW.',
+  'Read again every jj log and change view of the workspace VIEW showed when the write interface last read it (a target taken or a write planned in it), even if VIEW was killed since; #f when the write interface never read VIEW.',
   async ([b]) => {
     const was = b instanceof Ed.Buffer ? planned.get(b) : undefined;
     if (!was) return false;

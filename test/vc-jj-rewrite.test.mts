@@ -537,6 +537,33 @@ test('o names the files it offers to save, none in .git or .jj; while a jj fetch
   for (const b of bufs) Ed.closeServerBuffer(b);
 });
 
+test('the save question escapes bidi and zero-width marks, cuts no escape or surrogate pair, quotes names that could pass for its words and leaves out .JJ and .Git', async () => {
+  const w = mkdir('labels');
+  jj(w, 'git', 'init');
+  write(path.join(w, 'm.txt'), 'm\n');
+  jj(w, 'describe', '-m', 'one');
+  jj(w, 'new');
+  const one = changeOf(w, '@-');
+  const ask = async (names: string[]) => {
+    for (const f of names) write(path.join(w, f), 'x\n');
+    jj(w, 'status');
+    const bufs = names.map(f => { const b = from(path.join(w, f)); b.text += 'changed\n'; b.modified = true; return b; });
+    from(path.join(w, 'm.txt'));
+    await keys('SPC g J');
+    onChange(one);
+    await keys('o');
+    const q = E.prompt;
+    await keys('n');
+    assert.equal(lastKind(), 'done');
+    for (const b of bufs) Ed.closeServerBuffer(b);
+    return q;
+  };
+  assert.equal(await ask(['r\u200el\u200fm\u061cz\u200bw\ufeff.txt', 'x and 5 more', 'q"uote', path.join('.JJ', 'n'), path.join('sub', '.Git', 'n')]),
+    'Save "q\\"uote", "x and 5 more", r\\u200el\\u200fm\\u061cz\\u200bw\\ufeff.txt before jj new? (y or n) ');
+  assert.equal(await ask(['a'.repeat(198) + '\u{1F600}z']), `Save ${'a'.repeat(198)}… before jj new? (y or n) `);
+  assert.equal(await ask(['b'.repeat(195) + '\u200e.txt']), `Save ${'b'.repeat(195)}… before jj new? (y or n) `);
+});
+
 test('under the image\'s replay none of them starts anything', async () => {
   await openLog();
   onChange(B);

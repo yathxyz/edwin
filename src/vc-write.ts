@@ -136,6 +136,8 @@ interface Ticket {
   final?: Outcome;
   /* the command waiting in commit! was quit: the host says the outcome itself */
   orphaned?: boolean;
+  /* the run's outcome, once commit! has it: a quit after this is said by the wrapper that caught it */
+  settled?: Outcome;
 }
 const plans = new WeakMap<Plan, Ticket>(), live = new Set<Ticket>();
 function free(t: Ticket) { live.delete(t); t.release?.(); t.release = undefined; }
@@ -230,7 +232,8 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
 }
 /* Run the prepared operation as a job of its view. Every child rechecks the repository and the witness in
    beforeWrite, the last point before spawn; the window may change meanwhile, as for the native commands. A
-   local write is fenced from cancellation once spawned (killing Git mid-write leaves locks); a remote one is
+   local write is fenced from cancellation once its first child passed beforeWrite, before Vc.start returns the
+   process (killing Git mid-write leaves locks); a remote one is
    killed on cancel and ends unknown. */
 function dispatch(t: Ticket): Promise<Outcome> {
   const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
@@ -241,7 +244,7 @@ function dispatch(t: Ticket): Promise<Outcome> {
   try { job = Ed.jobs.start({ name: prepared.name, owner: t.view, quiet: true }, async ctx => {
     started = true;
     t.abort = () => {
-      if (spawned && !prepared.remote) return; // a local write runs to its end
+      if (fence) return; // a local write past its last check runs to its end, whether or not Vc.start has returned
       t.cancelled = true; // every later beforeWrite refuses
       for (const c of children) c.kill('KILL');
     };
@@ -299,7 +302,7 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
       try { await Vc.offerSave(t.repo, t.prepared!.save!, t.saves, cancel); } finally { t.abort = undefined; }
       refusal(); identity(t); bound(t); idle();
     }
-    const outcome = await dispatch(t);
+    const outcome = t.settled = await dispatch(t);
     if (t.orphaned) await orphaned(t, outcome);
     return outcome;
   } catch (e) { return t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
@@ -318,11 +321,12 @@ Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
 /* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said by the host,
-   and its views read again when it was done, since no Scheme is left to do it. */
+   and its views read again (a failed or unfinished write may have written too), since no Scheme is left to do it. A
+   refresh that fails is reported; the outcome is still said. */
 const committing = new WeakMap<Plan, Ticket>();
 async function orphaned(t: Ticket, o: Outcome) {
   if (o.kind !== 'done' && o.kind !== 'failed' && o.kind !== 'unknown') return;
-  if (o.kind === 'done') await t.prepared!.refresh?.();
+  try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
   Ed.message(o.text || `${t.prepared!.name}: done`);
 }
 const commitPrimitive = Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
@@ -332,9 +336,13 @@ const waitCommit = commitPrimitive.gen!;
 commitPrimitive.gen = function* (args) {
   try { return yield* waitCommit(args); }
   catch (e) {
-    /* thrown into the wait (C-g, an interrupt): the outcome has no taker left */
+    /* thrown into this task's own wait (C-g, an interrupt): the outcome has no taker left. Said here when commit! had
+       it already, else by commit! once it has it. Another task's wait never touches the plan. */
     const t = args[0] instanceof Plan ? committing.get(args[0]) : undefined;
-    if (t) t.orphaned = true;
+    if (t && t.thread === L.S.threadState) {
+      if (t.settled) void orphaned(t, t.settled).catch(Ed.reportError);
+      else t.orphaned = true;
+    }
     throw e;
   }
 };

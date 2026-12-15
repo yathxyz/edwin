@@ -62,7 +62,8 @@
       ((done) (%jj-refresh-views view)
        (message "~a" (if (string-null? text) (string-append "jj " what ": done") text)))
       ((declined cancelled) (message "~a" text))
-      ((failed unknown) (signal 'process-error text))
+      ;; a failed or unfinished checkout update follows a write that happened
+      ((failed unknown) (%jj-refresh-views view) (signal 'process-error text))
       (else (user-error "~a" text)))))
 (define (jj--write view op what targets)
   (jj--said view what (vc-write-run view op targets '())))

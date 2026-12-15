@@ -101,6 +101,7 @@ const text = (o: unknown) => ed.L.call('vc-outcome-text', [o]) as string;
 const writes = (n: number) => proc.calls.slice(n).filter(c => c.argv.includes('update-ref')).map(c => c.argv.slice(c.argv.indexOf('update-ref')));
 
 /* ---------- the test-only operation kinds ---------- */
+let gate = Promise.withResolvers<void>(), refreshed = 0, refreshFails = false;
 /* Each names its ref from one option, a symbol; the witness is refs/witness as it was at prepare. */
 const prepared: unknown[] = [];
 const op = (cls: VcClass, extra: Partial<Op> = {}): Op => ({
@@ -139,6 +140,12 @@ Object.assign(Ed.vcWriteOps, {
   /* git add: a write Vc.start isolates through the host's gitView, which a test can take away. */
   'test-add': { backend: 'git', operands: ['commit'], async prepare() {
     return { class: 'plain', name: 'test add', witness: async () => true, run: (child: (args: string[]) => Promise<unknown>) => child(['add', '--', 'a.txt']) };
+  } },
+  /* A run that waits for the test to open its gate; its refresh is counted, or fails when refreshFails is set. */
+  'test-said': { backend: 'git', operands: ['commit'], async prepare() {
+    return { class: 'plain', name: 'test said', witness: async () => true,
+      refresh: async () => { refreshed++; if (refreshFails) throw new Error('the refresh broke'); },
+      run: async () => { await gate.promise; return { kind: 'done', text: 'said by the host' }; } };
   } },
   /* A jj kind that only records what it was given: no jj write is part of row 2. */
   'test-jj': { backend: 'jj', operands: ['change'], async prepare(_r: unknown, [c]: { value: string }[]) {
@@ -478,6 +485,67 @@ if (!GEN) {
       assert.equal(kind(o), 'failed', text(o));
       assert.match(text(o), /cannot isolate/);
     } finally { proc.gitView = gitView; }
+  });
+
+  /* A primitive's generator driven on a thread of the test's own, as the command runner drives it: each wait
+     awaited, and, with QUIT, a quit thrown into the wait after it settled (an interrupt the runner takes on
+     resuming), or EARLY, while it still waits (C-g during the write). */
+  const thread = (name: string) => { const t = new ed.L.S.ThreadState(name); t.canSuspend = true; return t; };
+  const on = <T,>(state: unknown, f: () => T): T => { const was = ed.L.S.switchTo(state); try { return f(); } finally { ed.L.S.switchTo(was); } };
+  const drive = async (state: unknown, name: string, args: unknown[], quit?: unknown, early = false) => {
+    const g = on(state, () => S(name).gen(args));
+    let step = on(state, () => g.next());
+    while (!step.done) {
+      if (quit && early) { await new Promise(r => setTimeout(r, 20)); step = on(state, () => g.throw(quit)); continue; }
+      const v = await step.value.promise;
+      step = on(state, () => quit ? g.throw(quit) : g.next(v));
+    }
+    return step.value;
+  };
+  const said = () => Ed.getBuffer('*Messages*').text;
+  const interrupt = () => new ed.L.SchemeError('command-interrupted', 'Scheme command interrupted', []);
+
+  test('a quit that reaches commit! once it has the outcome: the host says it and reads the views again', async () => {
+    await status(work);
+    const a = thread('t-a'), plan = await drive(a, 'vc-write-prepare', [E.current, sym('test-said'), S('(list (t-target))'), false]);
+    assert.equal(kind(plan), false);
+    gate.resolve();
+    const before = said().length, was = refreshed;
+    await assert.rejects(drive(a, 'vc-write-commit!', [plan, sym('apply')], interrupt()), /interrupted/);
+    await until(() => said().length > before, 'the outcome said');
+    assert.match(said().slice(before), /said by the host/);
+    assert.equal(refreshed, was + 1);
+  });
+
+  test('a refresh that fails after a quit is reported, and the outcome is still said', async () => {
+    await status(work);
+    const a = thread('t-a'), plan = await drive(a, 'vc-write-prepare', [E.current, sym('test-said'), S('(list (t-target))'), false]);
+    gate = Promise.withResolvers<void>(); refreshFails = true;
+    const before = said().length;
+    try {
+      /* the command waiting in commit! is quit while the write runs */
+      await assert.rejects(drive(a, 'vc-write-commit!', [plan, sym('apply')], interrupt(), true), /interrupted/);
+      gate.resolve();
+      await until(() => /said by the host/.test(said().slice(before)), 'the outcome said');
+    } finally { refreshFails = false; }
+    assert.match(said().slice(before), /the refresh broke/);
+  });
+
+  test('a quit in another task\'s wait on a plan it does not own leaves the owner\'s outcome to the owner', async () => {
+    await status(work);
+    const a = thread('t-a'), b = thread('t-b');
+    const plan = await drive(a, 'vc-write-prepare', [E.current, sym('test-said'), S('(list (t-target))'), false]);
+    gate = Promise.withResolvers<void>();
+    const before = said().length, was = refreshed;
+    const owner = drive(a, 'vc-write-commit!', [plan, sym('apply')]);
+    await new Promise(r => setTimeout(r, 20));
+    await assert.rejects(drive(b, 'vc-write-commit!', [plan, sym('apply')], interrupt()), /interrupted/);
+    gate.resolve();
+    const o = await owner;
+    assert.equal(kind(o), 'done', text(o));
+    await new Promise(r => setTimeout(r, 50)); await Ed.whenIdle();
+    assert.doesNotMatch(said().slice(before), /said by the host/, 'the owner takes its outcome; the host says nothing');
+    assert.equal(refreshed, was, 'nor reads the views again');
   });
 
   test('a question that is not one plain bounded line refuses the plan', async () => {

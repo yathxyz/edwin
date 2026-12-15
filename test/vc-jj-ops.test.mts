@@ -33,14 +33,14 @@ after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
 /* Exits of a child whose argv holds HOLD are held while HOLD is set, so a run can be caught between children; a
-   child whose argv holds TIMEOUT is said to have timed out. */
-let hold: { arg: string; exits: (() => void)[] } | null = null, timeout: string | null = null;
+   child whose argv holds TIMEOUT is said to have timed out; ON_SPAWN sees each argv as the host spawns it. */
+let hold: { arg: string; exits: (() => void)[] } | null = null, timeout: string | null = null, onSpawn: ((argv: string[]) => void) | null = null;
 {
   const spawn = proc.spawn.bind(proc);
-  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+  proc.spawn = (argv, opts, on) => (onSpawn?.(argv), spawn(argv, opts, (kind, data) => {
     if (kind === 'exit' && timeout && argv.includes(timeout)) data = { ...data as ProcExit, code: null, timedOut: true };
     if (kind === 'exit' && hold && argv.includes(hold.arg)) hold.exits.push(() => on(kind, data)); else on(kind, data);
-  });
+  }));
 }
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
@@ -518,7 +518,24 @@ for (const stop of ['killing the view', 'C-g'] as const) test(`${stop} while jj 
   L('kill-buffer', changeView);
 });
 
-test('a checkout update that times out after jj new is said as such, not as a write that may have happened', async () => {
+/* The view killed once jj new passed its last check, while the host spawns it: the write is under way, so it runs
+   on to its checkout update. */
+test('a view killed between jj new\'s last check and its spawn: the checkout is still updated', async () => {
+  await openLog();
+  onChange(B);
+  const log = E.current, n = proc.calls.length;
+  ed.eval('(set! jj-test--kind #f)');
+  onSpawn = argv => { if (sub(argv)[0] === 'new') { onSpawn = null; L('kill-buffer', log); } };
+  try { await keys('o'); } finally { onSpawn = null; }
+  await until(() => lastKind() !== false, 'the outcome');
+  assert.equal(lastKind(), 'done', lastMessage());
+  assert.equal(Ed.bufferLive(log), false);
+  assert.equal(ops(n, 'new').length, 1);
+  assert.deepEqual(ops(n, 'workspace'), [['workspace', 'update-stale', '--at-operation=@']]);
+  jj(ws, 'status'); // throws when the working copy is stale
+});
+
+test('a checkout update that times out after jj new is said as such, not as a write that may have happened; the views are read again', async () => {
   await openLog();
   onChange(B);
   timeout = 'update-stale';
@@ -526,6 +543,27 @@ test('a checkout update that times out after jj new is said as such, not as a wr
   assert.equal(lastKind(), 'unknown');
   assert.equal(lastMessage(), 'process-error: jj new completed, but the checkout update did not finish (it took too long); inspect jj status');
   assert.equal(changeOf(ws, '@-'), B);
+  assert.equal(viewOp(E.current), headOp(), 'the log shows the operation jj new made');
+});
+
+test('C-g while jj new runs and its checkout update times out: the host says so and reads the views again', async () => {
+  await openLog();
+  onChange(B);
+  ed.eval('(set! jj-test--kind #f)');
+  const log = E.current, said = Ed.getBuffer('*Messages*').text.length;
+  hold = { arg: 'new', exits: [] };
+  timeout = 'update-stale';
+  try {
+    Ed.feedKey('o', true, undefined, true);
+    while (!hold.exits.length) await new Promise(r => setTimeout(r, 10));
+    Ed.feedKey('C-g', true);
+    await new Promise(r => setTimeout(r, 50));
+    for (const f of hold.exits) f();
+    hold = null;
+    await until(() => /checkout update did not finish/.test(Ed.getBuffer('*Messages*').text.slice(said)), 'the outcome');
+  } finally { hold = null; timeout = null; }
+  assert.equal(lastKind(), false, 'no Scheme took it');
+  assert.equal(viewOp(log), headOp(), 'the log was read again');
 });
 
 test('under the image\'s replay none of them starts anything', async () => {
