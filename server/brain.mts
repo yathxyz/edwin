@@ -556,7 +556,7 @@ export class BrainClient {
       if (!isObj(v) || !Array.isArray(v.cards) || v.cards.length > 200 ||
           (v.next_cursor !== null && (typeof v.next_cursor !== 'string' || !v.next_cursor || v.next_cursor.length > 4096 || seen.has(v.next_cursor))))
         return failed('brain-unavailable', 'Brain returned an invalid page of cards');
-      bytes += JSON.stringify(v.cards).length;
+      bytes += Buffer.byteLength(JSON.stringify(v.cards));
       if (bytes > CARDS_BYTES) break;
       cards.push(...v.cards);
       if (v.next_cursor === null) return { value: { cards, truncated: false } };
