@@ -225,7 +225,9 @@ function gitWrite(args: string[]): boolean {
 const GIT_TRANSPORT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'remote']);
 /* jj git subcommands that reach a remote through a git jj starts: they run with jjTransportEnv. */
 const JJ_TRANSPORT = new Set(['fetch', 'push']);
-const JJ_FETCH_SETTING = ['config', 'list', 'git.fetch', '-T', 'json(value) ++ "\\n"', '--ignore-working-copy'];
+/* the reads of the settings jj git fetch and push choose their remote by (git.fetch, git.push) */
+const jjRemoteSetting = (args: string[]) => args.length === 6 && args[0] === 'config' && args[1] === 'list' &&
+  (args[2] === 'git.fetch' || args[2] === 'git.push') && args[3] === '-T' && args[4] === 'json(value) ++ "\\n"' && args[5] === '--ignore-working-copy';
 /* git subcommands that run a program the repository's configuration names and no setting turns off: difftool's
    and mergetool's tool commands, help's man viewer, the web browser of instaweb and web--browse. Refused. */
 const GIT_REFUSED = new Set(['difftool', 'mergetool', 'help', 'instaweb', 'web--browse']);
@@ -976,8 +978,9 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
   let isolated = false, viewPlace: GitPlace | undefined, gitData = '';
   let jjId: JjIdentity | undefined;
   if (r.vcs === 'jj') {
-    /* (and the one read of the setting jj git fetch chooses its remotes by, made with the configuration that run has) */
-    const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]) || args.join('\0') === JJ_FETCH_SETTING.join('\0');
+    /* (and the reads of the settings jj git fetch and push choose their remote by, made with the configuration
+       those runs have) */
+    const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]) || jjRemoteSetting(args);
     if (transport && !scope) r = { vcs: 'jj', root: onDisk(r.root) };
     const conf = jjAdopts(r);
     if (conf) signal('user-error', `jj not run in ${r.root}: ${conf} is jj settings the repository brings, which jj would take as yours for good (they may run programs). Look at them, then run jj there once in a terminal to take them`);

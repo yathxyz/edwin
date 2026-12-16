@@ -882,7 +882,8 @@ function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean
         /* After the write itself, its operation is the approved state: the checkout update runs on it. */
         /* A remote kind's stale is the host's own outcome, its text said as it is. */
         witness: async () => {
-          if (!wrote) try { await requireOp(r, at, true, p.stale); await p.check?.(); } catch (e) {
+          /* the plan read again first, then the operation (with a snapshot) last, as close to the spawn as can be */
+          if (!wrote) try { await p.check?.(); await requireOp(r, at, true, p.stale); } catch (e) {
             if (remote && e instanceof L.SchemeError && e.kind === 'stale-view-stream') throw new L.SchemeError('vc-write-stale', e.irritants.map(String).join(', '), []);
             throw e;
           }
@@ -1222,16 +1223,17 @@ function report(x: EdProcResult): { changes: string[]; warnings: string[] } {
   };
 }
 const CREDENTIALS = /terminal prompts disabled|Permission denied \(|Host key verification failed|Authentication failed|could not read (Username|Password)/i;
-/* jj's failure X of WHAT: unreached when it wanted credentials (where they come from said), rejected when the remote
-   or jj's own lease refused it (with what the remote said, its `remote:` lines), else failed. */
+/* jj's failure X of WHAT, told from jj's own lines alone (what the remote says, its `remote:` lines, decides
+   nothing): unreached when it wanted credentials (where they come from said), rejected when jj says the remote
+   refused updates or its lease did, else failed. The remote's lines follow, for the outcome's bound to mark and cut. */
 function remoteFailure(x: EdProcResult, what: string): VcWriteOutcome {
   if (x.error) return { kind: 'failed', text: `${what} failed (${x.error}) (see *vc-process*)` };
-  const said = `${what} failed (exit ${x.code})${jjError(x)}`;
-  if (CREDENTIALS.test(x.err)) return { kind: 'unreached', text: `${said}; jj asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)` };
-  const remote = x.err.split('\n').filter(l => l.startsWith('remote:'));
-  if (remote.length || /unexpectedly moved on the remote|\brejected\b/i.test(x.err))
-    return { kind: 'rejected', text: `${said} (see *vc-process*)${remote.length ? '\n' + remote.join('\n') : ''}` };
-  return { kind: 'failed', text: `${said} (see *vc-process*)` };
+  const lines = x.err.split('\n'), remote = lines.filter(l => l.startsWith('remote:')), own = lines.filter(l => !l.startsWith('remote:')).join('\n');
+  const said = `${what} failed (exit ${x.code})${jjError({ ...x, err: own })}`, theirs = remote.length ? '\n' + remote.join('\n') : '';
+  if (CREDENTIALS.test(own)) return { kind: 'unreached', text: `${said}; jj asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)${theirs}` };
+  if (/^Warning: The remote rejected the following updates:$|unexpectedly moved on the remote/m.test(own))
+    return { kind: 'rejected', text: `${said} (see *vc-process*)${theirs}` };
+  return { kind: 'failed', text: `${said} (see *vc-process*)${theirs}` };
 }
 /* jj's report X of an operation WHAT, when it did nothing: its warnings (`Refusing to create new remote bookmark
    …`), or that nothing changed. */
@@ -1256,22 +1258,34 @@ const PUSH_STALE = 'The jj push plan changed; nothing pushed. Review it again';
    else origin. git.fetch's entries are patterns to jj; one that is not a plain name of a remote listed here (a glob,
    a pattern kind, a name jj quotes) is refused, not guessed at. The signature (the remotes with their URLs and the
    setting) is compared before the fetch. */
-async function fetchPlan(r: VcRepo, op: string, all: boolean) {
-  const list = await remoteList(r, op), listed = remotes(list);
-  if (all) return { names: [] as string[], shown: listed.map(x => x.shown), signature: list };
-  /* (read with the configuration jj git fetch runs with: the user's, not the isolated one of Edwin's other reads) */
-  const x = await Vc.run(r, ['config', 'list', 'git.fetch', '-T', 'json(value) ++ "\\n"', '--ignore-working-copy'], { ...READ, lossy: false });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj config list git.fetch');
+/* The remotes jj 0.45 chooses for a fetch or push (VERB) at operation OP, from LIST: the setting KEY (git.fetch: a
+   name or a list of them; git.push: a name), else the only remote, else origin. The setting is read with the
+   configuration that run has (the user's, not the isolated one of Edwin's other reads). git.fetch's entries are
+   patterns to jj: a name that is not plainly a listed remote's (a glob, a pattern kind, a name jj quotes) is refused,
+   not guessed at. Also the setting as read, for the plan's signature. */
+async function chosenRemotes(r: VcRepo, list: string, key: 'git.fetch' | 'git.push') {
+  const listed = remotes(list), verb = key === 'git.fetch' ? 'fetch' : 'push';
+  const x = await Vc.run(r, ['config', 'list', key, '-T', 'json(value) ++ "\\n"', '--ignore-working-copy'], { ...READ, lossy: false });
+  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, `jj config list ${key}`);
   let set: unknown;
-  try { set = x.out.trim() ? JSON.parse(x.out) : undefined; } catch { return unreadable('jj config list git.fetch'); }
-  if (set !== undefined && !(typeof set === 'string' || Array.isArray(set) && set.every(n => typeof n === 'string'))) return unreadable('jj config list git.fetch');
+  try { set = x.out.trim() ? JSON.parse(x.out) : undefined; } catch { return unreadable(`jj config list ${key}`); }
+  if (set !== undefined && !(typeof set === 'string' || key === 'git.fetch' && Array.isArray(set) && set.every(n => typeof n === 'string')))
+    return unreadable(`jj config list ${key}`);
+  if (!listed.length) signal('user-error', `No remote to ${verb} ${verb === 'fetch' ? 'from' : 'to'}: jj git remote add names one`);
   const plain = listed.flatMap(x => x.name === undefined ? [] : [x.name]);
   const names = set !== undefined ? [set].flat() as string[] : listed.length === 1 ? [listed[0].name ?? ''] : ['origin'];
-  if (!listed.length) signal('user-error', 'No remote to fetch from: jj git remote add names one');
   for (const n of names)
     if (!plain.includes(n) || /[*?[\]{}\\:]/.test(n))
-      signal('user-error', `Edwin cannot tell which remotes jj would fetch from (${set !== undefined ? `git.fetch: ${whole(JSON.stringify(set))}` : 'no origin among several'}): name them in git.fetch exactly, or use f a`);
-  return { names, shown: names.map(whole), signature: JSON.stringify([list, x.out]) };
+      signal('user-error', `Edwin cannot tell which remote${verb === 'fetch' ? 's' : ''} jj would ${verb} ${verb === 'fetch' ? 'from' : 'to'} (${set !== undefined ? `${key}: ${whole(JSON.stringify(set))}` : 'no origin among several'}): name ${verb === 'fetch' ? 'them' : 'it'} in ${key} exactly${verb === 'fetch' ? ', or use f a' : ''}`);
+  return { names, setting: x.out };
+}
+/* The remotes f f fetches from at operation OP (f a: every remote), their names as the question shows them, and the
+   signature (the remotes with their URLs and the setting) compared before the fetch. */
+async function fetchPlan(r: VcRepo, op: string, all: boolean) {
+  const list = await remoteList(r, op);
+  if (all) return { names: [] as string[], shown: remotes(list).map(x => x.shown), signature: list };
+  const { names, setting } = await chosenRemotes(r, list, 'git.fetch');
+  return { names, shown: names.map(whole), signature: JSON.stringify([list, setting]) };
 }
 /* f f and f a: jj git fetch from the remotes jj's configuration chooses, each passed to it by its exact name, or from
    every remote, the question naming them. */
@@ -1313,27 +1327,59 @@ const PUSH_LINE = new RegExp(`^  bookmark: ${PUSH_NAME} \\[(add to ${PUSH_ID}|mo
 /* A push only adds bookmarks or moves them forward when every line of its dry run says so, as jj 0.45.1 words it;
    sideways, backward and delete are destructive (any other line was refused above). */
 const FORWARD = /^bookmark: \S.* \[(add to [0-9a-f]+|move forward from [0-9a-f]+ to [0-9a-f]+)\]$/;
+/* The commits the remote REMOTE loses by the dry run's destructive LINE (a bookmark moved sideways or backward, or
+   deleted) at operation OP: those it reached from the old position and reaches no more, neither from the new one nor
+   from its other bookmarks as last fetched. Said as a count and the first three, id and subject; a read that fails
+   refuses the plan. */
+async function lostBy(r: VcRepo, op: string, remote: string, line: string): Promise<string> {
+  const m = PUSH_LINE.exec('  ' + line)!, from = /from ([0-9a-f]+)/.exec(m[2])![1], to = / to ([0-9a-f]+)$/.exec(m[2])?.[1];
+  const name = m[1].startsWith('"') ? m[1] : quoted(m[1]), at = `remote=exact:${quoted(remote)}`;
+  const kept = `${to ? `${to} | ` : ''}remote_bookmarks(~exact:${name}, ${at})`;
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '101', '-r', `::${from} ~ ::(${kept}) ~ root()`,
+    '-T', 'commit_id.short(12) ++ " " ++ description.first_line().escape_json() ++ "\\n"', ...snapshot(op)], { ...READ, lossy: false });
+  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj log (the commits a push drops)');
+  const rows = x.out.split('\n').filter(l => l).map(l => {
+    const c = /^([0-9a-f]{12}) (".*")$/.exec(l);
+    if (!c) return unreadable('jj log');
+    let subject = '';
+    for (const u of escapedUnits(JSON.parse(c[2]) as string)) { if (subject.length + u.length > 40) { subject += '…'; break; } subject += u; }
+    return `${c[1]} ${subject || '(no description set)'}`;
+  });
+  if (!rows.length) return ', dropping no commit';
+  return `, dropping ${rows.length > 100 ? 'over 100 commits' : `${rows.length} commit${rows.length === 1 ? '' : 's'}`}: ${rows.slice(0, 3).join(', ')}${rows.length > 3 ? ', …' : ''}`;
+}
 /* p p (BOOKMARKS: the local bookmarks on the change, each by its name exactly, a new one tracked on the remote as it
-   is pushed), p c (the change under a bookmark jj names for it, templates.git_push_bookmark) and p d (the deletions
-   of the bookmarks deleted here). */
+   is pushed), p c (the change under the bookmark jj names for it, templates.git_push_bookmark: named once, at the
+   plan, then passed by that name) and p d (the deletions of the bookmarks deleted here). The remote is the one jj
+   would choose (git.push, else the only remote, else origin), passed by name to the dry runs and the push alike. */
 const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git push', how === 'deleted' ? [] : ['change'], false, async (r, op, [change]) => {
-  let args: string[], what: string;
+  let args: string[], what: string, names: string[] = [];
   if (how === 'bookmarks') {
     const [i, all] = await Promise.all([read(r, op, change.value), readBookmarks(r, op)]);
-    const names = all.filter(b => !b.remote && b.present && !b.conflict && b.commit === i.commit).map(b => b.name);
+    names = all.filter(b => !b.remote && b.present && !b.conflict && b.commit === i.commit).map(b => b.name);
     if (!names.length) signal('user-error', `No bookmark on ${named(i)}: b c makes one, p c pushes it under a new one`);
-    args = names.map(n => '--bookmark=exact:' + quoted(n)); what = names.map(shown).join(', ');
+  }
+  const [target] = (await chosenRemotes(r, await remoteList(r, op), 'git.push')).names, to = '--remote=' + target;
+  if (how === 'bookmarks') {
+    args = [to, ...names.map(n => '--bookmark=exact:' + quoted(n))]; what = names.map(shown).join(', ');
   } else if (how === 'change') {
-    args = ['--change', change.value]; what = named(await read(r, op, change.value));
-  } else { args = ['--deleted']; what = 'the deleted bookmarks'; }
+    const i = await read(r, op, change.value), first = await pushPlan(r, op, [to, '--change', change.value]);
+    const created = /^Creating bookmark (\S+) for revision [a-z]+$/m.exec(first.dry.err)?.[1];
+    const name = created ?? (first.changes.length === 1 ? PUSH_LINE.exec('  ' + first.changes[0])![1] : undefined);
+    if (!name || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name))
+      return signal('user-error', `Edwin cannot tell the bookmark jj would push ${named(i)} under: push it with b c, then p p`);
+    if (!created && !(await readBookmarks(r, op)).some(b => !b.remote && b.present && !b.conflict && b.name === name && b.commit === i.commit))
+      return signal('user-error', `${name} is not on ${named(i)}: b s moves it there, then p p`);
+    args = [to, created ? `--named=${name}=${change.value}` : '--bookmark=exact:' + quoted(name)]; what = named(i);
+  } else { args = [to, '--deleted']; what = 'the deleted bookmarks'; }
   const plan = await pushPlan(r, op, args);
   if (!plan.changes.length) signal('user-error', nothingDone(plan.dry, 'Nothing pushed'));
-  if (plan.remotes.length !== 1) return unreadable('jj git push --dry-run');
-  const remote = whole(plan.remotes[0]);
+  if (plan.remotes.length !== 1 || plan.remotes[0] !== target) return unreadable('jj git push --dry-run');
+  const remote = whole(target), lost = await Promise.all(plan.changes.map(l => FORWARD.test(l) ? '' : lostBy(r, op, target, l)));
   return {
     args: () => ['git', 'push', ...args], name: `Pushing ${what} to ${remote}`, stale: PUSH_STALE,
-    class: plan.changes.every(l => FORWARD.test(l)) ? 'outward' : 'destructive-outward',
-    question: `Push to ${remote}, ${plan.changes.map(whole).join('; ')}?`,
+    class: lost.every(l => !l) ? 'outward' : 'destructive-outward',
+    question: `Push to ${remote}, ${plan.changes.map((l, k) => whole(l) + lost[k]).join('; ')}?`,
     async check() { if ((await pushPlan(r, op, args)).signature !== plan.signature) signal('stale-view-stream', PUSH_STALE); },
     failed: x => remoteFailure(x, 'jj git push'),
     done: x => { const d = report(x); return { kind: 'done', text: d.changes.length ? `Pushed to ${remote}: ${d.changes.join('; ')}` : nothingDone(x, 'Nothing pushed') }; },

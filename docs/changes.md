@@ -7,7 +7,11 @@
   view: `M-x jj-git-fetch` from a file buffer says "Not a jj log or change buffer". The key that started them
   now counts only while the log is unchanged and point is where it was; otherwise they ask. `f f` now asks "Fetch
   from origin?" (the remotes jj would choose, passed to it by name) and is refused when `git.fetch` holds a pattern
-  Edwin cannot resolve to names. A push whose dry run has a line Edwin does not know is refused. A second remote
+  Edwin cannot resolve to names. A push goes to the remote its question named (`git.push`, else the only remote,
+  else origin), even if `git.push` changes meanwhile, and `p c` under the bookmark name its question named. A
+  sideways, backward or deleting push now says how many commits the remote drops and names the first three. A
+  remote whose own output says "Authentication failed" is reported as refusing the push, not as wanting
+  credentials. A push whose dry run has a line Edwin does not know is refused. A second remote
   command is refused while another waits at its question, not only while one runs. Killing the log while a
   fetch or push runs, or cancelling it in the job list, now stops it, and says the remote may have been changed;
   once jj has finished with the remote, the checkout update after it always runs to its end. What ssh or the server

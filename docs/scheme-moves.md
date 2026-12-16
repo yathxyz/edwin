@@ -113,11 +113,12 @@ and the change it is on.
 Scheme commands of the same shape, in a jj log or change view. Scheme passes
 the change at point (for `p p` and `p c`) and nothing else; the host reads the
 remotes, or the push's dry run, at the view's operation, words the question
-naming them whole, and builds the argv (`--bookmark=exact:"NAME"` for each
-local bookmark on the change). A fetch, or a push whose dry run only adds
+naming them whole, and builds the argv (the remote by name, `--bookmark=exact:"NAME"`
+for each local bookmark on the change, `p c`'s bookmark by the name planned).
+Any other push always asks, naming the commits the remote drops. A fetch, or a push whose dry run only adds
 bookmarks or moves them forward, runs unasked on the device key that started
 the command on the log unchanged with point unmoved, and asks a fresh `y`
-otherwise; any other push always asks. `vc-write-commit!` returns `pending`
+otherwise. `vc-write-commit!` returns `pending`
 with what started, and the host runs jj in the background, says the outcome
 and reads the views again. Killing the view or cancelling the job stops it.
 

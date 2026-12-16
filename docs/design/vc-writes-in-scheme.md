@@ -743,19 +743,30 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   not the isolated one of other reads), else the only remote, else `origin`; each is passed as
   `--remote=exact:"NAME"`, so question and argv agree. `git.fetch` entries are patterns to jj: one that is not a
   plain name of a listed remote (a glob, a pattern kind, a name jj quotes), or no `origin` among several remotes,
-  is `refused` rather than guessed at. Push builds its args (`p p`:
-  `--bookmark=exact:"NAME"` for each present, unconflicted local bookmark on the change, read with
-  `readBookmarks`; `p c`: `--change commit_id(X)`; `p d`: `--deleted`) and reads `jj git push ARGS --dry-run` at
-  that operation; nothing to push is `refused` ("Nothing pushed: nothing changed"), more than one destination
-  remote unreadable. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
+  is `refused` rather than guessed at. Push chooses its remote the same way, from `git.push` (a name), and passes
+  it as `--remote=NAME` to both dry runs and the push itself (push's `--remote` is a literal name, not a pattern:
+  `--remote='exact:"x"'` names a remote called `exact:"x"`), so a `git.push` changed after the plan cannot send it
+  elsewhere; the dry run's remote must be that one. Its args (`p p`: `--bookmark=exact:"NAME"` for each present,
+  unconflicted local bookmark on the change, read with `readBookmarks`; `p c`: see below; `p d`: `--deleted`)
+  and `jj git push ARGS --dry-run` read at that operation; nothing to push is `refused` ("Nothing pushed: nothing
+  changed"), more than one destination remote unreadable. `p c` names its bookmark once, at the plan: a first dry
+  run of `--change commit_id(X)` says `Creating bookmark NAME for revision …` (jj's `templates.git_push_bookmark`,
+  read with the user's configuration), and from then on the plan, the check and the push pass
+  `--named=NAME=commit_id(X)`, which creates that bookmark and fails if one of that name appeared meanwhile; a
+  template changed after the plan cannot rename it. When the bookmark already exists (the change pushed before),
+  the dry run's one line names it and it is passed as `--bookmark=exact:"NAME"`, after checking it is on the
+  change. A name that is not plain (`[A-Za-z0-9][A-Za-z0-9._/-]*`) is `refused`. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
   `Bookmark … already matches …`, `Warning: …` and `Hint: …` lines (or `Nothing changed.` alone at the end), then
   `Changes to push to REMOTE:`, each line `  bookmark: NAME [add to|move forward/backward/sideways from … to …|delete
   from …]`, and `Dry-run requested, not pushing.` last; any other line makes the plan unreadable (`refused`
   before a question). All run pinned with `--at-operation`, then `workspace update-stale`, as row 3.
 - Class: fetch is `outward`. A push is `outward` only when every line of the dry run is `bookmark: NAME [add to
   HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; sideways, backward and delete are
-  `destructive-outward` and always asks, naming what the remote loses (the dry
-  run's line). A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
+  `destructive-outward` and always asks, naming what the remote loses: the dry run's line, then `dropping N
+  commits: ID SUBJECT, …` (the first three, subjects escaped and cut at 40 characters; over 100 said as such), or
+  `dropping no commit`. Those are the commits reachable from the old position and neither from the new one nor
+  from the remote's other bookmarks as last fetched (`::OLD ~ ::(NEW | remote_bookmarks(~exact:"NAME",
+  remote=exact:"REMOTE")) ~ root()` at the plan's operation); a log that cannot be read refuses the plan. A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
   `--bookmark=exact:` without force, so jj's own lease refuses it: `rejected`, the remote unchanged.
 - The starting key: `Ed.takeFreshKey` gives it only in the frame, window and selection generation it was pressed
   in (a window showing another buffer bumps the generation, and the view must be the selected window's buffer);
@@ -766,10 +777,12 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   character escaped as `\u{..}` (`whole`, the escape of `asked` without its cut), so two different names never
   ask the same question; a question over 512 characters is `refused`. `f f` asks `Fetch from NAMES?`, the remotes
   it passes.
-- Witness: the pinned operation with a snapshot (`requireOp`), then the remote list unchanged (fetch) or the dry
-  run's remote, lines and remote list unchanged (push). A change gives `stale` with today's texts: "The jj
-  operation changed; refresh with g r before acting" (fetch, another jj operation; in a colocated repository a remote added in Git's configuration becomes one at
-  the snapshot), "The jj fetch remotes changed; nothing fetched. Review them again" (a remote's URL changed), and "The jj push plan changed; nothing pushed. Review it again" (push, either). The
+- Witness: the plan read again first, the remote list and the setting unchanged (fetch) or the dry run's remote,
+  lines and remote list unchanged (push), then the pinned operation with a snapshot (`requireOp`) last, as close
+  to the spawn as it can be (the native order: the plan read again in `beforeWrite`, then `writeAt`'s `verify`).
+  An operation made while the plan was read again is then still seen. A change gives `stale` with today's texts: "The jj
+  operation changed; refresh with g r before acting" (fetch, another jj operation), "The jj fetch remotes changed; nothing fetched. Review them again" (a remote
+  added, or its URL changed, seen first by the list read again), and "The jj push plan changed; nothing pushed. Review it again" (push, either). The
   witness raises it as the host's own `stale`, so the text is said without the `stale-view-stream:` prefix.
 - Background: for a `remote` plan `vc-write-commit!` starts the job and returns `pending` with `NAME… (see
   *vc-process*)`, which Scheme says; the plan leaves its task (the command's end does not stop it), the repository
@@ -779,11 +792,13 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   the remote child has ended, dispatch takes the job's commit fence, so the local children after it (`workspace
   update-stale`) run to their end whatever is cancelled or killed meanwhile; should a cancel win the race to the
   fence, the outcome says the write was done and the checkout update was cancelled before it started.
-- Outcomes: jj's own report as today (`Fetched: …`, `Pushed to origin: …`). A failure that wanted credentials is
-  `unreached` (with today's hint), one the remote or jj's lease refused is `rejected` (with the remote's
-  `remote:` lines, which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; in its `remote:` lines
+- Outcomes: jj's own report as today (`Fetched: …`, `Pushed to origin: …`). A failure is told by jj's own lines
+  and its exit status alone, never by what the remote prints: one that wanted credentials is `unreached` (with
+  today's hint), one jj says the remote refused (`Warning: The remote rejected the following updates:`) or its
+  lease did (`unexpectedly moved on the remote`) is `rejected`, the rest `failed`. Each carries the remote's
+  `remote:` lines (a remote printing "Authentication failed" in them is still `rejected`), which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; in its `remote:` lines
   jj 0.45.1 shows C0 and ESC in caret notation but passes format and C1 characters such as U+202E and U+009B, which
-  the bound removes; its `git:` lines, ssh's and the server's text, come raw), the rest `failed`. `*vc-process*`
+  the bound removes; its `git:` lines, ssh's and the server's text, come raw). `*vc-process*`
   gets a remote run's error output with escape sequences, control and format characters removed;
   `say` and `jj--said` give `unreached` and `rejected` as a `process-error`, as natively. The second remote
   command while one runs is refused in prepare, before any read or question, with today's text; while another
