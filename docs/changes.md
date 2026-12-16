@@ -92,7 +92,7 @@
   its prompt now asks, naming the commit it resolved to ("Commit the staged changes as a fixup of 1a2b3c4 fix, the
   commit main~2 names?"); `c f` on a commit's line still asks nothing. `c f` now refuses a commit not in HEAD's
   history, which `git rebase --autosquash` would not fix up. `c f` runs in the background, its outcome said when
-  it ends, as `C-c C-c` does. A new commit, not only an amend or reword, is now
+  it ends. A new commit, not only an amend or reword, is now
   refused when HEAD moved, or a merge, cherry-pick, revert or rebase began or ended, while its message was written
   ("HEAD changed since c c read it (…); nothing committed"), the message kept; an amend, reword or fixup is refused
   while a merge, cherry-pick or revert is in progress ("Not amended: a merge is in progress; c c concludes it, m a
