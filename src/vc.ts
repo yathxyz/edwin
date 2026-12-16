@@ -519,6 +519,13 @@ async function gitPlace(r: VcRepo, read = false): Promise<GitPlace> {
   return { root, gitDir: admin, commonDir: common, hooks, object, refs };
 }
 
+/* A write refused for want of project trust: a user-error, which the write interface tells apart (untrusted). */
+const untrusted = new WeakSet<object>();
+function untrustedError(text: string): never {
+  const e = new L.SchemeError('user-error', text, []);
+  untrusted.add(e);
+  throw e;
+}
 /* The project must be allowed to run its own commands before a write can use its drivers or hooks.
    Configuration is checked conservatively: a write may change attributes or enter a sequencer, so the
    paths mentioned by its arguments are not necessarily all the paths Git will pass through drivers. */
@@ -544,7 +551,7 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
   if (!driver && !hook) return false;
   if (!await Ed.proc.requestProjectTrust(r.root, command)) {
     const programs = driver ? hook ? 'configured drivers and hooks' : 'configured drivers' : 'hooks';
-    signal('user-error', `git ${sub} in ${r.root} needs project trust to run its ${programs}; not written`);
+    untrustedError(`git ${sub} in ${r.root} needs project trust to run its ${programs}; not written`);
   }
   return true;
 }
@@ -1066,7 +1073,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
   const checkTrust = () => {
     binding?.check();
     if (trustedWrite && !Ed.proc.projectTrusted(r.root))
-      signal('user-error', `Project trust was revoked for ${r.root}; not written`);
+      untrustedError(`Project trust was revoked for ${r.root}; not written`);
   };
   if (checkedIndex) {
     const check = () => { scope!.check(); checkTrust(); };
@@ -1390,5 +1397,5 @@ for (const [side, key, keep] of [
 /* The write that runs in the background, by repository root: one at a time, whichever command started it. */
 const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy };
+  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy, untrusted: e => untrusted.has(e as object) };
 })();

@@ -3238,6 +3238,8 @@ interface VcApi {
   /* what runs in the background, by repository root: Git's remote and sequencer commands, jj's remote
      commands and Scheme's writes (src/vc-write.ts) take the one slot */
   busy: Map<string, string>;
+  /* whether E is a write's refusal for want of project trust (to run hooks or drivers), asked or revoked */
+  untrusted(e: unknown): boolean;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;

@@ -42,6 +42,7 @@ function bounded(text: string) {
 const halt = (kind: VcOutcomeKind, text: string): never => { throw new L.SchemeError(`vc-write-${kind}`, text, []); };
 function outcomeOf(e: unknown) {
   const kind = e instanceof L.SchemeError ? e.kind : '';
+  if (Vc.untrusted(e)) return new Outcome('untrusted', Ed.errorText(e));
   if (kind.startsWith('vc-write-')) return new Outcome(kind.slice(9) as VcOutcomeKind, Ed.errorText(e));
   if (L.isQuit(e)) return new Outcome('cancelled', 'Quit');
   return new Outcome(kind === 'stale-view-stream' ? 'stale' : kind === 'user-error' ? 'refused' : 'failed', Ed.errorText(e));
@@ -290,11 +291,18 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
       identity(t, recover);
       if (!prepared.remote) fence ??= ctx.beginCommit();
     };
-    /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process. */
+    /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process.
+       KEPT bounds what is kept of an output with no bound of its own: its head, and the tail of its error output. */
     const child: VcWriteChild = async (args, opts = {}) => {
-      const { input, onOut, onErr, recover, ...rest } = opts, out: string[] = [], err: string[] = [];
+      const { input, onOut, onErr, recover, kept, ...rest } = opts, out: string[] = [], err: string[] = [];
+      let outLength = 0, errLength = 0;
       const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite, recover),
-        onOut: s => { out.push(s); onOut?.(s); }, onErr: s => { err.push(s); onErr?.(s); } });
+        onOut: s => { if (kept === undefined || outLength < kept) { out.push(s); outLength += s.length; } onOut?.(s); },
+        onErr: s => {
+          err.push(s); errLength += s.length;
+          if (kept !== undefined && errLength > 2 * kept) { const tail = err.join('').slice(-kept); err.length = 0; err.push(tail); errLength = tail.length; }
+          onErr?.(s);
+        } });
       spawned = true;
       if (!recover) children.add(p);
       try {
@@ -305,7 +313,7 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
         } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
         const x = await p.exit;
         if (prepared.remote && !fence) try { fence = ctx.beginCommit(); } catch { /* cancelled first: later children are refused, but RECOVER ones */ }
-        return { ...x, out: out.join(''), err: err.join('') };
+        return { ...x, out: kept === undefined ? out.join('') : out.join('').slice(0, kept), err: kept === undefined ? err.join('') : err.join('').slice(-kept) };
       } finally { children.delete(p); }
     };
     try {
@@ -355,15 +363,16 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
       refusal(); identity(t); bound(t);
       return openMessage(t);
     }
-    if (t.prepared!.remote) { const o = background(t); handed = true; return o; }
+    if (t.prepared!.remote || t.prepared!.background) { const o = background(t); handed = true; return o; }
     const outcome = t.settled = await dispatch(t);
     if (t.orphaned) await orphaned(t, outcome);
     return outcome;
   } catch (e) { return t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
   finally { if (!handed) { t.busy = 'idle'; free(t); } }
 }
-/* A remote write runs on once its command has ended, the keys taken meanwhile: commit! returns pending as it
-   starts, and the host says the outcome, the views read again first whatever it is. The plan leaves its task, so
+/* A remote write, or one the kind runs in the background (a commit whose hooks may take long), runs on once its
+   command has ended, the keys taken meanwhile: commit! returns pending as it starts, and the host says the outcome,
+   the views read again first after a write (after any end of a remote one). The plan leaves its task, so
    the task's end does not stop it; the repository stays held until it ends. Its job, owned by the view, stops
    (the outcome unknown) when the view is killed or the job is cancelled. */
 function background(t: Ticket): Outcome {
@@ -375,9 +384,11 @@ function background(t: Ticket): Outcome {
 
 /* Open the plan's message in the host's buffer, in the selected window, and end the command: a command cannot wait
    for it, since keys wait while it runs. Only a fresh C-c C-c (vc-message-finish) there, in that window, gives the
-   message; the host then checks the plan again, runs it and says the outcome. */
+   message; the host then checks the plan again, runs it and says the outcome. The repository stays held while the
+   message is written, so a view read again meanwhile does not close it. */
 function openMessage(t: Ticket): Outcome {
   const m = t.prepared!.message!, owner = frame(), w = owner.sel!, tab = owner.tab;
+  const held = Ed.holdWorktreeRepo(t.repo);
   let shown: EdBuffer | null = null, binding: unknown;
   /* a refusal here keeps the text for the next plan: a buffer whose window went can never be finished */
   const message = Vc.message({ name: m.name, text: m.text, comment: m.comment, beforeFinish: async (_check, msg) => {
@@ -389,16 +400,17 @@ function openMessage(t: Ticket): Outcome {
   } });
   shown = w.buffer; binding = w.displayBinding;
   m.keep(null);
-  void message.then(msg => msg === null ? undefined : finished(t, msg)).catch(Ed.reportError).finally(() => Ed.scheduleRender());
+  void message.then(msg => msg === null ? undefined : finished(t, msg)).catch(Ed.reportError).finally(() => { held?.(); Ed.scheduleRender(); });
   return new Outcome('pending', `${t.prepared!.name} runs once its message is finished in ${m.name}`);
 }
-/* The message finished: the view still at its listing, the repository the pinned one and free, then the run as
-   commit! starts it. A message whose run did not end done is kept for the next plan. */
+/* The message finished: the view still at its listing (unless the run needs no row of it: its witness checks what
+   the run depends on), the repository the pinned one and free, then the run as commit! starts it. A message whose
+   run did not end done is kept for the next plan. */
 async function finished(t: Ticket, msg: string) {
   let o: Outcome;
   try {
     refusal();
-    if (!t.listing()) halt('refused', 'The view or its listing changed; nothing done');
+    if (!t.prepared!.message!.rowless && !t.listing()) halt('refused', 'The view or its listing changed; nothing done');
     identity(t); idle(t);
     t.release = Ed.holdWorktreeRepo(t.repo); live.add(t);
     o = await dispatch(t, msg);
