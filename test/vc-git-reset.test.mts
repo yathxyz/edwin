@@ -498,6 +498,7 @@ test('refused before anything is asked: while a fetch runs, under the image\'s r
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
   /* a hostile O h: a commit target read in the log view, used in the status view; then the mode as text */
+  const status = E.current;
   await keys('l l');
   const base = short(dir, 'HEAD~1'), atBase = () => goTo(lines().find(l => l.startsWith(base + ' '))!);
   await until(() => E.current.mode === 'git-log-mode' && lines().some(l => l.startsWith(base + ' ')) && !E.current.text.includes('(reading') && !proc.running().length, 'the log');
@@ -521,8 +522,8 @@ test('refused before anything is asked: while a fetch runs, under the image\'s r
     ed.eval('(set! git-test--mode "hard")');
     await refused('git-reset: not the options it takes');
     ed.eval("(set! git-test--mode 'hard)");
-    /* in the status view, which did not issue it */
-    await statusOf(dir);
+    /* in the status view of the same repository, which did not issue it; both views at their listings */
+    Ed.setWindowBuffer(status);
     await refused('Not a target this view issued in its current listing');
   } finally { ed.eval('(set! git-reset-hard git-test--real-hard)'); }
   assert.equal(git(dir, 'log', '-1', '--format=%s').trim(), 'later');
