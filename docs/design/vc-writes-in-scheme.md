@@ -1111,7 +1111,8 @@ Row 10 as built (`src/vc-git.ts`, `src/vc-write.ts`, `src/vc.ts`, `scm/worktree-
   commit", in a trusted project (hooks run only there), HEAD unchanged: a hook refused (git 2.56 prints nothing of
   its own then). The text is the last line of the error output, which the child keeps as a 64 KiB tail (a new
   `kept` bound on the interface's child, as `runLong` has: the head of the output, the tail of the error output),
-  so a hook printing megabytes is not cut short and its reason is said. Any other failure is `failed`. `untrusted`:
+  so a hook printing megabytes is not cut short and its reason is said; the views are read again after it, since a
+  pre-commit hook may have changed the index first. Any other failure is `failed`. `untrusted`:
   `gitWriteTrust`'s refusal (trust declined or revoked) is now marked by `Vc` and `outcomeOf` maps it to
   `untrusted`; native callers still see a user-error. Since commit outcomes are said by the host, the kind is
   tested through a checkout with a filter driver, which Scheme waits for. `unknown`: a timeout (600 s), signal or
