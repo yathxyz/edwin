@@ -3406,14 +3406,15 @@ async function dropStash(r: VcRepo, s: GitStash, child: VcWriteChild, restoring:
   restoring();
   const y = await Vc.run(r, ['log', '--max-count=1', '--format=%s', gone, '--'], { ...READ, lossy: true });
   const subject = y.code === 0 && !badRead(y) ? y.out.replace(/\n$/, '') : '';
-  const dropped = `another stash was pushed as the drop started, and git dropped it (${gone.slice(0, 7)} ${shown(subject)}) instead`;
+  /* with one stash pushed, git dropped the pushed one (at place 0) or the one above S, never S */
+  const dropped = `the stashes moved as the drop started (another program pushed one), and git dropped another (${gone.slice(0, 7)} ${shown(subject)})`;
   const by = `git stash store -m '${subject.replace(/'/g, `'\\''`)}' ${gone} puts it back`;
   let z: EdProcResult;
   try { z = await child(['stash', 'store', '-m', subject || 'Stash dropped by mistake', gone], WRITE); }
   catch (e) { return { kind: 'failed', text: `${dropped}; it was not put back: ${shown(Ed.errorText(e))}; ${shown(by)}` }; }
   if (ended(z)) return { kind: 'unknown', text: `${dropped}; whether it was put back is not known: ${cut(z)}; git stash list shows the stashes, ${shown(by)}` };
   if (z.code !== 0) return { kind: 'failed', text: `${dropped}; it was not put back: ${reason(z)}; ${shown(by)}` };
-  return { kind: 'failed', text: `${dropped}; it is back, as stash@{0}` };
+  return { kind: 'failed', text: `${dropped}; it is back, as stash@{0}, and the one asked about (${s.oid.slice(0, 7)}) is kept: g r shows where` };
 }
 /* z a and z p: a stash applied by its commit, with its staged changes staged again; when those do not apply to the
    index (git says so and changes nothing), applied again without, its changes then unstaged. A conflict stops it,

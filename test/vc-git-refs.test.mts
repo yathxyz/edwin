@@ -1180,10 +1180,34 @@ for (const k of ['z k', 'z p'] as const) test(`${k}: a stash another program pus
   assert.deepEqual(stashes(dir), ['stash@{0} On main: intruder', 'stash@{1} On main: mine'], 'neither stash lost');
   assert.equal(rev(dir, 'stash@{0}'), intruder); assert.equal(rev(dir, 'stash@{1}'), mine);
   assert.equal(lastKind(), 'failed', lastMessage());
-  const what = `another stash was pushed as the drop started, and git dropped it (${intruder.slice(0, 7)} On main: intruder) instead; it is back, as stash@{0}`;
+  const what = `the stashes moved as the drop started (another program pushed one), and git dropped another (${intruder.slice(0, 7)} On main: intruder); it is back, as stash@{0}, and the one asked about (${mine.slice(0, 7)}) is kept: g r shows where`;
   assert.equal(lastMessage(), k === 'z k' ? `process-error: stash@{0} not dropped: ${what}`
     : `process-error: stash@{0} applied, but not dropped: ${what}; z k drops it`);
   if (k === 'z p') assert.equal(read(path.join(dir, 'a.txt')), 'mine\n', 'applied');
+});
+
+for (const end of ['failed', 'cut'] as const) test(`z k: a stash git dropped by mistake that cannot be stored back (${end}) is said with its commit and the command that stores it`, async () => {
+  const dir = await repoOf(`drop-shifted-store-${end}`);
+  write(path.join(dir, 'a.txt'), 'intruder\n'); git(dir, 'stash', 'push', '-qm', 'intruder');
+  const intruder = rev(dir, 'stash@{0}');
+  git(dir, 'stash', 'drop', '-q');
+  write(path.join(dir, 'a.txt'), 'mine\n'); git(dir, 'stash', 'push', '-qm', 'mine');
+  await statusOf(dir);
+  goTo(lines()[0]);
+  await keys('z k'); await asked('Drop stash (stash@{0}): '); await keys('RET'); await question('Drop stash@{0} On main: mine?');
+  let pushed = 0;
+  onSpawn = argv => { if (argv.includes('drop') && !pushed++) git(dir, 'stash', 'store', '-m', 'On main: intruder', intruder); };
+  /* the store child is not run: its exit is a failure, or a kill */
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => argv.includes('store')
+    ? spawn(['git', '--version'], opts, (k, d) => on(k, k === 'exit' ? { ...(d as ProcExit), ...end === 'failed' ? { code: 1 } : { signal: 'SIGKILL' } } : d))
+    : spawn(argv, opts, on);
+  const m = marked();
+  noKind();
+  try { await keys('y'); await done(m); } finally { onSpawn = null; proc.spawn = spawn; }
+  assert.deepEqual(stashes(dir), ['stash@{0} On main: mine'], 'the intruder is not back');
+  assert.equal(lastKind(), end === 'failed' ? 'failed' : 'unknown', lastMessage());
+  assert.ok(lastMessage().includes(`git stash store -m 'On main: intruder' ${intruder} puts it back`), lastMessage());
 });
 
 test('b x in a linked worktree of a bare repository: main, which the bare repository\'s HEAD names and no worktree has, is deleted', async () => {

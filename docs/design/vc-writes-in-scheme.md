@@ -906,10 +906,11 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
   and git takes the commit there. Drop takes no commit: `stash drop` refuses one ("is not a stash reference"),
   so drop and the drop after a pop name `refs/stash@{N}`, checked against the oid just before. git's own line
   for it, `Dropped refs/stash@{N} (OID)`, is then compared with the stash's oid: another program pushing a stash
-  as the drop child spawns shifts the places, and git drops that stash instead. It is stored back at once (`stash
-  store -m SUBJECT OID`, the witness not checking the places for that child), and the outcome is `failed`: "… not
-  dropped: another stash was pushed as the drop started, and git dropped it (OID SUBJECT) instead; it is back, as
-  stash@{0}". If storing it back fails, the outcome says so with the oid and the `git stash store` that recovers
+  as the drop child spawns shifts the places, and git drops another stash (the pushed one, or the one above).
+  That one is stored back at once (`stash store -m SUBJECT OID`, the witness not checking the places for that
+  child), and the outcome is `failed`: "stash@{N} not dropped: the stashes moved as the drop started (another
+  program pushed one), and git dropped another (OID SUBJECT); it is back, as stash@{0}, and the one asked about
+  (OID) is kept: g r shows where". If storing it back fails, the outcome says so with the oid and the `git stash store` that recovers
   it; a line git did not print as expected is `unknown`.
 - Pop is `destructive` and asks "Pop stash@{N} SUBJECT (applied, then dropped)?", which departs from the table
   above (`plain`): it drops the stash, and the rules make every destructive kind ask. It runs as two children,
