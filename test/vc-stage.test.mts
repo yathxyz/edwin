@@ -266,7 +266,7 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   await unfold('modified   a.txt');
   goTo('+L18');
   await keys('V x');
-  assert.equal(E.prompt, 'Discard 1 selected line (line 7 of hunk @@ -14,7 +14,7 @@) of the unstaged changes to a.txt? (y or n) ');
+  assert.equal(E.prompt, 'Discard 1 selected line (diff line 7 of hunk @@ -14,7 +14,7 @@) of the unstaged changes to a.txt? (y or n) ');
   await keys('y');
   assert.equal(read(path.join(work, 'a.txt')), text(N.map(l => (l === 'l17' ? 'L17' : l)).filter(l => l !== 'l18')));
   /* a whole file: as the index has it */

@@ -63,8 +63,9 @@
   cannot take the branch's lock) says so ("main not moved, but git reset changed the index or the work tree
   before it failed: …"), not "Not reset". `x` on a hunk or on selected lines now says which part, which hunk
   and which lines ("Discard hunk @@ -14,7 +14,7 @@ of the unstaged changes to a.txt?", "Discard 2 selected
-  lines (lines 7–8 of hunk @@ -14,7 +14,7 @@) of the staged changes to a.txt?"), and on an untracked directory
-  names the files in it ("Delete untracked 2 files: drafts/a, drafts/b?"). `x` now refuses an intent-to-add
+  lines (diff lines 7–8 of hunk @@ -14,7 +14,7 @@) of the staged changes to a.txt?"), and on an untracked
+  directory names the files in it ("Delete untracked 2 files: drafts/a, drafts/b?"); one holding too many to name
+  whole is refused with the `git clean -f -d -- DIR/` to run in a terminal. `x` now refuses an intent-to-add
   file (`git add -N`), which it used to empty, and the rename it shows as, which it did not restore; and a
   deleted file whose place a directory has taken, which git would delete with the ignored files in it. `x` now
   says what it did ("Discarded the unstaged changes to a.txt", "Deleted untracked x"; "Deleted untracked u/a; u/

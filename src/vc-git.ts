@@ -3616,12 +3616,16 @@ const discardKind: VcWriteOp = { backend: 'git', operands: ['file'], async prepa
     if (!t.lines) what = `${hunk} of ${changes}`;
     else {
       const ls = [...t.lines].sort((a, b) => a - b), lo = ls[0] + 1, hi = ls[ls.length - 1] + 1;
-      what = `${ls.length} selected line${ls.length === 1 ? '' : 's'} (${lo === hi ? `line ${lo}` : `lines ${lo}–${hi}`} of ${hunk}) of ${changes}`;
+      what = `${ls.length} selected line${ls.length === 1 ? '' : 's'} (${lo === hi ? `diff line ${lo}` : `diff lines ${lo}–${hi}`} of ${hunk}) of ${changes}`;
     }
   }
   const question = `${t.part === 'untracked' ? 'Delete' : 'Discard'} ${what}?`;
-  if (question.length > QUESTION_LENGTH)
-    signal('user-error', `Not discarded: naming ${files.length > 1 ? 'every file' : 'the file'} whole makes the question longer than ${QUESTION_LENGTH} characters; ${files.length > 1 ? 'x on each file discards them one at a time' : 'use git in a terminal'}`);
+  if (question.length > QUESTION_LENGTH) {
+    const dir = files.length === 1 && t.part === 'untracked' && files[0].path.endsWith('/') ? files[0].path : null;
+    signal('user-error', dir !== null
+      ? `Not discarded: naming every file in ${pathLabel(dir)} whole makes the question longer than ${QUESTION_LENGTH} characters; git clean -f -d -- ${pathLabel(dir)} in a terminal deletes it`
+      : `Not discarded: naming ${files.length > 1 ? 'every file' : 'the file'} whole makes the question longer than ${QUESTION_LENGTH} characters; ${files.length > 1 ? 'x on each file discards them one at a time' : 'use git in a terminal'}`);
+  }
   const said = `${t.part === 'untracked' ? 'Deleted' : 'Discarded'} ${what}`;
   const onDisk = (p: string) => !!Ed.host.files?.tree?.entry(join(r.root, p.replace(/\/$/, '')));
   return { class: 'destructive', question, name: `git ${args[0]}`, refresh: () => refreshViews(r),

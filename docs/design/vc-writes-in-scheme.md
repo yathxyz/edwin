@@ -1021,7 +1021,8 @@ hunk, line and preimage cases still in `test/vc-stage.test.mts`; `test/vc-histor
   range in the hunk, all from the host's own record of the target, so a target Scheme kept for another hunk of the
   same file is asked about as itself; a question over
   512 characters is refused, saying what to run instead (`git reset --MODE OID` in a terminal for a reset; `x` on
-  each file for a part; git in a terminal for one file whose name alone is too long).
+  each file for a part; `git clean -f -d -- DIR/` for one untracked directory; git in a terminal for one file
+  whose name alone is too long).
 - Odd paths. Discard passes literal pathspecs after `--` to `checkout` and `clean`, and hunks and lines as a
   patch on `git apply`'s stdin, as the native command did; the suite discards `-f`, `new\nline`, `:(glob)*` and
   `*` one by one, whole and by hunk, tracked and untracked, and checks the others are untouched.

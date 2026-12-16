@@ -950,7 +950,7 @@ test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named
   assert.equal(lastKind(), 'done');
   assert.equal(lastMessage(), `café reset to ${short(dir, base)} base (soft)`);
   await reset('m', 'café', second, `Mixed reset café to ${short(dir, second)} second, discarding the staged changes to a.txt from the index (leaving the work tree as is)?`, 'n');
-  /* a branch whose name is not UTF-8: refused (by the read before the prompt), nothing moved */
+  /* a branch whose name is not UTF-8: refused by the read before the prompt, nothing moved */
   git(dir, 'switch', '-q', 'main');
   const bytesRef = Buffer.concat([Buffer.from(path.join(dir, '.git', 'refs', 'heads') + path.sep), Buffer.of(0x62, 0xff)]);
   fs.writeFileSync(bytesRef, second + '\n');
@@ -960,7 +960,8 @@ test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named
   await keys('O s');
   if (E.mini) await answer('HEAD~1');
   await yesIfAsked(m);
-  assert.match(lastMessage(), /not UTF-8/);
+  assert.ok(!E.mini && !E.prompt, 'nothing asked');
+  assert.equal(lastMessage(), 'process-error: git symbolic-ref failed (its output is not UTF-8 text): see *vc-process*');
   assert.deepEqual(writes(n), []);
   assert.equal(fs.readFileSync(bytesRef, 'utf8'), second + '\n');
   fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
@@ -988,7 +989,7 @@ test('x on a hunk or selected lines: the question says which part, which hunk by
   m = marked();
   await keys('x');
   const at = git(dir, 'diff').split('\n'), first = at.indexOf('+U20') - at.findIndex(l => l.startsWith('@@'));
-  await question(`Discard 2 selected lines (lines ${first}–${first + 1} of hunk ${unstaged}) of the unstaged changes to f.txt?`); await keys('n'); await done(m);
+  await question(`Discard 2 selected lines (diff lines ${first}–${first + 1} of hunk ${unstaged}) of the unstaged changes to f.txt?`); await keys('n'); await done(m);
   /* Scheme holding the staged hunk's target, the unstaged one at point: the question names the staged hunk it holds */
   const stagedRow = lines().findLastIndex(l => l.startsWith('modified   f.txt'));
   goTo(lines()[stagedRow]); await keys('TAB'); goTo(lines().slice(stagedRow).find(l => l === '+S2')!);
@@ -1048,6 +1049,19 @@ test('the questions name each file a directory holds: O h over an untracked dire
   assert.equal(lastMessage(), 'Deleted untracked u/gone; u/ is left, holding files git ignores');
   assert.equal(read(path.join(dir, 'u', 'kept.log')), 'ignored\n');
   assert.equal(fs.existsSync(path.join(dir, 'u', 'gone')), false);
+  /* one directory holding too many files to name whole: refused, with the git clean to run */
+  for (let k = 0; k < 12; k++) write(path.join(dir, 'big', `${'b'.repeat(40)}${k}`), 'x\n');
+  await statusOf(dir);
+  goTo('big/');
+  const n = proc.calls.length;
+  m = marked();
+  noKind();
+  await keys('x'); await done(m);
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), 'Not discarded: naming every file in big/ whole makes the question longer than 512 characters; git clean -f -d -- big/ in a terminal deletes it');
+  assert.deepEqual(writes(n), []);
+  assert.equal(fs.readdirSync(path.join(dir, 'big')).length, 12);
 });
 
 test('O m says plainly when a staged version exists nowhere else, and names an intent-to-add entry it drops', async () => {
