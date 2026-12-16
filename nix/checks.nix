@@ -691,8 +691,21 @@ in
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:
   # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused, a
   # file target issued for another change refused; nothing under the replay.
-  # Resets (test/vc-history.test.mts): O s, O m and O h (asking: n writes nothing), the untracked files a hard reset
-  # overwrites named; a macro's y and state changed while asking refused; the image's replay refused.
+  # Resets and discards (test/vc-git-reset.test.mts), Scheme over the write interface: O s by update-ref's
+  # compare-and-swap, O m and O h asking with the files they discard and the untracked files they overwrite named
+  # (n writes nothing), each file a directory holds by name, sorted, a submodule's checkout git leaves not named,
+  # one that cannot be verified or a file marked assume-unchanged refused; O m naming staged versions it loses and
+  # intent-to-add entries it drops; HEAD moved, a file written or created, or the commit pruned after the question
+  # stale, a branch moved as update-ref starts not moved, HEAD moved as git reset starts unknown, a hard reset failing
+  # on the branch's lock after writing said so; café read strictly, its Latin-1 twin not moved; a merge refused, also
+  # behind a stopped rebase, O s over a conflicted index refused, a rebase, an unborn branch and a linked worktree
+  # reset; x on a part naming every file, a hunk and selected lines named by part, header and range (also for a
+  # target Scheme kept), odd names (* and :(glob)* whole) by literal pathspecs, a clean stopped partway naming what
+  # it deleted, a directory left holding ignored files said, a conflict, a submodule, an intent-to-add file and a
+  # deleted file a directory replaced refused, a file written after the question stale, a file target from another
+  # view or listing refused;
+  # escaping, a question too long refused; busy, a macro's y and the replay refused; C-g and a killed view at the
+  # plan, the question and the child.
   # Checkout, branches, tags and stashes (test/vc-git-refs.test.mts), Scheme over the write interface: b b refused
   # (failed) when local changes are in the way and carrying them when not, detaching HEAD from a log line and naming
   # the commit left behind; b c, b n, b x (an unmerged branch asked with its count, deleted by update-ref -d with
@@ -805,12 +818,12 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off|save first:|separate consent' \
-          ${edwin}/edwin/test/vc-{commit,history,remote,rebase,sequencer}.test.mts
+          ${edwin}/edwin/test/vc-{commit,remote,rebase,sequencer}.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';

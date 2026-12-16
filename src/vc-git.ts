@@ -404,7 +404,8 @@ async function gitStatePaths(r: VcRepo, index = false) {
   if (fields.length !== n && (!index || fields.length !== n + 1)) signal('user-error', 'Cannot identify Git administration paths');
   return fields;
 }
-async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]): Promise<GitSeq | null> {
+/* PAST_REBASE: a merge, cherry-pick or revert also behind a stopped rebase or am, as git reset sees it */
+async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[], pastRebase = false): Promise<GitSeq | null> {
   const [format, ...paths] = statePaths ?? await gitStatePaths(r);
   const [rm, ra, sq, mh, ...pseudo] = paths.map(p => (p.startsWith('/') ? p : join(r.root, p)));
   const files = Ed.host.files;
@@ -429,7 +430,7 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]
   } else await Promise.all(PSEUDO.map(async (name, i) => { const oid = await first(pseudo[i]); if (OID.test(oid)) heads.set(name, oid); }));
   const commit = async (oid: string | undefined): Promise<GitCommit | null> => (oid && OID.test(oid) ? (await readLog(r, ['--max-count=1', oid]))[0] || { oid, hash: oid.slice(0, 7), subject: '' } : null);
   const none: GitSeq = { op: 'merge', current: null, branch: null, onto: null, orig: null, step: 0, of: 0, todo: [] };
-  const dir = isDir(rm) ? rm : isDir(ra) ? ra : null;
+  const dir = pastRebase ? null : isDir(rm) ? rm : isDir(ra) ? ra : null;
   if (dir) {
     const apply = dir === ra, at = (f: string) => dir + '/' + f;
     const [step, of] = await Promise.all([num(at(apply ? 'next' : 'msgnum')), num(at(apply ? 'last' : 'end'))]);
@@ -2321,8 +2322,21 @@ function patchOf(v: GitStatus, t: GitTarget, files: GitFile[], reverse: boolean)
   return VcDiff.patch(diffs, picks, reverse);
 }
 
+const STALE_STATUS = 'Git status changed or could not be verified; nothing was written. Review the refreshed status and try again';
 function staleStatus(): never {
-  return signal('user-error', 'Git status changed or could not be verified; nothing was written. Review the refreshed status and try again') as never;
+  return signal('user-error', STALE_STATUS) as never;
+}
+
+/* The untracked paths the status read under FILES, untracked rows: what git clean deletes */
+function untrackedUnder(m: GitModel, files: GitFile[]): string[] {
+  const roots = new Set(files.map(f => f.path)), paths: string[] = [];
+  for (const path of m.untrackedPaths ?? []) {
+    if (roots.has(path)) paths.push(path);
+    else for (let k = path.indexOf('/'); k >= 0; k = path.indexOf('/', k + 1)) {
+      if (roots.has(path.slice(0, k + 1))) { paths.push(path); break; }
+    }
+  }
+  return paths;
 }
 
 /* Freeze the selected paths and their preimages before asking. At the runner's write boundary,
@@ -2331,15 +2345,7 @@ function staleStatus(): never {
 function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[], whole = true): (repo?: VcRepo) => Promise<void> {
   const m = v.model, specs = pathspecs(files, true), untracked = part === 'untracked';
   if (!m.indexRevision || !specs.length || untracked && !m.untrackedPaths) staleStatus();
-  const paths = new Set<string>(), roots = untracked ? new Set(files.map(f => f.path)) : null;
-  if (roots) {
-    for (const path of m.untrackedPaths!) {
-      if (roots.has(path)) paths.add(path);
-      else for (let k = path.indexOf('/'); k >= 0; k = path.indexOf('/', k + 1)) {
-        if (roots.has(path.slice(0, k + 1))) { paths.add(path); break; }
-      }
-    }
-  } else for (const p of filePaths(files)) paths.add(p);
+  const paths = new Set(untracked ? untrackedUnder(m, files) : filePaths(files)), roots = untracked ? new Set(files.map(f => f.path)) : null;
   if (!paths.size) staleStatus();
   for (const p of paths) {
     // ls-files leaves a nested worktree as an opaque directory. Its listing
@@ -2592,38 +2598,6 @@ async function refreshSelectedStatus(b: EdBuffer, v: GitStatus, delta: HunkInsta
     await refreshSelectedStatus(b, v, delta, seq, ver, base);
   }
 }
-
-/* Discard retains its native writer and question. */
-async function act(what: string, actOn: (v: GitStatus, t: GitTarget) => Promise<void>) {
-  const b = cur(), v = statusOf(b);
-  const why = Ed.proc.refusal();
-  if (why) signal('process-error', why);
-  const t = target(b);
-  if (!t) { Ed.message(`Nothing to ${what} here`); return false; }
-  try { await actOn(v, t); }
-  finally { if (E.buffers.includes(b)) await refresh(b); }
-  return false;
-}
-
-CMD('git-status-discard', '', '', 'Discard what is at point, after asking (x): delete an untracked file or directory; put an unstaged file, hunk or the selected lines back as the index has them; take a staged one out of both the index and the work tree (refused where the work tree has other changes there). A conflict is not discarded.', () =>
-  act('discard', async (v, t) => {
-    if (t.part === 'unmerged') signal('user-error', 'A conflict is not discarded here: resolve it, then stage it with s');
-    const files = t.file ? [t.file] : v.model[t.part];
-    if (files.some(f => f.gitlink)) signal('user-error', 'A submodule is not discarded here: use Git in the submodule');
-    let args: string[], patch: string | undefined;
-    if (t.part === 'untracked') args = ['clean', '-f', '-d', '-q', '--', ...pathspecs(files, false)];
-    else if (t.part === 'unstaged' && t.hunk === undefined) args = ['checkout', '-q', '--no-recurse-submodules', '--', ...pathspecs(files, false)];
-    else {
-      const p = patchOf(v, t, files, true);
-      if (!p) { Ed.message('No change selected'); return; }
-      patch = p;
-      args = t.part === 'staged' ? applyArgs('--reverse', '--index') : applyArgs('--reverse');
-    }
-    const r = v.repo, check = Vc.origin(r), preimages = checkPreimages(v, t.part, files), it = named(v, t);
-    if (!await Ed.yesOrNo(`${t.part === 'untracked' ? 'Delete' : 'Discard'} ${it}?`, check, true)) { Ed.message('Nothing discarded'); return; }
-    check();
-    await git(v, args, async () => { check(); await preimages(); check(); }, patch);
-  }));
 
 /* ---------- committing ---------- */
 /* A commit's hooks may run a whole test suite and print as much as they like (git sends what they print to its
@@ -2968,63 +2942,6 @@ async function newName(r: VcRepo, kind: 'branch' | 'tag', name: string): Promise
   return name;
 }
 
-/* Run OP on the current buffer's git repository (a jj workspace refused), then read its status and log buffers
-   again, whether it worked or not: a conflict it left, or a moved HEAD, is shown. */
-async function historyOp(op: (r: VcRepo, at: HistoryPlace) => Promise<void>): Promise<false> {
-  const b = cur(), r = gitRepo(JJ_HISTORY), at = historyPlace(b), release = Ed.holdWorktreeRepo(r);
-  let err: unknown = null;
-  try { await op(r, at); } catch (e) { err = e; } finally { release?.(); }
-  await refreshViews(r);
-  if (err) throw err;
-  return false;
-}
-
-/* O s, O m and O h: only the soft reset leaves both the index and work tree alone. */
-async function reset(r: VcRepo, place: HistoryPlace, mode: 'soft' | 'mixed' | 'hard') {
-  const check = Vc.origin(r), [refs, initialRef] = await Promise.all([readRefs(r), symbolicHead(r)]);
-  check();
-  const head = initialRef === null ? 'HEAD' : shown(shortRef(initialRef)), Mode = mode[0].toUpperCase() + mode.slice(1);
-  const rev = await ask(`${Mode} reset ${head} to`, refNames(refs), place.commit ?? 'HEAD');
-  check();
-  const oid = await commitOf(r, rev), what = await described(r, oid);
-  check();
-  let beforeWrite: VcRunOptions['beforeWrite'];
-  if (mode !== 'soft') {
-    const capture = async () => {
-      const [m, damage] = await Promise.all([readStatus(r), mode === 'hard' ? overwritten(r, oid) : null]);
-      check();
-      const tracked = mode === 'hard' ? [...m.staged, ...m.unmerged, ...m.unstaged] : [...m.staged, ...m.unmerged];
-      return { m, damage, tracked, records: JSON.stringify(tracked.map(f => [f.path, f.orig, f.record])) };
-    };
-    const before = await capture(), paths = new Set(filePaths(before.tracked)), places: GitModel['places'] = new Map();
-    if (before.m.ref !== initialRef) signal('user-error', 'HEAD changed while preparing the reset; nothing reset');
-    for (const p of before.damage?.files ?? []) paths.add(gitPath(p));
-    if (mode === 'hard') await statusPlaces(r, paths, places);
-    check();
-    const lost = before.damage?.lost ?? [];
-    const also = lost.length === 0 ? ''
-      : `, and overwriting ${lost.length === 1 ? 'the untracked ' + (lost[0].endsWith('/') ? 'directory' : 'file') : lost.length + ' untracked files'} ${lost.slice(0, 3).map(p => pathLabel(gitPath(p))).join(', ')}${lost.length > 3 ? ', …' : ''}`;
-    const q = mode === 'hard' ? `Hard reset ${head} to ${what}, discarding every uncommitted change to tracked files${also}?`
-      : `Mixed reset ${head} to ${what}, discarding staged changes from the index (leaving the work tree as is)?`;
-    if (!await Ed.yesOrNo(q, check, true)) { Ed.message('Nothing reset'); return; }
-    beforeWrite = async () => {
-      check();
-      const [now, target] = await Promise.all([capture(), resolve(r, rev)]);
-      check();
-      if (now.m.ref !== before.m.ref || now.m.oid !== before.m.oid || target !== oid)
-        signal('user-error', 'HEAD or the reset target changed while asking; nothing reset');
-      if (now.records !== before.records || JSON.stringify(now.damage) !== JSON.stringify(before.damage))
-        signal('user-error', 'The files or index affected by the reset changed while asking; nothing reset');
-      if (mode === 'hard') await statusPlaces(r, paths, places, true);
-      check();
-    };
-  }
-  check();
-  const x = await gitWrite(r, ['reset', '-q', '--' + mode, oid, '--'], beforeWrite);
-  if (x.code !== 0) refused(x, 'Not reset');
-  Ed.message(`${head} reset to ${what} (${mode})`);
-}
-
 /* The untracked or ignored files a hard reset to OID would overwrite, which git does without a word: those at a
    path OID tracks, under one (a directory where OID has a file), or at a directory of one (a file where OID has a
    directory). ls-files names a wholly untracked directory with a trailing / (and not at all one standing where the
@@ -3058,10 +2975,11 @@ async function overwritten(r: VcRepo, oid: string) {
      is in is named whole. */
   if (read.length) for (const p of await list(['ls-files', '-z', '--others', '--full-name', '--', ...read.map(d => ':(top,literal)' + d)], 'git ls-files')) if (under(p) || dirs.has(p.endsWith('/') ? p : p + '/')) lost.add(p);
   const paths = [...lost].sort(), dirsLost = paths.filter(p => p.endsWith('/') && gitPath(p).isWellFormed());
-  // Keep the existing directory labels, but also witness their contents.
+  /* LOST names a directory by its label; FILES lists what is in it instead, to be witnessed file by file. A nested
+     repository is listed again as itself (its / kept), so it stays, as does a name that is not UTF-8. */
   const filesLost = dirsLost.length ? await list(['ls-files', '-z', '--others', '--full-name', '--',
     ...dirsLost.map(p => ':(top,literal)' + gitPath(p))], 'git ls-files') : [];
-  return { lost: paths, files: [...new Set([...paths, ...filesLost])].sort() };
+  return { lost: paths, files: [...new Set([...paths.filter(p => !dirsLost.includes(p)), ...filesLost])].sort() };
 }
 /* The files git left in conflict. */
 async function conflicted(r: VcRepo): Promise<string[]> {
@@ -3091,9 +3009,6 @@ async function unmerged(r: VcRepo, what: string) {
   const files = await conflicted(r);
   if (files.length) signal('user-error', `${what}: ${listed(files)} ${files.length === 1 ? 'is' : 'are'} in conflict; resolve and stage ${files.length === 1 ? 'it' : 'them'} (s) first`);
 }
-CMD('git-reset-soft', '', '', 'Reset HEAD to the commit at point, or one asked for (O s): the index and the work tree stay.', () => historyOp((r, b) => reset(r, b, 'soft')));
-CMD('git-reset-mixed', '', '', 'Reset HEAD and the index to the commit at point, or one asked for (O m), after asking: the work tree stays.', () => historyOp((r, b) => reset(r, b, 'mixed')));
-CMD('git-reset-hard', '', '', 'Reset HEAD, the index and the work tree to the commit at point, or one asked for (O h), after asking: uncommitted changes to tracked files are lost.', () => historyOp((r, b) => reset(r, b, 'hard')));
 
 /* ---------- checkout, branches, stashes and tags: kinds of the write interface ----------
    The commands are Scheme (scm/worktree-git.scm). %git-ref-read reads in the minibuffer what each acts on, with the
@@ -3488,9 +3403,244 @@ const stashDropKind: VcWriteOp = { backend: 'git', operands: ['stash'], async pr
       return { kind: 'done', text: firstLine(x.out).replace(/^Dropped refs\/stash@/, 'Dropped stash@') || `Dropped ${s.name}` };
     } };
 } };
+/* A status check (checkPreimages, statusPlaces) that finds the files changed: stale, not refused. */
+async function staleAs<T>(f: () => Promise<T> | T): Promise<T> {
+  try { return await f(); }
+  catch (e) { if (e instanceof L.SchemeError && e.kind === 'user-error' && Ed.errorText(e) === STALE_STATUS) isStale(STALE_STATUS); throw e; }
+}
+/* OID as a question names it: its short hash and its subject, whole. */
+async function questioned(r: VcRepo, oid: string): Promise<string> {
+  const [c] = await readLog(r, ['--max-count=1', oid]);
+  return c ? `${c.hash} ${whole(c.subject)}` : oid.slice(0, 7);
+}
+/* FILES as a question names them, each whole and once, sorted (pathLabel escapes a name's `,` and `>`) */
+const fileList = (files: Pick<GitFile, 'path' | 'orig'>[]) => [...new Set(files.map(f => pathPair(f.path, f.orig)))].sort().join(', ');
+const one = (names: string[], s: string, p: string) => `${listed(names)} ${names.length === 1 ? s : p}`;
+/* A ref name as git holds it (a code unit a byte) as strict UTF-8 text, else null */
+const refText = (raw: string) => { const text = gitPath(raw); return text.isWellFormed() ? text : null; };
+/* The files marked assume-unchanged (lower case in ls-files -v), whose changes status hides */
+async function assumed(r: VcRepo): Promise<string[]> {
+  const x = await Vc.run(r, ['ls-files', '-v', '-z'], { ...READ, rawStdout: true, lossy: true });
+  if (x.code !== 0 || badRead(x)) failed(x, 'git ls-files');
+  return x.out.split('\0').filter(e => /^[a-z] /.test(e)).map(e => gitPath(e.slice(2)));
+}
+/* An unstaged git add -N entry, or a rename shown because of one: the index holds none of its content */
+const intentToAdd = (f: GitFile) => f.label === X_LABEL.A || f.orig !== null;
+
+/* O s, O m and O h: HEAD (the branch it names, or a detached HEAD) reset to a commit. What a reset discards is read
+   once, by the plan: HEAD and the commit it is at, a merge, cherry-pick or revert in progress (refused: m a, A a or
+   _ a abort it; a rebase or git am may be reset in), conflicts (refused for soft, as git does), and, for a mixed or
+   hard reset, the index's revision and its staged and conflicted files, for a hard one its unstaged files too, the
+   assume-unchanged ones (refused) and the untracked files it would overwrite, each file's entry on disk. The
+   question names them all, whole; the witness reads them again, and the commit, right before git runs. A soft reset
+   is update-ref's compare-and-swap from the commit read; after a mixed or hard reset ORIG_HEAD is checked against
+   it, and after one that failed what it changed is read again. */
+type ResetMode = 'soft' | 'mixed' | 'hard';
+const Mode = (mode: ResetMode) => mode[0].toUpperCase() + mode.slice(1);
+async function resetRead(r: VcRepo, mode: ResetMode, oid: string) {
+  /* the index pinned before status reads it, as the status view reads it */
+  const indexFile = mode === 'soft' ? null : await Ed.worktreeIndexFileRevision(r);
+  const state = await gitStatePaths(r, mode !== 'soft');
+  const shared = state.length === seqNames.length + 2 ? state.pop()! : '';
+  const index = mode === 'soft' ? null : await Ed.worktreeIndexRevision(r, { path: shared, before: indexFile });
+  const [m, seq, damage, hidden] = await Promise.all([readStatus(r), readSeq(r, false, state, true),
+    mode === 'hard' ? overwritten(r, oid) : null, mode === 'hard' ? assumed(r) : []]);
+  const staged = [...m.unmerged, ...m.staged], unstaged = new Set(m.unstaged.map(f => f.path));
+  const dirty = mode === 'hard' ? [...staged, ...m.unstaged.filter(f => !f.gitlink)] : staged;
+  const op = seq?.op ?? null, records = (fs: GitFile[]) => fs.map(f => [f.path, f.orig, f.record]);
+  return { ref: m.ref === null ? null : refText(m.ref), rawRef: m.ref, oid: m.oid, op, index, unmerged: m.unmerged, staged, dirty,
+    stagedOnly: mode === 'mixed' ? m.staged.filter(f => unstaged.has(f.path)) : [],
+    intent: mode === 'mixed' ? m.unstaged.filter(intentToAdd) : [], hidden, lost: damage?.lost ?? [], files: damage?.files ?? [],
+    key: JSON.stringify([m.ref, m.oid, op, index, records(staged), mode === 'soft' ? [] : records(m.unstaged), hidden, damage]) };
+}
+const ABORTS: Partial<Record<GitSeqOp, string>> = { merge: 'm a', 'cherry-pick': 'A a', revert: '_ a' };
+const resetKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepare(r, [t], options) {
+  const mode = options.length === 1 && options[0] instanceof L.Sym && ['soft', 'mixed', 'hard'].includes(options[0].name)
+    ? options[0].name as ResetMode : signal('user-error', 'git-reset: not the options it takes') as never;
+  const oid = OID.test(t.value) && await resolve(r, t.value) === t.value ? t.value : signal('user-error', `Not a commit: ${shown(t.label)}`) as never;
+  const before = await resetRead(r, mode, oid);
+  if (before.rawRef !== null && before.ref === null)
+    signal('user-error', `Not reset: the name of the branch HEAD is on is not UTF-8; git reset --${mode} ${oid} in a terminal resets`);
+  if (before.op) signal('user-error', `Not reset: a ${before.op} is in progress; ${ABORTS[before.op]} aborts it`);
+  if (mode === 'soft' && before.unmerged.length) {
+    const names = before.unmerged.map(f => f.path), it = names.length === 1 ? 'it' : 'them';
+    signal('user-error', `Not reset: a soft reset keeps the index, and ${one(names, 'is', 'are')} in conflict there; resolve and stage ${it} (s), or reset with O m or O h`);
+  }
+  if (mode !== 'soft' && !before.index) signal('user-error', 'Not reset: Git\'s index cannot be verified; nothing done');
+  if (before.hidden.length)
+    signal('user-error', `Not reset: ${one(before.hidden, 'is', 'are')} marked assume-unchanged, so git status does not show changes to ${before.hidden.length === 1 ? 'it' : 'them'}; git reset --hard ${oid} in a terminal resets`);
+  /* each file a hard reset discards or overwrites, by its entry on disk; one that cannot be identified (a name that
+     is not UTF-8, a repository of its own git does not look into) is refused, never asked about */
+  const paths = new Set(mode === 'hard' ? [...filePaths(before.dirty), ...before.files.map(gitPath)] : []), places: GitModel['places'] = new Map();
+  await statusPlaces(r, paths, places);
+  const unknown = [...paths].filter(p => p.endsWith('/') || !places.get(p));
+  if (unknown.length) signal('user-error', `Not reset: ${listed(unknown)} cannot be verified (a name that is not UTF-8, or a repository of its own); git reset --hard ${oid} in a terminal resets`);
+  const head = before.ref === null ? 'HEAD' : shortRef(before.ref), what = await described(r, oid);
+  let question: string | undefined;
+  if (mode !== 'soft') {
+    const at = `${Mode(mode)} reset ${whole(head)} to ${await questioned(r, oid)}`, clauses: string[] = [];
+    if (mode === 'mixed') {
+      if (before.staged.length) clauses.push(`discarding the staged changes to ${fileList(before.staged)} from the index`);
+      if (before.stagedOnly.length) clauses.push(`the staged version of ${fileList(before.stagedOnly)} lost, as the work tree does not have it`);
+      if (before.intent.length) clauses.push(`dropping the intent-to-add entr${before.intent.length === 1 ? 'y' : 'ies'} of ${fileList(before.intent.map(f => ({ path: f.path, orig: null })))}`);
+      question = `${at}, ${clauses.length ? clauses.join(', ') : 'with nothing staged'} (leaving the work tree as is)?`;
+    } else {
+      const lost = before.files.map(p => pathLabel(gitPath(p))).sort();
+      if (before.dirty.length) clauses.push(`discarding the uncommitted changes to ${fileList(before.dirty)}`);
+      if (lost.length) clauses.push(`overwriting ${lost.length === 1 ? 'the untracked file' : lost.length + ' untracked files'} ${lost.join(', ')}`);
+      question = `${at}${clauses.length ? ', ' + clauses.join(', and ') : ''}?`;
+    }
+    if (question.length > QUESTION_LENGTH)
+      signal('user-error', `Not reset: naming whole what it would discard makes the question longer than ${QUESTION_LENGTH} characters; git status shows it, and git reset --${mode} ${oid} in a terminal resets`);
+  }
+  const said = `${shown(head)} reset to ${what} (${mode})`;
+  return { class: mode === 'soft' ? 'plain' : 'destructive', question, name: `git reset --${mode}`, refresh: () => refreshViews(r),
+    async witness() {
+      if (await resolve(r, oid) !== oid) isStale('The commit to reset to is gone; nothing reset');
+      const now = await resetRead(r, mode, oid);
+      if (now.rawRef !== before.rawRef || now.oid !== before.oid) isStale('HEAD moved since the plan; nothing reset');
+      if (now.key !== before.key) isStale('The files or the index the reset affects changed since the plan; nothing reset');
+      await staleAs(() => statusPlaces(r, paths, places, true));
+      return true;
+    },
+    async run(child) {
+      if (mode === 'soft') {
+        /* the branch HEAD names (or a detached HEAD itself) moved from the commit read, else nothing; ORIG_HEAD where
+           HEAD was, as git reset sets it */
+        const old = before.oid ?? '0'.repeat(oid.length);
+        const steps = before.ref === null ? ['option no-deref', `update HEAD ${oid} ${old}`] : [`update ${before.ref} ${oid} ${old}`];
+        if (before.oid) steps.push(`update ORIG_HEAD ${before.oid}`);
+        const x = await child(['update-ref', '-m', `reset: moving to ${oid}`, '--stdin'], { ...WRITE, input: ['start', ...steps, 'commit', ''].join('\n') });
+        if (ended(x)) return x;
+        if (x.code !== 0) {
+          const [ref, at] = await Promise.all([symbolicHead(r), resolve(r, 'HEAD')]);
+          return ref !== before.ref || at !== before.oid ? { kind: 'stale', text: 'HEAD moved as the reset started; nothing reset' } : gitFailed(x, 'Not reset');
+        }
+        return { kind: 'done', text: said };
+      }
+      const x = await child(['reset', '-q', '--' + mode, oid, '--'], WRITE);
+      if (ended(x)) return x;
+      if (x.code !== 0) {
+        /* git may have written before it failed: "Not reset" only when all is as read */
+        let now: Awaited<ReturnType<typeof resetRead>> | null = null, same = false;
+        try {
+          now = await resetRead(r, mode, oid);
+          same = now.key === before.key;
+          if (same) await staleAs(() => statusPlaces(r, paths, places, true));
+        } catch (e) {
+          if (!now || !(e instanceof L.SchemeError && e.kind === 'vc-write-stale'))
+            return { kind: 'unknown', text: `git reset failed: ${reason(x)} (see *vc-process*); whether it changed anything first is not known (${shown(Ed.errorText(e))}): git status shows it` };
+          same = false;
+        }
+        if (same) return gitFailed(x, 'Not reset');
+        return { kind: 'failed', text: `${shown(head)} ${now!.oid === before.oid ? 'not moved' : 'moved'}, but git reset changed the index or the work tree before it failed: ${reason(x)} (see *vc-process*); git status shows what it did` };
+      }
+      const orig = before.oid && await resolve(r, 'ORIG_HEAD', false);
+      if (before.oid && orig !== before.oid)
+        return { kind: 'unknown', text: `${said}, but HEAD may have moved as git reset started: ORIG_HEAD is at ${orig ? orig.slice(0, 7) : 'nothing'}, not ${before.oid.slice(0, 7)}; git reflog shows where it was` };
+      return { kind: 'done', text: said };
+    } };
+} };
+
+/* x: what a file target of the status view names. The value is the host's own spelling of the row (its part, file,
+   hunk and selected lines); the write interface admits it only while the view shows the listing it was issued in,
+   so the row is found again in that listing. */
+const writeViews = new WeakMap<VcWriteView, EdBuffer>();
+const fileValue = (t: GitTarget) => JSON.stringify([t.part, t.file?.path ?? null, t.hunk ?? null, t.lines ?? null]);
+function fileTarget(view: VcWriteView, t: VcWriteOperand): { v: GitStatus; t: GitTarget } {
+  const b = writeViews.get(view), v = b && viewOf(b);
+  if (!v || v.kind !== 'status') return signal('user-error', 'x discards in a Git status view') as never;
+  const [part, path, hunk, lines] = JSON.parse(t.value) as [GitPart, string | null, number | null, number[] | null];
+  if (!PARTS.includes(part)) return isStale(STALE_STATUS);
+  const file = path === null ? null : v.model[part].find(f => f.path === path);
+  if (file === undefined) return isStale(STALE_STATUS);
+  return { v, t: { part, file, ...hunk === null ? {} : { hunk }, ...lines === null ? {} : { lines } } };
+}
+/* x: an untracked file or directory deleted (git clean), an unstaged file put back as the index has it (git
+   checkout), an unstaged hunk or selected lines put back, or a staged file, hunk or lines taken out of the index
+   and the work tree both (git apply --reverse, with --index), or a whole part of the status, each by git's literal
+   pathspecs after -- or a patch on its input. A conflict, a submodule, an intent-to-add file and a file a directory
+   has replaced are refused. The question names every file whole, the part and the hunk; the witness is the status
+   view's own read of them, checked when the plan is made and again right before git runs. One child, read again
+   when git stops partway. */
+const discardKind: VcWriteOp = { backend: 'git', operands: ['file'], async prepare(r, [target], options, view) {
+  takes(options, '', 'git-discard');
+  const { v, t } = fileTarget(view, target);
+  if (t.part === 'unmerged') signal('user-error', 'A conflict is not discarded here: resolve it, then stage it with s');
+  const files = t.file ? [t.file] : v.model[t.part];
+  if (!files.length) signal('user-error', 'Nothing to discard here');
+  if (files.some(f => f.gitlink)) signal('user-error', 'A submodule is not discarded here: use Git in the submodule');
+  if (t.part === 'unstaged' && t.hunk === undefined) {
+    const intent = files.filter(intentToAdd).map(f => f.path);
+    if (intent.length)
+      signal('user-error', `Not discarded: ${one(intent, 'is', 'are')} intent-to-add (git add -N), and the index holds none of ${intent.length === 1 ? 'its' : 'their'} content; git rm --cached -- ${listed(intent)} in a terminal makes ${intent.length === 1 ? 'it' : 'them'} untracked, and x then deletes ${intent.length === 1 ? 'it' : 'them'}`);
+  }
+  if (t.part !== 'untracked') {
+    const dirs = files.filter(f => Ed.host.files?.tree?.entry(join(r.root, f.path))?.kind === 'dir').map(f => f.path);
+    if (dirs.length)
+      signal('user-error', `Not discarded: ${one(dirs, 'is a directory', 'are directories')} in the work tree, which git would delete with all ${dirs.length === 1 ? 'it holds' : 'they hold'}, ignored files too; move ${dirs.length === 1 ? 'it' : 'them'} away, then x restores ${listed(dirs)}`);
+  }
+  let args: string[], patch: string | undefined;
+  if (t.part === 'untracked') args = ['clean', '-f', '-d', '-q', '--', ...pathspecs(files, false)];
+  else if (t.part === 'unstaged' && t.hunk === undefined) args = ['checkout', '-q', '--no-recurse-submodules', '--', ...pathspecs(files, false)];
+  else {
+    patch = patchOf(v, t, files, true) ?? signal('user-error', 'No change selected') as never;
+    args = t.part === 'staged' ? applyArgs('--reverse', '--index') : applyArgs('--reverse');
+  }
+  const check = await staleAs(() => checkPreimages(v, t.part, files));
+  await staleAs(() => check(r));
+  const leaves = t.part === 'untracked' ? [...new Set(untrackedUnder(v.model, files))].sort() : [];
+  const count = (n: number) => n > 1 ? `${n} files: ` : '';
+  const changes = `the ${t.part} changes to ${count(files.length)}${fileList(files)}`;
+  let what = t.part === 'untracked' ? `untracked ${count(leaves.length)}${leaves.map(pathLabel).join(', ')}` : changes;
+  if (t.hunk !== undefined) {
+    const h = t.file!.diff!.hunks[t.hunk], at = (s: number, n: number) => n === 1 ? `${s}` : `${s},${n}`;
+    const hunk = `hunk @@ -${at(h.oldStart, h.oldLines)} +${at(h.newStart, h.newLines)} @@`;
+    if (!t.lines) what = `${hunk} of ${changes}`;
+    else {
+      const ls = [...t.lines].sort((a, b) => a - b), lo = ls[0] + 1, hi = ls[ls.length - 1] + 1;
+      what = `${ls.length} selected line${ls.length === 1 ? '' : 's'} (${lo === hi ? `diff line ${lo}` : `diff lines ${lo}–${hi}`} of ${hunk}) of ${changes}`;
+    }
+  }
+  const question = `${t.part === 'untracked' ? 'Delete' : 'Discard'} ${what}?`;
+  if (question.length > QUESTION_LENGTH) {
+    const single = files.length === 1, dir = single && leaves.length > 1 ? pathLabel(files[0].path) : '';
+    signal('user-error', `Not discarded: naming ${dir ? 'every file in ' + dir : single ? 'the file' : 'every file'} whole makes the question longer than ${QUESTION_LENGTH} characters; ${dir ? `git clean -f -d -- ${dir} in a terminal deletes it` : single ? 'use git in a terminal' : 'x on each file discards them one at a time'}`);
+  }
+  const said = `${t.part === 'untracked' ? 'Deleted' : 'Discarded'} ${what}`;
+  const onDisk = (p: string) => !!Ed.host.files?.tree?.entry(join(r.root, p.replace(/\/$/, '')));
+  return { class: 'destructive', question, name: `git ${args[0]}`, refresh: () => refreshViews(r),
+    witness: async () => { await staleAs(() => check(r)); return true; },
+    async run(child) {
+      const x = await child(args, { ...WRITE, input: patch });
+      if (!ended(x) && x.code === 0) {
+        const left = t.part === 'untracked' ? files.filter(f => f.path.endsWith('/') && onDisk(f.path)).map(f => f.path) : [];
+        return { kind: 'done', text: said + (left.length ? `; ${one(left, 'is', 'are')} left, holding files git ignores` : '') };
+      }
+      /* git clean says why it left a file as a warning */
+      const warned = /^warning: (.*)$/m.exec(x.err)?.[1], why = ended(x) ? `${cut(x)}; the discard may have happened in part`
+        : `${inTheWay(x) ?? (reason(x) === `exit ${x.code}` && warned ? shown(warned).slice(0, 300) : reason(x))} (see *vc-process*)`;
+      const kind = ended(x) ? 'unknown' : 'failed';
+      /* which files git discarded: gone from the disk, or from the part (written on disk: not known) */
+      let gone: string[], left: string[], touched: string[] = [];
+      try {
+        if (t.part === 'untracked') { gone = leaves.filter(p => !onDisk(p)); left = leaves.filter(p => !gone.includes(p)); }
+        else {
+          const now = await readStatus(r, pathspecs(files, true)), still = new Set(now[t.part].map(f => f.path));
+          gone = files.filter(f => !still.has(f.path)).map(f => f.path); left = files.map(f => f.path).filter(p => !gone.includes(p));
+          touched = [...filePaths(files.filter(f => still.has(f.path)))].filter(p => statusPlace(r, p)?.key !== v.model.places.get(p)?.key);
+        }
+      } catch (e) { return { kind: 'unknown', text: `Not all discarded: ${why}; which were is not known (${shown(Ed.errorText(e))}): g r reads the status again` }; }
+      if (touched.length)
+        return { kind: 'unknown', text: `${gone.length ? `Discarded ${listed(gone)}, but not all: ` : 'Not all discarded: '}${why}; git wrote ${listed(touched)} as it failed: g r reads the status again` };
+      const none = leaves.length > 1 || files.length > 1 ? 'Nothing discarded' : 'Not discarded';
+      return { kind, text: gone.length ? `${t.part === 'untracked' ? 'Deleted' : 'Discarded'} ${listed(gone)}, but not ${listed(left)}: ${why}` : `${none}: ${why}` };
+    } };
+} };
 Object.assign(Ed.vcWriteOps ??= Object.create(null), {
   'git-checkout': checkoutKind, 'git-branch-create': branchCreateKind, 'git-branch-rename': branchRenameKind, 'git-branch-delete': branchDeleteKind,
   'git-tag-create': tagCreateKind, 'git-tag-delete': tagDeleteKind, 'git-stash-push': stashPushKind, 'git-stash-apply': stashApplyKind, 'git-stash-drop': stashDropKind,
+  'git-reset': resetKind, 'git-discard': discardKind,
 });
 
 /* The Git repository each view was last read in by %git-ref-read, for %git-refresh-views after it is killed. */
@@ -3509,7 +3659,7 @@ function refView(b: SchemeValue) {
 L.D<SchemeProcedure>('%git-ref-check', 'VIEW', 'Refuse what %git-ref-read would refuse before it asks anything, without waiting: VIEW not the selected Git view, the image replaying, another write running in its repository.',
   args => { if (args.length !== 1) return signal('wrong-number-of-arguments', '%git-ref-check', args.length); refView(args[0]); return true; });
 Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
-  'In VIEW, the selected Git status or log view, read in the minibuffer what the write WHICH (checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop or stash-drop) acts on, with the host\'s prompts, defaults (the row at point) and completion: a list of its targets and its options, for vc-write-prepare, which checks them again. Refused while another write (a fetch, a push) runs in the repository, before any prompt.',
+  'In VIEW, the selected Git status or log view, read in the minibuffer what the write WHICH (checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed or reset-hard) acts on, with the host\'s prompts, defaults (the row at point) and completion: a list of its targets and its options, for vc-write-prepare, which checks them again. Refused while another write (a fetch, a push) runs in the repository, before any prompt.',
   async args => {
     if (args.length !== 2) return signal('wrong-number-of-arguments', '%git-ref-read', args.length);
     const which = args[1] instanceof L.Sym ? args[1].name : '', { view: v, issue } = refView(args[0]), r = v.repo;
@@ -3587,7 +3737,12 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
         return L.list(L.list(await stash(pop ? 'Pop' : 'Apply')), L.list(pop));
       }
       case 'stash-drop': return L.list(L.list(await stash('Drop')), L.NIL);
-      default: return signal('user-error', 'WHICH is checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop or stash-drop') as never;
+      case 'reset-soft': case 'reset-mixed': case 'reset-hard': {
+        const mode = which.slice(6) as ResetMode, [refs, at] = await Promise.all([readRefs(r), symbolicHead(r)]);
+        const rev = await ask(`${Mode(mode)} reset ${at === null ? 'HEAD' : shown(shortRef(at))} to`, refNames(refs), point ?? 'HEAD');
+        return L.list(L.list(commit(await commitOf(r, rev))), L.list(intern(mode)));
+      }
+      default: return signal('user-error', 'WHICH is checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed or reset-hard') as never;
     }
     }
   });
@@ -4387,10 +4542,15 @@ const asked = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
   if (!o || o.view.kind === 'ext') return null; // an ext view is another backend's (a jj log)
   const v = viewOf(b), version = o.version, seq = v.seq;
   const commit = (oid: string) => ({ value: oid, label: oid.slice(0, 7) });
-  return {
+  const view: VcWriteView = {
     repo: v.repo,
     listing: () => ownedViews.get(b) === o && ownsView(b, o) && o.view === v && o.version === version && v.seq === seq,
     rows(kind, selection) {
+      if (kind === 'file') {
+        if (v.kind !== 'status') return [];
+        const at = selection ? EvilCore.stateOf(b) === 'visual' ? target(b) : null : here(b).row?.at;
+        return at ? [{ value: fileValue(at), label: at.file ? pathPair(at.file.path, at.file.orig) : at.part }] : [];
+      }
       if (selection) return kind === 'commit' ? selectedCommits(b).filter(c => OID.test(c)).map(commit) : [];
       const row = here(b).row;
       if (kind === 'stash' && row?.stash) return [{ value: row.stash.oid, name: row.stash.name, label: `${row.stash.name} ${asked(row.stash.subject)}` }];
@@ -4404,6 +4564,8 @@ const asked = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
       return rev ? commit(await commitOf(v.repo, namedRef(refs, rev) ?? rev)) : null;
     },
   };
+  writeViews.set(view, b);
+  return view;
 };
 
 CMD('git-merge', '', '', 'Merge a branch or a revision into HEAD (m m), the one at point by default, with git\'s message; while a merge is in progress, commit it. In the background; a conflict is said with its files.', () => seqOp(mergePrep));
@@ -4421,9 +4583,8 @@ CMD('git-rebase-skip', '', '', 'Skip the commit the rebase in progress stopped a
 CMD('git-rebase-abort', '', '', 'Abort the rebase in progress (r a), after asking: the branch back where it was before it.', () => seqOp(r => stepPrep(r, 'rebase', 'abort')));
 
 for (const n of ['git-status-toggle', 'git-status-next-section', 'git-status-previous-section',
-  'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit', 'git-status-discard',
+  'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit',
   'git-commit', 'git-commit-amend', 'git-commit-reword', 'git-commit-fixup',
-  'git-reset-soft', 'git-reset-mixed', 'git-reset-hard',
   'git-fetch', 'git-fetch-all', 'git-pull', 'git-push', 'git-push-force', 'git-merge', 'git-merge-abort', 'git-cherry-pick', 'git-cherry-pick-skip',
   'git-cherry-pick-abort', 'git-revert', 'git-revert-skip', 'git-revert-abort', 'git-rebase', 'git-rebase-upstream', 'git-rebase-continue', 'git-rebase-skip',
   'git-rebase-abort', 'git-rebase-interactive', 'git-rebase-todo-finish', 'git-rebase-todo-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));

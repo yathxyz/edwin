@@ -1,4 +1,5 @@
-// Staging, unstaging and discarding in git's status buffer (src/vc-git.ts: s, u and x) in the headless runtime,
+// Staging, unstaging and discarding in git's status buffer (src/vc-git.ts: s, u and x; x is Scheme, scm/worktree-git.scm,
+// over the write interface, its rules tested in vc-git-reset.test.mts) in the headless runtime,
 // with real git from PATH through Ed.proc over fake-proc.mts's host.proc, in throwaway repositories under a
 // throwaway HOME; host.files.tree is node:fs, as host-native.ts has it. After each action the index (`git show
 // :PATH`) or the work tree is compared with the text it must hold.
@@ -246,7 +247,7 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   goTo('+L2');
   const n = proc.calls.length;
   await keys('x');
-  assert.equal(E.prompt, 'Discard this hunk of a.txt? (y or n) ');
+  assert.equal(E.prompt, 'Discard hunk @@ -1,5 +1,5 @@ of the unstaged changes to a.txt? (y or n) ');
   await keys('n');
   assert.equal(lastMessage(), 'Nothing discarded');
   assert.equal(read(path.join(work, 'a.txt')), A, 'n: the work tree as it was');
@@ -265,7 +266,7 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   await unfold('modified   a.txt');
   goTo('+L18');
   await keys('V x');
-  assert.equal(E.prompt, 'Discard the selected lines of a.txt? (y or n) ');
+  assert.equal(E.prompt, 'Discard 1 selected line (diff line 7 of hunk @@ -14,7 +14,7 @@) of the unstaged changes to a.txt? (y or n) ');
   await keys('y');
   assert.equal(read(path.join(work, 'a.txt')), text(N.map(l => (l === 'l17' ? 'L17' : l)).filter(l => l !== 'l18')));
   /* a whole file: as the index has it */
@@ -311,7 +312,7 @@ test('x on staged changes takes them out of the index and the work tree; refused
   lastStaged('modified   b.txt…');
   assert.ok(Ed.lineNoB(E.current, E.current.pt) > lineOf(lines().find(l => l.startsWith('Staged changes'))!));
   await keys('x'); await keys('y');
-  assert.match(lastMessage(), /git apply failed \(exit 1\): see \*vc-process\*/);
+  assert.equal(lastMessage(), 'process-error: Not discarded: b.txt: does not match index (see *vc-process*)');
   assertIndex(work, 'b.txt', 'B\n');
   assert.equal(read(path.join(work, 'b.txt')), 'BB\n');
   /* a new file staged, discarded: gone from both */
@@ -470,7 +471,7 @@ test('discard rechecks the approved hunk, whole file and untracked directory aft
   from(a); await keys('SPC g g');
   await unfold('modified   a.txt'); goTo('+picked');
   await keys('x');
-  assert.equal(E.prompt, 'Discard this hunk of a.txt? (y or n) ');
+  assert.equal(E.prompt, 'Discard hunk @@ -1,5 +1,5 @@ of the unstaged changes to a.txt? (y or n) ');
   const changed = with_({ 2: 'picked', 17: 'edited' });
   write(a, changed);
   let n = proc.calls.length;
@@ -493,7 +494,7 @@ test('discard rechecks the approved hunk, whole file and untracked directory aft
   assertIndex(repo, 'a.txt', text(N));
 
   goTo('dir/'); await keys('x');
-  assert.equal(E.prompt, 'Delete untracked dir/? (y or n) ');
+  assert.equal(E.prompt, 'Delete untracked dir/first.txt? (y or n) ');
   const added = path.join(repo, 'dir', 'second.txt');
   write(added, 'second\n');
   n = proc.calls.length;
