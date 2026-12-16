@@ -691,6 +691,47 @@ test('x: names escaped whole in the question, a backslash too, so two files neve
   assert.equal(lastMessage(), 'Nothing discarded');
 });
 
+test('x refuses a conflict and a submodule, on its row and on its part\'s heading, before anything is asked', async () => {
+  const refusedAt = async (line: string, text: string) => {
+    goTo(line);
+    const n = proc.calls.length, m = marked();
+    noKind();
+    await keys('x'); await done(m);
+    assert.ok(!E.prompt, `${line}: nothing asked`);
+    assert.equal(lastKind(), 'refused', line);
+    assert.equal(lastMessage(), text, line);
+    assert.deepEqual(writes(n), [], line);
+  };
+  /* a conflict of a merge */
+  const cf = repoOf('discard-conflict');
+  git(cf, 'switch', '-qc', 'side'); write(path.join(cf, 'a.txt'), 'side\n'); git(cf, 'commit', '-qam', 'side');
+  git(cf, 'switch', '-q', 'main'); write(path.join(cf, 'a.txt'), 'main\n'); git(cf, 'commit', '-qam', 'main');
+  git(cf, 'merge', '-q', 'side');
+  const conflicted = read(path.join(cf, 'a.txt'));
+  await statusOf(cf);
+  const CONFLICT = 'A conflict is not discarded here: resolve it, then stage it with s';
+  await refusedAt(lines().find(l => l.endsWith(' a.txt') && l.startsWith('both modified'))!, CONFLICT);
+  await refusedAt(lines().find(l => /^Unmerged|^Conflicts/.test(l))!, CONFLICT);
+  assert.equal(read(path.join(cf, 'a.txt')), conflicted);
+  assert.equal(git(cf, 'ls-files', '-u').split('\n').filter(l => l).length, 3, 'the conflict kept');
+  /* a submodule whose checkout is not the commit recorded, and one staged at another commit */
+  const repo = repoOf('discard-gitlink'), sub = mkdir('discard-gitlink', 'sub');
+  git(sub, 'init', '-q', '-b', 'main'); git(sub, 'commit', '--allow-empty', '-qm', 'first');
+  const first = rev(sub, 'HEAD');
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${first},sub`); git(repo, 'commit', '-qm', 'record first');
+  git(sub, 'commit', '--allow-empty', '-qm', 'second');
+  const second = rev(sub, 'HEAD');
+  await statusOf(repo);
+  const SUBMODULE = 'A submodule is not discarded here: use Git in the submodule';
+  await refusedAt(lines().find(l => /^modified +sub/.test(l))!, SUBMODULE);
+  await refusedAt(lines().find(l => l.startsWith('Unstaged changes'))!, SUBMODULE);
+  git(repo, 'update-index', '--cacheinfo', `160000,${second},sub`);
+  await statusOf(repo);
+  await refusedAt(lines().find(l => l.startsWith('Staged changes'))!, SUBMODULE);
+  assert.equal(git(repo, 'ls-files', '-s', '--', 'sub'), `160000 ${second} 0\tsub\n`);
+  assert.equal(rev(sub, 'HEAD'), second);
+});
+
 test('x: a file written again after the question, its status the same, is stale and kept', async () => {
   const dir = repoOf('discard-witness');
   write(path.join(dir, 'a.txt'), 'dirty\n');

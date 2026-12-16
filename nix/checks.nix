@@ -696,7 +696,8 @@ in
   # (n writes nothing), one that cannot be verified refused; HEAD moved, a file written or created after the question
   # stale, a branch moved as update-ref starts not moved, HEAD moved as git reset starts unknown; a merge refused, a
   # rebase, an unborn branch and a linked worktree reset; x on a part naming every file, odd names by literal
-  # pathspecs, a clean stopped partway naming what it deleted, a file target from another view or listing refused;
+  # pathspecs, a clean stopped partway naming what it deleted, a conflict and a submodule refused, a file written
+  # after the question stale, a file target from another view or listing refused;
   # escaping, a question too long refused; busy, a macro's y and the replay refused; C-g and a killed view at the
   # plan, the question and the child.
   # Checkout, branches, tags and stashes (test/vc-git-refs.test.mts), Scheme over the write interface: b b refused
