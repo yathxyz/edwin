@@ -885,7 +885,7 @@ in
   # and opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
   # edwind. Held notes are edited with a notes token and a revision check; tests cover creation and stale saves.
   # Tasks use the read and task tokens; the agenda's views and keys; task capture, edit, clashes and refusals.
-  edit-brain = suite "brain" [ "brain.test.mts" "brain-nodes-cli.test.mts" "brain-status.test.mts" "journal-write-replies.test.mts" ];
+  edit-brain = suite "brain" [ "brain.test.mts" "brain-reviews.test.mts" "brain-nodes-cli.test.mts" "brain-status.test.mts" "journal-write-replies.test.mts" ];
   # The node picker's stale-reply cases and held-note saves on edwind and the CLI, in the other evaluator.
   edit-brain-gen = pkgs.runCommand "edit-brain-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
@@ -1230,6 +1230,10 @@ in
         ];
       };
       notesJson = notesSys.config.environment.etc."edwind/edit.json".source;
+      reviewsSys = sys.extendModules {
+        modules = [ { services.edwind.brain.reviewsTokenFile = "/run/secrets/brain-reviews"; } ];
+      };
+      reviewsJson = reviewsSys.config.environment.etc."edwind/edit.json".source;
       hasToplevel = system: (builtins.tryEval system.config.system.build.toplevel.drvPath).success;
       wrongRefusal =
         expected: settings:
@@ -1254,6 +1258,7 @@ in
         hubCreds = hubService.LoadCredential;
         hubPreventRestart = hubService.RestartPreventExitStatus;
         notesCreds = notesSys.config.systemd.services.edwind.serviceConfig.LoadCredential;
+        reviewsCreds = reviewsSys.config.systemd.services.edwind.serviceConfig.LoadCredential;
         readOnly = unit.serviceConfig.ReadOnlyPaths;
         frontCreds = frontUnit.serviceConfig.LoadCredential;
         frontAllow = frontUnit.serviceConfig.IPAddressAllow;
@@ -1306,6 +1311,13 @@ in
           "brain-notes-token:/run/secrets/brain-notes"
           "search:/run/secrets/search"
         ];
+        reviewsCreds = [
+          "anthropic-api-key:/run/secrets/anthropic"
+          "brain-read-token:/run/secrets/brain-read"
+          "brain-task-token:/run/secrets/brain-task"
+          "brain-reviews-token:/run/secrets/brain-reviews"
+          "search:/run/secrets/search"
+        ];
         hubPreventRestart = 73;
         readOnly = [
           "/home/alice/.ssh"
@@ -1339,6 +1351,10 @@ in
         notesCredential: "brain-notes-token", noteTags: ["prv"]
       }})' ${notesJson} > /dev/null
       ${edwind}/bin/edwind --config ${notesJson} --write-roots > /dev/null
+      ${pkgs.jq}/bin/jq -e --slurpfile base ${editJson} '. == ($base[0] * {brain: {
+        reviewsCredential: "brain-reviews-token"
+      }})' ${reviewsJson} > /dev/null
+      ${edwind}/bin/edwind --config ${reviewsJson} --write-roots > /dev/null
       # edwin-front accepts the front.json the module writes, with the credential where systemd would put it.
       printf '%048d' 0 > secret
       sed "s|/run/credentials/edwin-front.service/proxy-secret|$PWD/secret|" ${frontJson} > front.json

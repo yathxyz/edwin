@@ -8932,6 +8932,40 @@ adding it again.
   the stale draft and reopen the note before applying them. The buffer visits no file: save-as, tangle
   and relative file links refuse, and grep treats it as it does other fileless buffers.
 
+## Cards and reviews from brain (done)
+
+Asked 2026-12-16: a review client reads brain's flashcards, decks and reviews and adds reviews through edwind
+(`brain/docs/API.md` §14), in place of the note cards and the review log in the notes directory. The
+`notes-cards` and `notes-reviews*` commands stay until the web client has switched.
+
+- **The commands (`server/brain.mts`).** Each answers brain's JSON as brain gave it, except `brain-cards`:
+  - `brain-decks` (no argument) is `GET /v1/decks`: `{decks: [{id, kind, title, tags, cards}]}`, `cards` the
+    number of its cards.
+  - `brain-cards` (no argument) reads every page of `GET /v1/cards` (200 a page, each `next_cursor` passed back
+    as `after` until it is `null`) and answers `{cards: [{id, title, props, tags, decks}], truncated}`.
+    `truncated` is `true` when edwind stopped before the last page: after 250 pages, or before brain's answers
+    passed 12 MiB, so that the reply fits in one protocol line. A page that is not one, or a cursor brain gave
+    before, is an error and no cards.
+  - `brain-reviews {after?, limit?}` is one page of `GET /v1/reviews`: `after` brain's cursor from an earlier
+    answer (a string of digits or a whole number, `0` by default, the first), `limit` 1 to 200 (100 by
+    default). It answers `{reviews: [{cursor, id, card, grade, reviewed_at, duration_ms, mode, created_by,
+    created_by_title, received_at}], cursor}`; ask again with `cursor` as `after` for what came since.
+  - `brain-reviews-add {reviews}` is `POST /v1/reviews` with the 1 to 500 reviews as given
+    (`{id, card, grade, reviewed_at, duration_ms?, mode?}`; brain checks them). It answers `{reviews}`, each as
+    stored, in the order sent; a review this writer stored already, sent again as it was, comes back with
+    `existing: true`, so a resend after a lost answer is safe.
+- **Refusals.** A refusal is `brain-refused` with brain's words (`brain: review 2: grade is an integer from -2
+  to 4`), and on these commands also `status`, brain's HTTP status (400, 403, 404, 409, 413), and `review`, the
+  1-based number of the review brain names, when it names one. brain stores all the reviews or none, so a
+  client drops that review and sends the rest again. Brain out of reach, or an answer that is not brain's, is
+  `brain-unavailable`; one that may have been stored after it was sent carries `unknownOutcome`.
+- **Tokens.** `brain.reviewsCredential` (`services.edwind.brain.reviewsTokenFile`, the credential
+  `brain-reviews-token`) is a token brain takes on these four routes only. The three reads use it when it is
+  configured and the read token (`brain.readCredential`) otherwise; adding reviews needs it. Without the token a
+  command needs, or with no brain configured, the answer is `brain-unavailable` in a sentence and nothing is
+  sent. Every process that can open edwind's socket can call these as the token's actor. The log has the
+  route's name, the status and the time, never a token, a card or a review.
+
 ## Brain through the local command line
 
 The daemon requests above are the legacy transport. On a standalone or locally attached

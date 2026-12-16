@@ -25,7 +25,7 @@ function projectionConfig(raw: unknown, models: unknown) {
   if (raw.projector === undefined || raw.projector === 'daemon') return null;
   if (raw.projector !== 'standalone') throw new Error('brain.projector must be "daemon" or "standalone"');
   const { url, credential, tags = [], noteTags = [] } = raw;
-  const otherCredentials = ['readCredential', 'taskCredential', 'notesCredential'];
+  const otherCredentials = ['readCredential', 'taskCredential', 'notesCredential', 'reviewsCredential'];
   const keys = new Set(['projector', 'url', 'credential', 'tags', 'noteTags', ...otherCredentials]);
   if (Object.keys(raw).some(k => !keys.has(k))) throw new Error('unknown field in brain');
   if (typeof credential !== 'string' || !CREDENTIAL.test(credential)) throw new Error('brain.credential must be a credential name');
