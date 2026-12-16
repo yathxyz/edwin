@@ -39,9 +39,14 @@ after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 const proc = fakeProc();
 /* EXIT, when set, may change the exit a child whose argv it is given reports. */
 let exit = null as ((argv: string[], data: ProcExit) => ProcExit) | null;
+/* SPAWNING, when set, is given each child's argv just before it starts: past every check of Edwin's. */
+let spawning = null as ((argv: string[]) => void) | null;
 {
   const spawn = proc.spawn.bind(proc);
-  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => on(kind, kind === 'exit' && exit ? exit(argv, data as ProcExit) : data));
+  proc.spawn = (argv, opts, on) => {
+    spawning?.(argv);
+    return spawn(argv, opts, (kind, data) => on(kind, kind === 'exit' && exit ? exit(argv, data as ProcExit) : data));
+  };
 }
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
@@ -94,7 +99,7 @@ const until = async (ok: () => boolean, what: string) => {
 };
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const since = (m: number) => Ed.getBuffer('*Messages*').text.slice(m);
-const commits = () => proc.calls.filter(c => c.argv.includes('commit'));
+const commits = () => proc.calls.filter(c => c.argv.includes('commit') && !c.argv.includes('cat-file'));
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 /* The kind of each outcome the commands get from Scheme's side (pending for a message or a fixup; a refusal from
    prepare; a declined question), recorded by wrapping the helper that says it. */
@@ -184,7 +189,7 @@ test('c w rewords the last commit alone: the staged changes stay staged, no pre-
   await keys('g r');
   await keys('c w');
   const b = await messageBuffer(NAME);
-  assert.match(b.text, /^Change a and b\n\nThe body, {2}kept as written\.\n\n# Rewording [0-9a-f]+ Change a and b on branch main in .*\n# C-c C-c commits, C-c C-k aborts\. Lines starting with # are left out\.\n# Only the message changes: the staged changes stay staged, and no pre-commit or commit-msg hook runs\.\n$/);
+  assert.match(b.text, /^Change a and b\n\nThe body, {2}kept as written\.\n\n# Rewording [0-9a-f]+ Change a and b on branch main in .*\n# C-c C-c commits, C-c C-k aborts\. Lines starting with # are left out\.\n# Only the message changes: the staged changes stay staged, and no hook runs\.\n$/);
   await finish('Reworded\n');
   assert.deepEqual(messages(work).slice(0, 2), ['Reworded\n', 'second\n']);
   assert.equal(rev(work, 'HEAD^{tree}'), tree, 'the tree as it was');
@@ -245,41 +250,36 @@ test('a fixup of a typed revision asks, naming the commit it resolved to; n comm
   git(work, 'reset', '-q');
 });
 
-test('the message is only what the host\'s buffer held at a fresh C-c C-c: a macro\'s or a Scheme finish asks fresh, and text changed while asking is refused', async () => {
+test('the message is only what the host\'s buffer held at a fresh C-c C-c: a macro\'s or a Scheme finish is refused, not asked, since no question could show the whole message', async () => {
   const dir = repoOf('fresh-message');
   stage(dir, 'a.txt', 'changed\n');
   await statusOf(dir); await keys('c c');
   const b = await messageBuffer('*git-commit: fresh-message*'), n = commits().length;
-  b.text = 'Pending subject\n';
-  Ed.replayMacro(['C-c', 'C-c', 'y'], 1);
+  const refused = (what: string) => {
+    assert.equal(E.prompt, null, `${what}: nothing asked`);
+    assert.equal(lastMessage(), 'Only C-c C-c pressed in this buffer finishes its message, not a macro\'s nor a command that changed it first: press C-c C-c here (a fresh C-c C-c); nothing done', what);
+    assert.equal(E.current, b, what);
+    assert.equal(commits().length, n, what);
+  };
+  b.text = 'Pending subject\n\nA body no question would show\n';
+  Ed.replayMacro(['C-c', 'C-c'], 1);
   await Ed.whenIdle();
-  assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
-  assert.equal(E.current, b);
-  assert.equal(commits().length, n);
-  /* Scheme inserts its own text and finishes: the host asks, quoting the message, a fresh key answers */
+  refused('a macro');
+  /* Scheme inserts its own text and finishes, or finishes the text as it is */
   ed.eval(`(define-command (test-inject-message) (interactive) (insert "Injected by Scheme\n") (call-interactively 'vc-message-finish))
     (set-command-cooperative! 'test-inject-message)
     (global-set-key "<f16>" 'test-inject-message)`);
   b.text = ''; b.pt = 0;
-  await ed.keys('<f16>');
-  assert.equal(E.prompt, 'Finish message "Injected by Scheme"? (y or n) ');
-  await keys('n');
-  assert.equal(lastMessage(), 'Message kept open');
-  assert.equal(commits().length, n);
-  b.text = 'Asked\n'; b.pt = 0;
+  await ed.keys('<f16>'); await Ed.whenIdle();
+  refused('Scheme\'s text');
   ed.eval(`(define-command (test-finish-message) (interactive) (call-interactively 'vc-message-finish))
     (set-command-cooperative! 'test-finish-message)
     (global-set-key "<f17>" 'test-finish-message)`);
-  await ed.keys('<f17>');
-  assert.equal(E.prompt, 'Finish message "Asked"? (y or n) ');
-  b.text = 'Edited while asking\n';
-  await keys('y');
-  assert.match(lastMessage(), /commit message changed while asking/);
-  assert.equal(E.current, b);
-  assert.equal(commits().length, n);
-  await ed.keys('<f17>');
-  await keys('y');
-  await until(() => messages(dir)[0] === 'Edited while asking\n', 'the approved commit');
+  b.text = 'Subject\n\nA body no question would show\n'; b.pt = 0;
+  await ed.keys('<f17>'); await Ed.whenIdle();
+  refused('a command finishing');
+  await finish('Pressed\n\nWith its body\n');
+  assert.equal(messages(dir)[0], 'Pressed\n\nWith its body\n');
 });
 
 test('a message partly hidden by narrowing or a closed fold is not finished: what is given is only what the person can see whole', async () => {
@@ -583,7 +583,14 @@ test('unknown: a commit that timed out may have written; the message kept', asyn
   exit = (argv, data) => argv.includes('commit') ? { ...data, timedOut: true } : data;
   try { await finish('Timed\n', /^process-error: Timed out/); } finally { exit = null; }
   assert.equal(lastMessage(), 'process-error: Timed out; the write may have happened: refresh the view');
+  /* git did commit here (only its exit is made a timeout): the message is kept for HEAD as it was, offered once
+     HEAD is back there */
   stage(dir, 'b.txt', 'b\n');
+  await statusOf(dir);
+  await keys('c c');
+  assert.ok((await messageBuffer('*git-commit: timeout*')).text.startsWith('\n\n# Committing'));
+  await keys('C-c C-k');
+  git(dir, 'reset', '-q', '--soft', 'HEAD~1');
   await statusOf(dir);
   await keys('c c');
   assert.ok((await messageBuffer('*git-commit: timeout*')).text.startsWith('Timed\n'));
@@ -610,7 +617,7 @@ test('unknown: a hook that moved HEAD and then refused is not said to leave HEAD
   await statusOf(dir);
   await keys('c c'); await messageBuffer('*git-commit: moved-refused*');
   await finish('Refused\n', /^process-error: git commit failed/);
-  assert.match(lastMessage(), new RegExp(`^process-error: git commit failed \\(exit 1\\): no, but HEAD moved meanwhile \\(it is at [0-9a-f]{7}, not ${old.slice(0, 7)}\\); the message is kept for the next c c: git log shows what was written \\(see \\*vc-process\\*\\)$`));
+  assert.match(lastMessage(), new RegExp(`^process-error: git commit failed \\(exit 1\\): no, but HEAD moved meanwhile \\(it is at [0-9a-f]{7}, not ${old.slice(0, 7)}\\): git log shows what was written \\(see \\*vc-process\\*\\)$`));
   assert.notEqual(rev(dir, 'HEAD'), old);
 });
 
@@ -768,4 +775,210 @@ test('hostile Scheme: a message as an option, a commit target retained past its 
   assert.equal(lastMessage(), 'The decision does not authorize this plan');
   assert.equal(commits().length, n);
   assert.deepEqual(staged(dir), ['a.txt']);
+});
+
+/* ---------- second readers' findings ---------- */
+test('the message buffer left for another buffer and come back to: a fresh C-c C-c there commits', async () => {
+  const dir = repoOf('come-back'), name = '*git-commit: come-back*';
+  stage(dir, 'a.txt', 'changed\n');
+  await statusOf(dir);
+  const status = E.current;
+  await keys('c c');
+  const b = await messageBuffer(name);
+  b.text = 'Came back\n';
+  await keys('C-x b'); await ed.type(status.name + '\n'); await Ed.whenIdle();
+  assert.equal(E.current, status);
+  await keys('C-x b'); await ed.type(name + '\n'); await Ed.whenIdle();
+  assert.equal(E.current, b);
+  const m = marked();
+  await keys('C-c C-c');
+  await until(() => !proc.running().length && since(m).length > 0 && /^\[main [0-9a-f]+\] Came back$/.test(lastMessage()), 'the commit');
+  assert.equal(messages(dir)[0], 'Came back\n');
+});
+
+test('git\'s own refusal with no hook to run is git\'s, not a hook\'s: c a back to the parent\'s content, c w of an empty commit', async () => {
+  const dir = repoOf('own-refusal');
+  stage(dir, 'b.txt', 'b\n'); git(dir, 'commit', '-qm', 'add b');
+  git(dir, 'rm', '-q', '--cached', 'b.txt');
+  const head = rev(dir, 'HEAD');
+  await statusOf(dir);
+  await keys('c a');
+  await finish((await messageBuffer('*git-commit: own-refusal*')).text, /^process-error: /);
+  assert.match(lastMessage(), /^process-error: git commit failed \(exit 1\): .*; HEAD unchanged; the message is kept for the next c a \(see \*vc-process\*\)$/);
+  git(dir, 'reset', '-q');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  const empty = rev(dir, 'HEAD');
+  assert.equal(rev(dir, 'HEAD^{tree}'), rev(dir, 'HEAD~1^{tree}'), 'an empty commit');
+  assert.notEqual(empty, head);
+  await statusOf(dir);
+  await keys('c w');
+  await finish('Empty, reworded\n', /^process-error: /);
+  assert.match(lastMessage(), /^process-error: git commit failed \(exit 1\): .*; HEAD unchanged; the message is kept for the next c w \(see \*vc-process\*\)$/);
+  assert.equal(rev(dir, 'HEAD'), empty);
+});
+
+test('c f on a commit\'s line in the log fixes it up, unasked', async () => {
+  const dir = repoOf('log-fixup');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  stage(dir, 'a.txt', 'fix\n');
+  await statusOf(dir);
+  await keys('l l');
+  const row = `${short(dir, 'HEAD~1')} `;
+  await until(() => E.current.mode === 'git-log-mode' && !!lines().find(l => l.startsWith(row)) && !proc.running().length, 'the log');
+  goTo(lines().find(l => l.startsWith(row))!);
+  const n = commits().length, m = marked();
+  await keys('c f');
+  assert.equal(E.prompt, null, 'nothing asked');
+  assert.ok(!E.mini, 'nothing read');
+  await until(() => commits().length > n && !proc.running().length && since(m).length > 0 && /fixup! first$/.test(lastMessage()), 'the fixup');
+  assert.equal(messages(dir)[0], 'fixup! first\n');
+});
+
+test('the status view killed while c f runs in the background: the commit runs to its end and is said', async () => {
+  const dir = repoOf('killed-fixup'), flag = path.join(dir, '.git', 'go');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  hook(dir, 'pre-commit', `while [ ! -e '${flag}' ]; do sleep 0.05; done\n`);
+  stage(dir, 'a.txt', 'fix\n');
+  await statusOf(dir);
+  const status = E.current;
+  goTo(`${short(dir, 'HEAD~1')} first`);
+  const m = marked(), n = proc.calls.length;
+  await keys('c f');
+  /* (the fixture's commits are the same in every repository: only a call made since counts) */
+  await until(() => proc.calls.slice(n).some(c => c.argv.includes('--fixup=' + rev(dir, 'HEAD~1'))) && proc.running().length > 0, 'git commit running');
+  ed.L.call('kill-buffer', [status]);
+  fs.writeFileSync(flag, '');
+  await until(() => !proc.running().length && /fixup! first$/.test(lastMessage()) && since(m).length > 0, 'the outcome');
+  assert.match(lastMessage(), /^\[main [0-9a-f]+\] fixup! first$/);
+  assert.equal(messages(dir)[0], 'fixup! first\n');
+});
+
+test('a commit target the reset reader issued for a revision typed is asked about by c f', async () => {
+  const dir = repoOf('reset-read-fixup');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'third');
+  stage(dir, 'a.txt', 'fix\n');
+  await statusOf(dir);
+  ed.eval(`(define-command (test-reset-read-fixup) (interactive)
+      (let* ((view (current-buffer)) (read (%git-ref-read view 'reset-soft)))
+        (git--said view 'fixup (vc-write-run view 'git-commit-fixup (car read) '()))))
+    (set-command-cooperative! 'test-reset-read-fixup) (global-set-key "<f20>" 'test-reset-read-fixup)`);
+  const n = commits().length;
+  await keys('<f20>');
+  await until(() => !!E.mini, 'the reset prompt');
+  await ed.type('main~2\n');
+  await until(() => !!E.prompt || commits().length > n, 'a question or a commit');
+  await question(`Commit the staged changes as a fixup of ${short(dir, 'HEAD~2')} first?`);
+  noKind();
+  await keys('n');
+  await until(() => lastKind() === 'declined', 'n');
+  assert.equal(commits().length, n);
+  assert.deepEqual(staged(dir), ['a.txt']);
+});
+
+test('hooks and the message: c w runs none, trusted or not; a hook that changed the message of c c is said', async () => {
+  const dir = repoOf('message-hook'), ran = path.join(dir, '.git', 'ran');
+  hook(dir, 'prepare-commit-msg', `touch '${ran}'\necho replaced > "$1"\n`);
+  await statusOf(dir);
+  await keys('c w');
+  await finish('Reworded as approved\n', /^\[main [0-9a-f]+\] /);
+  assert.equal(messages(dir)[0], 'Reworded as approved\n');
+  assert.equal(fs.existsSync(ran), false, 'no hook ran');
+  stage(dir, 'a.txt', 'changed\n');
+  await statusOf(dir);
+  await keys('c c');
+  await finish('Approved\n', /hook/);
+  assert.equal(messages(dir)[0], 'replaced\n');
+  assert.match(lastMessage(), /^\[main [0-9a-f]+\] replaced; git stored another message than the one written: a hook changed it/);
+  /* untrusted: c w asks nothing about trust, and runs no hook */
+  const untrusted = repoOf('message-hook-untrusted', false), ran2 = path.join(untrusted, '.git', 'ran');
+  hook(untrusted, 'prepare-commit-msg', `touch '${ran2}'\necho replaced > "$1"\n`);
+  await statusOf(untrusted);
+  await keys('c w');
+  (await messageBuffer('*git-commit: message-hook-untrusted*')).text = 'Untrusted reword\n';
+  await keys('C-c C-c');
+  await until(() => !!E.prompt || messages(untrusted)[0] === 'Untrusted reword\n', 'the reword or a question');
+  assert.equal(E.prompt, null, 'no trust question');
+  await until(() => !proc.running().length, 'the end');
+  assert.equal(fs.existsSync(ran2), false);
+  assert.equal(Ed.proc.projectTrusted(untrusted), false);
+});
+
+test('an amend or reword of a commit another moved the branch from, at the same parents, as git started: unknown, not done', async () => {
+  const dir = repoOf('amend-swapped');
+  stage(dir, 'b.txt', 'b\n'); git(dir, 'commit', '-qm', 'witnessed');
+  const witnessed = rev(dir, 'HEAD');
+  for (const k of ['c w', 'c a']) {
+    await statusOf(dir);
+    await keys(k);
+    await messageBuffer('*git-commit: amend-swapped*');
+    spawning = argv => {
+      if (!argv.includes('--amend')) return;
+      spawning = null;
+      git(dir, 'update-ref', 'refs/heads/main', git(dir, 'commit-tree', '-p', 'HEAD~1', '-m', 'swapped in', 'HEAD^{tree}').trim());
+    };
+    try { await finish('Rewritten\n', /^(process-error: )?\[/); } finally { spawning = null; }
+    assert.deepEqual(git(dir, 'log', '-1', '--format=%P').trim(), rev(dir, witnessed + '~1'), `${k}: the same parents`);
+    assert.match(lastMessage(), /^process-error: \[main [0-9a-f]+\] Rewritten, but /, k);
+    git(dir, 'update-ref', 'refs/heads/main', witnessed);
+  }
+});
+
+test('concluding a merge: its merge heads are witnessed whole, and the parents checked after', async () => {
+  const dir = repoOf('merge-heads');
+  const side = (name: string) => { git(dir, 'switch', '-qc', name, 'main'); git(dir, 'commit', '-q', '--allow-empty', '-m', name); const o = rev(dir, 'HEAD'); git(dir, 'switch', '-q', 'main'); return o; };
+  const b = side('b'), c = side('c'), d = side('d');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'main moved on');
+  const merging = (...heads: string[]) => fs.writeFileSync(path.join(dir, '.git/MERGE_HEAD'), heads.map(h => h + '\n').join(''));
+  fs.writeFileSync(path.join(dir, '.git/MERGE_MSG'), 'Merge\n');
+  stage(dir, 'a.txt', 'merged\n');
+  merging(b, c);
+  await statusOf(dir);
+  await keys('c c'); await messageBuffer('*git-commit: merge-heads*');
+  merging(b, d);
+  const n = commits().length;
+  await finish('Merge b and c\n', /^HEAD changed since c c read it/);
+  assert.equal(commits().length, n, 'another merge with the same first head is stale');
+  /* changed as git starts: the parents say so */
+  merging(b, c);
+  await statusOf(dir);
+  await keys('c c'); await messageBuffer('*git-commit: merge-heads*');
+  spawning = argv => { if (argv.includes('commit')) { spawning = null; merging(b, d); } };
+  try { await finish('Merge b and c\n', /^process-error: /); } finally { spawning = null; }
+  assert.match(lastMessage(), /^process-error: \[main [0-9a-f]+\] Merge b and c, but .*not .*as planned/);
+  assert.deepEqual(git(dir, 'log', '-1', '--format=%P').trim().split(' ').slice(1), [b, d]);
+});
+
+test('a published commit\'s ref whose name is not UTF-8 is not named by another\'s: refused', { skip: process.platform === 'win32' }, async () => {
+  const dir = repoOf('published-bytes');
+  const remotes = path.join(dir, '.git', 'refs', 'remotes', 'o');
+  fs.mkdirSync(remotes, { recursive: true });
+  fs.writeFileSync(Buffer.concat([Buffer.from(remotes + path.sep), Buffer.of(0x62, 0xff)]), rev(dir, 'HEAD') + '\n');
+  /* a ref holding an unrelated commit, whose name is what o/b\xff decodes to lossily */
+  fs.writeFileSync(path.join(remotes, 'b\u{fffd}'), git(dir, 'commit-tree', '-m', 'unrelated', 'HEAD^{tree}').trim() + '\n');
+  await statusOf(dir);
+  noKind();
+  await keys('c a');
+  await until(() => lastKind() !== false || !!E.prompt, 'the outcome');
+  assert.equal(E.prompt, null, 'no question naming o/b\u{fffd}');
+  assert.equal(lastKind(), 'refused');
+  assert.match(lastMessage(), /not UTF-8/);
+});
+
+test('a kept message of a new commit is offered on the branch it was written on, not on another', async () => {
+  const dir = repoOf('kept-branch'), name = '*git-commit: kept-branch*';
+  stage(dir, 'a.txt', 'changed\n');
+  await statusOf(dir);
+  await keys('c c'); await messageBuffer(name);
+  git(dir, 'switch', '-q', '-c', 'other');
+  await finish('Written on main\n', /^HEAD changed since c c read it/);
+  await statusOf(dir);
+  await keys('c c');
+  assert.ok((await messageBuffer(name)).text.startsWith('\n\n# Committing on branch other'), E.current.text);
+  await keys('C-c C-k');
+  git(dir, 'switch', '-q', 'main');
+  await statusOf(dir);
+  await keys('c c');
+  assert.ok((await messageBuffer(name)).text.startsWith('Written on main\n\n# Committing on branch main'), E.current.text);
+  await keys('C-c C-k');
 });

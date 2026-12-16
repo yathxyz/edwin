@@ -3189,10 +3189,14 @@ interface VcMessageOptions {
   /* Run inside the finish command with the message it would give, before handing it off; a rejection leaves the
      buffer open. */
   beforeFinish?: (check: () => void, msg: string) => Promise<void>;
+  /* only a fresh finish key pressed in the buffer, on the text it holds, gives the message: any other finish is
+     refused, not asked (its question could not show the whole message) */
+  fresh?: boolean;
 }
 interface VcPending {
   comment: string;
   raw: boolean;
+  fresh?: boolean;
   beforeFinish?: VcMessageOptions['beforeFinish'];
   done(msg: string | null): void;
 }
@@ -3227,6 +3231,8 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
   proofIndex?: string; // read-only semantic proof of a sealed, private index
   /* Given the argv as the child is spawned with it (the program by its name). */
   spawned?(argv: readonly string[]): void;
+  /* false: a git write that runs no hook, trusted or not (its drivers still need trust) */
+  hooks?: false;
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
@@ -3240,6 +3246,8 @@ interface VcApi {
   busy: Map<string, string>;
   /* whether E is a write's refusal for want of project trust (to run hooks or drivers), asked or revoked */
   untrusted(e: unknown): boolean;
+  /* whether git SUB, a write run now in R with its hooks, would find one to run (R trusted, a hook there) */
+  hooked(r: VcRepo, sub: string): Promise<boolean>;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;

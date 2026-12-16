@@ -11,11 +11,12 @@
 ;; key answers. They wait for the write, so they run as cooperative commands; the
 ;; views are read again after anything that may have written, the outcome said
 ;; first (an error as the refresh ends, even when it is quit), so that a C-g
-;; meanwhile does not lose it. c c, c a and c w open the host's message buffer
-;; for the commit their plan reads (an amend or reword of a published commit
-;; asks first); only a fresh C-c C-c there commits, and the host says the
-;; outcome. c f commits the staged changes as a fixup of the commit at point,
-;; or one asked for, which the host asks about, in the background.
+;; meanwhile does not lose it. In the status and the log view, c c, c a and
+;; c w open the host's message buffer for the commit their plan reads (an
+;; amend or reword of a published commit asks first); only a fresh C-c C-c
+;; pressed there commits, and the host says the outcome. c f commits the
+;; staged changes as a fixup of the commit at point, or one asked for, which
+;; the host asks about, in the background.
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
                         (stash-pop . "popped") (stash-drop . "dropped")
                         (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")
@@ -55,7 +56,7 @@
   "Reword HEAD's commit (c w): its message alone, edited in a buffer, no hook run and the staged changes left; a published commit only after asking."
   (git--commit 'reword))
 (define-command (git-commit-fixup)
-  "Commit the staged changes as a fixup of the commit at point, or one asked for (c f), for git rebase --autosquash; a typed revision only after asking, with the commit it names."
+  "Commit the staged changes as a fixup of the commit at point, or one asked for (c f), for git rebase --autosquash; one asked for only after asking, with the commit it names."
   (git--write 'git-commit-fixup 'fixup))
 
 (define-command (git-checkout)

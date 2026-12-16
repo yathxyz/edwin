@@ -2646,12 +2646,23 @@ async function ready(r: VcRepo, mode: CommitMode | 'fixup'): Promise<GitStatusDa
 /* HEAD as a commit's plan and its witness read it: the ref it names as git holds it (bytes, null when detached),
    its commit (null on an unborn branch), the merge, cherry-pick or revert in progress (also behind a stopped
    rebase) and the rebase or am in progress, each by git's own files; KEY compares them all. */
-interface CommitHead { rawRef: string | null; oid: string | null; op: GitSeqOp | null; key: string }
+interface CommitHead { rawRef: string | null; oid: string | null; op: GitSeqOp | null; heads: string[]; key: string }
 async function commitHead(r: VcRepo): Promise<CommitHead> {
   const state = await gitStatePaths(r);
-  const [rawRef, oid, seq, rebase] = await Promise.all([statusRef(r), resolve(r, 'HEAD'), readSeq(r, false, state, true), readSeq(r, true, state)]);
+  const [rawRef, oid, seq, rebase, heads] = await Promise.all([statusRef(r), resolve(r, 'HEAD'), readSeq(r, false, state, true), readSeq(r, true, state), mergeHeads(r, state)]);
   const op = seq?.op ?? null;
-  return { rawRef, oid, op, key: JSON.stringify([rawRef, oid, op, seq?.current?.oid ?? null, rebase?.op ?? null]) };
+  return { rawRef, oid, op, heads, key: JSON.stringify([rawRef, oid, op, seq?.current?.oid ?? null, rebase?.op ?? null, heads]) };
+}
+/* The commits MERGE_HEAD lists, in order: the parents after HEAD a commit concluding the merge has. A line that is
+   not a full hash refuses, as git would. */
+async function mergeHeads(r: VcRepo, [, , , , mh]: string[]): Promise<string[]> {
+  const files = Ed.host.files, file = mh.startsWith('/') ? mh : join(r.root, mh);
+  if (!files?.readRegularTextAsync) return signal('user-error', 'Cannot inspect Git metadata without bounded asynchronous file reads') as never;
+  const text = await files.readRegularTextAsync(file, 64 << 10);
+  if (text === null) return [];
+  const heads = text.split('\n').filter(l => l);
+  if (!heads.every(h => OID.test(h))) signal('user-error', 'MERGE_HEAD is not a list of commits: conclude the merge with git in a terminal');
+  return heads;
 }
 /* The parents of the commit OID, in order. */
 async function parentsOf(r: VcRepo, oid: string): Promise<string[]> {
@@ -2665,14 +2676,24 @@ async function publishedIn(r: VcRepo, ref: string | null, oid: string): Promise<
   const refs = await Vc.run(r, ['for-each-ref', '--count=1', '--contains=' + oid, '--format=%(refname)', 'refs/remotes'], { ...READ, lossy: true });
   if (refs.code !== 0 || badRead(refs)) failed(refs, 'git for-each-ref');
   const first = refs.out.split('\n')[0];
-  if (first) return shortRef(first);
+  if (first) return publishedName(first);
   const branch = ref?.startsWith('refs/heads/') ? ref.slice(11) : null;
   const up = branch !== null ? await upstreamOf(r, branch) : null;
-  const upstream = up ? await resolve(r, up.tracking) : null;
-  if (!up || !upstream) return null;
+  if (!up) return null;
+  /* read lossily, a name with U+FFFD may be another ref's: it is neither resolved nor named */
+  publishedName(up.tracking);
+  const upstream = await resolve(r, up.tracking);
+  if (!upstream) return null;
   const x = await Vc.run(r, ['merge-base', '--is-ancestor', oid, upstream], READ);
   if (badRead(x) || x.code !== 0 && x.code !== 1) failed(x, 'git merge-base');
   return x.code === 0 ? shortRef(up.tracking) : null;
+}
+/* A ref name read lossily as it may be named in a question: one holding U+FFFD (a byte that is not UTF-8, or the
+   character itself) could name another ref, and is refused. */
+function publishedName(ref: string): string {
+  if (ref.includes('\ufffd'))
+    signal('user-error', `Not rewritten: ${whole(ref)}, a ref that may have the commit, has a name that is not UTF-8 (or holds U+FFFD), so no question can name it; git commit --amend in a terminal rewrites it`);
+  return shortRef(ref);
 }
 /* The comment lines under a message: what it is for, the operation it concludes, and, but for a reword, the staged
    files it takes. */
@@ -2683,7 +2704,7 @@ function template(r: VcRepo, m: GitStatusData, mode: CommitMode, head: string, o
     'C-c C-c commits, C-c C-k aborts. Lines starting with # are left out.',
   ];
   if (op === 'merge' || op === 'cherry-pick' || op === 'revert') lines.push(`It concludes the ${op} in progress.`);
-  if (mode === 'reword') lines.push('Only the message changes: the staged changes stay staged, and no pre-commit or commit-msg hook runs.');
+  if (mode === 'reword') lines.push('Only the message changes: the staged changes stay staged, and no hook runs.');
   else if (m.staged.length) {
     lines.push('', mode === 'amend' ? 'Staged changes it takes as well:' : 'Changes to be committed:');
     for (const f of m.staged) lines.push(`\t${(f.label + ':').padEnd(12)}${pathPair(f.path, f.orig)}`);
@@ -2700,26 +2721,40 @@ function lastError(x: EdProcResult): string {
    too); unknown when HEAD moved otherwise as git started, or when git failed but HEAD moved. A failure git did not
    explain itself (exit 1, no `error:` or `fatal:` line of its own, not "nothing to commit") in a trusted project,
    whose hooks run, is a hook's refusal: rejected. Any failure says HEAD is unchanged only once it is read so. */
-async function committed(r: VcRepo, x: EdProcResult, before: CommitHead, parents: string[] | null, mode: CommitMode | 'fixup'): Promise<EdProcResult | VcWriteOutcome> {
+async function committed(r: VcRepo, x: EdProcResult, before: CommitHead, parents: string[] | null, mode: CommitMode | 'fixup', message: string): Promise<EdProcResult | VcWriteOutcome> {
   if (ended(x)) return x;
   const now = await commitHead(r), at = (h: CommitHead) => h.oid ? h.oid.slice(0, 7) : 'no commit';
   const kept = mode === 'fixup' ? '' : `; the message is kept for the next ${COMMIT_KEYS[mode]}`;
   if (x.code !== 0) {
     const why = `exit ${x.code}`;
     if (now.rawRef !== before.rawRef || now.oid !== before.oid)
-      return { kind: 'unknown', text: `git commit failed (${why})${lastError(x)}, but HEAD moved meanwhile (it is at ${at(now)}, not ${at(before)})${kept}: git log shows what was written (see *vc-process*)` };
+      return { kind: 'unknown', text: `git commit failed (${why})${lastError(x)}, but HEAD moved meanwhile (it is at ${at(now)}, not ${at(before)}): git log shows what was written (see *vc-process*)` };
     const own = /^(error|fatal): /m.test(x.err), nothing = /^(nothing (added )?to commit|no changes added to commit)/m.test(x.out);
-    if (x.code === 1 && !own && !nothing && Ed.proc.projectTrusted(r.root))
+    if (x.code === 1 && !own && !nothing && mode !== 'reword' && await Vc.hooked(r, 'commit'))
       return { kind: 'rejected', text: `A hook refused the commit${lastError(x)}; HEAD unchanged${kept} (see *vc-process*)` };
     return { kind: 'failed', text: `git commit failed (${why})${lastError(x)}; HEAD unchanged${kept} (see *vc-process*)` };
   }
   const line = x.out.split('\n').find(s => /^\[.+\] /.test(s)), said = line ? shown(line) : 'Committed';
   const got = now.oid ? await parentsOf(r, now.oid) : null;
-  const same = now.rawRef === before.rawRef && got !== null &&
-    (parents ? got.join(' ') === parents.join(' ') : before.oid === null ? got.length === 0 : got[0] === before.oid);
-  if (!same)
-    return { kind: 'unknown', text: `${said}, but HEAD may have moved as git commit started: it is at ${at(now)}, which was not made on ${at(before)} as planned; git reflog shows where it was` };
+  const planned = parents ?? (before.oid === null ? [] : [before.oid, ...before.heads]);
+  /* an amend or a reword replaced the commit the witness read: the ref's previous value, as its reflog has it */
+  const replaced = async () => {
+    const ref = before.rawRef === null ? 'HEAD' : refText(before.rawRef);
+    if (ref === null) return false;
+    const y = await Vc.run(r, ['rev-parse', `${ref}@{1}`, `${ref}@{0}`], READ);
+    return !badRead(y) && y.code === 0 && y.out === `${before.oid}\n${now.oid}\n`;
+  };
+  if (now.rawRef !== before.rawRef || got === null || got.join(' ') !== planned.join(' ') || parents && !await replaced())
+    return { kind: 'unknown', text: `${said}, but HEAD may have moved as git commit started: it is at ${at(now)}, which was not made ${parents ? `in place of ${at(before)}` : `on ${at(before)}`} as planned; git reflog shows where it was` };
+  if (await storedMessage(r, now.oid!) !== message)
+    return { kind: 'done', text: `${said}; git stored another message than ${mode === 'fixup' ? 'git\'s fixup! line' : 'the one written'}: a hook changed it (git show shows it)` };
   return { kind: 'done', text: said };
+}
+/* The message of commit OID as git stored it: what follows its header. */
+async function storedMessage(r: VcRepo, oid: string): Promise<string | null> {
+  const x = await Vc.run(r, ['cat-file', 'commit', oid], { ...READ, lossy: true });
+  const at = x.out.indexOf('\n\n');
+  return x.code !== 0 || badRead(x) || at < 0 ? null : x.out.slice(at + 2);
 }
 const headMoved = (mode: CommitMode | 'fixup') =>
   `HEAD changed since ${COMMIT_KEYS[mode]} read it (a commit, a checkout, or a merge, cherry-pick, revert or rebase begun or ended); nothing ${COMMIT_PAST[mode]}`;
@@ -2739,8 +2774,8 @@ async function commitStart(r: VcRepo, m: GitStatusData, mode: CommitMode | 'fixu
 /* c c, c a and c w: the message written in the host's buffer `*git-commit: NAME*`, a new commit's empty, an amend's
    or a reword's the commit's own (or what git did not take last time), on git commit -F -'s standard input, as
    written: it is cleaned already, and the repository's commit.cleanup or core.commentChar must not clean it again.
-   A reword is the message alone: --only with no paths leaves the staged changes out, and no pre-commit or commit-msg
-   hook runs (owner decision 12). The commit needs no row of the view: a view read again while the message is
+   A reword is the message alone: --only with no paths leaves the staged changes out, and it runs no hook, trusted
+   or not (hooks: false), so none can replace the message (prepare-commit-msg runs despite --no-verify). The commit needs no row of the view: a view read again while the message is
    written does not refuse it; its witness checks HEAD. */
 const commitKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _targets, options) {
   const mode = options.length === 1 && options[0] instanceof L.Sym && ['new', 'amend', 'reword'].includes(options[0].name)
@@ -2761,7 +2796,7 @@ const commitKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _
         signal('user-error', `Not ${COMMIT_PAST[mode]}: the commit is published, and its subject is too long to ask about whole; git commit --amend in a terminal rewrites it`);
     }
   }
-  const key = r.root + '\0' + mode + (mode === 'new' ? '' : `\0${before.rawRef ?? ''}\0${before.oid}`);
+  const key = `${r.root}\0${mode}\0${before.rawRef ?? ''}\0${before.oid}`;
   const args = mode === 'new' ? ['commit', '--cleanup=verbatim', '-F', '-'] : mode === 'amend' ? ['commit', '--amend', '--cleanup=verbatim', '-F', '-']
     : ['commit', '--amend', '--only', '--no-verify', '--cleanup=verbatim', '-F', '-'];
   return { class: question ? 'destructive' : 'plain', question, name: 'git commit', save: mode === 'reword' ? undefined : 'committing',
@@ -2785,13 +2820,13 @@ const commitKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _
       return true;
     },
     async run(child, msg) {
-      const x = await child(args, { timeout: COMMIT_TIMEOUT, lossy: true, kept: COMMIT_KEPT, input: msg });
-      return committed(r, x, before, parents, mode);
+      const x = await child(args, { timeout: COMMIT_TIMEOUT, lossy: true, kept: COMMIT_KEPT, input: msg, ...(mode === 'reword' ? { hooks: false as const } : {}) });
+      return committed(r, x, before, parents, mode, msg!);
     } };
 } };
 /* c f: the staged changes committed as `fixup! SUBJECT` of a commit in HEAD's history, for git rebase --autosquash,
-   in the background (its hooks may take long). The commit on the line at point is taken as it is; one read in the
-   minibuffer (a revision typed, HEAD by default) is asked about, the question naming the commit it resolved to. */
+   in the background (its hooks may take long). The commit c f's reader took from the line at point (picked) is taken
+   as it is; any other is asked about, the question naming the commit (and what was typed, if it was typed). */
 const fixupKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepare(r, [t], options) {
   takes(options, '', 'git-commit-fixup');
   const oid = OID.test(t.value) && await resolve(r, t.value) === t.value ? t.value : signal('user-error', `Not a commit: ${shown(t.label)}`) as never;
@@ -2799,12 +2834,16 @@ const fixupKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepa
   const x = await Vc.run(r, ['merge-base', '--is-ancestor', oid, before.oid!], READ);
   if (badRead(x) || x.code !== 0 && x.code !== 1) failed(x, 'git merge-base');
   if (x.code === 1) signal('user-error', `Not committed: ${await described(r, oid)} is not in HEAD's history, so git rebase --autosquash would not fix it up`);
+  /* asked unless c f's reader took it from the line at point: a target issued any other way (typed at a prompt,
+     the row vc-write-target gives, another command's reader) is named in the question */
   let question: string | undefined;
-  if (t.typed !== undefined) {
-    question = `Commit the staged changes as a fixup of ${await questioned(r, oid)}, the commit ${whole(t.typed)} names?`;
+  if (!t.picked) {
+    question = `Commit the staged changes as a fixup of ${await questioned(r, oid)}${t.typed === undefined ? '' : `, the commit ${whole(t.typed)} names`}?`;
     if (question.length > QUESTION_LENGTH)
-      signal('user-error', `Not committed: naming the commit and what was typed whole makes the question longer than ${QUESTION_LENGTH} characters; c f on the commit's line in the log fixes it up`);
+      signal('user-error', `Not committed: naming the commit${t.typed === undefined ? '' : ' and what was typed'} whole makes the question longer than ${QUESTION_LENGTH} characters; c f on the commit's line in the log fixes it up`);
   }
+  const subject = await Vc.run(r, ['log', '-1', '--format=%s', oid, '--'], { ...READ, lossy: true });
+  if (subject.code !== 0 || badRead(subject)) failed(subject, 'git log');
   return { class: question ? 'destructive' : 'plain', question, name: 'git commit --fixup', save: 'committing', background: true,
     refresh: () => refreshViews(r),
     async witness() {
@@ -2813,7 +2852,7 @@ const fixupKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepa
     },
     async run(child) {
       const x = await child(['commit', '--fixup=' + oid], { timeout: COMMIT_TIMEOUT, lossy: true, kept: COMMIT_KEPT });
-      return committed(r, x, before, null, 'fixup');
+      return committed(r, x, before, null, 'fixup', `fixup! ${subject.out.replace(/\n$/, '')}\n`);
     } };
 } };
 
@@ -3753,7 +3792,7 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
            history), else one typed, HEAD by default, which the plan asks about */
         await ready(r, 'fixup');
         const row = here(args[0] as EdBuffer).row?.commit;   // not an unpulled commit's line, nor HEAD's or the upstream's
-        if (row && OID.test(row)) return L.list(L.list(commit(row)), L.NIL);
+        if (row && OID.test(row)) return L.list(L.list(issue('commit', { value: row, label: row.slice(0, 7), picked: true })), L.NIL);
         const rev = (await Ed.readMini('Fix up commit (HEAD): ', '', null, { kind: 'git-rev' })).trim() || 'HEAD';
         const oid = await resolve(r, rev) || signal('user-error', `Not a commit: ${shown(rev)}`) as never;
         return L.list(L.list(issue('commit', { value: oid, label: oid.slice(0, 7), typed: rev })), L.NIL);
