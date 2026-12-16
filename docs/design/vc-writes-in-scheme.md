@@ -1066,6 +1066,75 @@ Accepted limits, plainly:
   - `O s` by update-ref does not do git reset's other bookkeeping, such as removing a pending `SQUASH_MSG`.
   - A cancelled write runs to its end; the user cannot stop git once it has started.
 
+Row 10 as built (`src/vc-git.ts`, `src/vc-write.ts`, `src/vc.ts`, `scm/worktree-git.scm`, tests in
+`test/vc-git-commit.test.mts`, which replaces `test/vc-commit.test.mts`):
+
+- Two kinds, not one. `vc-write-prepare` takes an exact operand count per kind (or 1 to 256 more), so a kind
+  whose fixup alone takes a commit cannot be one kind. `git-commit` takes no operand and one option, the symbol
+  `new`, `amend` or `reword`; any other option, a string among them, is refused ("git-commit: not the options it
+  takes"), so Scheme has no way to hand over message text. `git-commit-fixup` takes one `commit` target and no
+  option. `c c`, `c a` and `c w` open the host's message buffer from the plan (`pending`); `c f` runs in the
+  background (a new `background` flag on the prepared plan, run as a remote write is: `pending`, the host says the
+  outcome), since a commit's hooks may take long.
+- The message. As row 4 built it: only a fresh `C-c C-c` in the host's buffer gives it, a non-fresh finish asks a
+  fresh y quoting the summary, a narrowed buffer or closed fold refuses. It goes on `git commit -F -`'s standard
+  input with `--cleanup=verbatim`; the template, kept message (by root, mode, HEAD's raw ref and commit, the last
+  16 kept) and NUL check are the native ones. The message plan is `rowless`: `finished` skips the listing check, so
+  staging more (which reads the status again) while the message is written does not refuse the commit, as natively
+  it did not. The repository stays held while the buffer is open, so a view read again keeps the pinned
+  repository.
+- The witness is HEAD as git holds it: the raw ref (`statusRef`, bytes), the commit, and the merge, cherry-pick,
+  revert, rebase or am in progress read by git's own files (`readSeq` with `pastRebase`, and the rebase state
+  separately), not by display precedence. It runs when the plan is made, before the message buffer opens, and in
+  `beforeWrite`, so any of them changing while the message is written is `stale` for every mode, a new commit too
+  ("HEAD changed since c c read it (…); nothing committed"); the message is kept. An amend, reword or fixup is
+  refused while a merge, cherry-pick or revert is in progress; `c c` concludes it and its template says so. A
+  branch whose name is not UTF-8 is refused for every mode (it is named in the template and the question).
+- Published. Amend and reword read whether a remote-tracking ref has the commit, else the upstream; when one does,
+  the class is destructive and the question, asked before the message buffer opens, names the commit (`whole`
+  subject) and the ref ("Amend published commit 1a2b3c4 fix (it is in origin/main)?"); over 512 characters it is
+  refused with what to run. A plan made unpublished checks again in its witness, so a fetch while the message is
+  written is `stale` ("… is now known to be published …; nothing amended: c a again asks first"). This replaces
+  the native question after `C-c C-c`.
+- Fixup. `%git-ref-read` gains `fixup`: refused before the prompt as the plan refuses (`ready`), the commit on the
+  line at point taken as it is (the native rows: not an unpulled commit's line, nor HEAD's or the upstream's),
+  else read at "Fix up commit (HEAD): ". A commit read in the minibuffer, there or through `vc-write-choose`
+  (the Git view's `choose`), carries `typed` on the host's issued record; a plan of such a target is destructive
+  and asks "Commit the staged changes as a fixup of 1a2b3c4 fix, the commit main~2 names?". Scheme cannot mark a
+  target typed or untyped. A commit not in HEAD's history is refused.
+- After git commit. git commit has no compare-and-swap of HEAD; after it, HEAD is read again: done only when it
+  names the same raw ref and the new commit's parents are the old commit's (amend, reword) or start with the
+  commit the witness read (a new commit, a fixup, a merge's conclusion). Otherwise `unknown`, naming where HEAD is.
+  A failure reads HEAD again too: moved is `unknown`; else "HEAD unchanged", never "nothing written", since a
+  pre-commit hook may have changed the index or the work tree.
+- Outcomes. `rejected`: git exited 1, printed no `error:` or `fatal:` line of its own, stdout not "nothing to
+  commit", in a trusted project (hooks run only there), HEAD unchanged: a hook refused (git 2.56 prints nothing of
+  its own then). The text is the last line of the error output, which the child keeps as a 64 KiB tail (a new
+  `kept` bound on the interface's child, as `runLong` has: the head of the output, the tail of the error output),
+  so a hook printing megabytes is not cut short and its reason is said. Any other failure is `failed`. `untrusted`:
+  `gitWriteTrust`'s refusal (trust declined or revoked) is now marked by `Vc` and `outcomeOf` maps it to
+  `untrusted`; native callers still see a user-error. Since commit outcomes are said by the host, the kind is
+  tested through a checkout with a filter driver, which Scheme waits for. `unknown`: a timeout (600 s), signal or
+  cut output.
+- Busy. A commit takes the per-root slot while it runs, so a fetch or push is refused meanwhile and a commit is
+  refused while one runs. The message buffer takes no slot.
+- Hostile Scheme, tested: text as an option, a commit target from the log used in the status view, one kept past
+  `g r`, a fixup chosen through `vc-write-choose` committed with `apply` (refused: the plan asks), and text
+  inserted by Scheme before calling `vc-message-finish` (asked, quoting it).
+
+Accepted limits, plainly:
+
+  - Between the last witness and git's own read of HEAD a commit can still land on a HEAD another process moved;
+    the post-check turns that into `unknown`, not `stale`, and the commit is made.
+  - `rejected` is inferred: a hook that prints `error: …` at the start of a line is said as `failed`, and git
+    exiting 1 for a reason of its own without such a line would be said as a hook's refusal.
+  - Assume-unchanged and skip-worktree files lose nothing here: a commit takes the index, and their work-tree
+    changes stay where they are.
+  - Published is known locally only (remote-tracking refs and the upstream); a commit pushed elsewhere without a
+    tracking ref is not asked about, as natively.
+  - The message is kept in memory only, per Edwin process, the last 16.
+  - A rebound key that runs `vc-message-finish` on a fresh press still finishes (as row 4 accepted).
+
 ## Open questions
 
 | Question | Recommendation |

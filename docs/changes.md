@@ -82,6 +82,26 @@
   a message. The resets and `x` are refused while a fetch or push runs, before anything is asked, and a `y` from a
   keyboard macro says why nothing was done. C-g at the question says "Quit" and writes nothing; C-g once the write
   has started lets it run to its end, and its outcome is said once.
+- Git's commit commands (`c c`, `c a`, `c w`, `c f`) are now Scheme in `scm/worktree-git.scm`, with the same keys,
+  message buffer and template. They now work only in a Git status or log view: `M-x git-commit` from a file buffer
+  says "Not a Git or JJ view", and from a jj view "jj has its own commands…". Amending or rewording a commit a
+  remote-tracking ref or the upstream has is now asked before the message buffer opens, not after `C-c C-c`, and
+  the question names the commit and the ref ("Amend published commit 1a2b3c4 fix (it is in origin/main)?"); a
+  commit that becomes known to be published while the message is written is not rewritten ("1a2b3c4 is now known
+  to be published (it is in origin/main); nothing amended: c a again asks first"). `c f` on a revision typed at
+  its prompt now asks, naming the commit it resolved to ("Commit the staged changes as a fixup of 1a2b3c4 fix, the
+  commit main~2 names?"); `c f` on a commit's line still asks nothing. `c f` now refuses a commit not in HEAD's
+  history, which `git rebase --autosquash` would not fix up. A new commit, not only an amend or reword, is now
+  refused when HEAD moved, or a merge, cherry-pick, revert or rebase began or ended, while its message was written
+  ("HEAD changed since c c read it (…); nothing committed"), the message kept; an amend, reword or fixup is refused
+  while a merge, cherry-pick or revert is in progress ("Not amended: a merge is in progress; c c concludes it, m a
+  aborts it"), and `c c`'s template then says it concludes it. A view read again while the message is written
+  does not refuse the commit. A commit a hook refuses now says so ("A hook refused the commit: REASON; HEAD
+  unchanged; the message is kept for the next c c"); git's own failures still say "git commit failed (exit N):
+  …", and both say HEAD is unchanged only once it is read so. A commit that ended on another ref or parent than
+  planned (HEAD moved as git started) is said as an error, not as done. The commit commands are refused while a
+  fetch or push runs in the repository, and a fetch or push is refused while a commit runs. Amending or rewording
+  a branch whose name is not UTF-8 is refused.
 
 ## 0.18.0
 
