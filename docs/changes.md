@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- edwind has four commands for a review client to read brain's flashcards and reviews and add reviews:
+  `brain-decks`, `brain-cards` (every page, with `truncated` when it stopped short), `brain-reviews {after,
+  limit}` (one page, brain's cursor passed through) and `brain-reviews-add {reviews}`. A refusal keeps brain's
+  words and adds the HTTP `status` and the number of the `review` brain names. They use a new token,
+  `services.edwind.brain.reviewsTokenFile` (`brain.reviewsCredential` in edwind's config); the reads fall back to
+  the read token. The `notes-cards` and `notes-reviews` commands are unchanged.
 - Git's checkout, branch, tag and stash commands (`b b`, `b c`, `b n`, `b m`, `b x`, `t t`, `t x`, `z z`, `z i`,
   `z a`, `z p`, `z k`) are now Scheme in `scm/worktree-git.scm`, with the same keys, prompts and completion. They
   now work only in a Git status or log view: `M-x git-checkout` from a file buffer says "Not a Git or JJ view".
