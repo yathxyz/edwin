@@ -693,11 +693,17 @@ in
   # file target issued for another change refused; nothing under the replay.
   # Resets and discards (test/vc-git-reset.test.mts), Scheme over the write interface: O s by update-ref's
   # compare-and-swap, O m and O h asking with the files they discard and the untracked files they overwrite named
-  # (n writes nothing), one that cannot be verified refused; HEAD moved, a file written or created after the question
-  # stale, a branch moved as update-ref starts not moved, HEAD moved as git reset starts unknown; a merge refused, a
-  # rebase, an unborn branch and a linked worktree reset; x on a part naming every file, odd names by literal
-  # pathspecs, a clean stopped partway naming what it deleted, a conflict and a submodule refused, a file written
-  # after the question stale, a file target from another view or listing refused;
+  # (n writes nothing), each file a directory holds by name, sorted, a submodule's checkout git leaves not named,
+  # one that cannot be verified or a file marked assume-unchanged refused; O m naming staged versions it loses and
+  # intent-to-add entries it drops; HEAD moved, a file written or created, or the commit pruned after the question
+  # stale, a branch moved as update-ref starts not moved, HEAD moved as git reset starts unknown, a hard reset failing
+  # on the branch's lock after writing said so; café read strictly, its Latin-1 twin not moved; a merge refused, also
+  # behind a stopped rebase, O s over a conflicted index refused, a rebase, an unborn branch and a linked worktree
+  # reset; x on a part naming every file, a hunk and selected lines named by part, header and range (also for a
+  # target Scheme kept), odd names (* and :(glob)* whole) by literal pathspecs, a clean stopped partway naming what
+  # it deleted, a directory left holding ignored files said, a conflict, a submodule, an intent-to-add file and a
+  # deleted file a directory replaced refused, a file written after the question stale, a file target from another
+  # view or listing refused;
   # escaping, a question too long refused; busy, a macro's y and the replay refused; C-g and a killed view at the
   # plan, the question and the child.
   # Checkout, branches, tags and stashes (test/vc-git-refs.test.mts), Scheme over the write interface: b b refused

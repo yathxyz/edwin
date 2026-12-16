@@ -32,25 +32,49 @@
   comes while the views are read again after it.
 - Git's resets (`O s`, `O m`, `O h`) and discard (`x` in the status view) are now Scheme in
   `scm/worktree-git.scm`, with the same keys, prompts and completion. The resets now work only in a Git status or
-  log view, as the other history commands do. `O m` and `O h` now name the files they discard ("Mixed reset main
-  to 1a2b3c4 fix, discarding the staged changes to a.txt from the index (leaving the work tree as is)?", "Hard
-  reset main to 1a2b3c4 fix, discarding the uncommitted changes to a.txt, and overwriting 2 untracked files d/y,
-  x?"), every untracked file `O h` overwrites is named, not the first three, and a question too long to show
-  whole is refused with the `git reset` to run in a terminal; `x` on a part's heading names each file it
-  discards, and one too long to show whole says to discard them one at a time. Commit subjects and file names are
-  shown with control and bidi characters and backslashes escaped. `O h` now refuses, without asking, where a file
-  it would overwrite cannot be verified (inside a repository of its own, or a name that is not UTF-8); it used to
-  name them and ask. All three resets are refused while a merge, cherry-pick or revert is in progress ("Not reset:
-  a merge is in progress; m a aborts it"); they still work while a rebase stops. `O s` now moves the branch with
-  `git update-ref` and the commit it read, so a branch another program moved meanwhile is not reset ("HEAD moved
-  as the reset started; nothing reset"); its reflog entry is git reset's. HEAD moved, or a file `O m` or `O h`
-  affects written or created, after the question says "HEAD moved since the plan; nothing reset" or "The files or
-  the index the reset affects changed since the plan; nothing reset". `x` now says what it did ("Discarded the
-  unstaged changes to a.txt", "Deleted untracked x"); one that git stops partway says which files it discarded
-  and which not, and why ("Deleted d1/, but not d2/: failed to remove d2/ro/g: Permission denied"). `x` with no
-  lines selected in a hunk ("No change selected") is now an error, not a message. The resets and `x` are refused
-  while a fetch or push runs, before anything is asked, and a `y` from a keyboard macro says why nothing was
-  done. C-g once the write has started lets it run to its end, and its outcome is said once.
+  log view, as the other history commands do. `O m` and `O h` now name the files they discard, sorted ("Mixed
+  reset main to 1a2b3c4 fix, discarding the staged changes to a.txt from the index (leaving the work tree as
+  is)?", "Hard reset main to 1a2b3c4 fix, discarding the uncommitted changes to a.txt, and overwriting 2 untracked
+  files d/y, x?"); `O m` with nothing staged says so ("…, with nothing staged (leaving the work tree as is)?"),
+  and an `O h` with nothing to lose asks only "Hard reset main to 1a2b3c4 fix?". `O m` says plainly when a staged
+  version exists nowhere else, because the file was changed or deleted in the work tree after it was staged ("…,
+  the staged version of a.txt lost, as the work tree does not have it …"), and names an intent-to-add entry it
+  drops ("…, dropping the intent-to-add entry of c.txt …"). Every untracked file `O h` overwrites is named, not
+  the first three, each file of an untracked directory by its own name; `O h` does not name a submodule whose
+  checkout git leaves as it is. A question too long to show whole is refused with the `git reset` to run in a
+  terminal; `x` on a part's heading names each file it discards, and one too long to show whole says to discard
+  them one at a time. Commit subjects, branch and file names are shown with control and bidi characters and
+  backslashes escaped; a branch name is read strictly as UTF-8. `O h` now refuses, without asking, where a file it
+  would overwrite cannot be verified (inside a repository of its own, or a name that is not UTF-8), and while any
+  file is marked assume-unchanged, whose changes git status does not show ("Not reset: au.txt is marked
+  assume-unchanged, so git status does not show changes to it; git reset --hard OID in a terminal resets"); it
+  used to name the first and ask, and to overwrite the second unnamed. All three resets are refused while a
+  merge, cherry-pick or revert is in progress, also a merge started while a rebase is stopped ("Not reset: a
+  merge is in progress; m a aborts it"); they still work while a rebase or `git am` stops. `O s` is refused over
+  a conflicted index, as `git reset --soft` refuses it, also after a stash pop's conflict and in a rebase or `git
+  am -3` stopped at a conflict ("Not reset: a soft reset keeps the index, and a.txt is in conflict there; resolve
+  and stage it (s), or reset with O m or O h"). `O s` now moves the branch with `git update-ref` and the commit it
+  read, so a branch another program moved meanwhile is not reset ("HEAD moved as the reset started; nothing
+  reset"); its reflog entry is worded as git reset's but names the commit by its full hash, not the revision
+  typed ("reset: moving to 1a2b3c4d…"). HEAD moved, or a file `O m` or `O h` affects written or created, after
+  the question says "HEAD moved since the plan; nothing reset" or "The files or the index the reset affects
+  changed since the plan; nothing reset"; a commit reset to that is pruned meanwhile says "The commit to reset to
+  is gone; nothing reset". A mixed or hard reset git fails after writing the index or the work tree (when it
+  cannot take the branch's lock) says so ("main not moved, but git reset changed the index or the work tree
+  before it failed: …"), not "Not reset". `x` on a hunk or on selected lines now says which part, which hunk
+  and which lines ("Discard hunk @@ -14,7 +14,7 @@ of the unstaged changes to a.txt?", "Discard 2 selected
+  lines (lines 7–8 of hunk @@ -14,7 +14,7 @@) of the staged changes to a.txt?"), and on an untracked directory
+  names the files in it ("Delete untracked 2 files: drafts/a, drafts/b?"). `x` now refuses an intent-to-add
+  file (`git add -N`), which it used to empty, and the rename it shows as, which it did not restore; and a
+  deleted file whose place a directory has taken, which git would delete with the ignored files in it. `x` now
+  says what it did ("Discarded the unstaged changes to a.txt", "Deleted untracked x"; "Deleted untracked u/a; u/
+  is left, holding files git ignores"); one that git stops partway says which files it discarded and which not,
+  and why ("Deleted d1/f, d2/h, but not d2/ro/g: failed to remove d2/ro/g: Permission denied"). `x` on a staged
+  file whose work tree has other changes there is refused by git, and now says so as an error ("Not discarded:
+  b.txt: does not match index"). `x` with no lines selected in a hunk ("No change selected") is now an error, not
+  a message. The resets and `x` are refused while a fetch or push runs, before anything is asked, and a `y` from a
+  keyboard macro says why nothing was done. C-g at the question says "Quit" and writes nothing; C-g once the write
+  has started lets it run to its end, and its outcome is said once.
 
 ## 0.18.0
 

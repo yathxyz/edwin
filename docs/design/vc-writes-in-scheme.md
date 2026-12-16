@@ -995,26 +995,50 @@ hunk, line and preimage cases still in `test/vc-stage.test.mts`; `test/vc-histor
   read is `unknown` and says so (on an unborn branch there is no ORIG_HEAD to check) ("…but HEAD may have moved as git reset started: ORIG_HEAD is at X, not Y; git
   reflog shows where it was").
 - Special states. A merge, cherry-pick or revert in progress refuses every mode, naming the key that aborts it: a
-  reset there leaves the sequencer's state pointing at commits HEAD no longer has. A rebase or am stopped is
+  reset there leaves the sequencer's state pointing at commits HEAD no longer has. The markers are read for
+  themselves (`readSeq` past a rebase), not by the status's precedence, so a merge started while a rebase is
+  stopped refuses too. `O s` is refused over a conflicted index (any unmerged entry in the status read: a stash
+  pop's conflict, a rebase or `git am -3` stopped at one), as `git reset --soft` refuses it. A rebase or am stopped is
   allowed, since resetting while stopped at an edit is how a commit is split; HEAD is then detached and the
   outcome says "HEAD reset to …". An unborn branch is created by `O s` and filled by `O m`. A linked worktree
   resets its own HEAD and work tree.
 - Hard resets that cannot be verified are refused, not asked: a lost path inside a repository of its own (which
   `ls-files` does not look into) or with a name that is not UTF-8 has no identity to witness, so a question about
-  it could never be honoured. The refusal names the paths and the `git reset --hard OID` to run in a terminal.
+  it could never be honoured; a file marked assume-unchanged (`ls-files -v`, a lower-case tag) has changes status
+  does not show, which git reset overwrites. The refusal names the paths and the `git reset --hard OID` to run in
+  a terminal. Skip-worktree files are left: git leaves them or fails. The branch HEAD names is read as bytes and
+  decoded strictly as UTF-8 for the question, the witness and update-ref's input; one that is not UTF-8 is refused
+  (the read before the prompt refuses it already).
+- The target is pinned: the witness first checks the commit still exists, so one pruned while the question is open
+  is `stale` ("The commit to reset to is gone; nothing reset").
 - Questions. Commit subjects go through `whole` (controls, bidi, backslashes escaped); paths through `pathLabel`,
-  which escapes the same and the list separators. Every file is named, sorted and deduplicated; a question over
+  which escapes the same and the list separators. Every file is named, sorted and deduplicated, each a directory
+  holds by its own name (the leaves the witness reads: `overwritten`'s files for `O h`, the status's untracked
+  paths for `x`). `O m` says which staged versions the work tree does not have (a file with both a staged and an
+  unstaged change: lost) and names the intent-to-add entries it drops; `O h` does not name a submodule's unstaged
+  change, whose checkout git leaves. A discard of a hunk or of selected lines names the part, the hunk by its
+  header numbers (`@@ -a,b +c,d @@`, without the function context, which is file text) and the lines' count and
+  range in the hunk, all from the host's own record of the target, so a target Scheme kept for another hunk of the
+  same file is asked about as itself; a question over
   512 characters is refused, saying what to run instead (`git reset --MODE OID` in a terminal for a reset; `x` on
   each file for a part; git in a terminal for one file whose name alone is too long).
 - Odd paths. Discard passes literal pathspecs after `--` to `checkout` and `clean`, and hunks and lines as a
   patch on `git apply`'s stdin, as the native command did; the suite discards `-f`, `new\nline`, `:(glob)*` and
-  `*` one by one and checks the others are untouched.
+  `*` one by one, whole and by hunk, tracked and untracked, and checks the others are untouched.
+- Discards refused before the question: a conflict, a submodule, a whole unstaged intent-to-add file or the
+  rename it shows as (the index holds none of its content: checkout would empty the file and not restore the
+  rename's source), and a tracked file whose place a directory has taken (checkout would delete the directory with
+  the ignored files in it, which the status does not list). Each refusal says what to do by hand.
 - Partial results. A discard is one child (`checkout`, `clean` or `apply` over every file of the part). It is not
   split into a child per file: the witness of each file includes its parent directories, so discarding one file
-  would make the next one's witness `stale`. A child that fails or is cut after git started reads the status
-  again and says which files are gone and which are not ("Deleted d1/, but not d2/: WHY"), `failed`, or `unknown`
-  when cut or when the status cannot be read; git clean's own warning is the reason. "Between children" does not
-  arise in row 9.
+  would make the next one's witness `stale`. A child that fails or is cut after git started reads again what it
+  may have written, for one file as for many: for `clean` each untracked leaf on disk ("Deleted d1/f, d2/h, but
+  not d2/ro/g: WHY"), for `checkout` and `apply` the status and each file's entry on disk (one written but still
+  shown is `unknown`); `failed`, or `unknown` when cut or when it cannot be read; git clean's own warning is the
+  reason. A clean that leaves a directory because it holds ignored files says so ("…; u/ is left, holding files
+  git ignores"). A mixed or hard reset that fails reads its plan again: "Not reset" only when HEAD, the index and
+  every file are as read, else it says git changed the index or the work tree before it failed (git reset
+  writes them before it takes the branch's lock). "Between children" does not arise in row 9.
 - Busy and cancel are the interface's: refused while a fetch or push runs, before anything is asked; C-g or a
   killed view at the plan or the question is said once with nothing written; once the child has passed
   `beforeWrite` the write is fenced and runs to its end, and the host says its outcome. The outcome is said before
@@ -1029,7 +1053,16 @@ Accepted limits, plainly:
     symbolic ref and update its referent in one transaction (`symref-verify HEAD` with an update of its referent is
     refused as two updates of HEAD).
   - A discard's witness is a read, not a lock: a file written between `beforeWrite` and git's own read is
-    discarded as git finds it.
+    discarded as git finds it, and a hunk can then apply at another place with matching context (`git apply`
+    looks for its context). The same holds for a reset's final witness: an edit landing between it and git's
+    write can still be lost.
+  - Switching HEAD to another branch at the same commit after the witness is not seen by `O m` and `O h`
+    (ORIG_HEAD is the same commit), and on an unborn branch there is no ORIG_HEAD to check.
+  - Losses status cannot see: on a case-insensitive filesystem an untracked `notes` overwritten by the target's
+    `Notes` is not named (the names are matched as bytes), and under `core.fileMode=false` a mode-only change is
+    not named. Under a sparse checkout the question can name an overwrite of a path the checkout does not
+    materialize (an overclaim, not a loss).
+  - `O s` by update-ref does not do git reset's other bookkeeping, such as removing a pending `SQUASH_MSG`.
   - A cancelled write runs to its end; the user cannot stop git once it has started.
 
 ## Open questions

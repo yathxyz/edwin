@@ -944,12 +944,12 @@ test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named
   const decoy = Buffer.from('café', 'utf8').toString('latin1');
   git(dir, 'branch', 'café'); git(dir, 'branch', decoy); git(dir, 'switch', '-q', 'café');
   await statusOf(dir);
-  await reset('m', 'café', 'HEAD~1', `Mixed reset café to ${short(dir, base)} base, with nothing staged (leaving the work tree as is)?`, 'n');
   await reset('s', 'café', 'HEAD~1');
-  assert.equal(lastKind(), 'done');
-  assert.equal(lastMessage(), `café reset to ${short(dir, base)} base (soft)`);
   assert.equal(rev(dir, 'refs/heads/café'), base, 'café moved');
   assert.equal(rev(dir, `refs/heads/${decoy}`), second, 'the other branch not');
+  assert.equal(lastKind(), 'done');
+  assert.equal(lastMessage(), `café reset to ${short(dir, base)} base (soft)`);
+  await reset('m', 'café', second, `Mixed reset café to ${short(dir, second)} second, discarding the staged changes to a.txt from the index (leaving the work tree as is)?`, 'n');
   /* a branch whose name is not UTF-8: refused (by the read before the prompt), nothing moved */
   git(dir, 'switch', '-q', 'main');
   const bytesRef = Buffer.concat([Buffer.from(path.join(dir, '.git', 'refs', 'heads') + path.sep), Buffer.of(0x62, 0xff)]);
