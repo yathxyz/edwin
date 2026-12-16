@@ -432,13 +432,14 @@ Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
 /* An outcome no Scheme is left to say, said by the host: after done, stopped, failed or unknown (each may have
-   written), and after any end of a remote write, the views are read again first, a refresh that fails reported;
+   written), after rejected (a hook that refused may have changed the index or the work tree first), and after any
+   end of a remote write, the views are read again first, a refresh that fails reported;
    done, declined, cancelled and stopped (a conflict, and what to do next) are said as messages, a failed or unfinished write and a remote that was not reached or refused it
    as a process-error, the rest as user-errors. */
 const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'stopped' || o.kind === 'failed' || o.kind === 'unknown';
 const PROCESS: readonly VcOutcomeKind[] = ['failed', 'unknown', 'unreached', 'rejected'];
 async function say(t: Ticket, o: Outcome) {
-  if (wrote(o) || t.prepared!.remote) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
+  if (wrote(o) || o.kind === 'rejected' || t.prepared!.remote) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
   if (o.kind === 'done') Ed.message(o.text || `${t.prepared!.name}: done`);
   else if (o.kind === 'declined' || o.kind === 'cancelled' || o.kind === 'stopped') Ed.message(o.text);
   else try { L.signal(PROCESS.includes(o.kind) ? 'process-error' : 'user-error', o.text); } catch (e) { Ed.reportError(e); }
