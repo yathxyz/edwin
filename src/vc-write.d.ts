@@ -21,7 +21,8 @@ interface VcWriteView {
   choose?(kind: VcWriteKind, prompt: string, def?: VcWriteIssued): Promise<VcWriteIssued | null>;
 }
 interface VcWriteOperand extends VcWriteIssued { kind: VcWriteKind }
-type VcWriteChild = (args: string[], opts?: VcRunOptions & { input?: string }) => Promise<EdProcResult>;
+/* RECOVER: a local child run after a remote one that ended by itself, run even when cancelled since, never killed */
+type VcWriteChild = (args: string[], opts?: VcRunOptions & { input?: string; recover?: boolean }) => Promise<EdProcResult>;
 interface VcWriteOutcome { kind: VcOutcomeKind; text: string }
 /* The message an operation runs with, written by the user in the host's buffer NAME (vc-message-mode), from TEXT,
    its comment lines those starting with COMMENT. KEEP is told null once the buffer is open (what it kept is in

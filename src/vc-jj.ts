@@ -22,13 +22,13 @@
    Remotes and bookmarks (docs/steps.md, "jj git fetch and push, and bookmarks"): f f and f a fetch, p p pushes the
    bookmarks on the change at point, p c the change under a new bookmark, p d the deletions, in the background as
    git's remote commands run; b c, s, r, d, f, t and u create, set, rename, delete, forget, track and untrack a
-   bookmark, Scheme commands over the write interface too. A name goes to jj as a string literal (quoted), as `exact:` where jj would take a pattern; the git jj
+   bookmark. All are Scheme commands over the write interface (scm/worktree-jj.scm). A name goes to jj as a string literal (quoted), as `exact:` where jj would take a pattern; the git jj
    starts for the transport runs with the runner's jjTransportEnv. */
 
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
-const { intern, signal, CMD } = L;
+const { intern, signal } = L;
 const cur = () => E.current;
 const F = VcView.faces, shown = VcView.shown;
 
@@ -543,18 +543,6 @@ L.D('%jj-compare-row', '', 'Issue comparison sources bound to the exact jj chang
   return L.list(...alternatives);
 });
 
-/* The jj workspace around the current buffer: a view's repository, else the buffer's directory's. */
-function workspace(): VcRepo {
-  refused();
-  const b = cur();
-  if (b.mode === 'jj-log-mode') return checkedLog(b).repo;
-  const repo = Ed.vcViewRepo?.(b);
-  if (repo?.vcs === 'jj') { Ed.checkWorktreeRepo(repo); return repo; }
-  const dir = repo?.root ?? Ed.compile.directory(b), r = dir ? Vc.repo(dir) : null;
-  if (!r || r.vcs !== 'jj') signal('user-error', `Not in a jj workspace: ${dir || 'no directory'}`);
-  return r!;
-}
-
 /* ---------- operations on a change ---------- */
 /* What the operations read of a change: its ids, its shortest id, its whole description, whether it is immutable,
    and its parents' descriptions and whether each is immutable. */
@@ -562,6 +550,8 @@ const INFO_TEMPLATE = record(['change_id', 'commit_id', 'stringify(change_id.sho
 interface JjInfo { change: string; commit: string; short: string; description: string; immutable: boolean; parents: string[]; parentsImmutable: boolean[]; divergent: boolean }
 /* An operation's run: its output is only said, never read. */
 const OP = { timeout: 120000, maxBytes: 1024 * 1024, lossy: true };
+/* A fetch or push reaches a remote: so long at most, its error output in *vc-process* as it comes. */
+const REMOTE = { timeout: 1800000, maxBytes: 1024 * 1024, lossy: true, progress: true };
 
 async function readInfo(r: VcRepo, rev: string, op: string): Promise<JjInfo> {
   const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', INFO_TEMPLATE, ...snapshot(op)], READ);
@@ -586,12 +576,6 @@ interface ViewPin { r: VcRepo; op: string; check(): void }
 interface ChangeTarget extends ViewPin { rev: string; info(): Promise<JjInfo> }
 async function verify(pin: ViewPin, saveSnapshot = false) {
   pin.check(); await requireOp(pin.r, pin.op, saveSnapshot); pin.check();
-}
-async function confirmAt(pin: ViewPin, q: string): Promise<boolean> {
-  pin.check();
-  const yes = await Ed.yesOrNo(q, pin.check, true);
-  pin.check();
-  return yes;
 }
 function viewPin() {
   refused();
@@ -723,20 +707,6 @@ function pinnedArgs(op: string, args: string[]) {
   const end = args.indexOf('--'), boundary = end < 0 ? args.length : end;
   return [...args.slice(0, boundary), atOp(op), ...args.slice(boundary)];
 }
-async function writeAt(pin: ViewPin, args: string[], opts: VcRunOptions & { input?: string } = OP) {
-  const cmd = args[0];
-  const x = await Vc.run(pin.r, pinnedArgs(pin.op, args), { ...opts, beforeWrite: async () => {
-    if (opts.beforeWrite) await opts.beforeWrite();
-    await verify(pin, true);
-  } });
-  if (x.code === 0 && !x.error && !x.timedOut) {
-    const wc = await Vc.run(pin.r, ['workspace', 'update-stale', atOp('@')], OP);
-    if (wc.code !== 0 || wc.error || wc.timedOut)
-      return signal('process-error', `jj ${cmd} completed, but the checkout was not updated${jjError(wc)}; inspect jj status`) as never;
-    if (!x.err.trim() && wc.err.startsWith('Working copy')) x.err = wc.err;
-  }
-  return x;
-}
 const asText = (d: string) => (d ? d.replace(/\n*$/, '\n') : '\n');
 
 /* ---------- rewriting: rebase, split, undo and redo ---------- */
@@ -829,7 +799,12 @@ const cut = (x: EdProcResult) => !!(x.timedOut || x.signal || x.truncated || x.s
 /* What a kind's PLAN reads for its write: the argv, given the message when it takes one (on stdin with STDIN); the
    question when it asks one (the plan is then destructive), the operation it is pinned to when not the view's
    (undo), and what its witness says when it finds the plan stale. */
-interface JjPlan { args(message?: string): string[]; stdin?: boolean; message?: VcWriteMessage; question?: string; op?: string; stale?: string }
+interface JjPlan {
+  args(message?: string): string[]; stdin?: boolean; message?: VcWriteMessage; question?: string; op?: string; stale?: string;
+  /* a remote kind's: its class (outward asks its question only without the starting key), its job's name, a witness
+     of its own beside the operation (signalling stale), and its outcome after jj's exit */
+  class?: VcWriteClass; name?: string; check?(): Promise<void>; done?(x: EdProcResult): VcWriteOutcome; failed?(x: EdProcResult): VcWriteOutcome;
+}
 type JjPlanner = (r: VcRepo, op: string, operands: VcWriteOperand[], names: string[]) => Promise<JjPlan>;
 /* The working-copy commit of the workspace at operation OP. */
 async function workingCopyAt(r: VcRepo, op: string): Promise<string> {
@@ -868,10 +843,13 @@ async function savedSnapshot(r: VcRepo, at: string, head: string, args: string, 
   return d.out.split('\n').every(l => !l || !!(fieldsOf(l, 'ss') as string[] | null)?.every(p => saved.has(p)));
 }
 function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean, plan: JjPlanner,
-  { rest, asks = false, more, takes = 0 }: { rest?: VcWriteKind; asks?: boolean; more?(r: VcRepo, op: string, view: VcWriteView): VcWriteOperand[]; takes?: number } = {}): VcWriteOp {
+  { rest, asks = false, more, takes = 0, remote = false }: { rest?: VcWriteKind; asks?: boolean; more?(r: VcRepo, op: string, view: VcWriteView): VcWriteOperand[]; takes?: number; remote?: boolean } = {}): VcWriteOp {
   return {
-    backend: 'jj', operands, rest,
+    backend: 'jj', operands, rest, outward: remote,
     async prepare(r, given, options, view) {
+      /* one remote command at a time in a workspace, refused before it reads anything */
+      const running = remote && Vc.busy.get(r.root);
+      if (running) signal('user-error', `${running} still runs in ${shown(r.root)}: see *vc-process*`);
       const op = view.op;
       if (!op || !/^[0-9a-f]{128}$/.test(op)) return signal('user-error', 'Not a jj log or change buffer') as never;
       /* the only options a kind takes are bookmark (and remote) names, TAKES of them, each checked here */
@@ -882,8 +860,8 @@ function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean
       if (asks) await requireOp(r, op);
       let p = await plan(r, op, all, names), at = p.op ?? op, wrote = false;
       return {
-        class: p.question ? 'destructive' : 'plain', question: p.question,
-        name: `jj ${verb}`, save: save ? `jj ${verb}` : undefined, refresh: () => rereadRoot(r.root), message: p.message,
+        class: p.class ?? (p.question ? 'destructive' : 'plain'), question: p.question, remote,
+        name: p.name ?? `jj ${verb}`, save: save ? `jj ${verb}` : undefined, refresh: () => rereadRoot(r.root), message: p.message,
         /* The save just made is jj's snapshot, made by this read, of exactly the saved files on the pinned operation
            (a snapshot another jj made first is not): the plan, made again
            there with every change it names still visible (a change the save rewrote is not) and the same question,
@@ -902,20 +880,30 @@ function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean
           if (q.question === p.question && !q.message === !p.message) { p = q; at = head; }
         },
         /* After the write itself, its operation is the approved state: the checkout update runs on it. */
-        witness: async () => { if (!wrote) await requireOp(r, at, true, p.stale); return true; },
+        /* A remote kind's stale is the host's own outcome, its text said as it is. */
+        witness: async () => {
+          /* the plan read again first, then the operation (with a snapshot) last, as close to the spawn as can be */
+          if (!wrote) try { await p.check?.(); await requireOp(r, at, true, p.stale); } catch (e) {
+            if (remote && e instanceof L.SchemeError && e.kind === 'stale-view-stream') throw new L.SchemeError('vc-write-stale', e.irritants.map(String).join(', '), []);
+            throw e;
+          }
+          return true;
+        },
         async run(child, message) {
-          const x = await child(pinnedArgs(at, p.args(message)), p.stdin ? { ...OP, input: message } : OP);
+          const x = await child(pinnedArgs(at, p.args(message)), p.stdin ? { ...OP, input: message } : remote ? REMOTE : OP);
           if (cut(x)) return x;
-          if (x.code !== 0 || x.error) return { kind: 'failed', text: `jj ${verb} failed (${x.error || `exit ${x.code}`})${jjError(x)} (see *vc-process*)` };
+          if (x.code !== 0 || x.error) return p.failed?.(x) ?? { kind: 'failed', text: `jj ${verb} failed (${x.error || `exit ${x.code}`})${jjError(x)} (see *vc-process*)` };
           wrote = true;
           /* The write is done: whatever ends the checkout update, the outcome says so. */
           const stale = (kind: 'failed' | 'unknown', why: string): VcWriteOutcome =>
             ({ kind, text: `jj ${verb} completed, but the checkout ${kind === 'failed' ? 'was not updated' : 'update did not finish'}${why}; inspect jj status` });
           let wc: EdProcResult;
-          try { wc = await child(['workspace', 'update-stale', atOp('@')], OP); }
+          /* (after a remote child that ended by itself: run though a cancel came after that end) */
+          try { wc = await child(['workspace', 'update-stale', atOp('@')], remote ? { ...OP, recover: true } : OP); }
           catch (e) { return stale('failed', ': ' + shown(String(Ed.errorText(e))).slice(0, 200)); }
           if (cut(wc)) return stale('unknown', wc.timedOut ? ' (it took too long)' : wc.signal ? ` (killed by ${shown(wc.signal)})` : ' (its output was cut)');
           if (wc.code !== 0 || wc.error) return stale('failed', jjError(wc));
+          if (p.done) return p.done(x);
           const said = (x.err.trim() ? x.err : wc.err.startsWith('Working copy') ? wc.err : '').split('\n').find(l => l.trim());
           return { kind: 'done', text: said ? shown(said.trim()) : '' };
         },
@@ -941,12 +929,15 @@ function rewriting(i: JjInfo, doing: string) {
 const rewritable = async (r: VcRepo, op: string, rev: string, doing: string) => rewriting(await read(r, op, rev), doing);
 /* Host text in a question: one line, its control, format (bidi, zero-width) and separator characters escaped, cut
    at 120 characters on whole code points. */
+const escapedUnits = (s: string) => Array.from(s, c => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(c) ? `\\u{${c.codePointAt(0)!.toString(16)}}` : c);
 function asked(s: string) {
-  const units = Array.from(s.split('\n')[0], c => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(c) ? `\\u{${c.codePointAt(0)!.toString(16)}}` : c);
   let out = '';
-  for (const u of units) { if (out.length + u.length > 120) return out + '…'; out += u; }
+  for (const u of escapedUnits(s.split('\n')[0])) { if (out.length + u.length > 120) return out + '…'; out += u; }
   return out;
 }
+/* Text from jj named whole in a question (a remote's name, a line of what a push does): each control, format and
+   separator character escaped as asked escapes it, nothing cut, so two different texts never read the same. */
+const whole = (s: string) => escapedUnits(s).join('');
 /* A change as a question names it: its shortest id and its subject. */
 const askedChange = (i: JjInfo) => `${i.short} ${asked(i.description) || '(no description set)'}`;
 /* A message written in the host's `*jj-KIND: NAME*`, from TEXT, the comment lines HEAD under it. A message jj did
@@ -1211,169 +1202,217 @@ Ed.blockingEditorPrimitive('%jj-bookmark-read', 'WHICH',
   });
 
 /* ---------- fetch and push ---------- */
-/* Each reaches a remote: so long at most, its error output in *vc-process* as it comes. It runs once the command
-   has ended, so the frame takes keys meanwhile; one at a time in a workspace. */
-const REMOTE = { timeout: 1800000, maxBytes: 1024 * 1024, lossy: true, progress: true };
-/* what runs, by workspace root: the slot shared with Git's background commands and Scheme's writes */
-const remoteBusy = Vc.busy;
+/* f f, f a, p p, p c and p d: the remote kinds. Each is planned at the jj view's operation and runs pinned to it,
+   followed by jj's stale-workspace recovery, in the background: vc-write-commit! returns pending once it starts,
+   and the host says how it went. Fetch
+   and a push that only adds bookmarks or moves them forward are outward: unasked on the device key that started the
+   command, else after a fresh y. A push that moves one sideways or backward, deletes one or does anything else jj's
+   dry run says is destructive and outward: always asked. The witness is the operation with a snapshot, and the
+   remotes (fetch) or the dry run's plan (push) as they were at the plan. Nothing but the change target comes from
+   Scheme: the bookmarks pushed are those on the change at the pinned operation, the remote is the one jj names. */
 
 /* The lines of jj's report X: its changes (`bookmark: main@origin [new] untracked`, `bookmark: main [move forward
-   from A to B]`), its warnings and whether it said `Nothing changed.`. */
-function report(x: EdProcResult): { changes: string[]; warnings: string[]; nothing: boolean } {
+   from A to B]`) and its warnings. */
+function report(x: EdProcResult): { changes: string[]; warnings: string[] } {
   const ls = x.err.split('\n').map(l => l.trim()).filter(l => l);
   return {
     changes: ls.filter(l => /^(bookmark|tag): /.test(l)).map(l => shown(l.replace(/\s+/g, ' '))),
     warnings: ls.filter(l => l.startsWith('Warning: ') && !/working-copy commit became immutable/.test(l)).map(l => shown(l.slice(9))),
-    nothing: ls.includes('Nothing changed.'),
   };
 }
-/* jj's failure X to reach a remote, said; when it wanted credentials, where they come from. */
-function unreached(x: EdProcResult, what: string): never {
-  if (x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, what);
-  const creds = /terminal prompts disabled|Permission denied \(|Host key verification failed|Authentication failed|could not read (Username|Password)/i.test(x.err)
-    ? '; jj asks no credentials here: they come from your credential helper or ssh agent' : '';
-  return signal('process-error', `${what} failed (exit ${x.code})${jjError(x)}${creds} (see *vc-process*)`) as never;
+/* The diagnostics, each a whole line, that say credentials were wanted, as jj 0.45.1 shows them: git's own for HTTP
+   (no prompt allowed, or the ones given refused) and ssh's (its stderr, which jj relays as `git:` lines). A
+   server's words (`fatal: remote error: …`, `remote: …`) are not among them. */
+const CREDENTIALS = /^(fatal: could not read (Username|Password) for '[^'\n]*': terminal prompts disabled|fatal: Authentication failed for '[^'\n]*'|git: [^\s:@]+@[^\s:]+: Permission denied \([^)\n]*\)\.|git: Permission denied \([^)\n]*\)\.|git: Host key verification failed\.)$/m;
+/* jj's failure X of WHAT, told from jj's own lines alone (what the remote says, its `remote:` lines, decides
+   nothing): unreached when it wanted credentials (where they come from said), rejected when jj says the remote
+   refused updates or its lease did, else failed. The remote's lines follow, for the outcome's bound to mark and cut. */
+function remoteFailure(x: EdProcResult, what: string): VcWriteOutcome {
+  if (x.error) return { kind: 'failed', text: `${what} failed (${x.error}) (see *vc-process*)` };
+  const lines = x.err.split('\n').map(l => l.replace(/[\s\r]+$/, '')), remote = lines.filter(l => l.startsWith('remote:')), own = lines.filter(l => !l.startsWith('remote:')).join('\n');
+  const said = `${what} failed (exit ${x.code})${jjError({ ...x, err: own })}`, theirs = remote.length ? '\n' + remote.join('\n') : '';
+  if (CREDENTIALS.test(own)) return { kind: 'unreached', text: `${said}; jj asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)${theirs}` };
+  if (/^Warning: The remote rejected the following updates:$|unexpectedly moved on the remote/m.test(own))
+    return { kind: 'rejected', text: `${said} (see *vc-process*)${theirs}` };
+  return { kind: 'failed', text: `${said} (see *vc-process*)${theirs}` };
 }
 /* jj's report X of an operation WHAT, when it did nothing: its warnings (`Refusing to create new remote bookmark
    …`), or that nothing changed. */
 const nothingDone = (x: EdProcResult, what: string) => { const w = report(x).warnings; return `${what}: ${w.length ? w.join('; ') : 'nothing changed'}`; };
 
-/* Run the remote operation PREP readies (asking what it needs) on the current buffer's jj workspace: PREP gives
-   what is starting (`Fetching`) and the operation, or null for nothing. The command ends once it has started; when
-   it ends, the workspace's views are read again and what it did is said. */
-type RemoteRun = [string, (checkRepo: () => void) => Promise<string>] | null;
-async function remoteOp(prep: (r: VcRepo, fresh: boolean, origin: () => void) => Promise<RemoteRun>): Promise<false> {
-  const key = Ed.takeFreshKey(), b = cur(), r = workspace();
-  const fresh = !!key && key.buffer === b && key.ver === b.ver;
-  const running = remoteBusy.get(r.root);
-  if (running) signal('user-error', `${running} still runs in ${shown(r.root)}: see *vc-process*`);
-  const origin = Vc.origin(r), checkRepo = Vc.repoBinding(r), release = Ed.holdWorktreeRepo(r);
-  /* the slot taken before PREP's reads and questions, so that a second command started meanwhile is refused */
-  remoteBusy.set(r.root, 'A remote command');
-  let op: RemoteRun = null;
-  try {
-    const ready = await prep(r, fresh, origin);
-    if (ready) origin();
-    op = ready;
-  } finally { if (!op) { release?.(); remoteBusy.delete(r.root); } }
-  if (!op) return false;
-  const [what, run] = op;
-  remoteBusy.set(r.root, what);
-  Ed.message(`${what}… (see *vc-process*)`);
-  void (async () => {
-    let msg = '', err: unknown = null;
-    try { msg = await run(checkRepo); } catch (e) { err = e; }
-    finally { release?.(); remoteBusy.delete(r.root); }
-    await reread(r);
-    if (err) Ed.reportError(err); else Ed.message(msg);
-    Ed.scheduleRender();
-  })();
-  return false;
-}
-
-/* Keep raw destinations for comparison only (URLs can contain credentials). */
-async function remoteList(pin: ViewPin): Promise<string> {
-  const x = await Vc.run(pin.r, ['git', 'remote', 'list', ...snapshot(pin.op)], { ...OP, lossy: false });
+/* jj's remotes as it lists them, kept whole for comparison only (URLs can contain credentials), and their names:
+   each line a name (quoted by jj when it is not a plain symbol), a space and the URL; any other line is refused. */
+async function remoteList(r: VcRepo, op: string): Promise<string> {
+  const x = await Vc.run(r, ['git', 'remote', 'list', ...snapshot(op)], { ...OP, lossy: false });
   if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj git remote list');
   return x.out;
 }
-
-/* f f and f a: jj git fetch from the remotes jj's configuration names (git.fetch; else origin, or the one
-   remote), or from every remote. */
-async function fetchRun(pin: ViewPin, all: boolean, beforeWrite?: VcRunOptions['beforeWrite']): Promise<string> {
-  const x = await writeAt(pin, ['git', 'fetch', ...(all ? ['--all-remotes'] : [])], { ...REMOTE, beforeWrite });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git fetch');
-  const { changes, warnings } = report(x), from = all ? 'Fetched from every remote' : 'Fetched';
-  return `${from}: ${changes.length ? changes.join('; ') : 'nothing new'}${warnings.length ? ` (${warnings.join('; ')})` : ''}`;
+/* Each remote in jj's LIST: its name as jj gives it and as a question shows it; NAME is undefined when jj quoted it
+   (not a plain symbol), which Edwin then does not pass back to jj. */
+const remotes = (list: string) => list.split('\n').filter(l => l).map(l => {
+  const m = /^("(?:[^"\\]|\\.)*"|[^\s"]+) \S/.exec(l);
+  return m ? { name: m[1].startsWith('"') ? undefined : m[1], shown: whole(m[1]) } : unreadable('jj git remote list');
+});
+const FETCH_STALE = 'The jj fetch remotes changed; nothing fetched. Review them again';
+const PUSH_STALE = 'The jj push plan changed; nothing pushed. Review it again';
+/* The remotes f f fetches from at operation OP, as jj 0.45 chooses them: those git.fetch names, else the only remote,
+   else origin. git.fetch's entries are patterns to jj; one that is not a plain name of a remote listed here (a glob,
+   a pattern kind, a name jj quotes) is refused, not guessed at. The signature (the remotes with their URLs and the
+   setting) is compared before the fetch. */
+/* The remotes jj 0.45 chooses for a fetch or push (VERB) at operation OP, from LIST: the setting KEY (git.fetch: a
+   name or a list of them; git.push: a name), else the only remote, else origin. The setting is read with the
+   configuration that run has (the user's, not the isolated one of Edwin's other reads). git.fetch's entries are
+   patterns to jj: a name that is not plainly a listed remote's (a glob, a pattern kind, a name jj quotes) is refused,
+   not guessed at. Also the setting as read, for the plan's signature. */
+async function chosenRemotes(r: VcRepo, list: string, key: 'git.fetch' | 'git.push') {
+  const listed = remotes(list), verb = key === 'git.fetch' ? 'fetch' : 'push';
+  const x = await Vc.run(r, ['config', 'list', key, '-T', 'json(value) ++ "\\n"', '--ignore-working-copy'], { ...READ, lossy: false });
+  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, `jj config list ${key}`);
+  let set: unknown;
+  try { set = x.out.trim() ? JSON.parse(x.out) : undefined; } catch { return unreadable(`jj config list ${key}`); }
+  if (set !== undefined && !(typeof set === 'string' || key === 'git.fetch' && Array.isArray(set) && set.every(n => typeof n === 'string')))
+    return unreadable(`jj config list ${key}`);
+  if (!listed.length) signal('user-error', `No remote to ${verb} ${verb === 'fetch' ? 'from' : 'to'}: jj git remote add names one`);
+  const plain = listed.flatMap(x => x.name === undefined ? [] : [x.name]);
+  const names = set !== undefined ? [set].flat() as string[] : listed.length === 1 ? [listed[0].name ?? ''] : ['origin'];
+  if (!names.length) signal('user-error', `${key} names no remote: Edwin ${verb}es ${verb === 'fetch' ? 'from' : 'to'} the ones it names${verb === 'fetch' ? ', or use f a' : ''}`);
+  for (const n of names)
+    if (!plain.includes(n) || /[*?[\]{}\\:]/.test(n))
+      signal('user-error', `Edwin cannot tell which remote${verb === 'fetch' ? 's' : ''} jj would ${verb} ${verb === 'fetch' ? 'from' : 'to'} (${set !== undefined ? `${key}: ${whole(JSON.stringify(set))}` : 'no origin among several'}): name ${verb === 'fetch' ? 'them' : 'it'} in ${key} exactly${verb === 'fetch' ? ', or use f a' : ''}`);
+  return { names, setting: x.out };
 }
-async function fetchPrep(r: VcRepo, all: boolean, fresh: boolean, origin: () => void): Promise<RemoteRun> {
-  const pin = await remotePin(r, origin), what = all ? 'Fetching from every remote' : 'Fetching';
-  const destinations = await remoteList(pin);
-  const names = destinations.match(/^[\w.-]+(?=[ \t])/gm)?.map(shown).join(', ');
-  // JJ selects the default fetch subset itself; show the set it can select from.
-  const from = all ? 'every remote' : "jj's configured remotes";
-  if (!fresh && !await confirmAt(pin, `Fetch from ${from}${names ? ` (${all ? '' : 'available: '}${names})` : ''}?`)) {
-    Ed.message('Nothing fetched');
-    return null;
+/* The remotes f f fetches from at operation OP (f a: every remote), their names as the question shows them, and the
+   signature (the remotes with their URLs and the setting) compared before the fetch. */
+async function fetchPlan(r: VcRepo, op: string, all: boolean) {
+  const list = await remoteList(r, op);
+  if (all) {
+    /* every remote listed, each passed by its name, so that one added after the last check is not fetched from */
+    const listed = remotes(list);
+    if (!listed.length) signal('user-error', 'No remote to fetch from: jj git remote add names one');
+    if (listed.some(x => x.name === undefined || /[*?[\]{}\\:]/.test(x.name)))
+      signal('user-error', 'Edwin cannot name every remote to jj exactly (a remote whose name jj quotes): f f fetches from those git.fetch names');
+    return { names: listed.map(x => x.name!), shown: listed.map(x => x.shown), signature: list };
   }
-  pin.check();
-  return [what, checkRepo => fetchRun({ r, op: pin.op, check: checkRepo }, all, async () => {
-    checkRepo();
-    if (await remoteList(pin) !== destinations) signal('user-error', 'The jj fetch remotes changed; nothing fetched. Review them again');
-  })];
+  const { names, setting } = await chosenRemotes(r, list, 'git.fetch');
+  return { names, shown: names.map(whole), signature: JSON.stringify([list, setting]) };
 }
-/* A dry run identifies the remote(s) and ref updates. Keep the unmodified records for comparison; only the
-   display copy is cleaned. The operation ID separately pins the full local and remote-tracking ref OIDs. */
-async function pushPlan(pin: ViewPin, args: string[]) {
-  const { r, op } = pin;
+/* f f and f a: jj git fetch from the remotes jj's configuration chooses, or from every remote listed, each passed to
+   it by its exact name, the question naming them. */
+const fetchKind = (all: boolean) => writeKind('git fetch', [], false, async (r, op) => {
+  const plan = await fetchPlan(r, op, all), names = plan.shown.join(', ');
+  return {
+    args: () => ['git', 'fetch', ...plan.names.map(n => '--remote=exact:' + quoted(n))], class: 'outward',
+    name: all ? 'Fetching from every remote' : 'Fetching',
+    question: all ? `Fetch from every remote${names ? ` (${names})` : ''}?` : `Fetch from ${names}?`,
+    async check() { if ((await fetchPlan(r, op, all)).signature !== plan.signature) signal('stale-view-stream', FETCH_STALE); },
+    failed: x => remoteFailure(x, 'jj git fetch'),
+    done: x => {
+      const { changes, warnings } = report(x);
+      return { kind: 'done', text: `${all ? 'Fetched from every remote' : 'Fetched'}: ${changes.length ? changes.join('; ') : 'nothing new'}${warnings.length ? ` (${warnings.join('; ')})` : ''}` };
+    },
+  };
+}, { asks: true, remote: true });
+
+/* What jj git push with ARGS would do at operation OP, by its dry run (which contacts no remote): the remote, the
+   lines of what it does, and a signature of both with the remotes' URLs, compared before the push. */
+async function pushPlan(r: VcRepo, op: string, args: string[]) {
   const dry = await Vc.run(r, ['git', 'push', ...args, '--dry-run', ...snapshot(op)], { ...OP, lossy: false });
-  if (dry.code !== 0 || dry.error || dry.timedOut || dry.truncated || dry.stdoutComplete === false) unreached(dry, 'jj git push');
-  const rows = dry.err.split('\n').map(l => l.trim());
-  const remotes = rows.flatMap(l => { const m = /^Changes to push to (.+):$/.exec(l); return m ? [m[1]] : []; });
-  const signature = rows.filter(l => /^(Changes to push to |bookmark: |tag: )/.test(l)).join('\n');
-  const destinations = remotes.length ? await remoteList(pin) : '';
-  return { dry, remotes, signature: JSON.stringify([signature, destinations]), changes: report(dry).changes };
+  if (dry.code !== 0 || dry.error || dry.timedOut || dry.truncated || dry.stdoutComplete === false)
+    signal('process-error', remoteFailure(dry, 'jj git push').text);
+  /* Every line must be one jj 0.45 prints, or the plan is refused: before the plan, p c's new bookmark, warnings and
+     hints, or that nothing changed; then one remote's plan, each line a bookmark's change, and the dry run's end. */
+  const rows = dry.err.split('\n').map(l => l.replace(/\r$/, '')).filter(l => l.trim());
+  const head = rows.findIndex(l => PUSH_HEAD.test(l)), before = head < 0 ? rows : rows.slice(0, head), block = head < 0 ? [] : rows.slice(head + 1);
+  const nothing = head < 0 && rows.at(-1) === 'Nothing changed.';
+  if (before.slice(0, nothing ? -1 : undefined).some(l => !PUSH_BEFORE.test(l)) || head < 0 && !nothing
+      || head >= 0 && (block.at(-1) !== 'Dry-run requested, not pushing.' || block.slice(0, -1).some(l => !PUSH_LINE.test(l))))
+    return unreadable('jj git push --dry-run');
+  const remotes = head < 0 ? [] : [PUSH_HEAD.exec(rows[head])![1]], changes = block.slice(0, -1).map(l => l.trim());
+  return { dry, remotes, changes, signature: JSON.stringify([remotes, changes, remotes.length ? await remoteList(r, op) : '']) };
 }
-
-/* A destructive update always needs approval. Before the real push, require the same plan and JJ operation.
-   Without that guard, --deleted could pick up a deletion made in another terminal during the question.
-   JJ still supplies its remote lease. */
-async function pushPrep(pin: ViewPin, args: string[], what: string, fresh: boolean, origin: () => void): Promise<RemoteRun> {
-  const source = { r: pin.r, op: pin.op, check() { origin(); pin.check(); } };
-  await verify(source);
-  const plan = await pushPlan(pin, args);
-  source.check();
-  if (!plan.changes.length) { Ed.message(nothingDone(plan.dry, 'Nothing pushed')); return null; }
-  if (!plan.remotes.length) unreadable('jj git push --dry-run');
-  const remote = plan.remotes.map(shown).join(', ');
-  const risky = plan.changes.some(c => /\[(move sideways|move backward|delete)(?: |\])/.test(c));
-  if ((risky || !fresh) && !await confirmAt(source, `Push to ${remote}, ${plan.changes.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
-  return [`Pushing ${what} to ${remote}`, async checkRepo => {
-    const beforeWrite = async () => {
-      checkRepo();
-      if (await currentOp(pin.r) !== pin.op || (await pushPlan(pin, args)).signature !== plan.signature)
-        signal('user-error', 'The jj push plan changed; nothing pushed. Review it again');
-      checkRepo();
-    };
-    const x = await writeAt({ r: pin.r, op: pin.op, check: checkRepo }, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
-    if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git push');
-    const done = report(x);
-    return done.changes.length ? `Pushed to ${remote}: ${done.changes.join('; ')}` : nothingDone(x, 'Nothing pushed');
-  }];
+const PUSH_HEAD = /^Changes to push to (\S.*):$/, PUSH_BEFORE = /^(Creating bookmark \S.* for revision [a-z]+|Bookmark \S.* already matches \S.*|Warning: .+|Hint: .+)$/;
+const PUSH_NAME = String.raw`("(?:[^"\\]|\\.)*"|[^\s"]+)`, PUSH_ID = '[0-9a-f]+';
+const PUSH_LINE = new RegExp(`^  bookmark: ${PUSH_NAME} \\[(add to ${PUSH_ID}|move (forward|backward|sideways) from ${PUSH_ID} to ${PUSH_ID}|delete from ${PUSH_ID})\\]$`);
+/* A push only adds bookmarks or moves them forward when every line of its dry run says so, as jj 0.45.1 words it;
+   sideways, backward and delete are destructive (any other line was refused above). */
+const FORWARD = /^bookmark: \S.* \[(add to [0-9a-f]+|move forward from [0-9a-f]+ to [0-9a-f]+)\]$/;
+/* The commits the remote REMOTE loses by a push whose dry run says LINES (the destructive ones, bookmarks moved
+   sideways or backward or deleted, among them) at operation OP: those reached from an old position a destructive
+   line leaves and from no tip the remote has after the push, its new positions (added and moved bookmarks alike)
+   and its other bookmarks as last fetched. Commits are named by commit_id(HEX), which no bookmark or tag of that
+   name can shadow and which jj refuses when ambiguous. Said as the exact count (one byte a commit, up to the 16 MiB
+   a read holds), with and without the first three, id and subject; a read that fails refuses the plan. */
+async function dropped(r: VcRepo, op: string, remote: string, lines: string[]) {
+  const moves = lines.map(l => PUSH_LINE.exec('  ' + l)!), at = `remote=exact:${quoted(remote)}`, id = (h: string) => `commit_id(${h})`;
+  const from = moves.flatMap(m => /^(move (sideways|backward)|delete) from ([0-9a-f]+)/.exec(m[2])?.[3] ?? []).map(id);
+  const to = moves.flatMap(m => / to ([0-9a-f]+)$/.exec(m[2])?.[1] ?? []).map(id);
+  const others = `remote_bookmarks(${moves.map(m => `~exact:${m[1].startsWith('"') ? m[1] : quoted(m[1])}`).join(' & ')}, ${at})`;
+  const set = `::(${from.join(' | ')}) ~ ::(${[...to, others].join(' | ')}) ~ root()`;
+  const log = async (args: string[]) => {
+    const x = await Vc.run(r, ['log', '--no-graph', ...args, '-r', set, ...snapshot(op)], { ...READ, lossy: false });
+    if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj log (the commits a push drops)');
+    return x;
+  };
+  const all = await log(['-T', '"."']), n = all.out.length;
+  if (all.out.replace(/\./g, '')) return unreadable('jj log');
+  const first = await log(['--limit', '3', '-T', 'commit_id.short(12) ++ " " ++ description.first_line().escape_json() ++ "\\n"']);
+  const rows = first.out.split('\n').filter(l => l).map(l => {
+    const c = /^([0-9a-f]{12}) (".*")$/.exec(l);
+    if (!c) return unreadable('jj log');
+    let subject = '';
+    for (const u of escapedUnits(JSON.parse(c[2]) as string)) { if (subject.length + u.length > 40) { subject += '…'; break; } subject += u; }
+    return `${c[1]} ${subject || '(no description set)'}`;
+  });
+  const count = `dropping ${!n ? 'no commit' : `${n} commit${n === 1 ? '' : 's'}`} as of the last fetch`;
+  return { count, named: rows.length ? `${count}: ${rows.join(', ')}${n > rows.length ? ', …' : ''}` : count };
 }
-/* p p: the local bookmarks on the change at point, each by its name exactly (a new one is tracked on the
-   remote as it is pushed). */
-async function pushBookmarks(_r: VcRepo, fresh: boolean, origin: () => void) {
-  const pin = await atPoint(), { i, here } = pin;
-  const names = here.filter(b => !b.remote && b.present && !b.conflict).map(b => b.name);
-  if (!names.length) signal('user-error', `No bookmark on ${named(i)}: b c makes one, p c pushes it under a new one`);
-  return pushPrep(pin, names.map(n => '--bookmark=exact:' + quoted(n)), names.map(shown).join(', '), fresh, origin);
-}
-/* p c: the change at point under a bookmark jj names for it (templates.git_push_bookmark; push-CHANGE). */
-async function pushChange(_r: VcRepo, fresh: boolean, origin: () => void) {
-  const pin = target(), i = await pin.info();
-  return pushPrep(pin, ['--change', pin.rev], named(i), fresh, origin);
-}
-
-/* Remote commands also work from ordinary files. Capture that invocation before the first await. */
-async function remotePin(r: VcRepo, origin: () => void): Promise<ViewPin> {
-  const b = cur();
-  if (b.mode === 'jj-log-mode' || b.mode === CHANGE_VIEW.mode) {
-    const pin = viewPin();
-    return { r, op: pin.op, check() { origin(); pin.check(); } };
+/* the longest question vc-write asks (its QUESTION_LENGTH) */
+const QUESTION_AT_MOST = 512;
+/* p p (BOOKMARKS: the local bookmarks on the change, each by its name exactly, a new one tracked on the remote as it
+   is pushed), p c (the change under the bookmark jj names for it, templates.git_push_bookmark: named once, at the
+   plan, then passed by that name) and p d (the deletions of the bookmarks deleted here). The remote is the one jj
+   would choose (git.push, else the only remote, else origin), passed by name to the dry runs and the push alike. */
+const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git push', how === 'deleted' ? [] : ['change'], false, async (r, op, [change]) => {
+  let args: string[], what: string, names: string[] = [];
+  if (how === 'bookmarks') {
+    const [i, all] = await Promise.all([read(r, op, change.value), readBookmarks(r, op)]);
+    names = all.filter(b => !b.remote && b.present && !b.conflict && b.commit === i.commit).map(b => b.name);
+    if (!names.length) signal('user-error', `No bookmark on ${named(i)}: b c makes one, p c pushes it under a new one`);
   }
-  const op = await currentOp(r);
-  origin(); return { r, op, check: origin };
-}
-CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp((r, fresh, origin) => fetchPrep(r, false, fresh, origin)));
-CMD('jj-git-fetch-all', '', '', 'Fetch from every remote (f a): jj git fetch --all-remotes, in the background.', () => remoteOp((r, fresh, origin) => fetchPrep(r, true, fresh, origin)));
-CMD('jj-git-push', '', '', 'Push the bookmarks on the change at point (p p) to the remote jj\'s configuration names, in the background; a bookmark moved backwards or sideways there only after asking.', () => remoteOp(pushBookmarks));
-CMD('jj-git-push-change', '', '', 'Push the change at point under a bookmark jj names for it (p c): jj git push --change.', () => remoteOp(pushChange));
-CMD('jj-git-push-deleted', '', '', 'Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted.', () => remoteOp(async (r, fresh, origin) => pushPrep(await remotePin(r, origin), ['--deleted'], 'the deleted bookmarks', fresh, origin)));
-for (const n of ['jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted']) {
-  L.put(intern(n), 'cooperative-command', true);
-  L.put(intern(n), 'evil-repeat', intern('abort'));
-}
+  const [target] = (await chosenRemotes(r, await remoteList(r, op), 'git.push')).names, to = '--remote=' + target;
+  if (how === 'bookmarks') {
+    args = [to, ...names.map(n => '--bookmark=exact:' + quoted(n))]; what = names.map(shown).join(', ');
+  } else if (how === 'change') {
+    const i = await read(r, op, change.value), first = await pushPlan(r, op, [to, '--change', change.value]);
+    const created = /^Creating bookmark (\S+) for revision [a-z]+$/m.exec(first.dry.err)?.[1];
+    if (!created && !first.changes.length) signal('user-error', nothingDone(first.dry, 'Nothing pushed'));
+    const name = created ?? (first.changes.length === 1 ? PUSH_LINE.exec('  ' + first.changes[0])![1] : undefined);
+    /* jj prints the name bare only when it is a plain symbol, which --named takes back as it is; a name it quotes
+       (one with a blank, @, a quote…) is refused */
+    if (!name || !/^[^\s"'=\\]+$/.test(name))
+      return signal('user-error', `Edwin cannot tell the bookmark jj would push ${named(i)} under: push it with b c, then p p`);
+    if (!created && !(await readBookmarks(r, op)).some(b => !b.remote && b.present && !b.conflict && b.name === name && b.commit === i.commit))
+      return signal('user-error', `${name} is not on ${named(i)}: b s moves it there, then p p`);
+    args = [to, created ? `--named=${name}=${change.value}` : '--bookmark=exact:' + quoted(name)]; what = named(i);
+  } else { args = [to, '--deleted']; what = 'the deleted bookmarks'; }
+  const plan = await pushPlan(r, op, args);
+  if (!plan.changes.length) signal('user-error', nothingDone(plan.dry, 'Nothing pushed'));
+  if (plan.remotes.length !== 1 || plan.remotes[0] !== target) return unreadable('jj git push --dry-run');
+  const remote = whole(target), risky = plan.changes.some(l => !FORWARD.test(l)), lines = plan.changes.map(whole).join('; ');
+  /* a destructive push names what the remote drops, by count alone when the commits do not fit the question */
+  const lost = risky ? await dropped(r, op, target, plan.changes) : undefined;
+  const ask = (drops?: string) => `Push to ${remote}, ${lines}${drops ? `, ${drops}` : ''}?`;
+  return {
+    args: () => ['git', 'push', ...args], name: `Pushing ${what} to ${remote}`, stale: PUSH_STALE,
+    class: lost ? 'destructive-outward' : 'outward',
+    question: !lost ? ask() : ask(lost.named).length <= QUESTION_AT_MOST ? ask(lost.named) : ask(lost.count),
+    async check() { if ((await pushPlan(r, op, args)).signature !== plan.signature) signal('stale-view-stream', PUSH_STALE); },
+    failed: x => remoteFailure(x, 'jj git push'),
+    done: x => { const d = report(x); return { kind: 'done', text: d.changes.length ? `Pushed to ${remote}: ${d.changes.join('; ')}` : nothingDone(x, 'Nothing pushed') }; },
+  };
+}, { asks: true, remote: true });
+Object.assign(Ed.vcWriteOps, { 'jj-fetch': fetchKind(false), 'jj-fetch-all': fetchKind(true),
+  'jj-push': pushKind('bookmarks'), 'jj-push-change': pushKind('change'), 'jj-push-deleted': pushKind('deleted') });
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';
 Ed.MODE_NAMES['jj-change-mode'] = 'jj Change';
 })();

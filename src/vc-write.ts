@@ -132,6 +132,8 @@ interface Ticket {
   /* the changed buffers listed at prepare, offered to save before the run */
   saves?: VcSaveTarget[];
   busy: Busy; cancelled: boolean; abort?: () => void;
+  /* a plan of a kind that may contact a remote: one at a time per repository root, from prepare to its end */
+  outward: boolean;
   /* how the plan ended while a call was using it, reported once by commit! */
   final?: Outcome;
   /* the command waiting in commit! was quit: the host says the outcome itself */
@@ -160,8 +162,8 @@ function bound(t: Ticket) {
   try { t.origin(); } catch (e) { halt('refused', Ed.errorText(e)); }
 }
 /* The pinned repository is still the one on disk: otherwise stale. */
-function identity(t: Ticket) {
-  if (t.cancelled) halt('cancelled', 'The plan was cancelled; nothing done');
+function identity(t: Ticket, recover = false) {
+  if (t.cancelled && !recover) halt('cancelled', 'The plan was cancelled; nothing done');
   try { t.binding(); Ed.checkWorktreeRepo(t.repo); } catch (e) { halt('stale', Ed.errorText(e)); }
 }
 function ticket(p: SchemeValue, ending = false) {
@@ -198,15 +200,26 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
     });
     const text = options(opts);
     if ([...live].filter(t => t.thread === thread).length >= PLANS_PER_TASK) return halt('refused', `More than ${PLANS_PER_TASK} outstanding version-control plans`);
-    // Only an operation that may contact a remote takes the starting key; nothing else may consume it.
-    const key = kind.outward ? Ed.takeFreshKey() : undefined, fresh = !!key && key.buffer === view && key.ver === view.ver;
+    /* One remote plan per repository root while it is prepared, asked and run (Vc.busy, once it runs): a second is
+       refused before it reads anything or asks. */
+    if (kind.outward && [...live].some(o => o.outward && o.repo.root === v.repo.root))
+      return halt('refused', 'Another remote command is in progress in this repository; nothing done');
+    /* Only an operation that may contact a remote takes the starting key; nothing else may consume it. Ed.takeFreshKey
+       gives it only in the frame, window and selection it was pressed in (the view is that window's buffer); it
+       counts only on this view as it is, point where it is. */
+    const key = kind.outward ? Ed.takeFreshKey() : undefined;
+    const fresh = !!key && key.ver === view.ver && key.pt === view.pt;
     const t: Ticket = { plan: new Plan(), thread, frame: frame(), view, repo: v.repo, listing: v.listing,
       origin: Vc.origin(), binding: Vc.repoBinding(v.repo), release: Ed.holdWorktreeRepo(v.repo),
-      question: null, busy: 'preparing', cancelled: false };
+      question: null, busy: 'preparing', cancelled: false, outward: !!kind.outward };
     plans.set(t.plan, t); live.add(t);
     try {
       identity(t);
-      const prepared = await kind.prepare(v.repo, resolved, text, v);
+      /* cancelled while its reads run, a remote plan frees the root's remote slot at once: what it still reads it
+         may finish (reads only), and it is refused when they end */
+      t.abort = () => { t.cancelled = true; live.delete(t); };
+      let prepared: VcWritePrepared;
+      try { prepared = await kind.prepare(v.repo, resolved, text, v); } finally { t.abort = undefined; }
       identity(t); bound(t);
       const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
       if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
@@ -241,7 +254,10 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
    beforeWrite, the last point before spawn; the window may change meanwhile, as for the native commands. A
    local write is fenced from cancellation once its first child passed beforeWrite, before Vc.start returns the
    process (killing Git mid-write leaves locks); a remote one is
-   killed on cancel and ends unknown. */
+   killed on cancel and ends unknown, and once it has ended the local children after it (jj's checkout update) are
+   fenced to their end as well. A child the plan marks RECOVER (jj's checkout update after a remote child that
+   ended by itself) runs even when a cancel came after that end (its kill then a no-op) but before Edwin saw it,
+   and no cancel kills it. */
 function dispatch(t: Ticket, message?: string): Promise<Outcome> {
   const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
   let started = false, spawned = false, fence: (() => void) | undefined;
@@ -256,26 +272,29 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
       for (const c of children) c.kill('KILL');
     };
     ctx.onCancel(() => t.abort?.());
-    const beforeWrite = (outer?: () => Promise<void>) => async () => {
+    const beforeWrite = (outer?: () => Promise<void>, recover = false) => async () => {
       await outer?.();
-      identity(t);
+      identity(t, recover);
       if (!await prepared.witness()) halt('stale', 'The repository changed since the plan was made; nothing done');
-      identity(t);
+      identity(t, recover);
       if (!prepared.remote) fence ??= ctx.beginCommit();
     };
     /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process. */
     const child: VcWriteChild = async (args, opts = {}) => {
-      const { input, onOut, onErr, ...rest } = opts, out: string[] = [], err: string[] = [];
-      const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite),
+      const { input, onOut, onErr, recover, ...rest } = opts, out: string[] = [], err: string[] = [];
+      const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite, recover),
         onOut: s => { out.push(s); onOut?.(s); }, onErr: s => { err.push(s); onErr?.(s); } });
-      spawned = true; children.add(p);
+      spawned = true;
+      if (!recover) children.add(p);
       try {
-        if (t.cancelled && prepared.remote) p.kill('KILL');
+        if (t.cancelled && prepared.remote && !recover) p.kill('KILL');
         try {
           if (input) { Vc.worktreeScopeOf?.(t.repo)?.check(); p.write(input); }
           p.closeStdin();
         } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
-        return { ...await p.exit, out: out.join(''), err: err.join('') };
+        const x = await p.exit;
+        if (prepared.remote && !fence) try { fence = ctx.beginCommit(); } catch { /* cancelled first: later children are refused, but RECOVER ones */ }
+        return { ...x, out: out.join(''), err: err.join('') };
       } finally { children.delete(p); }
     };
     try {
@@ -294,6 +313,7 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
   plans.delete(t.plan); // consumed before any check or wait
   committing.set(t.plan, t);
   if (t.final) return t.final;
+  let handed = false;
   try {
     if (decision === false || decision === intern('cancel')) return halt('cancelled', 'Nothing done');
     if (t.question ? !t.answer || decision !== t.answer : decision !== intern('apply'))
@@ -324,11 +344,22 @@ async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
       refusal(); identity(t); bound(t);
       return openMessage(t);
     }
+    if (t.prepared!.remote) { const o = background(t); handed = true; return o; }
     const outcome = t.settled = await dispatch(t);
     if (t.orphaned) await orphaned(t, outcome);
     return outcome;
   } catch (e) { return t.cancelled ? new Outcome('cancelled', 'The plan was cancelled; nothing done') : outcomeOf(e); }
-  finally { t.busy = 'idle'; free(t); }
+  finally { if (!handed) { t.busy = 'idle'; free(t); } }
+}
+/* A remote write runs on once its command has ended, the keys taken meanwhile: commit! returns pending as it
+   starts, and the host says the outcome, the views read again first whatever it is. The plan leaves its task, so
+   the task's end does not stop it; the repository stays held until it ends. Its job, owned by the view, stops
+   (the outcome unknown) when the view is killed or the job is cancelled. */
+function background(t: Ticket): Outcome {
+  const run = dispatch(t);
+  live.delete(t);
+  void run.then(o => { t.busy = 'idle'; free(t); return say(t, o); }).catch(Ed.reportError).finally(() => Ed.scheduleRender());
+  return new Outcome('pending', `${t.prepared!.name}… (see *vc-process*)`);
 }
 
 /* Open the plan's message in the host's buffer, in the selected window, and end the command: a command cannot wait
@@ -377,22 +408,24 @@ L.D<SchemeProcedure>('%vc-write-question', 'PLAN', 'The exact question the host 
 Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
-/* An outcome no Scheme is left to say, said by the host: after done, failed or unknown (each may have written) the
-   views are read again first, a refresh that fails reported; done, declined and cancelled are said as messages,
-   a failed or unfinished write as a process-error, the rest as user-errors. */
+/* An outcome no Scheme is left to say, said by the host: after done, failed or unknown (each may have written), and
+   after any end of a remote write, the views are read again first, a refresh that fails reported; done, declined
+   and cancelled are said as messages, a failed or unfinished write and a remote that was not reached or refused it
+   as a process-error, the rest as user-errors. */
 const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'failed' || o.kind === 'unknown';
+const PROCESS: readonly VcOutcomeKind[] = ['failed', 'unknown', 'unreached', 'rejected'];
 async function say(t: Ticket, o: Outcome) {
-  if (wrote(o)) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
+  if (wrote(o) || t.prepared!.remote) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
   if (o.kind === 'done') Ed.message(o.text || `${t.prepared!.name}: done`);
   else if (o.kind === 'declined' || o.kind === 'cancelled') Ed.message(o.text);
-  else try { L.signal(o.kind === 'failed' || o.kind === 'unknown' ? 'process-error' : 'user-error', o.text); } catch (e) { Ed.reportError(e); }
+  else try { L.signal(PROCESS.includes(o.kind) ? 'process-error' : 'user-error', o.text); } catch (e) { Ed.reportError(e); }
 }
 /* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said
    by the host, since no Scheme is left to do it. */
 const committing = new WeakMap<Plan, Ticket>();
 async function orphaned(t: Ticket, o: Outcome) { if (wrote(o)) await say(t, o); }
 const commitPrimitive = Ed.blockingEditorPrimitive('vc-write-commit!', 'PLAN DECISION',
-  'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome; when the command waiting for it is quit while the write runs on, the host says the outcome. A plan that needs a message opens the host\'s message buffer and returns pending at once: the host runs it on a fresh C-c C-c there and says the outcome.',
+  'Consume PLAN once, recheck it and run it. DECISION is its answer, apply when it asks nothing, or #f or cancel. Returns an outcome; when the command waiting for it is quit while the write runs on, the host says the outcome. A plan that needs a message opens the host\'s message buffer and returns pending at once: the host runs it on a fresh C-c C-c there and says the outcome. A plan that contacts a remote returns pending once it starts, with the text to say then; the host says its outcome.',
   args => { arity('vc-write-commit!', args, 2); return commit(args); });
 const waitCommit = commitPrimitive.gen!;
 commitPrimitive.gen = function* (args) {

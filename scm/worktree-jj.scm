@@ -62,7 +62,8 @@
 ;; first: the host opens its buffer from the plan and the outcome is pending
 ;; here; a fresh C-c C-c there runs the write, and the host says how it went.
 (define jj--not-done '(("abandon" . "abandoned") ("rebase" . "rebased") ("undo" . "undone")
-                       ("bookmark set" . "moved") ("bookmark delete" . "deleted") ("bookmark forget" . "forgotten")))
+                       ("bookmark set" . "moved") ("bookmark delete" . "deleted") ("bookmark forget" . "forgotten")
+                       ("git fetch" . "fetched") ("git push" . "pushed")))
 (define (jj--said view what outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -76,7 +77,7 @@
       ((cancelled) (message "~a" text))
       ((pending) #f)
       ;; a failed or unfinished checkout update follows a write that happened
-      ((failed unknown) (%jj-refresh-views view) (signal 'process-error text))
+      ((failed unknown unreached rejected) (%jj-refresh-views view) (signal 'process-error text))
       (else (user-error "~a" text)))))
 (define (jj--write view op what targets)
   (jj--said view what (vc-write-run view op targets '())))
@@ -164,10 +165,41 @@
   "Stop tracking a remote bookmark (b u)."
   (jj--bookmark 'jj-bookmark-untrack "bookmark untrack" 'untrack #f))
 
+;; f f, f a, p p, p c and p d: the host plans each at the view's operation,
+;; reads what it would do (the remotes, a push's dry run) and words the
+;; question naming them. A fetch, or a push that only adds bookmarks or moves
+;; them forward, asks only when the command was not started by a key pressed on
+;; this view; any other push always asks. It runs in the background: the
+;; outcome is pending here with what started, and the host says how it went.
+(define (jj--remote op what on-change)
+  (let* ((view (jj--view))
+         (change (and on-change (vc-write-target view 'change))))
+    (when (and on-change (not change)) (user-error "No change at point"))
+    (let ((outcome (vc-write-run view op (if change (list change) '()) '())))
+      (if (eq? (vc-outcome-kind outcome) 'pending)
+          (message "~a" (vc-outcome-text outcome))
+          (jj--said view what outcome)))))
+(define-command (jj-git-fetch)
+  "Fetch from the remotes jj's configuration names (f f): jj git fetch, in the background, jj's error output in *vc-process*."
+  (jj--remote 'jj-fetch "git fetch" #f))
+(define-command (jj-git-fetch-all)
+  "Fetch from every remote (f a): jj git fetch --all-remotes, in the background."
+  (jj--remote 'jj-fetch-all "git fetch" #f))
+(define-command (jj-git-push)
+  "Push the bookmarks on the change at point (p p) to the remote jj's configuration names, in the background; a bookmark moved backwards or sideways there only after asking."
+  (jj--remote 'jj-push "git push" #t))
+(define-command (jj-git-push-change)
+  "Push the change at point under a bookmark jj names for it (p c): jj git push --change."
+  (jj--remote 'jj-push-change "git push" #t))
+(define-command (jj-git-push-deleted)
+  "Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted."
+  (jj--remote 'jj-push-deleted "git push" #f))
+
 (define jj--commands '(jj-log jj-log-more jj-new jj-edit jj-redo jj-describe jj-squash jj-split
                               jj-abandon jj-rebase jj-undo jj-bookmark-create jj-bookmark-set
                               jj-bookmark-rename jj-bookmark-delete jj-bookmark-forget
-                              jj-bookmark-track jj-bookmark-untrack))
+                              jj-bookmark-track jj-bookmark-untrack jj-git-fetch jj-git-fetch-all
+                              jj-git-push jj-git-push-change jj-git-push-deleted))
 (for-each set-command-cooperative! jj--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) jj--commands)
 (provide 'worktree-jj)
