@@ -90,7 +90,9 @@
   commit that becomes known to be published while the message is written is not rewritten ("1a2b3c4 is now known
   to be published (it is in origin/main); nothing amended: c a again asks first"). `c f` on a revision typed at
   its prompt now asks, naming the commit it resolved to ("Commit the staged changes as a fixup of 1a2b3c4 fix, the
-  commit main~2 names?"); `c f` on a commit's line still asks nothing. `c f` now refuses a commit not in HEAD's
+  commit main~2 names?"), and so does RET there, which takes HEAD; `c f` on HEAD's line in Recent commits, which is
+  no line to fix up, now reads a revision at that prompt and then asks; `c f` on a commit's line still asks nothing.
+  `c c`, `c a`, `c w` and `c f` now work in the log view too, `c f` there fixing up the commit at point. `c f` now refuses a commit not in HEAD's
   history, which `git rebase --autosquash` would not fix up. `c f` runs in the background, its outcome said when
   it ends. A new commit, not only an amend or reword, is now
   refused when HEAD moved, or a merge, cherry-pick, revert or rebase began or ended, while its message was written
@@ -102,7 +104,16 @@
   …", and both say HEAD is unchanged only once it is read so. A commit that ended on another ref or parent than
   planned (HEAD moved as git started) is said as an error, not as done. The commit commands are refused while a
   fetch or push runs in the repository, and a fetch or push is refused while a commit runs. Amending or rewording
-  a branch whose name is not UTF-8 is refused.
+  a branch whose name is not UTF-8 is refused, and so is rewriting a published commit when a ref that has it has
+  a name that is not UTF-8. A commit message is finished only by `C-c C-c` pressed in its buffer: a keyboard macro's
+  `C-c C-c`, or a command that changes the message and finishes it, is refused instead of asked about. Switching
+  the window to another buffer and back no longer stops `C-c C-c` there. `c w` now runs no hook at all (git's
+  `prepare-commit-msg` ran before, and could replace the message) and asks for no project trust on account of the
+  hooks; when a hook of `c c`, `c a` or `c f` changes the message, the outcome says so. git's own refusals in a
+  repository with no hook to run (an amend that would leave the commit empty) say "git commit failed (exit 1): …",
+  not that a hook refused. A message kept after a commit that did not go through is offered again only on the
+  branch and commit it was written for. An amend or reword that ends on another commit than the one it rewrote, or
+  a merge's conclusion with other merge heads than read, is said as an error, not as done.
 
 ## 0.18.0
 
