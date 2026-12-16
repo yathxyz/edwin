@@ -4523,7 +4523,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['notes-capture.scm', 'after-snapshot'], ['notes-id.scm', 'after-snapshot'], ['brain-nodes.scm', 'after-snapshot'], ['brain-notes.scm', 'after-snapshot'], ['brain-agenda.scm', 'after-snapshot'],
   ['scheme-repl.scm', 'after-snapshot'], ['scheme-source.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
-  ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'], ['vc-write.scm', 'after-snapshot'],
+  ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'], ['vc-write.scm', 'after-snapshot'], ['worktree-git.scm', 'after-snapshot'],
   ['buffer-lifecycle.scm', 'after-snapshot'], ['lifecycle-buffers.scm', 'after-snapshot'],
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['ai-commands.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];

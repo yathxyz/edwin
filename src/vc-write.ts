@@ -97,6 +97,16 @@ L.D<SchemeProcedure>('vc-write-targets', 'VIEW KIND', 'The rows of KIND in the V
   return signalled(() => L.list(...issue(args, true)));
 });
 
+Ed.vcWriteIssuer = b => signalled(() => {
+  const v = selectedView(b), at = v.listing;
+  return { view: v, issue(kind, row) {
+    if (!at()) L.signal('user-error', 'The view or its listing changed; nothing chosen');
+    const t = new Target();
+    targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: at, operand: { ...row, kind } });
+    return t;
+  } };
+});
+
 Ed.blockingEditorPrimitive('vc-write-choose', 'VIEW KIND PROMPT [DEFAULT-TARGET]',
   'A target of KIND chosen in the minibuffer at PROMPT from what VIEW, the selected Git view, lists, DEFAULT-TARGET offered first; a typed revision is resolved by the host to one commit. #f when nothing is chosen.',
   async args => {
@@ -194,7 +204,8 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
       return halt('refused', `${name} takes ${n} target${n === 1 ? '' : 's'}${kind.rest ? `, then 1 to ${TARGETS} ${kind.rest} targets` : ''}`);
     const resolved = given.map((x, i) => {
       const issued = x instanceof Target ? targets.get(x) : undefined;
-      if (!issued || issued.view !== view || issued.repo !== v.repo || !issued.listing() || issued.operand.kind !== (i < n ? kind.operands[i] : kind.rest))
+      const slot = i < n ? kind.operands[i] : kind.rest;
+      if (!issued || issued.view !== view || issued.repo !== v.repo || !issued.listing() || !(Array.isArray(slot) ? slot.includes(issued.operand.kind) : issued.operand.kind === slot))
         return halt('refused', 'Not a target this view issued in its current listing');
       return issued.operand;
     });

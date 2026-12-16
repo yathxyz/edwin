@@ -52,17 +52,23 @@ interface VcWritePrepared {
   witness(): Promise<boolean>;
   run(child: VcWriteChild, message?: string): Promise<EdProcResult | VcWriteOutcome>;
 }
-/* An operation kind: its backend, the kinds of its operands in order, then (REST) the kind of 1 to 256 more,
+/* An operation kind: its backend, the kinds of its operands in order (a slot that takes either of several kinds
+   lists them), then (REST) the kind of 1 to 256 more,
    whether it may contact a remote (it then takes the starting key), and its read-only prepare, given the view the
    plan is made in. Registered by host code only. */
 interface VcWriteOp {
   backend: VcTool;
-  operands: readonly VcWriteKind[];
+  operands: readonly (VcWriteKind | readonly VcWriteKind[])[];
   rest?: VcWriteKind;
   outward?: boolean;
   prepare(repo: VcRepo, operands: VcWriteOperand[], options: SchemeValue[], view: VcWriteView): Promise<VcWritePrepared>;
 }
+/* Host code that reads in the minibuffer what a write acts on (a ref, a stash): the selected view B as the write
+   interface admits it, and ISSUE, which gives a row the host read as a target of that view, refused once the view
+   has left the listing it showed when this was taken. */
+interface VcWriteIssuer { view: VcWriteView; issue(kind: VcWriteKind, row: VcWriteIssued): SchemeValue }
 interface EdApi {
   vcWriteOps: Record<string, VcWriteOp>;
   vcWriteViews: Partial<Record<VcTool, (b: EdBuffer) => VcWriteView | null>>;
+  vcWriteIssuer(b: SchemeValue): VcWriteIssuer;
 }
