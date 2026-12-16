@@ -6,8 +6,9 @@ type VcWriteClass = 'plain' | 'outward' | 'destructive' | 'destructive-outward';
 type VcOutcomeKind = 'done' | 'declined' | 'refused' | 'stale' | 'untrusted' | 'stopped' | 'unreached' |
   'rejected' | 'failed' | 'cancelled' | 'unknown' | 'pending';
 /* One issued row: the value an operation acts on (a full commit id, a stash's commit, a jj revset Edwin built),
-   the stash's name for a stash, and how a question names it. */
-interface VcWriteIssued { value: string; label: string; name?: string }
+   the stash's name for a stash, the object a ref was at in the listing it was chosen from, and how a question
+   names it. */
+interface VcWriteIssued { value: string; label: string; name?: string; oid?: string }
 /* A Git or JJ view as the write interface sees it: its pinned repository, whether the listing it showed when
    this was taken is still shown, the issued values of KIND at point (SELECTION: in the Visual selection), and
    one chosen in the minibuffer. A JJ view also names the operation its listing was read at. */
@@ -52,17 +53,23 @@ interface VcWritePrepared {
   witness(): Promise<boolean>;
   run(child: VcWriteChild, message?: string): Promise<EdProcResult | VcWriteOutcome>;
 }
-/* An operation kind: its backend, the kinds of its operands in order, then (REST) the kind of 1 to 256 more,
+/* An operation kind: its backend, the kinds of its operands in order (a slot that takes either of several kinds
+   lists them), then (REST) the kind of 1 to 256 more,
    whether it may contact a remote (it then takes the starting key), and its read-only prepare, given the view the
    plan is made in. Registered by host code only. */
 interface VcWriteOp {
   backend: VcTool;
-  operands: readonly VcWriteKind[];
+  operands: readonly (VcWriteKind | readonly VcWriteKind[])[];
   rest?: VcWriteKind;
   outward?: boolean;
   prepare(repo: VcRepo, operands: VcWriteOperand[], options: SchemeValue[], view: VcWriteView): Promise<VcWritePrepared>;
 }
+/* Host code that reads in the minibuffer what a write acts on (a ref, a stash): the selected view B as the write
+   interface admits it, and ISSUE, which gives a row the host read as a target of that view, refused once the view
+   has left the listing it showed when this was taken. */
+interface VcWriteIssuer { view: VcWriteView; issue(kind: VcWriteKind, row: VcWriteIssued): SchemeValue }
 interface EdApi {
   vcWriteOps: Record<string, VcWriteOp>;
   vcWriteViews: Partial<Record<VcTool, (b: EdBuffer) => VcWriteView | null>>;
+  vcWriteIssuer(b: SchemeValue): VcWriteIssuer;
 }

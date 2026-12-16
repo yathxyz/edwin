@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Git's checkout, branch, tag and stash commands (`b b`, `b c`, `b n`, `b m`, `b x`, `t t`, `t x`, `z z`, `z i`,
+  `z a`, `z p`, `z k`) are now Scheme in `scm/worktree-git.scm`, with the same keys, prompts and completion. They
+  now work only in a Git status or log view: `M-x git-checkout` from a file buffer says "Not a Git or JJ view".
+  `b x` of a branch that is not fully merged now says how many commits would be lost ("Branch fork is not fully
+  merged (2 commits not on HEAD): delete it anyway?"). It deletes with `git update-ref -d` and the commit it asked
+  about, then removes the branch's settings as git does, unless a branch of that name was created again
+  meanwhile ("…; it was created again meanwhile, so the settings under its name were left"). A branch moved by
+  another client while the question waits, or as the delete starts, is not deleted ("Branch fork changed while
+  asking; nothing deleted"), nor one moved while its picker is open ("Branch fork changed since it was listed;
+  nothing deleted"), nor one whose upstream, or HEAD, changed after `b x` read whether it is merged. `b x`
+  refuses a branch that is checked out, being rebased or being bisected in any worktree, also through a
+  worktree whose HEAD names a symbolic ref to it, and also in a worktree whose directory is gone, as `git branch
+  -D` does. It works in a reftable repository, and in the worktrees of a bare repository it deletes the branch
+  the bare repository's HEAD names. `t x` no longer deletes a tag that moved meanwhile. `z p` now asks first ("Pop stash@{0} SUBJECT (applied, then dropped)?"). It applies
+  the stash by its commit, then drops it by its place, which is checked just before. A stash list that changed
+  while asking says so, and nothing is applied or dropped. If another program pushes a stash just as `z k` or `z
+  p` drops, so that git drops another instead, that one is stored again as the newest stash (stash@{0}, with its
+  commit's subject as message), unless it is back in the stash list already, and the outcome says so; if storing
+  it fails, the outcome gives its commit and the `git stash store` that puts it back. Questions name
+  branches, tags and stash subjects whole, with control and bidi characters and backslashes escaped; a question
+  too long to show whole is refused, and for a stash the refusal says the `git stash drop` or `git stash pop` to
+  run instead. `z i` with nothing staged says "No staged changes", not an error. The commands
+  are refused while a fetch or push runs in the repository, before anything is asked, and a `y` from a keyboard
+  macro says why nothing was done. A checkout or `b c` that git refuses because it would overwrite local
+  changes, and a pop or apply that local changes are in the way of, are now said as errors (`process-error`). If the view is read again while a
+  command asks (`g r`, or the log finishing a read), the command says "The view or its listing changed; nothing
+  chosen". C-g once a write has started lets it run to its end, and the outcome is said once, also when the C-g
+  comes while the views are read again after it.
+
 ## 0.18.0
 
 - The jj remote commands (`f f`, `f a`, `p p`, `p c`, `p d`) are now Scheme in `scm/worktree-jj.scm`, with the

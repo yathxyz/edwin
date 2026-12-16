@@ -126,6 +126,7 @@
   "scm/worktree-jj.scm",
   "scm/worktree-history.scm",
   "scm/vc-write.scm",
+  "scm/worktree-git.scm",
   "scm/lispy.scm",
   "scm/debug.scm",
   "scm/window-commands.scm",

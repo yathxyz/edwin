@@ -97,6 +97,16 @@ L.D<SchemeProcedure>('vc-write-targets', 'VIEW KIND', 'The rows of KIND in the V
   return signalled(() => L.list(...issue(args, true)));
 });
 
+Ed.vcWriteIssuer = b => signalled(() => {
+  const v = selectedView(b), at = v.listing;
+  return { view: v, issue(kind, row) {
+    if (!at()) L.signal('user-error', 'The view or its listing changed; nothing chosen');
+    const t = new Target();
+    targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: at, operand: { ...row, kind } });
+    return t;
+  } };
+});
+
 Ed.blockingEditorPrimitive('vc-write-choose', 'VIEW KIND PROMPT [DEFAULT-TARGET]',
   'A target of KIND chosen in the minibuffer at PROMPT from what VIEW, the selected Git view, lists, DEFAULT-TARGET offered first; a typed revision is resolved by the host to one commit. #f when nothing is chosen.',
   async args => {
@@ -194,7 +204,8 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
       return halt('refused', `${name} takes ${n} target${n === 1 ? '' : 's'}${kind.rest ? `, then 1 to ${TARGETS} ${kind.rest} targets` : ''}`);
     const resolved = given.map((x, i) => {
       const issued = x instanceof Target ? targets.get(x) : undefined;
-      if (!issued || issued.view !== view || issued.repo !== v.repo || !issued.listing() || issued.operand.kind !== (i < n ? kind.operands[i] : kind.rest))
+      const slot = i < n ? kind.operands[i] : kind.rest;
+      if (!issued || issued.view !== view || issued.repo !== v.repo || !issued.listing() || !(Array.isArray(slot) ? slot.includes(issued.operand.kind) : issued.operand.kind === slot))
         return halt('refused', 'Not a target this view issued in its current listing');
       return issued.operand;
     });
@@ -408,16 +419,16 @@ L.D<SchemeProcedure>('%vc-write-question', 'PLAN', 'The exact question the host 
 Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
-/* An outcome no Scheme is left to say, said by the host: after done, failed or unknown (each may have written), and
-   after any end of a remote write, the views are read again first, a refresh that fails reported; done, declined
-   and cancelled are said as messages, a failed or unfinished write and a remote that was not reached or refused it
+/* An outcome no Scheme is left to say, said by the host: after done, stopped, failed or unknown (each may have
+   written), and after any end of a remote write, the views are read again first, a refresh that fails reported;
+   done, declined, cancelled and stopped (a conflict, and what to do next) are said as messages, a failed or unfinished write and a remote that was not reached or refused it
    as a process-error, the rest as user-errors. */
-const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'failed' || o.kind === 'unknown';
+const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'stopped' || o.kind === 'failed' || o.kind === 'unknown';
 const PROCESS: readonly VcOutcomeKind[] = ['failed', 'unknown', 'unreached', 'rejected'];
 async function say(t: Ticket, o: Outcome) {
   if (wrote(o) || t.prepared!.remote) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
   if (o.kind === 'done') Ed.message(o.text || `${t.prepared!.name}: done`);
-  else if (o.kind === 'declined' || o.kind === 'cancelled') Ed.message(o.text);
+  else if (o.kind === 'declined' || o.kind === 'cancelled' || o.kind === 'stopped') Ed.message(o.text);
   else try { L.signal(PROCESS.includes(o.kind) ? 'process-error' : 'user-error', o.text); } catch (e) { Ed.reportError(e); }
 }
 /* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said

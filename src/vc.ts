@@ -212,6 +212,8 @@ function gitWrite(args: string[]): boolean {
     if (c === '--null' && d === '--get-regexp' && args.length === 6) return true;
     if (d === '--' && /^branch\..+\.(remote|merge|rebase)$/.test(e) &&
         (c === '--unset-all' && args.length === 6 || (c === '--replace-all' || c === '--add') && args.length === 7)) return true;
+    /* a deleted branch's settings, as git branch -d removes them */
+    if (c === '--remove-section' && d === '--' && /^branch\..+$/.test(e) && args.length === 6) return true;
   }
   if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
   if (sub === 'symbolic-ref' && a === '--quiet' &&

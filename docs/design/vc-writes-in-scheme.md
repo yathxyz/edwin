@@ -229,7 +229,7 @@ with `check-ref-format`; JJ wraps them with `quoted` (`src/vc-jj.ts:926`).
 | `git-tag-create` | new name, commit | plain |
 | `git-tag-delete` | tag ref | destructive |
 | `git-stash-push` | message, `staged?` | plain |
-| `git-stash-apply` | stash, `pop?` | plain |
+| `git-stash-apply` | stash, `pop?` | plain; destructive with `pop?` (row 8) |
 | `git-stash-drop` | stash | destructive |
 | `git-reset` | commit, mode `soft` \| `mixed` \| `hard` | soft plain; mixed and hard destructive |
 | `git-discard` | file or hunk target | destructive |
@@ -842,6 +842,133 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   - The commits a destructive push drops are counted against the remote's bookmarks as last fetched; the
     question says "as of the last fetch".
 
+Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, tests in
+`test/vc-git-refs.test.mts`; the resets stay native, in `test/vc-history.test.mts`):
+
+- Nine kinds: `git-checkout` (one `ref` or `commit`), `git-branch-create` (`ref` or `commit`; a name and
+  `switch?`), `git-branch-rename` (`ref`; a name), `git-branch-delete` (`ref`), `git-tag-create` (`commit`; a
+  name), `git-tag-delete` (`ref`), `git-stash-push` (a message and `staged?`), `git-stash-apply` (`stash`;
+  `pop?`) and `git-stash-drop` (`stash`). An operand slot may now list several kinds (`VcWriteOp.operands`), for
+  the two that take a ref or a commit. Each kind checks the shape of its options; any other is `refused`.
+- The refs a command acts on are read in the minibuffer by the host, as the native prompts did: `%git-ref-read
+  VIEW WHICH` asks with the native prompts, defaults (the row at point) and completion, then returns the targets
+  and options for `vc-write-prepare`. A ref, or the commit a typed revision names, becomes a target of the
+  view through `Ed.vcWriteIssuer`; the branch `b x` deletes carries the commit the picker listed it at
+  (`VcWriteIssued.oid`). The issuer is bound to the listing the view showed when the read began, so a
+  view read again while the minibuffer is open refuses it ("The view or its listing changed; nothing chosen"),
+  and so does a log that is still finishing its read. The read holds the repository (`Ed.holdWorktreeRepo`) as
+  `historyOp` did. `vc-write-choose`, which gives commits only, could not offer refs, and stashes have no
+  prompt there. `%git-ref-check VIEW` refuses before any prompt and without waiting: a view the interface does
+  not admit, a jj view (today's text), the image's replay, and a fetch or push running in the repository.
+- New names are checked again by the kind, whoever calls it: a branch name must pass `check-ref-format --branch`
+  and expand to itself, a tag name `check-ref-format refs/tags/NAME`; neither may start with `-` or be over 255 bytes. Names go after
+  `--end-of-options`. The stash message is passed as `--message=MSG`, so it may start with `-`. The interface's
+  option bound (1 KiB, no control characters) covers NUL and newlines.
+- `b x` closes the `branch -D` gap. The open question below recommended keeping `branch -D` with an oid recheck
+  in `beforeWrite`, which leaves the window between the check and git's own read; this overrides it. The kind runs
+  `update-ref --no-deref -d refs/heads/NAME OID`, a compare-and-swap on OID, the commit the picker listed the
+  branch at; a branch at another commit when the plan reads it is `stale` ("Branch NAME changed since it was
+  listed; nothing deleted"). Then it removes the branch's settings with `config --local --no-includes
+  --remove-section -- branch.NAME`, where "no such section" is not a failure; the runner classes that exact form
+  as a write. Right before that child the kind reads `refs/heads/NAME` again: a branch of that name created again
+  since the delete keeps the settings, and the outcome says they were left. A removal cut (killed, timed out) is
+  `unknown` and says whether the settings were removed is not known. A branch moved between the last check and
+  git's read makes `update-ref` fail, and the kind then reads the ref again and returns `stale` ("Branch NAME
+  changed while asking; nothing deleted").
+- Whether the branch is merged is read once: the tip, HEAD, the upstream (`%(upstream)`, the tracking ref git's
+  rule merges against) and the commits they are at. The reference is the upstream when it is set and resolves,
+  else HEAD. The count `rev-list --count TIP ^BASE` is of exactly those commits, and decides the class: a merged
+  branch is deleted at once, as before; an unmerged one asks "Branch NAME is not fully merged (N commits not on
+  REF): delete it anyway?". The witness reads the same things again before each child, as its last read (after
+  the worktrees below), so an upstream rewound or re-pointed, or HEAD moved, after the count is `stale` ("Branch NAME's upstream or HEAD changed while asking;
+  nothing deleted").
+- `update-ref` does not do `branch -d`'s checks, so the kind does them itself, at the plan and again in the
+  witness. The worktrees are found from git's files in the common directory: the main worktree (skipped when
+  `core.bare` is true, as git skips a bare main worktree; read by `git config --file COMMON/config --includes
+  --type=bool --get core.bare`, so git's parser decides, and refused when that cannot be read) and each entry under `worktrees/`, one
+  whose directory is gone included, as `git branch -D` counts it. What each has checked out is its HEAD file; in
+  a reftable repository, where every HEAD file is git's stub `ref: refs/heads/.invalid`, it is `git symbolic-ref
+  HEAD` run by Edwin in that worktree (this one, or another by the directory its `gitdir` names). From there each
+  symbolic ref is followed by `git symbolic-ref --no-recurse` run in that same worktree, whose own refs
+  (`refs/worktree/…`) a hop may name, at most 5 deep as git does, and every ref of the chain is protected. For a
+  worktree whose directory is gone, a hop through a ref of the common store is read here, and one through that
+  worktree's own refs is refused. A worktree's `rebase-merge/head-name`, `rebase-apply/head-name`, `rebase-merge/update-refs`
+  and `BISECT_START` are read too. A branch in use is `refused` ("Not deleted: NAME is checked out in PATH", "…
+  is being rebased in a worktree …", "… is being bisected …"). Anything that cannot be read is refused ("Cannot
+  tell what PATH has checked out; nothing deleted"): a HEAD that is neither a ref nor a commit, a longer chain, a
+  reftable worktree whose directory is gone. The worktrees come from the files, not from git, because Edwin's
+  reads run git against an isolated copy of the common directory with no `worktrees/` in it, so `for-each-ref`'s
+  `%(worktreepath)` is empty there; for the same reason `core.bare` is read from the config file, not the copy,
+  which says `bare = false`.
+- `t x` runs `update-ref --no-deref -d refs/tags/NAME OID`. A tag moved before the spawn is `stale` from the
+  witness; one moved after it is `stale` from git's refusal.
+- Stashes are named by their commit. A stash target carries its `stash@{N}` and its oid; the plan reads the
+  stash list and requires both, and the witness checks before each child that `refs/stash@{N}` still resolves
+  to that oid. Apply runs `stash apply --index OID` (once more without `--index` on git's "conflicts in index"),
+  and git takes the commit there. Drop takes no commit: `stash drop` refuses one ("is not a stash reference"),
+  so drop and the drop after a pop name `refs/stash@{N}`, checked against the oid just before. git's own line
+  for it, `Dropped refs/stash@{N} (OID)`, is then compared with the stash's oid: another program pushing a stash
+  as the drop child spawns shifts the places, and git drops another stash (the pushed one, or the one above).
+  Unless the stash list (`log --walk-reflogs refs/stash`) has that commit again already, put back by another
+  program, it is stored again at once (`stash store -m SUBJECT OID`, the witness not checking the places for
+  that child): as the newest stash, with its commit's subject as message, not at its old place. The outcome is
+  `failed`: "stash@{N} not dropped: the stashes moved as the drop started (another program pushed one), and git
+  dropped another (OID SUBJECT); it is stored again, as the newest stash (stash@{0}) with its commit's subject as
+  message, and the one asked about (OID) is kept: g r shows where", or "…; it is in the stash list again
+  already, so it was not stored again, …". If storing it again fails, the outcome says so with the oid and the `git stash store` that recovers
+  it; a line git did not print as expected is `unknown`.
+- Pop is `destructive` and asks "Pop stash@{N} SUBJECT (applied, then dropped)?", which departs from the table
+  above (`plain`): it drops the stash, and the rules make every destructive kind ask. It runs as two children,
+  apply then drop. A conflict ends it after the apply as `stopped` with the native text, and the stash is kept. A
+  drop that fails, or whose check finds the list changed, says "applied, but not dropped: …; z k drops it"
+  (`failed`). A drop that ends unknown says so.
+- Questions name branches, tags and stash subjects whole, each control, format and separator character escaped
+  as `\u{..}` and each backslash doubled (`whole`), so a subject holding the six characters `\u{202e}` never reads
+  as one holding the character. A question over 512 characters is `refused` by the interface, not cut; the stash
+  kinds refuse one themselves, saying what to run instead ("stash@{N} is not dropped here: its subject is too long
+  to ask about whole; git stash drop stash@{N} drops it", and `git stash pop` for `z p`).
+- `z i` with nothing staged: git fails with "No staged changes" (on its output or its error, by version); that is
+  said as it is, `done`, as "No local changes to save" is.
+- Outcomes: the native texts, except that a checkout or `b c` git refuses (local changes in the way among them)
+  and an apply or pop that local changes are in the way of are now `failed`, said as `process-error` (natively a
+  `user-error` when local changes were in the way). Keeping that a `user-error` would take an outcome kind the
+  host does not say after a C-g (`refused`), so the change is announced instead. A branch delete that is done
+  ends in "." as natively. `git--said` reads the views again after done, stopped, failed, unknown and stale; it
+  says done and stopped before the refresh, and signals failed, unknown and stale from an `unwind-protect` around
+  it, so a C-g during the refresh does not lose the outcome. Once a child runs, the outcome of a command quit with
+  C-g is said by the host; `stopped` is now among the outcomes it says (`wrote`), since a conflict is a write.
+- Each command needs a Git status or log view. Natively M-x worked from any buffer of the repository.
+- Buffers visiting files a checkout changes are left as the native command left them: not written, not
+  reverted; only the status and log views are read again.
+- What remains, accepted:
+  - Stash drop by position: git takes no oid, so a stash pushed by another client between the witness's check of
+    `refs/stash@{N}` and git's read shifts it, and git drops the wrong one. That is detected from git's line and
+    the dropped stash stored again, as the newest rather than at its old place, its reflog date now; nothing is
+    lost unless storing it fails, which is said with its oid. git itself resolves `stash@{N}` before it deletes
+    the entry, so a push inside git's own drop can still remove a different entry while git prints the approved
+    oid; and two entries of the same commit cannot be told apart, so the check cannot say which of them went.
+  - A moved worktree that was not repaired (its `gitdir` names a directory that no longer has it) is a worktree
+    whose directory is gone: in a reftable repository its HEAD cannot be read, so every branch delete is refused
+    until `git worktree repair` or `git worktree prune`.
+  - A refresh of the views that fails after a write is reported after the write's outcome, as its own error.
+  - A branch created from a ref (`b c` on a remote branch) passes the ref's name, so that git sets the upstream.
+    A ref moved between the witness and git's read gives the new start.
+  - Checkout runs `git switch`, which reads HEAD and the index itself. The witness checks HEAD and the ref just
+    before the spawn, and git refuses to overwrite local changes. A detached checkout (a tag, a remote branch, a
+    commit) switches to the commit of the object the witness checks; an attached one (`git switch BRANCH`)
+    re-reads the branch's tip itself, so a branch moved between the witness and git's read is checked out at its
+    new commit. git has no conditional switch to close that.
+  - Branch delete's in-use check is a read, not a lock: a worktree that checks the branch out between the
+    witness and `update-ref` is not seen (as for `git branch -d`, whose check is not under the ref lock either).
+    The settings removal is guarded by a read just before its child; a branch created again and given settings
+    between that read and git's write loses its new settings.
+  - The fetch and push exclusion (`Vc.busy`) is keyed by the worktree's root, not by the repository's common
+    directory, so a linked worktree can delete a tag or pop a stash while the main worktree fetches, as before
+    row 8. Keying by the common directory was not done here: the key is read and set in the write interface, the
+    native remote and sequencer commands and the jj commands, where a colocated jj workspace shares the root key
+    with Git views of the same directory and would no longer share a common-directory key, and the suites set it
+    by path.
+
 ## Open questions
 
 | Question | Recommendation |
@@ -849,5 +976,5 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
 | Should the process primitives (`make-process`, `call-process`, `shell-command`) be gated, given they bypass this interface? | Yes, but as its own change under row 17, not here. Recommend they require the starting fresh key or a fresh y when the caller was not started by a device key. Until then, describe this interface as a guarantee for the write path, not a sandbox. Once they are gated, revisit the starting-key rule for outward operations. |
 | Should Scheme be able to supply commit message text, for example from an agent? | No. Scheme may insert text into the host message buffer like any other buffer. The message stays in a buffer the user sees until a fresh key finishes it. That key may be a rebound one (see Commit messages), and the commit is local. |
 | Can `git pull` stay one child, or should it become fetch plus merge or rebase? | Keep `git pull`. The plan reads `pull.rebase` and `branch.NAME.rebase` and names the result in the question. Its upstream write moves to dispatch. |
-| Should branch delete use `update-ref -d` like tags? | No. `branch -D` also removes the branch's config section. Keep it and recheck the oid in `beforeWrite`; the remaining window is local and small. |
+| Should branch delete use `update-ref -d` like tags? | Overridden by row 8 (see Row 8 as built): it uses `update-ref -d` with the old oid, then removes the config section, and checks where the branch is in use itself. The recommendation was: no; `branch -D` also removes the branch's config section; keep it and recheck the oid in `beforeWrite`; the remaining window is local and small. |
 | Should a local write be cancellable after spawn? | No. Killing Git mid-write leaves locks and half-applied state. Make it non-cancellable with its existing timeout; cancel remote operations only. |
