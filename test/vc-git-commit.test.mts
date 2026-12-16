@@ -602,6 +602,18 @@ test('unknown: HEAD moved to another ref as git commit ran (a hook switched it):
   assert.equal(rev(dir, 'refs/heads/main'), old);
 });
 
+test('unknown: a hook that moved HEAD and then refused is not said to leave HEAD unchanged', async () => {
+  const dir = repoOf('moved-refused');
+  hook(dir, 'pre-commit', 'git update-ref refs/heads/main "$(git commit-tree -p HEAD -m sneaked HEAD^{tree})"\necho no >&2\nexit 1\n');
+  stage(dir, 'a.txt', 'changed\n');
+  const old = rev(dir, 'HEAD');
+  await statusOf(dir);
+  await keys('c c'); await messageBuffer('*git-commit: moved-refused*');
+  await finish('Refused\n', /^process-error: git commit failed/);
+  assert.match(lastMessage(), new RegExp(`^process-error: git commit failed \\(exit 1\\): no, but HEAD moved meanwhile \\(it is at [0-9a-f]{7}, not ${old.slice(0, 7)}\\); the message is kept for the next c c: git log shows what was written \\(see \\*vc-process\\*\\)$`));
+  assert.notEqual(rev(dir, 'HEAD'), old);
+});
+
 /* ---------- refusals ---------- */
 test('refused before any message is written: nothing staged, a conflict, no commit yet, a branch name that is not UTF-8, a fetch running, the image\'s replay, a file buffer', async () => {
   const dir = repoOf('refusals');
