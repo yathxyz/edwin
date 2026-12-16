@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.18.0
+
 - The jj remote commands (`f f`, `f a`, `p p`, `p c`, `p d`) are now Scheme in `scm/worktree-jj.scm`, with the
   same keys, questions and messages; they still run in the background. They now work only in a jj log or change
   view: `M-x jj-git-fetch` from a file buffer says "Not a jj log or change buffer". The key that started them
