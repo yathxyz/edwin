@@ -105,9 +105,9 @@
   planned (HEAD moved as git started) is said as an error, not as done. The commit commands are refused while a
   fetch or push runs in the repository, and a fetch or push is refused while a commit runs. Amending or rewording
   a branch whose name is not UTF-8 is refused, and so is rewriting a published commit when a ref that has it has
-  a name that is not UTF-8. A commit message is finished only by `C-c C-c` pressed in its buffer: a keyboard macro's
+  a name that is not UTF-8. A git commit message is finished only by `C-c C-c` pressed in its buffer: a keyboard macro's
   `C-c C-c`, or a command that changes the message and finishes it, is refused instead of asked about. Switching
-  the window to another buffer and back no longer stops `C-c C-c` there. `c w` now runs no hook at all (git's
+  the window to another buffer and back no longer stops `C-c C-c` there (jj's messages are unchanged). `c w` now runs no hook at all (git's
   `prepare-commit-msg` ran before, and could replace the message) and asks for no project trust on account of the
   hooks; when a hook of `c c`, `c a` or `c f` changes the message, the outcome says so. git's own refusals in a
   repository with no hook to run (an amend that would leave the commit empty) say "git commit failed (exit 1): …",

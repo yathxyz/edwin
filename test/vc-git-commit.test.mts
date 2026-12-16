@@ -904,6 +904,27 @@ test('hooks and the message: c w runs none, trusted or not; a hook that changed 
   assert.equal(Ed.proc.projectTrusted(untrusted), false);
 });
 
+test('a fixup with commit.cleanup=verbatim set is not said to have had its message changed; c w in a linked worktree runs none of the common hooks', async () => {
+  const dir = repoOf('fixup-verbatim');
+  git(dir, 'config', 'commit.cleanup', 'verbatim');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+  stage(dir, 'a.txt', 'fixed\n');
+  await statusOf(dir);
+  goTo(`${short(dir, 'HEAD~1')} first`);
+  await keys('c f');
+  await until(() => !proc.running().length && /^\[main [0-9a-f]+\] fixup! first/.test(lastMessage()), 'the fixup');
+  assert.match(lastMessage(), /^\[main [0-9a-f]+\] fixup! first$/);
+  const linked = path.join(path.dirname(dir), 'fixup-verbatim-linked'), ran = path.join(dir, '.git', 'ran');
+  git(dir, 'worktree', 'add', '-q', '-b', 'side', linked);
+  hook(dir, 'prepare-commit-msg', `touch '${ran}'\necho replaced > "$1"\n`);
+  Ed.host.storage.set('project-trust:' + linked, 'yes');
+  await statusOf(linked);
+  await keys('c w');
+  await finish('Reworded in the linked worktree\n', /^\[side [0-9a-f]+\] /);
+  assert.equal(messages(linked)[0], 'Reworded in the linked worktree\n');
+  assert.equal(fs.existsSync(ran), false, 'no hook ran');
+});
+
 test('an amend or reword of a commit another moved the branch from, at the same parents, as git started: unknown, not done', async () => {
   const dir = repoOf('amend-swapped');
   stage(dir, 'b.txt', 'b\n'); git(dir, 'commit', '-qm', 'witnessed');

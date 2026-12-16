@@ -384,17 +384,24 @@ function background(t: Ticket): Outcome {
 }
 
 /* Open the plan's message in the host's buffer, in the selected window, and end the command: a command cannot wait
-   for it, since keys wait while it runs. Only a fresh C-c C-c (vc-message-finish) pressed in that buffer, on the
-   text it then holds, gives the message, wherever the buffer was shown meanwhile; any other finish is refused, not
-   asked. The host then checks the plan again, runs it and says the outcome. The repository stays held while the
-   message is written, so a view read again meanwhile does not close it. */
+   for it, since keys wait while it runs. A fresh message (git commit's) is given only by a fresh C-c C-c
+   (vc-message-finish) pressed in that buffer, on the text it then holds, wherever the buffer was shown meanwhile;
+   any other finish is refused, not asked. Any other (jj's) by a fresh C-c C-c there, in that window, a non-fresh
+   finish asked. The host then checks the plan again, runs it and says the outcome. The repository stays held while
+   the message is written, so a view read again meanwhile does not close it. */
 function openMessage(t: Ticket): Outcome {
-  const m = t.prepared!.message!;
+  const m = t.prepared!.message!, owner = frame(), w = owner.sel!, tab = owner.tab;
   const held = Ed.holdWorktreeRepo(t.repo);
-  /* a refusal here keeps the text for the next plan */
-  const message = Vc.message({ name: m.name, text: m.text, comment: m.comment, fresh: true, beforeFinish: async (_check, msg) => {
-    try { m.check?.(msg); } catch (e) { m.keep(msg); throw e; }
+  let shown: EdBuffer | null = null, binding: unknown;
+  /* a refusal here keeps the text for the next plan: a buffer whose window went can never be finished */
+  const message = Vc.message({ name: m.name, text: m.text, comment: m.comment, fresh: m.fresh, beforeFinish: async (_check, msg) => {
+    try {
+      if (!m.fresh && (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== shown || w.displayBinding !== binding))
+        L.signal('user-error', 'The message view changed; nothing done: abort it (C-c C-k), the next try starts from its text');
+      m.check?.(msg);
+    } catch (e) { m.keep(msg); throw e; }
   } });
+  shown = w.buffer; binding = w.displayBinding;
   m.keep(null);
   void message.then(msg => msg === null ? undefined : finished(t, msg)).catch(Ed.reportError).finally(() => { held?.(); Ed.scheduleRender(); });
   return new Outcome('pending', `${t.prepared!.name} runs once its message is finished in ${m.name}`);

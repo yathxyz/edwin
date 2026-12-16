@@ -1126,7 +1126,9 @@ Row 10 as built (`src/vc-git.ts`, `src/vc-write.ts`, `src/vc.ts`, `scm/worktree-
   git stored (`cat-file commit`, what follows the header) is compared with the one finished in the buffer (`c f`:
   `fixup! ` and the commit's subject); another is said plainly: "[main 1a2b3c4] other; git stored another message
   than the one written: a hook changed it (git show shows it)". The outcome stays `done` (the commit is where it was
-  planned), the written message let go.
+  planned), the written message let go. `c f` runs with `--cleanup=whitespace` (git's own default for a message
+  not edited), so a `commit.cleanup=verbatim` setting does not leave a blank line that would read as a hook's
+  change; a stored message that cannot be read is not said to differ.
 - Published refs are read lossily; a name holding U+FFFD (a byte that is not UTF-8, or the character itself) could
   be another ref's, so it is neither named in the question nor resolved: refused, saying to amend in a terminal.
 - Outcomes. `rejected`: git exited 1, printed no `error:` or `fatal:` line of its own, stdout not "nothing to
@@ -1165,6 +1167,10 @@ Accepted limits, plainly:
     planned ones and the outcome is `unknown`.
   - A message a hook changed is said, not prevented: the commit is made with the hook's message (a trusted
     project's hooks are the user's own, such as one adding a `Change-Id:` trailer).
+  - `rejected` asks again after git exits whether a hook could have run (`Vc.hooked`), not what the child was
+    started with: a hook added or removed while git ran is misjudged.
+  - The message is `fresh` (refused unless a fresh `C-c C-c` in its buffer) for git commit only; jj's messages keep
+    row 4's rules (the window it was opened in, a non-fresh finish asked).
   - `c w` of a commit that changes nothing (`--allow-empty`) is refused by git ("would make it empty"), as natively;
     it is said as git's failure.
   - Assume-unchanged and skip-worktree files lose nothing here: a commit takes the index, and their work-tree

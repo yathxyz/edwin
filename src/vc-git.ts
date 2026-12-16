@@ -2657,7 +2657,10 @@ async function commitHead(r: VcRepo): Promise<CommitHead> {
    not a full hash refuses, as git would. */
 async function mergeHeads(r: VcRepo, [, , , , mh]: string[]): Promise<string[]> {
   const files = Ed.host.files, file = mh.startsWith('/') ? mh : join(r.root, mh);
-  if (!files?.readRegularTextAsync) return signal('user-error', 'Cannot inspect Git metadata without bounded asynchronous file reads') as never;
+  if (!files?.readRegularTextAsync) {
+    if (!files?.tree?.entry(file)) return [];
+    return signal('user-error', 'Cannot inspect Git metadata without bounded asynchronous file reads') as never;
+  }
   const text = await files.readRegularTextAsync(file, 64 << 10);
   if (text === null) return [];
   const heads = text.split('\n').filter(l => l);
@@ -2746,7 +2749,8 @@ async function committed(r: VcRepo, x: EdProcResult, before: CommitHead, parents
   };
   if (now.rawRef !== before.rawRef || got === null || got.join(' ') !== planned.join(' ') || parents && !await replaced())
     return { kind: 'unknown', text: `${said}, but HEAD may have moved as git commit started: it is at ${at(now)}, which was not made ${parents ? `in place of ${at(before)}` : `on ${at(before)}`} as planned; git reflog shows where it was` };
-  if (await storedMessage(r, now.oid!) !== message)
+  const stored = await storedMessage(r, now.oid!);
+  if (stored !== null && stored !== message)
     return { kind: 'done', text: `${said}; git stored another message than ${mode === 'fixup' ? 'git\'s fixup! line' : 'the one written'}: a hook changed it (git show shows it)` };
   return { kind: 'done', text: said };
 }
@@ -2802,7 +2806,7 @@ const commitKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _
   return { class: question ? 'destructive' : 'plain', question, name: 'git commit', save: mode === 'reword' ? undefined : 'committing',
     refresh: () => refreshViews(r),
     message: {
-      name: `*git-commit: ${repoName(r)}*`, text: (kept.get(key) ?? text) + '\n' + template(r, m, mode, head, before.op), comment: '#', rowless: true,
+      name: `*git-commit: ${repoName(r)}*`, text: (kept.get(key) ?? text) + '\n' + template(r, m, mode, head, before.op), comment: '#', rowless: true, fresh: true,
       keep: msg => {
         kept.delete(key);
         if (msg === null) return;
@@ -2851,7 +2855,7 @@ const fixupKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepa
       return true;
     },
     async run(child) {
-      const x = await child(['commit', '--fixup=' + oid], { timeout: COMMIT_TIMEOUT, lossy: true, kept: COMMIT_KEPT });
+      const x = await child(['commit', '--cleanup=whitespace', '--fixup=' + oid], { timeout: COMMIT_TIMEOUT, lossy: true, kept: COMMIT_KEPT });
       return committed(r, x, before, null, 'fixup', `fixup! ${subject.out.replace(/\n$/, '')}\n`);
     } };
 } };

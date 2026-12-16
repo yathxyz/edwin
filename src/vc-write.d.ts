@@ -35,7 +35,9 @@ interface VcWriteOutcome { kind: VcOutcomeKind; text: string }
    go); CHECK refuses a message the run could not give (it is kept and the buffer stays open); ROWLESS: the run needs
    no row of the view (its witness checks what it depends on), so it still runs when the view was read again while
    the message was written. */
-interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void; check?(msg: string): void; rowless?: boolean }
+/* fresh: only a fresh C-c C-c pressed in the buffer finishes it, wherever the buffer was shown meanwhile; a
+   non-fresh finish is refused, not asked (a y/n question cannot show the whole message) */
+interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void; check?(msg: string): void; rowless?: boolean; fresh?: true }
 /* What an operation's prepare read: its class, the question it asks when its class needs one, what its job is
    called, whether it contacts a remote (cancellable after spawn), what it offers to save first (the phrase of the
    save question: `jj new`; vc-write-commit! asks it fresh about the repository's changed buffers as they were at
