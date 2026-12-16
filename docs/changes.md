@@ -18,8 +18,9 @@
   the bare repository's HEAD names. `t x` no longer deletes a tag that moved meanwhile. `z p` now asks first ("Pop stash@{0} SUBJECT (applied, then dropped)?"). It applies
   the stash by its commit, then drops it by its place, which is checked just before. A stash list that changed
   while asking says so, and nothing is applied or dropped. If another program pushes a stash just as `z k` or `z
-  p` drops, so that git drops that one instead, it is put back (as stash@{0}) and the outcome says so; if putting
-  it back fails, the outcome gives its commit and the `git stash store` that puts it back. Questions name
+  p` drops, so that git drops another instead, that one is stored again as the newest stash (stash@{0}, with its
+  commit's subject as message), unless it is back in the stash list already, and the outcome says so; if storing
+  it fails, the outcome gives its commit and the `git stash store` that puts it back. Questions name
   branches, tags and stash subjects whole, with control and bidi characters and backslashes escaped; a question
   too long to show whole is refused, and for a stash the refusal says the `git stash drop` or `git stash pop` to
   run instead. `z i` with nothing staged says "No staged changes", not an error. The commands

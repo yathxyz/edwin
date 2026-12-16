@@ -1180,7 +1180,7 @@ for (const k of ['z k', 'z p'] as const) test(`${k}: a stash another program pus
   assert.deepEqual(stashes(dir), ['stash@{0} On main: intruder', 'stash@{1} On main: mine'], 'neither stash lost');
   assert.equal(rev(dir, 'stash@{0}'), intruder); assert.equal(rev(dir, 'stash@{1}'), mine);
   assert.equal(lastKind(), 'failed', lastMessage());
-  const what = `the stashes moved as the drop started (another program pushed one), and git dropped another (${intruder.slice(0, 7)} On main: intruder); it is back, as stash@{0}, and the one asked about (${mine.slice(0, 7)}) is kept: g r shows where`;
+  const what = `the stashes moved as the drop started (another program pushed one), and git dropped another (${intruder.slice(0, 7)} On main: intruder); it is stored again, as the newest stash (stash@{0}) with its commit's subject as message, and the one asked about (${mine.slice(0, 7)}) is kept: g r shows where`;
   assert.equal(lastMessage(), k === 'z k' ? `process-error: stash@{0} not dropped: ${what}`
     : `process-error: stash@{0} applied, but not dropped: ${what}; z k drops it`);
   if (k === 'z p') assert.equal(read(path.join(dir, 'a.txt')), 'mine\n', 'applied');
@@ -1410,4 +1410,83 @@ test('z i with nothing staged says so plainly; b c blocked by local changes is a
   assert.equal(lastKind(), 'failed');
   assert.equal(lastMessage(), 'process-error: No branch created: your local changes to a.txt would be overwritten; commit or stash them (z z) first');
   assert.equal(rev(dir, 'refs/heads/blocked'), '');
+});
+
+/* ---------- what a second reading found ---------- */
+test('b x: a [core "x"] section with bare = true (core.x.bare) does not make a repository bare, so its main worktree\'s branch is protected', async () => {
+  const dir = await repoOf('core-subsection'), wt = path.join(root, 'core-subsection-wt');
+  fs.appendFileSync(path.join(dir, '.git', 'config'), '[core "example"]\n\tbare = true\n');
+  assert.equal(git(dir, 'rev-parse', '--is-bare-repository').trim(), 'false');
+  git(dir, 'worktree', 'add', '-q', '-b', 'own', wt);
+  await statusOf(wt);
+  const n = proc.calls.length, m = marked();
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await answer('main'); await done(m);
+  assert.equal(lastKind(), 'refused', lastMessage());
+  assert.equal(lastMessage(), `Not deleted: main is checked out in ${dir}`);
+  assert.deepEqual(writes(n), []);
+});
+
+test('b x: a worktree whose HEAD names its own refs/worktree/ ref to a branch protects that branch, read in that worktree', async () => {
+  const dir = await repoOf('worktree-ref-chain'), wt = path.join(root, 'worktree-ref-chain-wt');
+  git(dir, 'branch', 'topic'); git(dir, 'worktree', 'add', '-q', '-b', 'own', wt);
+  git(wt, 'symbolic-ref', 'refs/worktree/alias', 'refs/heads/topic'); git(wt, 'symbolic-ref', 'HEAD', 'refs/worktree/alias');
+  await statusOf(dir);
+  const n = proc.calls.length, m = marked();
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await answer('topic'); await done(m);
+  assert.equal(lastKind(), 'refused', lastMessage());
+  assert.equal(lastMessage(), `Not deleted: topic is checked out in ${wt}`);
+  assert.deepEqual(writes(n), []);
+  assert.deepEqual(branches(dir), ['main', 'own', 'topic']);
+});
+
+test('b x: the witness reads the upstream after the worktrees, so one rewound while it reads them is stale, not a plain delete', async () => {
+  const dir = await repoOf('witness-order'), wt = path.join(root, 'witness-order-wt');
+  const base = rev(dir, 'main');
+  git(dir, 'switch', '-qc', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'x'); git(dir, 'switch', '-q', 'main');
+  const tip = rev(dir, 'fork');
+  git(dir, 'branch', 'up', tip);
+  git(dir, 'config', 'branch.fork.remote', '.'); git(dir, 'config', 'branch.fork.merge', 'refs/heads/up');
+  /* a worktree on a symbolic ref, so that reading what it has checked out runs git: there the upstream is rewound */
+  git(dir, 'worktree', 'add', '-q', '-b', 'own', wt);
+  git(dir, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/own'); git(wt, 'symbolic-ref', 'HEAD', 'refs/heads/alias');
+  await statusOf(dir);
+  let hops = 0;
+  onSpawn = argv => { if (argv.includes('symbolic-ref') && argv.includes('refs/heads/alias') && ++hops === 2) git(dir, 'update-ref', 'refs/heads/up', base); };
+  const m = marked(), n = proc.calls.length;
+  noKind();
+  try { await keys('b x'); await askedLike('Delete branch'); await answer('fork'); await done(m); } finally { onSpawn = null; }
+  assert.equal(hops, 2, 'the plan and the witness each read the chain');
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.equal(lastMessage(), "Branch fork's upstream or HEAD changed while asking; nothing deleted");
+  assert.deepEqual(writes(n), []);
+  assert.equal(rev(dir, 'fork'), tip, 'not deleted');
+});
+
+test('z k: a stash git dropped by mistake that another program has already put back is not stored twice', async () => {
+  const dir = await repoOf('drop-shifted-back');
+  write(path.join(dir, 'a.txt'), 'intruder\n'); git(dir, 'stash', 'push', '-qm', 'intruder');
+  const intruder = rev(dir, 'stash@{0}');
+  git(dir, 'stash', 'drop', '-q');
+  write(path.join(dir, 'a.txt'), 'mine\n'); git(dir, 'stash', 'push', '-qm', 'mine');
+  const mine = rev(dir, 'stash@{0}');
+  await statusOf(dir);
+  goTo(lines()[0]);
+  await keys('z k'); await asked('Drop stash (stash@{0}): '); await keys('RET'); await question('Drop stash@{0} On main: mine?');
+  let pushed = 0;
+  onSpawn = argv => { if (argv.includes('drop') && !pushed++) git(dir, 'stash', 'store', '-m', 'On main: intruder', intruder); };
+  /* the other program puts it back, then pushes one more, so that it is not at the top (storing what is already
+     stash@{0} adds no entry) */
+  const back = afterExit(argv => argv.includes('drop'), () => {
+    git(dir, 'stash', 'store', '-m', 'On main: intruder', intruder);
+    write(path.join(dir, 'a.txt'), 'later\n'); git(dir, 'stash', 'push', '-qm', 'later');
+  });
+  const m = marked();
+  noKind();
+  try { await keys('y'); await done(m); } finally { onSpawn = null; back.restore(); }
+  assert.equal(back.count(), 1);
+  assert.deepEqual(stashes(dir), ['stash@{0} On main: later', 'stash@{1} On main: intruder', 'stash@{2} On main: mine'], 'the intruder once');
+  assert.equal(lastKind(), 'failed', lastMessage());
+  assert.equal(lastMessage(), `process-error: stash@{0} not dropped: the stashes moved as the drop started (another program pushed one), and git dropped another (${intruder.slice(0, 7)} On main: intruder); it is in the stash list again already, so it was not stored again, and the one asked about (${mine.slice(0, 7)}) is kept: g r shows where`);
 });

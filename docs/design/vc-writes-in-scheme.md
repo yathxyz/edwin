@@ -879,25 +879,27 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
   rule merges against) and the commits they are at. The reference is the upstream when it is set and resolves,
   else HEAD. The count `rev-list --count TIP ^BASE` is of exactly those commits, and decides the class: a merged
   branch is deleted at once, as before; an unmerged one asks "Branch NAME is not fully merged (N commits not on
-  REF): delete it anyway?". The witness reads the same things again before each child, so an upstream rewound or
-  re-pointed, or HEAD moved, after the count is `stale` ("Branch NAME's upstream or HEAD changed while asking;
+  REF): delete it anyway?". The witness reads the same things again before each child, as its last read (after
+  the worktrees below), so an upstream rewound or re-pointed, or HEAD moved, after the count is `stale` ("Branch NAME's upstream or HEAD changed while asking;
   nothing deleted").
 - `update-ref` does not do `branch -d`'s checks, so the kind does them itself, at the plan and again in the
-  witness. The worktrees are found from git's files in the common directory: the main worktree (skipped when the
-  common config's `core.bare` is true, as git skips a bare main worktree) and each entry under `worktrees/`, one
+  witness. The worktrees are found from git's files in the common directory: the main worktree (skipped when
+  `core.bare` is true, as git skips a bare main worktree; read by `git config --file COMMON/config --includes
+  --type=bool --get core.bare`, so git's parser decides, and refused when that cannot be read) and each entry under `worktrees/`, one
   whose directory is gone included, as `git branch -D` counts it. What each has checked out is its HEAD file; in
   a reftable repository, where every HEAD file is git's stub `ref: refs/heads/.invalid`, it is `git symbolic-ref
   HEAD` run by Edwin in that worktree (this one, or another by the directory its `gitdir` names). From there each
-  symbolic ref is followed by `git symbolic-ref --no-recurse`, at most 5 deep as git does, and every ref of the
-  chain is protected. A worktree's `rebase-merge/head-name`, `rebase-apply/head-name`, `rebase-merge/update-refs`
+  symbolic ref is followed by `git symbolic-ref --no-recurse` run in that same worktree, whose own refs
+  (`refs/worktree/…`) a hop may name, at most 5 deep as git does, and every ref of the chain is protected. For a
+  worktree whose directory is gone, a hop through a ref of the common store is read here, and one through that
+  worktree's own refs is refused. A worktree's `rebase-merge/head-name`, `rebase-apply/head-name`, `rebase-merge/update-refs`
   and `BISECT_START` are read too. A branch in use is `refused` ("Not deleted: NAME is checked out in PATH", "…
   is being rebased in a worktree …", "… is being bisected …"). Anything that cannot be read is refused ("Cannot
   tell what PATH has checked out; nothing deleted"): a HEAD that is neither a ref nor a commit, a longer chain, a
   reftable worktree whose directory is gone. The worktrees come from the files, not from git, because Edwin's
   reads run git against an isolated copy of the common directory with no `worktrees/` in it, so `for-each-ref`'s
-  `%(worktreepath)` is empty there; for the same reason `core.bare` is read from the config file (the copy says
-  `bare = false`), and includes are not followed: a `core.bare` set in an included file only leaves `main`
-  protected.
+  `%(worktreepath)` is empty there; for the same reason `core.bare` is read from the config file, not the copy,
+  which says `bare = false`.
 - `t x` runs `update-ref --no-deref -d refs/tags/NAME OID`. A tag moved before the spawn is `stale` from the
   witness; one moved after it is `stale` from git's refusal.
 - Stashes are named by their commit. A stash target carries its `stash@{N}` and its oid; the plan reads the
@@ -907,10 +909,13 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
   so drop and the drop after a pop name `refs/stash@{N}`, checked against the oid just before. git's own line
   for it, `Dropped refs/stash@{N} (OID)`, is then compared with the stash's oid: another program pushing a stash
   as the drop child spawns shifts the places, and git drops another stash (the pushed one, or the one above).
-  That one is stored back at once (`stash store -m SUBJECT OID`, the witness not checking the places for that
-  child), and the outcome is `failed`: "stash@{N} not dropped: the stashes moved as the drop started (another
-  program pushed one), and git dropped another (OID SUBJECT); it is back, as stash@{0}, and the one asked about
-  (OID) is kept: g r shows where". If storing it back fails, the outcome says so with the oid and the `git stash store` that recovers
+  Unless the stash list (`log --walk-reflogs refs/stash`) has that commit again already, put back by another
+  program, it is stored again at once (`stash store -m SUBJECT OID`, the witness not checking the places for
+  that child): as the newest stash, with its commit's subject as message, not at its old place. The outcome is
+  `failed`: "stash@{N} not dropped: the stashes moved as the drop started (another program pushed one), and git
+  dropped another (OID SUBJECT); it is stored again, as the newest stash (stash@{0}) with its commit's subject as
+  message, and the one asked about (OID) is kept: g r shows where", or "…; it is in the stash list again
+  already, so it was not stored again, …". If storing it again fails, the outcome says so with the oid and the `git stash store` that recovers
   it; a line git did not print as expected is `unknown`.
 - Pop is `destructive` and asks "Pop stash@{N} SUBJECT (applied, then dropped)?", which departs from the table
   above (`plain`): it drops the stash, and the rules make every destructive kind ask. It runs as two children,
@@ -938,8 +943,14 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
 - What remains, accepted:
   - Stash drop by position: git takes no oid, so a stash pushed by another client between the witness's check of
     `refs/stash@{N}` and git's read shifts it, and git drops the wrong one. That is detected from git's line and
-    the dropped stash stored back, at stash@{0} rather than its old place, its reflog date now; nothing is lost
-    unless storing it back fails, which is said with its oid.
+    the dropped stash stored again, as the newest rather than at its old place, its reflog date now; nothing is
+    lost unless storing it fails, which is said with its oid. git itself resolves `stash@{N}` before it deletes
+    the entry, so a push inside git's own drop can still remove a different entry while git prints the approved
+    oid; and two entries of the same commit cannot be told apart, so the check cannot say which of them went.
+  - A moved worktree that was not repaired (its `gitdir` names a directory that no longer has it) is a worktree
+    whose directory is gone: in a reftable repository its HEAD cannot be read, so every branch delete is refused
+    until `git worktree repair` or `git worktree prune`.
+  - A refresh of the views that fails after a write is reported after the write's outcome, as its own error.
   - A branch created from a ref (`b c` on a remote branch) passes the ref's name, so that git sets the upstream.
     A ref moved between the witness and git's read gives the new start.
   - Checkout runs `git switch`, which reads HEAD and the index itself. The witness checks HEAD and the ref just
@@ -949,8 +960,8 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
     new commit. git has no conditional switch to close that.
   - Branch delete's in-use check is a read, not a lock: a worktree that checks the branch out between the
     witness and `update-ref` is not seen (as for `git branch -d`, whose check is not under the ref lock either).
-    The settings removal is guarded by a read just before its child; a branch created again between that read
-    and git's write still loses its settings.
+    The settings removal is guarded by a read just before its child; a branch created again and given settings
+    between that read and git's write loses its new settings.
   - The fetch and push exclusion (`Vc.busy`) is keyed by the worktree's root, not by the repository's common
     directory, so a linked worktree can delete a tag or pop a stash while the main worktree fetches, as before
     row 8. Keying by the common directory was not done here: the key is read and set in the write interface, the

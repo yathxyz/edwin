@@ -709,7 +709,9 @@ in
   # an upstream rewound or re-pointed during b x's count stale; a branch replaced while its picker is open stale; b b
   # of a tag moved as it is read stale; settings of a branch created again left, a cut removal unknown; C-g during
   # the refresh after a write, done or failed, said once; a literal backslash escaped, a stash question too long
-  # refused with the git command to run; z i with nothing staged.
+  # refused with the git command to run; z i with nothing staged. A [core "x"] bare = true not taken as bare; a
+  # worktree's refs/worktree/ ref to a branch read in that worktree; an upstream rewound while the witness reads
+  # the worktrees stale; a stash git dropped by mistake and already put back not stored twice.
   # Fetch, pull and push (test/vc-remote.test.mts), against local bare remotes and a loopback HTTP server: p u
   # setting the upstream, its progress in *vc-process*; F u fast-forward, merged and with a conflict, git's
   # divergence refusal; f u and f a; a rejected push, p f asking (n pushes nothing), a stale lease refused, the

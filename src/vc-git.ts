@@ -2919,7 +2919,7 @@ async function symbolicHead(r: VcRepo, name = 'HEAD'): Promise<string | null> {
   const x = await Vc.run(r, ['symbolic-ref', '--quiet', '--no-recurse', name], READ);
   if (x.code === 1 && !badRead(x)) return null;
   if (x.code !== 0 || badRead(x)) failed(x, 'git symbolic-ref');
-  return x.out.trim();
+  return x.out.replace(/\n$/, '');
 }
 async function currentBranch(r: VcRepo): Promise<string | null> {
   const ref = await symbolicHead(r);
@@ -3147,18 +3147,14 @@ async function refPlan(r: VcRepo, name: string, refs: string[], changed: string,
   return { class: question ? 'destructive' : 'plain', question, name, refresh: () => refreshViews(r),
     witness: async () => ((await refState(r, refs)).key === key) || isStale(changed), run };
 }
-/* Whether git takes the main worktree of a repository whose common directory's config is TEXT as bare, so that it
-   has nothing checked out: core.bare, as git reads it from that file. Includes are not followed: core.bare set in
-   one only leaves the main worktree's branch protected. */
-function bareMain(text: string | null): boolean {
-  let core = false, bare = false;
-  for (const l of (text ?? '').split('\n')) {
-    const section = /^\s*\[\s*([A-Za-z0-9.-]+)/.exec(l);
-    if (section) core = section[1].toLowerCase() === 'core';
-    const m = core && /^(?:\s*\[[^\]]*\])?\s*bare\s*(?:=\s*"?([^";#]*?)"?\s*)?(?:[;#].*)?$/i.exec(l);
-    if (m) bare = m[1] === undefined || /^(true|yes|on|1)$/i.test(m[1]);
-  }
-  return bare;
+/* Whether git takes the main worktree of the repository whose common directory is COMMON as bare, so that it has
+   nothing checked out: core.bare as git reads that directory's config (includes followed). Unreadable is refused. */
+async function bareMain(r: VcRepo, common: string): Promise<boolean> {
+  const x = await Vc.run(r, ['config', '--file', common + '/config', '--includes', '--type=bool', '--get', 'core.bare'], READ);
+  if (x.code === 1 && !badRead(x)) return false;
+  if (x.code !== 0 || badRead(x) || !/^(true|false)\n?$/.test(x.out))
+    signal('user-error', `Cannot tell whether the repository is bare: ${reason(x)}; nothing deleted`);
+  return x.out.startsWith('true');
 }
 /* git's own bound on a chain of symbolic refs */
 const SYMREF_DEPTH = 5;
@@ -3168,7 +3164,8 @@ const SYMREF_DEPTH = 5;
    git; the main worktree of a bare repository has nothing checked out. The worktrees are found from git's files in
    the repository's common directory (reads run git against an isolated copy of it, which has no worktrees): each
    HEAD file, and, in a reftable repository, where every HEAD file is git's stub, what git in that worktree says.
-   The chain is followed by git. Anything that cannot be read is refused. */
+   The chain is followed by git in that worktree, whose own refs (refs/worktree/) it may name. Anything that cannot
+   be read is refused. */
 async function branchInUse(r: VcRepo, ref: string): Promise<string | null> {
   const scope = Vc.worktreeScopeOf?.(r), common = scope?.commonDir, files = Ed.host.files;
   if (!common || !files?.tree) return signal('user-error', 'Cannot inspect Git metadata without the repository\'s checked directories') as never;
@@ -3178,7 +3175,7 @@ async function branchInUse(r: VcRepo, ref: string): Promise<string | null> {
   /* the main worktree's administrative directory is the common one; a linked worktree's is under worktrees/; ROOT
      is the worktree's directory, null when git's files do not say it */
   const dirs: { dir: string; root: () => Promise<string | null> }[] = [];
-  if (!bareMain(await read(common + '/config', 1 << 20))) dirs.push({ dir: common, root: async () => /\/\.git$/.test(common) ? common.slice(0, -5) : null });
+  if (!await bareMain(r, common)) dirs.push({ dir: common, root: async () => /\/\.git$/.test(common) ? common.slice(0, -5) : null });
   if (tree.entry(common + '/worktrees')?.kind === 'dir') {
     const ids = tree.names(common + '/worktrees', 1025);
     if (ids.length > 1024) signal('user-error', 'Too many worktrees to check the branch against');
@@ -3192,22 +3189,25 @@ async function branchInUse(r: VcRepo, ref: string): Promise<string | null> {
     const unknown = async (): Promise<never> => signal('user-error', `Cannot tell what ${await where()} has checked out; nothing deleted`) as never;
     const [head, merge, apply, updates, bisect] = await Promise.all([lines(dir + '/HEAD'), lines(dir + '/rebase-merge/head-name'),
       lines(dir + '/rebase-apply/head-name'), lines(dir + '/rebase-merge/update-refs'), lines(dir + '/BISECT_START')]);
+    /* git in that worktree (this one, or another by its directory), null when its directory is gone */
+    const path = dir === scope.gitDir ? null : await root();
+    const there: VcRepo | null = dir === scope.gitDir ? r : path && tree.entry(path + '/.git') ? { vcs: 'git', root: path } : null;
+    const symbolic = async (name: string) => {
+      if (there === r) return symbolicHead(r, name);
+      /* a worktree whose directory is gone: a ref of the common store is read here; its own refs cannot be */
+      if (!there) return /^refs\/(worktree|bisect|rewritten)\//.test(name) || name === 'HEAD' ? unknown() : symbolicHead(r, name);
+      try { return await symbolicHead(there, name); } catch { return unknown(); }
+    };
     let at: string | null;
-    if (head[0] === 'ref: refs/heads/.invalid') {
-      /* reftable: HEAD is in the ref storage, read by git in that worktree (this one, or another by its directory) */
-      if (dir === scope.gitDir) at = await symbolicHead(r);
-      else {
-        const path = await root();
-        if (!path || !tree.entry(path + '/.git')) return unknown();
-        try { at = await symbolicHead({ vcs: 'git', root: path }); } catch { return unknown(); }
-      }
-    } else if (/^ref: refs\/\S+$/.test(head[0])) at = head[0].slice(5);
+    /* reftable: HEAD is in the ref storage, read by git in that worktree */
+    if (head[0] === 'ref: refs/heads/.invalid') at = await symbolic('HEAD');
+    else if (/^ref: refs\/\S+$/.test(head[0])) at = head[0].slice(5);
     else if (/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(head[0])) at = null;
     else return unknown();
     for (let n = 0; at; n++) {
       if (at === ref) return `checked out in ${await where()}`;
       if (n === SYMREF_DEPTH || !at.startsWith('refs/')) return unknown();
-      at = await symbolicHead(r, at);
+      at = await symbolic(at);
     }
     if (merge[0] === ref || apply[0] === ref || updates.includes(ref)) return 'being rebased in a worktree (git worktree list shows them)';
     if (bisect[0] === ref || bisect[0] === ref.slice(11)) return 'being bisected in a worktree (git worktree list shows them)';
@@ -3307,11 +3307,12 @@ const branchDeleteKind: VcWriteOp = { backend: 'git', operands: ['ref'], async p
     question: n ? `Branch ${whole(name)} is not fully merged (${n} commit${n === 1 ? '' : 's'} not on ${whole(shortRef(s.reference))}): delete it anyway?` : undefined,
     async witness() {
       if (deleted) return true;
+      /* the worktrees first: what the count was of is the last read before the child */
+      const use = await branchInUse(r, ref);
+      if (use) isStale(`Branch ${shown(name)} is ${use} now; nothing deleted`);
       const now = await look();
       if (now.tip !== tip) isStale(changed);
       if (now.key !== s.key) isStale(`Branch ${shown(name)}'s upstream or HEAD changed while asking; nothing deleted`);
-      const use = await branchInUse(r, ref);
-      if (use) isStale(`Branch ${shown(name)} is ${use} now; nothing deleted`);
       return true;
     },
     async run(child) {
@@ -3394,9 +3395,11 @@ function stashQuestion(s: GitStash, question: string, verb: 'drop' | 'pop', done
   return question;
 }
 /* Stash S dropped by its place, then checked by git's own line (`Dropped refs/stash@{N} (OID)`) to be S's commit: a
-   stash pushed by another program as the drop starts shifts the places, and git drops that one. That one is then
-   stored back (at stash@{0}, under its subject), RESTORING told first so that the witness, which would find the
-   places changed, lets it run. Gives git's result when it dropped S or failed, else what happened. */
+   stash pushed by another program as the drop starts shifts the places, and git drops another. That one is then
+   stored again, as the newest stash with its commit's subject as message (git stash store has no place to put it
+   back at), unless the stash list has it again already; RESTORING told first so that the witness, which would
+   find the places changed, lets the store run. Gives git's result when it dropped S or failed, else what
+   happened. */
 async function dropStash(r: VcRepo, s: GitStash, child: VcWriteChild, restoring: () => void): Promise<EdProcResult | VcWriteOutcome> {
   const x = await child(['stash', 'drop', 'refs/' + s.name], WRITE);
   if (ended(x) || x.code !== 0) return x;
@@ -3409,12 +3412,19 @@ async function dropStash(r: VcRepo, s: GitStash, child: VcWriteChild, restoring:
   /* with one stash pushed, git dropped the pushed one (at place 0) or the one above S, never S */
   const dropped = `the stashes moved as the drop started (another program pushed one), and git dropped another (${gone.slice(0, 7)} ${shown(subject)})`;
   const by = `git stash store -m '${subject.replace(/'/g, `'\\''`)}' ${gone} puts it back`;
+  const kept = `the one asked about (${s.oid.slice(0, 7)}) is kept: g r shows where`;
+  /* another program may have put it back already: no second entry of it */
+  const listed = await Vc.run(r, ['log', '--walk-reflogs', '--format=%H', 'refs/stash', '--'], { ...READ, lossy: true });
+  if (listed.code !== 0 || badRead(listed)) {
+    if (await resolve(r, 'refs/stash', false) !== null)
+      return { kind: 'failed', text: `${dropped}; it was not put back, the stash list being unreadable: ${reason(listed)}; ${shown(by)}` };
+  } else if (listed.out.split('\n').includes(gone)) return { kind: 'failed', text: `${dropped}; it is in the stash list again already, so it was not stored again, and ${kept}` };
   let z: EdProcResult;
   try { z = await child(['stash', 'store', '-m', subject || 'Stash dropped by mistake', gone], WRITE); }
   catch (e) { return { kind: 'failed', text: `${dropped}; it was not put back: ${shown(Ed.errorText(e))}; ${shown(by)}` }; }
   if (ended(z)) return { kind: 'unknown', text: `${dropped}; whether it was put back is not known: ${cut(z)}; git stash list shows the stashes, ${shown(by)}` };
   if (z.code !== 0) return { kind: 'failed', text: `${dropped}; it was not put back: ${reason(z)}; ${shown(by)}` };
-  return { kind: 'failed', text: `${dropped}; it is back, as stash@{0}, and the one asked about (${s.oid.slice(0, 7)}) is kept: g r shows where` };
+  return { kind: 'failed', text: `${dropped}; it is stored again, as the newest stash (stash@{0}) with its commit's subject as message, and ${kept}` };
 }
 /* z a and z p: a stash applied by its commit, with its staged changes staged again; when those do not apply to the
    index (git says so and changes nothing), applied again without, its changes then unstaged. A conflict stops it,
