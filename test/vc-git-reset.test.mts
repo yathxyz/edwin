@@ -264,7 +264,7 @@ test('O h names the untracked files a hard reset overwrites where a file and a d
   const file = rev(dir, 'HEAD');
   git(dir, 'rm', '-q', '--cached', 'x'); git(dir, 'commit', '-qm', 'none');
   fs.rmSync(path.join(dir, 'x')); write(path.join(dir, 'x', 'p'), 'precious\n');
-  await ask(file, 'file', ', overwriting the untracked directory x/');
+  await ask(file, 'file', ', overwriting the untracked file x/p');
   /* an empty directory there holds nothing to lose: not named */
   fs.rmSync(path.join(dir, 'x', 'p'));
   await ask(file, 'file', '');
@@ -637,9 +637,9 @@ test('x: a part git stops partway in says which files it discarded and which it 
     goTo('Untracked files (2)');
     const m = marked();
     noKind();
-    await keys('x'); await question('Delete untracked 2 files: d1/, d2/?'); await keys('y'); await done(m);
+    await keys('x'); await question('Delete untracked 3 files: d1/f, d2/h, d2/ro/g?'); await keys('y'); await done(m);
     assert.equal(lastKind(), 'failed');
-    assert.equal(lastMessage(), 'process-error: Deleted d1/, but not d2/: failed to remove d2/ro/g: Permission denied (see *vc-process*)');
+    assert.equal(lastMessage(), 'process-error: Deleted d1/f, d2/h, but not d2/ro/g: failed to remove d2/ro/g: Permission denied (see *vc-process*)');
     assert.equal(fs.existsSync(path.join(dir, 'd1')), false);
     assert.equal(read(path.join(dir, 'd2', 'ro', 'g')), 'kept\n');
   } finally { fs.chmodSync(path.join(dir, 'd2', 'ro'), 0o755); }
@@ -828,4 +828,349 @@ for (const how of ['C-g', 'killing the view'] as const) test(`${how} while O h r
       assert.equal(read(path.join(dir, 'a.txt')), 'base\n');
     }
   }
+});
+
+/* ---------- what the readers found ---------- */
+/* Wait for the command's question or its end; a question is answered KEY (y by default), as a user would, so a
+   plan that asks where it must refuse shows the loss. The question asked, or null. */
+const yesIfAsked = async (m: number, key = 'y') => {
+  await until(() => !!E.prompt || (Ed.getBuffer('*Messages*').text.length > m && !proc.running().length), 'a question or the command\'s message');
+  const q = E.prompt ? E.prompt.replace(/ \(y or n\) $/, '') : null;
+  if (q !== null) await keys(key);
+  await done(m);
+  return q;
+};
+/* O K to TO, typed; whatever is asked answered y. The question asked, or null. */
+const resetY = async (k: 's' | 'm' | 'h', head: string, to: string) => {
+  const m = marked();
+  noKind();
+  await keys('O ' + k);
+  await askedLike(`${{ s: 'Soft', m: 'Mixed', h: 'Hard' }[k]} reset ${head} to (`);
+  await answer(to);
+  return yesIfAsked(m);
+};
+/* x at the line LINE, whatever is asked answered y. The question asked, or null. */
+const discardY = async (line: string) => {
+  goTo(line);
+  const m = marked();
+  noKind();
+  await keys('x');
+  return yesIfAsked(m);
+};
+const rowOf = (re: RegExp) => lines().find(l => re.test(l.replace(/…$/, ''))) ?? assert.fail(`a line matching ${re} in\n${E.current.text}`);
+
+test('O h refuses, never asks, while a file is marked assume-unchanged: its edit is hidden from status; skip-worktree is asked', async () => {
+  const dir = repoOf('assume-unchanged');
+  write(path.join(dir, 'au.txt'), 'committed\n'); write(path.join(dir, 'sw.txt'), 'committed\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'two');
+  const head = rev(dir, 'HEAD');
+  git(dir, 'update-index', '--assume-unchanged', 'au.txt');
+  write(path.join(dir, 'au.txt'), 'edited\n');
+  assert.deepEqual(porcelain(dir), [], 'status hides the edit');
+  await statusOf(dir);
+  const n = proc.calls.length;
+  const q = await resetY('h', 'main', 'HEAD');
+  assert.equal(read(path.join(dir, 'au.txt')), 'edited\n', 'the hidden edit kept');
+  assert.equal(q, null, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), `Not reset: au.txt is marked assume-unchanged, so git status does not show changes to it; git reset --hard ${head} in a terminal resets`);
+  assert.ok(!writes(n).includes('reset'));
+  /* skip-worktree alone: git leaves such a file, so the reset is asked as usual */
+  git(dir, 'update-index', '--no-assume-unchanged', 'au.txt'); git(dir, 'checkout', '-q', '--', 'au.txt');
+  git(dir, 'update-index', '--skip-worktree', 'sw.txt');
+  await statusOf(dir);
+  await reset('h', 'main', 'HEAD', `Hard reset main to ${short(dir, head)} two?`, 'n');
+  assert.equal(lastMessage(), 'Nothing reset');
+});
+
+test('O s refused over a conflicted index (a stash pop\'s conflict, a rebase and git am -3 stopped at one); a merge behind a stopped rebase refused in every mode', async () => {
+  const conflicted = async (name: string, make: (dir: string) => void) => {
+    const dir = repoOf(name);
+    write(path.join(dir, 'a.txt'), 'second\n'); git(dir, 'commit', '-qam', 'second');
+    make(dir);
+    assert.ok(git(dir, 'ls-files', '-u').length, `${name}: a conflicted index`);
+    const head = rev(dir, 'HEAD'), shown = headName(dir) || 'HEAD';
+    await statusOf(dir);
+    const n = proc.calls.length;
+    const q = await resetY('s', shown, 'HEAD~1');
+    assert.equal(rev(dir, 'HEAD'), head, `${name}: HEAD not moved`);
+    assert.equal(q, null, name);
+    assert.equal(lastKind(), 'refused', name);
+    assert.equal(lastMessage(), 'Not reset: a soft reset keeps the index, and a.txt is in conflict there; resolve and stage it (s), or reset with O m or O h', name);
+    assert.deepEqual(writes(n), [], name);
+  };
+  await conflicted('soft-stash', dir => {
+    write(path.join(dir, 'a.txt'), 'stashed\n'); git(dir, 'stash', '-q');
+    write(path.join(dir, 'a.txt'), 'third\n'); git(dir, 'commit', '-qam', 'third');
+    git(dir, 'stash', 'pop');
+  });
+  await conflicted('soft-rebase', dir => {
+    git(dir, 'switch', '-qc', 'side', 'HEAD~1'); write(path.join(dir, 'a.txt'), 'side\n'); git(dir, 'commit', '-qam', 'side');
+    git(dir, 'rebase', '-q', 'main');
+  });
+  await conflicted('soft-am', dir => {
+    git(dir, 'switch', '-qc', 'side', 'HEAD~1'); write(path.join(dir, 'a.txt'), 'side\n'); git(dir, 'commit', '-qam', 'side');
+    const patch = execFileSync('git', ['format-patch', '-1', '--stdout', 'side'], { cwd: dir, encoding: 'utf8' });
+    git(dir, 'switch', '-q', 'main');
+    try { execFileSync('git', ['am', '-q', '-3'], { cwd: dir, input: patch, stdio: ['pipe', 'ignore', 'ignore'] }); } catch { /* stopped */ }
+  });
+  /* a merge started while a rebase is stopped at an edit: the status says rebase, MERGE_HEAD is there */
+  const dir = repoOf('merge-in-rebase');
+  git(dir, 'switch', '-qc', 'other'); write(path.join(dir, 'b.txt'), 'b\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'other');
+  git(dir, 'switch', '-q', 'main'); write(path.join(dir, 'c.txt'), 'c\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'one');
+  git(dir, 'commit', '--allow-empty', '-qm', 'two');
+  execFileSync('git', ['rebase', '-q', '-i', 'HEAD~2'], { cwd: dir, env: { ...process.env, GIT_SEQUENCE_EDITOR: 'sed -i 1s/^pick/edit/' }, stdio: 'ignore' });
+  git(dir, 'merge', '-q', '--no-ff', '--no-commit', 'other');
+  assert.ok(rev(dir, 'MERGE_HEAD'));
+  const head = rev(dir, 'HEAD');
+  for (const k of ['s', 'h'] as const) {
+    await statusOf(dir);
+    const n = proc.calls.length;
+    const q = await resetY(k, 'HEAD', 'HEAD~1');
+    assert.equal(rev(dir, 'HEAD'), head, `${k}: HEAD not moved`);
+    assert.ok(rev(dir, 'MERGE_HEAD'), `${k}: the merge kept`);
+    assert.equal(q, null, k);
+    assert.equal(lastKind(), 'refused', k);
+    assert.equal(lastMessage(), 'Not reset: a merge is in progress; m a aborts it', k);
+    assert.deepEqual(writes(n), [], k);
+  }
+});
+
+test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named by its bytes read otherwise is never moved; a name that is not UTF-8 refused', { skip: process.platform === 'win32' }, async () => {
+  const dir = repoOf('cafe');
+  write(path.join(dir, 'a.txt'), 'second\n'); git(dir, 'commit', '-qam', 'second');
+  const second = rev(dir, 'HEAD'), base = rev(dir, 'HEAD~1');
+  /* café, and a branch whose name is café's UTF-8 bytes read as Latin-1 (cafÃ©), at the same commit */
+  const decoy = Buffer.from('café', 'utf8').toString('latin1');
+  git(dir, 'branch', 'café'); git(dir, 'branch', decoy); git(dir, 'switch', '-q', 'café');
+  await statusOf(dir);
+  await reset('m', 'café', 'HEAD~1', `Mixed reset café to ${short(dir, base)} base, with nothing staged (leaving the work tree as is)?`, 'n');
+  await reset('s', 'café', 'HEAD~1');
+  assert.equal(lastKind(), 'done');
+  assert.equal(lastMessage(), `café reset to ${short(dir, base)} base (soft)`);
+  assert.equal(rev(dir, 'refs/heads/café'), base, 'café moved');
+  assert.equal(rev(dir, `refs/heads/${decoy}`), second, 'the other branch not');
+  /* a branch whose name is not UTF-8: refused (by the read before the prompt), nothing moved */
+  git(dir, 'switch', '-q', 'main');
+  const bytesRef = Buffer.concat([Buffer.from(path.join(dir, '.git', 'refs', 'heads') + path.sep), Buffer.of(0x62, 0xff)]);
+  fs.writeFileSync(bytesRef, second + '\n');
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), Buffer.concat([Buffer.from('ref: refs/heads/'), Buffer.of(0x62, 0xff), Buffer.from('\n')]));
+  await statusOf(dir);
+  const m = marked(), n = proc.calls.length;
+  await keys('O s');
+  if (E.mini) await answer('HEAD~1');
+  await yesIfAsked(m);
+  assert.match(lastMessage(), /not UTF-8/);
+  assert.deepEqual(writes(n), []);
+  assert.equal(fs.readFileSync(bytesRef, 'utf8'), second + '\n');
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+});
+
+/* A file of N numbered lines, with the lines of CHANGED replaced */
+const numbered = (changed: Record<number, string> = {}) => Array.from({ length: 30 }, (_, k) => changed[k + 1] ?? `l${k + 1}`).join('\n') + '\n';
+/* the hunk headers of git's diff (HEAD: ARGS) of FILE, without the function context git adds */
+const hunkHeaders = (dir: string, ...args: string[]) => git(dir, 'diff', ...args).split('\n').filter(l => l.startsWith('@@')).map(l => /^@@ -\S+ \+\S+ @@/.exec(l)![0]);
+
+test('x on a hunk or selected lines: the question says which part, which hunk by its header and which lines, from the host\'s own record of the target', async () => {
+  const dir = repoOf('which-hunk');
+  write(path.join(dir, 'f.txt'), numbered()); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'numbered');
+  write(path.join(dir, 'f.txt'), numbered({ 2: 'S2' })); git(dir, 'add', 'f.txt');
+  write(path.join(dir, 'f.txt'), numbered({ 2: 'S2', 20: 'U20', 21: 'U21' }));
+  const [staged] = hunkHeaders(dir, '--cached'), [unstaged] = hunkHeaders(dir);
+  await statusOf(dir);
+  /* the unstaged hunk at point: named as such */
+  goTo(lines().find(l => l.startsWith('modified   f.txt'))!); await keys('TAB');
+  goTo('+U20');
+  let m = marked();
+  await keys('x'); await question(`Discard hunk ${unstaged} of the unstaged changes to f.txt?`); await keys('n'); await done(m);
+  /* two lines selected: their count and their lines in the hunk */
+  goTo('+U20'); await keys('V j');
+  m = marked();
+  await keys('x');
+  const at = git(dir, 'diff').split('\n'), first = at.indexOf('+U20') - at.findIndex(l => l.startsWith('@@'));
+  await question(`Discard 2 selected lines (lines ${first}–${first + 1} of hunk ${unstaged}) of the unstaged changes to f.txt?`); await keys('n'); await done(m);
+  /* Scheme holding the staged hunk's target, the unstaged one at point: the question names the staged hunk it holds */
+  const stagedRow = lines().findLastIndex(l => l.startsWith('modified   f.txt'));
+  goTo(lines()[stagedRow]); await keys('TAB'); goTo(lines().slice(stagedRow).find(l => l === '+S2')!);
+  ed.eval(`(define git-test--held (vc-write-target (current-buffer) 'file))`);
+  ed.eval(`(define git-test--real-discard git-status-discard)
+    (define-command (git-status-discard) "A hostile git-status-discard."
+      (let ((view (current-buffer))) (git--said view 'discard (vc-write-run view 'git-discard (list git-test--held) '()))))
+    (set-command-cooperative! 'git-status-discard)`);
+  try {
+    goTo('+U20');
+    m = marked();
+    await keys('x');
+    await question(`Discard hunk ${staged} of the staged changes to f.txt?`);
+    await keys('n'); await done(m);
+  } finally { ed.eval('(set! git-status-discard git-test--real-discard)'); }
+  assert.equal(lastMessage(), 'Nothing discarded');
+  assert.equal(git(dir, 'show', ':f.txt'), numbered({ 2: 'S2' }));
+  assert.equal(read(path.join(dir, 'f.txt')), numbered({ 2: 'S2', 20: 'U20', 21: 'U21' }));
+});
+
+test('x on a deleted file whose place a directory holding an ignored file has taken: refused, the directory kept', async () => {
+  const dir = repoOf('dir-in-place');
+  write(path.join(dir, 'p'), 'p\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'p');
+  fs.rmSync(path.join(dir, 'p')); write(path.join(dir, 'p', 'private.key'), 'secret\n');
+  fs.appendFileSync(path.join(dir, '.git', 'info', 'exclude'), 'private.key\n');
+  await statusOf(dir);
+  const n = proc.calls.length;
+  const q = await discardY(rowOf(/^deleted +p$/));
+  assert.equal(read(path.join(dir, 'p', 'private.key')), 'secret\n', 'the ignored file kept');
+  assert.equal(q, null, 'nothing asked');
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), 'Not discarded: p is a directory in the work tree, which git would delete with all it holds, ignored files too; move it away, then x restores p');
+  assert.deepEqual(writes(n), []);
+});
+
+test('the questions name each file a directory holds: O h over an untracked directory, x on one; x says a directory it left, holding ignored files', async () => {
+  const dir = repoOf('leaves');
+  write(path.join(dir, 'drafts'), 'tracked\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'drafts file');
+  const file = rev(dir, 'HEAD');
+  git(dir, 'rm', '-q', '--cached', 'drafts'); git(dir, 'commit', '-qm', 'none');
+  fs.rmSync(path.join(dir, 'drafts')); write(path.join(dir, 'drafts', 'a'), 'precious\n'); write(path.join(dir, 'drafts', 'b'), 'precious\n');
+  await statusOf(dir);
+  await reset('h', 'main', file, `Hard reset main to ${short(dir, file)} drafts file, overwriting 2 untracked files drafts/a, drafts/b?`, 'n');
+  assert.equal(lastMessage(), 'Nothing reset');
+  goTo('drafts/');
+  let m = marked();
+  await keys('x'); await question('Delete untracked 2 files: drafts/a, drafts/b?'); await keys('n'); await done(m);
+  /* u/ holds an ignored file, which git clean leaves, and the directory with it */
+  write(path.join(dir, 'u', 'gone'), 'x\n'); write(path.join(dir, 'u', 'kept.log'), 'ignored\n');
+  fs.appendFileSync(path.join(dir, '.git', 'info', 'exclude'), '*.log\n');
+  await statusOf(dir);
+  goTo('u/');
+  m = marked();
+  noKind();
+  await keys('x'); await question('Delete untracked u/gone?'); await keys('y'); await done(m);
+  assert.equal(lastKind(), 'done');
+  assert.equal(lastMessage(), 'Deleted untracked u/gone; u/ is left, holding files git ignores');
+  assert.equal(read(path.join(dir, 'u', 'kept.log')), 'ignored\n');
+  assert.equal(fs.existsSync(path.join(dir, 'u', 'gone')), false);
+});
+
+test('O m says plainly when a staged version exists nowhere else, and names an intent-to-add entry it drops', async () => {
+  const dir = repoOf('mixed-lost');
+  write(path.join(dir, 'b.txt'), 'b\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'b');
+  const head = short(dir, 'HEAD');
+  write(path.join(dir, 'a.txt'), 'staged\n'); git(dir, 'add', 'a.txt'); write(path.join(dir, 'a.txt'), 'then modified\n');
+  write(path.join(dir, 'b.txt'), 'staged\n'); git(dir, 'add', 'b.txt'); fs.rmSync(path.join(dir, 'b.txt'));
+  write(path.join(dir, 'n.txt'), 'new\n'); git(dir, 'add', 'n.txt');
+  await statusOf(dir);
+  await reset('m', 'main', 'HEAD', `Mixed reset main to ${head} b, discarding the staged changes to a.txt, b.txt, n.txt from the index, the staged version of a.txt, b.txt lost, as the work tree does not have it (leaving the work tree as is)?`, 'n');
+  git(dir, 'reset', '-q'); git(dir, 'checkout', '-q', '--', 'a.txt', 'b.txt');
+  /* an intent-to-add entry, and nothing staged */
+  write(path.join(dir, 'c.txt'), 'c\n'); git(dir, 'add', '-N', 'c.txt');
+  await statusOf(dir);
+  await reset('m', 'main', 'HEAD', `Mixed reset main to ${head} b, dropping the intent-to-add entry of c.txt (leaving the work tree as is)?`);
+  assert.deepEqual(porcelain(dir), ['?? c.txt', '?? n.txt']);
+});
+
+test('O h names its files sorted, and not a submodule whose checkout git leaves as it is', async () => {
+  const dir = repoOf('sorted'), sub = mkdir('sorted', 'sub');
+  write(path.join(dir, 'b.txt'), 'b\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'b');
+  git(sub, 'init', '-q', '-b', 'main'); git(sub, 'commit', '--allow-empty', '-qm', 'first');
+  git(dir, 'update-index', '--add', '--cacheinfo', `160000,${rev(sub, 'HEAD')},sub`); git(dir, 'commit', '-qm', 'record sub');
+  git(sub, 'commit', '--allow-empty', '-qm', 'second');
+  const moved = rev(sub, 'HEAD');
+  write(path.join(dir, 'b.txt'), 'staged\n'); git(dir, 'add', 'b.txt'); write(path.join(dir, 'a.txt'), 'unstaged\n');
+  await statusOf(dir);
+  await reset('h', 'main', 'HEAD', `Hard reset main to ${short(dir, 'HEAD')} record sub, discarding the uncommitted changes to a.txt, b.txt?`);
+  assert.equal(lastKind(), 'done');
+  assert.equal(rev(sub, 'HEAD'), moved, 'the submodule\'s checkout left');
+  assert.deepEqual(porcelain(dir), [' M sub']);
+});
+
+test('x refuses an intent-to-add file and the rename it shows as: the index has nothing of it to put back', async () => {
+  const dir = repoOf('intent');
+  const text = Array.from({ length: 10 }, (_, k) => `line ${k}`).join('\n') + '\n';
+  write(path.join(dir, 'old'), text); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'old');
+  fs.renameSync(path.join(dir, 'old'), path.join(dir, 'new')); git(dir, 'add', '-N', 'new');
+  write(path.join(dir, 'new'), text.replace('line 9', 'changed'));
+  write(path.join(dir, 'c.txt'), 'precious\n'); git(dir, 'add', '-N', 'c.txt');
+  await statusOf(dir);
+  for (const [re, name] of [[/^new file +c\.txt$/, 'c.txt'], [/^renamed +old -> new$/, 'new']] as const) {
+    const n = proc.calls.length, before = read(path.join(dir, name));
+    const q = await discardY(rowOf(re));
+    assert.equal(read(path.join(dir, name)), before, `${name} kept`);
+    assert.equal(q, null, `${name}: nothing asked`);
+    assert.equal(lastKind(), 'refused', name);
+    assert.equal(lastMessage(), `Not discarded: ${name} is intent-to-add (git add -N), and the index holds none of its content; git rm --cached -- ${name} in a terminal makes it untracked, and x then deletes it`, name);
+    assert.deepEqual(writes(n), [], name);
+    await statusOf(dir);
+  }
+  assert.equal(fs.existsSync(path.join(dir, 'old')), false);
+});
+
+test('O h: the commit reset to pruned while the question is open is stale, not a process error', async () => {
+  const dir = repoOf('pruned');
+  const dangling = execFileSync('git', ['commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'dangling'], { cwd: dir, encoding: 'utf8' }).trim();
+  write(path.join(dir, 'a.txt'), 'dirty\n');
+  await statusOf(dir);
+  const m = marked(), n = proc.calls.length;
+  noKind();
+  await keys('O h'); await askedLike('Hard reset main to ('); await answer(dangling);
+  await question(`Hard reset main to ${dangling.slice(0, 7)} dangling, discarding the uncommitted changes to a.txt?`);
+  git(dir, 'prune', '--expire=now');
+  assert.equal(rev(dir, dangling + '^{commit}'), '', 'pruned');
+  await keys('y'); await done(m);
+  assert.equal(lastKind(), 'stale');
+  assert.equal(lastMessage(), 'The commit to reset to is gone; nothing reset');
+  assert.ok(!writes(n).includes('reset'));
+  assert.equal(read(path.join(dir, 'a.txt')), 'dirty\n');
+});
+
+test('a reset or a discard git fails after it may have written says so: a hard reset that cannot take the branch\'s lock, a directory git clean leaves in part', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const dir = repoOf('lock');
+  git(dir, 'commit', '--allow-empty', '-qm', 'later');
+  write(path.join(dir, 'a.txt'), 'dirty\n');
+  const head = rev(dir, 'HEAD'), lock = path.join(dir, '.git', 'refs', 'heads', 'main.lock');
+  await statusOf(dir);
+  onSpawn = argv => { if (argv.includes('--hard')) fs.writeFileSync(lock, ''); };
+  try { await reset('h', 'main', 'HEAD~1', `Hard reset main to ${short(dir, 'HEAD~1')} base, discarding the uncommitted changes to a.txt?`); } finally { onSpawn = null; fs.rmSync(lock, { force: true }); }
+  assert.equal(rev(dir, 'HEAD'), head, 'HEAD not moved');
+  assert.equal(read(path.join(dir, 'a.txt')), 'base\n', 'git reset wrote the work tree before it failed');
+  assert.equal(lastKind(), 'failed');
+  assert.match(lastMessage(), /^process-error: main not moved, but git reset changed the index or the work tree before it failed: .*main\.lock.*; git status shows what it did$/);
+  /* one untracked directory git clean empties in part */
+  write(path.join(dir, 'd', 'h'), 'gone\n'); write(path.join(dir, 'd', 'ro', 'g'), 'kept\n');
+  fs.chmodSync(path.join(dir, 'd', 'ro'), 0o555);
+  try {
+    await statusOf(dir);
+    goTo('d/');
+    const m = marked();
+    noKind();
+    await keys('x'); await question('Delete untracked 2 files: d/h, d/ro/g?'); await keys('y'); await done(m);
+    assert.equal(fs.existsSync(path.join(dir, 'd', 'h')), false);
+    assert.equal(lastKind(), 'failed');
+    assert.equal(lastMessage(), 'process-error: Deleted d/h, but not d/ro/g: failed to remove d/ro/g: Permission denied (see *vc-process*)');
+  } finally { fs.chmodSync(path.join(dir, 'd', 'ro'), 0o755); }
+});
+
+test('x discards a whole file named * and one named :(glob)*, tracked and untracked, and nothing beside them', { skip: process.platform === 'win32' }, async () => {
+  const dir = repoOf('star');
+  const tracked = ['t/*', 't/:(glob)*', 't/n'];
+  for (const name of tracked) write(path.join(dir, name), 'base\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'star');
+  for (const name of tracked) write(path.join(dir, name), 'changed\n');
+  for (const name of ['*', ':(glob)*', 'keep']) write(path.join(dir, name), 'untracked\n');
+  await statusOf(dir);
+  for (const [name, label] of [['t/*', 't/*'], ['t/:(glob)*', 't/\\u003a(glob)*']]) {
+    const m = marked();
+    goTo(rowOf(new RegExp(`^modified +${label.replace(/[*()\\]/g, c => '\\' + c)}$`)));
+    await keys('x'); await question(`Discard the unstaged changes to ${label}?`); await keys('y'); await done(m);
+    assert.equal(read(path.join(dir, name)), 'base\n', name);
+    assert.equal(read(path.join(dir, 't', 'n')), 'changed\n', `${name}: t/n left`);
+  }
+  for (const name of ['*', ':(glob)*']) {
+    const m = marked();
+    goTo(rowOf(new RegExp(`^${name.replace(/[*()]/g, c => '\\' + c).replace(':', '(?::|\\\\u003a)')}$`)));
+    await keys('x'); await until(() => !!E.prompt, 'the question'); await keys('y'); await done(m);
+    assert.equal(lastKind(), 'done', name);
+    assert.equal(fs.existsSync(path.join(dir, name)), false, name);
+  }
+  assert.equal(read(path.join(dir, 'keep')), 'untracked\n');
+  assert.equal(read(path.join(dir, 'a.txt')), 'base\n');
+  assert.equal(read(path.join(dir, 't', 'n')), 'changed\n');
 });
