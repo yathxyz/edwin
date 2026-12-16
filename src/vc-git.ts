@@ -2961,6 +2961,7 @@ async function described(r: VcRepo, oid: string): Promise<string> {
    it valid and expands nothing in it (`@{-1}`, the branch before). */
 async function newName(r: VcRepo, kind: 'branch' | 'tag', name: string): Promise<string> {
   if (!name) signal('user-error', `No ${kind} name given`);
+  if (new TextEncoder().encode(name).length > 255) signal('user-error', `Not a valid ${kind} name: longer than 255 bytes`);
   const x = name.startsWith('-') ? null : await Vc.run(r, kind === 'branch' ? ['check-ref-format', '--branch', name] : ['check-ref-format', 'refs/tags/' + name], { ...READ, lossy: true });
   if (!x || x.code !== 0 || kind === 'branch' && x.out.trim() !== name) signal('user-error', `Not a valid ${kind} name: ${shown(name)}`);
   return name;

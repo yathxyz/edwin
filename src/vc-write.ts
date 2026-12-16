@@ -419,16 +419,16 @@ L.D<SchemeProcedure>('%vc-write-question', 'PLAN', 'The exact question the host 
 Ed.blockingEditorPrimitive('%vc-write-answer', 'PLAN QUESTION',
   'Ask QUESTION, which must be PLAN\'s exact question, and take a fresh device answer. Returns a single-use answer, or #f.',
   args => { arity('%vc-write-answer', args, 2); return answer(args); });
-/* An outcome no Scheme is left to say, said by the host: after done, failed or unknown (each may have written), and
-   after any end of a remote write, the views are read again first, a refresh that fails reported; done, declined
-   and cancelled are said as messages, a failed or unfinished write and a remote that was not reached or refused it
+/* An outcome no Scheme is left to say, said by the host: after done, stopped, failed or unknown (each may have
+   written), and after any end of a remote write, the views are read again first, a refresh that fails reported;
+   done, declined, cancelled and stopped (a conflict, and what to do next) are said as messages, a failed or unfinished write and a remote that was not reached or refused it
    as a process-error, the rest as user-errors. */
-const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'failed' || o.kind === 'unknown';
+const wrote = (o: Outcome) => o.kind === 'done' || o.kind === 'stopped' || o.kind === 'failed' || o.kind === 'unknown';
 const PROCESS: readonly VcOutcomeKind[] = ['failed', 'unknown', 'unreached', 'rejected'];
 async function say(t: Ticket, o: Outcome) {
   if (wrote(o) || t.prepared!.remote) try { await t.prepared!.refresh?.(); } catch (e) { Ed.reportError(e); }
   if (o.kind === 'done') Ed.message(o.text || `${t.prepared!.name}: done`);
-  else if (o.kind === 'declined' || o.kind === 'cancelled') Ed.message(o.text);
+  else if (o.kind === 'declined' || o.kind === 'cancelled' || o.kind === 'stopped') Ed.message(o.text);
   else try { L.signal(PROCESS.includes(o.kind) ? 'process-error' : 'user-error', o.text); } catch (e) { Ed.reportError(e); }
 }
 /* A write that ran on after its command was quit or interrupted (a local one, once spawned, runs to its end) is said

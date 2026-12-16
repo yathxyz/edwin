@@ -745,7 +745,7 @@ test('a branch or tag name check-ref-format rejects, or one starting with -, is 
     hostile('git-tag-create', `(vc-write-run view 'git-tag-create (list (vc-write-target view 'commit)) (list git-test--name))`);
     /* the rename's read gives a ref target; the hostile command keeps it and swaps the new name */
     hostile('git-branch-rename', `(let ((read (%git-ref-read view 'branch-rename))) (vc-write-run view 'git-branch-rename (car read) (list git-test--name)))`);
-    for (const bad of ['--force', '-x', 'a..b', '@{-1}', 'x.lock', 'a b', 'tail/']) {
+    for (const bad of ['--force', '-x', 'a..b', '@{-1}', 'x.lock', 'a b', 'tail/', 'é'.repeat(128)]) {
       ed.eval(`(set! git-test--name ${JSON.stringify(bad)})`);
       for (const [k, kind] of [['b n', 'branch'], ['t t', 'tag'], ['b m', 'branch']] as const) {
         if (kind === 'tag' && bad === '@{-1}') continue; // refs/tags/@{-1} is a name check-ref-format allows; git tag takes it
@@ -755,7 +755,7 @@ test('a branch or tag name check-ref-format rejects, or one starting with -, is 
         else await keys(k);
         await done(m);
         assert.equal(lastKind(), 'refused', `${k} ${bad}`);
-        assert.equal(lastMessage(), `Not a valid ${kind} name: ${bad}`, `${k} ${bad}`);
+        assert.equal(lastMessage(), `Not a valid ${kind} name: ${bad.length > 100 ? 'longer than 255 bytes' : bad}`, `${k} ${bad}`);
         assert.deepEqual(writes(n), [], `${k} ${bad}: nothing written`);
       }
     }
@@ -986,5 +986,82 @@ test('z p and z k on a stash reordered after the plan are stale: nothing applied
     assert.deepEqual(porcelain(dir), [], `${k}: the work tree as it was`);
     git(dir, 'stash', 'drop', '-q');
     await keys('g r'); await Ed.whenIdle();
+  }
+});
+
+/* C-g, or the view killed, with the command at STAGE: reading its plan (git rev-list --count held), at its question,
+   or in a child (the delete's update-ref, the pop's apply, held). Before anything is written the command ends with
+   nothing done; once a child runs, the write runs on to its end and its outcome is said by the host. Each is said
+   once, leaves no question or prompt, and frees the repository. */
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const heldAt = async (arg: string, start: () => void, stop: () => void) => {
+  hold = { arg, exits: [] };
+  try {
+    start();
+    for (const t = Date.now(); !hold.exits.length; await sleep(10)) if (Date.now() - t > 10000) assert.fail(`no child with ${arg}`);
+    stop();
+    await sleep(50);
+    for (const f of hold.exits) f();
+  } finally { hold = null; }
+};
+/* Every line said since MARK, once the host has had time to say an outcome. */
+const settled = async (mark: number) => {
+  await until(() => !proc.running().length, 'the children');
+  await sleep(1500); await Ed.whenIdle();
+  return Ed.getBuffer('*Messages*').text.slice(mark).split('\n').filter((l: string) => l);
+};
+for (const how of ['C-g', 'killing the view'] as const) test(`${how} while b x reads its plan, asks, or deletes; and while z p applies, cleanly or with a conflict: said once, no prompt left, the repository free`, async () => {
+  const dir = await repoOf(how === 'C-g' ? 'quit' : 'killed');
+  const fork = () => { git(dir, 'branch', '-f', 'fork', 'main'); git(dir, 'switch', '-q', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'x'); git(dir, 'switch', '-q', 'main'); };
+  const Q = 'Branch fork is not fully merged (1 commit not on HEAD): delete it anyway?';
+  const check = (stage: string, said: string[], expect: string[], kind: string | false) => {
+    assert.deepEqual(said, expect, stage);
+    assert.equal(lastKind(), kind, stage);
+    assert.ok(!E.prompt && !E.mini, `${stage}: no question or prompt left`);
+    assert.equal(Vc.busy.has(dir), false, `${stage}: the repository is free`);
+  };
+  for (const stage of ['plan', 'question', 'child'] as const) {
+    fork();
+    await statusOf(dir);
+    const view = E.current, m = marked(), n = proc.calls.length, tip = rev(dir, 'fork');
+    const stop = () => how === 'C-g' ? Ed.feedKey('C-g', true) : L('kill-buffer', view);
+    noKind();
+    await keys('b x'); await asked('Delete branch: '); await ed.type('fork');
+    if (stage === 'plan') await heldAt('--count', () => Ed.feedKey('RET', true, undefined, true), stop);
+    else {
+      await keys('RET'); await question(Q);
+      if (stage === 'question') { if (how === 'C-g') await keys('C-g'); else L('kill-buffer', view); }
+      else await heldAt('update-ref', () => Ed.feedKey('y', true, undefined, true), stop);
+    }
+    const said = await settled(m);
+    if (stage !== 'child') {
+      check(stage, said, how === 'killing the view' ? ['The plan was cancelled; nothing done'] : stage === 'plan' ? ['Scheme command interrupted'] : ['Quit'],
+        how === 'C-g' && stage === 'plan' ? false : 'cancelled');
+      assert.deepEqual(writes(n), [], stage);
+      assert.equal(rev(dir, 'fork'), tip, `${stage}: not deleted`);
+    } else {
+      /* C-g interrupts the command, whose write runs on and is said by the host; a killed view's command says it */
+      const deleted = `Deleted branch fork (was ${tip.slice(0, 7)}).`;
+      check(stage, said, how === 'C-g' ? ['Scheme command interrupted', deleted] : [deleted], how === 'C-g' ? false : 'done');
+      assert.deepEqual(branches(dir), ['main']);
+    }
+  }
+  /* z p: stopped in its apply, before its drop; then a pop with a conflict, which keeps the stash and says so */
+  for (const conflict of [false, true]) {
+    write(path.join(dir, 'a.txt'), 'stashed\n'); git(dir, 'stash', 'push', '-qm', 'kept');
+    if (conflict) { write(path.join(dir, 'a.txt'), 'committed\n'); git(dir, 'commit', '-qam', 'conflicting'); }
+    await statusOf(dir);
+    const view = E.current, m = marked(), stash = rev(dir, 'stash@{0}');
+    noKind();
+    await keys('z p'); await asked('Pop stash (stash@{0}): '); await keys('RET');
+    await question('Pop stash@{0} On main: kept (applied, then dropped)?');
+    await heldAt('--index', () => Ed.feedKey('y', true, undefined, true), () => how === 'C-g' ? Ed.feedKey('C-g', true) : L('kill-buffer', view));
+    const said = await settled(m), what = conflict ? said.at(-1)! : 'stash@{0} popped';
+    if (conflict) assert.match(what, /^stash@\{0\} applied with conflicts in a\.txt/);
+    check(`pop${conflict ? ' with a conflict' : ''}`, said, how === 'C-g' ? ['Scheme command interrupted', what] : [what],
+      how === 'C-g' ? false : conflict ? 'stopped' : 'done');
+    assert.deepEqual(stashes(dir), conflict ? ['stash@{0} On main: kept'] : [], 'dropped only when applied cleanly');
+    if (conflict) assert.equal(rev(dir, 'stash@{0}'), stash);
+    git(dir, 'reset', '-q', '--hard'); git(dir, 'stash', 'clear');
   }
 });

@@ -1,8 +1,9 @@
 // The host write interface Scheme asks version-control writes through (src/vc-write.ts, delivery row 2 of
 // docs/design/vc-writes-in-scheme.md), in the headless runtime, with real git from PATH through Ed.proc over
-// fake-proc.mts's host.proc, in throwaway repositories under a throwaway HOME. Production registers only JJ
-// kinds (tested in vc-jj-ops and vc-jj-rewrite), so these tests register test-only Git kinds from host code (Scheme
-// cannot reach Ed.vcWriteOps) that write refs with git update-ref. Under the direct evaluator the waiting primitives give cannot-block; everything else
+// fake-proc.mts's host.proc, in throwaway repositories under a throwaway HOME. The kinds production
+// registers are tested with their commands (vc-jj-ops, vc-jj-rewrite, vc-jj-remote, vc-git-refs); these tests
+// register test-only Git kinds from host code (Scheme cannot reach Ed.vcWriteOps) that write refs with git
+// update-ref. Under the direct evaluator the waiting primitives give cannot-block; everything else
 // runs under the generator evaluator. One Edwin per process, so the cases run in order.
 // Run: node --test test/vc-write.test.mts, and with EDWIN_TEST_MODE=gen
 import assert from 'node:assert/strict';

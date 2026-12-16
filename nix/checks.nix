@@ -691,12 +691,19 @@ in
   # Visual selection off a change (names with a quote, a backslash, a space and a leading -, as root-file:
   # filesets after --), a rename with both its names, every file, a stale file and an immutable change refused, a
   # file target issued for another change refused; nothing under the replay.
-  # Branches, checkout, reset, stash and tags (test/vc-history.test.mts): b b refused with the files named when local
-  # changes are in the way and carrying them when not, detaching HEAD from a log line and naming the commit left
-  # behind; b c, b n, b x (an unmerged branch after asking) and b m; O s, O m and O h (asking: n writes nothing);
-  # z z, z i, z a with the index, z p with a conflict (the stash kept) and with local changes in the way, z k
-  # asking, a stale stash line refused; t t lightweight under tag.gpgSign, t x asking; names and revisions that
-  # would be switches refused before any write; a jj workspace and the image's replay refused.
+  # Resets (test/vc-history.test.mts): O s, O m and O h (asking: n writes nothing), the untracked files a hard reset
+  # overwrites named; a macro's y and state changed while asking refused; the image's replay refused.
+  # Checkout, branches, tags and stashes (test/vc-git-refs.test.mts), Scheme over the write interface: b b refused
+  # (failed) when local changes are in the way and carrying them when not, detaching HEAD from a log line and naming
+  # the commit left behind; b c, b n, b x (an unmerged branch asked with its count, deleted by update-ref -d with
+  # its commit, its settings removed) and b m; z z, z i, z a with the index, z p asking, with a conflict (stopped,
+  # the stash kept) and with local changes in the way, z k asking, a stale stash line refused; t t lightweight
+  # under tag.gpgSign, t x by update-ref -d; names that check-ref-format rejects or that start with - refused by the
+  # plan itself; a target from an older listing or another view refused; refused while a fetch runs, before any
+  # prompt; a macro's y declined; a branch or tag moved after the question, or as the delete is spawned, stale and
+  # not deleted; a stash reordered after the plan stale; a branch checked out, rebased or bisected in another
+  # worktree refused; questions escaped and one too long refused; C-g and a killed view at the plan, the question
+  # and in a child, said once; a file buffer, a jj view and the image's replay refused.
   # Fetch, pull and push (test/vc-remote.test.mts), against local bare remotes and a loopback HTTP server: p u
   # setting the upstream, its progress in *vc-process*; F u fast-forward, merged and with a conflict, git's
   # divergence refusal; f u and f a; a rejected push, p f asking (n pushes nothing), a stale lease refused, the
@@ -790,9 +797,9 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off|save first:|separate consent' \
           ${edwin}/edwin/test/vc-{commit,history,remote,rebase,sequencer}.test.mts

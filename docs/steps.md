@@ -3085,6 +3085,12 @@ reported exactly, a hard reset asking first.
 - **Image replay and edwind.** Each command checks `Ed.proc.refusal()` before anything (no child starts under the
   image's replay), and every child goes through `Vc.run`, which refuses under the replay, in a web frame and in
   edwind.
+- **Since the write interface's row 8** (docs/design/vc-writes-in-scheme.md), all but the resets are Scheme
+  commands over it (`scm/worktree-git.scm`, tests in test/vc-git-refs.test.mts), and they work in a Git status or
+  log view only, not by M-x from a file buffer. `b x` deletes with `update-ref -d` and the commit it asked about,
+  then removes the branch's settings; its question counts the commits not on the branch's upstream (on HEAD when it has none).
+  `t x` deletes with `update-ref -d` and the tag's commit. `z p` asks first, applies the stash by its commit,
+  then drops it by its place. docs/changes.md lists what changed.
 - **Checked by**, on ex44: `nix build .#checks.x86_64-linux.edwin-vc` (115 passed, test/vc-history.test.mts's 13 among them;
   the other suites unchanged, the stash line now carrying its stash) and `edwin-typecheck`, with real git and
   jujutsu, over one fixture repository (main, other, then feature, topic, tags and stashes):

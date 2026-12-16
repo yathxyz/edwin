@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Git's checkout, branch, tag and stash commands (`b b`, `b c`, `b n`, `b m`, `b x`, `t t`, `t x`, `z z`, `z i`,
+  `z a`, `z p`, `z k`) are now Scheme in `scm/worktree-git.scm`, with the same keys, prompts and completion. They
+  now work only in a Git status or log view: `M-x git-checkout` from a file buffer says "Not a Git or JJ view".
+  `b x` of a branch that is not fully merged now says how many commits would be lost ("Branch fork is not fully
+  merged (2 commits not on HEAD): delete it anyway?"). It deletes with `git update-ref -d` and the commit it asked
+  about, then removes the branch's settings as git does. A branch moved by another client while the question
+  waits, or as the delete starts, is not deleted ("Branch fork changed while asking; nothing deleted"). `b x`
+  refuses a branch that is checked out, being rebased or being bisected in any worktree. `t x` no longer deletes
+  a tag that moved meanwhile. `z p` now asks first ("Pop stash@{0} SUBJECT (applied, then dropped)?"). It applies
+  the stash by its commit, then drops it by its place, which is checked just before. A stash list that changed
+  while asking says so, and nothing is applied or dropped. Questions name branches, tags and stash subjects
+  whole, with control and bidi characters escaped; a question too long to show whole is refused. The commands
+  are refused while a fetch or push runs in the repository, before anything is asked, and a `y` from a keyboard
+  macro says why nothing was done. A checkout that git refuses because it would overwrite local changes, and a
+  pop or apply that local changes are in the way of, are now said as errors. If the view is read again while a
+  command asks (`g r`, or the log finishing a read), the command says "The view or its listing changed; nothing
+  chosen". C-g once a write has started lets it run to its end, and the outcome is said once.
+
 ## 0.18.0
 
 - The jj remote commands (`f f`, `f a`, `p p`, `p c`, `p d`) are now Scheme in `scm/worktree-jj.scm`, with the
