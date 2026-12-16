@@ -19,6 +19,12 @@
 //   brain-journal-add {date, tz, body, hiding_tag} -> POST /v1/journal: {id, revision}
 //   brain-journal-set {id, date, required_tags, body, expect_revision} -> PATCH /v1/nodes/ID after checking the live entry
 // Journal reads use the notes writer if configured, otherwise the read token. A private create checks the writer's hiding map.
+//   brain-decks                        -> GET /v1/decks: {decks}
+//   brain-cards                        -> every page of GET /v1/cards: {cards, truncated}
+//   brain-reviews {after?, limit?}     -> one page of GET /v1/reviews: {reviews, cursor}
+//   brain-reviews-add {reviews}        -> POST /v1/reviews: {reviews}, a resent one with existing: true
+// Card and review reads use brain.reviewsCredential if configured, otherwise the read token; adding reviews needs
+// brain.reviewsCredential. A refusal of reviews carries brain's HTTP status, and the review it names (`review N`).
 //   brain-tasks-follow ON              -> with ON true, the client is told {t: 'tasks'} whenever a task changed
 //                                         in brain, until it asks with another ON or disconnects (TaskFeed);
 //                                         the value is whether edwind has its place in brain's feed of changes
@@ -106,6 +112,12 @@ const NO_NOTES = 'This edwind cannot write notes to brain (brain.notesCredential
 /* What brain records as the session of a write through here. */
 const SESSION = 'edwind';
 const NO_READ = 'This edwind has no brain to read (brain.readCredential is not set)';
+const NO_REVIEWS = 'This edwind cannot write reviews to brain (brain.reviewsCredential is not set)';
+/* brain-cards reads every page of cards into one reply, which goes to the client as one line (MAX_LINE, 16 MiB):
+   it stops before brain's answers pass this many bytes, or after this many pages, and says it was cut. */
+const CARDS_BYTES = 12 * 1024 * 1024;
+const CARDS_PAGES = 250;
+const REVIEWS_AT_ONCE = 500;
 /* A frame loaded before brain had tags still names a scope. Dropping it would add the task open to every client
    of brain where its user meant it kept, so the write is refused. */
 const NO_SCOPE = 'brain has no scopes any more, and this frame still names one: reload it';
@@ -228,7 +240,7 @@ export class TaskFeed {
 
 export class BrainClient {
   declare log: Log; declare base: URL; declare read: Credential | null; declare write: Credential | null;
-  declare notes: Credential | null; declare noteTags: string[];
+  declare notes: Credential | null; declare reviews: Credential | null; declare noteTags: string[];
   declare open: Set<http.ClientRequest>;
   private readonly creatingJournalDays = new Set<string>();
   declare feed: TaskFeed | null;
@@ -239,6 +251,7 @@ export class BrainClient {
     this.read = cfg && cfg.readCredential ? new Credential(cfg.readCredential, this.base.origin) : null;
     this.write = cfg && cfg.taskCredential ? new Credential(cfg.taskCredential, this.base.origin) : null;
     this.notes = cfg && cfg.notesCredential ? new Credential(cfg.notesCredential, this.base.origin) : null;
+    this.reviews = cfg && cfg.reviewsCredential ? new Credential(cfg.reviewsCredential, this.base.origin) : null;
     this.noteTags = cfg?.noteTags ?? [];
     this.feed = this.read ? new TaskFeed(this.log, this.base, this.read) : null;
   }
@@ -280,12 +293,21 @@ export class BrainClient {
     if (!a.cut) try { answer = JSON.parse(a.text); } catch (e) { /* not brain's JSON */ }
     if (a.status >= 200 && a.status < 300 && answer && typeof answer === 'object') return { value: answer };
     const said = answer && typeof answer === 'object' && typeof (answer as { error?: unknown }).error === 'string' ? (answer as { error: string }).error : null;
-    if (said && a.status >= 400 && a.status < 500) return failed(what === 'note-set' && a.status === 409 ? 'brain-note-conflict' : 'brain-refused', `brain: ${said}`);
+    /* A review client drops the review brain names and sends the rest again, so it is told which and how. */
+    const withStatus = (r: CallResult): CallResult => {
+      if (r.error && what.startsWith('reviews')) {
+        r.error.status = a.status;
+        const n = said && /^review (\d+): /.exec(said);
+        if (n) r.error.review = Number(n[1]);
+      }
+      return r;
+    };
+    if (said && a.status >= 400 && a.status < 500) return withStatus(failed(what === 'note-set' && a.status === 409 ? 'brain-note-conflict' : 'brain-refused', `brain: ${said}`));
     this.log.warn(event, { what, status: a.status, cut: a.cut });
     // A cut or unreadable success may have committed, as may a 5xx from brain or a proxy before it; a redirect
     // this client does not follow, or a refusal, did not.
-    return unknownIf(method !== 'GET' && !journal && (a.cut || a.status >= 500 || a.status >= 200 && a.status < 300),
-      failed('brain-unavailable', a.cut ? 'brain\'s answer is too long to show' : `brain answered ${a.status}`));
+    return withStatus(unknownIf(method !== 'GET' && !journal && (a.cut || a.status >= 500 || a.status >= 200 && a.status < 300),
+      failed('brain-unavailable', a.cut ? 'brain\'s answer is too long to show' : `brain answered ${a.status}`)));
   }
   get(what: string, route: string, query: Record<string, string>): Promise<CallResult> {
     if (!this.read) return Promise.resolve(failed('brain-unavailable', NO_READ));
@@ -515,6 +537,52 @@ export class BrainClient {
       return { value: { id, revision } };
     } finally { this.creatingJournalDays.delete(date); }
   }
+  decks(): Promise<CallResult> {
+    const reader = this.reviews ?? this.read;
+    if (!reader) return Promise.resolve(failed('brain-unavailable', NO_READ));
+    return this.ask('reviews-decks', reader, 'GET', 'v1/decks', {});
+  }
+  /* Every card, a page at a time until brain's next_cursor is null. A page that is not one, or a cursor brain
+     gave before, ends the read with an error and no cards: a client must not take part of the cards for all. */
+  async cards(): Promise<CallResult> {
+    const reader = this.reviews ?? this.read;
+    if (!reader) return failed('brain-unavailable', NO_READ);
+    const cards: unknown[] = [], seen = new Set<string>();
+    let after: string | null = null, bytes = 0;
+    for (let page = 0; page < CARDS_PAGES; page++) {
+      const r = await this.ask('reviews-cards', reader, 'GET', 'v1/cards', { limit: '200', ...(after !== null ? { after } : {}) });
+      if (r.error) return r;
+      const v = r.value;
+      if (!isObj(v) || !Array.isArray(v.cards) || v.cards.length > 200 ||
+          (v.next_cursor !== null && (typeof v.next_cursor !== 'string' || !v.next_cursor || v.next_cursor.length > 4096 || seen.has(v.next_cursor))))
+        return failed('brain-unavailable', 'Brain returned an invalid page of cards');
+      bytes += JSON.stringify(v.cards).length;
+      if (bytes > CARDS_BYTES) break;
+      cards.push(...v.cards);
+      if (v.next_cursor === null) return { value: { cards, truncated: false } };
+      seen.add(after = v.next_cursor);
+    }
+    this.log.warn('brain-read', { what: 'reviews-cards', truncated: cards.length });
+    return { value: { cards, truncated: true } };
+  }
+  async reviewsList(a: unknown): Promise<CallResult> {
+    const reader = this.reviews ?? this.read;
+    if (!reader) return failed('brain-unavailable', NO_READ);
+    const fields = a === undefined ? {} : a;
+    const after = isObj(fields) ? fields.after ?? 0 : null, limit = isObj(fields) ? fields.limit ?? 100 : null;
+    if (!journalFields(fields, ['after', 'limit'])
+      || !(typeof after === 'string' && /^\d{1,20}$/.test(after) || Number.isSafeInteger(after) && (after as number) >= 0)
+      || !Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 200)
+      return failed('wrong-type-argument', 'brain-reviews: an optional cursor (after, from an earlier answer) and limit of 1–200');
+    return this.ask('reviews-list', reader, 'GET', 'v1/reviews', { after: String(after), limit: String(limit) });
+  }
+  /* The reviews go to brain as given: brain checks each, and its refusal names the one it refused. */
+  async reviewsAdd(a: unknown): Promise<CallResult> {
+    if (!this.reviews) return failed('brain-unavailable', NO_REVIEWS);
+    if (!journalFields(a, ['reviews']) || !Array.isArray(a.reviews) || !a.reviews.length || a.reviews.length > REVIEWS_AT_ONCE)
+      return failed('wrong-type-argument', `brain-reviews-add: {reviews}, a list of 1 to ${REVIEWS_AT_ONCE} reviews`);
+    return this.ask('reviews-add', this.reviews, 'POST', 'v1/reviews', {}, { reviews: a.reviews });
+  }
   async follow(client: Client, on: unknown): Promise<CallResult> {
     if (on !== true) { if (this.feed) this.feed.leave(client); return { value: false }; }
     if (!this.feed) return failed('brain-unavailable', NO_READ);
@@ -573,6 +641,10 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('brain-journal-whoami', (_client, args) => args.length === 0 ? c.journalWhoami() : arity('brain-journal-whoami'));
   server.defineCommand('brain-journal-add', (_client, args) => args.length === 1 ? c.journalAdd(args[0]) : arity('brain-journal-add'));
   server.defineCommand('brain-journal-set', (_client, args) => args.length === 1 ? c.journalSet(args[0]) : arity('brain-journal-set'));
+  server.defineCommand('brain-decks', (_client, args) => args.length === 0 ? c.decks() : arity('brain-decks'));
+  server.defineCommand('brain-cards', (_client, args) => args.length === 0 ? c.cards() : arity('brain-cards'));
+  server.defineCommand('brain-reviews', (_client, args) => args.length <= 1 ? c.reviewsList(args[0]) : arity('brain-reviews'));
+  server.defineCommand('brain-reviews-add', (_client, args) => args.length === 1 ? c.reviewsAdd(args[0]) : arity('brain-reviews-add'));
   server.defineCommand('brain-tasks-follow', (cl, args) => c.follow(cl, args[0]));
   server.onDisconnect(cl => { if (c.feed) c.feed.leave(cl); });
 }

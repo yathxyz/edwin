@@ -64,6 +64,7 @@ let
     ++ lib.optional (cfg.brain.readTokenFile != null) "${brainReadCredential}:${cfg.brain.readTokenFile}"
     ++ lib.optional (cfg.brain.taskTokenFile != null) "${brainTaskCredential}:${cfg.brain.taskTokenFile}"
     ++ lib.optional (cfg.brain.notesTokenFile != null) "${brainNotesCredential}:${cfg.brain.notesTokenFile}"
+    ++ lib.optional (cfg.brain.reviewsTokenFile != null) "${brainReviewsCredential}:${cfg.brain.reviewsTokenFile}"
     ++ lib.optional (cfg.agentHub != null) "${agentHubCredential}:${toString cfg.agentHub.tokenFile}"
     ++ lib.mapAttrsToList (name: c: "${name}:${c.file}") cfg.credentials;
   # brain's tokens: the projector's and those the brain-* commands read and write with.
@@ -72,6 +73,7 @@ let
   brainReadCredential = "brain-read-token";
   brainTaskCredential = "brain-task-token";
   brainNotesCredential = "brain-notes-token";
+  brainReviewsCredential = "brain-reviews-token";
   agentHubCredential = "agent-hub-token";
 
   editJson = json.generate "edwind.json" (
@@ -104,7 +106,8 @@ let
         // lib.optionalAttrs (cfg.brain.notesTokenFile != null) {
           notesCredential = brainNotesCredential;
           inherit (cfg.brain) noteTags;
-        };
+        }
+        // lib.optionalAttrs (cfg.brain.reviewsTokenFile != null) { reviewsCredential = brainReviewsCredential; };
     }
     // lib.optionalAttrs (cfg.hubSocket != null) { inherit (cfg) hubSocket; }
     // lib.optionalAttrs (cfg.agentHub != null) {
@@ -312,7 +315,8 @@ in
           Where brain listens. Plain http is sent only to an address of this host. With `tokenFile`, edwind
           is the note projector; with `readTokenFile`, Edwin finds and opens brain's nodes and shows its
           agenda through it; with `taskTokenFile`, Edwin adds and changes brain's tasks through it;
-          with `notesTokenFile`, Edwin adds and changes notes held in brain.
+          with `notesTokenFile`, Edwin adds and changes notes held in brain; with `reviewsTokenFile`, a review
+          client reads brain's flashcards and reviews and adds reviews.
         '';
       };
       tokenFile = mkOption {
@@ -352,6 +356,17 @@ in
           Root-readable file holding a brain token for held notes. When set, the brain-note-add and
           brain-note-set commands answer. Every process that can open edwind's socket can then add and
           change held notes as the token's actor, with its trust, under the tags it is cleared for.
+        '';
+      };
+      reviewsTokenFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          Root-readable file holding a brain token for card reviews (brain's `reviews`: taken on GET /v1/decks,
+          GET /v1/cards, GET /v1/reviews and POST /v1/reviews only). When set, the brain-reviews-add command
+          answers, and brain-decks, brain-cards and brain-reviews read with this token instead of the read token
+          (without either, they do not answer). Every process that can open edwind's socket can then read the
+          cards and reviews the token is cleared for and add reviews as the token's actor.
         '';
       };
       noteTags = mkOption {
@@ -460,8 +475,9 @@ in
               || cfg.credentials ? ${brainReadCredential}
               || cfg.credentials ? ${brainTaskCredential}
               || cfg.credentials ? ${brainNotesCredential}
+              || cfg.credentials ? ${brainReviewsCredential}
             );
-          message = "services.edwind.credentials: ${brainCredential}, ${brainReadCredential}, ${brainTaskCredential} and ${brainNotesCredential} are brain's when services.edwind.brain.url is set.";
+          message = "services.edwind.credentials: ${brainCredential}, ${brainReadCredential}, ${brainTaskCredential}, ${brainNotesCredential} and ${brainReviewsCredential} are brain's when services.edwind.brain.url is set.";
         }
         {
           assertion =
@@ -469,8 +485,9 @@ in
             || cfg.brain.tokenFile != null
             || cfg.brain.readTokenFile != null
             || cfg.brain.taskTokenFile != null
-            || cfg.brain.notesTokenFile != null;
-          message = "services.edwind.brain.url needs brain.tokenFile (to project notes), brain.readTokenFile (to read), brain.taskTokenFile (to write tasks) or brain.notesTokenFile (to write held notes).";
+            || cfg.brain.notesTokenFile != null
+            || cfg.brain.reviewsTokenFile != null;
+          message = "services.edwind.brain.url needs brain.tokenFile (to project notes), brain.readTokenFile (to read), brain.taskTokenFile (to write tasks), brain.notesTokenFile (to write held notes) or brain.reviewsTokenFile (to read cards and write reviews).";
         }
         {
           assertion = lib.all isName (lib.attrNames cfg.credentials);
