@@ -6,8 +6,9 @@ type VcWriteClass = 'plain' | 'outward' | 'destructive' | 'destructive-outward';
 type VcOutcomeKind = 'done' | 'declined' | 'refused' | 'stale' | 'untrusted' | 'stopped' | 'unreached' |
   'rejected' | 'failed' | 'cancelled' | 'unknown' | 'pending';
 /* One issued row: the value an operation acts on (a full commit id, a stash's commit, a jj revset Edwin built),
-   the stash's name for a stash, and how a question names it. */
-interface VcWriteIssued { value: string; label: string; name?: string }
+   the stash's name for a stash, the object a ref was at in the listing it was chosen from, and how a question
+   names it. */
+interface VcWriteIssued { value: string; label: string; name?: string; oid?: string }
 /* A Git or JJ view as the write interface sees it: its pinned repository, whether the listing it showed when
    this was taken is still shown, the issued values of KIND at point (SELECTION: in the Visual selection), and
    one chosen in the minibuffer. A JJ view also names the operation its listing was read at. */

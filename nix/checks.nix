@@ -703,7 +703,13 @@ in
   # prompt; a macro's y declined; a branch or tag moved after the question, or as the delete is spawned, stale and
   # not deleted; a stash reordered after the plan stale; a branch checked out, rebased or bisected in another
   # worktree refused; questions escaped and one too long refused; C-g and a killed view at the plan, the question
-  # and in a child, said once; a file buffer, a jj view and the image's replay refused.
+  # and in a child, said once; a file buffer, a jj view and the image's replay refused. z k and z p with a stash
+  # pushed as the drop starts: the stash git dropped instead put back and said; b x of main from a worktree of a
+  # bare repository, in a reftable repository, through a symbolic HEAD chain and with a worktree's directory gone;
+  # an upstream rewound or re-pointed during b x's count stale; a branch replaced while its picker is open stale; b b
+  # of a tag moved as it is read stale; settings of a branch created again left, a cut removal unknown; C-g during
+  # the refresh after a write, done or failed, said once; a literal backslash escaped, a stash question too long
+  # refused with the git command to run; z i with nothing staged.
   # Fetch, pull and push (test/vc-remote.test.mts), against local bare remotes and a loopback HTTP server: p u
   # setting the upstream, its progress in *vc-process*; F u fast-forward, merged and with a conflict, git's
   # divergence refusal; f u and f a; a rejected push, p f asking (n pushes nothing), a stale lease refused, the

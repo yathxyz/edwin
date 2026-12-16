@@ -2914,8 +2914,9 @@ function namedRef(refs: GitRefs, rev: string): string | undefined {
   return matches[0];
 }
 /* The full ref that HEAD points to, with no second dereference; null only when detached. */
-async function symbolicHead(r: VcRepo): Promise<string | null> {
-  const x = await Vc.run(r, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'], READ);
+/* The ref HEAD (or the symbolic ref NAME) names; null when it is not symbolic. */
+async function symbolicHead(r: VcRepo, name = 'HEAD'): Promise<string | null> {
+  const x = await Vc.run(r, ['symbolic-ref', '--quiet', '--no-recurse', name], READ);
   if (x.code === 1 && !badRead(x)) return null;
   if (x.code !== 0 || badRead(x)) failed(x, 'git symbolic-ref');
   return x.out.trim();
@@ -3105,17 +3106,21 @@ CMD('git-reset-hard', '', '', 'Reset HEAD, the index and the work tree to the co
    host's question, which only a fresh key answers. */
 
 /* Host text named whole in a question: each control, format (bidi, zero-width) and separator character escaped,
-   nothing cut, so two different names never read the same. */
-const whole = (s: string) => Array.from(s, c => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(c) ? `\\u{${c.codePointAt(0)!.toString(16)}}` : c).join('');
+   and each backslash, nothing cut, so two different names never read the same. */
+const whole = (s: string) => Array.from(s, c => c === '\\' ? '\\\\' : /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(c) ? `\\u{${c.codePointAt(0)!.toString(16)}}` : c).join('');
+/* vc-write.ts's bound on a question: a kind that can say what to do instead refuses a longer one itself. */
+const QUESTION_LENGTH = 512;
 const isStale = (text: string): never => { throw new L.SchemeError('vc-write-stale', text, []); };
 const ended = (x: EdProcResult) => !!(x.error || x.timedOut || x.signal || x.truncated || x.stdoutComplete === false);
 /* git's failure X of WHAT: the files in the way when that is why, else its reason. */
 const gitFailed = (x: EdProcResult, what: string): VcWriteOutcome =>
   ({ kind: 'failed', text: `${what}: ${inTheWay(x) ?? `${reason(x)} (see *vc-process*)`}` });
-/* HEAD (the ref it names and its commit) and the raw objects REFS are at: what a plan's witness compares. */
-async function refState(r: VcRepo, refs: string[]): Promise<string> {
-  const [head, oid, ...at] = await Promise.all([symbolicHead(r), resolve(r, 'HEAD'), ...refs.map(ref => resolve(r, ref, false))]);
-  return JSON.stringify([head, oid, at]);
+/* HEAD (the ref it names and its commit) and the raw objects REFS are at (AT, in their order): what a plan's witness
+   compares, as KEY. */
+interface RefState { key: string; head: string | null; at: (string | null)[] }
+async function refState(r: VcRepo, refs: string[]): Promise<RefState> {
+  const [name, head, ...at] = await Promise.all([symbolicHead(r), resolve(r, 'HEAD'), ...refs.map(ref => resolve(r, ref, false))]);
+  return { key: JSON.stringify([name, head, at]), head, at };
 }
 /* The options a kind takes, by SHAPE (s text, b boolean). */
 function takes(options: SchemeValue[], shape: string, kind: string): (string | boolean)[] {
@@ -3134,46 +3139,76 @@ async function startOf(r: VcRepo, t: VcWriteOperand, what: string): Promise<stri
   if (t.kind === 'commit') return OID.test(t.value) ? t.value : signal('user-error', `Not a commit: ${shown(t.label)}`) as never;
   return (await resolve(r, refUnder(t, 'refs/'))) || signal('user-error', `Not a ${what}: ${shown(t.label)}`) as never;
 }
-/* A plain or asking plan whose witness is refState of REFS as it was, read when the plan was made. */
+/* A plain or asking plan whose witness is refState of REFS as it was, read when the plan was made (BEFORE, when the
+   kind read it itself to take what it runs on from it). */
 async function refPlan(r: VcRepo, name: string, refs: string[], changed: string,
-  run: (child: VcWriteChild) => Promise<EdProcResult | VcWriteOutcome>, question?: string): Promise<VcWritePrepared> {
-  const before = await refState(r, refs);
+  run: (child: VcWriteChild) => Promise<EdProcResult | VcWriteOutcome>, question?: string, before?: RefState): Promise<VcWritePrepared> {
+  const key = (before ?? await refState(r, refs)).key;
   return { class: question ? 'destructive' : 'plain', question, name, refresh: () => refreshViews(r),
-    witness: async () => (await refState(r, refs) === before) || isStale(changed), run };
+    witness: async () => ((await refState(r, refs)).key === key) || isStale(changed), run };
 }
-/* Where the branch REF is in use, as git branch -d refuses to delete it there: the HEAD of a worktree, or the
-   branch a worktree's rebase (its update-refs too) or bisect is on; null when nowhere. Read from git's files in the
-   repository's common directory and each worktree's administrative directory there, not by a git read: reads
-   run against an isolated copy of the common directory, which has no worktrees. A HEAD that is neither a ref nor
-   a commit (another ref storage) cannot be checked, and is refused. UPSTREAM is told the branch's upstream. */
-async function branchInUse(r: VcRepo, ref: string, upstream?: (u: string) => void): Promise<string | null> {
-  const x = await Vc.run(r, ['for-each-ref', '--format=%(refname)%00%(upstream)', ref], { ...READ, lossy: true });
-  if (x.code !== 0 || badRead(x)) failed(x, 'git for-each-ref');
-  for (const l of x.out.split('\n')) {
-    const [name, up] = l.split('\0');
-    if (name === ref && up) upstream?.(up);
+/* Whether git takes the main worktree of a repository whose common directory's config is TEXT as bare, so that it
+   has nothing checked out: core.bare, as git reads it from that file. Includes are not followed: core.bare set in
+   one only leaves the main worktree's branch protected. */
+function bareMain(text: string | null): boolean {
+  let core = false, bare = false;
+  for (const l of (text ?? '').split('\n')) {
+    const section = /^\s*\[\s*([A-Za-z0-9.-]+)/.exec(l);
+    if (section) core = section[1].toLowerCase() === 'core';
+    const m = core && /^(?:\s*\[[^\]]*\])?\s*bare\s*(?:=\s*"?([^";#]*?)"?\s*)?(?:[;#].*)?$/i.exec(l);
+    if (m) bare = m[1] === undefined || /^(true|yes|on|1)$/i.test(m[1]);
   }
-  const common = Vc.worktreeScopeOf?.(r)?.commonDir, files = Ed.host.files;
+  return bare;
+}
+/* git's own bound on a chain of symbolic refs */
+const SYMREF_DEPTH = 5;
+/* Where the branch REF is in use, as git branch -d refuses to delete it there: the branch a worktree has checked
+   out (its HEAD, and each ref of a chain of symbolic refs from there), or the branch a worktree's rebase (its
+   update-refs too) or bisect is on; null when nowhere. A worktree whose directory is gone still counts, as for
+   git; the main worktree of a bare repository has nothing checked out. The worktrees are found from git's files in
+   the repository's common directory (reads run git against an isolated copy of it, which has no worktrees): each
+   HEAD file, and, in a reftable repository, where every HEAD file is git's stub, what git in that worktree says.
+   The chain is followed by git. Anything that cannot be read is refused. */
+async function branchInUse(r: VcRepo, ref: string): Promise<string | null> {
+  const scope = Vc.worktreeScopeOf?.(r), common = scope?.commonDir, files = Ed.host.files;
   if (!common || !files?.tree) return signal('user-error', 'Cannot inspect Git metadata without the repository\'s checked directories') as never;
   const tree = files.tree;
   const read = async (p: string, limit: number) => files.readRegularTextAsync ? files.readRegularTextAsync(p, limit) : files.readRegular(p, limit);
   const lines = async (p: string) => ((await read(p, 1 << 20)) ?? '').split('\n').map(l => l.trim());
-  /* the main worktree's administrative directory is the common one; a linked worktree's is under worktrees/ */
-  const dirs: { dir: string; where: () => Promise<string> }[] = [{ dir: common, where: async () => /\/\.git$/.test(common) ? common.slice(0, -5) : common }];
+  /* the main worktree's administrative directory is the common one; a linked worktree's is under worktrees/; ROOT
+     is the worktree's directory, null when git's files do not say it */
+  const dirs: { dir: string; root: () => Promise<string | null> }[] = [];
+  if (!bareMain(await read(common + '/config', 1 << 20))) dirs.push({ dir: common, root: async () => /\/\.git$/.test(common) ? common.slice(0, -5) : null });
   if (tree.entry(common + '/worktrees')?.kind === 'dir') {
     const ids = tree.names(common + '/worktrees', 1025);
     if (ids.length > 1024) signal('user-error', 'Too many worktrees to check the branch against');
     for (const id of ids) {
       const dir = `${common}/worktrees/${id}`;
-      dirs.push({ dir, where: async () => (await lines(dir + '/gitdir'))[0]?.replace(/\/\.git$/, '') || `the worktree ${id}` });
+      dirs.push({ dir, root: async () => (await lines(dir + '/gitdir'))[0]?.replace(/\/\.git$/, '') || null });
     }
   }
-  for (const { dir, where } of dirs) {
+  for (const { dir, root } of dirs) {
+    const where = async () => shown((await root()) ?? `the worktree ${dir.slice(common.length + 11)}`);
+    const unknown = async (): Promise<never> => signal('user-error', `Cannot tell what ${await where()} has checked out; nothing deleted`) as never;
     const [head, merge, apply, updates, bisect] = await Promise.all([lines(dir + '/HEAD'), lines(dir + '/rebase-merge/head-name'),
       lines(dir + '/rebase-apply/head-name'), lines(dir + '/rebase-merge/update-refs'), lines(dir + '/BISECT_START')]);
-    if (head[0] === 'ref: ' + ref) return `checked out in ${shown(await where())}`;
-    if (!/^(ref: refs\/\S+|[0-9a-f]{40}|[0-9a-f]{64})$/.test(head[0]) || head[0] === 'ref: refs/heads/.invalid')
-      signal('user-error', `Cannot tell what ${shown(await where())} has checked out; nothing deleted`);
+    let at: string | null;
+    if (head[0] === 'ref: refs/heads/.invalid') {
+      /* reftable: HEAD is in the ref storage, read by git in that worktree (this one, or another by its directory) */
+      if (dir === scope.gitDir) at = await symbolicHead(r);
+      else {
+        const path = await root();
+        if (!path || !tree.entry(path + '/.git')) return unknown();
+        try { at = await symbolicHead({ vcs: 'git', root: path }); } catch { return unknown(); }
+      }
+    } else if (/^ref: refs\/\S+$/.test(head[0])) at = head[0].slice(5);
+    else if (/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(head[0])) at = null;
+    else return unknown();
+    for (let n = 0; at; n++) {
+      if (at === ref) return `checked out in ${await where()}`;
+      if (n === SYMREF_DEPTH || !at.startsWith('refs/')) return unknown();
+      at = await symbolicHead(r, at);
+    }
     if (merge[0] === ref || apply[0] === ref || updates.includes(ref)) return 'being rebased in a worktree (git worktree list shows them)';
     if (bisect[0] === ref || bisect[0] === ref.slice(11)) return 'being bisected in a worktree (git worktree list shows them)';
   }
@@ -3192,18 +3227,22 @@ async function switched(r: VcRepo, x: EdProcResult, branch: string | null, oid: 
 }
 
 /* b b: a local branch becomes HEAD; anything else (a remote branch, a tag, a commit) is checked out detached at the
-   commit it was at, as magit-checkout does. Local changes are carried as git carries them; a checkout that would
-   overwrite one is git's refusal, failed, never forced. */
+   commit it was at, as magit-checkout does: the commit of the object the witness checks the ref is still at. Local
+   changes are carried as git carries them; a checkout that would overwrite one is git's refusal, failed, never
+   forced. */
 const checkoutKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], async prepare(r, [t], options) {
   takes(options, '', 'git-checkout');
-  const oid = await startOf(r, t, 'branch or commit'), branch = t.kind === 'ref' && t.value.startsWith('refs/heads/') ? t.value.slice(11) : null;
+  const refs = t.kind === 'ref' ? [refUnder(t, 'refs/')] : [], before = await refState(r, refs);
+  const oid = t.kind === 'commit' ? await startOf(r, t, 'branch or commit')
+    : before.at[0] && await resolve(r, before.at[0]) || signal('user-error', `Not a branch or commit: ${shown(t.label)}`) as never;
+  const branch = t.kind === 'ref' && t.value.startsWith('refs/heads/') ? t.value.slice(11) : null;
   const args = branch !== null ? ['switch', '--no-overwrite-ignore', '--no-guess', '--end-of-options', branch] : ['switch', '--no-overwrite-ignore', '--detach', oid];
-  return refPlan(r, 'git switch', t.kind === 'ref' ? [t.value] : [], 'HEAD or what is checked out changed since it was read; nothing checked out', async child => {
+  return refPlan(r, 'git switch', refs, 'HEAD or what is checked out changed since it was read; nothing checked out', async child => {
     const x = await child(args, WRITE);
     if (ended(x)) return x;
     if (x.code !== 0) return gitFailed(x, 'Not checked out');
     return { kind: 'done', text: await switched(r, x, branch, oid) };
-  });
+  }, undefined, before);
 } };
 /* b c and b n: a new branch starting at a ref or a commit, checked out with SWITCH. A ref's name is given to git as
    it is, so a remote branch becomes the new branch's upstream (git's branch.autoSetupMerge); a commit as its hash. */
@@ -3231,45 +3270,69 @@ const branchRenameKind: VcWriteOp = { backend: 'git', operands: ['ref'], async p
     return { kind: 'done', text: `Branch ${shown(old)} renamed to ${shown(name)}` };
   });
 } };
-/* b x: a local branch deleted, by update-ref -d with the commit it was at (a branch moved since is not deleted),
-   then its settings (git config's branch.NAME section, as git branch -d removes them). One in use in any worktree
-   (checked out, rebased, bisected) is refused, as git branch -d refuses it. One not merged into its upstream, or
-   into HEAD when it has none (git's rule), is deleted only after the question, which says how many of its commits
-   are on neither. */
+/* How a child that may have written ended without finishing. */
+const cut = (x: EdProcResult) => x.error ? shown(x.error) : x.timedOut ? 'Timed out' : x.signal ? `Killed by ${x.signal}` : 'Output cut';
+/* b x: a local branch deleted, by update-ref -d with the commit the picker listed it at (a branch moved since is
+   not deleted), then its settings (git config's branch.NAME section, as git branch -d removes them), unless a
+   branch of that name is back by then. One in use in any worktree (checked out, rebased, bisected) is refused, as
+   git branch -d refuses it. One not merged into its upstream, or into HEAD when it has none (git's rule), is
+   deleted only after the question, which says how many of its commits are on neither. The count, the question
+   and the delete go by one read of the tip, the upstream and the commits both are at, which the witness reads
+   again before each child: anything changed in it is stale. */
 const branchDeleteKind: VcWriteOp = { backend: 'git', operands: ['ref'], async prepare(r, [t], options) {
   takes(options, '', 'git-branch-delete');
-  const ref = refUnder(t, 'refs/heads/'), name = ref.slice(11), oid = await resolve(r, ref, false);
-  if (!oid) return signal('user-error', `Not a branch: ${shown(name)}`) as never;
-  let upstream: string | undefined;
-  const use = await branchInUse(r, ref, u => { upstream = u; });
+  const ref = refUnder(t, 'refs/heads/'), name = ref.slice(11);
+  if (!t.oid || !OID.test(t.oid)) return signal('user-error', `Not a branch: ${shown(name)}`) as never;
+  /* the tip, HEAD, the upstream (its tracking ref) and the commit it is at; the reference is the upstream when it
+     resolves, else HEAD */
+  const look = async () => {
+    const x = await Vc.run(r, ['for-each-ref', '--format=%(refname)%00%(upstream)', ref], { ...READ, lossy: true });
+    if (x.code !== 0 || badRead(x)) failed(x, 'git for-each-ref');
+    const up = x.out.split('\n').map(l => l.split('\0')).find(([n]) => n === ref)?.[1] || null;
+    const [state, upAt] = await Promise.all([refState(r, [ref]), up ? resolve(r, up) : null]);
+    return { key: JSON.stringify([state.key, up, upAt]), tip: state.at[0], reference: upAt ? up! : 'HEAD', base: upAt ?? state.head };
+  };
+  const s = await look();
+  if (!s.tip) return signal('user-error', `Not a branch: ${shown(name)}`) as never;
+  if (s.tip !== t.oid) isStale(`Branch ${shown(name)} changed since it was listed; nothing deleted`);
+  const use = await branchInUse(r, ref);
   if (use) signal('user-error', `Not deleted: ${shown(name)} is ${use}`);
-  const reference = upstream && await resolve(r, upstream) ? upstream : 'HEAD', against = await resolve(r, reference);
-  const x = await Vc.run(r, ['rev-list', '--count', oid, ...against ? ['^' + against] : []], READ);
+  const x = await Vc.run(r, ['rev-list', '--count', s.tip, ...s.base ? ['^' + s.base] : []], READ);
   const n = +x.out.trim();
   if (x.code !== 0 || badRead(x) || !/^\d+$/.test(x.out.trim())) failed(x, 'git rev-list');
+  const tip = s.tip, changed = `Branch ${shown(name)} changed while asking; nothing deleted`;
   /* After the delete, its settings go whatever the witness would read: the branch is gone. */
   let deleted = false;
-  const plan = await refPlan(r, n ? 'git branch -D' : 'git branch -d', [ref, ...reference === 'HEAD' ? [] : [reference]], `Branch ${shown(name)} changed while asking; nothing deleted`, async child => {
-    const x = await child(['update-ref', '--no-deref', '-d', ref, oid], WRITE);
-    if (ended(x)) return x;
-    if (x.code !== 0) return await resolve(r, ref, false) !== oid ? { kind: 'stale', text: `Branch ${shown(name)} changed while asking; nothing deleted` } : gitFailed(x, 'Not deleted');
-    deleted = true;
-    const said = `Deleted branch ${shown(name)} (was ${oid.slice(0, 7)})`;
-    let c: EdProcResult;
-    try { c = await child(['config', '--local', '--no-includes', '--remove-section', '--', 'branch.' + name], WRITE); }
-    catch (e) { return { kind: 'failed', text: `${said}, but its settings were not removed: ${shown(Ed.errorText(e))}` }; }
-    if (ended(c) || c.code !== 0 && !/no such section/.test(c.err)) return { kind: ended(c) ? 'unknown' : 'failed', text: `${said}, but its settings were not removed: ${reason(c)} (see *vc-process*)` };
-    return { kind: 'done', text: said + '.' };
-  }, n ? `Branch ${whole(name)} is not fully merged (${n} commit${n === 1 ? '' : 's'} not on ${whole(shortRef(reference))}): delete it anyway?` : undefined);
-  const witness = plan.witness;
-  plan.witness = async () => {
-    if (deleted) return true;
-    const ok = await witness();
-    const now = await branchInUse(r, ref);
-    if (now) isStale(`Branch ${shown(name)} is ${now} now; nothing deleted`);
-    return ok;
-  };
-  return plan;
+  return { class: n ? 'destructive' : 'plain', name: n ? 'git branch -D' : 'git branch -d', refresh: () => refreshViews(r),
+    question: n ? `Branch ${whole(name)} is not fully merged (${n} commit${n === 1 ? '' : 's'} not on ${whole(shortRef(s.reference))}): delete it anyway?` : undefined,
+    async witness() {
+      if (deleted) return true;
+      const now = await look();
+      if (now.tip !== tip) isStale(changed);
+      if (now.key !== s.key) isStale(`Branch ${shown(name)}'s upstream or HEAD changed while asking; nothing deleted`);
+      const use = await branchInUse(r, ref);
+      if (use) isStale(`Branch ${shown(name)} is ${use} now; nothing deleted`);
+      return true;
+    },
+    async run(child) {
+      const x = await child(['update-ref', '--no-deref', '-d', ref, tip], WRITE);
+      if (ended(x)) return x;
+      if (x.code !== 0) return await resolve(r, ref, false) !== tip ? { kind: 'stale', text: changed } : gitFailed(x, 'Not deleted');
+      deleted = true;
+      const said = `Deleted branch ${shown(name)} (was ${tip.slice(0, 7)})`;
+      /* a branch of that name created again meanwhile has its settings left to it */
+      let back = false, c: EdProcResult;
+      try {
+        c = await child(['config', '--local', '--no-includes', '--remove-section', '--', 'branch.' + name], { ...WRITE,
+          beforeWrite: async () => { if (await resolve(r, ref, false) !== null) { back = true; signal('user-error', 'created again'); } } });
+      } catch (e) {
+        if (back) return { kind: 'done', text: `${said}; it was created again meanwhile, so the settings under its name were left` };
+        return { kind: 'failed', text: `${said}, but its settings were not removed: ${shown(Ed.errorText(e))}` };
+      }
+      if (ended(c)) return { kind: 'unknown', text: `${said}; whether its settings were removed is not known: ${cut(c)} (see *vc-process*)` };
+      if (c.code !== 0 && !/no such section/.test(c.err)) return { kind: 'failed', text: `${said}, but its settings were not removed: ${reason(c)} (see *vc-process*)` };
+      return { kind: 'done', text: said + '.' };
+    } };
 } };
 /* t t: a lightweight tag at a commit; never signed, whatever tag.gpgSign says (a signed tag is annotated, and its
    message would need an editor). */
@@ -3309,6 +3372,8 @@ const stashPushKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r
     async run(child) {
       const x = await child(args, WRITE);
       if (ended(x)) return x;
+      /* z i with nothing staged: git says so (on its output or its error, by version), and fails */
+      if (x.code !== 0 && /^No staged changes$/m.test(x.out + '\n' + x.err)) return { kind: 'done', text: 'No staged changes' };
       if (x.code !== 0) return gitFailed(x, 'Nothing stashed');
       return { kind: 'done', text: firstLine(x.out) || 'Stashed' };
     } };
@@ -3322,6 +3387,34 @@ async function stashOf(r: VcRepo, t: VcWriteOperand): Promise<GitStash> {
 /* A stash's place, checked against its commit: pop and drop need a reflog selector, not a commit. */
 const stashThere = async (r: VcRepo, s: GitStash) =>
   await resolve(r, 'refs/' + s.name) === s.oid || isStale(`The stashes changed since ${s.name} was shown: g r reads them again`);
+/* QUESTION for stash S, refused when too long to ask whole, saying the git command (VERB) that does it instead. */
+function stashQuestion(s: GitStash, question: string, verb: 'drop' | 'pop', done: string): string {
+  if (question.length > QUESTION_LENGTH)
+    signal('user-error', `${s.name} is not ${done} here: its subject is too long to ask about whole; git stash ${verb} ${s.name} ${verb}s it`);
+  return question;
+}
+/* Stash S dropped by its place, then checked by git's own line (`Dropped refs/stash@{N} (OID)`) to be S's commit: a
+   stash pushed by another program as the drop starts shifts the places, and git drops that one. That one is then
+   stored back (at stash@{0}, under its subject), RESTORING told first so that the witness, which would find the
+   places changed, lets it run. Gives git's result when it dropped S or failed, else what happened. */
+async function dropStash(r: VcRepo, s: GitStash, child: VcWriteChild, restoring: () => void): Promise<EdProcResult | VcWriteOutcome> {
+  const x = await child(['stash', 'drop', 'refs/' + s.name], WRITE);
+  if (ended(x) || x.code !== 0) return x;
+  const gone = /^Dropped refs\/stash@\{\d+\} \(([0-9a-f]+)\)$/m.exec(x.out)?.[1];
+  if (gone === s.oid) return x;
+  if (!gone || !OID.test(gone)) return { kind: 'unknown', text: 'git did not say which stash it dropped (see *vc-process*): g r reads the stashes again' };
+  restoring();
+  const y = await Vc.run(r, ['log', '--max-count=1', '--format=%s', gone, '--'], { ...READ, lossy: true });
+  const subject = y.code === 0 && !badRead(y) ? y.out.replace(/\n$/, '') : '';
+  const dropped = `another stash was pushed as the drop started, and git dropped it (${gone.slice(0, 7)} ${shown(subject)}) instead`;
+  const by = `git stash store -m '${subject.replace(/'/g, `'\\''`)}' ${gone} puts it back`;
+  let z: EdProcResult;
+  try { z = await child(['stash', 'store', '-m', subject || 'Stash dropped by mistake', gone], WRITE); }
+  catch (e) { return { kind: 'failed', text: `${dropped}; it was not put back: ${shown(Ed.errorText(e))}; ${shown(by)}` }; }
+  if (ended(z)) return { kind: 'unknown', text: `${dropped}; whether it was put back is not known: ${cut(z)}; git stash list shows the stashes, ${shown(by)}` };
+  if (z.code !== 0) return { kind: 'failed', text: `${dropped}; it was not put back: ${reason(z)}; ${shown(by)}` };
+  return { kind: 'failed', text: `${dropped}; it is back, as stash@{0}` };
+}
 /* z a and z p: a stash applied by its commit, with its staged changes staged again; when those do not apply to the
    index (git says so and changes nothing), applied again without, its changes then unstaged. A conflict stops it,
    said with its files, the stash kept. Nothing is applied while a conflict is left, nor, when the stash carries
@@ -3335,10 +3428,11 @@ const stashApplyKind: VcWriteOp = { backend: 'git', operands: ['stash'], async p
   const staged = await stagedFiles(r), them = staged.length === 1 ? 'it' : 'them';
   if (staged.length && await stashHasIndex(r, s)) signal('user-error', `${s.name} not ${done}: ${listed(staged)} ${staged.length === 1 ? 'is' : 'are'} staged, and git would unstage ${them}; commit, unstage (u) or stash (z z) ${them} first`);
   const index = JSON.stringify(staged);
-  let applied = false;
-  return { class: pop ? 'destructive' : 'plain', question: pop ? `Pop ${s.name} ${whole(s.subject)} (applied, then dropped)?` : undefined,
+  let applied = false, restoring = false;
+  return { class: pop ? 'destructive' : 'plain', question: pop ? stashQuestion(s, `Pop ${s.name} ${whole(s.subject)} (applied, then dropped)?`, 'pop', 'popped') : undefined,
     name: pop ? 'git stash pop' : 'git stash apply', refresh: () => refreshViews(r),
     async witness() {
+      if (restoring) return true;
       await stashThere(r, s);
       if (!applied && ((await conflicted(r)).length || JSON.stringify(await stagedFiles(r)) !== index))
         isStale(`The index changed since the plan; ${s.name} not ${done}`);
@@ -3360,8 +3454,9 @@ const stashApplyKind: VcWriteOp = { backend: 'git', operands: ['stash'], async p
       if (!pop) return { kind: 'done', text: `${s.name} applied${also}` };
       applied = true;
       const kept = (why: string): VcWriteOutcome => ({ kind: 'failed', text: `${s.name} applied${also}, but not dropped: ${why}; z k drops it` });
-      let d: EdProcResult;
-      try { d = await child(['stash', 'drop', 'refs/' + s.name], WRITE); } catch (e) { return kept(shown(Ed.errorText(e))); }
+      let d: EdProcResult | VcWriteOutcome;
+      try { d = await dropStash(r, s, child, () => { restoring = true; }); } catch (e) { return kept(shown(Ed.errorText(e))); }
+      if (!('code' in d)) return d.kind === 'failed' ? kept(d.text) : { kind: d.kind, text: `${s.name} applied${also}; ${d.text}` };
       if (ended(d)) return { kind: 'unknown', text: `${s.name} applied${also}; whether it was dropped is not known: g r reads the stashes again` };
       if (d.code !== 0) return kept(`${reason(d)} (see *vc-process*)`);
       return { kind: 'done', text: `${s.name} popped${also}` };
@@ -3371,10 +3466,12 @@ const stashApplyKind: VcWriteOp = { backend: 'git', operands: ['stash'], async p
 const stashDropKind: VcWriteOp = { backend: 'git', operands: ['stash'], async prepare(r, [t], options) {
   takes(options, '', 'git-stash-drop');
   const s = await stashOf(r, t);
-  return { class: 'destructive', question: `Drop ${s.name} ${whole(s.subject)}?`, name: 'git stash drop', refresh: () => refreshViews(r),
-    witness: () => stashThere(r, s),
+  let restoring = false;
+  return { class: 'destructive', question: stashQuestion(s, `Drop ${s.name} ${whole(s.subject)}?`, 'drop', 'dropped'), name: 'git stash drop', refresh: () => refreshViews(r),
+    witness: async () => restoring || stashThere(r, s),
     async run(child) {
-      const x = await child(['stash', 'drop', 'refs/' + s.name], WRITE);
+      const x = await dropStash(r, s, child, () => { restoring = true; });
+      if (!('code' in x)) return x.kind === 'failed' ? { kind: 'failed', text: `${s.name} not dropped: ${x.text}` } : { kind: x.kind, text: `${s.name}: ${x.text}` };
       if (ended(x)) return x;
       if (x.code !== 0) return gitFailed(x, `${s.name} not dropped`);
       return { kind: 'done', text: firstLine(x.out).replace(/^Dropped refs\/stash@/, 'Dropped stash@') || `Dropped ${s.name}` };
@@ -3411,7 +3508,7 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
     try { return await read(); } finally { release?.(); }
     async function read() {
     const point = v.rows('commit', false)[0]?.value;
-    const ref = (name: string) => issue('ref', { value: name, label: shortRef(name) });
+    const ref = (name: string, oid?: string) => issue('ref', { value: name, label: shortRef(name), oid });
     const commit = (oid: string) => issue('commit', { value: oid, label: oid.slice(0, 7) });
     /* a ref offered (or a short name of one alone), else the commit a revision typed names */
     const revision = async (refs: GitRefs, rev: string, none: string, what: string) => {
@@ -3455,7 +3552,8 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
         const at = await revAt(r, { commit: point }, refs, current), others = [...refs.heads.keys()].filter(n => n !== current);
         const pick = await ask('Delete branch', others, at !== undefined && at !== current && refs.heads.has(at) ? at : undefined, true);
         if (!pick || !refs.heads.has(pick)) signal('user-error', `Not a branch: ${shown(pick)}`);
-        return L.list(L.list(ref('refs/heads/' + pick)), L.NIL);
+        /* with the commit the listing showed it at: the delete is of that commit */
+        return L.list(L.list(ref('refs/heads/' + pick, refs.heads.get(pick))), L.NIL);
       }
       case 'tag-create': {
         const refs = await readRefs(r), tag = await name('Tag name: ', 'tag');

@@ -7,13 +7,15 @@
 ;; plan checks again. Deleting a branch not fully merged, deleting a tag,
 ;; popping and dropping a stash ask the host's question, which only a fresh key
 ;; answers. They wait for the write, so they run as cooperative commands; the
-;; views are read again after anything that may have written.
+;; views are read again after anything that may have written, the outcome said
+;; first (an error as the refresh ends, even when it is quit), so that a C-g
+;; meanwhile does not lose it.
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
                         (stash-pop . "popped") (stash-drop . "dropped")))
 (define (git--said view which outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
-      ((done) (%git-refresh-views view) (message "~a" text))
+      ((done) (message "~a" text) (%git-refresh-views view))
       ;; n says what was not done; a key that was not fresh says why too
       ((declined)
        (let ((past (assq which git--not-done)))
@@ -22,9 +24,9 @@
       ((cancelled) (message "~a" text))
       ((pending) #f)
       ;; a conflict: what to do next is said, the stash kept
-      ((stopped) (%git-refresh-views view) (message "~a" text))
-      ((failed unknown) (%git-refresh-views view) (signal 'process-error text))
-      ((stale) (%git-refresh-views view) (user-error "~a" text))
+      ((stopped) (message "~a" text) (%git-refresh-views view))
+      ((failed unknown) (unwind-protect (%git-refresh-views view) (signal 'process-error text)))
+      ((stale) (unwind-protect (%git-refresh-views view) (user-error "~a" text)))
       (else (user-error "~a" text)))))
 (define (git--write op which)
   (let* ((view (current-buffer)) (read (and (%git-ref-check view) (%git-ref-read view which))))

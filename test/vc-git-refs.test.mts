@@ -1147,3 +1147,243 @@ test('b b with a buffer visiting a file the checkout changes: as the native comm
   assert.equal(visiting.text, 'main\n');
   assert.equal(visiting.modified, false);
 });
+
+/* ---------- what two readers found, each case in a repository of its own ---------- */
+/* The minibuffer's prompt once it starts with P. */
+const askedLike = async (p: string) => { await until(() => !!(E.mini && E.mini.prompt?.startsWith(p)), `a prompt starting ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
+/* The exit of the first child whose argv PICK accepts runs THEN first: git has read what it read. */
+const afterExit = (pick: (argv: string[]) => boolean, then: () => void) => {
+  const spawn = proc.spawn;
+  let n = 0;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (k, d) => { if (k === 'exit' && !n && pick(argv)) { n++; then(); } on(k, d); });
+  return { count: () => n, restore: () => { proc.spawn = spawn; } };
+};
+
+for (const k of ['z k', 'z p'] as const) test(`${k}: a stash another program pushes as the drop starts is put back, and the outcome says what git dropped`, async () => {
+  const dir = await repoOf(`drop-shifted-${k === 'z k' ? 'drop' : 'pop'}`);
+  /* the intruder: a stash commit, stored as another program would as the drop child starts */
+  write(path.join(dir, 'a.txt'), 'intruder\n'); git(dir, 'stash', 'push', '-qm', 'intruder');
+  const intruder = rev(dir, 'stash@{0}');
+  git(dir, 'stash', 'drop', '-q');
+  write(path.join(dir, 'a.txt'), 'mine\n'); git(dir, 'stash', 'push', '-qm', 'mine');
+  const mine = rev(dir, 'stash@{0}');
+  await statusOf(dir);
+  goTo(lines()[0]);
+  if (k === 'z k') { await keys(k); await asked('Drop stash (stash@{0}): '); await keys('RET'); await question('Drop stash@{0} On main: mine?'); }
+  else { await keys(k); await asked('Pop stash (stash@{0}): '); await keys('RET'); await question('Pop stash@{0} On main: mine (applied, then dropped)?'); }
+  let pushed = 0;
+  onSpawn = argv => { if (argv.includes('drop') && !pushed++) git(dir, 'stash', 'store', '-m', 'On main: intruder', intruder); };
+  const m = marked();
+  noKind();
+  try { await keys('y'); await done(m); } finally { onSpawn = null; }
+  assert.equal(pushed, 1);
+  assert.deepEqual(stashes(dir), ['stash@{0} On main: intruder', 'stash@{1} On main: mine'], 'neither stash lost');
+  assert.equal(rev(dir, 'stash@{0}'), intruder); assert.equal(rev(dir, 'stash@{1}'), mine);
+  assert.equal(lastKind(), 'failed', lastMessage());
+  const what = `another stash was pushed as the drop started, and git dropped it (${intruder.slice(0, 7)} On main: intruder) instead; it is back, as stash@{0}`;
+  assert.equal(lastMessage(), k === 'z k' ? `process-error: stash@{0} not dropped: ${what}`
+    : `process-error: stash@{0} applied, but not dropped: ${what}; z k drops it`);
+  if (k === 'z p') assert.equal(read(path.join(dir, 'a.txt')), 'mine\n', 'applied');
+});
+
+test('b x in a linked worktree of a bare repository: main, which the bare repository\'s HEAD names and no worktree has, is deleted', async () => {
+  const src = await repoOf('bare-src'), bare = path.join(root, 'bare.git'), bwt = path.join(root, 'bare-wt');
+  git(root, 'clone', '-q', '--bare', src, bare);
+  git(bare, 'worktree', 'add', '-q', '-b', 'feature', bwt, 'main');
+  await statusOf(bwt);
+  const m = marked();
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await answer('main'); await done(m);
+  assert.equal(lastKind(), 'done', lastMessage());
+  assert.deepEqual(branches(bwt), ['feature']);
+});
+
+test('b x in a reftable repository: what each worktree has checked out is read through git, so a merged branch is deleted and one checked out in a worktree refused', async () => {
+  const rt = mkdir('reftable'), rtw = path.join(root, 'reftable-wt');
+  git(rt, 'init', '-q', '-b', 'main', '--ref-format=reftable');
+  write(path.join(rt, 'a.txt'), 'base\n'); git(rt, 'add', '.'); git(rt, 'commit', '-qm', 'base');
+  git(rt, 'branch', 'merged'); git(rt, 'worktree', 'add', '-q', '-b', 'there', rtw);
+  assert.equal(read(path.join(rt, '.git', 'HEAD')), 'ref: refs/heads/.invalid\n');
+  await statusOf(rt);
+  let m = marked();
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await answer('merged'); await done(m);
+  assert.equal(lastKind(), 'done', lastMessage());
+  const n = proc.calls.length;
+  m = marked();
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await answer('there'); await done(m);
+  assert.equal(lastKind(), 'refused');
+  assert.equal(lastMessage(), `Not deleted: there is checked out in ${rtw}`);
+  assert.deepEqual(writes(n), []);
+  assert.deepEqual(branches(rt), ['main', 'there']);
+});
+
+test('b x: a worktree whose HEAD names a symbolic ref to a branch protects that branch; a worktree whose directory is gone still counts, as for git branch -D', async () => {
+  const chain = await repoOf('chain'), cwt = path.join(root, 'chain-wt'), gwt = path.join(root, 'chain-gone');
+  git(chain, 'branch', 'topic'); git(chain, 'worktree', 'add', '-q', '-b', 'own', cwt);
+  git(chain, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/topic'); git(cwt, 'symbolic-ref', 'HEAD', 'refs/heads/alias');
+  git(chain, 'worktree', 'add', '-q', '-b', 'gone', gwt); fs.rmSync(gwt, { recursive: true });
+  await statusOf(chain);
+  for (const [name, where] of [['topic', cwt], ['gone', gwt]]) {
+    const n = proc.calls.length, m = marked();
+    noKind();
+    await keys('b x'); await askedLike('Delete branch'); await answer(name); await done(m);
+    assert.equal(lastKind(), 'refused', `${name}: ${lastMessage()}`);
+    assert.equal(lastMessage(), `Not deleted: ${name} is checked out in ${where}`);
+    assert.deepEqual(writes(n), [], name);
+  }
+  assert.equal(rev(chain, 'refs/heads/topic'), rev(chain, 'main'), 'topic kept');
+});
+
+for (const what of ['rewound', 're-pointed'] as const) test(`b x: the count that decides whether it asks is of the tip and upstream the witness checks; the upstream ${what} meanwhile is stale`, async () => {
+  const dir = await repoOf(`merged-snapshot-${what}`);
+  const base = rev(dir, 'main');
+  git(dir, 'switch', '-qc', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'x'); git(dir, 'switch', '-q', 'main');
+  const tip = rev(dir, 'fork');
+  git(dir, 'branch', 'up', tip);
+  git(dir, 'config', 'branch.fork.remote', '.'); git(dir, 'config', 'branch.fork.merge', 'refs/heads/up');
+  /* fork is merged into its upstream up; rewound, or the upstream set to main, it is not */
+  const change = what === 'rewound' ? () => git(dir, 'update-ref', 'refs/heads/up', base) : () => git(dir, 'config', 'branch.fork.merge', 'refs/heads/main');
+  await statusOf(dir);
+  const m = marked(), n = proc.calls.length;
+  noKind();
+  await keys('b x'); await askedLike('Delete branch'); await ed.type('fork');
+  await heldAt('--count', () => Ed.feedKey('RET', true, undefined, true), change);
+  await done(m);
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.equal(lastMessage(), "Branch fork's upstream or HEAD changed while asking; nothing deleted");
+  assert.deepEqual(writes(n), []);
+  assert.equal(rev(dir, 'fork'), tip, 'not deleted');
+});
+
+test('b x deletes the commit its picker listed: a branch replaced while the picker is open is stale, not deleted', async () => {
+  const dir = await repoOf('listed-oid');
+  const base = rev(dir, 'main');
+  git(dir, 'switch', '-qc', 'fork'); git(dir, 'commit', '--allow-empty', '-qm', 'unmerged'); git(dir, 'switch', '-q', 'main');
+  await statusOf(dir);
+  const m = marked(), n = proc.calls.length;
+  noKind();
+  await keys('b x'); await askedLike('Delete branch');
+  git(dir, 'update-ref', 'refs/heads/fork', base); // merged now: no question would be asked
+  await answer('fork'); await done(m);
+  assert.ok(!E.prompt, 'nothing asked');
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.equal(lastMessage(), 'Branch fork changed since it was listed; nothing deleted');
+  assert.deepEqual(writes(n), []);
+  assert.equal(rev(dir, 'fork'), base, 'not deleted');
+});
+
+test('b b of a tag moved as its commit is read: the detached checkout is of the commit the witness checks, so it is stale', async () => {
+  const dir = await repoOf('detach-oid');
+  const base = rev(dir, 'main');
+  git(dir, 'commit', '--allow-empty', '-qm', 'later');
+  const later = rev(dir, 'HEAD');
+  git(dir, 'tag', 'v', base);
+  await statusOf(dir);
+  const m = marked();
+  noKind();
+  await keys('b b'); await askedLike('Checkout'); await ed.type('refs/tags/v');
+  const moved = afterExit(argv => argv.some(a => a.startsWith('refs/tags/v')), () => git(dir, 'tag', '-f', 'v', later));
+  try { await keys('RET'); await done(m); } finally { moved.restore(); }
+  assert.equal(moved.count(), 1);
+  assert.equal(lastKind(), 'stale', lastMessage());
+  assert.equal(headName(dir), 'main', 'nothing checked out');
+});
+
+test('b x: the settings of a branch created again after the delete are left, and said', async () => {
+  const dir = await repoOf('settings-again');
+  const tip = rev(dir, 'main');
+  git(dir, 'branch', 'gone');
+  git(dir, 'config', 'branch.gone.description', 'old');
+  await statusOf(dir);
+  const again = afterExit(argv => argv.includes('update-ref'), () => { git(dir, 'branch', 'gone'); git(dir, 'config', 'branch.gone.description', 'new'); });
+  const m = marked();
+  noKind();
+  try { await keys('b x'); await askedLike('Delete branch'); await answer('gone'); await done(m); } finally { again.restore(); }
+  assert.equal(again.count(), 1);
+  assert.equal(git(dir, 'config', 'branch.gone.description').trim(), 'new', 'the new branch\'s settings kept');
+  assert.equal(lastKind(), 'done');
+  assert.equal(lastMessage(), `Deleted branch gone (was ${tip.slice(0, 7)}); it was created again meanwhile, so the settings under its name were left`);
+});
+
+test('b x: a settings removal that was cut says its result is unknown', async () => {
+  const dir = await repoOf('settings-cut');
+  const tip = rev(dir, 'main');
+  git(dir, 'branch', 'gone');
+  git(dir, 'config', 'branch.gone.description', 'cut');
+  await statusOf(dir);
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (k, d) => on(k, k === 'exit' && argv.includes('--remove-section') ? { ...(d as ProcExit), signal: 'SIGKILL' } : d));
+  const m = marked();
+  noKind();
+  try { await keys('b x'); await askedLike('Delete branch'); await answer('gone'); await done(m); } finally { proc.spawn = spawn; }
+  assert.equal(lastKind(), 'unknown');
+  assert.equal(lastMessage(), `process-error: Deleted branch gone (was ${tip.slice(0, 7)}); whether its settings were removed is not known: Killed by SIGKILL (see *vc-process*)`);
+  assert.deepEqual(branches(dir), ['main']);
+});
+
+for (const end of ['done', 'failed'] as const) test(`C-g while the views are read again after a write: the outcome (${end}) is said once`, async () => {
+  const dir = await repoOf(`refresh-quit-${end}`);
+  git(dir, 'switch', '-qc', 'other'); write(path.join(dir, 'a.txt'), 'other\n'); git(dir, 'commit', '-qam', 'other'); git(dir, 'switch', '-q', 'main');
+  const base = short(dir, 'main');
+  if (end === 'failed') write(path.join(dir, 'a.txt'), 'in the way\n');
+  await statusOf(dir);
+  const m = marked();
+  if (end === 'done') { await keys('t t'); await asked('Tag name: '); await answer('v'); await askedLike('Tag v at'); }
+  else { await keys('b b'); await askedLike('Checkout'); await ed.type('other'); }
+  await heldAt('status', () => Ed.feedKey('RET', true, undefined, true), () => Ed.feedKey('C-g', true));
+  const said = await settled(m);
+  const text = end === 'done' ? `Tag v at ${base} base`
+    : 'process-error: Not checked out: your local changes to a.txt would be overwritten; commit or stash them (z z) first';
+  assert.equal(said.filter((l: string) => l === text).length, 1, said.join('\n'));
+  assert.deepEqual(tags(dir), end === 'done' ? ['v'] : []);
+});
+
+test('a stash question escapes a literal backslash, so a subject with the six characters \\u{202e} never reads as one with the character', async () => {
+  const dir = await repoOf('backslash');
+  write(path.join(dir, 'a.txt'), 'literal\n'); git(dir, 'stash', 'push', '-qm', 'a\\u{202e}b');
+  await statusOf(dir);
+  const m = marked();
+  await keys('z k'); await asked('Drop stash (stash@{0}): '); await keys('RET');
+  await question('Drop stash@{0} On main: a\\\\u{202e}b?');
+  await keys('n'); await done(m);
+  assert.equal(stashes(dir).length, 1);
+});
+
+test('z k and z p of a stash whose question is too long to ask whole: refused, saying the git stash command to run instead', async () => {
+  const dir = await repoOf('long-subject');
+  write(path.join(dir, 'a.txt'), 'long\n'); git(dir, 'stash', 'push', '-qm', 'x'.repeat(600));
+  await statusOf(dir);
+  for (const [k, verb, said] of [['z k', 'Drop', 'stash@{0} is not dropped here: its subject is too long to ask about whole; git stash drop stash@{0} drops it'],
+    ['z p', 'Pop', 'stash@{0} is not popped here: its subject is too long to ask about whole; git stash pop stash@{0} pops it']]) {
+    const n = proc.calls.length, m = marked();
+    noKind();
+    goTo(lines()[0]);
+    await keys(k); await asked(`${verb} stash (stash@{0}): `); await keys('RET'); await done(m);
+    assert.ok(!E.prompt, `${k}: nothing asked`);
+    assert.equal(lastKind(), 'refused', k);
+    assert.equal(lastMessage(), said, k);
+    assert.deepEqual(writes(n), [], k);
+  }
+  assert.equal(stashes(dir).length, 1);
+});
+
+test('z i with nothing staged says so plainly; b c blocked by local changes is a process-error, as b b', async () => {
+  const dir = await repoOf('nothing-staged');
+  git(dir, 'switch', '-qc', 'other'); write(path.join(dir, 'a.txt'), 'other\n'); git(dir, 'commit', '-qam', 'other'); git(dir, 'switch', '-q', 'main');
+  write(path.join(dir, 'a.txt'), 'unstaged\n');
+  await statusOf(dir);
+  let m = marked();
+  await keys('z i'); await asked('Stash the staged changes, message: '); await answer(''); await done(m);
+  assert.equal(lastMessage(), 'No staged changes');
+  assert.deepEqual(stashes(dir), []);
+  m = marked();
+  noKind();
+  await keys('b c'); await askedLike('Create and checkout branch starting at'); await answer('other');
+  await asked('Name for new branch: '); await answer('blocked'); await done(m);
+  assert.equal(lastKind(), 'failed');
+  assert.equal(lastMessage(), 'process-error: No branch created: your local changes to a.txt would be overwritten; commit or stash them (z z) first');
+  assert.equal(rev(dir, 'refs/heads/blocked'), '');
+});
