@@ -194,7 +194,7 @@ test('c w rewords the last commit alone: the staged changes stay staged, no pre-
   assert.deepEqual(commits().at(-1)!.argv.slice(-6), ['--amend', '--only', '--no-verify', '--cleanup=verbatim', '-F', '-']);
   /* c f on the second commit's line in Recent commits: fixup! second, the staged change in it, the hooks run */
   const row = `${short(work, 'HEAD~1')} second`;
-  await until(() => lines().includes(row), 'the reworded status');
+  await statusOf(work);
   goTo(row);
   const n = commits().length, m = marked();
   noKind();
@@ -238,6 +238,7 @@ test('a fixup of a typed revision asks, naming the commit it resolved to; n comm
   /* a commit not in HEAD's history is refused: autosquash would not fix it up */
   stage(work, 'b.txt', 'B3\n');
   git(work, 'branch', 'aside', 'HEAD~1'); git(work, 'update-ref', 'refs/heads/aside', git(work, 'commit-tree', '-p', 'HEAD~1', '-m', 'aside', 'HEAD^{tree}').trim());
+  await statusOf(work);
   await keys('c f'); await ed.type('aside\n');
   await until(() => /is not in HEAD's history/.test(lastMessage()), 'the refusal');
   assert.equal(commits().length, n + 1);
