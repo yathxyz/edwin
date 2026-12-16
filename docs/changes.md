@@ -30,6 +30,27 @@
   command asks (`g r`, or the log finishing a read), the command says "The view or its listing changed; nothing
   chosen". C-g once a write has started lets it run to its end, and the outcome is said once, also when the C-g
   comes while the views are read again after it.
+- Git's resets (`O s`, `O m`, `O h`) and discard (`x` in the status view) are now Scheme in
+  `scm/worktree-git.scm`, with the same keys, prompts and completion. The resets now work only in a Git status or
+  log view, as the other history commands do. `O m` and `O h` now name the files they discard ("Mixed reset main
+  to 1a2b3c4 fix, discarding the staged changes to a.txt from the index (leaving the work tree as is)?", "Hard
+  reset main to 1a2b3c4 fix, discarding the uncommitted changes to a.txt, and overwriting 2 untracked files d/y,
+  x?"), every untracked file `O h` overwrites is named, not the first three, and a question too long to show
+  whole is refused with the `git reset` to run in a terminal; `x` on a part's heading names each file it
+  discards, and one too long to show whole says to discard them one at a time. Commit subjects and file names are
+  shown with control and bidi characters and backslashes escaped. `O h` now refuses, without asking, where a file
+  it would overwrite cannot be verified (inside a repository of its own, or a name that is not UTF-8); it used to
+  name them and ask. All three resets are refused while a merge, cherry-pick or revert is in progress ("Not reset:
+  a merge is in progress; m a aborts it"); they still work while a rebase stops. `O s` now moves the branch with
+  `git update-ref` and the commit it read, so a branch another program moved meanwhile is not reset ("HEAD moved
+  as the reset started; nothing reset"); its reflog entry is git reset's. HEAD moved, or a file `O m` or `O h`
+  affects written or created, after the question says "HEAD moved since the plan; nothing reset" or "The files or
+  the index the reset affects changed since the plan; nothing reset". `x` now says what it did ("Discarded the
+  unstaged changes to a.txt", "Deleted untracked x"); one that git stops partway says which files it discarded
+  and which not, and why ("Deleted d1/, but not d2/: failed to remove d2/ro/g: Permission denied"). `x` with no
+  lines selected in a hunk ("No change selected") is now an error, not a message. The resets and `x` are refused
+  while a fetch or push runs, before anything is asked, and a `y` from a keyboard macro says why nothing was
+  done. C-g once the write has started lets it run to its end, and its outcome is said once.
 
 ## 0.18.0
 

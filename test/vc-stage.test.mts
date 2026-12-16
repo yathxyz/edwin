@@ -1,4 +1,5 @@
-// Staging, unstaging and discarding in git's status buffer (src/vc-git.ts: s, u and x) in the headless runtime,
+// Staging, unstaging and discarding in git's status buffer (src/vc-git.ts: s, u and x; x is Scheme, scm/worktree-git.scm,
+// over the write interface, its rules tested in vc-git-reset.test.mts) in the headless runtime,
 // with real git from PATH through Ed.proc over fake-proc.mts's host.proc, in throwaway repositories under a
 // throwaway HOME; host.files.tree is node:fs, as host-native.ts has it. After each action the index (`git show
 // :PATH`) or the work tree is compared with the text it must hold.
@@ -311,7 +312,7 @@ test('x on staged changes takes them out of the index and the work tree; refused
   lastStaged('modified   b.txt…');
   assert.ok(Ed.lineNoB(E.current, E.current.pt) > lineOf(lines().find(l => l.startsWith('Staged changes'))!));
   await keys('x'); await keys('y');
-  assert.match(lastMessage(), /git apply failed \(exit 1\): see \*vc-process\*/);
+  assert.equal(lastMessage(), 'process-error: Not discarded: b.txt: does not match index (see *vc-process*)');
   assertIndex(work, 'b.txt', 'B\n');
   assert.equal(read(path.join(work, 'b.txt')), 'BB\n');
   /* a new file staged, discarded: gone from both */

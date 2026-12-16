@@ -1,17 +1,20 @@
-;;; worktree-git.scm --- Git's checkout, branches, tags and stashes
+;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets and discards
 
-;; b b, b c, b n, b m, b x, t t, t x, z z, z i, z a, z p and z k in a Git status
-;; or log view: the host reads in the minibuffer what each acts on
-;; (%git-ref-read), with its prompts, the row at point as the default and
+;; b b, b c, b n, b m, b x, t t, t x, z z, z i, z a, z p, z k, O s, O m and O h
+;; in a Git status or log view: the host reads in the minibuffer what each acts
+;; on (%git-ref-read), with its prompts, the row at point as the default and
 ;; completion, and gives it back as targets of the view and options, which the
-;; plan checks again. Deleting a branch not fully merged, deleting a tag,
-;; popping and dropping a stash ask the host's question, which only a fresh key
-;; answers. They wait for the write, so they run as cooperative commands; the
+;; plan checks again. x in the status view takes the file, hunk or part at point,
+;; or the lines of the Visual selection, as the view's own target. Deleting a
+;; branch not fully merged, deleting a tag, popping and dropping a stash, a
+;; mixed or hard reset and a discard ask the host's question, which only a fresh
+;; key answers. They wait for the write, so they run as cooperative commands; the
 ;; views are read again after anything that may have written, the outcome said
 ;; first (an error as the refresh ends, even when it is quit), so that a C-g
 ;; meanwhile does not lose it.
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
-                        (stash-pop . "popped") (stash-drop . "dropped")))
+                        (stash-pop . "popped") (stash-drop . "dropped")
+                        (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")))
 (define (git--said view which outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -68,10 +71,31 @@
 (define-command (git-tag-delete)
   "Delete a tag (t x), after asking."
   (git--write 'git-tag-delete 'tag-delete))
+(define-command (git-reset-soft)
+  "Reset HEAD to the commit at point, or one asked for (O s): the index and the work tree stay."
+  (git--write 'git-reset 'reset-soft))
+(define-command (git-reset-mixed)
+  "Reset HEAD and the index to the commit at point, or one asked for (O m), after asking, with the staged files named: the work tree stays."
+  (git--write 'git-reset 'reset-mixed))
+(define-command (git-reset-hard)
+  "Reset HEAD, the index and the work tree to the commit at point, or one asked for (O h), after asking, with every file whose changes are lost named, and every untracked file it overwrites."
+  (git--write 'git-reset 'reset-hard))
+(define-command (git-status-discard)
+  "Discard what is at point, after asking (x): delete an untracked file or directory; put an unstaged file, hunk or the selected lines back as the index has them; take a staged one out of both the index and the work tree (refused where the work tree has other changes there). On a part's heading, every file of it, each named in the question. A conflict and a submodule are not discarded."
+  (unless (eq? (major-mode) 'git-status-mode) (user-error "Not a git status buffer"))
+  (let ((view (current-buffer)))
+    (%git-ref-check view)
+    (let ((files (if (evil-visual-state?)
+                     (vc-write-targets view 'file)
+                     (let ((file (vc-write-target view 'file))) (if file (list file) '())))))
+      (if (null? files)
+          (message "Nothing to discard here")
+          (git--said view 'discard (vc-write-run view 'git-discard files '()))))))
 
 (define git--commands '(git-checkout git-branch-create git-branch-new git-branch-delete git-branch-rename
                                      git-stash git-stash-index git-stash-apply git-stash-pop git-stash-drop
-                                     git-tag-create git-tag-delete))
+                                     git-tag-create git-tag-delete
+                                     git-reset-soft git-reset-mixed git-reset-hard git-status-discard))
 (for-each set-command-cooperative! git--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) git--commands)
 (provide 'worktree-git)

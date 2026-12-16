@@ -843,7 +843,7 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
     question says "as of the last fetch".
 
 Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, tests in
-`test/vc-git-refs.test.mts`; the resets stay native, in `test/vc-history.test.mts`):
+`test/vc-git-refs.test.mts`; the resets were still native then, see Row 9 as built):
 
 - Nine kinds: `git-checkout` (one `ref` or `commit`), `git-branch-create` (`ref` or `commit`; a name and
   `switch?`), `git-branch-rename` (`ref`; a name), `git-branch-delete` (`ref`), `git-tag-create` (`commit`; a
@@ -968,6 +968,69 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
     native remote and sequencer commands and the jj commands, where a colocated jj workspace shares the root key
     with Git views of the same directory and would no longer share a common-directory key, and the suites set it
     by path.
+
+Row 9 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-reset.test.mts`, the discard's
+hunk, line and preimage cases still in `test/vc-stage.test.mts`; `test/vc-history.test.mts` is gone):
+
+- Two kinds. `git-reset` takes one `commit` and one option, the symbol `soft`, `mixed` or `hard`; any other
+  option is `refused`. `git-discard` takes one `file` and no options. `O s`, `O m` and `O h` read their commit
+  through `%git-ref-read` (`reset-soft`, `reset-mixed`, `reset-hard`) with the native prompts, defaults and
+  completion, as row 8's commands do. `x` takes the `file` target at point, or each in a Visual selection.
+- `file` is a new target kind of the Git status view. Its value is the row's part, path, hunk and selected
+  lines as JSON; the kind maps it back through the view's current model, so the generic check (this view, this
+  listing) is what refuses a target from another status view or an older listing, before any question.
+- One read builds the question and is the witness. For a reset it is HEAD (its ref and commit), the sequencer
+  state, for `mixed` and `hard` the index file's revision (pinned before status reads it), the tracked files with
+  changes and, for `hard`, the untracked files it would overwrite (`overwritten`, unchanged). Each file a hard
+  reset discards or overwrites is also identified on disk (`statusPlaces`), so a dirty file written again with the
+  same status is `stale` too. The witness re-reads all of it in `beforeWrite`, after the question, and any
+  difference is `stale`. For a discard the witness is the native preimage check (`checkPreimages`), built once at
+  prepare and run again in `beforeWrite`.
+- Compare-and-swap HEAD. `O s` does not run `git reset --soft`: it runs `git update-ref -m "reset: moving to
+  OID" --stdin` with `update refs/heads/BRANCH NEW OLD` and `update ORIG_HEAD OLD` (`option no-deref` and
+  `update HEAD NEW OLD` when HEAD is detached; OLD is the zero oid on an unborn branch, which must then still not exist), so a branch moved after the witness
+  is not moved; update-ref failing with HEAD moved is `stale`. Updating the branch through its own name still
+  writes HEAD's reflog. `git reset --mixed` and `--hard` have no compare-and-swap form; after the child the kind
+  reads ORIG_HEAD, which git reset sets to the commit it moved from, and one that is not the commit the witness
+  read is `unknown` and says so (on an unborn branch there is no ORIG_HEAD to check) ("…but HEAD may have moved as git reset started: ORIG_HEAD is at X, not Y; git
+  reflog shows where it was").
+- Special states. A merge, cherry-pick or revert in progress refuses every mode, naming the key that aborts it: a
+  reset there leaves the sequencer's state pointing at commits HEAD no longer has. A rebase or am stopped is
+  allowed, since resetting while stopped at an edit is how a commit is split; HEAD is then detached and the
+  outcome says "HEAD reset to …". An unborn branch is created by `O s` and filled by `O m`. A linked worktree
+  resets its own HEAD and work tree.
+- Hard resets that cannot be verified are refused, not asked: a lost path inside a repository of its own (which
+  `ls-files` does not look into) or with a name that is not UTF-8 has no identity to witness, so a question about
+  it could never be honoured. The refusal names the paths and the `git reset --hard OID` to run in a terminal.
+- Questions. Commit subjects go through `whole` (controls, bidi, backslashes escaped); paths through `pathLabel`,
+  which escapes the same and the list separators. Every file is named, sorted and deduplicated; a question over
+  512 characters is refused, saying what to run instead (`git reset --MODE OID` in a terminal for a reset; `x` on
+  each file for a part; git in a terminal for one file whose name alone is too long).
+- Odd paths. Discard passes literal pathspecs after `--` to `checkout` and `clean`, and hunks and lines as a
+  patch on `git apply`'s stdin, as the native command did; the suite discards `-f`, `new\nline`, `:(glob)*` and
+  `*` one by one and checks the others are untouched.
+- Partial results. A discard is one child (`checkout`, `clean` or `apply` over every file of the part). It is not
+  split into a child per file: the witness of each file includes its parent directories, so discarding one file
+  would make the next one's witness `stale`. A child that fails or is cut after git started reads the status
+  again and says which files are gone and which are not ("Deleted d1/, but not d2/: WHY"), `failed`, or `unknown`
+  when cut or when the status cannot be read; git clean's own warning is the reason. "Between children" does not
+  arise in row 9.
+- Busy and cancel are the interface's: refused while a fetch or push runs, before anything is asked; C-g or a
+  killed view at the plan or the question is said once with nothing written; once the child has passed
+  `beforeWrite` the write is fenced and runs to its end, and the host says its outcome. The outcome is said before
+  the views are read again.
+
+Accepted limits, plainly:
+
+  - `O m` and `O h` cannot stop git reset from moving a HEAD another process moved between the witness and git's
+    own read: the window is the spawn, and the outcome is `unknown` with where ORIG_HEAD is, not `stale`.
+  - `O s`'s compare-and-swap is on the branch HEAD named at the witness. If another process re-points HEAD to a
+    different branch in that window, the old branch is moved and HEAD is not; update-ref offers no way to check a
+    symbolic ref and update its referent in one transaction (`symref-verify HEAD` with an update of its referent is
+    refused as two updates of HEAD).
+  - A discard's witness is a read, not a lock: a file written between `beforeWrite` and git's own read is
+    discarded as git finds it.
+  - A cancelled write runs to its end; the user cannot stop git once it has started.
 
 ## Open questions
 
