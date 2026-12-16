@@ -649,8 +649,10 @@ in
   # raises the run count. git's status buffer (src/vc-git.ts): a fixture repository with every section shown by
   # SPC g g, folded, refreshed, stepped through and visited; s, u and x staging, unstaging and discarding
   # files, hunks and selected lines (test/vc-stage.test.mts), the index compared with the blob each must leave.
-  # Committing (test/vc-commit.test.mts): c c, c a, c w and c f from the status buffer, the log and the index
-  # compared after each; hooks on commit and fixup, off on reword; a message a hook refused kept; save offered.
+  # Committing (test/vc-git-commit.test.mts): c c, c a, c w and c f, Scheme over the write interface, from the
+  # status buffer, the log and the index compared after each; hooks on commit and fixup, off on reword; a message
+  # git did not take kept; save offered; each clause of the plan's row (a fresh C-c C-c, stale, a published or
+  # typed commit asked about, untrusted, rejected, unknown) and hostile Scheme refused.
   # The log and revision buffers (test/vc-log.test.mts): a 1,000-commit fixture paged to its end with l l, + and
   # RET, each page read in the background from the tip the log opened on, the event loop held a few ms at most
   # (asserted under the 2 s frame deadline), the hashes compared with git log's; g r from HEAD;
@@ -818,12 +820,12 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off|save first:|separate consent' \
-          ${edwin}/edwin/test/vc-{commit,remote,rebase,sequencer}.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off' \
+          ${edwin}/edwin/test/vc-{remote,rebase,sequencer}.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';
