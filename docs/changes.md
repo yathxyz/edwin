@@ -9,10 +9,12 @@
   from origin?" (the remotes jj would choose, passed to it by name) and is refused when `git.fetch` holds a pattern
   Edwin cannot resolve to names. A push goes to the remote its question named (`git.push`, else the only remote,
   else origin), even if `git.push` changes meanwhile, and `p c` under the bookmark name its question named. A
-  sideways, backward or deleting push now says how many commits the remote drops, for all its bookmarks
-  together, and names the first three when they fit the question. A
-  remote whose own output says "Authentication failed" is reported as refusing the push, not as wanting
-  credentials. A push whose dry run has a line Edwin does not know is refused. A second remote
+  sideways, backward or deleting push now says how many commits the remote drops as of the last fetch, for all
+  its bookmarks together, and names the first three when they fit the question. Only git's and ssh's own words
+  for missing credentials make a failure say where credentials come from; a server saying "Authentication
+  failed" does not. `f a` names every remote to jj, so a remote added as it starts is not fetched from; it is
+  refused when a remote's name is one jj quotes. `f f` is refused when `git.fetch` is an empty list. `p c`
+  accepts any bookmark name jj prints bare, such as `review+ID`. A push whose dry run has a line Edwin does not know is refused. A second remote
   command is refused while another waits at its question, not only while one runs. Killing the log while a
   fetch or push runs, or cancelling it in the job list, now stops it, and says the remote may have been changed;
   once jj has finished with the remote, the checkout update after it always runs to its end. What ssh or the server

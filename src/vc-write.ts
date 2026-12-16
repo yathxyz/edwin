@@ -162,8 +162,8 @@ function bound(t: Ticket) {
   try { t.origin(); } catch (e) { halt('refused', Ed.errorText(e)); }
 }
 /* The pinned repository is still the one on disk: otherwise stale. */
-function identity(t: Ticket) {
-  if (t.cancelled) halt('cancelled', 'The plan was cancelled; nothing done');
+function identity(t: Ticket, recover = false) {
+  if (t.cancelled && !recover) halt('cancelled', 'The plan was cancelled; nothing done');
   try { t.binding(); Ed.checkWorktreeRepo(t.repo); } catch (e) { halt('stale', Ed.errorText(e)); }
 }
 function ticket(p: SchemeValue, ending = false) {
@@ -215,7 +215,11 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
     plans.set(t.plan, t); live.add(t);
     try {
       identity(t);
-      const prepared = await kind.prepare(v.repo, resolved, text, v);
+      /* cancelled while its reads run, a remote plan frees the root's remote slot at once: what it still reads it
+         may finish (reads only), and it is refused when they end */
+      t.abort = () => { t.cancelled = true; live.delete(t); };
+      let prepared: VcWritePrepared;
+      try { prepared = await kind.prepare(v.repo, resolved, text, v); } finally { t.abort = undefined; }
       identity(t); bound(t);
       const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
       if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
@@ -251,7 +255,9 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
    local write is fenced from cancellation once its first child passed beforeWrite, before Vc.start returns the
    process (killing Git mid-write leaves locks); a remote one is
    killed on cancel and ends unknown, and once it has ended the local children after it (jj's checkout update) are
-   fenced to their end as well. */
+   fenced to their end as well. A child the plan marks RECOVER (jj's checkout update after a remote child that
+   ended by itself) runs even when a cancel came after that end (its kill then a no-op) but before Edwin saw it,
+   and no cancel kills it. */
 function dispatch(t: Ticket, message?: string): Promise<Outcome> {
   const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
   let started = false, spawned = false, fence: (() => void) | undefined;
@@ -266,27 +272,28 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
       for (const c of children) c.kill('KILL');
     };
     ctx.onCancel(() => t.abort?.());
-    const beforeWrite = (outer?: () => Promise<void>) => async () => {
+    const beforeWrite = (outer?: () => Promise<void>, recover = false) => async () => {
       await outer?.();
-      identity(t);
+      identity(t, recover);
       if (!await prepared.witness()) halt('stale', 'The repository changed since the plan was made; nothing done');
-      identity(t);
+      identity(t, recover);
       if (!prepared.remote) fence ??= ctx.beginCommit();
     };
     /* As Vc.run, but the child counts as spawned only once Vc.start, past its own last checks, gave a process. */
     const child: VcWriteChild = async (args, opts = {}) => {
-      const { input, onOut, onErr, ...rest } = opts, out: string[] = [], err: string[] = [];
-      const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite),
+      const { input, onOut, onErr, recover, ...rest } = opts, out: string[] = [], err: string[] = [];
+      const p = await Vc.start(t.repo, args, { ...rest, beforeWrite: beforeWrite(opts.beforeWrite, recover),
         onOut: s => { out.push(s); onOut?.(s); }, onErr: s => { err.push(s); onErr?.(s); } });
-      spawned = true; children.add(p);
+      spawned = true;
+      if (!recover) children.add(p);
       try {
-        if (t.cancelled && prepared.remote) p.kill('KILL');
+        if (t.cancelled && prepared.remote && !recover) p.kill('KILL');
         try {
           if (input) { Vc.worktreeScopeOf?.(t.repo)?.check(); p.write(input); }
           p.closeStdin();
         } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
         const x = await p.exit;
-        if (prepared.remote && !fence) try { fence = ctx.beginCommit(); } catch { /* cancelled first: later children are refused */ }
+        if (prepared.remote && !fence) try { fence = ctx.beginCommit(); } catch { /* cancelled first: later children are refused, but RECOVER ones */ }
         return { ...x, out: out.join(''), err: err.join('') };
       } finally { children.delete(p); }
     };

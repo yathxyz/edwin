@@ -898,11 +898,9 @@ function writeKind(verb: string, operands: readonly VcWriteKind[], save: boolean
           const stale = (kind: 'failed' | 'unknown', why: string): VcWriteOutcome =>
             ({ kind, text: `jj ${verb} completed, but the checkout ${kind === 'failed' ? 'was not updated' : 'update did not finish'}${why}; inspect jj status` });
           let wc: EdProcResult;
-          try { wc = await child(['workspace', 'update-stale', atOp('@')], OP); }
-          catch (e) {
-            if (e instanceof L.SchemeError && e.kind === 'vc-write-cancelled') return stale('failed', ' (cancelled before it started)');
-            return stale('failed', ': ' + shown(String(Ed.errorText(e))).slice(0, 200));
-          }
+          /* (after a remote child that ended by itself: run though a cancel came after that end) */
+          try { wc = await child(['workspace', 'update-stale', atOp('@')], remote ? { ...OP, recover: true } : OP); }
+          catch (e) { return stale('failed', ': ' + shown(String(Ed.errorText(e))).slice(0, 200)); }
           if (cut(wc)) return stale('unknown', wc.timedOut ? ' (it took too long)' : wc.signal ? ` (killed by ${shown(wc.signal)})` : ' (its output was cut)');
           if (wc.code !== 0 || wc.error) return stale('failed', jjError(wc));
           if (p.done) return p.done(x);
@@ -1222,13 +1220,16 @@ function report(x: EdProcResult): { changes: string[]; warnings: string[] } {
     warnings: ls.filter(l => l.startsWith('Warning: ') && !/working-copy commit became immutable/.test(l)).map(l => shown(l.slice(9))),
   };
 }
-const CREDENTIALS = /terminal prompts disabled|Permission denied \(|Host key verification failed|Authentication failed|could not read (Username|Password)/i;
+/* The diagnostics, each a whole line, that say credentials were wanted, as jj 0.45.1 shows them: git's own for HTTP
+   (no prompt allowed, or the ones given refused) and ssh's (its stderr, which jj relays as `git:` lines). A
+   server's words (`fatal: remote error: …`, `remote: …`) are not among them. */
+const CREDENTIALS = /^(fatal: could not read (Username|Password) for '[^'\n]*': terminal prompts disabled|fatal: Authentication failed for '[^'\n]*'|git: [^\s:@]+@[^\s:]+: Permission denied \([^)\n]*\)\.|git: Permission denied \([^)\n]*\)\.|git: Host key verification failed\.)$/m;
 /* jj's failure X of WHAT, told from jj's own lines alone (what the remote says, its `remote:` lines, decides
    nothing): unreached when it wanted credentials (where they come from said), rejected when jj says the remote
    refused updates or its lease did, else failed. The remote's lines follow, for the outcome's bound to mark and cut. */
 function remoteFailure(x: EdProcResult, what: string): VcWriteOutcome {
   if (x.error) return { kind: 'failed', text: `${what} failed (${x.error}) (see *vc-process*)` };
-  const lines = x.err.split('\n'), remote = lines.filter(l => l.startsWith('remote:')), own = lines.filter(l => !l.startsWith('remote:')).join('\n');
+  const lines = x.err.split('\n').map(l => l.replace(/[\s\r]+$/, '')), remote = lines.filter(l => l.startsWith('remote:')), own = lines.filter(l => !l.startsWith('remote:')).join('\n');
   const said = `${what} failed (exit ${x.code})${jjError({ ...x, err: own })}`, theirs = remote.length ? '\n' + remote.join('\n') : '';
   if (CREDENTIALS.test(own)) return { kind: 'unreached', text: `${said}; jj asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)${theirs}` };
   if (/^Warning: The remote rejected the following updates:$|unexpectedly moved on the remote/m.test(own))
@@ -1274,6 +1275,7 @@ async function chosenRemotes(r: VcRepo, list: string, key: 'git.fetch' | 'git.pu
   if (!listed.length) signal('user-error', `No remote to ${verb} ${verb === 'fetch' ? 'from' : 'to'}: jj git remote add names one`);
   const plain = listed.flatMap(x => x.name === undefined ? [] : [x.name]);
   const names = set !== undefined ? [set].flat() as string[] : listed.length === 1 ? [listed[0].name ?? ''] : ['origin'];
+  if (!names.length) signal('user-error', `${key} names no remote: Edwin ${verb}es ${verb === 'fetch' ? 'from' : 'to'} the ones it names${verb === 'fetch' ? ', or use f a' : ''}`);
   for (const n of names)
     if (!plain.includes(n) || /[*?[\]{}\\:]/.test(n))
       signal('user-error', `Edwin cannot tell which remote${verb === 'fetch' ? 's' : ''} jj would ${verb} ${verb === 'fetch' ? 'from' : 'to'} (${set !== undefined ? `${key}: ${whole(JSON.stringify(set))}` : 'no origin among several'}): name ${verb === 'fetch' ? 'them' : 'it'} in ${key} exactly${verb === 'fetch' ? ', or use f a' : ''}`);
@@ -1283,16 +1285,23 @@ async function chosenRemotes(r: VcRepo, list: string, key: 'git.fetch' | 'git.pu
    signature (the remotes with their URLs and the setting) compared before the fetch. */
 async function fetchPlan(r: VcRepo, op: string, all: boolean) {
   const list = await remoteList(r, op);
-  if (all) return { names: [] as string[], shown: remotes(list).map(x => x.shown), signature: list };
+  if (all) {
+    /* every remote listed, each passed by its name, so that one added after the last check is not fetched from */
+    const listed = remotes(list);
+    if (!listed.length) signal('user-error', 'No remote to fetch from: jj git remote add names one');
+    if (listed.some(x => x.name === undefined || /[*?[\]{}\\:]/.test(x.name)))
+      signal('user-error', 'Edwin cannot name every remote to jj exactly (a remote whose name jj quotes): f f fetches from those git.fetch names');
+    return { names: listed.map(x => x.name!), shown: listed.map(x => x.shown), signature: list };
+  }
   const { names, setting } = await chosenRemotes(r, list, 'git.fetch');
   return { names, shown: names.map(whole), signature: JSON.stringify([list, setting]) };
 }
-/* f f and f a: jj git fetch from the remotes jj's configuration chooses, each passed to it by its exact name, or from
-   every remote, the question naming them. */
+/* f f and f a: jj git fetch from the remotes jj's configuration chooses, or from every remote listed, each passed to
+   it by its exact name, the question naming them. */
 const fetchKind = (all: boolean) => writeKind('git fetch', [], false, async (r, op) => {
   const plan = await fetchPlan(r, op, all), names = plan.shown.join(', ');
   return {
-    args: () => ['git', 'fetch', ...(all ? ['--all-remotes'] : plan.names.map(n => '--remote=exact:' + quoted(n)))], class: 'outward',
+    args: () => ['git', 'fetch', ...plan.names.map(n => '--remote=exact:' + quoted(n))], class: 'outward',
     name: all ? 'Fetching from every remote' : 'Fetching',
     question: all ? `Fetch from every remote${names ? ` (${names})` : ''}?` : `Fetch from ${names}?`,
     async check() { if ((await fetchPlan(r, op, all)).signature !== plan.signature) signal('stale-view-stream', FETCH_STALE); },
@@ -1327,26 +1336,35 @@ const PUSH_LINE = new RegExp(`^  bookmark: ${PUSH_NAME} \\[(add to ${PUSH_ID}|mo
 /* A push only adds bookmarks or moves them forward when every line of its dry run says so, as jj 0.45.1 words it;
    sideways, backward and delete are destructive (any other line was refused above). */
 const FORWARD = /^bookmark: \S.* \[(add to [0-9a-f]+|move forward from [0-9a-f]+ to [0-9a-f]+)\]$/;
-/* The commits the remote REMOTE loses by the dry run's destructive LINES together (bookmarks moved sideways or
-   backward, or deleted) at operation OP: those reached from an old position and no more, neither from a new one nor
-   from the remote's bookmarks the push leaves alone, as last fetched. Said as a count, with and without the first
-   three, id and subject; a read that fails refuses the plan. */
+/* The commits the remote REMOTE loses by a push whose dry run says LINES (the destructive ones, bookmarks moved
+   sideways or backward or deleted, among them) at operation OP: those reached from an old position a destructive
+   line leaves and from no tip the remote has after the push, its new positions (added and moved bookmarks alike)
+   and its other bookmarks as last fetched. Commits are named by commit_id(HEX), which no bookmark or tag of that
+   name can shadow and which jj refuses when ambiguous. Said as the exact count (one byte a commit, up to the 16 MiB
+   a read holds), with and without the first three, id and subject; a read that fails refuses the plan. */
 async function dropped(r: VcRepo, op: string, remote: string, lines: string[]) {
-  const moves = lines.map(l => PUSH_LINE.exec('  ' + l)!), at = `remote=exact:${quoted(remote)}`;
-  const from = moves.map(m => /from ([0-9a-f]+)/.exec(m[2])![1]), to = moves.flatMap(m => / to ([0-9a-f]+)$/.exec(m[2])?.[1] ?? []);
+  const moves = lines.map(l => PUSH_LINE.exec('  ' + l)!), at = `remote=exact:${quoted(remote)}`, id = (h: string) => `commit_id(${h})`;
+  const from = moves.flatMap(m => /^(move (sideways|backward)|delete) from ([0-9a-f]+)/.exec(m[2])?.[3] ?? []).map(id);
+  const to = moves.flatMap(m => / to ([0-9a-f]+)$/.exec(m[2])?.[1] ?? []).map(id);
   const others = `remote_bookmarks(${moves.map(m => `~exact:${m[1].startsWith('"') ? m[1] : quoted(m[1])}`).join(' & ')}, ${at})`;
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '101', '-r', `::(${from.join(' | ')}) ~ ::(${[...to, others].join(' | ')}) ~ root()`,
-    '-T', 'commit_id.short(12) ++ " " ++ description.first_line().escape_json() ++ "\\n"', ...snapshot(op)], { ...READ, lossy: false });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj log (the commits a push drops)');
-  const rows = x.out.split('\n').filter(l => l).map(l => {
+  const set = `::(${from.join(' | ')}) ~ ::(${[...to, others].join(' | ')}) ~ root()`;
+  const log = async (args: string[]) => {
+    const x = await Vc.run(r, ['log', '--no-graph', ...args, '-r', set, ...snapshot(op)], { ...READ, lossy: false });
+    if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj log (the commits a push drops)');
+    return x;
+  };
+  const all = await log(['-T', '"."']), n = all.out.length;
+  if (all.out.replace(/\./g, '')) return unreadable('jj log');
+  const first = await log(['--limit', '3', '-T', 'commit_id.short(12) ++ " " ++ description.first_line().escape_json() ++ "\\n"']);
+  const rows = first.out.split('\n').filter(l => l).map(l => {
     const c = /^([0-9a-f]{12}) (".*")$/.exec(l);
     if (!c) return unreadable('jj log');
     let subject = '';
     for (const u of escapedUnits(JSON.parse(c[2]) as string)) { if (subject.length + u.length > 40) { subject += '…'; break; } subject += u; }
     return `${c[1]} ${subject || '(no description set)'}`;
   });
-  const count = !rows.length ? 'dropping no commit' : `dropping ${rows.length > 100 ? 'over 100 commits' : `${rows.length} commit${rows.length === 1 ? '' : 's'}`}`;
-  return { count, named: rows.length ? `${count}: ${rows.slice(0, 3).join(', ')}${rows.length > 3 ? ', …' : ''}` : count };
+  const count = `dropping ${!n ? 'no commit' : `${n} commit${n === 1 ? '' : 's'}`} as of the last fetch`;
+  return { count, named: rows.length ? `${count}: ${rows.join(', ')}${n > rows.length ? ', …' : ''}` : count };
 }
 /* the longest question vc-write asks (its QUESTION_LENGTH) */
 const QUESTION_AT_MOST = 512;
@@ -1369,7 +1387,9 @@ const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git pus
     const created = /^Creating bookmark (\S+) for revision [a-z]+$/m.exec(first.dry.err)?.[1];
     if (!created && !first.changes.length) signal('user-error', nothingDone(first.dry, 'Nothing pushed'));
     const name = created ?? (first.changes.length === 1 ? PUSH_LINE.exec('  ' + first.changes[0])![1] : undefined);
-    if (!name || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name))
+    /* jj prints the name bare only when it is a plain symbol, which --named takes back as it is; a name it quotes
+       (one with a blank, @, a quote…) is refused */
+    if (!name || !/^[^\s"'=\\]+$/.test(name))
       return signal('user-error', `Edwin cannot tell the bookmark jj would push ${named(i)} under: push it with b c, then p p`);
     if (!created && !(await readBookmarks(r, op)).some(b => !b.remote && b.present && !b.conflict && b.name === name && b.commit === i.commit))
       return signal('user-error', `${name} is not on ${named(i)}: b s moves it there, then p p`);
@@ -1378,9 +1398,9 @@ const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git pus
   const plan = await pushPlan(r, op, args);
   if (!plan.changes.length) signal('user-error', nothingDone(plan.dry, 'Nothing pushed'));
   if (plan.remotes.length !== 1 || plan.remotes[0] !== target) return unreadable('jj git push --dry-run');
-  const remote = whole(target), risky = plan.changes.filter(l => !FORWARD.test(l)), lines = plan.changes.map(whole).join('; ');
+  const remote = whole(target), risky = plan.changes.some(l => !FORWARD.test(l)), lines = plan.changes.map(whole).join('; ');
   /* a destructive push names what the remote drops, by count alone when the commits do not fit the question */
-  const lost = risky.length ? await dropped(r, op, target, risky) : undefined;
+  const lost = risky ? await dropped(r, op, target, plan.changes) : undefined;
   const ask = (drops?: string) => `Push to ${remote}, ${lines}${drops ? `, ${drops}` : ''}?`;
   return {
     args: () => ['git', 'push', ...args], name: `Pushing ${what} to ${remote}`, stale: PUSH_STALE,

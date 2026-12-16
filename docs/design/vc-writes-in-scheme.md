@@ -742,8 +742,11 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   `git.fetch` (read by `jj config list git.fetch`, with the configuration the fetch itself runs with, the user's,
   not the isolated one of other reads), else the only remote, else `origin`; each is passed as
   `--remote=exact:"NAME"`, so question and argv agree. `git.fetch` entries are patterns to jj: one that is not a
-  plain name of a listed remote (a glob, a pattern kind, a name jj quotes), or no `origin` among several remotes,
-  is `refused` rather than guessed at. Push chooses its remote the same way, from `git.push` (a name), and passes
+  plain name of a listed remote (a glob, a pattern kind, a name jj quotes), an empty list, or no `origin` among
+  several remotes, is `refused` rather than guessed at. `f a` passes every listed remote the same way, not
+  `--all-remotes`, so a remote added after the last check is not fetched from and the argv is the question; a
+  remote whose name jj quotes makes `f a` `refused`. (`exact:"origin"` matches `origin` on jj 0.45.1: the tests
+  fetch through it.) Push chooses its remote the same way, from `git.push` (a name), and passes
   it as `--remote=NAME` to both dry runs and the push itself (push's `--remote` is a literal name, not a pattern:
   `--remote='exact:"x"'` names a remote called `exact:"x"`; jj 0.45.1 also falls back to the only remote,
   checked), so a `git.push` changed after the plan cannot send it
@@ -757,7 +760,8 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   template changed after the plan cannot rename it. When the bookmark already exists and matches its remote,
   nothing is pushed ("Nothing pushed: nothing changed"); when it exists and has moved, the dry run's one line
   names it and it is passed as `--bookmark=exact:"NAME"`, after checking it is on the
-  change. A name that is not plain (`[A-Za-z0-9][A-Za-z0-9._/-]*`) is `refused`. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
+  change. jj prints the name bare only when it is a plain symbol (`review+ID` is; `a@b` it quotes), and the
+  bare form is what `--named` takes back: a name it quotes is `refused`. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
   `Bookmark … already matches …`, `Warning: …` and `Hint: …` lines (or `Nothing changed.` alone at the end), then
   `Changes to push to REMOTE:`, each line `  bookmark: NAME [add to|move forward/backward/sideways from … to …|delete
   from …]`, and `Dry-run requested, not pushing.` last; any other line makes the plan unreadable (`refused`
@@ -765,11 +769,15 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
 - Class: fetch is `outward`. A push is `outward` only when every line of the dry run is `bookmark: NAME [add to
   HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; sideways, backward and delete are
   `destructive-outward` and always asks, naming what the remote loses: the dry run's lines, then, once for the
-  whole push, `dropping N commits: ID SUBJECT, …` (the first three, subjects escaped and cut at 40 characters; over
-  100 said as such), or `dropping no commit`. Those are the commits reachable from an old position of a
-  destructive line and neither from a new one nor from the remote's bookmarks the push leaves alone, as last
-  fetched (`::(OLD | …) ~ ::(NEW | … | remote_bookmarks(~exact:"N1" & ~exact:"N2" …, remote=exact:"REMOTE")) ~
-  root()` at the plan's operation), so two deleted bookmarks on one commit drop it together. When the ids and
+  whole push, `dropping N commits as of the last fetch: ID SUBJECT, …` (the exact count, the first three, subjects
+  escaped and cut at 40 characters), or `dropping no commit as of the last fetch`. Those are the commits reachable
+  from an old position of a destructive line and from no tip the remote has after the push: the push's new
+  positions (bookmarks it adds or moves, forward or not) and the remote's other bookmarks as last fetched
+  (`::(OLD | …) ~ ::(NEW | … | remote_bookmarks(~exact:"N1" & ~exact:"N2" …, remote=exact:"REMOTE")) ~ root()` at
+  the plan's operation, every name of the push excluded), so two deleted bookmarks on one commit drop it
+  together and one the same push adds keeps it. Commits are named `commit_id(HEX)`, which a bookmark or tag named
+  like the id cannot shadow (a bare `HEX` resolves to such a bookmark first, checked) and which jj refuses when
+  ambiguous. What the remote holds now may differ from the last fetch: the words say so. When the ids and
   subjects would take the question past 512 characters it says the count alone; a log that cannot be read
   refuses the plan. A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
   `--bookmark=exact:` without force, so jj's own lease refuses it: `rejected`, the remote unchanged.
@@ -795,11 +803,18 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   of a remote run. C-g once the command has ended stops nothing; killing the view (its job is the view's) or
   cancelling the job kills jj: `unknown`, said once, the slot freed. Natively killing the log did not stop it. Once
   the remote child has ended, dispatch takes the job's commit fence, so the local children after it (`workspace
-  update-stale`) run to their end whatever is cancelled or killed meanwhile; should a cancel win the race to the
-  fence, the outcome says the write was done and the checkout update was cancelled before it started.
+  update-stale`) run to their end whatever is cancelled or killed meanwhile. A cancel that lands after the remote
+  child's process ended but before Edwin saw the end (its kill a no-op) does not stop the checkout update either:
+  jj's run marks it `recover`, a child that runs though the plan was cancelled after a remote child ended by
+  itself, and that no cancel kills (another remote child would still be refused). The outcome says what the
+  remote run did and, apart, what became of the checkout update. A remote plan cancelled while its planning reads run (a quit, its view killed) frees the
+  root's remote slot at once; the reads finish (they write nothing) and the plan is then refused.
 - Outcomes: jj's own report as today (`Fetched: …`, `Pushed to origin: …`). A failure is told by jj's own lines
   and its exit status alone, never by what the remote prints: one that wanted credentials is `unreached` (with
-  today's hint), one jj says the remote refused (`Warning: The remote rejected the following updates:`) or its
+  today's hint; only whole lines of git's own HTTP diagnostics, `fatal: could not read Username for '…': terminal
+  prompts disabled` and `fatal: Authentication failed for '…'`, and of ssh's, `git: Permission denied (…).` and
+  `git: Host key verification failed.`, count, so a server's `fatal: remote error: Authentication failed` is
+  `failed`), one jj says the remote refused (`Warning: The remote rejected the following updates:`) or its
   lease did (`unexpectedly moved on the remote`) is `rejected`, the rest `failed`. Each carries the remote's
   `remote:` lines (a remote printing "Authentication failed" in them is still `rejected`), which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; in its `remote:` lines
   jj 0.45.1 shows C0 and ESC in caret notation but passes format and C1 characters such as U+202E and U+009B, which
@@ -816,6 +831,16 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   `exact:"NAME"`; a remote name with `*` cannot be added. The dry run of `--deleted` and `--change` contacts no
   remote. jj quotes a bookmark name that is not a plain symbol in its push lines (`"ab*"`), escapes a tab but not
   U+202E (which `whole` escapes).
+- What remains, accepted:
+  - A change to a remote's URL or `pushurl` in Git's configuration between the last comparison and the spawn is
+    not bound to the child: jj reads the configuration as it starts.
+  - `git.fetch` and `git.push` set in a conditional scope (`[[--scope]]` with `--when.commands = ["git
+    fetch"]`) are invisible to `jj config list` (checked on 0.45.1: it reports no value, while `jj git push`
+    uses it). Edwin then chooses as if they were not set. The remote it passes is always the one its question
+    names, so this can only make it differ from plain jj's choice, never from its own question. It is not
+    detected: the scopes live in any of the user's configuration files.
+  - The commits a destructive push drops are counted against the remote's bookmarks as last fetched; the
+    question says "as of the last fetch".
 
 ## Open questions
 
