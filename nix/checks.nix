@@ -720,6 +720,14 @@ in
   # the ops suite: b d refused before any prompt while a write runs, its question escaped and cut, C-g there
   # cancelled, a bookmark moved meanwhile stale, a name not listed refused; a redefined b c with a change from another
   # view or an older listing refused; C-g or a killed log while jj bookmark create runs still updating the checkout.
+  # The remote commands are Scheme over the write interface too: unasked on the starting device key, asked after
+  # queued keys, unread keys, a page script's deferred command or a key from another buffer, window or point (a macro's
+  # y declined); a forward push the remote overtook refused by jj's lease, not forced; a bookmark moved before the push
+  # or a remote added at the question stale; names in the question whole and escaped, one too long refused; ab*, a@b,
+  # q"x and glob:* pushed exactly; a redefined p p with a change from another view or listing, or any option, refused;
+  # a fetch stopped by its job or a killed log unknown, said once, the slot freed; C-g or a killed log at the dry run
+  # or question said once with no prompt left; a rejected push's remote lines marked and cut at 4 KiB; jj's
+  # environment that of a direct run.
   # Merge, cherry-pick, revert and rebase (test/vc-sequencer.test.mts), in throwaway repositories: m m, A A (a
   # range and a single commit), _ _ (one asked, two selected in the log), r e and r u each through a conflict to
   # its end and to its abort, the status header and its todo compared at every step; going on refused while a

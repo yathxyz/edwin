@@ -482,7 +482,7 @@ before merge.
 | 4. JJ messages (implemented) | `jj-describe`, `jj-squash`, `jj-split` | The message buffer opens from the plan only. Scheme inserting text and calling `vc-message-finish` without a fresh key leaves it pending. An immutable or divergent change is `refused`. Split with a file target from another change is `refused`. A failed describe keeps the text for the next try. | +40/-120 TS, +110 Scheme | yes |
 | 5. JJ destructive (implemented) | `jj-abandon`, `jj-rebase`, `jj-undo` | A macro `y` is `declined`. The starting key alone does not consent. The question names the change or the operation. Undo after another operation was added gives `stale`. A rebase source mark kept across an operation change gives `stale`. A rebase onto a descendant of the source is `refused` by `prepare`. | +40/-110 TS, +90 Scheme | yes |
 | 6. JJ bookmarks (implemented) | `jj-bookmark-create`, `-set`, `-rename`, `-delete`, `-forget`, `-track`, `-untrack` | Names with a control character, U+FFFD or a leading `-` are `refused`. A forward set runs at once. A backwards set asks fresh and rechecks the bookmark target. Delete and forget always ask. A bookmark name typed through a macro still asks before deleting. Track of a remote bookmark the host did not list is `refused`. | +50/-120 TS, +120 Scheme | no |
-| 7. JJ remotes | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
+| 7. JJ remotes (implemented) | `jj-git-fetch`, `jj-git-fetch-all`, `jj-git-push`, `jj-git-push-change`, `jj-git-push-deleted` | A fetch or forward push started by a device key runs with no question. The same command run from a keyboard macro, from queued keys, from a Scheme call or by a page script asks a fresh y naming the remote and bookmarks, and a macro's `y` there is `declined`. A key started in another window, or before a selection change, does not count. A bookmark moved between that key and dispatch gives `stale`. A sideways move or deletion always asks fresh, even on a device key, and names what the remote loses. A remote added between plan and commit gives `stale`. Cancel during fetch gives `unknown` and frees the busy slot. Remote output with ANSI and control characters arrives stripped and at most 4 KiB. | +70/-130 TS, +100 Scheme | yes |
 | 8. Git branches, tags, checkout, stash | `git-checkout`, `git-branch-create`, `-new`, `-rename`, `-delete`, `git-tag-create`, `-delete`, `git-stash`, `-index`, `-apply`, `-pop`, `-drop` | A branch name rejected by `check-ref-format` or starting with `-` is `refused`. `-D` asks fresh with the unmerged count. The branch moved after the question gives `stale`. Tag delete uses `update-ref -d` with the old oid, so a moved tag is not deleted. A stash reordered after the plan gives `stale`. Pop with a conflict gives `stopped` and keeps the stash. | +90/-230 TS, +170 Scheme | no |
 | 9. Git reset and discard | `git-reset-soft`, `-mixed`, `-hard`, `git-status-discard` | Mixed and hard ask fresh. Hard lists overwritten untracked files. A file modified or created after the question gives `stale` and nothing changes. HEAD moved by another process gives `stale`. Discard of an unmerged path or gitlink is `refused`. A hostile `git-status-discard` passing a file target from another status view is `refused`. | +60/-110 TS, +80 Scheme | yes |
 | 10. Git commit | `git-commit`, `-amend`, `-reword`, `-fixup` | The message is only what the host buffer held at a fresh `C-c C-c`. Amend after HEAD moved gives `stale`. Rewriting a published commit asks fresh. Fixup with a typed revision shows the resolved short oid in the question. An untrusted project with hooks gives `untrusted`, and a commit-msg hook rejection gives `rejected` with bounded text. A timeout gives `unknown`. | +60/-150 TS, +110 Scheme | yes |
@@ -726,6 +726,61 @@ Row 6 as built (`src/vc-jj.ts`, `scm/worktree-jj.scm`, tests in `test/vc-jj-remo
 - The commands join `jj--commands` (cooperative, `evil-repeat` `abort`); `n` says `Nothing moved`, `Nothing
   deleted` or `Nothing forgotten`. They now take the per-root slot, so they are refused while a jj fetch or push
   runs, before any prompt.
+
+Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests in
+`test/vc-jj-remote.test.mts`):
+
+- Five kinds, not two with a mode option: `jj-fetch` and `jj-fetch-all` (no target), `jj-push` and
+  `jj-push-change` (one `change` target), `jj-push-deleted` (no target). None takes an option, so a redefined
+  command cannot name a remote or a bookmark at all; any option is `refused`. `writeKind` takes `remote`: the kind
+  is `outward` (it takes the starting key) and its plan is `remote`.
+- The commands work in a jj log or change view only (the keys were bound only there); natively `f f`, `f a` and
+  `p d` also ran from a file buffer of the workspace. Simplest reading: a file buffer issues no rows and no
+  operation, so nothing there is a view the write interface admits.
+- The plan, at the view's operation: fetch reads `jj git remote list` (each line a name, quoted by jj when it is
+  not a plain symbol, then the URL; any other line is unreadable). Push builds its args (`p p`:
+  `--bookmark=exact:"NAME"` for each present, unconflicted local bookmark on the change, read with
+  `readBookmarks`; `p c`: `--change commit_id(X)`; `p d`: `--deleted`) and reads `jj git push ARGS --dry-run` at
+  that operation; nothing to push is `refused` ("Nothing pushed: nothing changed"), more than one destination
+  remote unreadable. All run pinned with `--at-operation`, then `workspace update-stale`, as row 3.
+- Class: fetch is `outward`. A push is `outward` only when every line of the dry run is `bookmark: NAME [add to
+  HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; anything else (sideways, backward, delete, a
+  wording Edwin does not know) is `destructive-outward` and always asks, naming what the remote loses (the dry
+  run's line). A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
+  `--bookmark=exact:` without force, so jj's own lease refuses it: `rejected`, the remote unchanged.
+- The starting key: `vc-write-prepare` now counts it only when it was pressed in this frame and window, on this
+  view at its version, with point where it is now (`EdFreshKey` already carried all four; rows 3–6 have no
+  outward kind, so only these kinds see the change).
+- Questions: today's texts, `Fetch from jj's configured remotes (available: NAMES)?`, `Fetch from every remote
+  (NAMES)?` and `Push to REMOTE, LINE; LINE?`. Names and lines are shown whole, each control, format and separator
+  character escaped as `\u{..}` (`whole`, the escape of `asked` without its cut), so two different names never
+  ask the same question; a question over 512 characters is `refused`. Fetch passes jj no remote name (jj
+  chooses from `git.fetch`, as natively), so the question for `f f` lists the remotes jj can choose from, not the
+  ones it will.
+- Witness: the pinned operation with a snapshot (`requireOp`), then the remote list unchanged (fetch) or the dry
+  run's remote, lines and remote list unchanged (push). A change gives `stale` with today's texts: "The jj
+  operation changed; refresh with g r before acting" (fetch, another jj operation; in a colocated repository a remote added in Git's configuration becomes one at
+  the snapshot), "The jj fetch remotes changed; nothing fetched. Review them again" (a remote's URL changed), and "The jj push plan changed; nothing pushed. Review it again" (push, either). The
+  witness raises it as the host's own `stale`, so the text is said without the `stale-view-stream:` prefix.
+- Background: for a `remote` plan `vc-write-commit!` starts the job and returns `pending` with `NAME… (see
+  *vc-process*)`, which Scheme says; the plan leaves its task (the command's end does not stop it), the repository
+  stays held until the run ends, and the host says the outcome with `say`, reading the views again after any end
+  of a remote run. C-g once the command has ended stops nothing; killing the view (its job is the view's) or
+  cancelling the job kills jj: `unknown`, said once, the slot freed. Natively killing the log did not stop it.
+- Outcomes: jj's own report as today (`Fetched: …`, `Pushed to origin: …`). A failure that wanted credentials is
+  `unreached` (with today's hint), one the remote or jj's lease refused is `rejected` (with the remote's
+  `remote:` lines, which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; jj 0.45.1 already shows
+  C0 and ESC from the remote in caret notation, and passes format and C1 characters such as U+202E and U+009B,
+  which the bound removes), the rest `failed`;
+  `say` and `jj--said` give `unreached` and `rejected` as a `process-error`, as natively. The second remote
+  command while one runs is refused in prepare, before any read or question, with today's text.
+- The environment: the children go through `Vc.start` with the runner's `jjTransportEnv`, as the native
+  commands' `Vc.run` did; a test compares it with a direct `Vc.run` of the same argv.
+- jj 0.45.1, checked: `--bookmark='"ab*"'` is a glob (it pushed `ab*` and `abc`); `--bookmark=exact:"ab*"`,
+  `exact:"a@b"`, `exact:"q\"x"` and `exact:"glob:*"` match that name only. `git fetch --remote` repeats and takes
+  `exact:"NAME"`; a remote name with `*` cannot be added. The dry run of `--deleted` and `--change` contacts no
+  remote. jj quotes a bookmark name that is not a plain symbol in its push lines (`"ab*"`), escapes a tab but not
+  U+202E (which `whole` escapes).
 
 ## Open questions
 
