@@ -225,6 +225,7 @@ function gitWrite(args: string[]): boolean {
 const GIT_TRANSPORT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'remote']);
 /* jj git subcommands that reach a remote through a git jj starts: they run with jjTransportEnv. */
 const JJ_TRANSPORT = new Set(['fetch', 'push']);
+const JJ_FETCH_SETTING = ['config', 'list', 'git.fetch', '-T', 'json(value) ++ "\\n"', '--ignore-working-copy'];
 /* git subcommands that run a program the repository's configuration names and no setting turns off: difftool's
    and mergetool's tool commands, help's man viewer, the web browser of instaweb and web--browse. Refused. */
 const GIT_REFUSED = new Set(['difftool', 'mergetool', 'help', 'instaweb', 'web--browse']);
@@ -372,12 +373,14 @@ const UNSAFE = /detected dubious ownership in repository/;
 
 /* A child's error output into *vc-process* as it comes: each line once it ends, and meanwhile the latest of the
    progress updates git writes over each other with a carriage return (`Receiving objects:  45% (450/1000)\r`),
-   each replacing the one before while nothing else is logged after it. */
+   each replacing the one before while nothing else is logged after it. A remote's own text (ssh's, the server's)
+   arrives in it as it is: escape sequences, control and format characters are removed, tabs made spaces. */
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])?/g, UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 function progressLog() {
   const me = {};
   let tail = '', shownLen = 0;
   const put = (line: string, done: boolean) => {
-    const text = line + '\n';
+    const text = line.toWellFormed().replace(ESCAPES, '').replace(/\t/g, ' ').replace(UNSHOWN, '') + '\n';
     log(text, me, shownLen);
     shownLen = done ? 0 : text.length;
   };
@@ -973,7 +976,8 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
   let isolated = false, viewPlace: GitPlace | undefined, gitData = '';
   let jjId: JjIdentity | undefined;
   if (r.vcs === 'jj') {
-    const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]);
+    /* (and the one read of the setting jj git fetch chooses its remotes by, made with the configuration that run has) */
+    const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]) || args.join('\0') === JJ_FETCH_SETTING.join('\0');
     if (transport && !scope) r = { vcs: 'jj', root: onDisk(r.root) };
     const conf = jjAdopts(r);
     if (conf) signal('user-error', `jj not run in ${r.root}: ${conf} is jj settings the repository brings, which jj would take as yours for good (they may run programs). Look at them, then run jj there once in a terminal to take them`);

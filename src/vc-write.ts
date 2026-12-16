@@ -132,6 +132,8 @@ interface Ticket {
   /* the changed buffers listed at prepare, offered to save before the run */
   saves?: VcSaveTarget[];
   busy: Busy; cancelled: boolean; abort?: () => void;
+  /* a plan of a kind that may contact a remote: one at a time per repository root, from prepare to its end */
+  outward: boolean;
   /* how the plan ended while a call was using it, reported once by commit! */
   final?: Outcome;
   /* the command waiting in commit! was quit: the host says the outcome itself */
@@ -198,13 +200,18 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
     });
     const text = options(opts);
     if ([...live].filter(t => t.thread === thread).length >= PLANS_PER_TASK) return halt('refused', `More than ${PLANS_PER_TASK} outstanding version-control plans`);
-    /* Only an operation that may contact a remote takes the starting key; nothing else may consume it. It counts only
-       when pressed in this frame and window, on this view as it is, point where it is. */
+    /* One remote plan per repository root while it is prepared, asked and run (Vc.busy, once it runs): a second is
+       refused before it reads anything or asks. */
+    if (kind.outward && [...live].some(o => o.outward && o.repo.root === v.repo.root))
+      return halt('refused', 'Another remote command is in progress in this repository; nothing done');
+    /* Only an operation that may contact a remote takes the starting key; nothing else may consume it. Ed.takeFreshKey
+       gives it only in the frame, window and selection it was pressed in (the view is that window's buffer); it
+       counts only on this view as it is, point where it is. */
     const key = kind.outward ? Ed.takeFreshKey() : undefined;
-    const fresh = !!key && key.frame === frame() && key.window === frame().sel && key.buffer === view && key.ver === view.ver && key.pt === view.pt;
+    const fresh = !!key && key.ver === view.ver && key.pt === view.pt;
     const t: Ticket = { plan: new Plan(), thread, frame: frame(), view, repo: v.repo, listing: v.listing,
       origin: Vc.origin(), binding: Vc.repoBinding(v.repo), release: Ed.holdWorktreeRepo(v.repo),
-      question: null, busy: 'preparing', cancelled: false };
+      question: null, busy: 'preparing', cancelled: false, outward: !!kind.outward };
     plans.set(t.plan, t); live.add(t);
     try {
       identity(t);
@@ -243,7 +250,8 @@ async function answer([p, q]: SchemeValue[]): Promise<SchemeValue> {
    beforeWrite, the last point before spawn; the window may change meanwhile, as for the native commands. A
    local write is fenced from cancellation once its first child passed beforeWrite, before Vc.start returns the
    process (killing Git mid-write leaves locks); a remote one is
-   killed on cancel and ends unknown. */
+   killed on cancel and ends unknown, and once it has ended the local children after it (jj's checkout update) are
+   fenced to their end as well. */
 function dispatch(t: Ticket, message?: string): Promise<Outcome> {
   const prepared = t.prepared!, root = t.repo.root, result = Promise.withResolvers<Outcome>();
   let started = false, spawned = false, fence: (() => void) | undefined;
@@ -277,7 +285,9 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
           if (input) { Vc.worktreeScopeOf?.(t.repo)?.check(); p.write(input); }
           p.closeStdin();
         } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
-        return { ...await p.exit, out: out.join(''), err: err.join('') };
+        const x = await p.exit;
+        if (prepared.remote && !fence) try { fence = ctx.beginCommit(); } catch { /* cancelled first: later children are refused */ }
+        return { ...x, out: out.join(''), err: err.join('') };
       } finally { children.delete(p); }
     };
     try {

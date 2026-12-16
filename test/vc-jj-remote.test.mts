@@ -169,7 +169,7 @@ test('f f fetches from jj\'s remote and says what moved, in the background; f a 
   let n = proc.calls.length, m = marked();
   await keys('f f');
   await done(m);
-  assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch']]);
+  assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch', '--remote=exact:"origin"']]);
   assert.ok(jjCalls(n, 'git', 'fetch')[0].argv.includes(fetchOp), 'the fetch uses the issued operation');
   assert.equal(lastMessage(), 'Fetched: bookmark: main@origin [updated] tracked');
   assert.equal(commitOf(ws, 'main@origin'), pushed);
@@ -197,10 +197,10 @@ test('non-device fetches ask about the remotes; a changed URL is refused', async
   await openLog(ws);
   let n = proc.calls.length, m = marked();
   Ed.unreadKeys(['f', 'f']);
-  await question("Fetch from jj's configured remotes (available: origin)?");
+  await question("Fetch from origin?");
   await keys('y');
   await done(m);
-  assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch']]);
+  assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch', '--remote=exact:"origin"']]);
   n = proc.calls.length; m = marked();
   Ed.unreadKeys(['f', 'a']);
   await question('Fetch from every remote (origin)?');
@@ -996,7 +996,7 @@ for (const movement of ['window', 'frame', 'blur']) {
     try {
       try {
         Ed.feedKey('<cmd:jj-git-fetch>');
-        await question("Fetch from jj's configured remotes (available: origin)?");
+        await question("Fetch from origin?");
         await ed.keys('y');
         assert.equal(gate.entered, true, lastMessage());
         if (spare) {
@@ -1032,7 +1032,7 @@ for (const subcommand of ['fetch', 'push']) {
     await ed.keys('<f16>');
     await until(() => E.prompt !== null || marked() > mark, `jj git ${subcommand} to ask or start`);
     if (E.prompt === null) await done(mark);
-    assert.match(E.prompt ?? '', /^(Fetch from jj's configured remotes |Push to origin, bookmark: ).*\? \(y or n\) $/, lastMessage());
+    assert.match(E.prompt ?? '', /^(Fetch from origin|Push to origin, bookmark: ).*\? \(y or n\) $/, lastMessage());
     await ed.keys('n');
     assert.ok(ops(n, 'git', subcommand).every(args => args.includes('--dry-run')));
     assert.equal(remoteHas(remote, name), '');
@@ -1041,7 +1041,7 @@ for (const subcommand of ['fetch', 'push']) {
 
 /* The starting key counts only where it was pressed: on this view, in this window, with point where it was. A
    command that first goes to another view, another window on the same log, or moves point asks. */
-for (const change of ['none', 'buffer', 'window', 'point']) {
+for (const change of ['none', 'buffer', 'window', 'point', 'version']) {
   test(`jj fetch asks after a device start from a different ${change}`, async () => {
     const name = `starting-key-${change}`, dir = path.join(root, name);
     jj(root, 'git', 'clone', remote, name);
@@ -1053,23 +1053,30 @@ for (const change of ['none', 'buffer', 'window', 'point']) {
     /* both windows on the log with point on the same line: only the window differs */
     if (spare) { E.current.pt = 0; spare.pt = 0; original.pt = 0; }
     const prepare = change === 'none' ? '' : change === 'buffer' ? `(switch-to-buffer ${JSON.stringify(log.name)})`
-      : change === 'window' ? '(other-window 1)' : '(forward-line 1)';
+      : change === 'window' ? '(other-window 1)' : change === 'point' ? '(forward-line 1)'
+      /* the log read again (waiting until it is verified), point put back where it was: not the view the key was
+         pressed on */
+      : `(let ((p (point))) (git-status-refresh)
+           (let wait () (unless (guard (e (#t #f)) (vc-write-target (current-buffer) 'change) #t) (yield-editor-input) (wait)))
+           (goto-char p))`;
     try {
       Ed.setWindowBuffer(b);
       ed.eval(`(define-command (test-jj-starting-key) (interactive) ${prepare} (jj-git-fetch))
         (set-command-cooperative! 'test-jj-starting-key)
         (global-set-key "<f16>" 'test-jj-starting-key)`);
+      /* the log the key is pressed on is out of date: reading it again changes its text */
+      if (change === 'version') jj(dir, 'describe', '-m', 'described after the log was read');
       const mark = marked(), n = proc.calls.length;
       await ed.keys('<f16>');
       await until(() => E.prompt !== null || marked() > mark, 'jj fetch to ask or start');
       if (E.prompt === null) await done(mark);
       if (change === 'none') {
         /* the control: the same command on the same view and key fetches unasked */
-        assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch']], lastMessage());
+        assert.deepEqual(ops(n, 'git', 'fetch'), [['git', 'fetch', '--remote=exact:"origin"']], lastMessage());
         assert.match(lastMessage(), /^Fetched: /);
         return;
       }
-      assert.equal(E.prompt, "Fetch from jj's configured remotes (available: origin)? (y or n) ", lastMessage());
+      assert.equal(E.prompt, "Fetch from origin? (y or n) ", lastMessage());
       await ed.keys('n');
       assert.equal(lastMessage(), 'Nothing fetched');
       assert.deepEqual(ops(n, 'git', 'fetch'), []);
@@ -1113,7 +1120,7 @@ const queued = async (...ks: string[]) => {
 test('f f and p p started by queued keys, keys a program unread or a page script ask a fresh y naming the remote and bookmarks; a macro\'s y is declined', async () => {
   const dir = await workspaceWith('fresh-sources'), at = commitOf(dir, '@').slice(0, 12);
   const cases = [
-    { keys: ['f', 'f'], command: 'jj-git-fetch', what: 'fetch', q: "Fetch from jj's configured remotes (available: origin)?", none: 'Nothing fetched' },
+    { keys: ['f', 'f'], command: 'jj-git-fetch', what: 'fetch', q: "Fetch from origin?", none: 'Nothing fetched' },
     { keys: ['p', 'p'], command: 'jj-git-push', what: 'push', q: `Push to origin, bookmark: fresh-sources [add to ${at}]?`, none: 'Nothing pushed' },
   ];
   for (const c of cases) {
@@ -1424,5 +1431,146 @@ test('the environment jj gets for fetch and push is the runner\'s own, as for an
     assert.deepEqual(scheme.opts.env, direct.opts.env, what);
     assert.equal(scheme.opts.env?.GIT_TERMINAL_PROMPT, '0', 'no terminal prompt for credentials');
     onChange(changeOf(dir, '@'));
+  }
+});
+
+/* ---------- the follow-up: the checkout update fenced, the dry run read strictly, one remote plan at a time,
+   f f's remotes exact, *vc-process* clean ---------- */
+const runningJob = (prefix: string) => Ed.jobs.list().find((j: Edwin) => j.name.startsWith(prefix) && j.state === 'running');
+for (const moment of ['between the push and the checkout update', 'while the checkout update runs'])
+  for (const stop of ['cancelling its job', 'killing the view'])
+    test(`${stop} ${moment}: the push is done and the checkout update still runs to its end, nothing killed`, async () => {
+      const name = `fence-${moment.split(' ')[0]}-${stop.split(' ')[0]}`, dir = await workspaceWith(name), log = E.current;
+      const n = proc.calls.length, m = marked(), kills: string[] = [];
+      const isUpdate = (args: string[]) => args.includes('workspace') && args.includes('update-stale');
+      const gate = moment.startsWith('between') ? pauseVcRun(isUpdate) : null;
+      const start = Vc.start, held = Promise.withResolvers<void>();
+      let entered = false;
+      if (!gate) Vc.start = async (r: Edwin, args: string[], opts: Edwin) => {
+        const p = await start(r, args, opts);
+        if (!isUpdate(args)) return p;
+        entered = true;
+        const kill = p.kill.bind(p), exit = p.exit;
+        p.kill = (sig: string) => { kills.push(sig); return kill(sig); };
+        Object.defineProperty(p, 'exit', { value: exit.then(async (x: Edwin) => { await held.promise; return x; }) });
+        return p;
+      };
+      try {
+        void ed.keys('p p');
+        await until0(() => gate ? gate.entered : entered, 'the checkout update');
+        assert.equal(remoteHas(remote, name), commitOf(dir, name), 'pushed');
+        if (stop === 'cancelling its job') runningJob('Pushing').cancel();
+        else call('kill-buffer', log);
+        await new Promise(r => setTimeout(r, 100));
+      } finally { gate?.resume(); Vc.start = start; held.resolve(); }
+      await done(m);
+      await Ed.whenIdle();
+      assert.deepEqual(kills, [], 'the checkout update was not killed');
+      assert.equal(ops(n, 'workspace', 'update-stale').length, 1, 'the checkout update ran');
+      assert.match(since(m), new RegExp(`Pushed to origin: bookmark: ${name} \\[add to `));
+      assert.doesNotMatch(since(m), /nothing done|was not updated|did not finish/);
+      assert.equal(Vc.busy.size, 0);
+    });
+
+test('a dry run with a line Edwin does not know, inside the plan or around it, is refused before any question; nothing pushed', async () => {
+  const dir = await workspaceWith('strange-dry'), run = Vc.run;
+  for (const [where, change] of [
+    ['a tag inside the plan', (e: string) => e.replace(/(Changes to push to origin:\n)/, '$1  tag: v1 [add to 0123456789ab]\n')],
+    ['a wording inside the plan', (e: string) => e.replace(/(Changes to push to origin:\n)/, '$1  bookmark: x [force from 0123 to 4567]\n')],
+    ['a line before the plan', (e: string) => 'Something jj never said\n' + e],
+    ['a line after its end', (e: string) => e + 'And then something else\n'],
+    ['a second remote', (e: string) => e + 'Changes to push to up:\n  bookmark: y [add to 0123456789ab]\nDry-run requested, not pushing.\n'],
+  ] as const) {
+    Vc.run = async (r: Edwin, args: string[], opts: Edwin) => {
+      const x = await run(r, args, opts);
+      return args.includes('push') && args.includes('--dry-run') ? { ...x, err: change(x.err) } : x;
+    };
+    try {
+      onChange(changeOf(dir, '@'));
+      const n = proc.calls.length, m = marked();
+      await keys('p p');
+      await done(m);
+      assert.equal(E.prompt, null, where);
+      assert.match(lastMessage(), /jj git push --dry-run printed what Edwin cannot read/, where);
+      assert.deepEqual(writes(n, 'push'), [], where);
+    } finally { Vc.run = run; }
+  }
+  assert.equal(remoteHas(remote, 'strange-dry'), '');
+});
+
+test('a second remote command while a remote plan waits is refused before any question; the slot is free once that plan ends', async () => {
+  const dir = await workspaceWith('second-waits');
+  ed.eval(`(define-command (test-jj-two-remote) (interactive)
+             (let ((held (vc-write-prepare (current-buffer) 'jj-fetch '() '())))
+               (jj-git-push)
+               (vc-write-cancel! held)))
+           (set-command-cooperative! 'test-jj-two-remote)
+           (global-set-key "<f17>" 'test-jj-two-remote)`);
+  let n = proc.calls.length, m = marked();
+  void ed.keys('<f17>');
+  await until0(() => E.prompt !== null || /Another remote command/.test(since(m)), 'a question or the refusal');
+  assert.equal(E.prompt, null, 'nothing asked');
+  await Ed.whenIdle();
+  assert.match(since(m), /Another remote command is in progress in this repository; nothing done/);
+  assert.deepEqual(ops(n, 'git', 'push'), [], 'not even the dry run');
+  /* the held plan ended with the command: a push asks or runs again */
+  onChange(changeOf(dir, '@'));
+  n = proc.calls.length; m = marked();
+  Ed.unreadKeys(['p', 'p']);
+  await question(`Push to origin, bookmark: second-waits [add to ${commitOf(dir, '@').slice(0, 12)}]?`);
+  await keys('n');
+  assert.equal(lastMessage(), 'Nothing pushed');
+});
+
+test('f f fetches exactly the remotes jj would choose, named in its question; a git.fetch pattern Edwin cannot resolve is refused', async () => {
+  const name = 'fetch-choice', dir = path.join(root, name), up = path.join(root, 'fetch-choice-up.git');
+  jj(root, 'git', 'clone', remote, name);
+  git(root, 'clone', '-q', '--bare', remote, up);
+  jj(dir, 'git', 'remote', 'add', 'up', up);
+  await openLog(dir);
+  const fetch = async (q: string | null, argv: string[] | null, said?: RegExp) => {
+    const n = proc.calls.length, m = marked();
+    Ed.unreadKeys(['f', 'f']);
+    if (q) { await question(q); await keys('y'); await done(m); }
+    else await until(() => marked() > m, 'the refusal');
+    if (said) assert.match(lastMessage(), said);
+    assert.deepEqual(ops(n, 'git', 'fetch'), argv ? [argv] : [], q ?? String(said));
+  };
+  /* not configured, two remotes: origin alone */
+  await fetch('Fetch from origin?', ['git', 'fetch', '--remote=exact:"origin"']);
+  /* (the user's configuration: Edwin's jj reads no repository configuration) */
+  try {
+    jj(dir, 'config', 'set', '--user', 'git.fetch', '["up", "origin"]');
+    await fetch('Fetch from up, origin?', ['git', 'fetch', '--remote=exact:"up"', '--remote=exact:"origin"']);
+    for (const pattern of ['*', 'glob:o*', 'exact:up', 'nowhere']) {
+      jj(dir, 'config', 'set', '--user', 'git.fetch', pattern);
+      await fetch(null, null, /Edwin cannot tell which remotes jj would fetch from \(git\.fetch: /);
+    }
+  } finally { jj(dir, 'config', 'unset', '--user', 'git.fetch'); }
+  jj(dir, 'git', 'remote', 'rename', 'origin', 'first');
+  await keys('g r');
+  await fetch(null, null, /no origin among several/);
+});
+
+test('what a remote says through ssh reaches *vc-process* without escape sequences, control or format characters', async () => {
+  const name = 'noisy-ssh', dir = mkdir(name);
+  jj(dir, 'git', 'init');
+  jj(dir, 'git', 'remote', 'add', 'origin', `ssh://example.invalid/${name}.git`);
+  const trust = `project-trust:${fs.realpathSync(dir)}`;
+  Ed.host.storage.set(trust, 'yes');
+  git(HOME, 'config', '--global', 'core.sshCommand', script(name,
+    `printf 'ssh \\033[31mred\\033[0m bell\\007 osc\\033]0;title\\007 rlo\\342\\200\\256 zw\\342\\200\\213 c1\\302\\233 end\\n' >&2\nexit 255`));
+  try {
+    await openLog(dir);
+    const m = marked();
+    await keys('f f');
+    await done(m);
+    /* (*vc-process* keeps its last 256 KiB: what this fetch logged is after its command line) */
+    const all: string = Ed.getBuffer('*vc-process*').text, logged = all.slice(all.lastIndexOf(' git fetch '));
+    assert.match(logged, /ssh red bell osc rlo zw c1 end/, logged);
+    assert.doesNotMatch(logged, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f​‮]/u);
+  } finally {
+    Ed.host.storage.remove(trust);
+    git(HOME, 'config', '--global', '--unset', 'core.sshCommand');
   }
 });

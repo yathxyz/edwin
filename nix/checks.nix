@@ -727,7 +727,10 @@ in
   # q"x and glob:* pushed exactly; a redefined p p with a change from another view or listing, or any option, refused;
   # a fetch stopped by its job or a killed log unknown, said once, the slot freed; C-g or a killed log at the dry run
   # or question said once with no prompt left; a rejected push's remote lines marked and cut at 4 KiB; jj's
-  # environment that of a direct run.
+  # environment that of a direct run; a key on a log read again since asked; the checkout update after a push run to
+  # its end when the job is cancelled or the log killed before or while it runs; a dry run with a line Edwin does not
+  # know refused; a second remote command refused while a remote plan waits; f f passing exactly the remotes jj
+  # chooses (git.fetch, origin), a pattern refused; ssh's control text kept out of *vc-process*.
   # Merge, cherry-pick, revert and rebase (test/vc-sequencer.test.mts), in throwaway repositories: m m, A A (a
   # range and a single commit), _ _ (one asked, two selected in the log), r e and r u each through a conflict to
   # its end and to its abort, the status header and its todo compared at every step; going on refused while a

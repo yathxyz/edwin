@@ -738,25 +738,34 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   `p d` also ran from a file buffer of the workspace. Simplest reading: a file buffer issues no rows and no
   operation, so nothing there is a view the write interface admits.
 - The plan, at the view's operation: fetch reads `jj git remote list` (each line a name, quoted by jj when it is
-  not a plain symbol, then the URL; any other line is unreadable). Push builds its args (`p p`:
+  not a plain symbol, then the URL; any other line is unreadable). `f f` then chooses its remotes as jj 0.45 does:
+  `git.fetch` (read by `jj config list git.fetch`, with the configuration the fetch itself runs with, the user's,
+  not the isolated one of other reads), else the only remote, else `origin`; each is passed as
+  `--remote=exact:"NAME"`, so question and argv agree. `git.fetch` entries are patterns to jj: one that is not a
+  plain name of a listed remote (a glob, a pattern kind, a name jj quotes), or no `origin` among several remotes,
+  is `refused` rather than guessed at. Push builds its args (`p p`:
   `--bookmark=exact:"NAME"` for each present, unconflicted local bookmark on the change, read with
   `readBookmarks`; `p c`: `--change commit_id(X)`; `p d`: `--deleted`) and reads `jj git push ARGS --dry-run` at
   that operation; nothing to push is `refused` ("Nothing pushed: nothing changed"), more than one destination
-  remote unreadable. All run pinned with `--at-operation`, then `workspace update-stale`, as row 3.
+  remote unreadable. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
+  `Bookmark … already matches …`, `Warning: …` and `Hint: …` lines (or `Nothing changed.` alone at the end), then
+  `Changes to push to REMOTE:`, each line `  bookmark: NAME [add to|move forward/backward/sideways from … to …|delete
+  from …]`, and `Dry-run requested, not pushing.` last; any other line makes the plan unreadable (`refused`
+  before a question). All run pinned with `--at-operation`, then `workspace update-stale`, as row 3.
 - Class: fetch is `outward`. A push is `outward` only when every line of the dry run is `bookmark: NAME [add to
-  HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; anything else (sideways, backward, delete, a
-  wording Edwin does not know) is `destructive-outward` and always asks, naming what the remote loses (the dry
+  HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; sideways, backward and delete are
+  `destructive-outward` and always asks, naming what the remote loses (the dry
   run's line). A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
   `--bookmark=exact:` without force, so jj's own lease refuses it: `rejected`, the remote unchanged.
-- The starting key: `vc-write-prepare` now counts it only when it was pressed in this frame and window, on this
-  view at its version, with point where it is now (`EdFreshKey` already carried all four; rows 3–6 have no
-  outward kind, so only these kinds see the change).
-- Questions: today's texts, `Fetch from jj's configured remotes (available: NAMES)?`, `Fetch from every remote
+- The starting key: `Ed.takeFreshKey` gives it only in the frame, window and selection generation it was pressed
+  in (a window showing another buffer bumps the generation, and the view must be the selected window's buffer);
+  `vc-write-prepare` adds that the view is at the version it had then (a refresh that changed its text, with point
+  put back, asks) and point is where it was. Rows 3–6 have no outward kind, so only these kinds see the change.
+- Questions: `Fetch from NAMES?`, `Fetch from every remote
   (NAMES)?` and `Push to REMOTE, LINE; LINE?`. Names and lines are shown whole, each control, format and separator
   character escaped as `\u{..}` (`whole`, the escape of `asked` without its cut), so two different names never
-  ask the same question; a question over 512 characters is `refused`. Fetch passes jj no remote name (jj
-  chooses from `git.fetch`, as natively), so the question for `f f` lists the remotes jj can choose from, not the
-  ones it will.
+  ask the same question; a question over 512 characters is `refused`. `f f` asks `Fetch from NAMES?`, the remotes
+  it passes.
 - Witness: the pinned operation with a snapshot (`requireOp`), then the remote list unchanged (fetch) or the dry
   run's remote, lines and remote list unchanged (push). A change gives `stale` with today's texts: "The jj
   operation changed; refresh with g r before acting" (fetch, another jj operation; in a colocated repository a remote added in Git's configuration becomes one at
@@ -766,14 +775,20 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   *vc-process*)`, which Scheme says; the plan leaves its task (the command's end does not stop it), the repository
   stays held until the run ends, and the host says the outcome with `say`, reading the views again after any end
   of a remote run. C-g once the command has ended stops nothing; killing the view (its job is the view's) or
-  cancelling the job kills jj: `unknown`, said once, the slot freed. Natively killing the log did not stop it.
+  cancelling the job kills jj: `unknown`, said once, the slot freed. Natively killing the log did not stop it. Once
+  the remote child has ended, dispatch takes the job's commit fence, so the local children after it (`workspace
+  update-stale`) run to their end whatever is cancelled or killed meanwhile; should a cancel win the race to the
+  fence, the outcome says the write was done and the checkout update was cancelled before it started.
 - Outcomes: jj's own report as today (`Fetched: …`, `Pushed to origin: …`). A failure that wanted credentials is
   `unreached` (with today's hint), one the remote or jj's lease refused is `rejected` (with the remote's
-  `remote:` lines, which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; jj 0.45.1 already shows
-  C0 and ESC from the remote in caret notation, and passes format and C1 characters such as U+202E and U+009B,
-  which the bound removes), the rest `failed`;
+  `remote:` lines, which the outcome's bound marks as `[remote]`, strips and cuts at 4 KiB; in its `remote:` lines
+  jj 0.45.1 shows C0 and ESC in caret notation but passes format and C1 characters such as U+202E and U+009B, which
+  the bound removes; its `git:` lines, ssh's and the server's text, come raw), the rest `failed`. `*vc-process*`
+  gets a remote run's error output with escape sequences, control and format characters removed;
   `say` and `jj--said` give `unreached` and `rejected` as a `process-error`, as natively. The second remote
-  command while one runs is refused in prepare, before any read or question, with today's text.
+  command while one runs is refused in prepare, before any read or question, with today's text; while another
+  remote plan of the root is live (prepared, asking, waiting to run) `vc-write-prepare` refuses it too ("Another
+  remote command is in progress in this repository; nothing done"), the plan's end, however it ends, freeing it.
 - The environment: the children go through `Vc.start` with the runner's `jjTransportEnv`, as the native
   commands' `Vc.run` did; a test compares it with a direct `Vc.run` of the same argv.
 - jj 0.45.1, checked: `--bookmark='"ab*"'` is a glob (it pushed `ab*` and `abc`); `--bookmark=exact:"ab*"`,

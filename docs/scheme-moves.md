@@ -116,7 +116,7 @@ remotes, or the push's dry run, at the view's operation, words the question
 naming them whole, and builds the argv (`--bookmark=exact:"NAME"` for each
 local bookmark on the change). A fetch, or a push whose dry run only adds
 bookmarks or moves them forward, runs unasked on the device key that started
-the command in that window with point unmoved, and asks a fresh `y`
+the command on the log unchanged with point unmoved, and asks a fresh `y`
 otherwise; any other push always asks. `vc-write-commit!` returns `pending`
 with what started, and the host runs jj in the background, says the outcome
 and reads the views again. Killing the view or cancelling the job stops it.

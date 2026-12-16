@@ -5,9 +5,13 @@
 - The jj remote commands (`f f`, `f a`, `p p`, `p c`, `p d`) are now Scheme in `scm/worktree-jj.scm`, with the
   same keys, questions and messages; they still run in the background. They now work only in a jj log or change
   view: `M-x jj-git-fetch` from a file buffer says "Not a jj log or change buffer". The key that started them
-  counts only when pressed in the same window with point where it was; otherwise they ask. Killing the log while
-  a fetch or push runs, or cancelling it in the job list, now stops it, and says the remote may have been
-  changed. A push the remote refuses (its hook, say) now shows the remote's own lines after jj's error, marked
+  now counts only while the log is unchanged and point is where it was; otherwise they ask. `f f` now asks "Fetch
+  from origin?" (the remotes jj would choose, passed to it by name) and is refused when `git.fetch` holds a pattern
+  Edwin cannot resolve to names. A push whose dry run has a line Edwin does not know is refused. A second remote
+  command is refused while another waits at its question, not only while one runs. Killing the log while a
+  fetch or push runs, or cancelling it in the job list, now stops it, and says the remote may have been changed;
+  once jj has finished with the remote, the checkout update after it always runs to its end. What ssh or the server
+  says reaches `*vc-process*` without escape sequences or control characters. A push the remote refuses (its hook, say) now shows the remote's own lines after jj's error, marked
   `[remote]`, control and format characters removed, at most 4 KiB. A question too long to show whole (more than 512
   characters of bookmark names) is refused rather than cut. "Nothing pushed: nothing changed" is now said as an
   error.

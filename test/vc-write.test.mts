@@ -172,6 +172,7 @@ const command = async (body: string) => {
 };
 /* A remote plan ends pending once it starts; the host says its outcome when the run ends (src/vc-write.ts). */
 const messages = () => Ed.getBuffer('*Messages*').text;
+const { Vc } = globalThis as unknown as { Vc: { busy: Map<string, string> } };
 const result = async () => { await until(() => S('t-result') !== false, 'the command'); return ed.L.arr(S('t-result'))[0] as unknown; };
 /* A primitive that parks the calling task until the test releases it. */
 let parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
@@ -387,14 +388,14 @@ if (!GEN) {
     let r = await result();
     assert.equal(kind(r), 'pending', text(r));
     assert.equal(E.prompt ?? null, null, 'nothing was asked');
-    await until(() => rev(work, 'refs/tags/sent') === HEAD, 'the send');
+    await until(() => rev(work, 'refs/tags/sent') === HEAD && !Vc.busy.size, 'the send to end');
     git(work, 'update-ref', '-d', 'refs/tags/sent');
 
     /* The starting key is taken once: a second outward plan of the same command asks. */
     await command("(vc-write-cancel! (t-prepare 'test-send (list (t-target)) 'sent)) (t-run 'test-send 'sent)");
     await question(send); await keys('y');
     assert.equal(kind(await result()), 'pending');
-    await until(() => rev(work, 'refs/tags/sent') === HEAD, 'the send');
+    await until(() => rev(work, 'refs/tags/sent') === HEAD && !Vc.busy.size, 'the send to end');
     git(work, 'update-ref', '-d', 'refs/tags/sent');
 
     await command("(t-run 'test-move 'sent)");
