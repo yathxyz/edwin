@@ -170,6 +170,8 @@ const command = async (body: string) => {
      (global-set-key "<f16>" 't-command)`);
   await ed.keys('<f16>');
 };
+/* A remote plan ends pending once it starts; the host says its outcome when the run ends (src/vc-write.ts). */
+const messages = () => Ed.getBuffer('*Messages*').text;
 const result = async () => { await until(() => S('t-result') !== false, 'the command'); return ed.L.arr(S('t-result'))[0] as unknown; };
 /* A primitive that parks the calling task until the test releases it. */
 let parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
@@ -383,15 +385,16 @@ if (!GEN) {
     const send = `Send ${HEAD.slice(0, 7)} to refs/tags/sent?`, move = `Move ${HEAD.slice(0, 7)} to refs/tags/sent?`;
     await command("(t-run 'test-send 'sent)");
     let r = await result();
-    assert.equal(kind(r), 'done', text(r));
+    assert.equal(kind(r), 'pending', text(r));
     assert.equal(E.prompt ?? null, null, 'nothing was asked');
-    assert.equal(rev(work, 'refs/tags/sent'), HEAD);
+    await until(() => rev(work, 'refs/tags/sent') === HEAD, 'the send');
     git(work, 'update-ref', '-d', 'refs/tags/sent');
 
     /* The starting key is taken once: a second outward plan of the same command asks. */
     await command("(vc-write-cancel! (t-prepare 'test-send (list (t-target)) 'sent)) (t-run 'test-send 'sent)");
     await question(send); await keys('y');
-    assert.equal(kind(await result()), 'done');
+    assert.equal(kind(await result()), 'pending');
+    await until(() => rev(work, 'refs/tags/sent') === HEAD, 'the send');
     git(work, 'update-ref', '-d', 'refs/tags/sent');
 
     await command("(t-run 'test-move 'sent)");
@@ -468,7 +471,9 @@ if (!GEN) {
       for (const f of hold.exits) f();
     } finally { hold = null; }
     const r = await result();
-    assert.equal(kind(r), 'unknown', text(r));
+    assert.equal(kind(r), 'pending', text(r));
+    await until(() => /^process-error: .*the write may have happened: refresh the view$/m.test(messages()), 'unknown said');
+    assert.equal(messages().match(/the write may have happened/g)?.length, 1, 'said once');
     assert.ok(killed.includes(proc.calls.find(c => c.argv.includes('refs/tags/pair-a'))!.id), 'the running child was killed');
     assert.deepEqual(writes(n).map(a => a[1]), ['refs/tags/pair-a'], 'no second child');
     assert.equal(rev(work, 'refs/tags/pair-b'), '');
