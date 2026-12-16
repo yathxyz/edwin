@@ -483,6 +483,13 @@ test('p p on a change with no bookmark is refused; p c pushes it under the bookm
   assert.deepEqual(ops(n, 'git', 'push'), [first, dry, dry, args], 'the name jj gives is planned once, then passed');
   assert.equal(lastMessage(), `Pushed to origin: bookmark: ${name} [add to ${w.slice(0, 12)}]`);
   assert.equal(remoteHas(remote, name), w);
+  /* again: jj names the bookmark it would push, which already matches */
+  onChange(W);
+  n = proc.calls.length;
+  await keys('p c');
+  await until(() => /^Nothing pushed/.test(lastMessage()), 'nothing to push');
+  assert.match(lastMessage(), /^Nothing pushed: .*nothing changed/i);
+  assert.deepEqual(writes(n, 'push'), []);
 });
 
 test('b r renames, b d deletes after asking and p d pushes the deletion after naming it; b t and b u track and untrack a remote bookmark', async () => {
@@ -1701,4 +1708,47 @@ test('a push is told rejected or unreached by jj\'s own lines alone: a remote sa
     assert.match(since(m), /\n\[remote\] Authentication failed for you/);
   } finally { Ed.host.storage.remove(trust); }
   assert.equal(remoteHas(bare, 'auth'), '');
+});
+
+test('the commits a push drops are counted for all its lines together; a question too long to name them says the count alone', async () => {
+  const bare = mkdir('drop-all.git'), seed = mkdir('drop-all-seed');
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(seed, 'init', '-q', '-b', 'main');
+  write(path.join(seed, 'a.txt'), 'a\n');
+  git(seed, 'add', 'a.txt'); git(seed, 'commit', '-q', '-m', 'base');
+  write(path.join(seed, 'b.txt'), 'b\n');
+  git(seed, 'add', 'b.txt'); git(seed, 'commit', '-q', '-m', 'the commit only the deleted bookmarks keep, its subject long');
+  const long = ['l1', 'l2', 'l3', 'l4'].map(k => k + '-' + 'x'.repeat(74));
+  git(seed, 'push', '-q', bare, 'HEAD~1:refs/heads/main', 'HEAD:refs/heads/gone1', 'HEAD:refs/heads/gone2');
+  const tip = git(seed, 'rev-parse', 'HEAD').trim().slice(0, 12);
+  /* the long names on a sibling, which gone1 and gone2 do not keep */
+  git(seed, 'checkout', '-q', '-b', 'side', 'HEAD~1');
+  write(path.join(seed, 'c.txt'), 'c\n');
+  git(seed, 'add', 'c.txt'); git(seed, 'commit', '-q', '-m', 'side');
+  git(seed, 'push', '-q', bare, ...long.map(n => `HEAD:refs/heads/${n}`));
+  const side = git(seed, 'rev-parse', 'HEAD').trim().slice(0, 12);
+  /* two deletions of one commit: each alone keeps it on the other, together they drop it */
+  jj(root, 'git', 'clone', bare, 'drop-two');
+  const two = path.join(root, 'drop-two');
+  jj(two, 'bookmark', 'track', 'gone1@origin', 'gone2@origin');
+  jj(two, 'bookmark', 'delete', 'gone1', 'gone2');
+  await openLog(two);
+  let n = proc.calls.length;
+  await keys('p d');
+  await question(`Push to origin, bookmark: gone1 [delete from ${tip}]; bookmark: gone2 [delete from ${tip}], dropping 1 commit: ${tip} the commit only the deleted bookmarks ke…?`);
+  await keys('n');
+  assert.deepEqual(writes(n, 'push'), []);
+  /* four long names: the question says the count alone rather than be refused */
+  jj(root, 'git', 'clone', bare, 'drop-long');
+  const four = path.join(root, 'drop-long');
+  jj(four, 'bookmark', 'track', ...long.map(n => n + '@origin'));
+  jj(four, 'bookmark', 'delete', ...long);
+  await openLog(four);
+  n = proc.calls.length;
+  await keys('p d');
+  await question(`Push to origin, ${long.map(n => `bookmark: ${n} [delete from ${side}]`).join("; ")}, dropping 1 commit?`);
+  await keys('n');
+  assert.equal(lastMessage(), 'Nothing pushed');
+  assert.deepEqual(writes(n, 'push'), []);
+  assert.equal(remoteHas(bare, 'gone1').slice(0, 12), tip);
 });

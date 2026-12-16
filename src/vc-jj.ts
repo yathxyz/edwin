@@ -1327,15 +1327,15 @@ const PUSH_LINE = new RegExp(`^  bookmark: ${PUSH_NAME} \\[(add to ${PUSH_ID}|mo
 /* A push only adds bookmarks or moves them forward when every line of its dry run says so, as jj 0.45.1 words it;
    sideways, backward and delete are destructive (any other line was refused above). */
 const FORWARD = /^bookmark: \S.* \[(add to [0-9a-f]+|move forward from [0-9a-f]+ to [0-9a-f]+)\]$/;
-/* The commits the remote REMOTE loses by the dry run's destructive LINE (a bookmark moved sideways or backward, or
-   deleted) at operation OP: those it reached from the old position and reaches no more, neither from the new one nor
-   from its other bookmarks as last fetched. Said as a count and the first three, id and subject; a read that fails
-   refuses the plan. */
-async function lostBy(r: VcRepo, op: string, remote: string, line: string): Promise<string> {
-  const m = PUSH_LINE.exec('  ' + line)!, from = /from ([0-9a-f]+)/.exec(m[2])![1], to = / to ([0-9a-f]+)$/.exec(m[2])?.[1];
-  const name = m[1].startsWith('"') ? m[1] : quoted(m[1]), at = `remote=exact:${quoted(remote)}`;
-  const kept = `${to ? `${to} | ` : ''}remote_bookmarks(~exact:${name}, ${at})`;
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '101', '-r', `::${from} ~ ::(${kept}) ~ root()`,
+/* The commits the remote REMOTE loses by the dry run's destructive LINES together (bookmarks moved sideways or
+   backward, or deleted) at operation OP: those reached from an old position and no more, neither from a new one nor
+   from the remote's bookmarks the push leaves alone, as last fetched. Said as a count, with and without the first
+   three, id and subject; a read that fails refuses the plan. */
+async function dropped(r: VcRepo, op: string, remote: string, lines: string[]) {
+  const moves = lines.map(l => PUSH_LINE.exec('  ' + l)!), at = `remote=exact:${quoted(remote)}`;
+  const from = moves.map(m => /from ([0-9a-f]+)/.exec(m[2])![1]), to = moves.flatMap(m => / to ([0-9a-f]+)$/.exec(m[2])?.[1] ?? []);
+  const others = `remote_bookmarks(${moves.map(m => `~exact:${m[1].startsWith('"') ? m[1] : quoted(m[1])}`).join(' & ')}, ${at})`;
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '101', '-r', `::(${from.join(' | ')}) ~ ::(${[...to, others].join(' | ')}) ~ root()`,
     '-T', 'commit_id.short(12) ++ " " ++ description.first_line().escape_json() ++ "\\n"', ...snapshot(op)], { ...READ, lossy: false });
   if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj log (the commits a push drops)');
   const rows = x.out.split('\n').filter(l => l).map(l => {
@@ -1345,9 +1345,11 @@ async function lostBy(r: VcRepo, op: string, remote: string, line: string): Prom
     for (const u of escapedUnits(JSON.parse(c[2]) as string)) { if (subject.length + u.length > 40) { subject += '…'; break; } subject += u; }
     return `${c[1]} ${subject || '(no description set)'}`;
   });
-  if (!rows.length) return ', dropping no commit';
-  return `, dropping ${rows.length > 100 ? 'over 100 commits' : `${rows.length} commit${rows.length === 1 ? '' : 's'}`}: ${rows.slice(0, 3).join(', ')}${rows.length > 3 ? ', …' : ''}`;
+  const count = !rows.length ? 'dropping no commit' : `dropping ${rows.length > 100 ? 'over 100 commits' : `${rows.length} commit${rows.length === 1 ? '' : 's'}`}`;
+  return { count, named: rows.length ? `${count}: ${rows.slice(0, 3).join(', ')}${rows.length > 3 ? ', …' : ''}` : count };
 }
+/* the longest question vc-write asks (its QUESTION_LENGTH) */
+const QUESTION_AT_MOST = 512;
 /* p p (BOOKMARKS: the local bookmarks on the change, each by its name exactly, a new one tracked on the remote as it
    is pushed), p c (the change under the bookmark jj names for it, templates.git_push_bookmark: named once, at the
    plan, then passed by that name) and p d (the deletions of the bookmarks deleted here). The remote is the one jj
@@ -1365,6 +1367,7 @@ const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git pus
   } else if (how === 'change') {
     const i = await read(r, op, change.value), first = await pushPlan(r, op, [to, '--change', change.value]);
     const created = /^Creating bookmark (\S+) for revision [a-z]+$/m.exec(first.dry.err)?.[1];
+    if (!created && !first.changes.length) signal('user-error', nothingDone(first.dry, 'Nothing pushed'));
     const name = created ?? (first.changes.length === 1 ? PUSH_LINE.exec('  ' + first.changes[0])![1] : undefined);
     if (!name || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name))
       return signal('user-error', `Edwin cannot tell the bookmark jj would push ${named(i)} under: push it with b c, then p p`);
@@ -1375,11 +1378,14 @@ const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git pus
   const plan = await pushPlan(r, op, args);
   if (!plan.changes.length) signal('user-error', nothingDone(plan.dry, 'Nothing pushed'));
   if (plan.remotes.length !== 1 || plan.remotes[0] !== target) return unreadable('jj git push --dry-run');
-  const remote = whole(target), lost = await Promise.all(plan.changes.map(l => FORWARD.test(l) ? '' : lostBy(r, op, target, l)));
+  const remote = whole(target), risky = plan.changes.filter(l => !FORWARD.test(l)), lines = plan.changes.map(whole).join('; ');
+  /* a destructive push names what the remote drops, by count alone when the commits do not fit the question */
+  const lost = risky.length ? await dropped(r, op, target, risky) : undefined;
+  const ask = (drops?: string) => `Push to ${remote}, ${lines}${drops ? `, ${drops}` : ''}?`;
   return {
     args: () => ['git', 'push', ...args], name: `Pushing ${what} to ${remote}`, stale: PUSH_STALE,
-    class: lost.every(l => !l) ? 'outward' : 'destructive-outward',
-    question: `Push to ${remote}, ${plan.changes.map((l, k) => whole(l) + lost[k]).join('; ')}?`,
+    class: lost ? 'destructive-outward' : 'outward',
+    question: !lost ? ask() : ask(lost.named).length <= QUESTION_AT_MOST ? ask(lost.named) : ask(lost.count),
     async check() { if ((await pushPlan(r, op, args)).signature !== plan.signature) signal('stale-view-stream', PUSH_STALE); },
     failed: x => remoteFailure(x, 'jj git push'),
     done: x => { const d = report(x); return { kind: 'done', text: d.changes.length ? `Pushed to ${remote}: ${d.changes.join('; ')}` : nothingDone(x, 'Nothing pushed') }; },

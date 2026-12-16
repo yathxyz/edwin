@@ -9,7 +9,8 @@
   from origin?" (the remotes jj would choose, passed to it by name) and is refused when `git.fetch` holds a pattern
   Edwin cannot resolve to names. A push goes to the remote its question named (`git.push`, else the only remote,
   else origin), even if `git.push` changes meanwhile, and `p c` under the bookmark name its question named. A
-  sideways, backward or deleting push now says how many commits the remote drops and names the first three. A
+  sideways, backward or deleting push now says how many commits the remote drops, for all its bookmarks
+  together, and names the first three when they fit the question. A
   remote whose own output says "Authentication failed" is reported as refusing the push, not as wanting
   credentials. A push whose dry run has a line Edwin does not know is refused. A second remote
   command is refused while another waits at its question, not only while one runs. Killing the log while a

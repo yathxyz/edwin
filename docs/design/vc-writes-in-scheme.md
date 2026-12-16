@@ -745,7 +745,8 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   plain name of a listed remote (a glob, a pattern kind, a name jj quotes), or no `origin` among several remotes,
   is `refused` rather than guessed at. Push chooses its remote the same way, from `git.push` (a name), and passes
   it as `--remote=NAME` to both dry runs and the push itself (push's `--remote` is a literal name, not a pattern:
-  `--remote='exact:"x"'` names a remote called `exact:"x"`), so a `git.push` changed after the plan cannot send it
+  `--remote='exact:"x"'` names a remote called `exact:"x"`; jj 0.45.1 also falls back to the only remote,
+  checked), so a `git.push` changed after the plan cannot send it
   elsewhere; the dry run's remote must be that one. Its args (`p p`: `--bookmark=exact:"NAME"` for each present,
   unconflicted local bookmark on the change, read with `readBookmarks`; `p c`: see below; `p d`: `--deleted`)
   and `jj git push ARGS --dry-run` read at that operation; nothing to push is `refused` ("Nothing pushed: nothing
@@ -753,8 +754,9 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   run of `--change commit_id(X)` says `Creating bookmark NAME for revision …` (jj's `templates.git_push_bookmark`,
   read with the user's configuration), and from then on the plan, the check and the push pass
   `--named=NAME=commit_id(X)`, which creates that bookmark and fails if one of that name appeared meanwhile; a
-  template changed after the plan cannot rename it. When the bookmark already exists (the change pushed before),
-  the dry run's one line names it and it is passed as `--bookmark=exact:"NAME"`, after checking it is on the
+  template changed after the plan cannot rename it. When the bookmark already exists and matches its remote,
+  nothing is pushed ("Nothing pushed: nothing changed"); when it exists and has moved, the dry run's one line
+  names it and it is passed as `--bookmark=exact:"NAME"`, after checking it is on the
   change. A name that is not plain (`[A-Za-z0-9][A-Za-z0-9._/-]*`) is `refused`. The dry run is read strictly: before the plan only `Creating bookmark … for revision …`,
   `Bookmark … already matches …`, `Warning: …` and `Hint: …` lines (or `Nothing changed.` alone at the end), then
   `Changes to push to REMOTE:`, each line `  bookmark: NAME [add to|move forward/backward/sideways from … to …|delete
@@ -762,11 +764,14 @@ Row 7 as built (`src/vc-jj.ts`, `src/vc-write.ts`, `scm/worktree-jj.scm`, tests 
   before a question). All run pinned with `--at-operation`, then `workspace update-stale`, as row 3.
 - Class: fetch is `outward`. A push is `outward` only when every line of the dry run is `bookmark: NAME [add to
   HEX]` or `[move forward from HEX to HEX]` as jj 0.45.1 words them; sideways, backward and delete are
-  `destructive-outward` and always asks, naming what the remote loses: the dry run's line, then `dropping N
-  commits: ID SUBJECT, …` (the first three, subjects escaped and cut at 40 characters; over 100 said as such), or
-  `dropping no commit`. Those are the commits reachable from the old position and neither from the new one nor
-  from the remote's other bookmarks as last fetched (`::OLD ~ ::(NEW | remote_bookmarks(~exact:"NAME",
-  remote=exact:"REMOTE")) ~ root()` at the plan's operation); a log that cannot be read refuses the plan. A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
+  `destructive-outward` and always asks, naming what the remote loses: the dry run's lines, then, once for the
+  whole push, `dropping N commits: ID SUBJECT, …` (the first three, subjects escaped and cut at 40 characters; over
+  100 said as such), or `dropping no commit`. Those are the commits reachable from an old position of a
+  destructive line and neither from a new one nor from the remote's bookmarks the push leaves alone, as last
+  fetched (`::(OLD | …) ~ ::(NEW | … | remote_bookmarks(~exact:"N1" & ~exact:"N2" …, remote=exact:"REMOTE")) ~
+  root()` at the plan's operation), so two deleted bookmarks on one commit drop it together. When the ids and
+  subjects would take the question past 512 characters it says the count alone; a log that cannot be read
+  refuses the plan. A push classed forward that the remote has overtaken (the workspace not fetched) is sent as
   `--bookmark=exact:` without force, so jj's own lease refuses it: `rejected`, the remote unchanged.
 - The starting key: `Ed.takeFreshKey` gives it only in the frame, window and selection generation it was pressed
   in (a window showing another buffer bumps the generation, and the view must be the selected window's buffer);
