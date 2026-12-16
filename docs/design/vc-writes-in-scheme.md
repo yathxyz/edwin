@@ -900,6 +900,8 @@ Row 8 as built (`src/vc-git.ts`, `src/vc-write.ts`, `scm/worktree-git.scm`, test
   outcome of a command quit with C-g is said by the host; `stopped` is now among the outcomes it says
   (`wrote`), since a conflict is a write.
 - Each command needs a Git status or log view. Natively M-x worked from any buffer of the repository.
+- Buffers visiting files a checkout changes are left as the native command left them: not written, not
+  reverted; only the status and log views are read again.
 - What remains, accepted:
   - Stash drop by position: git takes no oid, so between the witness's check of `refs/stash@{N}` and git's read
     of it a stash pushed by another client would shift it. This is a local window of a few milliseconds.
