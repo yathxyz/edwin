@@ -901,6 +901,13 @@ test('review A: an untrusted repository\'s own proxy, cookie file, TLS, header a
     m = marked();
     await keys('f u'); await done(m);
     expect(moved.hits.length > 0 && elsewhere.hits.length === 0, `the redirect not followed (${elsewhere.hits.length} requests elsewhere)`);
+    /* the user's own followRedirects applies */
+    git(HOME, 'config', '--global', 'http.followRedirects', 'true');
+    try {
+      m = marked();
+      await keys('f u'); await done(m);
+      expect(elsewhere.hits.length > 0, 'the user\'s own http.followRedirects=true is honoured');
+    } finally { git(HOME, 'config', '--global', '--unset', 'http.followRedirects'); }
     /* trusted: its proxy applies, and the question names it */
     Ed.host.storage.set('project-trust:' + dir, 'yes');
     git(dir, 'config', 'http.proxy', via);
@@ -994,7 +1001,8 @@ test('review K: the question, the witness and git\'s argv come from one reading 
   let n = proc.calls.length;
   try {
     Ed.feedKey('<cmd:git-push>');
-    await until(() => gate.entered || !!E.prompt, 'the second read of the push URLs');
+    /* polled without Ed.whenIdle: a read held by the gate keeps the editor busy */
+    for (const t = Date.now(); !gate.entered && !E.prompt && Date.now() - t < 30000;) await new Promise(r => setTimeout(r, 10));
     git(dir, 'remote', 'set-url', '--push', 'origin', moved);
   } finally { gate.resume(); }
   await until(() => !!E.prompt, 'the question');
@@ -1079,7 +1087,10 @@ test('review N: a URL\'s password, query and fragment are not shown; a URL holdi
   Ed.feedKey('<cmd:git-fetch>');
   await until(() => !!E.prompt, 'the question');
   expect(!/SECRET|frag|pw/.test(E.prompt!) && E.prompt!.includes('http://127.0.0.1:9/x.git'), `the URL shown bare: ${E.prompt}`);
-  await ed.keys('n');
+  /* what git says when it fails: its URL shown as the question shows it */
+  const m = marked();
+  await ed.keys('y'); await done(m);
+  expect(/^process-error: Not fetched from origin: /.test(lastMessage()) && !/SECRET|frag|pw/.test(lastMessage()), 'the failure shows the URL bare');
   git(dir, 'config', 'remote.origin.url', 'http://127.0.0.1:9/a\nhttp://127.0.0.1:9/b');
   await keys('g r');
   const n = proc.calls.length;
@@ -1233,7 +1244,7 @@ test('review G: a remote that says nothing for a while is said to be waited on, 
     await keys('f u');
     try {
       await until(() => /list-jobs/.test(since(m)), 'the waiting message');
-      assert.match(since(m), /Fetching origin: nothing from the remote for 0\.3 s: M-x list-jobs, then c, cancels it/);
+      assert.match(since(m), /Fetching origin: waiting on the remote, nothing from it for 0\.3 s: M-x list-jobs, then c, cancels it/);
       assert.equal(proc.calls.filter(c => gitCall(c.argv, 'fetch')).at(-1)!.opts.timeout, 1800000, 'the bound kept');
     } finally { Ed.jobs.list().find((j: Edwin) => j.name.startsWith('Fetching') && j.state === 'running')?.cancel(); }
     await done(m);
