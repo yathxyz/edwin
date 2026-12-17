@@ -1,0 +1,10 @@
+From: Hostile Sender <sender@example.org>
+To: Fixture Reader <reader@example.com>
+Date: Mon, 01 Dec 2025 10:00:00 +0000
+Message-ID: <edwin-html-unknown-charset@example.org>
+Subject: Unknown charset fixture
+MIME-Version: 1.0
+Content-Type: text/html; charset=x-edwin-unknown
+Content-Transfer-Encoding: 8bit
+
+<html><head><meta charset="koi8-r"></head><body><p>Unknown charset: cafИ end.</p></body></html>

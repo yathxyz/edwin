@@ -392,6 +392,117 @@ def exercise_addresses(term, env):
     term.expect("Returned to Hello after address lookup", "*notmuch-hello*", log=False)
 
 
+HTML_FIXTURES = FIXTURES / "html"
+RECEIVER_PORT = b"RECEIVER_PORT"
+HOSTILE_ABSENT = ("sentinel", "Tracking pixel alt", "Inline logo alt", "127.0.0.1", "prefetch.example.com",
+                  "javascript:", "onload", "cid:", "<p", "</")
+# Today's text rendering of each fixture (step 1 of docs/design/mail-html.md): (message id, present, absent).
+HTML_VIEWS = (
+    # A plain alternative wins; the hostile HTML and its multipart/related image are never rendered.
+    ("edwin-html-hostile-alternative",
+     ("Hostile alternative plain text wins.", "[Attachment 5: (unnamed) (image/gif)]"),
+     ("Hostile HTML", "Inline style block text.", "bank.example.com", *HOSTILE_ABSENT)),
+    # With no plain part the HTML is stripped to text: script, style, title and every attribute are dropped
+    # (link targets, form values, srcdoc, alt), element text stays, including a link label naming another host.
+    # Escape and BEL characters and bidi overrides are removed; the rest of an escape sequence stays as text.
+    ("edwin-html-hostile-only",
+     ("Hostile HTML visible paragraph.\nInline style block text.\nForm button label\n"
+      "https://bank.example.com/login\nJavascript link label\nIframe fallback text.\n"
+      "Object fallback text. SVG link label\nEscape probe [2J]0;title done.\n"
+      "Bidi probe txet desrever done.\nHostile HTML closing paragraph.\n[Attachment 3: (unnamed) (image/gif)]",),
+     HOSTILE_ABSENT),
+    ("edwin-html-latin1", ("Latin-1 plain: café crème £5.",), ("Latin-1 HTML alternative",)),
+    # notmuch decodes ISO-8859-1 as Windows-1252.
+    ("edwin-html-latin1-only", ("Latin-1 HTML: naïve café £5.\nWindows-1252 bytes: “quoted” €.",), ()),
+    # Bytes invalid in the declared UTF-8 are silently dropped by notmuch.
+    ("edwin-html-wrong-charset", ("Declared UTF-8: caf nave end.",), ("café",)),
+    # notmuch passes an unknown charset's bytes through unconverted; Edwin replaces the invalid UTF-8,
+    # and the part's own <meta charset> has no effect.
+    ("edwin-html-unknown-charset", ("Unknown charset: caf\ufffd end.",), ("café",)),
+    # A 2.3 MiB HTML alternative still fits notmuch's JSON under the 4 MiB capture limit; the plain part wins.
+    ("edwin-html-oversize", ("Oversize plain alternative wins.",), ("Oversize filler",)),
+)
+
+
+def oversize_message(name, subject, plain, size):
+    mail = EmailMessage(policy=policy.SMTP)
+    mail["From"] = Address("Oversize Sender", "sender", "example.org")
+    mail["To"] = Address("Fixture Reader", "reader", "example.com")
+    mail["Date"] = "Mon, 01 Dec 2025 10:00:00 +0000"
+    mail["Message-ID"] = f"<{name}@example.org>"
+    mail["Subject"] = subject
+    mail.set_content(plain)
+    filler = "<p>" + "Oversize filler line. " * 40 + "</p>\n"
+    mail.add_alternative("<html><body>\n" + filler * (size // len(filler) + 1) + "</body></html>\n", subtype="html")
+    return mail.as_bytes()
+
+
+def html_fixtures(root, env, port):
+    for fixture in sorted(HTML_FIXTURES.glob("*.eml")):
+        data = fixture.read_bytes().replace(RECEIVER_PORT, str(port).encode())
+        (root / "mail" / "new" / fixture.name).write_bytes(data)
+    # Generated rather than committed: one HTML part over the design's 2 MiB cap, one over the 4 MiB capture limit.
+    for name, subject, plain, size in (
+            ("edwin-html-oversize", "Oversize HTML fixture", "Oversize plain alternative wins.", 2_300_000),
+            ("edwin-html-over-capture", "Over capture HTML fixture", "Over capture plain.", 4_500_000)):
+        (root / "mail" / "new" / name).write_bytes(oversize_message(name, subject, plain, size))
+    command(["notmuch", "new", "--no-hooks"], root, env)
+
+
+def show_message(term, mid):
+    term.mx("notmuch-show")
+    term.expect("Show query prompt", "Notmuch show query:", log=False)
+    term.enter(f"id:{mid}@example.org")
+
+
+def check_show_text(term, present, absent):
+    # The whole buffer, not only the visible screen. Control characters are built in Scheme.
+    term.evaluate("(let ((text (buffer-string)))"
+                  " (for-each (lambda (s) (unless (string-search-forward s text 0)"
+                  ' (error "Missing from show view:" s)))'
+                  f" (list {' '.join(map(scheme_string, present))}))"
+                  " (for-each (lambda (s) (when (string-search-forward s text 0)"
+                  ' (error "Unexpected in show view:" s)))'
+                  f" (list {' '.join(map(scheme_string, absent))}"
+                  " (string (integer->char 27)) (string (integer->char 7))"
+                  " (string (integer->char #x202e)) (string (integer->char #x202c)))))")
+
+
+def exercise_html(term, env):
+    # Remote URLs in the fixtures name this loopback receiver. The text view must never connect to it.
+    with socket.socket() as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.listen(8)
+        port = receiver.getsockname()[1]
+        html_fixtures(term.root, env, port)
+        for mid, present, absent in HTML_VIEWS:
+            show_message(term, mid)
+            term.expect(f"Text rendering of {mid}", f"*Notmuch Show: id:{mid}@example.org*",
+                        *(line for text in present for line in text.split("\n")))
+            if mid == "edwin-html-unknown-charset" and not term.client:
+                term.expect("Malformed UTF-8 is reported", "Subprocess output contained malformed UTF-8")
+            check_show_text(term, present, (*absent, f":{port}"))
+        # Over the capture limit the thread does not open; the previous view stays.
+        show_message(term, "edwin-html-over-capture")
+        refusal = ("process-run-async: Hub pipe adapter exited without a complete result" if term.client
+                   else "process-run-async: output exceeds capture limit")
+        term.expect("Oversize thread is refused", refusal, "*Notmuch Show: id:edwin-html-oversize@example.org*")
+        opened = '(if (get-buffer "*Notmuch Show: id:edwin-html-over-capture@example.org*") #t #f)'
+        if term.client:
+            require(term.cli(opened) == "#f", "The over-capture thread opened on the daemon")
+        else:
+            term.evaluate(f'(when {opened} (error "The over-capture thread opened"))')
+        receiver.settimeout(1)
+        try:
+            connection, _ = receiver.accept()
+            connection.close()
+            raise AssertionError("The text view connected to the loopback receiver")
+        except TimeoutError:
+            pass
+    term.mx("notmuch")
+    term.expect("Returned to Hello after HTML fixtures", "*notmuch-hello*", log=False)
+
+
 def live_redefinition(term):
     # A separate CLI connection sees the actual mode, query and rendered text, not a local frame imitation.
     view = term.cli('(with-current-buffer "*notmuch-search*" (list (major-mode) notmuch--query (buffer-string)))')
@@ -483,6 +594,7 @@ def exercise(term, env, outbound):
     term.expect("Hello", "*notmuch-hello*", "Saved searches", "All tags", "inbox (3)", "unread (3)")
     cancel_slow_search(term)
     exercise_addresses(term, env)
+    exercise_html(term, env)
     term.keys("s")
     term.expect("Search prompt", "Notmuch search:")
     term.enter(QUERY)

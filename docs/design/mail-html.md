@@ -286,8 +286,10 @@ HTML; `format=flowed`; signing; keeping mail pages after a reload.
 
 ## Unverified
 
-- That notmuch's JSON gives `text/html` content already converted to UTF-8 for every declared
-  charset, and what it does with an unknown one.
+- Checked in step 1, and the character-set row above is not quite right: notmuch converts a known
+  charset (ISO-8859-1 is read as Windows-1252), silently drops bytes invalid in a declared UTF-8, and
+  passes an unknown charset's bytes through unconverted. Edwin then replaces the malformed UTF-8 with
+  U+FFFD (standalone says "Subprocess output contained malformed UTF-8"), so the string is well formed.
 - That `show --format=json --include-html --part=N` returns the part with its `content`.
 - That daemon Scheme can compare a version with `sb.ver` as `server/threads.mts` does; if not,
   the core step adds that check too.

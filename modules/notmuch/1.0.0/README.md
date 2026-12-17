@@ -107,6 +107,9 @@ ordinary ASCII mailbox addresses (no address groups or SMTPUTF8).
 
 The integration test drives standalone and attached terminal frames against separate
 synthetic Maildirs. It uses a private sendmail sink, never a real mailbox or transport.
+The fixtures in `tests/fixtures/html` (hostile markup, ISO-8859-1, wrong and unknown charsets) and two
+generated oversize messages pin today's text rendering of HTML; their remote URLs name a loopback
+receiver that must see no connection.
 Run the packaged binaries with their fixture hub using:
 
 ```sh

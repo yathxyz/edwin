@@ -1,0 +1,11 @@
+From: Hostile Sender <sender@example.org>
+To: Fixture Reader <reader@example.com>
+Date: Mon, 01 Dec 2025 10:00:00 +0000
+Message-ID: <edwin-html-latin1-only@example.org>
+Subject: Latin-1 HTML-only fixture
+MIME-Version: 1.0
+Content-Type: text/html; charset=iso-8859-1
+Content-Transfer-Encoding: 8bit
+
+<html><body><p>Latin-1 HTML: naïve café £5.</p>
+<p>Windows-1252 bytes: “quoted” €.</p></body></html>

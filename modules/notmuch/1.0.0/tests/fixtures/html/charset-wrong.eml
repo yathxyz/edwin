@@ -1,0 +1,10 @@
+From: Hostile Sender <sender@example.org>
+To: Fixture Reader <reader@example.com>
+Date: Mon, 01 Dec 2025 10:00:00 +0000
+Message-ID: <edwin-html-wrong-charset@example.org>
+Subject: Wrong charset fixture
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<html><body><p>Declared UTF-8: café naïve end.</p></body></html>
