@@ -72,7 +72,8 @@ const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
-const Vc = (globalThis as unknown as { Vc: { busy: Map<string, string> } }).Vc;
+type VcCall = (repo: unknown, args: string[], opts: { beforeWrite?: () => Promise<void> }) => Promise<unknown>;
+const Vc = (globalThis as unknown as { Vc: { busy: Map<string, string>; run: VcCall; start: VcCall } }).Vc;
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
@@ -92,7 +93,7 @@ const done = async (mark: number) => {
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
-const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'rev-list', 'grep', 'ls-files']);
+const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'rev-list', 'grep', 'ls-files', 'ls-tree', 'fmt-merge-msg']);
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
   if (path.basename(a[0]) !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
@@ -153,7 +154,7 @@ test('m m merges a branch through a conflict: the header at every step, m m refu
   await done(m);
   const OTHER = short(work, 'other');
   assert.equal(lastMessage(), `The merge of ${OTHER} d on other stopped with conflicts in a.txt: resolve them and stage them (s), then m m commits the merge, m a aborts it`);
-  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--no-autostash', '--end-of-options', 'refs/heads/other']);
+  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--no-autostash', '-m', "Merge branch 'other'", '--end-of-options', rev(work, 'other')], 'the branch as the commit it was at when chosen, with the message git gives its name');
   assert.ok(!callOf('merge').argv.includes('core.hooksPath=/dev/null'), 'merge keeps the hooks');
   assert.deepEqual(writes(n), ['merge']);
   assert.deepEqual(header(), top(`Merging ${OTHER} d on other`));
@@ -171,7 +172,7 @@ test('m m merges a branch through a conflict: the header at every step, m m refu
   m = marked();
   await keys('m m');
   await done(m);
-  const mergeSubject = "Merge branch 'refs/heads/other'";
+  const mergeSubject = "Merge branch 'other'";
   assert.equal(lastMessage(), `Merge done: main at ${short(work, 'HEAD')} ${mergeSubject}`);
   assert.deepEqual(argvOf('merge'), ['merge', '--continue']);
   assert.equal(callOf('merge').opts.env!.GIT_EDITOR, ':', 'git\'s prepared message taken as it is');
@@ -594,7 +595,7 @@ test('a branch or a tag named CHERRY_PICK_HEAD, REVERT_HEAD or REBASE_HEAD is no
   git(rt, 'cherry-pick', rev(rt, 'refs/heads/side'));
   await keys('g r');
   assert.deepEqual(header(), top(`Cherry-picking ${short(rt, 'refs/heads/side')} on side`, [], rt));
-  assert.equal(callOf('for-each-ref').argv.slice(-4).join(' '), '--format=%(refname)%00%(objectname) CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD');
+  assert.equal(callOf('for-each-ref').argv.slice(-5).join(' '), '--format=%(refname)%00%(objectname) CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD MERGE_AUTOSTASH');
   git(rt, 'cherry-pick', '--abort');
   await keys('g r');
   assert.deepEqual(header(), top(null, [], rt));
@@ -1268,24 +1269,24 @@ test('what a start or a step reads is what runs: m m merges the commit the branc
   const SIDE = rev(dir, 'side'), SECOND = rev(dir, 'main');
   /* another process moves side after the last check, before git reads it */
   const start = Vc.start;
-  (Vc as unknown as { start: typeof start }).start = (async (repo: unknown, args: string[], opts: { beforeWrite?: () => Promise<void> }) => {
+  Vc.start = async (repo, args, opts) => {
     if (args[0] === 'merge' && opts.beforeWrite) {
       const before = opts.beforeWrite;
       opts = { ...opts, beforeWrite: async () => { await before(); git(dir, 'update-ref', 'refs/heads/side', rev(dir, 'other')); } };
     }
     return start(repo, args, opts);
-  }) as typeof start;
+  };
   let m = marked();
   try {
     await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
-  } finally { (Vc as unknown as { start: typeof start }).start = start; }
+  } finally { Vc.start = start; }
   assert.equal(lastOutcome()!.kind, 'done', lastMessage());
   assert.equal(rev(dir, 'HEAD^2'), SIDE, 'the commit side was at when chosen');
   assert.equal(subjects(dir, 1)[0], "Merge branch 'side'");
   git(dir, 'reset', '-q', '--hard', SECOND);
   /* r u: the branch's upstream changed before git runs */
-  git(dir, 'switch', '-q', 'side');
   git(dir, 'update-ref', 'refs/heads/side', SIDE);
+  git(dir, 'switch', '-q', 'side');
   git(dir, 'branch', '-q', '--set-upstream-to=main', 'side');
   await keys('g r');
   const before = rev(dir, 'side');
@@ -1293,7 +1294,8 @@ test('what a start or a step reads is what runs: m m merges the commit the branc
   const gate = pauseVcRun(args => args[0] === 'rebase');
   try {
     await keys('r u');
-    await until(() => gate.entered, 'r u\'s dispatch');
+    await until(() => gate.entered || ended(m), 'r u\'s dispatch');
+    assert.ok(gate.entered, `r u: ${lastMessage()} ${E.prompt ?? ''}`);
     git(dir, 'branch', '-q', '--set-upstream-to=other', 'side');
   } finally { gate.resume(); }
   await done(m);
@@ -1306,13 +1308,13 @@ test('what a start or a step reads is what runs: m m merges the commit the branc
   stage(dir, 'a.txt', 'resolved\n');
   await keys('g r');
   const run0 = Vc.run;
-  (Vc as unknown as { run: typeof run0 }).run = (async (repo: unknown, args: string[], opts: unknown) => {
+  Vc.run = async (repo, args, opts) => {
     const x = await run0(repo, args, opts);
     if (args.includes('--check')) stage(dir, 'a.txt', marker('a2\n', 'other\n', 'other'));
     return x;
-  }) as typeof run0;
+  };
   m = marked();
-  try { await keys('r r'); await done(m); } finally { (Vc as unknown as { run: typeof run0 }).run = run0; }
+  try { await keys('r r'); await done(m); } finally { Vc.run = run0; }
   assert.match(lastMessage(), /The rebase changed while asking; no rebase step run$/);
   assert.ok(fs.existsSync(gitPath(dir, 'rebase-merge')));
   git(dir, 'rebase', '--abort');
@@ -1383,21 +1385,21 @@ test('hostile Scheme: a commit read by m m\'s reader given to a revert, commits 
     assert.equal(lastMessage(), 'git-revert: a commit read for another command');
     assert.deepEqual(writes(n), []);
     await keys('l l');
-    await until(() => E.current.mode === 'git-log-mode' && lines().some(l => / f on side$/.test(l)) && !proc.running().length, 'the log');
-    goTo(lines().find(l => / f on side$/.test(l))!);
+    await until(() => E.current.mode === 'git-log-mode' && lines().some(l => / f on side /.test(l)) && !proc.running().length, 'the log');
+    goTo(lines().find(l => / f on side /.test(l))!);
     await keys('V');
     ed.eval('(set! git-test--held (vc-write-targets (current-buffer) \'commit))');
-    await keys('ESC');
-    goTo(lines().find(l => / second$/.test(l))!);
+    ed.eval('(evil-exit-visual-state)');
+    goTo(lines().find(l => / second /.test(l))!);
     await keys('V');
     ed.eval('(set! git-test--read (vc-write-targets (current-buffer) \'commit))');
-    await keys('ESC');
+    ed.eval('(evil-exit-visual-state)');
+    assert.equal(ed.eval('(length (append git-test--held git-test--read))'), 2);
     hostile(`(vc-write-run view 'git-cherry-pick (append git-test--held git-test--read) '())`);
     n = proc.calls.length; m = marked();
-    await keys('m m'); await done(m);
+    await keys('M-x'); await answer('git-merge'); await done(m);   // Normal state, out of Visual: m sets a mark
     assert.equal(lastMessage(), 'git-cherry-pick: commits are taken together only from a listing, in the order it shows them');
     assert.deepEqual(writes(n), []);
-    await keys('q');
   } finally { restore(); }
 });
 

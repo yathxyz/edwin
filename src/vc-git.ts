@@ -101,7 +101,11 @@ interface GitMark { path: string; line: number; keyword: string; text: string }
    how many (git am's too); the steps still to do, as the todo lists them. */
 type GitSeqOp = 'merge' | 'cherry-pick' | 'revert' | 'rebase' | 'am';
 interface GitTodo { text: string; oid: string | null }
-interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[]; rebase?: { token: readonly unknown[]; exec: boolean; readable: boolean } }
+/* A rebase's own: TOKEN compares it whole; EXEC, its todo has an exec line; READABLE, its todo could be read;
+   AUTOSTASH, git stashed local changes as it began, which ending it applies; UPDATE_REFS, it moves other branches
+   as it goes (update-refs); LAST, the verb of the last todo line done (`merge` for a merge it stopped at). */
+interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[];
+  rebase?: { token: readonly unknown[]; exec: boolean; readable: boolean; autostash: boolean; updateRefs: boolean; last: string | null } }
 /* A section: its id (the ids of its parents and its own key, joined by NUL), the line of its heading and the
    line past its end, whether it has a body to fold, its parent and children. */
 interface GitSection { id: string; start: number; end: number; body: boolean; parent: GitSection | null; children: GitSection[] }
@@ -384,12 +388,13 @@ async function requireExecTrust(r: VcRepo) {
     signal('user-error', 'Executable rebase todo steps require a trusted project; the todo was not run');
 }
 const OID = /^[0-9a-f]{40,64}$/;
-const PSEUDO = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD'];
+const PSEUDO = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_AUTOSTASH'];
 /* What R is in the middle of, read from git's own files: the directories a rebase (rebase-merge, rebase-apply; git
    am's rebase-apply holds `applying`) and a sequence of picks or reverts (sequencer) keep, MERGE_HEAD (a file
    always), and the pseudorefs CHERRY_PICK_HEAD, REVERT_HEAD and REBASE_HEAD by their exact names, as git status
    reads them: never by git's rules for a name typed (refs/NAME, refs/tags/NAME, refs/heads/NAME, ...), under which
-   a branch or a tag of that name would be taken for an operation in progress. In a files repository each is the
+   a branch or a tag of that name would be taken for an operation in progress; MERGE_AUTOSTASH, the stash a merge
+   begun with merge.autoStash keeps (git applies it as the merge ends), is read the same way. In a files repository each is the
    file there; in a reftable one (`rev-parse --show-ref-format`; a git older than 2.45, which has no reftable,
    prints a switch it does not know back) each is a root ref, listed by `for-each-ref --include-root-refs` (git 2.46; only a
    reftable repository needs it). The paths come from `rev-parse --git-path`, so a linked worktree's own are read.
@@ -438,6 +443,7 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]
     return signal('user-error', 'Cannot inspect Git metadata without bounded asynchronous file reads') as never;
   };
   const isDir = (p: string) => { try { const e = files.tree!.entry(p); return !!e && e.kind === 'dir'; } catch (e) { return false; } };
+  const isThere = (p: string) => { try { return !!files.tree!.entry(p); } catch (e) { return true; } };   // unreadable: taken as there
   const first = async (p: string) => {
     const text = await read(p) ?? '', end = text.indexOf('\n');
     return (end < 0 ? text : text.slice(0, end)).trim();
@@ -451,16 +457,20 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]
     const apply = dir === ra, at = (f: string) => dir + '/' + f;
     const [step, of] = await Promise.all([num(at(apply ? 'next' : 'msgnum')), num(at(apply ? 'last' : 'end'))]);
     if (apply && await read(at('applying')) !== null) return { ...none, op: 'am', step, of };
-    const [head, orig, ontoOid, done, raw] = await Promise.all([first(at('head-name')), first(at('orig-head')), first(at('onto')),
-      read(at(apply ? 'original-commit' : 'done'), 1 << 20), apply ? '' : read(at('git-rebase-todo'), 1 << 20)]);
-    const stopped = heads.get('REBASE_HEAD');
+    /* head-name whole, but for its line's end: a branch's name may end in a character trim() takes for a space */
+    const [headText, orig, ontoOid, done, raw, refsText] = await Promise.all([read(at('head-name')), first(at('orig-head')), first(at('onto')),
+      read(at(apply ? 'original-commit' : 'done'), 1 << 20), apply ? '' : read(at('git-rebase-todo'), 1 << 20), apply ? null : read(at('update-refs'), 1 << 20)]);
+    const head = (headText ?? '').replace(/\n$/, ''), stopped = heads.get('REBASE_HEAD');
+    const autostash = isThere(at('autostash')), updateRefs = !!refsText?.trim();
+    const last = apply ? null : (done ?? '').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')).at(-1)?.split(/\s/)[0] ?? null;
     /* The original operation, its pinned commits and its current step. A replaced operation can have the same
        branch and stopped commit; the private state file's identity and the actual todo/progress also count. */
-    const token = [dir, files.stamp?.(at('orig-head')), head, orig, ontoOid, stopped, step, of, done, raw];
+    const token = [dir, files.stamp?.(at('orig-head')), head, orig, ontoOid, stopped, step, of, done, raw, autostash, refsText];
     const [current, onto] = rebaseStateOnly ? [null, null] : await Promise.all([commit(stopped), commit(ontoOid)]);
     return {
       op: 'rebase', current, branch: head.startsWith('refs/heads/') ? head.slice(11) : null, onto, orig: OID.test(orig) ? orig : null,
-      step, of, todo: rebaseStateOnly ? [] : await todoOf(r, raw), rebase: { token, exec: raw !== null && hasExec(raw), readable: raw !== null },
+      step, of, todo: rebaseStateOnly ? [] : await todoOf(r, raw),
+      rebase: { token, exec: raw !== null && hasExec(raw), readable: raw !== null, autostash, updateRefs, last },
     };
   }
   if (rebaseStateOnly) return null;
@@ -3732,7 +3742,9 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
   'In VIEW, the selected Git status or log view, read in the minibuffer what the write WHICH (checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed, reset-hard, fixup, merge, cherry-pick, revert or rebase) acts on, with the host\'s prompts, defaults (the row at point) and completion: a list of its targets and its options, for vc-write-prepare, which checks them again; for merge, cherry-pick, revert and rebase a list of the kind that runs (the start, or git-sequence-step going on with the same operation in progress), its targets and its options, the commits of a Visual selection taken for a cherry-pick or a revert unasked. Refused while another write (a fetch, a push) runs in the repository, before any prompt.',
   async args => {
     if (args.length !== 2) return signal('wrong-number-of-arguments', '%git-ref-read', args.length);
-    const which = args[1] instanceof L.Sym ? args[1].name : '', { view: v, issue } = refView(args[0]), r = v.repo;
+    const which = args[1] instanceof L.Sym ? args[1].name : '', { view: v, issue: issued } = refView(args[0]), r = v.repo;
+    /* each target bound to WHICH: a write of another kind refuses it */
+    const issue = (kind: VcWriteKind, row: VcWriteIssued) => issued(kind, { ...row, read: which });
     /* The repository stays the view's while asking, though the view publishes a newer listing meanwhile; the
        targets then refuse. */
     const release = Ed.holdWorktreeRepo(r);
@@ -3831,7 +3843,8 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
         if (op === kind && kind !== 'rebase') return L.list(intern('git-sequence-step'), L.NIL, L.list(intern(kind), intern('continue')));
         if (op) signal('user-error', inProgress(op));
         await unmerged(r, `No ${S.name} started`);
-        if (selected.length) return L.list(intern('git-' + kind), L.list(...selected.map(t => issue('commit', t))), L.NIL);
+        const sel = {};
+        if (selected.length) return L.list(intern('git-' + kind), L.list(...selected.map(t => issue('commit', { ...t, sel }))), L.NIL);
         const [refs, current] = await Promise.all([readRefs(r), currentBranch(r)]), head = current !== null ? shown(current) : 'HEAD';
         const typed = (rev: string, oid: string) => issue('commit', { value: oid, label: oid.slice(0, 7), typed: rev });
         if (picks) {
@@ -4267,19 +4280,21 @@ for (const n of ['git-fetch', 'git-fetch-all', 'git-pull', 'git-push']) L.put(in
    every operation's files and the index and the work tree as git status reads them again right before git runs, and
    anything changed is stale. A skip or an abort asks first, naming the uncommitted changes it discards: the staged
    and conflicted files (git's reset --merge, which keeps other files' unstaged changes), for a rebase's (a hard
-   reset) every uncommitted change and the untracked files it overwrites; one that cannot be named whole (a file
-   marked assume-unchanged, one that cannot be verified) is refused. Going on asks when a staged file still holds a
+   reset) every uncommitted change; one git would refuse (lossOf) or that cannot be named whole (a file marked
+   assume-unchanged, one that cannot be verified) is refused. Going on asks when a staged file still holds a
    conflict marker. After git, HEAD, its parents and what is in progress are checked against the plan: anything else
    is unknown, never done. Git's editor takes the message git prepared (keepMessage: GIT_EDITOR=:), or, in a rebase,
    is the frame (rebaseEditor); merge and rebase never stash (--no-autostash), and a rebase moves only its own branch
    (--no-update-refs), keeps no merges (--no-rebase-merges) and squashes nothing (--no-autosquash). Their hooks run in
    a trusted project (owner decision 12); an abort runs none. */
 type GitSeqKind = Exclude<GitSeqOp, 'am'>;
-const SEQ: Record<GitSeqKind, { name: string; Name: string; doing: string; done: string; skip: string | null; keys: string }> = {
-  merge: { name: 'merge', Name: 'Merge', doing: 'Merging', done: 'Merged', skip: null, keys: 'm m commits the merge, m a aborts it' },
-  'cherry-pick': { name: 'cherry-pick', Name: 'Cherry-pick', doing: 'Cherry-picking', done: 'Cherry-picked', skip: 'A s', keys: 'A A goes on, A s skips the commit, A a aborts' },
-  revert: { name: 'revert', Name: 'Revert', doing: 'Reverting', done: 'Reverted', skip: '_ s', keys: '_ _ goes on, _ s skips the commit, _ a aborts' },
-  rebase: { name: 'rebase', Name: 'Rebase', doing: 'Rebasing', done: 'Rebased', skip: 'r s', keys: 'r r goes on, r s skips the commit, r a aborts' },
+/* KEYS: what to do at a stop; EMPTY: at a commit that would be empty, where git's going on refuses for a pick or a
+   revert (it takes --allow-empty, which these do not give), and goes on for a rebase. */
+const SEQ: Record<GitSeqKind, { name: string; Name: string; doing: string; done: string; skip: string | null; keys: string; empty: string }> = {
+  merge: { name: 'merge', Name: 'Merge', doing: 'Merging', done: 'Merged', skip: null, keys: 'm m commits the merge, m a aborts it', empty: '' },
+  'cherry-pick': { name: 'cherry-pick', Name: 'Cherry-pick', doing: 'Cherry-picking', done: 'Cherry-picked', skip: 'A s', keys: 'A A goes on, A s skips the commit, A a aborts', empty: 'A s skips the commit, A a aborts' },
+  revert: { name: 'revert', Name: 'Revert', doing: 'Reverting', done: 'Reverted', skip: '_ s', keys: '_ _ goes on, _ s skips the commit, _ a aborts', empty: '_ s skips the commit, _ a aborts' },
+  rebase: { name: 'rebase', Name: 'Rebase', doing: 'Rebasing', done: 'Rebased', skip: 'r s', keys: 'r r goes on, r s skips the commit, r a aborts', empty: 'r r goes on, r s skips the commit, r a aborts' },
 };
 const AM = 'finish it in a terminal: git am --continue, --skip or --abort';
 /* r i's (native) run in the background */
@@ -4310,21 +4325,25 @@ async function isAncestor(r: VcRepo, a: string, b: string): Promise<boolean> {
 
 /* What is in progress in R, each operation by its own files: the rebase (or git am) and what git status shows first
    (SHOWN, for what is said), the set of operations whose files are there (OPS), MERGE_HEAD's commits, where a
-   sequence of picks or reverts began (sequencer/head), and HEAD (its ref as git holds it, and its commit); KEY
-   compares them all. */
-interface SeqState { rawRef: string | null; oid: string | null; shown: GitSeq | null; rebase: GitSeq | null; ops: Set<GitSeqOp>; heads: string[]; seqHead: string | null; key: string }
+   sequence of picks or reverts began (sequencer/head), whether a merge holds an autostash (MERGE_AUTOSTASH), and
+   HEAD (its ref as git holds it, and its commit); KEY compares them all, with the identity on disk of each
+   operation's own files (an operation quit and begun again at the same commits is another). A CHERRY_PICK_HEAD at
+   the commit a rebase stopped at is the rebase's own (git leaves one where a pick it makes would be empty). */
+interface SeqState { rawRef: string | null; oid: string | null; shown: GitSeq | null; rebase: GitSeq | null; ops: Set<GitSeqOp>; heads: string[]; seqHead: string | null; autostash: boolean; key: string }
 async function seqState(r: VcRepo): Promise<SeqState> {
-  const state = await gitStatePaths(r), [format, , , sq, , ...pseudo] = state;
+  const state = await gitStatePaths(r), [format, , , sq, mh, ...pseudo] = state, abs = (p: string) => p.startsWith('/') ? p : join(r.root, p);
   const [rawRef, oid, shownSeq, past, heads, marks, seqHead] = await Promise.all([statusRef(r), resolve(r, 'HEAD'), readSeq(r, false, state),
     readSeq(r, false, state, true), mergeHeads(r, state), pseudoHeads(r, format, pseudo, p => gitFileLine(r, p)), gitFileLine(r, sq + '/head')]);
+  const stamp = (p: string, dir = false) => { try { return Ed.host.files?.stamp?.(abs(p), dir) ?? null; } catch (e) { return null; } };
+  const stamps = [stamp(mh), ...pseudo.slice(0, 2).map(p => stamp(p)), stamp(sq, true), stamp(sq + '/head')];
   const rebase = shownSeq && (shownSeq.op === 'rebase' || shownSeq.op === 'am') ? shownSeq : null, ops = new Set<GitSeqOp>();
   if (rebase) ops.add(rebase.op);
   if (heads.length) ops.add('merge');
-  if (marks.has('CHERRY_PICK_HEAD')) ops.add('cherry-pick');
+  if (marks.has('CHERRY_PICK_HEAD') && !(rebase && marks.get('CHERRY_PICK_HEAD') === marks.get('REBASE_HEAD'))) ops.add('cherry-pick');
   if (marks.has('REVERT_HEAD')) ops.add('revert');
   if (past && past.op !== 'merge' && !past.current) ops.add(past.op);   // a sequence stopped between two of its steps
-  return { rawRef, oid, shown: shownSeq, rebase, ops, heads, seqHead: OID.test(seqHead) ? seqHead : null,
-    key: JSON.stringify([rawRef, oid, rebase ? rebase.rebase?.token ?? rebase.op : null, past, heads, [...marks], seqHead]) };
+  return { rawRef, oid, shown: shownSeq, rebase, ops, heads, seqHead: OID.test(seqHead) ? seqHead : null, autostash: marks.has('MERGE_AUTOSTASH'),
+    key: JSON.stringify([rawRef, oid, rebase ? rebase.rebase?.token ?? rebase.op : null, past, heads, [...marks], seqHead, stamps]) };
 }
 const inProgress = (op: GitSeqOp) => op === 'am' ? `git am is in progress: ${AM}` : `A ${SEQ[op].name} is in progress: ${SEQ[op].keys}`;
 const shownOp = (st: SeqState) => st.shown?.op ?? [...st.ops][0] ?? null;
@@ -4356,33 +4375,49 @@ async function seqTarget(r: VcRepo, t: VcWriteOperand): Promise<{ oid: string; r
   return { oid, ref, it: shown(shortRef(ref)) };
 }
 
-/* What git did, run for KIND: stopped (a conflict, a commit that would be empty, a rebase's edit), said with what to
-   do then; a hook's refusal (rejected): a merge commit pre-merge-commit refused, a rebase pre-rebase refused; else,
-   when git failed, git's own reason, WHAT (`Not merged`) saying what was not done, when SAME finds nothing changed
-   (null: not known, for r i), unknown when something did; else what DONE finds. */
+/* git's reason a merge, cherry-pick, revert or rebase gave: its first `error:` or `fatal:` line, else its first
+   `warning:` line, else its first other line on stderr (an empty pick's `The previous cherry-pick is now empty`),
+   else its last on stdout (a revert's `nothing to commit`). */
+function seqReason(x: EdProcResult): string {
+  const lines = (t: string) => t.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('hint: '));
+  const err = lines(x.err), all = [...err, ...lines(x.out)];
+  const l = all.find(s => /^(error|fatal): /.test(s)) ?? all.find(s => /^warning: /.test(s)) ?? err[0] ?? lines(x.out).at(-1);
+  return l ? shown(l.replace(/^(error|fatal|warning): /, '').replace(/:$/, '')).slice(0, 300) : `exit ${x.code}`;
+}
+/* What git did, run for KIND. With the operation in progress after it: a stop, said with what to do then: at a
+   conflict, at a commit that would be empty (its own keys), with a resolution rerere recorded staged (to check), at a
+   message aborted, at a rebase's edit or a failing exec line, any other stop with git's reason; a hook's refusal of a
+   merge commit (pre-merge-commit) is rejected. Git failing with nothing changed (SAME; null: not known, for r i) is
+   failed, with git's reason, WHAT (`Not merged`) saying what was not done, and, the operation still in progress, where
+   it is stopped and its keys; a rebase pre-rebase refused is rejected; git failing with something changed and
+   nothing in progress is unknown; else what DONE finds. */
 async function seqOutcome(r: VcRepo, kind: GitSeqKind, x: EdProcResult, what: string, same: (() => Promise<boolean>) | null,
   done: () => Promise<VcWriteOutcome>, ed: RebaseEditor | null = null): Promise<VcWriteOutcome | EdProcResult> {
   if (ended(x)) return x;
   const S = SEQ[kind], st = await seqState(r), s = st.shown;
   if (ed && ed.aborted === 'todo' && !st.ops.size) return { kind: 'done', text: 'Rebase aborted (C-c C-k): nothing changed' };
-  const unchanged = x.code !== 0 && same !== null && await same();
-  if (s && s.op === kind && !unchanged) {
+  const unchanged = x.code !== 0 && same !== null && await same(), said = x.err + '\n' + x.out;
+  if (s && s.op === kind) {
     const cur = s.current ? commitText(s.current) : null, where = kind === 'merge' ? `The merge${cur ? ' of ' + cur : ''} stopped` : `${S.doing} stopped${cur ? ` at ${cur}${kind === 'rebase' ? ` (${s.step} of ${s.of})` : ''}` : ''}`;
-    const files = await conflicted(r);
-    if (files.length) return { kind: 'stopped', text: `${where} with conflicts in ${listed(files)}: resolve them and stage them (s), then ${S.keys}` };
-    if (S.skip && /\bis now empty\b/.test(x.err + '\n' + x.out)) return { kind: 'stopped', text: `${where}: its changes are in HEAD already, so it would commit nothing: ${S.keys}` };
+    const files = await conflicted(r), empty = S.skip && /\bis now empty\b/.test(said);
+    const stop = files.length ? `${where} with conflicts in ${listed(files)}: resolve them and stage them (s), then ${S.keys}`
+      : empty ? `${where}: its changes are in HEAD already, so it would commit nothing: ${S.empty}` : null;
+    if (unchanged) return { kind: 'failed', text: `${what}: ${seqReason(x)} (see *vc-process*); ${stop ?? `${where}: ${S.keys}`}` };
+    if (stop) return { kind: 'stopped', text: stop };
+    const rerere = [...said.matchAll(/^Staged '(.+)' using previous resolution\.$/gm)].map(m => m[1]);
+    if (rerere.length) return { kind: 'stopped', text: `${where} with the resolution rerere recorded staged in ${listed(rerere)}: check it, then ${S.keys}` };
     if (ed && ed.aborted === 'message') return { kind: 'stopped', text: `${where}: its message was aborted (C-c C-k), so it keeps the one it had: ${S.keys}` };
-    if (kind === 'merge' && x.code !== 0 && /^Not committing merge; use 'git commit' to complete the merge\.$/m.test(x.err + '\n' + x.out) && await Vc.hooked(r, 'merge'))
+    if (kind === 'merge' && x.code !== 0 && /^Not committing merge; use 'git commit' to complete the merge\.$/m.test(said) && await Vc.hooked(r, 'merge'))
       return { kind: 'rejected', text: `A hook refused the merge commit (pre-merge-commit): ${where}, ${S.keys} (see *vc-process*)` };
-    if (x.code !== 0) return { kind: 'failed', text: `${where}: ${reason(x)} (see *vc-process*); ${S.keys}` };
+    if (x.code !== 0) return { kind: 'stopped', text: `${where}: ${seqReason(x)} (see *vc-process*): ${S.keys}` };
     return { kind: 'stopped', text: `${where}: ${S.keys}` };
   }
   if (x.code !== 0) {
     if (same !== null && !unchanged)
-      return { kind: 'unknown', text: `${what}: ${reason(x)}, but git changed HEAD, the index, the work tree or what is in progress before it failed (see *vc-process*): git status shows what it did` };
+      return { kind: 'unknown', text: `${what}: ${seqReason(x)}, but git changed HEAD, the index, the work tree or what is in progress before it failed (see *vc-process*): git status shows what it did` };
     if (kind === 'rebase' && /^The pre-rebase hook refused to rebase\.$/m.test(x.err))
       return { kind: 'rejected', text: 'A hook refused the rebase (pre-rebase); nothing rebased (see *vc-process*)' };
-    return gitFailed(x, what);
+    return { kind: 'failed', text: `${what}: ${inTheWay(x) ?? `${seqReason(x)} (see *vc-process*)`}` };
   }
   return done();
 }
@@ -4414,17 +4449,30 @@ async function withEditor(ed: RebaseEditor, run: () => Promise<EdProcResult>): P
   }
 }
 
-/* m m: the commit or ref chosen merged into HEAD, with git's own message (--no-edit). A ref's name is given to git as
-   it is (the message names it), its object witnessed right before git runs and the merge's parents checked after;
-   a commit as its hash. Local changes git would overwrite stop it (git's refusal); others it carries. */
+/* The message git merge gives a merge of REF (a branch, a remote-tracking branch, a tag) at OID, as git
+   fmt-merge-msg writes it (a read: the user's merge.log and merge.suppressDest are not read). */
+async function mergeMessage(r: VcRepo, ref: string, oid: string): Promise<string> {
+  const [, kind, name] = /^refs\/(heads|remotes|tags)\/(.+)$/.exec(ref) ?? [];
+  const what = kind === 'heads' ? `branch '${name}'` : kind === 'remotes' ? `remote-tracking branch '${name}'` : kind === 'tags' ? `tag '${name}'` : `'${ref}'`;
+  const x = await Vc.run(r, ['fmt-merge-msg'], { ...READ, lossy: true, input: `${oid}\t\t${what} of .\n` });
+  if (x.code !== 0 || badRead(x) || !x.out.trim()) failed(x, 'git fmt-merge-msg');
+  return x.out.trim();
+}
+/* m m: the commit or ref chosen merged into HEAD, with git's own message (--no-edit). A ref is given to git as the
+   commit it was at when chosen, witnessed there right before git runs, with the message git would give its name
+   (fmt-merge-msg): git never reads the ref, so another write moving it after the witness (a fetch in a linked work
+   tree, which has a busy slot of its own) changes nothing merged. A commit is given as its hash. The merge's parents
+   are checked after. Local changes git would overwrite stop it (git's refusal); others it carries. */
 const mergeKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], async prepare(r, [t], options) {
   takes(options, '', 'git-merge');
+  readFor(t, 'merge');
   const st = await seqIdle(r, 'merge'), target = await seqTarget(r, t), head = await headLabel(r), refs = target.ref ? [target.ref] : [];
+  const message = target.ref ? await mergeMessage(r, target.ref, target.oid) : null;
   const key = await startKey(r, refs), same = async () => await startKey(r, refs) === key;
   return { class: 'plain', name: `Merging ${target.it} into ${head}`, background: true, refresh: () => refreshViews(r),
     witness: async () => await same() || isStale('HEAD, the index, the work tree or what is merged changed since the plan; nothing merged'),
     async run(child) {
-      const x = await child(['merge', '--no-edit', '--no-autostash', '--end-of-options', target.ref ?? target.oid], { ...LONG, keepMessage: true });
+      const x = await child(['merge', '--no-edit', '--no-autostash', ...(message !== null ? ['-m', message] : []), '--end-of-options', target.oid], { ...LONG, keepMessage: true });
       let ff = false;
       return seqOutcome(r, 'merge', x, 'Not merged', same, () => seqEnded(r, st, async now => {
         if (now.oid === st.oid) return await isAncestor(r, target.oid, st.oid!) ? null : `HEAD did not move, and has not ${target.oid.slice(0, 7)}`;
@@ -4441,6 +4489,11 @@ const mergeKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], as
    only that command's reader can give a range; while one is in progress, it goes on (git-sequence-step). Each makes
    a commit of its own, with git's message. */
 const RANGE = /^([0-9a-f]{40,64})\.\.([0-9a-f]{40,64})$/;
+/* T refused when %git-ref-read read it for another command than KIND: a commit typed at m m's prompt is not one a
+   revert was asked for. */
+function readFor(t: VcWriteOperand, kind: GitSeqKind) {
+  if (t.read !== undefined && t.read !== kind) signal('user-error', `git-${kind}: a commit read for another command`);
+}
 const pickKind = (kind: 'cherry-pick' | 'revert'): VcWriteOp => ({ backend: 'git', operands: [], rest: 'commit', async prepare(r, ts, options) {
   takes(options, '', 'git-' + kind);
   const S = SEQ[kind], range = ts.find(t => t.range !== undefined);
@@ -4455,7 +4508,8 @@ const pickKind = (kind: 'cherry-pick' | 'revert'): VcWriteOp => ({ backend: 'git
     if (!n) signal('user-error', `${shown(range.label)} holds no commit`);
     revs = [range.value]; it = `${n} commit${n === 1 ? '' : 's'} (${shown(range.label)})`;
   } else {
-    if (ts.length > 1 && ts.some(t => t.at === undefined)) signal('user-error', `git-${kind}: commits are taken together only from a listing, in the order it shows them`);
+    if (ts.length > 1 && ts.some(t => t.at === undefined || t.sel === undefined || t.sel !== ts[0].sel)) signal('user-error', `git-${kind}: commits are taken together only from a listing, in the order it shows them`);
+    for (const t of ts) readFor(t, kind);
     for (const t of ts) if (!OID.test(t.value) || await resolve(r, t.value) !== t.value) signal('user-error', `Not a commit: ${shown(t.label)}`);
     const shownFirst = [...new Set([...ts].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).map(t => t.value))];   // newest first
     revs = kind === 'cherry-pick' ? shownFirst.reverse() : shownFirst;
@@ -4473,12 +4527,18 @@ const pickKind = (kind: 'cherry-pick' | 'revert'): VcWriteOp => ({ backend: 'git
 } });
 
 /* r e and r u: HEAD rebased onto the commit chosen, or onto its branch's upstream as last fetched, without a todo (the
-   interactive rebase is r i's), given to git as the commit pinned when it was chosen. A work tree with uncommitted
-   changes is refused: git would refuse it, or stash it (rebase.autoStash) where an abort could not name it. */
-async function rebasePlan(r: VcRepo, st: SeqState, oid: string, it: string, refs: string[]): Promise<VcWritePrepared> {
+   interactive rebase is r i's), given to git as the commit pinned when it was chosen; the witness reads the refs
+   REFS it was read from, which must be at it, and what ALSO reads (r u: which upstream the branch has), which must
+   be what it was when the plan read it (WAS). A work tree
+   with uncommitted changes is refused: git would refuse it, or stash it (rebase.autoStash) where an abort could not
+   name it. */
+async function rebasePlan(r: VcRepo, st: SeqState, oid: string, it: string, refs: string[], also = async () => '', was = ''): Promise<VcWritePrepared> {
   const m = await readStatus(r), dirty = [...m.staged, ...m.unstaged];
   if (dirty.length) signal('user-error', `Not rebased: ${listed(dirty.map(f => f.path))} ${dirty.length === 1 ? 'has' : 'have'} uncommitted changes; commit or stash them (z z) first`);
-  const head = await headLabel(r), key = await startKey(r, refs), same = async () => await startKey(r, refs) === key;
+  const now = async () => JSON.stringify([await startKey(r, refs), await also()]);
+  const head = await headLabel(r), key = await now(), same = async () => await now() === key;
+  for (const ref of refs) if (await resolve(r, ref) !== oid) isStale('What it rebases onto changed since the plan; nothing rebased');
+  if (await also() !== was) isStale('What it rebases onto changed since the plan; nothing rebased');
   return { class: 'plain', name: `Rebasing ${head} onto ${it}`, background: true, refresh: () => refreshViews(r),
     witness: async () => await same() || isStale('HEAD, the index, the work tree or what it rebases onto changed since the plan; nothing rebased'),
     async run(child) {
@@ -4491,6 +4551,7 @@ async function rebasePlan(r: VcRepo, st: SeqState, oid: string, it: string, refs
 }
 const rebaseKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], async prepare(r, [t], options) {
   takes(options, '', 'git-rebase');
+  readFor(t, 'rebase');
   const st = await seqIdle(r, 'rebase'), target = await seqTarget(r, t);
   return rebasePlan(r, st, target.oid, target.it, target.ref ? [target.ref] : []);
 } };
@@ -4502,7 +4563,7 @@ const rebaseUpstreamKind: VcWriteOp = { backend: 'git', operands: [], async prep
   if (!up) signal('user-error', `${shown(branch!)} has no upstream: r e rebases it onto a revision asked for`);
   const it = upstreamName(up!), oid = await resolve(r, up!.tracking);
   if (!oid) signal('user-error', `${it} has not been fetched: f u fetches it`);
-  return rebasePlan(r, st, oid!, it, [up!.tracking]);
+  return rebasePlan(r, st, oid!, it, [up!.tracking], async () => JSON.stringify(await upstreamOf(r, branch!)), JSON.stringify(up));
 } };
 
 /* Whether the branch a rebase in R is on (its head-name) is named in UTF-8, as it was read: a file the codec took as
@@ -4521,10 +4582,11 @@ async function headNameUtf8(r: VcRepo): Promise<boolean> {
   return true;
 }
 /* What a skip or an abort of KIND discards, git resetting to OID: for a rebase (a hard reset) every uncommitted
-   change and the untracked files it overwrites, else (git's reset --merge, which keeps other files' unstaged changes
-   and refuses where a file it resets has some) the staged and conflicted files. Refused, never asked, where it cannot
-   be named whole: a file marked assume-unchanged (git status hides its changes), a file that cannot be verified, an
-   index that cannot. CLAUSE names it for the question ('' for nothing); SAME reads it all again. */
+   change, else (git's reset --merge, which keeps other files' unstaged changes) the staged and conflicted files.
+   Refused, never asked, where git would refuse it: an untracked file a rebase's reset would overwrite, a file with
+   changes staged and changes not staged a reset --merge would lose; and where it cannot be named whole: a file
+   marked assume-unchanged (git status hides its changes), a file that cannot be verified, an index that cannot.
+   CLAUSE names it for the question ('' for nothing); SAME reads it all again. */
 async function lossOf(r: VcRepo, kind: GitSeqKind, oid: string, not: string, terminal: string) {
   const hard = kind === 'rebase', mode = hard ? 'hard' : 'mixed';
   const [before, hidden] = await Promise.all([resetRead(r, mode, oid), hard ? null : assumed(r)]);
@@ -4532,14 +4594,16 @@ async function lossOf(r: VcRepo, kind: GitSeqKind, oid: string, not: string, ter
   if (!before.index) signal('user-error', `${not}: Git's index cannot be verified`);
   if (marked.length)
     signal('user-error', `${not}: ${one(marked, 'is', 'are')} marked assume-unchanged, so git status does not show changes to ${marked.length === 1 ? 'it' : 'them'}; ${terminal} in a terminal does it`);
-  const paths = new Set(hard ? [...filePaths(before.dirty), ...before.files.map(gitPath)] : []), places: GitModel['places'] = new Map();
+  const lost = before.files.map(p => pathLabel(gitPath(p))).sort(), kept = before.stagedOnly.map(f => f.path), them = (n: number) => n === 1 ? 'it' : 'them';
+  if (lost.length)
+    signal('user-error', `${not}: ${terminal} would overwrite ${lost.length === 1 ? 'the untracked file' : 'the untracked files'} ${lost.join(', ')}, which it refuses: move ${them(lost.length)} away first`);
+  if (kept.length)
+    signal('user-error', `${not}: ${listed(kept)} ${kept.length === 1 ? 'has' : 'have'} changes staged and changes not staged, which ${terminal} refuses to discard; stage ${them(kept.length)} (s) or put ${them(kept.length)} back as staged first`);
+  const paths = new Set(hard ? filePaths(before.dirty) : []), places: GitModel['places'] = new Map();
   await statusPlaces(r, paths, places);
   const unknown = [...paths].filter(p => p.endsWith('/') || !places.get(p));
   if (unknown.length) signal('user-error', `${not}: ${listed(unknown)} cannot be verified (a name that is not UTF-8, or a repository of its own); ${terminal} in a terminal does it`);
-  const clauses: string[] = [], lost = before.files.map(p => pathLabel(gitPath(p))).sort();
-  if (before.dirty.length) clauses.push(`discarding the ${hard ? 'uncommitted' : 'staged and conflicted'} changes to ${fileList(before.dirty)}`);
-  if (lost.length) clauses.push(`overwriting ${lost.length === 1 ? 'the untracked file' : lost.length + ' untracked files'} ${lost.join(', ')}`);
-  return { clause: clauses.join(', and '), async same() {
+  return { clause: before.dirty.length ? `discarding the ${hard ? 'uncommitted' : 'staged and conflicted'} changes to ${fileList(before.dirty)}` : '', async same() {
     try { return (await resetRead(r, mode, oid)).key === before.key && (await staleAs(() => statusPlaces(r, paths, places, true)), true); }
     catch (e) { if (e instanceof L.SchemeError && e.kind === 'vc-write-stale') return false; throw e; }
   } };
@@ -4558,24 +4622,38 @@ const stepKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _t,
   const S = SEQ[kind], st = await seqState(r), op = shownOp(st);
   const own = kind === 'rebase' ? st.rebase?.op === 'rebase' : !st.rebase && st.ops.has(kind);
   if (!own) signal('user-error', `No ${S.name} in progress${!op ? '' : op === 'am' ? `: git am is (${AM})` : `: a ${SEQ[op].name} is (${SEQ[op].keys})`}`);
-  const others = [...st.ops].filter(o => o !== kind && !(kind === 'rebase' && o === 'merge'));
+  const s = kind === 'rebase' ? st.rebase! : st.shown!, terminal = `git ${kind} --${step}`, not = `No ${S.name} step run`;
+  /* a merge behind a rebase is the rebase's own where it stopped at a merge of its todo; another (one begun by hand at
+     an edit stop) only its abort, which ends both, takes */
+  const ownMerge = kind === 'rebase' && (step === 'abort' || s.rebase?.last === 'merge' || s.rebase?.last === 'm');
+  const others = [...st.ops].filter(o => o !== kind && !(ownMerge && o === 'merge'));
   if (others.length) signal('user-error', `A ${S.name} and a ${others.map(o => o === 'am' ? 'git am' : SEQ[o].name).join(' and a ')} are both in progress: finish them with git in a terminal`);
-  const s = kind === 'rebase' ? st.rebase! : st.shown!;
+  if (kind === 'merge' ? st.autostash : s.rebase?.autostash)
+    signal('user-error', `${not}: git stashed local changes when the ${S.name} began (${S.name}.autoStash), which ending it applies; ${terminal} in a terminal does it`);
+  if (kind === 'rebase' && step !== 'abort' && s.rebase?.updateRefs)
+    signal('user-error', `${not}: the rebase also moves other branches (update-refs); ${terminal} in a terminal does it`);
   if (kind === 'rebase' && !await headNameUtf8(r))
     signal('user-error', `The name of the branch the rebase is on is not UTF-8; git rebase --${step} in a terminal does it`);
   if (kind === 'rebase' && step !== 'abort' && !s.rebase?.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
-  const at = s.current ? await questioned(r, s.current.oid) : null, terminal = `git ${kind} --${step}`, not = `No ${S.name} step run`;
+  /* the branch a rebase is on is where it began until it ends: another client moving it is refused, as git would
+     put it back (an abort) or overwrite it */
+  const tip = async () => kind === 'rebase' && s.branch !== null ? await resolve(r, 'refs/heads/' + s.branch, false) : null;
+  const tip0 = await tip();
+  if (kind === 'rebase' && s.branch !== null && (s.orig === null || tip0 !== s.orig))
+    signal('user-error', `${not}: ${whole(s.branch)} is ${tip0 ? 'at ' + await described(r, tip0) : 'gone'}, not at ${s.orig ? await described(r, s.orig) : 'the commit'} where the rebase began; ${terminal} in a terminal would ${step === 'abort' ? 'move it back' : 'overwrite it'}`);
+  const at = s.current ? await questioned(r, s.current.oid) : null;
   const changed = `The ${S.name} changed while asking; no ${S.name} step run`;
   let question: string | undefined, save: string | undefined, same: () => Promise<boolean>, target = st.oid!;
   if (step === 'continue') {
+    /* the index read before what is said of it: a marker staged after markers() looked is stale, not committed unasked */
+    const staged = async () => { const [now, m] = await Promise.all([seqState(r), readStatus(r)]); return JSON.stringify([now.key, records(m.staged), records(m.unmerged)]); };
+    const key = await staged();
+    same = async () => await staged() === key;
     const files = await conflicted(r), them = files.length === 1 ? 'it' : 'them';
     if (files.length) signal('user-error', `${listed(files)} ${files.length === 1 ? 'is' : 'are'} still in conflict: resolve ${them} and stage ${them} (s) first`);
     const marked = await markers(r);
     if (marked.length) question = `${fileList(marked.map(f => ({ path: f, orig: null })))} still hold${marked.length === 1 ? 's' : ''} a conflict marker: go on with the ${S.name}, committing ${marked.length === 1 ? 'it' : 'them'} as staged?`;
     save = `going on with the ${S.name}`;
-    const staged = async () => { const [now, m] = await Promise.all([seqState(r), readStatus(r)]); return JSON.stringify([now.key, records(m.staged), records(m.unmerged)]); };
-    const key = await staged();
-    same = async () => await staged() === key;
   } else {
     if (step === 'abort') target = kind === 'rebase' ? s.orig ?? signal('user-error', 'Cannot tell where the rebase began; git rebase --abort in a terminal aborts it') as never
       : kind === 'merge' ? st.oid! : st.seqHead ?? st.oid!;
@@ -4587,6 +4665,8 @@ const stepKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _t,
     const key = st.key;
     same = async () => (await seqState(r)).key === key && await loss.same();
   }
+  const same0 = same;
+  same = async () => await same0() && await tip() === tip0;
   if (question && question.length > QUESTION_LENGTH)
     signal('user-error', `${not}: naming whole what it would ${step === 'continue' ? 'commit' : 'discard'} makes the question longer than ${QUESTION_LENGTH} characters; git status shows it, and ${terminal} in a terminal does it`);
   const doing = step === 'continue' ? `Going on with the ${S.name}` : step === 'skip' ? `Skipping ${s.current ? commitText(s.current) : 'a commit'} in the ${S.name}` : `Aborting the ${S.name}`;
@@ -4613,6 +4693,8 @@ const stepKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _t,
         if (why) return { kind: 'unknown', text: `${S.Name} aborted, but not as planned: ${why}; git status shows where it is` };
         return { kind: 'done', text: `${S.Name} aborted: ${await headNow(r)}` };
       }
+      /* a pick or a revert going on makes a commit of the one it stopped at, then one of each left in its todo */
+      const n = (step === 'continue' && s.current ? 1 : 0) + s.todo.length;
       const went = async (): Promise<VcWriteOutcome> => {
         const [now, ref] = await Promise.all([seqState(r), symbolicHead(r)]), left = shownOp(now);
         let why: string | null = left ? `a ${left === 'am' ? 'git am' : SEQ[left].name} is in progress` : !now.oid ? 'HEAD has no commit' : null;
@@ -4622,7 +4704,7 @@ const stepKind: VcWriteOp = { backend: 'git', operands: [], async prepare(r, _t,
         } else if (!why) {
           why = now.rawRef !== st.rawRef ? 'HEAD is on another branch than it was'
             : kind === 'merge' ? (await parentsOf(r, now.oid!)).join(' ') !== [st.oid, ...st.heads].join(' ') ? 'its commit is not the merge planned' : null
-            : !await isAncestor(r, st.oid!, now.oid!) ? `${st.oid!.slice(0, 7)} is not in HEAD's history` : null;
+            : await resolve(r, `${now.oid}~${n}`) !== st.oid ? `HEAD is not ${n} commit${n === 1 ? '' : 's'} on ${st.oid!.slice(0, 7)}` : null;
         }
         if (why) return { kind: 'unknown', text: `The ${S.name} went on, but not as planned: ${why}, HEAD at ${now.oid ? now.oid.slice(0, 7) : 'nothing'}; git log and git status show what it did` };
         return { kind: 'done', text: `${S.Name} done: ${await headNow(r)}` };
