@@ -566,7 +566,7 @@ test('a repository\'s own uploadpack, receivepack, core.gitProxy, core.alternate
   await keys('f a');
   await done(m);
   /* refused before git runs, the transport named (git's own refusal, protocol.ext.allow=never, stays behind it) */
-  assert.match(lastMessage(), /^ext's URL ext::\S+ takes the transport ext, a remote helper: Edwin runs only https, http, ssh, git and local paths; run git in a terminal$/);
+  assert.match(lastMessage(), /^ext's URL ext::\S+ runs the remote helper git-remote-ext: Edwin runs only https, http, ssh, git and local paths; run git in a terminal$/);
   assert.deepEqual(fs.readdirSync(marks), [], 'the ext:: command did not run');
   git(hostile, 'remote', 'remove', 'ext');
   const refusals: [string, string, string][] = [['remote.origin.uploadpack', 'uploadpack', 'a program as origin\'s uploadpack'],
