@@ -4,7 +4,8 @@
 // byte for byte with what git (`merge-file --ours`, `--theirs`, `--union`) and jj (`jj resolve --tool :ours`,
 // `:theirs`) give; nested, unterminated and malformed markers left untouched with a message; labels, CRLF, a
 // closing marker on a last line with no newline, read-only buffers; point after each command and one undo step for
-// each resolution; the mode turned on by a visit and left on by the last resolution; ] n and [ n. The suite reads
+// each resolution; the mode turned on by a visit and left on by the last resolution, the visit's check timed on 120,000
+// marker-like lines; ] n and [ n. The suite reads
 // conflicts only through the commands, and no command starts a child (host.proc counts them). One Edwin per
 // process, so the cases run in order.
 // Run: EDWIN_TEST_MODE=direct|gen node --test test/vc-conflict.test.mts
@@ -641,4 +642,25 @@ test('. repeats a resolution on the conflict at point', async () => {
   await keys('.');
   assert.equal(b.text, 'x\nmid\np\n');
   kill(b);
+});
+
+test('the visit\'s check is quick on a file of 120,000 marker-like lines, with no opening marker or one conflict', () => {
+  const one = '<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n';
+  for (const [what, text, on] of [
+    ['------- lines', '-------\n'.repeat(120000), false],
+    ['======= lines', '=======\n'.repeat(120000), false],
+    ['------- lines, then a conflict', '-------\n'.repeat(120000) + one, true],
+    ['======= lines inside a malformed conflict', '<<<<<<< a\n' + '=======\n'.repeat(120000) + '>>>>>>> b\n', true],
+  ] as const) {
+    const b = visitText(text);
+    assert.equal(conflictOn(b), on, `${what}: the visit turns the mode ${on ? 'on' : 'off'}`);
+    /* the check again, timed around it alone: well under 100 ms; the bound is wide so a loaded machine passes */
+    if (on) L('vc-conflict-mode', -1);
+    const t = performance.now();
+    ed.eval('(vc--conflict-check)');
+    const took = performance.now() - t;
+    assert.equal(conflictOn(b), on, `${what}: the check agrees with the visit`);
+    assert.ok(took < 300, `${what}: the check took ${took.toFixed(1)} ms`);
+    kill(b);
+  }
 });

@@ -41,37 +41,63 @@
 (define (vc-conflict--start c) (vector-ref c 0))
 (define (vc-conflict--end c) (vector-ref c 1))
 (define (vc-conflict--why c) (vector-ref c 4))
-(define vc-conflict--chars "<|=>%+\\-")
 (define vc-conflict--ambiguous "has a possible Git base marker of unknown provenance")
 
-;; The marker on the line that starts at LS in TEXT, or #f.
-(define (vc-conflict--mark text ls)
-  (let* ((len (string-length text)) (nl (string-search-forward "\n" text ls))
-         (le (or nl len)) (ch (and (< ls le) (string-ref text ls))))
-    (and ch (string-index vc-conflict--chars ch)
-         (let run ((k ls))
-           (if (and (< k le) (char=? (string-ref text k) ch)) (run (+ k 1))
-               (let ((rest (substring text k le)))
-                 (and (>= (- k ls) 7)
-                      (or (string-null? rest) (string=? rest "\r")
-                          ;; Git's separator never has a label
-                          (and (char=? (string-ref rest 0) #\space) (not (char=? ch #\=))))
-                      (vector ch (- k ls)
-                              (string-trim (if (string-suffix? "\r" rest) (substring rest 0 (- (string-length rest) 1)) rest))
-                              ls (if nl (+ nl 1) len)))))))))
+;; The marker on the line that starts at LS in TEXT with 7 of the marker character CH, or #f.
+(define (vc-conflict--mark text ls ch)
+  (let* ((len (string-length text)) (nl (string-search-forward "\n" text ls)) (le (or nl len)))
+    (let run ((k (+ ls 7)))
+      (if (and (< k le) (char=? (string-ref text k) ch)) (run (+ k 1))
+          (and (or (= k le) (string=? (substring text k le) "\r")
+                   ;; Git's separator never has a label
+                   (and (char=? (string-ref text k) #\space) (not (char=? ch #\=))))
+               (vector ch (- k ls)
+                       (if (= k le) "" (let ((rest (substring text k le)))
+                                         (string-trim (if (string-suffix? "\r" rest) (substring rest 0 (- (string-length rest) 1)) rest))))
+                       ls (if nl (+ nl 1) len)))))))
 
-;; The markers of TEXT, in order: only lines that start with 7 of one marker character are looked at.
+;; The markers of TEXT on lines that start with RUN (7 of one marker character) inside SPANS (from a line's start
+;; to a line's start, in order, apart), in order: a host search finds each, and no other line is looked at.
+(define (vc-conflict--marks-in text run spans)
+  (let ((line (string-append "\n" run)))
+    (let scan ((spans spans) (k 0)
+               (out (let ((m (and (pair? spans) (= (caar spans) 0) (string-prefix? run text) (vc-conflict--mark text 0 (string-ref run 0)))))
+                      (if m (list m) '()))))
+      (let ((hit (and (pair? spans) (string-search-forward line text (max k (- (caar spans) 1))))))
+        (cond ((not hit) (reverse out))
+              ((>= (+ hit 1) (cdar spans)) (scan (cdr spans) hit out))
+              (else (scan spans (+ hit 1) (let ((m (vc-conflict--mark text (+ hit 1) (string-ref run 0)))) (if m (cons m out) out)))))))))
+;; Two lists of markers in order, merged.
+(define (vc-conflict--merge a b)
+  (let merge ((a a) (b b) (out '()))
+    (cond ((null? a) (append (reverse out) b))
+          ((null? b) (append (reverse out) a))
+          ((< (vc-conflict--ls (car a)) (vc-conflict--ls (car b))) (merge (cdr a) b (cons (car a) out)))
+          (else (merge a (cdr b) (cons (car b) out))))))
+
+;; The markers of TEXT that the reader needs, in order: every `<` and `>` marker, and the others only between an
+;; opening marker and the first closing marker of its length after it, the only place the reader looks at them.
 (define (vc-conflict--marks text)
-  (let each ((i 0) (starts '()))
-    (if (< i (string-length vc-conflict--chars))
-        (let* ((run (make-string 7 (string-ref vc-conflict--chars i))) (line (string-append "\n" run)))
-          (let scan ((from 0) (starts (if (string-prefix? run text) (cons 0 starts) starts)))
-            (let ((k (string-search-forward line text from)))
-              (if k (scan (+ k 1) (cons (+ k 1) starts)) (each (+ i 1) starts)))))
-        (let keep ((ls (sort starts <)) (out '()))
-          (cond ((null? ls) (reverse out))
-                ((vc-conflict--mark text (car ls)) => (lambda (m) (keep (cdr ls) (cons m out))))
-                (else (keep (cdr ls) out)))))))
+  (let* ((all (list (cons 0 (string-length text))))
+         (angles (vc-conflict--merge (vc-conflict--marks-in text "<<<<<<<" all) (vc-conflict--marks-in text ">>>>>>>" all)))
+         ;; from the end: each opening marker's span, up to the nearest closing marker of its length after it
+         (spans (let back ((ms (reverse angles)) (closers '()) (spans '()))
+                  (if (null? ms) spans
+                      (let* ((m (car ms)) (n (vc-conflict--n m)))
+                        (if (char=? (vc-conflict--ch m) #\>)
+                            (back (cdr ms) (cons (cons n (vc-conflict--ls m)) closers) spans)
+                            (let ((c (assv n closers)))
+                              (back (cdr ms) closers (if c (cons (cons (vc-conflict--next m) (cdr c)) spans) spans))))))))
+         ;; the spans made apart, a span inside the one before it dropped and one overlapping it cut
+         (apart (let each ((spans spans) (from 0) (out '()))
+                  (cond ((null? spans) (reverse out))
+                        ((>= (max from (caar spans)) (cdar spans)) (each (cdr spans) from out))
+                        (else (each (cdr spans) (cdar spans) (cons (cons (max from (caar spans)) (cdar spans)) out))))))
+         (others (if (null? apart) '()
+                     (let each ((i 0) (out '()))
+                       (if (= i 6) out
+                           (each (+ i 1) (vc-conflict--merge (vc-conflict--marks-in text (make-string 7 (string-ref "|=%+\\-" i)) apart) out)))))))
+    (vc-conflict--merge angles others)))
 
 ;; S without its last newline.
 (define (vc-conflict--chop s) (if (string-suffix? "\n" s) (substring s 0 (- (string-length s) 1)) s))
@@ -183,13 +209,26 @@
 (define (vc-conflict--text)
   (if (= (buffer-size) (buffer-size #f #t)) (buffer-string) (string-join (vector->list (%buffer-lines)) "\n")))
 
+;; Whether TEXT holds a conflict, well formed or not: an opening marker that a closing marker of its length
+;; follows. Only `<` and `>` lines are looked at, each found by a host search, and one search for an opening
+;; marker's line comes first; a length no closing marker follows is not looked for again.
+(define (vc-conflict--any? text)
+  (and (or (string-prefix? "<<<<<<<" text) (string-search-forward "\n<<<<<<<" text 0))
+       (let each ((opens (vc-conflict--marks-in text "<<<<<<<" (list (cons 0 (string-length text))))) (none '()))
+         (and (pair? opens)
+              (let ((n (vc-conflict--n (car opens))))
+                (if (memv n none) (each (cdr opens) none)
+                    (let close ((k (vc-conflict--ls (car opens))))
+                      (let ((hit (string-search-forward "\n>>>>>>>" text k)))
+                        (cond ((not hit) (each (cdr opens) (cons n none)))
+                              ((let ((m (vc-conflict--mark text (+ hit 1) #\>))) (and m (= (vc-conflict--n m) n))) #t)
+                              (else (close (+ hit 1))))))))))))
+
 (define (vc--conflict-check)
   "find-file-hook: turn vc-conflict-mode on in a visited file that holds a conflict."
   (unless (or (not (buffer-file-name)) vc-conflict-enabled)
-    (let ((text (vc-conflict--text)))
-      (when (and (or (string-prefix? "<<<<<<<" text) (string-search-forward "\n<<<<<<<" text 0))
-                 (pair? (vc-conflicts text #f)))
-        (vc-conflict-mode 1))))
+    (when (vc-conflict--any? (vc-conflict--text))
+      (vc-conflict-mode 1)))
   #f)
 (add-hook! 'find-file-hook vc--conflict-check)
 

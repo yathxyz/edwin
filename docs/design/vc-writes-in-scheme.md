@@ -1516,9 +1516,14 @@ evaluators):
   snapshot and bind keys in its map before an after-snapshot file loads; and a bridge in `H.visited` that calls the
   Scheme check when a buffer already open is visited again (a merge wrote markers into its file), since that hook
   is the host's. `Vc.conflicts` is gone; the suite reads conflicts only through the commands.
-- The reader looks only at lines that start with seven of one marker character, found by string search, so a file
-  is read in time proportional to its marker-shaped lines: a 1 MB file with one conflict is checked in a few
-  milliseconds in either evaluator; one made of 120,000 `-------` lines takes about half a second.
+- The check at a visit runs on every file, so it reads least: one string search for a line that starts with
+  `<<<<<<<`, and only when one is there the `<` and `>` lines, each found by string search, until a closing marker
+  of an opening marker's length follows it (a conflict, well formed or not, is exactly that). A file of 120,000
+  `-------` or `=======` lines is checked in under a millisecond, and so is one that also holds a conflict; a 1 MB
+  file of 2,000 conflicts in about 10 ms (both evaluators; the suite asserts under 300 ms). The commands' reader
+  looks at the `<` and `>` lines and at the other marker-shaped lines only between an opening marker and its
+  closing marker: `] n` in a file of 120,000 `-------` lines and one conflict takes 1 to 2 ms, in 2,000 conflicts
+  40 to 60 ms; one conflict around 120,000 `=======` lines still takes about half a second, each of them a marker.
 - The commands read the whole text in a narrowed buffer too (`%buffer-lines` when it is narrowed), so a conflict
   outside the restriction still counts ("No conflict left" is not said while one is there) and resolving one that
   crosses the restriction is refused as the native edit refused it ("Outside the narrowed buffer"). One difference:
