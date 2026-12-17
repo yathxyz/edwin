@@ -832,14 +832,7 @@ test('skip and abort name what they discard: a cherry-pick\'s skip the staged an
   await question(`Skip ${short(dir, 'REBASE_HEAD')} on other, leaving it out of the rebase (its changes here and your resolution of them discarded), discarding the uncommitted changes to a.txt, c.txt?`);
   await keys('n'); await done(m);
   assert.equal(lastMessage(), 'Nothing done: the rebase is where it was');
-  /* the abort names an untracked file that the branch's commit would overwrite */
   git(dir, 'checkout', '--', 'c.txt');
-  write(path.join(dir, 'd.txt'), 'mine\n');
-  await keys('g r');
-  m = marked();
-  await keys('r a');
-  await question(`Abort the rebase, putting other back at ${short(dir, 'other')} d on other (the commits rebased so far and your resolutions discarded), discarding the uncommitted changes to a.txt, and overwriting the untracked file d.txt?`);
-  await keys('n'); await done(m);
   git(dir, 'rebase', '--abort');
 });
 
@@ -998,11 +991,10 @@ test('done only when checked: a post-merge hook that moves HEAD makes the merge 
   assert.match(lastMessage(), /^process-error: git ended, but not as planned: its commit is not a merge of [0-9a-f]+ and [0-9a-f]+, HEAD at [0-9a-f]+; git log and git status show what it did$/);
   fs.rmSync(path.join(dir, '.git/hooks/post-merge'));
   git(dir, 'reset', '-q', '--hard', second);
-  /* git merge --abort refusing a file staged and changed again: nothing changed, so failed */
+  /* git merge --abort failing on a lock another git holds: nothing changed, so failed */
   git(dir, 'merge', 'other');
-  stage(dir, 'd.txt', 'staged\n');
-  write(path.join(dir, 'd.txt'), 'and changed\n');
   await keys('g r');
+  write(gitPath(dir, 'index.lock'), '');
   m = marked();
   await keys('m a');
   await question(`Abort the merge of ${short(dir, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
@@ -1010,6 +1002,7 @@ test('done only when checked: a post-merge hook that moves HEAD makes the merge 
   assert.equal(lastOutcome()!.kind, 'failed');
   assert.match(lastMessage(), /^process-error: The merge is not aborted: /);
   assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  fs.rmSync(gitPath(dir, 'index.lock'));
   git(dir, 'reset', '-q', '--merge');
 });
 
@@ -1080,4 +1073,362 @@ test('hostile Scheme: a retained target, one from another view, a typed range us
     assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')), 'the merge left as it was');
     git(dir, 'merge', '--abort');
   } finally { restore(); }
+});
+
+/* ---------- a second round: stops git ends with, state another client leaves, and Scheme's targets ---------- */
+test('an empty cherry-pick stops naming only the keys that work, going on with it says git\'s reason; a revert with nothing to undo says git\'s reason', async () => {
+  const dir = fixture('empty-pick');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  const EMPTY = rev(dir, 'HEAD');
+  git(dir, 'reset', '-q', '--hard', 'HEAD~1');
+  await status(dir);
+  let m = marked();
+  await keys('A A'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer(EMPTY); await done(m);
+  assert.equal(lastOutcome()!.kind, 'stopped');
+  assert.equal(lastMessage(), `Cherry-picking stopped at ${short(dir, EMPTY)} empty: its changes are in HEAD already, so it would commit nothing: A s skips the commit, A a aborts`);
+  const said = await run('A A');
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.match(said, /^process-error: The cherry-pick did not go on: The previous cherry-pick is now empty, possibly due to conflict resolution\. \(see \*vc-process\*\); Cherry-picking stopped at [0-9a-f]+ empty: its changes are in HEAD already, so it would commit nothing: A s skips the commit, A a aborts$/);
+  assert.equal(rev(dir, 'CHERRY_PICK_HEAD'), EMPTY);
+  git(dir, 'cherry-pick', '--abort');
+  /* a revert of a commit whose change HEAD has undone already: git leaves nothing in progress, its reason on stdout */
+  git(dir, 'revert', '--no-edit', 'HEAD');
+  await keys('g r');
+  m = marked();
+  await keys('_ _'); await asked(`Revert commit or range A..B (${short(dir, 'HEAD')}): `); await answer('main~1'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.equal(lastMessage(), 'process-error: Not reverted: nothing to commit, working tree clean (see *vc-process*)');
+});
+
+test('going on that fails with nothing changed says git\'s reason and that the operation is still stopped, with its keys', async () => {
+  const dir = fixture('still-stopped');
+  git(dir, 'switch', '-q', 'other');
+  git(dir, 'rebase', 'main');
+  stage(dir, 'a.txt', 'resolved\n');
+  write(gitPath(dir, 'index.lock'), '');
+  await status(dir);
+  const ON = short(dir, 'REBASE_HEAD');
+  let said = await run('r r');
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.match(said, new RegExp(`^process-error: The rebase did not go on: Unable to create '.*index\\.lock': File exists\\. \\(see \\*vc-process\\*\\); Rebasing stopped at ${ON} on other \\(1 of 2\\): r r goes on, r s skips the commit, r a aborts$`));
+  fs.rmSync(gitPath(dir, 'index.lock'));
+  git(dir, 'rebase', '--abort');
+  /* a merge commit that cannot be signed */
+  git(dir, 'switch', '-q', 'main');
+  git(dir, 'merge', 'other');
+  stage(dir, 'a.txt', 'merged\n');
+  git(dir, 'config', 'commit.gpgsign', 'true'); git(dir, 'config', 'gpg.program', 'false');
+  await keys('g r');
+  said = await run('m m');
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.match(said, /^process-error: The merge did not go on: gpg failed to sign the data \(see \*vc-process\*\); The merge of [0-9a-f]+ d on other stopped: m m commits the merge, m a aborts it$/);
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  git(dir, 'config', '--unset', 'commit.gpgsign'); git(dir, 'config', '--unset', 'gpg.program');
+  git(dir, 'merge', '--abort');
+});
+
+test('a merge rerere resolves and stages is a stop, named with the files it staged, then m m commits it', async () => {
+  const dir = fixture('rerere');
+  git(dir, 'config', 'rerere.enabled', 'true'); git(dir, 'config', 'rerere.autoUpdate', 'true');
+  git(dir, 'merge', 'other');
+  stage(dir, 'a.txt', 'merged\n');
+  git(dir, 'commit', '-q', '--no-edit');
+  git(dir, 'reset', '-q', '--hard', 'HEAD~1');
+  await status(dir);
+  let m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('other'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'stopped');
+  assert.equal(lastMessage(), `The merge of ${short(dir, 'other')} d on other stopped with the resolution rerere recorded staged in a.txt: check it, then m m commits the merge, m a aborts it`);
+  assert.equal(git(dir, 'show', ':a.txt'), 'merged\n');
+  m = marked();
+  await keys('m m'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done');
+  assert.equal(rev(dir, 'HEAD^2'), rev(dir, 'other'));
+});
+
+test('a rebase going on that writes and then stops (an exec line failing) is a stop with its keys; a pick gone on with ends done only with HEAD the planned commits on', async () => {
+  const dir = fixture('exec-stop');
+  git(dir, 'switch', '-q', 'side');
+  write(path.join(dir, 'g.txt'), 'g\n'); git(dir, 'add', 'g.txt'); git(dir, 'commit', '-qm', 'g on side');
+  git(dir, '-c', 'sequence.editor=sed -i -e 1s/^pick/edit/ -e \'$aexec false\'', 'rebase', '-i', 'main');
+  assert.ok(fs.existsSync(gitPath(dir, 'rebase-merge')));
+  await status(dir);
+  let said = await run('r r');
+  assert.equal(lastOutcome()!.kind, 'stopped', said);
+  assert.match(said, /r r goes on, r s skips the commit, r a aborts$/);
+  assert.equal(subjects(dir, 1)[0], 'g on side');
+  git(dir, 'rebase', '--abort');
+  /* a post-commit hook that adds a commit of its own: HEAD is not the pick on the old HEAD */
+  git(dir, 'switch', '-q', 'main');
+  await keys('g r');
+  let m = marked();
+  await keys('A A'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer('other~1'); await done(m);
+  stage(dir, 'a.txt', 'picked\n');
+  hook(dir, 'post-commit', `[ -e '${dir}/.git/extra' ] && exit 0\ntouch '${dir}/.git/extra'\ngit commit -q --allow-empty -m extra\n`);
+  await keys('g r');
+  said = await run('A A');
+  assert.equal(lastOutcome()!.kind, 'unknown', said);
+  assert.match(said, /^process-error: The cherry-pick went on, but not as planned: HEAD is not 1 commit on [0-9a-f]+, HEAD at [0-9a-f]+; git log and git status show what it did$/);
+  assert.equal(subjects(dir, 2).join(','), 'extra,on other');
+  fs.rmSync(path.join(dir, '.git/hooks/post-commit'));
+});
+
+test('skip and abort refuse up front where git would refuse: an untracked file a rebase\'s reset would overwrite, a file with changes staged and not staged a merge\'s abort would lose', async () => {
+  const dir = fixture('refuse-first');
+  git(dir, 'switch', '-q', 'other');
+  git(dir, 'rebase', 'main');
+  write(path.join(dir, 'd.txt'), 'mine\n');
+  await status(dir);
+  let n = proc.calls.length;
+  assert.equal(await run('r a'), 'No rebase step run: git rebase --abort would overwrite the untracked file d.txt, which it refuses: move it away first');
+  assert.deepEqual(writes(n), []);
+  fs.rmSync(path.join(dir, 'd.txt'));
+  git(dir, 'rebase', '--abort');
+  git(dir, 'switch', '-q', 'main');
+  git(dir, 'merge', 'other');
+  stage(dir, 'd.txt', 'staged\n');
+  write(path.join(dir, 'd.txt'), 'and changed\n');
+  await keys('g r');
+  n = proc.calls.length;
+  assert.equal(await run('m a'), 'No merge step run: d.txt has changes staged and changes not staged, which git merge --abort refuses to discard; stage it (s) or put it back as staged first');
+  assert.deepEqual(writes(n), []);
+  git(dir, 'reset', '-q', '--merge');
+});
+
+test('autostash: a merge or rebase holding one is refused every step, naming the terminal command; m m passes --no-autostash and stashes nothing under merge.autoStash', async () => {
+  const dir = fixture('autostash');
+  write(path.join(dir, 'c.txt'), 'dirty\n');
+  git(dir, '-c', 'merge.autoStash=true', 'merge', 'other');
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_AUTOSTASH')) && fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  await status(dir);
+  let n = proc.calls.length;
+  assert.equal(await run('m a'), 'No merge step run: git stashed local changes when the merge began (merge.autoStash), which ending it applies; git merge --abort in a terminal does it');
+  stage(dir, 'a.txt', 'merged\n');
+  await keys('g r');
+  assert.equal(await run('m m'), 'No merge step run: git stashed local changes when the merge began (merge.autoStash), which ending it applies; git merge --continue in a terminal does it');
+  assert.deepEqual(writes(n), []);
+  git(dir, 'merge', '--abort');
+  assert.equal(read(path.join(dir, 'c.txt')), 'dirty\n');
+  git(dir, 'switch', '-q', 'other');
+  git(dir, '-c', 'rebase.autoStash=true', 'rebase', 'main');
+  assert.ok(fs.existsSync(path.join(gitPath(dir, 'rebase-merge'), 'autostash')));
+  await keys('g r');
+  n = proc.calls.length;
+  for (const step of ['abort', 'skip'])
+    assert.equal(await run(step === 'abort' ? 'r a' : 'r s'), `No rebase step run: git stashed local changes when the rebase began (rebase.autoStash), which ending it applies; git rebase --${step} in a terminal does it`);
+  assert.deepEqual(writes(n), []);
+  git(dir, 'rebase', '--abort');
+  assert.equal(read(path.join(dir, 'c.txt')), 'dirty\n');
+  /* m m under merge.autoStash with a file the merge does not touch dirty: nothing stashed */
+  git(dir, 'switch', '-q', 'main');
+  git(dir, 'config', 'merge.autoStash', 'true');
+  await keys('g r');
+  const m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('other'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'stopped');
+  assert.ok(!fs.existsSync(gitPath(dir, 'MERGE_AUTOSTASH')), 'no autostash');
+  assert.equal(read(path.join(dir, 'c.txt')), 'dirty\n', 'the change stays in the work tree');
+  git(dir, 'merge', '--abort');
+});
+
+test('a rebase step refuses a branch another client moved while the rebase was stopped, before asking and while asking, and a rebase that moves other branches (update-refs)', async () => {
+  const dir = fixture('moved-branch');
+  git(dir, 'switch', '-q', 'other');
+  const ORIG = rev(dir, 'other'), SIDE = rev(dir, 'side');
+  git(dir, 'rebase', 'main');
+  git(dir, 'update-ref', 'refs/heads/other', SIDE);
+  await status(dir);
+  const n = proc.calls.length;
+  assert.equal(await run('r a'), `No rebase step run: other is at ${short(dir, SIDE)} f on side, not at ${short(dir, ORIG)} d on other where the rebase began; git rebase --abort in a terminal would move it back`);
+  assert.deepEqual(writes(n), []);
+  git(dir, 'update-ref', 'refs/heads/other', ORIG);
+  await keys('g r');
+  const m = marked();
+  await keys('r a');
+  await until(() => (E.prompt ?? '').startsWith('Abort the rebase, putting other back at '), `r a's question (now ${JSON.stringify(E.prompt)})`);
+  git(dir, 'update-ref', 'refs/heads/other', SIDE);
+  const k = proc.calls.length;
+  await keys('y'); await done(m);
+  assert.equal(lastMessage(), 'The rebase changed while asking; no rebase step run');
+  assert.deepEqual(writes(k), []);
+  assert.equal(rev(dir, 'other'), SIDE, 'the branch another client moved is left where it is');
+  git(dir, 'update-ref', 'refs/heads/other', ORIG);
+  git(dir, 'rebase', '--abort');
+  /* update-refs: a branch in the middle of the rebased ones */
+  git(dir, 'branch', 'mid', 'other~1');
+  git(dir, 'rebase', '--update-refs', 'main');
+  await keys('g r');
+  assert.equal(await run('r s'), 'No rebase step run: the rebase also moves other branches (update-refs); git rebase --skip in a terminal does it');
+  git(dir, 'rebase', '--abort');
+});
+
+test('what a start or a step reads is what runs: m m merges the commit the branch was at when read though it moves right before git, r u stale when the upstream changes, a conflict marker staged as r r reads is stale', async () => {
+  const dir = fixture('pinned');
+  await status(dir);
+  const SIDE = rev(dir, 'side'), SECOND = rev(dir, 'main');
+  /* another process moves side after the last check, before git reads it */
+  const start = Vc.start;
+  (Vc as unknown as { start: typeof start }).start = (async (repo: unknown, args: string[], opts: { beforeWrite?: () => Promise<void> }) => {
+    if (args[0] === 'merge' && opts.beforeWrite) {
+      const before = opts.beforeWrite;
+      opts = { ...opts, beforeWrite: async () => { await before(); git(dir, 'update-ref', 'refs/heads/side', rev(dir, 'other')); } };
+    }
+    return start(repo, args, opts);
+  }) as typeof start;
+  let m = marked();
+  try {
+    await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
+  } finally { (Vc as unknown as { start: typeof start }).start = start; }
+  assert.equal(lastOutcome()!.kind, 'done', lastMessage());
+  assert.equal(rev(dir, 'HEAD^2'), SIDE, 'the commit side was at when chosen');
+  assert.equal(subjects(dir, 1)[0], "Merge branch 'side'");
+  git(dir, 'reset', '-q', '--hard', SECOND);
+  /* r u: the branch's upstream changed before git runs */
+  git(dir, 'switch', '-q', 'side');
+  git(dir, 'update-ref', 'refs/heads/side', SIDE);
+  git(dir, 'branch', '-q', '--set-upstream-to=main', 'side');
+  await keys('g r');
+  const before = rev(dir, 'side');
+  m = marked();
+  const gate = pauseVcRun(args => args[0] === 'rebase');
+  try {
+    await keys('r u');
+    await until(() => gate.entered, 'r u\'s dispatch');
+    git(dir, 'branch', '-q', '--set-upstream-to=other', 'side');
+  } finally { gate.resume(); }
+  await done(m);
+  assert.match(lastMessage(), /what it rebases onto changed since the plan; nothing rebased$/);
+  assert.equal(rev(dir, 'side'), before);
+  git(dir, 'branch', '-q', '--unset-upstream', 'side');
+  /* a marker staged right after r r looked for one: stale, not committed unasked */
+  git(dir, 'switch', '-q', 'other');
+  git(dir, 'rebase', 'main');
+  stage(dir, 'a.txt', 'resolved\n');
+  await keys('g r');
+  const run0 = Vc.run;
+  (Vc as unknown as { run: typeof run0 }).run = (async (repo: unknown, args: string[], opts: unknown) => {
+    const x = await run0(repo, args, opts);
+    if (args.includes('--check')) stage(dir, 'a.txt', marker('a2\n', 'other\n', 'other'));
+    return x;
+  }) as typeof run0;
+  m = marked();
+  try { await keys('r r'); await done(m); } finally { (Vc as unknown as { run: typeof run0 }).run = run0; }
+  assert.match(lastMessage(), /The rebase changed while asking; no rebase step run$/);
+  assert.ok(fs.existsSync(gitPath(dir, 'rebase-merge')));
+  git(dir, 'rebase', '--abort');
+});
+
+test('a cherry-pick quit and started again at the same commit while its marker question is open is stale', async () => {
+  const dir = fixture('restarted');
+  await status(dir);
+  let m = marked();
+  await keys('A A'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer('other~1'); await done(m);
+  const staged = marker('a2\n', 'other\n', 'other');
+  stage(dir, 'a.txt', staged);
+  await keys('g r');
+  const head = rev(dir, 'HEAD');
+  m = marked();
+  await keys('A A');
+  await question('a.txt still holds a conflict marker: go on with the cherry-pick, committing it as staged?');
+  git(dir, 'cherry-pick', '--quit');
+  git(dir, 'reset', '-q', '--hard');
+  await new Promise(r => setTimeout(r, 20));
+  git(dir, 'cherry-pick', 'other~1');
+  stage(dir, 'a.txt', staged);
+  const n = proc.calls.length;
+  await keys('y'); await done(m);
+  assert.equal(lastMessage(), 'The cherry-pick changed while asking; no cherry-pick step run');
+  assert.deepEqual(writes(n), []);
+  assert.equal(rev(dir, 'HEAD'), head);
+  git(dir, 'cherry-pick', '--abort');
+});
+
+test('the files of an operation behind a rebase: a pick git stopped as empty in an interactive rebase goes on; a merge begun at an edit stop is refused', async () => {
+  const dir = fixture('behind-rebase');
+  /* dup: the change of main's next commit to a.txt alone, which becomes empty on main */
+  write(path.join(dir, 'a.txt'), 'a3\n'); write(path.join(dir, 'c.txt'), 'c3\n'); git(dir, 'commit', '-qam', 'third');
+  git(dir, 'switch', '-q', '-c', 'dup', 'main~1');
+  write(path.join(dir, 'a.txt'), 'a3\n'); git(dir, 'commit', '-qam', 'a3 alone');
+  write(path.join(dir, 'g.txt'), 'g\n'); git(dir, 'add', 'g.txt'); git(dir, 'commit', '-qm', 'g');
+  git(dir, '-c', 'sequence.editor=true', 'rebase', '-i', 'main');
+  assert.equal(rev(dir, 'CHERRY_PICK_HEAD'), rev(dir, 'REBASE_HEAD'), 'git stopped at the pick it found empty');
+  await status(dir);
+  let said = await run('r r');
+  assert.match(said, /^Rebase done: dup at [0-9a-f]+ g$/);
+  assert.deepEqual(subjects(dir, 2), ['g', 'third']);
+  /* a merge started by hand at an edit stop is not the rebase's own */
+  git(dir, 'switch', '-q', '-c', 'extra', 'main');
+  write(path.join(dir, 'e.txt'), 'e\n'); git(dir, 'add', 'e.txt'); git(dir, 'commit', '-qm', 'e');
+  git(dir, 'switch', '-q', 'side');
+  git(dir, '-c', 'sequence.editor=sed -i 1s/^pick/edit/', 'rebase', '-i', 'main');
+  git(dir, 'merge', '--no-ff', '--no-commit', 'extra');
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  await keys('g r');
+  const n = proc.calls.length;
+  said = await run('r r');
+  assert.equal(said, 'A rebase and a merge are both in progress: finish them with git in a terminal');
+  assert.deepEqual(writes(n), []);
+  git(dir, 'merge', '--abort');
+  git(dir, 'rebase', '--abort');
+});
+
+test('hostile Scheme: a commit read by m m\'s reader given to a revert, commits of two Visual selections taken together', async () => {
+  const dir = fixture('hostile-reads');
+  git(dir, 'merge', '-q', '--no-edit', 'side');
+  await status(dir);
+  try {
+    hostile(`(vc-write-run view 'git-revert (cadr (%git-ref-read view 'merge)) '())`);
+    let n = proc.calls.length, m = marked();
+    await keys('m m'); await asked('Merge into main: '); await answer('main~1'); await done(m);
+    assert.equal(lastMessage(), 'git-revert: a commit read for another command');
+    assert.deepEqual(writes(n), []);
+    await keys('l l');
+    await until(() => E.current.mode === 'git-log-mode' && lines().some(l => / f on side$/.test(l)) && !proc.running().length, 'the log');
+    goTo(lines().find(l => / f on side$/.test(l))!);
+    await keys('V');
+    ed.eval('(set! git-test--held (vc-write-targets (current-buffer) \'commit))');
+    await keys('ESC');
+    goTo(lines().find(l => / second$/.test(l))!);
+    await keys('V');
+    ed.eval('(set! git-test--read (vc-write-targets (current-buffer) \'commit))');
+    await keys('ESC');
+    hostile(`(vc-write-run view 'git-cherry-pick (append git-test--held git-test--read) '())`);
+    n = proc.calls.length; m = marked();
+    await keys('m m'); await done(m);
+    assert.equal(lastMessage(), 'git-cherry-pick: commits are taken together only from a listing, in the order it shows them');
+    assert.deepEqual(writes(n), []);
+    await keys('q');
+  } finally { restore(); }
+});
+
+test('a rebase\'s branch named with a trailing no-break space is read whole: r a puts that branch back, not another', async () => {
+  const dir = fixture('nbsp');
+  const name = 'other ';
+  git(dir, 'switch', '-q', '-c', name, 'other');
+  git(dir, 'rebase', 'main');
+  await status(dir);
+  const m = marked();
+  await keys('r a');
+  await until(() => (E.prompt ?? '').startsWith(`Abort the rebase, putting ${name} back at `), `r a's question (now ${JSON.stringify(E.prompt)})`);
+  await keys('y'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done', lastMessage());
+  assert.equal(git(dir, 'symbolic-ref', 'HEAD'), `refs/heads/${name}\n`);
+  assert.equal(rev(dir, `refs/heads/${name}`), rev(dir, 'other'));
+});
+
+test('an untrusted project: a step whose git could run a configured driver asks for project trust first, and runs nothing on n', async () => {
+  const dir = fixture('untrusted-driver', false);
+  git(dir, 'merge', 'other');
+  git(dir, 'config', 'filter.x.smudge', `touch '${dir}/ran'; cat`);
+  await status(dir);
+  const m = marked();
+  await keys('m a');
+  await question(`Abort the merge of ${short(dir, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
+  await keys('y');
+  await question(`Trust this project to run its own tools? (${dir})`);
+  await keys('n'); await done(m);
+  assert.equal(lastMessage(), `git merge in ${dir} needs project trust to run its configured drivers; not written`);
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  assert.ok(!fs.existsSync(path.join(dir, 'ran')));
+  git(dir, 'merge', '--abort');
 });
