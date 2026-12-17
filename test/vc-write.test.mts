@@ -103,10 +103,11 @@ const writes = (n: number) => proc.calls.slice(n).filter(c => c.argv.includes('u
 
 /* ---------- the test-only operation kinds ---------- */
 let gate = Promise.withResolvers<void>(), refreshed = 0, refreshFails = false;
-/* Each names its ref from one option, a symbol; the witness is refs/witness as it was at prepare. */
+/* Each names its ref from one option, a symbol; the witness is refs/witness as it was at prepare. The starting key
+   counts only for the command a kind names: these are run by t-command (below). */
 const prepared: unknown[] = [];
 const op = (cls: VcClass, extra: Partial<Op> = {}): Op => ({
-  backend: 'git', operands: ['commit'], ...extra,
+  backend: 'git', operands: ['commit'], command: 't-command', ...extra,
   async prepare(_repo: unknown, [c]: { value: string; label: string }[], [name]: unknown[]) {
     if (!(name instanceof (ed.L.Sym as typeof Object))) throw new ed.L.SchemeError('user-error', 'A symbol names the ref', []);
     const ref = `refs/tags/${(name as { name: string }).name}`, witness = rev(work, 'refs/witness');
@@ -120,14 +121,14 @@ const op = (cls: VcClass, extra: Partial<Op> = {}): Op => ({
   },
 });
 type VcClass = 'plain' | 'outward' | 'destructive';
-type Op = { backend: string; operands: string[]; outward?: boolean; prepare: Function };
+type Op = { backend: string; operands: string[]; command?: string; outward?: boolean; prepare: Function };
 Object.assign(Ed.vcWriteOps, {
   'test-tag': op('plain'),
   'test-move': op('destructive'),
   'test-send': op('outward', { outward: true }),
   'test-two': op('plain', { operands: ['commit', 'commit'] }),
   /* Two children: refs/tags/<name>-a, then refs/tags/<name>-b. */
-  'test-send-two': { backend: 'git', operands: ['commit'], outward: true, async prepare(_r: unknown, [c]: { value: string; label: string }[], [name]: { name: string }[]) {
+  'test-send-two': { backend: 'git', operands: ['commit'], command: 't-command', outward: true, async prepare(_r: unknown, [c]: { value: string; label: string }[], [name]: { name: string }[]) {
     return { class: 'outward', name: 'test send two', remote: true, question: `Send ${c.label} twice?`, witness: async () => true,
       run: async (child: (args: string[]) => Promise<{ code: number | null }>) => {
         const first = await child(['update-ref', `refs/tags/${name.name}-a`, c.value]);
@@ -468,7 +469,9 @@ if (!GEN) {
          (define-command (t-command) (interactive) (set! t-result (list (t-run 'test-send-two 'pair))))
          (set-command-cooperative! 't-command) (global-set-key "<f16>" 't-command)`);
       Ed.feedKey('<f16>', true, undefined, true); // not ed.keys: that waits for the command, which waits for the child
-      while (!hold.exits.length) await new Promise(r => setTimeout(r, 10)); // not until(): the command is not idle
+      /* not until(): the command is not idle; bounded, so a question in the way fails rather than hangs */
+      for (const t = Date.now(); !hold.exits.length; await new Promise(r => setTimeout(r, 10)))
+        if (Date.now() - t > 20000) assert.fail(`timed out waiting for the first child (asked: ${JSON.stringify(E.prompt)})`);
       Ed.jobs.cancelOwner(b); // the job cancelled, the view kept
       for (const f of hold.exits) f();
     } finally { hold = null; }
