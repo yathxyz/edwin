@@ -5639,9 +5639,9 @@ function changedConfirmation(token: Confirmation): never {
    macros, repeats, timers and injected keys never carry one. */
 let commandKey: EdFreshKey | undefined;
 const freshKeys = new WeakMap<SchemeThreadState, EdFreshKey>();
-function freshKey(): EdFreshKey {
+function freshKey(command: SchemeValue): EdFreshKey {
   const b = E.current;
-  return { frame: FS(), window: selWin(), generation: selectionGeneration, buffer: b, ver: b.ver, pt: b.pt, locals: b.meta?.locals };
+  return { frame: FS(), window: selWin(), generation: selectionGeneration, buffer: b, ver: b.ver, pt: b.pt, locals: b.meta?.locals, command };
 }
 function takeFreshKey(): EdFreshKey | undefined {
   const state = L.S.threadState, key = state && freshKeys.get(state);
@@ -7764,7 +7764,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
         lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
       // Like Z Q: every key of the sequence came from the device in this generation, none replayed or resumed.
-      const fresh = !E.depth && deviceSequence && fromDevice(event) ? freshKey() : undefined;
+      const fresh = !E.depth && deviceSequence && fromDevice(event) ? freshKey(def) : undefined;
       await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined, event, fresh);
       return;
     }

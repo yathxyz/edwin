@@ -675,12 +675,12 @@ async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string
       continue;
     }
     const m = /^remote\.(.+)\.(uploadpack|receivepack|vcs)$/s.exec(key)!;
-    if (m[2] === 'vcs') {
-      if (!/^[A-Za-z0-9][A-Za-z0-9+.-]*$/.test(value)) own(`a remote helper that is no plain name as ${m[1]}'s vcs`);
-      continue;
-    }
+    if (m[2] === 'vcs') own(`a remote helper (git-remote-${value}) as ${m[1]}'s vcs`);
     own(`a program as ${m[1]}'s ${m[2]}`);
   }
+  if (!trusted) ownTransport(r, await gitConfig(r, TRANSPORT_SETTINGS, 'transport settings', pin, env));
+  /* a redirect, to another host too, is not followed: the question named the URL git reaches */
+  set.push(['http.followRedirects', 'false']);
   if (repoHelper) set.push(['credential.helper', ''], ...helpers);
   const customSsh = trusted && userSsh;
   if (repoSsh) set.push(['core.sshCommand', customSsh || 'ssh -oBatchMode=yes']);
@@ -689,6 +689,32 @@ async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string
      credential helper or trusted custom SSH command remains responsible for its own UI. */
   return { ...NO_ASKPASS, GIT_SSH_COMMAND: customSsh || 'ssh -oBatchMode=yes', GIT_SSH: null,
     GIT_SSH_VARIANT: customSsh ? null : 'ssh', ...configEnv(set) };
+}
+/* The settings that bear on how git reaches a remote and what it sends or keeps there: HTTP's (a proxy, a cookie
+   file git writes, TLS, headers, name resolution, redirects, by URL too), a remote's proxy and vcs helper, ssh's,
+   credential's, protocol's and a bundle URI. A repository's own (local, worktree, included) may set none of them
+   for a command that reaches a remote, unless the project is trusted: credential.helper aside (transportEnv drops
+   the repository's and keeps the user's), protocol.version (which wire protocol, nothing it reaches or runs) and a
+   remote's vcs, which is refused in any scope by the kinds that read it and by transportEnv.
+   url.<base>.insteadOf is not among them: the URL it gives is the one the question names. */
+const TRANSPORT_SETTINGS = '^(http\\..+|remote\\..+\\.(proxy|proxyauthmethod|vcs)|ssh\\..+|credential\\..+|protocol\\..+|(fetch|transfer)\\.bundleuri)$';
+function ownTransport(r: VcRepo, settings: GitSetting[]) {
+  for (const { key, local } of settings)
+    if (local && !/^credential\.(.+\.)?helper$/s.test(key) && key !== 'protocol.version' && !/^remote\..+\.vcs$/s.test(key))
+      signal('user-error', `${r.root}'s own configuration sets ${key}, which a project not trusted may not set for git's transport: trust the project, or run git in a terminal`);
+}
+async function transportConfig(r: VcRepo) {
+  const git = await gitPlace(r);
+  const settings = await gitConfig(r, TRANSPORT_SETTINGS, 'transport settings', [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`],
+    { ...ENV.git, GIT_COMMON_DIR: git.commonDir });
+  if (!Ed.proc.projectTrusted(r.root)) ownTransport(r, settings);
+  return settings.map(({ key, value, local }) => ({ key, value, local }));
+}
+/* git SUB as Vc.start runs it as a write: whether its drivers or hooks may run, trust asked when they need it. */
+async function writeTrust(r: VcRepo, sub: string) {
+  const git = await gitPlace(r);
+  return gitWriteTrust(r, git.hooks, sub, [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`], E.running ? E.cmdSeq : -1,
+    { ...ENV.git, GIT_COMMON_DIR: git.commonDir });
 }
 /* SET as a child's environment changes, command scope (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N, GIT_CONFIG_VALUE_N);
    none for none. They replace any GIT_CONFIG_COUNT Edwin was started with, for that child alone. */
@@ -1413,5 +1439,6 @@ for (const [side, key, keep] of [
 /* The write that runs in the background, by repository root: one at a time, whichever command started it. */
 const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy, untrusted: e => untrusted.has(e as object), hooked };
+  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy, untrusted: e => untrusted.has(e as object), hooked,
+  transportConfig, commonDir: async r => (await gitPlace(r)).commonDir, writeTrust, remoteQuiet: 20000 };
 })();

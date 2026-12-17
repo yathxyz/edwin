@@ -95,7 +95,8 @@ const argvOf = (sub: string) => { const c = callOf(sub); return c.slice(c.indexO
 const subOf = (argv: string[]) => argv.find((a, i) => i > 0 && !a.startsWith('-') && argv[i - 1] !== '-c' && !/=/.test(a));
 /* The writes since N: git fetch, push, merge, rebase and config writes (git's own config reads not). */
 const writes = (n: number) => proc.calls.slice(n).filter(c => path.basename(c.argv[0]) === 'git').map(c => c.argv.slice(c.argv.indexOf(subOf(c.argv)!)))
-  .filter(a => ['fetch', 'push', 'merge', 'rebase', 'pull'].includes(a[0]) || a[0] === 'config' && a.includes('--replace-all'));
+  .filter(a => ['fetch', 'push', 'merge', 'rebase', 'pull'].includes(a[0]) || a[0] === 'config' && a.includes('--replace-all') ||
+    a[0] === 'branch' && a.some(x => x.startsWith('--set-upstream-to=')));
 const ran = (n: number, sub: string) => writes(n).some(a => a[0] === sub);
 /* The settings the last git SUB got in its environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N, GIT_CONFIG_VALUE_N), as [key, value]s. */
 const configEnvOf = (sub: string): [string, string][] => {
@@ -146,9 +147,8 @@ test('p u on a branch with no upstream asks the remote, pushes the commit pinned
   await done(m);
   assert.equal(lastMessage(), 'Pushed topic to origin/topic, a new branch there; origin/topic is now its upstream');
   assert.equal(rev(endpoint, 'topic'), rev(dir, 'topic'));
-  assert.deepEqual(writes(n), [[...PUSH, '--end-of-options', 'origin', `${rev(dir, 'topic')}:refs/heads/topic`],
-    ['config', '--local', '--no-includes', '--replace-all', '--', 'branch.topic.remote', 'origin'],
-    ['config', '--local', '--no-includes', '--replace-all', '--', 'branch.topic.merge', 'refs/heads/topic']], 'the upstream written after the push, never before');
+  assert.deepEqual(writes(n), [[...PUSH, '--end-of-options', 'origin', `${rev(dir, 'topic')}^{commit}:refs/heads/topic`],
+    ['branch', '--set-upstream-to=refs/remotes/origin/topic', '--', 'topic']], 'the upstream written after the push, never before, in one git call');
   const argv = callOf('push');
   assert.ok(!argv.includes('core.hooksPath=/dev/null'), 'push keeps the hooks in a trusted project (owner decision 12)');
   assert.ok(argv.includes('protocol.ext.allow=never'));
@@ -212,7 +212,7 @@ test('f u, F u and p u on a device key run unasked: f u fetches the upstream\'s 
   await keys('p u');
   await done(m);
   assert.equal(lastMessage(), `Pushed main to origin/main (${short(dir, third)}..${short(dir, 'main')})`);
-  assert.deepEqual(writes(n), [[...PUSH, '--end-of-options', 'origin', `${rev(dir, 'main')}:refs/heads/main`]]);
+  assert.deepEqual(writes(n), [[...PUSH, '--end-of-options', 'origin', `${rev(dir, 'main')}^{commit}:refs/heads/main`]]);
   assert.equal(rev(endpoint, 'main'), rev(dir, 'main'));
   assert.notEqual(base, third);
 });
@@ -267,7 +267,7 @@ test('fresh input: a macro, keys queued or unread by Scheme, a command a page or
   assert.equal(rev(dir, 'origin/main'), base, 'a queued starting chord did not authorize the fetch');
   /* started by a page or Scheme (not a device key): asked, a fresh y runs it */
   Ed.feedKey('<cmd:git-fetch>');
-  await question(`Fetch from origin (${endpoint})?`);
+  await question(`Fetch from origin (${endpoint}: +refs/heads/*:refs/remotes/origin/*)?`);
   let m = marked();
   await keys('y'); await done(m);
   assert.equal(rev(dir, 'origin/main'), ahead);
@@ -322,7 +322,7 @@ for (const [sub, chord] of [['push', 'p u'], ['pull', 'F u'], ['fetch', 'f u']] 
     try {
       try {
         await ed.keys(chord);
-        assert.equal(gate.entered, true, lastMessage());
+        await until(() => gate.entered, `${chord}'s git ${sub} to start`);
         Ed.setWindowBuffer(Ed.getBufferCreate('*background destination*'), spare);
         Ed.selectWindow(spare);
       } finally { gate.resume(); }
@@ -409,7 +409,7 @@ for (const [name, settings, mode] of [
     assert.equal(config(dir, 'branch.main.merge'), 'refs/heads/main');
     assert.equal(config(dir, 'branch.main.rebase'), name.startsWith('branch.') ? 'true' : '');
     const w = writes(n).map(a => a[0]);
-    assert.deepEqual(w.slice(0, 3), ['fetch', 'config', 'config'], 'the upstream written once the fetch is done');
+    assert.deepEqual(w.slice(0, 2), ['fetch', 'branch'], 'the upstream written once the fetch is done, in one git call');
     assert.match(lastMessage(), /^Pulled origin\/main into main: now at [0-9a-f]+ .* \(fast-forward\)$/);
     assert.notEqual(base, tip);
   });
@@ -433,7 +433,7 @@ test('F u: diverged with nothing configured is refused after the fetch, as git r
   git(dir, 'config', 'pull.rebase', 'merges');
   n = proc.calls.length;
   await keys('F u');
-  assert.equal(lastMessage(), 'Your git configuration says to pull with rebase=merges: git pull in a terminal does it');
+  assert.equal(lastMessage(), 'Your git configuration says to pull with pull.rebase=merges, keeping merges: git pull in a terminal does it');
   assert.deepEqual(writes(n), []);
   git(dir, 'config', 'pull.rebase', 'false');
   m = marked();
@@ -507,7 +507,7 @@ test('p f asks even on a device key, naming the commits it discards; it leases t
   await ed.type('y');
   await done(m);
   assert.equal(lastMessage(), 'process-error: Not force-pushed: origin/main is no longer where it was when asked (someone pushed): f u fetches it, to see what a force push would discard');
-  assert.deepEqual(argvOf('push'), [...PUSH, `--force-with-lease=refs/heads/main:${seen}`, '--end-of-options', 'origin', `${mine}:refs/heads/main`]);
+  assert.deepEqual(argvOf('push'), [...PUSH, `--force-with-lease=refs/heads/main:${seen}`, '--end-of-options', 'origin', `${mine}^{commit}:refs/heads/main`]);
   assert.equal(rev(endpoint, 'main'), rev(o, 'HEAD'), 'the commit someone pushed is kept');
   m = marked();
   await keys('f u'); await done(m);
@@ -565,15 +565,14 @@ test('a repository\'s own uploadpack, receivepack, core.gitProxy, core.alternate
   let m = marked();
   await keys('f a');
   await done(m);
-  assert.match(lastMessage(), /^process-error: Not fetched from all remotes: .* \(see \*vc-process\*\)$/);
-  assert.match(vcLog(), /transport 'ext' not allowed/);
-  assert.ok(callOf('fetch').includes('protocol.ext.allow=never'));
+  /* refused before git runs, the transport named (git's own refusal, protocol.ext.allow=never, stays behind it) */
+  assert.match(lastMessage(), /^ext's URL ext::\S+ takes the transport ext, a remote helper: Edwin runs only https, http, ssh, git and local paths; run git in a terminal$/);
   assert.deepEqual(fs.readdirSync(marks), [], 'the ext:: command did not run');
   git(hostile, 'remote', 'remove', 'ext');
   const refusals: [string, string, string][] = [['remote.origin.uploadpack', 'uploadpack', 'a program as origin\'s uploadpack'],
     ['remote.origin.receivepack', 'receivepack', 'a program as origin\'s receivepack'], ['core.gitProxy', 'proxy', 'a core.gitProxy program'],
     ['core.alternateRefsCommand', 'altrefs', 'a core.alternateRefsCommand program'],
-    ['remote.origin.vcs', 'vcs', 'a remote helper that is no plain name as origin\'s vcs']];
+    ['remote.origin.vcs', 'vcs', 'remote.origin.vcs']];
   const alternates = path.join(hostile, '.git', 'objects', 'info', 'alternates');
   /* f u, f a, F u and p u each refused with WHAT, no fetch, pull or push run */
   const refusedAll = async (what: string | RegExp, label: string) => {
@@ -581,7 +580,8 @@ test('a repository\'s own uploadpack, receivepack, core.gitProxy, core.alternate
       const n = proc.calls.length, mk = marked();
       await keys(k);
       await done(mk);
-      if (typeof what === 'string') assert.equal(lastMessage(), `${hostile}'s own configuration names ${what}: not run here (see *vc-process*)`, `${label}, ${k}`);
+      if (what === 'remote.origin.vcs') assert.match(lastMessage(), /remote helper .*\(remote\.origin\.vcs\): Edwin does not run remote helpers/, `${label}, ${k}`);
+      else if (typeof what === 'string') assert.equal(lastMessage(), `${hostile}'s own configuration names ${what}: not run here (see *vc-process*)`, `${label}, ${k}`);
       else assert.match(lastMessage(), what, `${label}, ${k}`);
       assert.deepEqual(writes(n), [], `${k} reached no remote`);
     }
@@ -663,7 +663,8 @@ test('core.sshCommand is the user\'s, never the repository\'s; ssh runs in batch
     await answer('');
     await done(m);
     assert.match(lastMessage(), /^process-error: Not fetched from origin: Could not read from remote repository\. \(see \*vc-process\*\)$/);
-    assert.deepEqual(configEnvOf('fetch'), [['core.sshCommand', path.join(bin, 'user-ssh')]]);
+    assert.deepEqual(configEnvOf('fetch'), [['http.followRedirects', 'false'], ['core.sshCommand', path.join(bin, 'user-ssh')]]);
+    assert.ok(callOf('fetch').includes('protocol.ext.allow=never'));
     assert.ok(markedRun('user-ssh'), 'the user\'s ran');
     assert.ok(!markedRun('repo-ssh'), 'the repository\'s did not');
   } finally { git(HOME, 'config', '--global', '--unset', 'core.sshCommand'); clearMarks(); }
@@ -687,7 +688,7 @@ test('credentials: the user\'s helpers are asked, never the repository\'s helper
       Ed.feedKey('<cmd:git-fetch>');
       await asked('Fetch from remote (origin): ');
       await answer('');
-      await question(`Fetch from origin (http://127.0.0.1:${port}/x.git)?`);   // the password not shown
+      await question(`Fetch from origin (http://127.0.0.1:${port}/x.git: +refs/heads/*:refs/remotes/origin/*)?`);   // the password not shown
       const m = marked(), n = proc.calls.length;
       await keys('y');
       await until(() => ran(n, 'fetch'), 'git fetch to start');

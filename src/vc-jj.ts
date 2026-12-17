@@ -1411,8 +1411,10 @@ const pushKind = (how: 'bookmarks' | 'change' | 'deleted') => writeKind('git pus
     done: x => { const d = report(x); return { kind: 'done', text: d.changes.length ? `Pushed to ${remote}: ${d.changes.join('; ')}` : nothingDone(x, 'Nothing pushed') }; },
   };
 }, { asks: true, remote: true });
-Object.assign(Ed.vcWriteOps, { 'jj-fetch': fetchKind(false), 'jj-fetch-all': fetchKind(true),
-  'jj-push': pushKind('bookmarks'), 'jj-push-change': pushKind('change'), 'jj-push-deleted': pushKind('deleted') });
+/* each run unasked only for the device key of its own command */
+Object.assign(Ed.vcWriteOps, { 'jj-fetch': { ...fetchKind(false), command: 'jj-git-fetch' }, 'jj-fetch-all': { ...fetchKind(true), command: 'jj-git-fetch-all' },
+  'jj-push': { ...pushKind('bookmarks'), command: 'jj-git-push' }, 'jj-push-change': { ...pushKind('change'), command: 'jj-git-push-change' },
+  'jj-push-deleted': { ...pushKind('deleted'), command: 'jj-git-push-deleted' } });
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';
 Ed.MODE_NAMES['jj-change-mode'] = 'jj Change';
 })();

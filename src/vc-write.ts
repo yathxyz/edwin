@@ -162,8 +162,15 @@ function retire(t: Ticket) {
   if (t.abort) t.abort(); else t.cancelled = true;
 }
 function ended(t: Ticket, outcome: Outcome) { t.final = outcome; t.busy = 'idle'; free(t); }
-/* Refused while another write runs in the repository (the per-root slot): checked before each question and run. */
-function idle(t: Ticket) { const running = Vc.busy.get(t.repo.root); if (running) halt('refused', `${running} still runs in this repository; nothing done`); }
+/* The remote commands running, by the common git directory of their repository: linked work trees share its refs
+   and its configuration, so that one runs at a time among them. */
+const shared = new Map<string, string>();
+/* Refused while another write runs in the repository (the per-root slot), or a remote command in one sharing its
+   common git directory: checked before each question and run. */
+function idle(t: Ticket) {
+  const running = Vc.busy.get(t.repo.root) ?? (t.prepared?.shared ? shared.get(t.prepared.shared) : undefined);
+  if (running) halt('refused', `${running} still runs in this repository; nothing done`);
+}
 /* The prompt's refusal of a key that is not fresh device input (a macro's or queued y): the user did not answer. */
 const NOT_FRESH = 'Confirmation requires fresh input in this frame';
 const notFresh = (e: unknown) => e instanceof L.SchemeError && e.kind === 'user-error' && Ed.errorText(e) === NOT_FRESH;
@@ -220,7 +227,9 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
        gives it only in the frame, window and selection it was pressed in (the view is that window's buffer); it
        counts only on this view as it is, point where it is. */
     const key = kind.outward ? Ed.takeFreshKey() : undefined;
-    const fresh = !!key && key.ver === view.ver && key.pt === view.pt;
+    /* and only for the command the host dispatched that key to, the one the kind names: a command of Scheme's own
+       that requests the kind is asked */
+    const fresh = !!key && !!kind.command && key.command === intern(kind.command) && key.ver === view.ver && key.pt === view.pt;
     const t: Ticket = { plan: new Plan(), thread, frame: frame(), view, repo: v.repo, listing: v.listing,
       origin: Vc.origin(), binding: Vc.repoBinding(v.repo), release: Ed.holdWorktreeRepo(v.repo),
       question: null, busy: 'preparing', cancelled: false, outward: !!kind.outward };
@@ -233,6 +242,7 @@ async function prepare([b, op, operands, opts]: SchemeValue[]): Promise<SchemeVa
       let prepared: VcWritePrepared;
       try { prepared = await kind.prepare(v.repo, resolved, text, v); } finally { t.abort = undefined; }
       identity(t); bound(t);
+      if (prepared.shared) { const running = shared.get(prepared.shared); if (running) halt('refused', `${running} still runs in this repository; nothing done`); }
       const asks = prepared.class !== 'plain' && (prepared.class !== 'outward' || !fresh);
       if (asks && (!prepared.question || prepared.question.length > QUESTION_LENGTH || CONTROL.test(prepared.question)))
         halt('refused', `${name}: no one-line question of at most ${QUESTION_LENGTH} characters without control characters`);
@@ -275,6 +285,9 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
   let started = false, spawned = false, fence: (() => void) | undefined;
   const children = new Set<EdProc>();
   Vc.busy.set(root, prepared.name); t.busy = 'running';
+  const common = prepared.shared;
+  if (common) shared.set(common, prepared.name);
+  const unbusy = () => { Vc.busy.delete(root); if (common) shared.delete(common); };
   let job: EdJob<void>;
   try { job = Ed.jobs.start({ name: prepared.name, owner: t.view, quiet: true }, async ctx => {
     started = true;
@@ -321,9 +334,9 @@ function dispatch(t: Ticket, message?: string): Promise<Outcome> {
       result.resolve('code' in r ? exited(r) : new Outcome(r.kind, r.text));
     } catch (e) {
       result.resolve(spawned ? new Outcome('unknown', `${Ed.errorText(e)}; the write may have happened: refresh the view`) : outcomeOf(e));
-    } finally { fence?.(); Vc.busy.delete(root); t.abort = undefined; }
-  }); } catch (e) { Vc.busy.delete(root); throw e; }
-  void job.promise.catch(() => { if (!started) { Vc.busy.delete(root); result.resolve(new Outcome('cancelled', 'Cancelled before it started')); } });
+    } finally { fence?.(); unbusy(); t.abort = undefined; }
+  }); } catch (e) { unbusy(); throw e; }
+  void job.promise.catch(() => { if (!started) { unbusy(); result.resolve(new Outcome('cancelled', 'Cancelled before it started')); } });
   return result.promise;
 }
 async function commit([p, decision]: SchemeValue[]): Promise<SchemeValue> {
