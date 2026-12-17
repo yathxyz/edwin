@@ -1586,6 +1586,13 @@ function onDisplay(msg: SyncDisplayMsg) {
 }
 
 /* ---------- calls, results, errors (section 7.4) ---------- */
+/* The server version B's visible text and positions belong to: every local batch acknowledged, nothing
+   opening, and the replica tracking its sequenced edits. Otherwise null. */
+function settledServerVersion(b: EdBuffer): number | null {
+  if (!b.shared || b.inflight || b.queue?.length || b.sync?.opening) return null;
+  const sver = b.sver ?? -1;
+  return sver >= 0 && b.sync?.replicaVer === b.ver ? sver : null;
+}
 function ctxNow(buf?: EdBuffer | null) {
   const b = buf || E.current, ctx: SyncCtx = {};
   if (b) {
@@ -1594,7 +1601,8 @@ function ctxNow(buf?: EdBuffer | null) {
     if (b.shared) {
       ctx.buffer = b.id;
       // Only a settled replica's positions belong to sver. Snapshot it with point, before any wait.
-      if (!b.inflight && !b.queue?.length && !b.sync?.opening) ctx.ver = b.sver;
+      const ver = settledServerVersion(b);
+      if (ver !== null) ctx.ver = ver;
     }
   }
   if (E.prefixArg !== null && E.prefixArg !== undefined) ctx.prefix = E.prefixArg;
@@ -1687,6 +1695,8 @@ function settleCall(c: SyncCall, r: SyncReply) {
   c.resolve(r);
 }
 
+L.D('buffer-server-version', '&optional BUFFER', 'The edwind version of shared BUFFER when its replica is settled (every local edit acknowledged), as row commands send it; #f otherwise or for an unshared buffer.',
+  ([b]: SchemeValue[]) => settledServerVersion(Ed.toBuffer(b ?? false)) ?? false);
 L.D('server-eval-async', 'FORM', 'Evaluate FORM on the attached edwind without a buffer context. Return a cancellable future of the readable Scheme result.', ([form]: SchemeValue[]) => {
   if (Ed.proc.replaying() || globalThis.EdCursors?.replaying())
     return signal('user-error', 'Cannot evaluate on edwind during replay');

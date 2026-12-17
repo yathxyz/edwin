@@ -846,6 +846,11 @@ export async function install(server: Server): Promise<void> {
       t.client.send({ t: 'display', how: 'same-window', rid: t.rid, buf: sb.id, point });
     return b;
   });
+  // The daemon's buffer-version counts every Edwin change; frames and row targets name sequenced versions.
+  D('buffer-server-version', '&optional BUFFER', 'The sequenced version of shared BUFFER, the one a settled frame reports; #f for an unshared buffer or while a thread holds unsequenced edits to it.', ([value]) => {
+    const sb = server.buffers.ofEd(Ed.toBuffer(value ?? false));
+    return sb && !sb.hold?.ops.length ? sb.ver : false;
+  });
   D('set-buffer-read-only!', 'flag [buffer]', 'Set editor read-only state without lifting edwind’s file or journal protections.', ([flag, value]) => {
     const b = Ed.toBuffer(value ?? false), sb = server.buffers.ofEd(b);
     if (!sb) b.readOnly = S.truthy(flag);
