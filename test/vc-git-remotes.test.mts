@@ -1287,7 +1287,9 @@ test('review B: a pull that needs project trust for its merge asks before the fe
   await ed.keys('n');
   await done(m);
   expect(!ran(n, 'fetch'), 'nothing fetched');
-  expect(/needs project trust/.test(lastMessage()) && !/may have happened/.test(lastMessage()), 'said truly');
+  /* declined: the trust prompt's "Trust declined" (or the pull's "needs project trust"), never a write that may
+     have happened */
+  expect(/needs project trust|Trust declined/.test(since(m)) && !/may have happened|Not pulled|not merged/.test(since(m)), `said truly: ${since(m)}`);
   /* trusted at the fetch, the trust gone before the merge */
   const { dir: other2, endpoint: e2 } = fixture('review-b-revoked');
   theirs(e2, 'review-b-revoked-other');
