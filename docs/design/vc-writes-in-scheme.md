@@ -1346,7 +1346,9 @@ Row 12 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-
   swapping is stale even when their URLs are equal); for a pull, HEAD and its branch, the pull settings, the
   upstream and its raw settings, the remote-tracking ref and the remote; for a push, the branch, its commit, the
   upstream, the remote-tracking ref and the remote; for a setup's upstream write, the branch, its commit and its
-  raw upstream settings. Any change is `stale`, and git does not run.
+  raw upstream settings. Any change is `stale`, and git does not run. A push reads the branch and the
+  remote-tracking ref once each: the commit pushed and the lease are peeled from the ids read, which the witness
+  holds, so a move between two reads cannot pair one commit in the question and argv with another in the witness.
 - Pull is a fetch of the upstream branch alone (`fetch … --end-of-options REMOTE refs/heads/X`), then row 11's merge
   or rebase plan on the commit fetched, read from `FETCH_HEAD`'s porcelain line, so the commit is pinned and row 11's
   guards (in-progress refusal, clean tree for a rebase, post-checks, conflict and stop texts) apply. The mode comes
@@ -1426,9 +1428,14 @@ Threat list, checked:
   - Transport programs: the repository's own `uploadpack`, `receivepack`, `core.gitProxy`,
     `core.alternateRefsCommand`, any `vcs`, `sshCommand`, `askPass` and credential helpers are refused or dropped by
     `transportEnv` (tested through f u, f a, F u and p u, with plain git as control). `GIT_SSH` is cleared and ssh
-    runs with `BatchMode=yes`; `ext::` is never allowed. Remote helpers: every URL (after `insteadOf`) must be
-    https, http, ssh (also scp-like), git or a local path, and any `remote.N.vcs` is refused naming the helper
-    (tested: `foo::`, `foo://`, `insteadOf` to `foo::`, `vcs=foo`, with `git-remote-foo` on PATH as control).
+    runs with `BatchMode=yes`; `ext::` is never allowed. Remote helpers: every URL (after `insteadOf`) is classified
+    as git's `transport_get` does (`transportOf`): any `NAME::` is a helper, `ssh::` and `file::` too, and so is a
+    `NAME://` whose scheme is not exactly (case and all) https, http, ssh, git, file, git+ssh or ssh+git (`SSH://`
+    runs `git-remote-SSH`), a scheme's first character a letter or a digit, as git's; it is refused naming
+    `git-remote-NAME`, and any `remote.N.vcs` is refused naming the helper (tested: `foo::`, `foo://`, `insteadOf`
+    to `foo::`, `vcs=foo`, `ssh::`, `file::`, `SSH://`, `1x::`, `1x://`, `::`, each with its `git-remote-NAME` on
+    PATH as control). The untrusted local-push check uses the same classification: `file::PATH` is a helper, not a
+    local push.
   - Transport settings: for a network child, the repository's own (local, worktree, included) `http.*` (by URL
     too), `remote.N.proxy`/`proxyAuthMethod`/`vcs`, `ssh.*`, `credential.*`, `protocol.*` and `fetch`/`transfer.bundleURI`
     are refused, naming the key, in a project not trusted, at prepare (`Vc.transportConfig`) and again at spawn
@@ -1443,16 +1450,22 @@ Threat list, checked:
   - Redirection: the question shows the effective URL; `insteadOf` and a `pushurl` that differs are both shown and
     witnessed (a change before dispatch is `stale`, tested); an HTTP redirect is not followed (tested against a
     loopback server redirecting to another; the user's own `followRedirects=true` is honoured).
-  - Display: user info, query and fragment are not shown; a configured URL or rewrite holding a line feed is refused
-    (git lists URLs a line).
+  - Display: user info, query and fragment are not shown; a proxy's user info is not shown either, with a scheme
+    or without (`user:password@host:port`, which git takes; tested in the question, *Messages* and *vc-process*); a
+    configured URL or rewrite holding a line feed is refused (git lists URLs a line).
   - Submodules: `--no-recurse-submodules`, `submodule.recurse=false`.
   - Hooks: a fetch runs none; a push's `pre-push` only in a trusted project; the remote's own hooks for a local
     remote only in a trusted project (see deviations); a pull's merge or rebase hooks only in a trusted project, its
     trust asked before the fetch.
   - Names: remotes and branches with control characters, U+FFFD or a leading `-` are refused; a remote that a group of
-    the same name shadows is refused; a fetch refspec writing outside `refs/remotes/N/` is refused; a symbolic ref
-    under `refs/remotes/N/` (but `HEAD` naming one there) is refused for fetch and push alike (a fetch skips one, a
-    push's tracking update writes through it, tested).
+    the same name shadows is refused; a fetch refspec writing outside `refs/remotes/N/` is refused, and one writing
+    to `refs/remotes/N/HEAD` (git writes through it, tested with plain git as control); a symbolic ref under
+    `refs/remotes/N/` (but `HEAD` naming one there) is refused for fetch and push alike. `for-each-ref` leaves out a
+    symbolic ref whose target is missing, and git writes through one all the same, creating the target, by an
+    explicit refspec's destination and by a push's tracking update (a glob refspec skips any symbolic
+    destination): those refs, which git writes by name, are each read with `symbolic-ref --no-recurse`, which
+    reports a dangling one, and refused when symbolic, `HEAD` too (tested: a push and an explicit refspec through
+    a dangling one).
   - Refspecs and leases: explicit `OID^{commit}:refs/heads/X` (tested with a branch named as the commit);
     `--force-with-lease=REF:OID`; a shallow boundary inside `SOURCE..LEASE` refused.
   - Consent: a device key counts for its own command alone (tested with a Scheme command of its own).
@@ -1478,7 +1491,11 @@ Accepted limits, plainly:
     of the same repository: those write that work tree's HEAD and index, and refs a fetch does not write
     (`refs/heads/*`), so the two do not touch the same refs; a branch's upstream settings written by the other work
     tree's branch commands are caught by the setup's witness.
-  - Several push URLs are all pushed to; the question lists them, and mixed results are `unknown`.
+  - Several push URLs are all pushed to; the question lists them, and mixed results are `unknown`, as is a push
+    where one URL rejects and git says nothing, or not clearly, of another ("at one of its URLs git said …, and it
+    may have been pushed there"): git writes no status line for a URL whose connection went after the pack.
+  - A dangling symbolic ref under `refs/remotes/N/` that only a glob refspec reaches is not found (for-each-ref
+    omits it); git skips it as a glob destination, so nothing is written through it.
   - The pull's merge message names the URL as the question shows it (user info, query and fragment removed), not
     git's raw URL.
   - A trusted project's own transport settings apply; only a proxy is named in the question.

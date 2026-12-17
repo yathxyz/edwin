@@ -566,7 +566,7 @@ test('a repository\'s own uploadpack, receivepack, core.gitProxy, core.alternate
   await keys('f a');
   await done(m);
   /* refused before git runs, the transport named (git's own refusal, protocol.ext.allow=never, stays behind it) */
-  assert.match(lastMessage(), /^ext's URL ext::\S+ takes the transport ext, a remote helper: Edwin runs only https, http, ssh, git and local paths; run git in a terminal$/);
+  assert.match(lastMessage(), /^ext's URL ext::\S+ runs the remote helper git-remote-ext: Edwin runs only https, http, ssh, git and local paths; run git in a terminal$/);
   assert.deepEqual(fs.readdirSync(marks), [], 'the ext:: command did not run');
   git(hostile, 'remote', 'remove', 'ext');
   const refusals: [string, string, string][] = [['remote.origin.uploadpack', 'uploadpack', 'a program as origin\'s uploadpack'],
@@ -1328,5 +1328,175 @@ test('review C: pull.rebase, branch.<b>.rebase and pull.ff take git\'s values al
     expect(E.prompt!.includes(`into main (${mode})?`), `pull.rebase=${v}: ${mode} (${E.prompt})`);
     await ed.keys('n');
   }
+  noProblems();
+});
+
+/* ---------- follow-up review (row 12 as merged): each a case that failed before its fix ---------- */
+
+test('follow-up 1: a remote helper named as `X::` is refused even when X is a native scheme, and so is a scheme git takes for a helper (SSH://, one starting with a digit); an untrusted project\'s push to file::PATH is refused', async () => {
+  const dir = remoteAt('fu-1', 'x'), PATH = process.env.PATH;
+  const cases = [['ssh::somewhere', 'ssh'], ['file::somewhere', 'file'], ['SSH://127.0.0.1/x', 'SSH'], ['1x::y', '1x'], ['1x://h/y', '1x'], ['::y', '']] as const;
+  for (const [, n] of cases) marker('git-remote-' + n);
+  process.env.PATH = `${bin}:${PATH}`;
+  try {
+    for (const [url, n] of cases) {
+      git(dir, 'remote', 'set-url', 'origin', url);
+      await gitPlain(dir, 'fetch', 'origin');
+      expect(markedRun('git-remote-' + n), `the control: git runs git-remote-${n} for ${url}`);
+      clearMarks();
+    }
+    await status(dir);
+    for (const [url, n] of cases) {
+      git(dir, 'remote', 'set-url', 'origin', url);
+      const m = marked(), k = proc.calls.length;
+      await keys('f u'); await done(m);
+      expect(lastMessage().includes(`remote helper git-remote-${n}:`) && !ran(k, 'fetch'), `${url}: refused, naming git-remote-${n}`);
+    }
+    expect(!fs.readdirSync(marks).length, `no helper ran (${fs.readdirSync(marks).join(', ')})`);
+    /* a project not trusted: file::PATH is a helper, not the local transport the push check knows */
+    const { dir: untrusted, endpoint } = fixture('fu-1-untrusted', false);
+    git(untrusted, 'config', 'remote.origin.pushurl', 'file::' + endpoint);
+    commit(untrusted, 'b.txt', 'b\n', 'second');
+    await status(untrusted);
+    const m = marked(), k = proc.calls.length;
+    await keys('p u'); await done(m);
+    expect(/remote helper git-remote-file:/.test(lastMessage()) && !ran(k, 'push'), 'p u refused');
+    expect(!markedRun('git-remote-file'), 'git-remote-file did not run');
+    noProblems();
+  } finally { process.env.PATH = PATH; clearMarks(); }
+});
+
+test('follow-up 2: a dangling symbolic remote-tracking ref is refused as a push\'s or an explicit fetch refspec\'s destination; a fetch refspec writing to the remote\'s HEAD is refused', async () => {
+  const { dir, endpoint, base } = fixture('fu-2');
+  git(dir, 'switch', '-q', '-c', 'x');
+  commit(dir, 'b.txt', 'b\n', 'on x');
+  git(dir, 'push', '-q', '-u', 'origin', 'x');
+  commit(dir, 'c.txt', 'c\n', 'more on x');
+  git(dir, 'update-ref', '-d', 'refs/remotes/origin/x');
+  git(dir, 'symbolic-ref', 'refs/remotes/origin/x', 'refs/heads/gone');
+  await status(dir);
+  let m = marked(), n = proc.calls.length;
+  await keys('p u'); await done(m);
+  expect(/symbolic/.test(lastMessage()) && !ran(n, 'push'), 'p u refused: its remote-tracking ref is a dangling symbolic ref');
+  expect(rev(dir, 'refs/heads/gone') === '', 'refs/heads/gone not created through origin/x by the push');
+  git(dir, 'update-ref', '-d', 'refs/heads/gone');   // made by the push before its fix: the fetch case on its own
+  /* reached by the glob refspec alone it is not found (for-each-ref omits it), and git skips it: nothing written */
+  m = marked();
+  await keys('f u'); await done(m);
+  expect(rev(dir, 'refs/heads/gone') === '' && git(dir, 'symbolic-ref', 'refs/remotes/origin/x').trim() === 'refs/heads/gone', 'a glob refspec does not write through the dangling origin/x');
+  git(dir, 'config', '--add', 'remote.origin.fetch', '+refs/heads/x:refs/remotes/origin/x');
+  for (const k of ['f u', 'F u']) {
+    m = marked(); n = proc.calls.length;
+    await keys(k); await done(m);
+    expect(/symbolic/.test(lastMessage()) && !ran(n, 'fetch'), `${k} refused: an explicit refspec writes to the dangling symbolic ref`);
+  }
+  expect(rev(dir, 'refs/heads/gone') === '', 'refs/heads/gone not created by a fetch');
+  git(dir, 'config', '--unset', 'remote.origin.fetch', 'refs/heads/x:refs/remotes/origin/x');
+  git(dir, 'symbolic-ref', '--delete', 'refs/remotes/origin/x');
+  /* the remote's HEAD as a refspec's destination: git writes through it, here to origin/keep */
+  const spec = '+refs/heads/x:refs/remotes/origin/HEAD', x = rev(endpoint, 'x');
+  const control = other(endpoint, 'fu-2-control');
+  git(control, 'update-ref', 'refs/remotes/origin/keep', base);
+  git(control, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/keep');
+  git(control, 'config', '--add', 'remote.origin.fetch', spec);
+  git(control, 'fetch', '-q', 'origin');
+  expect(rev(control, 'refs/remotes/origin/keep') === x, 'the control: git fetch writes x through origin/HEAD to origin/keep');
+  git(dir, 'update-ref', 'refs/remotes/origin/keep', base);
+  git(dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/keep');
+  git(dir, 'config', '--add', 'remote.origin.fetch', spec);
+  m = marked(); n = proc.calls.length;
+  await keys('f u'); await done(m);
+  expect(lastMessage().includes('refs/remotes/origin/HEAD') && !ran(n, 'fetch'), 'f u refused: a refspec writes to origin/HEAD');
+  expect(rev(dir, 'refs/remotes/origin/keep') === base, 'origin/keep not written through origin/HEAD');
+  noProblems();
+});
+
+test('follow-up 3: a proxy given as user:password@host:port, with no scheme, is named without its password in the question, the messages and *vc-process*', async () => {
+  const proxy = await serve((req, res) => { res.writeHead(502); res.end(); });
+  try {
+    const dir = remoteAt('fu-3', 'http://127.0.0.1:9/x.git');
+    git(HOME, 'config', '--global', 'http.proxy', `user:SECRETPW@127.0.0.1:${proxy.port}`);
+    try {
+      await status(dir);
+      Ed.feedKey('<cmd:git-fetch>');
+      await until(() => !!E.prompt, 'the question');
+      expect(!E.prompt!.includes('SECRETPW') && E.prompt!.includes(`through the proxy 127.0.0.1:${proxy.port}:`), `the question: ${E.prompt}`);
+      const m = marked();
+      await ed.keys('y'); await done(m);
+      expect(proxy.hits.length > 0, 'the control: git went through the proxy');
+      expect(!Ed.getBuffer('*Messages*').text.includes('SECRETPW'), 'no password in *Messages*');
+      expect(!vcLog().includes('SECRETPW'), 'no password in *vc-process*');
+    } finally { git(HOME, 'config', '--global', '--unset', 'http.proxy'); }
+    noProblems();
+  } finally { await proxy.close(); }
+});
+
+test('follow-up 4: a push reads the branch once: moved between two reads of the plan, it is stale, not the commit first read pushed under a witness of the second; p f reads the remote-tracking ref once', async () => {
+  const { dir, endpoint, base } = fixture('fu-4');
+  commit(dir, 'b.txt', 'b\n', 'A');
+  const a = rev(dir, 'HEAD');
+  commit(dir, 'c.txt', 'c\n', 'B');
+  const b = rev(dir, 'HEAD');
+  git(dir, 'reset', '-q', '--hard', a);
+  await status(dir);
+  /* the first read of refs/heads/main moves main to B once it has returned; a later read waits for that */
+  const { run } = Vc();
+  let moved: Promise<void> | null = null;
+  const names = (args: string[]) => args[0] === 'rev-parse' && args.some(x => x === 'refs/heads/main' || x === 'refs/heads/main^{commit}');
+  Vc().run = async (repo: Edwin, args: string[], opts: Edwin) => {
+    if (!names(args)) return run(repo, args, opts);
+    if (moved) { await moved; return run(repo, args, opts); }
+    const gate = Promise.withResolvers<void>();
+    moved = gate.promise;
+    try { return await run(repo, args, opts); } finally { git(dir, 'update-ref', 'refs/heads/main', b); gate.resolve(); }
+  };
+  let m = marked();
+  try { await keys('p u'); await done(m); } finally { Vc().run = run; }
+  expect(rev(endpoint, 'main') === base, `nothing pushed (the remote at ${rev(endpoint, 'main').slice(0, 7)}, A ${a.slice(0, 7)})`);
+  expect(/changed since the plan/.test(lastMessage()), 'stale');
+  /* p f: the remote-tracking ref (the lease and its witness) read once before the question */
+  theirs(endpoint, 'fu-4-other');
+  git(dir, 'fetch', '-q');
+  await keys('g r');
+  const n = proc.calls.length;
+  await keys('p f');
+  await until(() => !!E.prompt, 'the question');
+  const reads = proc.calls.slice(n).filter(c => c.argv.includes('rev-parse') && c.argv.some(x => /^refs\/remotes\/origin\/main(\^\{commit\})?$/.test(x))).length;
+  expect(reads === 1, `origin/main read once before the question (${reads} reads)`);
+  m = marked();
+  await ed.keys('n');
+  noProblems();
+});
+
+test('follow-up 5: two push URLs, the first rejecting the push and the second taking it without a status line, is unknown, saying it may have been pushed', async () => {
+  const { dir, endpoint } = fixture('fu-5');
+  const second = mkdir('fu-5-second.git');
+  let m: number;
+  git(second, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'push', '-q', second, 'main');
+  theirs(endpoint, 'fu-5-other');
+  /* the second's reference-transaction hook kills receive-pack once its refs are committed, before it reports */
+  fs.writeFileSync(path.join(second, 'hooks', 'reference-transaction'), '#!/bin/sh\n[ "$1" = committed ] && kill -9 $PPID\nexit 0\n', { mode: 0o755 });
+  commit(dir, 'b.txt', 'b\n', 'mine');
+  git(dir, 'config', '--add', 'remote.origin.pushurl', endpoint);
+  git(dir, 'config', '--add', 'remote.origin.pushurl', second);
+  await status(dir);
+  m = marked();
+  await keys('p u'); await done(m);
+  expect(rev(second, 'main') === rev(dir, 'main'), 'the control: the second URL took the push');
+  expect(!/Not (force-)?pushed/.test(lastMessage()) && /may have been pushed/.test(lastMessage()), 'unknown, not "Not pushed"');
+  /* the other way round: the first takes it, the second says nothing; not "some of its URLs, not all" */
+  const first = mkdir('fu-5-first.git');
+  git(first, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'push', '-q', first, 'main');
+  commit(dir, 'c.txt', 'c\n', 'more');
+  git(dir, 'config', '--unset-all', 'remote.origin.pushurl');
+  git(dir, 'config', '--add', 'remote.origin.pushurl', first);
+  git(dir, 'config', '--add', 'remote.origin.pushurl', second);
+  await keys('g r');
+  m = marked();
+  await keys('p u'); await done(m);
+  expect(rev(first, 'main') === rev(dir, 'main') && rev(second, 'main') === rev(dir, 'main'), 'the control: both took the push');
+  expect(!/not all/.test(lastMessage()) && /may have been pushed/.test(lastMessage()), 'unknown, saying it may have been pushed at the second');
   noProblems();
 });

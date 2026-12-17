@@ -220,7 +220,9 @@ function gitWrite(args: string[]): boolean {
   }
   if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
   if (sub === 'symbolic-ref' && a === '--quiet' &&
-      (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD')) return false;
+      (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD' ||
+       /* a remote-tracking ref read by itself, its target there or not (the remote commands) */
+       args.length === 5 && b === '--no-recurse' && c === '--end-of-options' && d.startsWith('refs/remotes/'))) return false;
   if (sub === 'remote' && a === 'get-url' &&
       (args.length === 5 && b === '--all' && c === '--end-of-options' ||
        args.length === 6 && b === '--push' && c === '--all' && d === '--end-of-options')) return false;
