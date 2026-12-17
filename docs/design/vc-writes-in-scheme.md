@@ -488,7 +488,7 @@ before merge.
 | 10. Git commit | `git-commit`, `-amend`, `-reword`, `-fixup` | The message is only what the host buffer held at a fresh `C-c C-c`. Amend after HEAD moved gives `stale`. Rewriting a published commit asks fresh. Fixup with a typed revision shows the resolved short oid in the question. An untrusted project with hooks gives `untrusted`, and a commit-msg hook rejection gives `rejected` with bounded text. A timeout gives `unknown`. | +60/-150 TS, +110 Scheme | yes |
 | 11. Git sequencer | `git-merge`, `-merge-abort`, `git-cherry-pick`, `-skip`, `-abort`, `git-revert`, `-skip`, `-abort`, `git-rebase`, `-rebase-upstream`, `-rebase-continue`, `-skip`, `-abort` | A conflict gives `stopped` naming the sequencer. Skip and abort ask fresh and recheck the sequencer state. Continue with markers left asks fresh. A Visual selection of commits passes only issued commit targets. A range `A..B` typed by the user resolves both ends before the plan. Rebase-todo commands are untouched. | +80/-220 TS, +150 Scheme | no |
 | 12. Git remotes | `git-fetch`, `-fetch-all`, `git-pull`, `git-push`, `-push-force` | Fetch, pull and plain push started by a device key run with no question. Started from a macro, queued keys, Scheme or a page script, they ask a fresh y naming the remote and refs. The upstream ref or local branch moved between that key and dispatch gives `stale`. Pull sets the upstream only at dispatch, after consent. When pull asks, the question says merge or rebase from the user's configuration. Force push asks fresh even on a device key, names the lost remote commits and sends `--force-with-lease`. A remote named `-x` or with `uploadpack` set is `refused`. Cancel during push gives `unknown`. | +90/-200 TS, +130 Scheme | yes |
-| 13. Conflict markers | `vc-conflict-*` | Run under both evaluators on a buffer with nested and unterminated markers. No Git child runs. | -160 TS, +140 Scheme | no |
+| 13. Conflict markers (implemented) | `vc-conflict-*` | Run under both evaluators on a buffer with nested and unterminated markers. No Git child runs. | -160 TS, +140 Scheme | no |
 
 Row 2 as built (`src/vc-write.ts`, `scm/vc-write.scm`, `test/vc-write.test.mts`) took these readings where
 the design left a choice:
@@ -1503,6 +1503,28 @@ Accepted limits, plainly:
     them; a tag git refuses to move is named in the outcome.
   - Redefining the command itself (`git-push`) in Scheme still runs it unasked on its key: the key is bound to the
     command's name, not its definition.
+
+Row 13 as built (`scm/vc-conflict.scm`, `src/vc.ts`, tests in `test/vc-conflict.test.mts`, now run in both
+evaluators):
+
+- The eight commands (`vc-conflict-next`, `-previous`, `vc-conflict-keep-ours`, `-theirs`, `-both` and their
+  `vc-conflict-diff3-keep-*` forms) are `define-command`s of the same names and docs, bound by the same lines of
+  `scm/emacs.scm` and `scm/evil.scm`. The marker reader moved with them, its rules unchanged (the file's comment is
+  the one `src/vc.ts` had); so did the visit check, now a Scheme function on `find-file-hook`. No write interface
+  and no child: a resolution is one `replace-region`, one undo step, point at the conflict's start.
+- Kept in the host: `vc-conflict-mode` itself, because `scm/emacs.scm` and `scm/evil.scm` load into the startup
+  snapshot and bind keys in its map before an after-snapshot file loads; and a bridge in `H.visited` that calls the
+  Scheme check when a buffer already open is visited again (a merge wrote markers into its file), since that hook
+  is the host's. `Vc.conflicts` is gone; the suite reads conflicts only through the commands.
+- The reader looks only at lines that start with seven of one marker character, found by string search, so a file
+  is read in time proportional to its marker-shaped lines: a 1 MB file with one conflict is checked in a few
+  milliseconds in either evaluator; one made of 120,000 `-------` lines takes about half a second.
+- One difference: the commands read the accessible text, so in a narrowed buffer a conflict outside the restriction
+  is not seen (the native ones read the whole text and could move point outside it).
+- Pinned before the move, on the TypeScript commands, and passing unchanged after it in both evaluators: git's and
+  jj's markers resolved as `git merge-file` and `jj resolve` resolve them, nested, unterminated and malformed
+  markers refused with their messages, labels, CRLF, a closing marker on a last line with no newline and point at
+  the end, read-only's message, point after each command, one undo step, and no child started by any key.
 
 ## Open questions
 

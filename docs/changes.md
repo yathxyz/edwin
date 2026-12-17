@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The conflict-marker commands (`] n`, `[ n`, `C-c ^ n`, `C-c ^ p`, `C-c ^ u`, `C-c ^ l`, `C-c ^ a` and the
+  `C-c ^ d` forms) are now Scheme in `scm/vc-conflict.scm`, with the same keys, messages and point, and so is the
+  reading of git's and jj's markers and the check that turns `vc-conflict-mode` on in a visited file. They edit the
+  buffer only and start no child. In a narrowed buffer they now see only the conflicts inside the restriction.
 - Git's fetch, pull and push commands (`f u`, `f a`, `F u`, `p u`, `p f`) are now Scheme in `scm/worktree-git.scm`,
   with the same keys. A device key still runs fetch, pull and a plain push with no question, but only when it was
   bound to that very command: started from a macro, queued or unread keys, `M-x`, Scheme (a command of its own that
