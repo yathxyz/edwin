@@ -216,14 +216,26 @@ could return them base64-encoded under the same cap, for the host to insert as `
 `scm/notes-syntax.scm` the grammar for font-lock and the notes index, and `src/shared-html.ts`
 (`docs/embed.md`) exports a live editor bundle, not rendered markup. So write a small renderer in
 a new core file `scm/markdown-html.scm` (MIT, reusable), not an external `pandoc` or `cmark`,
-which would add a dependency, a hub program and passthrough defaults to audit. It covers
-paragraphs, ATX headings, emphasis, strong, code spans, fenced and indented code, block quotes,
-lists, links and autolinks. Every text character is escaped (`& < > "`). Raw
-HTML is shown as text, never passed through. A link becomes `<a href>` only for `http:`,
-`https:` and `mailto:` targets. `![alt](url)` becomes a link with the alt text, never `<img>`,
-so our own mail makes no reader fetch anything. A single newline inside a paragraph becomes
-`<br>`, because mail writers mean their line breaks. A `-- ` line starts the signature: the rest
-is `<pre>`, and it is never read as a setext heading underline.
+which would add a dependency, a hub program and passthrough defaults to audit. Step 7 wrote it:
+`(markdown->html TEXT)` returns the body fragment, and step 8 wraps it in the document below. It
+covers paragraphs, ATX headings, emphasis and strong (`*` and `_`), code spans, fenced and indented
+code, block quotes, bullet and ordered lists (nested, tight and loose, an ordered list's start),
+inline links, `<url>` and `<address>` autolinks and backslash escapes, and also horizontal rules,
+since `---` and `***` would otherwise come out as text or emphasis. Setext headings, reference
+links, entity references (shown as written), HTML blocks, tables and footnotes are not covered.
+Quotes and lists nest at most 8 deep; deeper markers are text. Every text character and attribute
+value is escaped (`& < > "`). Raw HTML is shown as text, never passed through. The only elements
+are `p`, `h1`-`h6`, `em`, `strong`, `code`, `pre`, `blockquote`, `ul`, `ol`, `li`, `hr`, `br` and
+`a`, with no attribute but `ol`'s `start` and `a`'s `href`. A link becomes `<a href>` only for an
+`http:`, `https:` or `mailto:` target with no space or control character; any other link, image
+or autolink stays as the Markdown that was written, as text. There is no link inside a link.
+`![alt](url)` becomes a link with the alt text (the address when it has none), never `<img>`, so
+our own mail makes no reader fetch anything. A single newline inside a paragraph becomes `<br>`,
+because mail writers mean their line breaks. A `-- ` line at top level (or `--`, which notmuch's
+reader also takes) starts the signature: the rest is `<pre>`. With no setext headings it cannot be
+read as an underline. Control characters but tab and newline, and lone surrogates, become U+FFFD.
+Every loop consumes input, so it ends on any text: 200 KB, pathological runs of `[`, `*` or
+backticks included, takes under 2 s on ex44 (`test/scheme-markdown-html.test.mts`).
 
 **Opt-in per draft.** A header cannot carry the choice, because delivery rejects unknown headers.
 `notmuch-compose-markdown` (default `#f`) sets it for new drafts; `C-c m` toggles the draft's
@@ -272,8 +284,10 @@ fixtures: a hostile message with a script sentinel, remote and CSS `url()` image
   no navigation of the frame. Assert the script sentinel did not run and the form cannot submit.
   Assert the Links list shows each real address with the mismatch mark, nothing opens before
   **Open**, and nothing reaches the board or device state.
-- Renderer unit tests: escaping, raw HTML as text, unsafe link schemes, images as links, the
-  signature rule, `<br>`, nesting.
+- Renderer unit tests (`test/scheme-markdown-html.test.mts`, both evaluators): escaping, raw
+  HTML as text, unsafe link schemes, images as links, the signature rule, `<br>`, nesting,
+  unclosed emphasis, code and fences, unbalanced brackets, empty input, 200 KB inputs under a
+  time bound, and random text checked for well-formed, escaped output with only safe links.
 - Compose integration: parse the sink's message with Python's `email`: shape, plain part first
   and equal to the draft, HTML escaping, Bcc only in the transport copy, the filed copy.
 
