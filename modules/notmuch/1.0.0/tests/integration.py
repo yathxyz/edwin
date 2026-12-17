@@ -730,6 +730,9 @@ def without_varying(data):
 
 
 def open_draft(term, draft, stage):
+    # From Hello, so that the draft locked by the signalled transport is not taken for the new one.
+    term.mx("notmuch")
+    term.expect("Hello before a new draft", "*notmuch-hello*", absent=("(Notmuch Draft",), log=False)
     term.mx("notmuch-compose")
     term.expect(stage, "(Notmuch Draft", "To:", log=False)
     term.evaluate(f"(evil-emacs-state) (erase-buffer) (insert {draft_expression(draft)})")
