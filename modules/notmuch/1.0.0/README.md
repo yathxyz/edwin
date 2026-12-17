@@ -20,6 +20,7 @@ fetch, index or synchronize mail. It uses the CLI's normal config lookup, includ
 (set! notmuch-default-from "me@example.net")     ; #f uses the primary address
 (set! notmuch-sendmail-command '("sendmail" "-t")) ; literal argv, not shell text
 (set! notmuch-sent-folder "Sent")                 ; #f (default) disables a local copy
+(set! notmuch-compose-markdown #t)                ; new drafts are Markdown drafts (default #f)
 (set! notmuch-address-query "date:1y..")          ; default "*" uses all indexed mail
 (set! notmuch-address-sent-query "tag:sent")       ; match sent messages within that query
 ```
@@ -59,7 +60,7 @@ another copy. The transport is not exposed through the daemon's process or job l
 | Hello (`M-x notmuch`) | `RET` run the selected saved search or tag, `t` prompt for a tag, `TAB`/`S-TAB` move between entries |
 | Search | `RET` open thread, `n`/`p` next/previous thread, `<`/`>` first/last, `+`/`-` add/remove tag, `a` archive, `C-c C-r` mark read, `E` edit query, `l` filter query, `t` filter by tag, `r`/`R` reply to sender/all for the newest message |
 | Show | `RET` toggle message or fold at point, `TAB` toggle message, `N`/`P` next/previous message, `n`/`p` next/previous expanded message, `h` toggle headers, `r`/`R` reply to sender/all, `+`/`-` tag message, `C-c C-r` mark read, `a` archive message, `A` archive thread, `w` save an attachment |
-| Compose | `C-c TAB` complete the current To/Cc/Bcc mailbox, `C-c C-c` or `C-c C-s` send (type `yes` after checking recipients), `C-c C-k` discard with confirmation |
+| Compose | `C-c TAB` complete the current To/Cc/Bcc mailbox, `C-c m` toggle Markdown for this draft, `C-c C-c` or `C-c C-s` send (type `yes` after checking recipients), `C-c C-k` discard with confirmation |
 
 In Evil, use `j`/`k` for navigation and ordinary insert-mode editing in a draft.
 After `(require 'notmuch)`, change a read-view binding in both the major and Evil
@@ -109,12 +110,33 @@ once an external process has indexed it.
 Outgoing messages are plain text and support UTF-8 text and display names, with
 ordinary ASCII mailbox addresses (no address groups or SMTPUTF8).
 
+### Markdown drafts
+
+A draft is plain unless its Markdown flag is on. `C-c m` toggles the flag of one draft;
+`notmuch-compose-markdown` (default `#f`) turns it on for every new draft and reply. The
+mode line shows ` Markdown` in standalone Edwin; an attached frame's mode line does not
+show it, but `C-c m` says which way it turned and the send review lists the parts. A
+Markdown draft is sent as `multipart/alternative`: first the draft's body as `text/plain`,
+byte for byte the part a plain send would deliver (7bit or quoted-printable, chosen the same
+way), then `text/html` in quoted-printable, the body converted by `markdown->html`
+(`scm/markdown-html.scm`: every character escaped, raw HTML shown as text, links only to
+http, https and mailto, no images) inside a minimal UTF-8 document. The boundary,
+`=_edwin_` and 64 random bits, is chosen again if it occurs in either part. Headers, Bcc
+(only in the transport's copy) and the sent copy are as for a plain draft. Sending is refused
+before the review, and nothing is sent, if the conversion fails, the body is over
+`notmuch-compose-markdown-limit` (262,144) characters, the conversion takes over
+`notmuch-compose-markdown-seconds` (5), or the message is over 4 MiB. Turning the flag
+on or off while the review is open cancels the send.
+
 The integration test drives standalone and attached terminal frames against separate
 synthetic Maildirs. It uses a private sendmail sink, never a real mailbox or transport.
 The fixtures in `tests/fixtures/html` (hostile markup, ISO-8859-1, wrong and unknown charsets) and
 generated large and oversize messages pin the text rendering of HTML and, attached, the exact HTML
 `notmuch-show-html-part` returns to a frame and what it refuses; their remote URLs name a loopback
-receiver that must see no connection.
+receiver that must see no connection. `tests/fixtures/plain-golden.json` holds two plain drafts and
+the bytes they were delivered as before Markdown drafts existed (Date and Message-ID left out);
+the test sends them again and compares, then sends Markdown drafts and parses them with Python's
+`email`.
 Run the packaged binaries with their fixture hub using:
 
 ```sh

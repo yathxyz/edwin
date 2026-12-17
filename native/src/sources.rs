@@ -213,6 +213,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("vc-conflict.scm", include_str!("../../scm/vc-conflict.scm")),
     ("lispy.scm", include_str!("../../scm/lispy.scm")),
     ("markdown-edit.scm", include_str!("../../scm/markdown-edit.scm")),
+    ("markdown-html.scm", include_str!("../../scm/markdown-html.scm")),
     ("markdown.scm", include_str!("../../scm/markdown.scm")),
     ("models.scm", include_str!("../../scm/models.scm")),
     ("next-error.scm", include_str!("../../scm/next-error.scm")),
