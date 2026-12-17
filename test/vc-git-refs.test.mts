@@ -1006,11 +1006,13 @@ const heldAt = async (arg: string, start: () => void, stop: () => void) => {
     for (const f of hold.exits) f();
   } finally { hold = null; }
 };
-/* Every line said since MARK, once the host has had time to say an outcome. */
-const settled = async (mark: number) => {
+/* Every line said since MARK, once the host has said WANT lines (waited for up to 20 s) and had time to say more. */
+const settled = async (mark: number, want = 1) => {
+  const lines = () => Ed.getBuffer('*Messages*').text.slice(mark).split('\n').filter((l: string) => l);
   await until(() => !proc.running().length, 'the children');
+  await until(() => lines().length >= want, `${want} lines said`);
   await sleep(1500); await Ed.whenIdle();
-  return Ed.getBuffer('*Messages*').text.slice(mark).split('\n').filter((l: string) => l);
+  return lines();
 };
 for (const how of ['C-g', 'killing the view'] as const) test(`${how} while b x reads its plan, asks, deletes, or removes its settings; and while z p applies or drops, cleanly or with a conflict: said once, no prompt left, the repository free`, async () => {
   const dir = await repoOf(how === 'C-g' ? 'quit' : 'killed');
@@ -1035,7 +1037,7 @@ for (const how of ['C-g', 'killing the view'] as const) test(`${how} while b x r
       if (stage === 'question') { if (how === 'C-g') await keys('C-g'); else L('kill-buffer', view); }
       else await heldAt(stage === 'child' ? 'update-ref' : '--remove-section', () => Ed.feedKey('y', true, undefined, true), stop);
     }
-    const said = await settled(m);
+    const said = await settled(m, how === 'C-g' && (stage === 'child' || stage === 'second child') ? 2 : 1);
     if (stage === 'plan' || stage === 'question') {
       check(stage, said, how === 'killing the view' ? ['The plan was cancelled; nothing done'] : stage === 'plan' ? ['Scheme command interrupted'] : ['Quit'],
         how === 'C-g' && stage === 'plan' ? false : 'cancelled');
@@ -1058,7 +1060,7 @@ for (const how of ['C-g', 'killing the view'] as const) test(`${how} while b x r
     await keys('z p'); await asked('Pop stash (stash@{0}): '); await keys('RET');
     await question('Pop stash@{0} On main: kept (applied, then dropped)?');
     await heldAt(at, () => Ed.feedKey('y', true, undefined, true), () => how === 'C-g' ? Ed.feedKey('C-g', true) : L('kill-buffer', view));
-    const said = await settled(m), what = conflict ? said.at(-1)! : 'stash@{0} popped';
+    const said = await settled(m, how === 'C-g' ? 2 : 1), what = conflict ? said.at(-1)! : 'stash@{0} popped';
     if (conflict) assert.match(what, /^stash@\{0\} applied with conflicts in a\.txt/);
     check(`pop${conflict ? ' with a conflict' : ''} at ${at}`, said, how === 'C-g' ? ['Scheme command interrupted', what] : [what],
       how === 'C-g' ? false : conflict ? 'stopped' : 'done');
