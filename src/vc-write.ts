@@ -74,11 +74,11 @@ function selectedView(b: SchemeValue) {
 function issue([b, kind]: SchemeValue[], selection: boolean) {
   refusal();
   const k = kind instanceof L.Sym && KINDS.includes(kind.name as VcWriteKind) ? kind.name as VcWriteKind : halt('refused', 'Unknown target kind');
-  const v = selectedView(b), rows = v.rows(k, selection);
+  const v = selectedView(b), rows = v.rows(k, selection), sel = selection ? {} : undefined;
   if (rows.length > TARGETS) halt('refused', `More than ${TARGETS} targets selected`);
   return rows.map(row => {
     const t = new Target();
-    targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: v.listing, operand: { ...row, kind: k } });
+    targets.set(t, { view: b as EdBuffer, repo: v.repo, listing: v.listing, operand: { ...row, kind: k, sel } });
     return t;
   });
 }

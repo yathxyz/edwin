@@ -761,7 +761,8 @@ in
   # its end when the job is cancelled or the log killed before or while it runs; a dry run with a line Edwin does not
   # know refused; a second remote command refused while a remote plan waits; f f passing exactly the remotes jj
   # chooses (git.fetch, origin), a pattern refused; ssh's control text kept out of *vc-process*.
-  # Merge, cherry-pick, revert and rebase (test/vc-sequencer.test.mts), in throwaway repositories: m m, A A (a
+  # Merge, cherry-pick, revert and rebase (test/vc-git-sequencer.test.mts, Scheme over the write interface), in
+  # throwaway repositories, in both evaluators: m m, A A (a
   # range and a single commit), _ _ (one asked, two selected in the log), r e and r u each through a conflict to
   # its end and to its abort, the status header and its todo compared at every step; going on refused while a
   # conflict is left and asking over a staged conflict marker; A s and r s skipping after asking, the aborts
@@ -770,7 +771,14 @@ in
   # a linked worktree; a branch or a tag named CHERRY_PICK_HEAD, REVERT_HEAD or REBASE_HEAD taken for no
   # operation (in a files and a reftable repository), a real one beside it still read; a Visual selection in the
   # status buffer picking its commit lists' commits alone; a revision that would be a switch, a step with nothing
-  # in progress, a second operation, a jj workspace and the replay refused.
+  # in progress, a second operation, a jj workspace and the replay refused; a conflict stopped, naming the operation;
+  # skip and abort questions naming the files they discard (a rebase's every uncommitted change, an untracked file
+  # overwritten), stale when those or what is in progress change while asking; an assume-unchanged file, two
+  # operations' files at once and a rebase's branch not named in UTF-8 refused; an untrusted project's merge running
+  # no hook, an abort none at all, a pre-merge-commit hook's refusal rejected and git's own failed; a hook that
+  # moves HEAD after a merge unknown, a failed abort that changed nothing failed; hostile Scheme (a retained target,
+  # one from another view, a typed range used by another command, commits together not from a listing, a ref moved
+  # since it was read, apply for a question, options not taken) refused.
   # Conflict markers (test/vc-conflict.test.mts, vc-conflict-mode): git merge-file's two-way, diff3 and zdiff3
   # markers (CRLF, a longer marker size, sides with no final newline among them) and a real diff3 merge, resolved
   # by C-c ^ u, C-c ^ l and C-c ^ a to merge-file's --ours, --theirs and --union text; jj's default markers from a
@@ -820,12 +828,12 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-sequencer,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off' \
-          ${edwin}/edwin/test/vc-{remote,rebase,sequencer}.test.mts
+          ${edwin}/edwin/test/vc-{remote,rebase}.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';

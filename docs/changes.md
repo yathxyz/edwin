@@ -34,6 +34,44 @@
   not that a hook refused. A message kept after a commit that did not go through is offered again only on the
   branch and commit it was written for. An amend or reword that ends on another commit than the one it rewrote, or
   a merge's conclusion with other merge heads than read, is said as an error, not as done.
+- Git's merge, cherry-pick, revert and rebase commands (`m m`, `m a`, `A A`, `A s`, `A a`, `_ _`, `_ s`, `_ a`, `r e`,
+  `r u`, `r r`, `r s`, `r a`) are now Scheme in `scm/worktree-git.scm`, with the same keys, prompts and messages;
+  `r i` and the rebase todo are unchanged. They work only in a Git status or log view: `M-x git-merge` from a file
+  buffer says "Not a Git or JJ view". Merge and rebase no longer stash local changes when `merge.autoStash` or
+  `rebase.autoStash` is set (`--no-autostash`), and `r e` and `r u` no longer move other branches
+  (`rebase.updateRefs`), keep merges (`rebase.rebaseMerges`) or squash `fixup!` commits (`rebase.autoSquash`):
+  those are the interactive rebase's. `r e` and `r u` are refused while there are uncommitted changes ("Not
+  rebased: a.txt has uncommitted changes; commit or stash them (z z) first"), and rebase onto the commit the
+  branch was at when chosen; `m m` refuses a branch that moved since it was chosen, and merges the commit it was at
+  then, with the message git gives the branch's name ("Merge branch 'other'"). The questions of `m a`, `A s`,
+  `A a`, `_ s`, `_ a`, `r s` and `r a` now name the files whose changes they discard ("…, discarding the staged and
+  conflicted changes to a.txt, d.txt?"; a rebase's skip and abort every uncommitted change); they are refused when
+  a file is marked assume-unchanged, cannot be verified, or there are too many to name, and stale when any of it
+  changes while asking. They are refused before asking where git would refuse: an untracked file a rebase's skip
+  or abort would overwrite ("No rebase step run: git rebase --abort would overwrite the untracked file d.txt, which
+  it refuses: move it away first"), and a file with changes staged and changes not staged ("… which git merge
+  --abort refuses to discard; stage it (s) or put it back as staged first"). An abort runs no hook; in an untrusted
+  project with a configured filter, merge driver, diff or gpg setting, it asks for project trust as the others
+  do. Every step is refused, naming the terminal command, while a merge or rebase holds an autostash git made
+  (`merge.autoStash`, `rebase.autoStash` in a terminal); `r r` and `r s` while the rebase also moves other branches
+  (update-refs); every rebase step while the rebase's branch is not where the rebase began ("No rebase step run:
+  other is at … , not at … where the rebase began; git rebase --abort in a terminal would move it back"). A step is refused when the files of two operations are there at once ("A cherry-pick and a merge are both
+  in progress: finish them with git in a terminal"), and `r r`, `r s` and `r a` when the rebase's branch is not
+  named in UTF-8; a pick an interactive rebase stopped at as empty is the rebase's, and `r r` goes on. A merge commit a `pre-merge-commit` hook refuses is said as an error ("A hook refused the merge
+  commit (pre-merge-commit): …"). After git, HEAD and its parents are checked: a merge, pick, revert or rebase that
+  did not end as planned, or a failure after git changed something, is said as an error, not as done. A stop is
+  said with its keys: a cherry-pick or revert at a commit that would be empty names only the skip and the abort
+  ("…, so it would commit nothing: A s skips the commit, A a aborts"); a merge rerere resolved says the resolution
+  is staged, to check; a rebase whose exec line failed after a pick is a stop, not an error. Going on that git
+  refuses with nothing changed says git's reason and where the operation is still stopped ("The rebase did not go
+  on: Unable to create '….lock': File exists. (see *vc-process*); Rebasing stopped at …: r r goes on, …"); a
+  revert with nothing to undo says git's reason ("Not reverted: nothing to commit, working tree clean"). As with
+  the other background writes (rows 8 to 10), an outcome that is an error is said through `process-error`, so the
+  message reads "process-error: …". A cherry-pick or revert of several commits takes them only from one Visual
+  selection; a range typed at the prompt is the only range, and a commit read at one command's prompt is refused by
+  another ("git-revert: a commit read for another command"). While one of them runs, a fetch, push or other write
+  in the repository is refused, and they are refused while one runs ("Merging … still runs in this repository;
+  nothing done").
 
 ## 0.19.0
 
