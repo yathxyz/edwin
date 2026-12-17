@@ -431,9 +431,14 @@ def oversize_message(name, subject, plain, size):
     mail["Date"] = "Mon, 01 Dec 2025 10:00:00 +0000"
     mail["Message-ID"] = f"<{name}@example.org>"
     mail["Subject"] = subject
-    mail.set_content(plain)
     filler = "<p>" + "Oversize filler line. " * 40 + "</p>\n"
-    mail.add_alternative("<html><body>\n" + filler * (size // len(filler) + 1) + "</body></html>\n", subtype="html")
+    html = ("<html><body>\n<p>Oversize HTML first line.</p>\n" + filler * (size // len(filler) + 1)
+            + "<p>Oversize HTML last line.</p>\n</body></html>\n")
+    if plain:
+        mail.set_content(plain)
+        mail.add_alternative(html, subtype="html")
+    else:
+        mail.set_content(html, subtype="html")
     return mail.as_bytes()
 
 
@@ -441,9 +446,10 @@ def html_fixtures(root, env, port):
     for fixture in sorted(HTML_FIXTURES.glob("*.eml")):
         data = fixture.read_bytes().replace(RECEIVER_PORT, str(port).encode())
         (root / "mail" / "new" / fixture.name).write_bytes(data)
-    # Generated rather than committed: one HTML part over the design's 2 MiB cap, one over the 4 MiB capture limit.
+    # Generated rather than committed: HTML parts over the design's 2 MiB cap, and one over the 4 MiB capture limit.
     for name, subject, plain, size in (
             ("edwin-html-oversize", "Oversize HTML fixture", "Oversize plain alternative wins.", 2_300_000),
+            ("edwin-html-oversize-only", "Oversize HTML-only fixture", None, 2_300_000),
             ("edwin-html-over-capture", "Over capture HTML fixture", "Over capture plain.", 4_500_000)):
         (root / "mail" / "new" / name).write_bytes(oversize_message(name, subject, plain, size))
     command(["notmuch", "new", "--no-hooks"], root, env)
@@ -482,6 +488,17 @@ def exercise_html(term, env):
             if mid == "edwin-html-unknown-charset" and not term.client:
                 term.expect("Malformed UTF-8 is reported", "Subprocess output contained malformed UTF-8")
             check_show_text(term, present, (*absent, f":{port}"))
+        # An HTML-only part of 2.3 MiB is converted whole. That takes about 3 s, which standalone waits for.
+        # Attached, the same conversion on edwind passes the 2 s frame deadline ("notmuch-show: Timed out") and
+        # leaves the shared show buffer with headers only; that depends on speed, so it is not asserted here.
+        if not term.client:
+            show_message(term, "edwin-html-oversize-only")
+            term.expect("Oversize HTML-only text rendering", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
+                        "Oversize HTML first line.")
+            check_show_text(term, ("Oversize HTML first line.\nOversize filler line.", "Oversize HTML last line."),
+                            ("<p", f":{port}"))
+            show_message(term, "edwin-html-oversize")
+            term.expect("Back to the oversize alternative", "Oversize plain alternative wins.")
         # Over the capture limit the thread does not open; the previous view stays.
         show_message(term, "edwin-html-over-capture")
         refusal = ("process-run-async: Hub pipe adapter exited without a complete result" if term.client
