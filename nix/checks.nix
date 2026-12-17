@@ -787,7 +787,9 @@ in
   # 7-character <<<<<<< line in the context read as text) resolved to jj resolve's :ours and :theirs; nested and
   # malformed markers left as they are with a message, an opening marker with no closing one of its length text; the
   # mode on at a visit and still on after the last resolution, so undo brings it back with its keys, ] n and [ n,
-  # Insert state and read-only; ] b, [ b and markdown-mode's ] ] and C-c C-t still theirs while the mode is on.
+  # Insert state and read-only; ] b, [ b and markdown-mode's ] ] and C-c C-t still theirs while the mode is on;
+  # labels, CRLF, a closing marker on a last line with no newline, a buffer of nested and unterminated markers,
+  # point after each command and one undo step each; no command starts a child. In both evaluators.
   # The interactive rebase (test/vc-rebase.test.mts): r i's todo in git-rebase-todo-mode, M-k reordering and s
   # squashing to the end with the squash's message written, r, e, d, f and p, a reword's message, a stop at an
   # edit gone on with by r r; C-c C-k, Z Q and a kill aborting with nothing left; a reword's message aborted; a
@@ -831,7 +833,7 @@ in
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
         node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-git-remotes.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-remotes,vc-git-sequencer,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-remotes,vc-git-sequencer,vc-conflict,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off' \
           ${edwin}/edwin/test/vc-rebase.test.mts
