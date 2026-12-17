@@ -43,14 +43,30 @@
 
 (define markdown-html--blank-rx (regexp "^[ \\t]*$" "u"))
 (define markdown-html--non-space-rx (regexp "[^ ]" "u"))
-(define markdown-html--fence-rx (regexp "^( {0,3})(`{3,}|~{3,})(.*)$" "u"))
+;; The line regexps take "s", so . also matches U+2028 and U+2029 and a line never makes them back up.
+(define markdown-html--fence-rx (regexp "^( {0,3})(`{3,}|~{3,})(.*)$" "su"))
 (define markdown-html--fence-close-rx (regexp "^ {0,3}(`{3,}|~{3,})[ \\t]*$" "u"))
-(define markdown-html--heading-rx (regexp "^ {0,3}(#{1,6})(?:[ \\t]+(.*))?$" "u"))
-(define markdown-html--heading-close-rx (regexp "(?:^|[ \\t]+)#+$" "u"))
+(define markdown-html--heading-rx (regexp "^ {0,3}(#{1,6})(?:[ \\t]+(.*))?$" "su"))
 (define markdown-html--hr-rx (regexp "^ {0,3}(?:(?:\\*[ \\t]*){3,}|(?:-[ \\t]*){3,}|(?:_[ \\t]*){3,})$" "u"))
 (define markdown-html--quote-rx (regexp "^ {0,3}> ?" "u"))
-(define markdown-html--item-rx (regexp "^( {0,3})([-+*]|(\\d{1,9})([.)]))(?:( +)(.*))?$" "u"))
-(define markdown-html--edge-blanks-rx (regexp "^[ \\t]+|[ \\t]+$" "u"))
+(define markdown-html--item-rx (regexp "^( {0,3})([-+*]|(\\d{1,9})([.)]))(?:( +)(.*))?$" "su"))
+
+;; Trimming scans from each end of S, never rescanning a run of blanks inside it.
+(define (markdown-html--blank-char? c) (or (char=? c #\space) (char=? c #\tab)))
+(define (markdown-html--trim-end s start)
+  (let loop ((j (string-length s)))
+    (if (and (> j start) (markdown-html--blank-char? (string-ref s (- j 1)))) (loop (- j 1)) j)))
+(define (markdown-html--trim-blanks s)
+  (let* ((n (string-length s))
+         (start (let loop ((i 0)) (if (and (< i n) (markdown-html--blank-char? (string-ref s i))) (loop (+ i 1)) i))))
+    (substring s start (markdown-html--trim-end s start))))
+;; A heading without its closing #s: a run of # at the end, alone or after a blank.
+(define (markdown-html--heading-text s)
+  (let ((i (let loop ((i (string-length s))) (if (and (> i 0) (char=? (string-ref s (- i 1)) #\#)) (loop (- i 1)) i))))
+    (cond ((= i (string-length s)) s)
+          ((= i 0) "")
+          ((markdown-html--blank-char? (string-ref s (- i 1))) (substring s 0 (markdown-html--trim-end (substring s 0 i) 0)))
+          (else s))))
 
 (define (markdown-html--blank? line) (and (regexp-match markdown-html--blank-rx line) #t))
 (define (markdown-html--indent line)
@@ -87,7 +103,7 @@
   (let loop ((j (+ i 1)))
     (if (and (< j hi) (not (markdown-html--interrupts? (vector-ref lines j) depth)))
         (loop (+ j 1))
-        (let ((text (string-join (map (lambda (l) (regexp-replace markdown-html--edge-blanks-rx l ""))
+        (let ((text (string-join (map markdown-html--trim-blanks
                                       (markdown-html--lines lines i j))
                                  "\n")))
           (cons j (if tight
@@ -123,7 +139,7 @@
 
 (define (markdown-html--heading lines i m)
   (let* ((level (number->string (string-length (cadr m))))
-         (text (regexp-replace markdown-html--heading-close-rx (string-trim (or (caddr m) "")) "")))
+         (text (markdown-html--heading-text (string-trim (or (caddr m) "")))))
     (cons (+ i 1) (string-append "<h" level ">" (markdown-html--inline text) "</h" level ">"))))
 
 (define (markdown-html--quote lines i hi depth)
@@ -161,7 +177,7 @@
               ((or blank (markdown-html--item next depth) (markdown-html--interrupts? next depth))
                (markdown-html--item-end j acc))
               ;; A lazy line goes on with the item's paragraph.
-              (else (loop (+ j 1) (cons (regexp-replace markdown-html--edge-blanks-rx next "") acc) #f)))))))
+              (else (loop (+ j 1) (cons (markdown-html--trim-blanks next) acc) #f)))))))
 
 (define (markdown-html--item-end j acc)
   (let trim ((acc acc) (trailing #f))
@@ -225,14 +241,31 @@
 (define markdown-html--unders-rx (regexp "_+" "uy"))
 (define markdown-html--punct-rx (regexp "^[\\p{P}\\p{S}]$" "u"))
 (define markdown-html--ascii-punct "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
-;; ( target ) after a link's ]: <target> or a target with balanced parentheses one deep, and a title.
-(define markdown-html--target-rx
-  (regexp "\\([ \\t\\n]*(?:<([^<>\\n\\\\]*)>|((?:[^\\s()<>\\\\]|\\\\.|\\((?:[^\\s()<>\\\\]|\\\\.)*\\))*))(?:[ \\t\\n]+(?:\"[^\"]*\"|'[^']*'|\\([^()]*\\)))?[ \\t\\n]*\\)" "uy"))
+;; ( target ) after a link's ]: <target> or a target with balanced parentheses one deep, then an
+;; optional title. Read a part at a time, each blank run once, so nothing backs up through blanks.
+(define markdown-html--blanks-rx (regexp "[ \\t\\n]*" "uy"))
+(define markdown-html--angle-target-rx (regexp "<([^<>\\n\\\\]*)>" "uy"))
+(define markdown-html--raw-target-rx (regexp "(?:[^\\s()<>\\\\]|\\\\[^]|\\((?:[^\\s()<>\\\\]|\\\\[^])*\\))*" "uy"))
+(define markdown-html--title-rx (regexp "\"[^\"]*\"|'[^']*'|\\([^()]*\\)" "uy"))
+(define (markdown-html--skip-blanks s i) (+ i (string-length (car (regexp-match markdown-html--blanks-rx s i)))))
+;; (TARGET . END) for the ( target ) at I in S, END just past its ), or #f.
+(define (markdown-html--link-target s i)
+  (and (< i (string-length s)) (char=? (string-ref s i) #\()
+       (let* ((i (markdown-html--skip-blanks s (+ i 1)))
+              (angle (regexp-match markdown-html--angle-target-rx s i))
+              (dest (or angle (regexp-match markdown-html--raw-target-rx s i)))
+              (j (+ i (string-length (car dest))))
+              (k (markdown-html--skip-blanks s j))
+              (title (and (> k j) (regexp-match markdown-html--title-rx s k)))
+              (k (if title (markdown-html--skip-blanks s (+ k (string-length (car title)))) k)))
+         (and (< k (string-length s)) (char=? (string-ref s k) #\))
+              (cons (if angle (cadr angle) (car dest)) (+ k 1))))))
 (define markdown-html--target-escape-rx (regexp "\\\\([!-/:-@\\[-`{-~])" "u"))
 (define markdown-html--autolink-rx (regexp "<([A-Za-z][A-Za-z0-9+.\\-]{1,31}:[^\\s<>\\x00-\\x1F\\x7F]*)>" "uy"))
 (define markdown-html--email-rx
   (regexp "<([A-Za-z0-9.!#$%&'*+/=?^_`{|}~\\-]+@[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?)*)>" "uy"))
-(define markdown-html--safe-target-rx (regexp "^(?:https?|mailto):[^\\s\\x00-\\x1F\\x7F]*$" "iu"))
+;; ASCII letters spelled out: with "i", Unicode case folding would take U+017F (long s) for s.
+(define markdown-html--safe-target-rx (regexp "^(?:[Hh][Tt][Tt][Pp][Ss]?|[Mm][Aa][Ii][Ll][Tt][Oo]):[^\\s\\x00-\\x1F\\x7F]*$" "u"))
 
 (define (markdown-html--safe-target? target) (and (regexp-match markdown-html--safe-target-rx target) #t))
 (define (markdown-html--link-open target) (string-append "<a href=\"" (markdown-html--escape target) "\">"))
@@ -266,7 +299,7 @@
         (unders '())
         (brackets '())
         (link-floor -1)
-        (tick-fails '())
+        (closers #f)
         (last-close (or (string-rindex s #\]) -1)))
     (define (push! tok) (set! toks (cons tok toks)) (set! n (+ n 1)))
     (define (text! str) (push! (markdown-html--escape str)))
@@ -306,14 +339,31 @@
         (when closes (close-emphasis! d c))
         (when (and opens (> (vector-ref d 2) 0)) (set-stack! c (cons (cons pos d) (stack c))))
         e))
+    ;; A code span closes at the next whole run of backticks as long as its opener. CLOSERS holds,
+    ;; for each length, the starts of the whole runs of that length still ahead, read once from S.
+    (define (index-closers!)
+      (let loop ((i 0) (runs '()) (longest 0))
+        (let ((k (string-search-forward "`" s i)))
+          (if k
+              (let ((r (string-length (car (regexp-match markdown-html--ticks-rx s k)))))
+                (loop (+ k r) (cons (cons k r) runs) (max longest r)))
+              (let ((v (make-vector (+ longest 1) '())))
+                ;; RUNS is last first, so each length's list comes out in order.
+                (for-each (lambda (run) (vector-set! v (cdr run) (cons (car run) (vector-ref v (cdr run))))) runs)
+                (set! closers v))))))
+    (define (closer! r from)
+      (and (< r (vector-length closers))
+           (let drop ((starts (vector-ref closers r)))
+             (cond ((null? starts) (vector-set! closers r '()) #f)
+                   ((< (car starts) from) (drop (cdr starts)))
+                   (else (vector-set! closers r (cdr starts)) (car starts))))))
     (define (code! k)
+      (unless closers (index-closers!))
       (let* ((ticks (car (regexp-match markdown-html--ticks-rx s k)))
              (r (string-length ticks))
-             (end (and (not (memv r tick-fails))
-                       (regexp-match-index (regexp (string-append "(?<!`)" ticks "(?!`)") "u") s (+ k r)))))
+             (end (closer! r (+ k r))))
         (cond (end (push! (markdown-html--code-span (substring s (+ k r) end))) (+ end r))
-              ;; No run of this length follows, so none follows any later opener of this length either.
-              (else (set! tick-fails (cons r tick-fails)) (text! ticks) (+ k r)))))
+              (else (text! ticks) (+ k r)))))
     (define (bracket! k image)
       (let ((open (if image "![" "[")))
         (if (< k last-close)
@@ -322,12 +372,12 @@
         (+ k (string-length open))))
     (define (close-bracket! k)
       (let ((b (and (pair? brackets) (car brackets)))
-            (m (and (pair? brackets) (regexp-match markdown-html--target-rx s (+ k 1)))))
+            (m (and (pair? brackets) (markdown-html--link-target s (+ k 1)))))
         (when b (set! brackets (cdr brackets)))
         (if (not (and b m (> (vector-ref b 2) link-floor)))
             (begin (text! "]") (+ k 1))
-            (let ((target (regexp-replace markdown-html--target-escape-rx (or (cadr m) (caddr m)) "$1"))
-                  (end (+ k 1 (string-length (car m)))))
+            (let ((target (regexp-replace markdown-html--target-escape-rx (car m) "$1"))
+                  (end (cdr m)))
               (cond ((markdown-html--safe-target? target)
                      (vector-set! b 1 (markdown-html--link-open target))
                      (unlink-autolinks! (- n (vector-ref b 2) 1))

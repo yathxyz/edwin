@@ -141,7 +141,9 @@ for (const mode of MODES) {
     assert.equal(html('[a *b*](https://e.org/x_(y)) [c](HTTP://E.ORG "t") [m](mailto:a@b.c) [d](<http://e.org/a b>)'),
       '<p><a href="https://e.org/x_(y)">a <em>b</em></a> <a href="HTTP://E.ORG">c</a> <a href="mailto:a@b.c">m</a> [d](&lt;http://e.org/a b&gt;)</p>\n');
     for (const target of ['javascript:alert(1)', 'JavaScript:alert(1)', 'data:text/html,<b>x</b>', 'vbscript:x', 'file:///etc/passwd',
-      '/relative', 'page.html', '//e.org', 'ftp://e.org', '<javascript:alert(1)>', 'java\\script:x'])
+      '/relative', 'page.html', '//e.org', 'ftp://e.org', '<javascript:alert(1)>', 'java\\script:x',
+      // Case-insensitive Unicode matching would fold U+017F (long s) to s, and U+212A (Kelvin) to k.
+      'httpſ://e.org/', 'HTTPſ://e.org/', 'mailto\u212a:a@b.c', 'ſhttp://e.org/'])
       for (const link of [`[x](${target})`, `![x](${target})`]) {
         const out = html(link);
         checkHtml(out);
@@ -239,6 +241,11 @@ for (const mode of MODES) {
   // 200 KB each, at most about 1.8 s on ex44 (gen); a quadratic loop would take minutes. The bound leaves room for a loaded machine.
   const BOUND_MS = 10000;
   const SIZE = 200 * 1024;
+  /* B(r) is a backslash, r + 1 backticks and x: m * m copies of B(1), then B(3), B(5) ... B(2m + 1). */
+  const backticks = () => {
+    const b = (r: number) => '\\' + '`'.repeat(r + 1) + 'x', m = 200;
+    return b(1).repeat(m * m) + Array.from({ length: m }, (_, i) => b(2 * i + 3)).join('');
+  };
   const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
   const mail = fill('# Heading\n\nSome *text* with `code`, a [link](https://e.org/x) and <me@e.org>.\n' +
     '> quoted **reply** line\n> more\n\n- item one\n- item _two_\n  1. nested\n\n```\ncode <b>\n```\n\n');
@@ -246,7 +253,12 @@ for (const mode of MODES) {
     ['`', fill('`')], ['backtick runs', Array.from({ length: 600 }, (_, i) => '`'.repeat(600 - i) + 'x').join('')],
     ['[a](', fill('[a](')], ['[a](x', fill('[a](x ')], ['](', fill('](')], ['<a:', fill('<a:')], ['<', fill('<')], ['\\', fill('\\')],
     ['>', fill('>')], ['- ', fill('- ')], ['nested lists', fill('- a\n  - b\n    - c\n      - d\n')], ['one line', fill('a ')],
-    ['lines', fill('a\n')], ['```', fill('```\n')], ['blank', fill('\n')], ['[x](http://e.org/', fill('[x](http://e.org/' + '('.repeat(20))]] as [string, string][]) {
+    ['lines', fill('a\n')], ['```', fill('```\n')], ['blank', fill('\n')], ['[x](http://e.org/', fill('[x](http://e.org/' + '('.repeat(20))],
+    // One run each, where a backtracking regexp or a rescan would be quadratic or worse.
+    ['[x]( and spaces', '[x](' + ' '.repeat(SIZE) + 'x'], ['spaces inside a line', 'x' + ' '.repeat(SIZE) + 'y'],
+    ['spaces before a heading #', '# x' + ' '.repeat(SIZE) + '#y'], ['tildes and U+2028', '~'.repeat(SIZE) + '\u2028x'],
+    ['# and spaces and U+2028', '#' + ' '.repeat(SIZE) + 'x\u2028y'], ['- and spaces and U+2028', '-' + ' '.repeat(SIZE) + 'x\u2028y'],
+    ['backtick runs after backslashes', backticks()]] as [string, string][]) {
     test(`${mode}: 200 KB of ${name} in under ${BOUND_MS} ms`, () => {
       const html = md();
       const start = performance.now();
