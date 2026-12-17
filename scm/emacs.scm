@@ -1196,7 +1196,7 @@ C-c C-k aborts the rebase."
 (define-key git-rebase-todo-mode-map "M-p" 'git-rebase-todo-move-up)
 (define-key git-rebase-todo-mode-map "M-n" 'git-rebase-todo-move-down)
 
-;; Conflict markers (src/vc.ts turns vc-conflict-mode on in a visited file that holds one), smerge's keys:
+;; Conflict markers (scm/vc-conflict.scm turns vc-conflict-mode on in a visited file that holds one), smerge's keys:
 ;; C-c ^ n and C-c ^ p go to the next and the previous conflict, C-c ^ u, C-c ^ l and C-c ^ a keep ours, theirs, both
 ;; C-c ^ d u/l/a do the same only for a known Git diff3 or zdiff3 conflict.
 (define-key vc-conflict-mode-map "C-c ^ n" 'vc-conflict-next)
