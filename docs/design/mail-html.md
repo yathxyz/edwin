@@ -62,11 +62,10 @@ Admission (`inspectArtifactHtml`) **throws** on external `<script src>` or
 [ARTIFACT-SECURITY.md](https://github.com/yathxyz/workbench/blob/main/docs/ARTIFACT-SECURITY.md)
 notes that Chromium 153 ignores `webrtc` and STUN traffic left the sandbox.
 
-Links: the injected `bridge.js` catches trusted clicks on `http(s)` anchors and sends
-`{t:'link', href}`. The host (`requestArtifactLink` in `web/cards/artifact-link.ts`) shows a
-fixed **review** control; the owner opens a dialog showing the full address and must press
-**Open**, which calls `window.open(href, '_blank', 'noopener,noreferrer')`. The function takes
-an `ArtifactNode`, so today only board artifacts can use it.
+Links: the injected `bridge.js` posts trusted `http(s)` clicks as `{t:'link', href}`; the host's
+`requestArtifactLink` (`web/cards/artifact-link.ts`) shows a review control, then a dialog with
+the full address and **Open** (`window.open(href, '_blank', 'noopener,noreferrer')`). It takes an
+`ArtifactNode`, so today only board artifacts can use it.
 
 ## How Scheme in a Workbench frame opens a view today
 
@@ -92,8 +91,7 @@ There are no outgoing attachments.
 
 ## What blocks a direct reuse
 
-1. **The artifact sandbox runs scripts.** Hostile mail must run none, which also sidesteps the
-   STUN finding.
+1. **The artifact sandbox runs scripts.** Mail must run none, which also sidesteps STUN.
 2. **Admission would refuse ordinary mail** with a remote stylesheet. Mail needs its own path.
 3. **`wb-open-view` cannot carry the HTML.** Its target holds 16,384 code units and names a
    stored artifact; storing mail as artifacts would put private, hostile HTML in the board file.
@@ -131,35 +129,39 @@ terminal attached to edwind) it says the page needs Workbench and does nothing e
 ### The mail frame
 
 The mail pane reuses the outer embedding document (`frame-src 'none'`) but has its own inner
-frame: `sandbox="allow-scripts"` and no other token, `referrerPolicy = 'no-referrer'`, the
-document as `srcdoc`. The host parses the mail in an inert template document, as
-`readArtifactHtml` does, removes the elements named below, then inserts first in the head
-`<meta charset="utf-8">`, `<meta http-equiv="x-dns-prefetch-control" content="off">` and:
+frame: an empty `sandbox=""` (no scripts, popups, top navigation, same origin, forms or
+modals), `referrerPolicy = 'no-referrer'`, the document as `srcdoc`. The host parses the mail in
+an inert template document, as `readArtifactHtml` does, strips it as below, then inserts first in
+the head `<meta charset="utf-8">`, `<meta http-equiv="x-dns-prefetch-control" content="off">` and:
 
 ```
-default-src 'none'; script-src 'sha256-<digest of the link script>'; style-src 'unsafe-inline';
-img-src data:; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none';
-child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block'
+default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;
+media-src 'none'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none';
+form-action 'none'; base-uri 'none'; webrtc 'block'
 ```
 
-`allow-scripts` exists only for one fixed link script, allowed by its hash. Without
-`'unsafe-inline'` the mail's scripts, `on…` attributes and `javascript:` URLs are blocked; a copy
-of the link script is harmless. An empty sandbox would leave link clicks no way to the host.
+No script runs in the frame, not even one fixed by hash: any allowed script is attack surface
+beside hostile markup, and the design does not need one. Without script, though, a click on a
+live anchor would navigate the frame itself to the remote address: a network request, and an
+arbitrary page in the pane. So the host removes every link target from the copy (below) and
+handles links outside the frame. Cost: artifact keyboard handoff is bridge script
+(`web/bridge.ts` lines 279–289), so a focused mail frame keeps keys until the owner clicks out.
 
 ### Threat model
 
 | Threat | What stops it |
 | --- | --- |
-| Scripts, event handlers, `javascript:` | `script-src` allows only the link script's hash. |
+| Scripts, event handlers, `javascript:` | No `allow-scripts`; `script-src 'none'`; `href` removed anyway. |
 | Remote images, tracking pixels | `img-src data:`. No remote load exists in this version. |
 | CSS `url()`, `@import`, remote fonts | `style-src` lists no host; `img-src` and `font-src` allow only `data:`. |
 | `<link>` prefetch, preconnect, DNS prefetch | Removed from the inert DOM (below); the prefetch-control meta. |
-| Forms | No `allow-forms`; `form-action 'none'`. |
+| Forms | No `allow-forms`; `form-action 'none'`; `action` and `formaction` removed. |
 | Meta refresh, frame navigation | `<meta http-equiv>` removed; the outer `frame-src 'none'`; no top-navigation token. |
 | `<base>` | Removed; `base-uri 'none'`. |
 | `srcdoc` and nested frames, `object`, `embed` | `frame-src`, `child-src` and `default-src` are `'none'`; nested frames inherit the sandbox. |
 | Popups, `target=_blank`, downloads | No `allow-popups`, `allow-downloads` or `allow-modals`. |
-| Links and link-text spoofing | The link script sends the address and visible text; the host review shows both (below). |
+| Link clicks navigating the frame | `href` removed from every `a` and `area` (SVG `href` and `xlink:href` too); outer `frame-src 'none'`. |
+| Link-text spoofing | The host's link list shows the text beside the real address and marks mismatches (below). |
 | Fake host prompts drawn by CSS | Cannot be stopped inside the frame. The host labels the pane "HTML from this message" above it, with From and Subject shown as escaped text. |
 | `cid:` references | Not resolved; `img-src data:` refuses the scheme (deferred, below). |
 | Huge or deeply nested messages | 2 MiB cap on the daemon and in Workbench; the 4 MiB capture limit behind it. |
@@ -167,25 +169,25 @@ of the link script is harmless. An empty sandbox would leave link clicks no way 
 | Control and bidi characters in headers or links | Shown escaped by `visibleControls`, as for artifacts. |
 
 **Sanitising still needed**, as DOM removal on the inert parse, never string rewriting: every
-`<link>`, every `<meta http-equiv>` and every `<base>`. Nothing else is touched; the policy does
-the rest, so a missed tag fails closed.
+`<link>`, `<meta http-equiv>` and `<base>` element; the `href` (and `xlink:href`) of every `a`
+and `area`, HTML or SVG; every `action` and `formaction`. Nothing else is touched. The removed
+targets go into the host's own list. The policy and sandbox back this up if a tag is missed.
 
 ### Clicking a link
 
-A click shows, it does not open. The link script takes a trusted click on an `a` or `area`,
-prevents the default, and posts `{t:'link', href, text}`, where `text` is up to 200 characters
-of the anchor's visible text. `requestArtifactLink` is generalised from `ArtifactNode` to a
-source label so the mail pane can use it. The dialog shows the visible text, the full address
-and the host in ASCII (punycode) form. It warns when the text looks like an address whose host
-differs. Opening still needs the review control and then **Open** in the native dialog.
-`http:` and `https:` can be opened. For `mailto:` the dialog only shows and copies the address.
-Other schemes are shown as text and never opened.
+Clicks inside the frame do nothing: the anchors have no targets. The host draws a **Links**
+list beside the frame, in document order, from the targets it removed. Each row shows the
+anchor's visible text (up to 200 characters, or an image's `alt`), the full address and its host
+in ASCII (punycode) form. A row is marked when its text looks like an address on another host.
+Choosing a row is the first, "show" action. The second, deliberate action is **Open** in a
+native dialog, reusing `requestArtifactLink` generalised from `ArtifactNode` to a source label;
+it opens with `noopener,noreferrer`. Only `http:` and `https:` can be opened; a `mailto:` row
+only copies the address; other schemes are listed as text and never opened.
 
 ### Remote images
 
-There is no "load remote images for this message" in the first version. A remote image is a
-read receipt by design, and offering it needs a second policy, a fetch path and per-message
-consent.
+No "load remote images for this message" in the first version: a remote image is a read
+receipt by design, and offering it needs a second policy, a fetch path and per-message consent.
 
 ### `cid:` images
 
@@ -233,9 +235,8 @@ Content-Transfer-Encoding: quoted-printable
 Plain first and HTML last, as RFC 2046 orders by preference. "Unchanged" means the decoded plain
 payload equals the draft body after today's CRLF normalisation. The boundary must be absent from
 both encoded parts. Bcc stays only in the transport copy. The message is checked against the
-4 MiB `:input` limit before the prompt. The sent copy files the same text.
-
-**Attachments.** None are sent today or added here; later this part nests in `multipart/mixed`.
+4 MiB `:input` limit before the prompt. The sent copy files the same text. No attachments are
+sent today or added here.
 
 ## Testing, with the synthetic mailbox only
 
@@ -252,14 +253,14 @@ fixtures: a hostile message with a script sentinel, remote and CSS `url()` image
   (including the absent "Unchosen HTML alternative marker").
 - Workbench UI test (Playwright, beside `tests/ui/sections`): open each fixture through
   `wb-show-mail-html`. Assert the loopback receiver saw **zero** requests, including after
-  clicks and a pause past the refresh delay. Assert the script sentinel did not run, the form
-  cannot submit, and a link click opens nothing until the review is confirmed. Assert the dialog
-  shows the real address and the spoofing warning, and nothing reaches the board or device state.
+  a pause past the refresh delay. Click every anchor and area in the fixture: zero requests and
+  no navigation of the frame. Assert the script sentinel did not run and the form cannot submit.
+  Assert the Links list shows each real address with the mismatch mark, nothing opens before
+  **Open**, and nothing reaches the board or device state.
 - Renderer unit tests: escaping, raw HTML as text, unsafe link schemes, images as links, the
   signature rule, `<br>`, nesting.
-- Compose integration: send a Markdown draft into the sink and parse it with Python's `email`.
-  Check the shape, plain first and equal to the draft body, the HTML escaping, Bcc only in the
-  transport copy, and the filed copy.
+- Compose integration: parse the sink's message with Python's `email`: shape, plain part first
+  and equal to the draft, HTML escaping, Bcc only in the transport copy, the filed copy.
 
 ## Steps
 
@@ -268,9 +269,9 @@ Each step is one pull request with its tests and doc updates.
 2. Edwin core: frame Scheme can read a shared buffer's settled server version, with a sync test.
 3. Edwin: the daemon procedure that returns one HTML part by buffer, point and version, and the
    control lines when attached.
-4. Workbench: the mail pane (inner frame, sandbox, policy, inert parse and DOM removal), mounted
+4. Workbench: the mail pane (empty sandbox, policy, inert parse, target removal), mounted
    directly by its tests, with the loopback no-request tests.
-5. Workbench: `wb-show-mail-html` and link review generalised to the mail pane, with spoofing
+5. Workbench: `wb-show-mail-html` and the Links list with link review generalised, with spoofing
    warning and scheme rules.
 6. Edwin: the frame-local `H` command that joins steps 3 and 5, guarded by `bound?`.
 7. Edwin: `scm/markdown-html.scm` with its unit tests.
@@ -279,9 +280,9 @@ Each step is one pull request with its tests and doc updates.
 
 ## Left out on purpose
 
-Remote images; `cid:` images; running or sanitising mail scripts; HTML replies or quoting;
-HTML in standalone Edwin; previewing a Markdown draft's HTML; outgoing attachments; Markdown
-tables, footnotes and inline HTML; `format=flowed`; signing; keeping mail pages after a reload.
+Remote images; `cid:` images; any script in the mail frame; HTML replies or quoting; HTML in
+standalone Edwin; draft HTML preview; outgoing attachments; Markdown tables, footnotes and inline
+HTML; `format=flowed`; signing; keeping mail pages after a reload.
 
 ## Unverified
 
@@ -290,7 +291,6 @@ tables, footnotes and inline HTML; `format=flowed`; signing; keeping mail pages 
 - That `show --format=json --include-html --part=N` returns the part with its `content`.
 - That daemon Scheme can compare a version with `sb.ver` as `server/threads.mts` does; if not,
   the core step adds that check too.
-- That a script hash in a meta policy works in a sandboxed `srcdoc` frame in Chromium.
 - That meta refresh and nested `srcdoc` frames are fully contained by the inherited policy, the
   sandbox and the outer `frame-src 'none'`. The step 4 tests check each one.
 - That removing `<link>` and setting the prefetch-control meta stops every DNS prefetch. Chromium
