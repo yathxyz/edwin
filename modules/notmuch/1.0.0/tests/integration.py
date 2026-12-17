@@ -802,10 +802,12 @@ def refuse_markdown(term, setup, refusal, sink, restore):
     term.keys("C-g")
     term.expect("Cancelled the retry", "Refused *Markdown* draft.", absent=("type yes to send",), log=False)
     require(not sink.exists(), "Cancelling the retry reached the sink")
+    # The draft locked by the signalled transport still holds the plain name.
+    discard = "and discard its unsaved changes? (y or n)"
     term.keys("C-c", "C-k")
-    term.expect("Discard refused draft", DISCARD_DRAFT, log=False)
+    term.expect("Discard refused draft", discard, log=False)
     term.keys("y")
-    term.expect("Refused draft discarded", absent=(DISCARD_DRAFT,), log=False)
+    term.expect("Refused draft discarded", absent=(discard, "Refused *Markdown* draft."), log=False)
 
 
 def hostile_quote(root, env):
