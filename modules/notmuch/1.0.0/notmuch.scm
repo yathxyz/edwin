@@ -450,8 +450,12 @@
                   (scan (if decoded (+ end 1) j) hidden)))
                (else (emit c) (scan j hidden)))))))))))
 
-;; The most UTF-16 code units of HTML a frame is given to show as a page (docs/design/mail-html.md).
+;; The most bytes of HTML, as UTF-8, a frame is given to show as a page (docs/design/mail-html.md).
+;; A UTF-8 byte count is never below the UTF-16 count, so this also keeps within Workbench's cap.
 (define notmuch--html-page-limit 2097152)
+
+(define (notmuch--html-over-page-limit? html)
+  (> (string->utf8-length html) notmuch--html-page-limit))
 
 (defvar notmuch-show-html-text-limit 262144
   "Characters of HTML one redraw of an attached show view converts to text.
@@ -645,7 +649,7 @@ BUDGET, a one-element vector, holds the characters of HTML still to be converted
                   (action! 'html (notmuch--get part "id")
                            (lambda ()
                              (insert "[HTML part " (notmuch--show-attachment-number part)
-                                     (if (> (string-length (notmuch--get part "content" "")) notmuch--html-page-limit)
+                                     (if (notmuch--html-over-page-limit? (notmuch--get part "content" ""))
                                          ": over 2 MiB, too large to open as a page]\n"
                                          ": H opens it as a page]\n")))))
                 (notmuch--html-parts (notmuch--get mail "body" '())))))
@@ -782,7 +786,7 @@ BUDGET, a one-element vector, holds the characters of HTML still to be converted
         (cons mail part)))))
 
 (define (notmuch--html-page-check html n)
-  (when (> (string-length html) notmuch--html-page-limit)
+  (when (notmuch--html-over-page-limit? html)
     (user-error (format #f "HTML part ~a is over 2 MiB, too large to open as a page" n)))
   html)
 
@@ -804,6 +808,9 @@ one-line strings: subject, from, date and message-id."
         (user-error "The message changed; select it again"))
       ;; notmuch's JSON drops bytes invalid in a declared UTF-8. The raw part keeps them, and Edwin
       ;; decodes it with U+FFFD for each. Other charsets need notmuch's conversion, so take its JSON.
+      ;; Either read is bounded before the size check: on edwind, process-run-async's hub adapter
+      ;; kills the child once a stream passes 4 MiB (PIPE_LIMIT, server/hub-pipe-runner.mts) and the
+      ;; read fails, so at most 4 MiB is ever held. Raw bytes the JSON dropped can reach that bound.
       (list (notmuch--html-page-check
              (if (member charset '("utf-8" "utf8" "us-ascii" ""))
                  (notmuch--run "show" "--format=raw" "--decrypt=false" "--exclude=false"

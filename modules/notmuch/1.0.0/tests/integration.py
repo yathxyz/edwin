@@ -445,6 +445,9 @@ HTML_PAGES = (
 )
 
 
+MULTIBYTE_HTML = "<html><body><p>" + "\u00e9" * 1_048_577 + "</p></body></html>\n"
+
+
 def oversize_message(name, subject, plain, size):
     mail = EmailMessage(policy=policy.SMTP)
     mail["From"] = Address("Oversize Sender", "sender", "example.org")
@@ -475,6 +478,20 @@ def html_fixtures(root, env, port):
             ("edwin-html-large-only", "Large HTML-only fixture", None, 2_000_000),
             ("edwin-html-over-capture", "Over capture HTML fixture", "Over capture plain.", 4_500_000)):
         (root / "mail" / "new" / name).write_bytes(oversize_message(name, subject, plain, size))
+    # Just over the 2 MiB cap in UTF-8 bytes while about half of it in characters.
+    mail = EmailMessage(policy=policy.SMTP)
+    mail["From"] = Address("Oversize Sender", "sender", "example.org")
+    mail["Message-ID"] = "<edwin-html-multibyte-only@example.org>"
+    mail["Subject"] = "Multibyte HTML-only fixture"
+    mail.set_content(MULTIBYTE_HTML, subtype="html")
+    (root / "mail" / "new" / "edwin-html-multibyte-only").write_bytes(mail.as_bytes())
+    # Declared UTF-8, but past the 4 MiB capture limit in bytes notmuch's JSON drops: the view opens,
+    # and only the raw read meets the limit.
+    (root / "mail" / "new" / "edwin-html-invalid-bulk").write_bytes(
+        b"From: Oversize Sender <sender@example.org>\nMessage-ID: <edwin-html-invalid-bulk@example.org>\n"
+        b"Subject: Invalid bulk HTML fixture\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8\n"
+        b"Content-Transfer-Encoding: 8bit\n\n<html><body><p>Invalid bulk first line.</p>\n"
+        + (b"\xff" * 900 + b"\n") * 5000 + b"</body></html>\n")
     command(["notmuch", "new", "--no-hooks"], root, env)
 
 
@@ -559,6 +576,19 @@ def exercise_html_pages(term):
                 absent=("Oversize HTML first line.", "Timed out"))
     html_page(term, "oversize")
     term.expect("Oversize page is refused", "html-page-refused-oversize: HTML part 1 is over 2 MiB")
+    # The cap counts UTF-8 bytes, not characters.
+    require(len(MULTIBYTE_HTML) < 2_097_152 < len(MULTIBYTE_HTML.encode()), "Multibyte fixture misses the cap")
+    show_message(term, "edwin-html-multibyte-only")
+    term.expect("Multibyte view names the part", "*Notmuch Show: id:edwin-html-multibyte-only@example.org*",
+                "[HTML part 1: over 2 MiB, too large to open as a page]", absent=("Timed out",))
+    html_page(term, "multibyte")
+    term.expect("Multibyte page is refused", "html-page-refused-multibyte: HTML part 1 is over 2 MiB")
+    # The raw read stops at the process primitive's 4 MiB capture limit; the child is stopped.
+    show_message(term, "edwin-html-invalid-bulk")
+    term.expect("Invalid bulk view opens", "*Notmuch Show: id:edwin-html-invalid-bulk@example.org*",
+                "Invalid bulk first line.", "[HTML part 1: H opens it as a page]")
+    html_page(term, "capture")
+    term.expect("Raw read past the capture limit is refused", "html-page-refused-capture: process-error: process-run-async: Hub pipe adapter exited without a complete result")
 
 
 def exercise_html(term, env):

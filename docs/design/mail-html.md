@@ -132,7 +132,10 @@ terminal attached to edwind) it says the page needs Workbench and does nothing e
    UTF-8 (or US-ASCII, or none) is then read raw (`--format=raw --part=N`), so Edwin's decoding
    turns bad bytes into U+FFFD; any other charset is read from the same JSON with `--include-html`,
    which converts it. It returns `(HTML INFO)`, INFO an alist of one-line subject, from, date and
-   message id, or refuses a part over 2 MiB.
+   message id, or refuses a part over 2 MiB in UTF-8 bytes (never fewer than its UTF-16 code units).
+   Each read is bounded before that check: the hub adapter kills a child whose output passes 4 MiB.
+   Cost: the type and charset come from one notmuch call and the HTML from another, so a mailbox
+   change between them could return a different part than the one checked.
 3. The frame calls a new Workbench procedure `(wb-show-mail-html HTML INFO)`: one well-formed
    string of at most 2,097,152 code units and an alist of short strings. It opens a transient
    Editor layout tab, "Mail: subject". The HTML lives in memory only, never in the board, the
@@ -176,7 +179,7 @@ handles links outside the frame. Cost: artifact keyboard handoff is bridge scrip
 | Link-text spoofing | The host's link list shows the text beside the real address and marks mismatches (below). |
 | Fake host prompts drawn by CSS | Cannot be stopped inside the frame. The host labels the pane "HTML from this message" above it, with From and Subject shown as escaped text. |
 | `cid:` references | Not resolved; `img-src data:` refuses the scheme (deferred, below). |
-| Huge or deeply nested messages | 2 MiB cap on the daemon and in Workbench; the 4 MiB capture limit behind it. |
+| Huge or deeply nested messages | 2 MiB cap on the daemon (UTF-8 bytes) and in Workbench (code units); the 4 MiB capture limit, which stops the child, behind it. |
 | Character sets | notmuch's JSON converts known charsets, drops bytes invalid in a declared UTF-8 and passes an unknown charset's bytes through; Edwin replaces malformed UTF-8 with U+FFFD. A part declared UTF-8 is read raw, so its bad bytes become U+FFFD rather than vanish. `srcdoc` is a string, so the mail's own charset declaration has no effect. Workbench refuses an ill-formed string (`isWellFormed`). |
 | Control and bidi characters in headers or links | Shown escaped by `visibleControls`, as for artifacts. |
 

@@ -98,7 +98,7 @@ to plain text without fetching remote content. Attached, one redraw converts at 
 `notmuch-show-html-text-limit` characters of HTML, so edwind ends a frame's command
 within its 2 s; a larger part is named, not converted. Attached views add one
 `[HTML part N: …]` line per HTML part; `notmuch-show-html-part` on edwind returns the
-part at such a line, as untrusted text of at most 2 MiB, for a Workbench page. Attachments are saved as bytes to
+part at such a line, as untrusted text of at most 2 MiB of UTF-8, for a Workbench page. Attachments are saved as bytes to
 an explicitly chosen new file (up to 4 MiB, under a writable root on edwind).
 On Unix the destination filesystem must support hard links. Attached saves require Linux
 with `/proc/self/fd`: staging, publication and cleanup use the same open directory, so an
