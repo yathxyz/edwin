@@ -2901,6 +2901,8 @@ function reason(x: EdProcResult): string {
   /* a sentence git goes on with on indented lines (not a list after a colon) */
   let l = ls[i];
   for (let j = i + 1; j < ls.length && /^[ \t]+\S/.test(ls[j]) && !/:$/.test(ls[i]); j++) l += ' ' + ls[j].trim();
+  /* a URL in it shown as a question shows one: no user info, query or fragment (a credential may be there) */
+  l = l.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s'"/@]*@/g, '$1').replace(/(:\/\/[^\s'"?#]*)[?#][^\s'"]*/g, '$1');
   return shown(l.replace(/^(error|fatal): /, '')).slice(0, 500);
 }
 /* What git refused to overwrite, as it says it: the files of the local changes or the untracked files in the way.
@@ -4140,7 +4142,7 @@ async function remoteChild(child: VcWriteChild, name: string, args: string[]): P
   let timer: ReturnType<typeof setTimeout> | undefined;
   const quiet = Vc.remoteQuiet, arm = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { Ed.message(`${name}: nothing from the remote for ${quiet / 1000} s: M-x list-jobs, then c, cancels it`); Ed.scheduleRender(); }, quiet);
+    timer = setTimeout(() => { Ed.message(`${name}: waiting on the remote, nothing from it for ${quiet / 1000} s: M-x list-jobs, then c, cancels it`); Ed.scheduleRender(); }, quiet);
   };
   arm();
   try { return await child(args, { ...REMOTE, onOut: arm, onErr: arm }); } finally { clearTimeout(timer); }
@@ -4292,9 +4294,12 @@ const pullKind = (setup: boolean): VcWriteOp => ({ backend: 'git', operands: set
   const remote = await remoteRead(r, remoteOk(up.remote), false), from = upstreamName(up), tracked = shown(shortRef(up.tracking));
   if (trackingOf(remote, up.ref) !== up.tracking) signal('user-error', `${tracked} is not where ${shown(up.remote)}'s fetch refspecs put ${shown(up.ref.slice(11))}: nothing pulled`);
   const local = async () => JSON.stringify([await startKey(r), await currentBranch(r), (await pullHow(r, branch, auto)).key, setup && await autoRebase(r), await upstreamSettings(r, branch)]);
-  const full = async (rm?: GitRemote) => JSON.stringify([await local(), await upstreamOf(r, branch), await resolve(r, up.tracking, false), (rm ?? await remoteRead(r, up.remote, false)).sig]);
-  const sig = await full(remote), head = (await resolve(r, 'HEAD'))!;
-  let sigLocal = await local();
+  const full = async () => JSON.stringify([await local(), await upstreamOf(r, branch), await resolve(r, up.tracking, false), (await remoteRead(r, up.remote, false)).sig]);
+  /* the witness starts from what the question was made of: the branch, the pull settings, the upstream and the
+     remote as read above */
+  let sigLocal = JSON.stringify([await startKey(r), branch, how.key, auto, await upstreamSettings(r, branch)]);
+  const sig = JSON.stringify([sigLocal, setup ? await upstreamOf(r, branch) : up, await resolve(r, up.tracking, false), remote.sig]);
+  const head = (await resolve(r, 'HEAD'))!;
   const fork = kind === 'rebase' ? await forkPoint(r, up.tracking) : null;
   const changed = 'HEAD, the work tree, the upstream or the pull settings changed since the plan; nothing pulled';
   let stage: 'fetch' | 'local' | 'inner' = 'fetch', inner: VcWritePrepared | null = null;

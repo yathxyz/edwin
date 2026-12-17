@@ -645,11 +645,11 @@ function readPlace(r: VcRepo, pinned: boolean) {
 async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string | null>, trusted: boolean,
     set: [string, string][] = []): Promise<Record<string, string | null>> {
   const settings = await gitConfig(r,
-    '^(credential\\.(.+\\.)?helper|core\\.(sshcommand|askpass|gitproxy|alternaterefscommand)|remote\\..+\\.(uploadpack|receivepack|vcs)|remote\\.-.*|remotes\\..+)$',
+    '^(credential\\.(.+\\.)?helper|core\\.(sshcommand|askpass|gitproxy|alternaterefscommand)|remote\\..+\\.(uploadpack|receivepack|vcs)|remote\\.-.*|remotes\\..+|http\\.followredirects)$',
     'transport programs', pin, env);
   const helpers: [string, string][] = [];
   let repoSsh = false, repoAskpass = false, userSsh = '';
-  let repoHelper = false;
+  let repoHelper = false, repoFollow = false, userFollow: string | undefined;
   const own = (what: string): never => signal('user-error', `${r.root}'s own configuration names ${what}: not run here (see ${LOG})`) as never;
   for (const { key, value, local: ofRepo } of settings) {
     if (/^credential\./.test(key)) {
@@ -659,6 +659,10 @@ async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string
     }
     if (key === 'core.sshcommand') {
       if (ofRepo) repoSsh = true; else userSsh = value;   // the last one is Git's
+      continue;
+    }
+    if (key === 'http.followredirects') {
+      if (ofRepo) repoFollow = true; else userFollow = value;
       continue;
     }
     if (key === 'core.askpass') {
@@ -679,8 +683,10 @@ async function transportEnv(r: VcRepo, pin: string[], env: Record<string, string
     own(`a program as ${m[1]}'s ${m[2]}`);
   }
   if (!trusted) ownTransport(r, await gitConfig(r, TRANSPORT_SETTINGS, 'transport settings', pin, env));
-  /* a redirect, to another host too, is not followed: the question named the URL git reaches */
-  set.push(['http.followRedirects', 'false']);
+  /* a redirect, to another host too, is not followed (the question named the URL git reaches), unless the user's
+     own configuration, or a trusted project's, says how to follow them (a project not trusted may not: see
+     ownTransport) */
+  if (userFollow === undefined && !(trusted && repoFollow)) set.push(['http.followRedirects', 'false']);
   if (repoHelper) set.push(['credential.helper', ''], ...helpers);
   const customSsh = trusted && userSsh;
   if (repoSsh) set.push(['core.sshCommand', customSsh || 'ssh -oBatchMode=yes']);

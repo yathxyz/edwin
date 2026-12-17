@@ -24,9 +24,11 @@
   commit-msg, post-merge); where they or the repository's drivers need project trust, it is asked before anything is
   fetched, and a merge refused after the fetch says "Fetched origin/main; not merged: …". On a branch with no
   upstream, `F u` writes the upstream (one `git branch --set-upstream-to`, so `branch.autoSetupRebase` is honoured,
-  and the question then says rebase) once the fetch is done and the merge or rebase can go on, before it starts:
-  after `y`, or with no question on a device key; never when the pull is declined or refused (branches that
-  diverged with nothing configured). `p u` pushes the commit the branch is at with an explicit refspec
+  and the question then says rebase) after `y` (or a device key with no question), after the fetch, once the
+  check that the branches may be reconciled has passed (diverged with nothing configured, or `pull.ff=only`, is
+  refused first, upstream unwritten), and before the merge or rebase is planned: if that plan is then refused (the
+  tree is not clean for a rebase, another operation began), the upstream stays written. Declined, or refused before
+  the fetch, it is not written. `p u` pushes the commit the branch is at with an explicit refspec
   (`<commit>^{commit}:refs/heads/x`, which no branch named as the commit can shadow), no tags and no other branch,
   and sets the upstream after the push, unless another write set one meanwhile. `p f` now names up to three of the
   remote commits it discards ("… discarding 5 commits of origin/main not in main: 1a2b3c4 fix, … and 2 more?") and
@@ -39,11 +41,11 @@
   trusted, a push to a repository on this machine (git would run its hooks) and any HTTP, proxy, credential, ssh,
   protocol or bundle-URI setting of the repository's own configuration (`http.proxy`, `http.cookieFile`,
   `http.sslVerify`, `http.extraHeader`, …), named in the refusal; your own global and system settings still apply.
-  An HTTP redirect is no longer followed. A remote's rejection, an unreachable remote and a push cancelled while it
+  An HTTP redirect is no longer followed, unless your own configuration sets `http.followRedirects`. A remote's rejection, an unreachable remote and a push cancelled while it
   runs are now errors (the last one "the write may have happened"); a push whose connection went before git said
   how it ended is "not known" rather than "Not pushed"; a fetch names the refs it did not update and why ("not
   updated: refs/tags/v1 (would clobber existing tag)"), and git's reason is shown whole. A remote that says nothing
-  for 20 seconds is said in the echo area ("… nothing from the remote for 20 s: M-x list-jobs, then c, cancels
+  for 20 seconds is said in the echo area ("… waiting on the remote, nothing from it for 20 s: M-x list-jobs, then c, cancels
   it"). While another write runs in the repository, or a remote command in another work tree of it, the message is
   "… still runs in this repository; nothing done".
 - Git's commit commands (`c c`, `c a`, `c w`, `c f`) are now Scheme in `scm/worktree-git.scm`, with the same keys,

@@ -1360,7 +1360,9 @@ Row 12 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-
   its child spawns (trust revoked, stale) is "Fetched X; not merged: …", not "the write may have happened". Diverged
   with nothing configured, or with `pull.ff=only`, is refused after the fetch, as git refuses it, and before any
   upstream is written. The merge message is git pull's ("Merge branch 'main' of URL"). A setup pull writes the
-  upstream after the fetch, once reconciling may go on, and before the merge or rebase, never before consent.
+  upstream after the fetch, once the diverged and `pull.ff=only` checks pass, and before the merge or rebase plan
+  is built, never before consent; a refusal of that plan afterwards (clean tree, an operation begun) leaves it
+  written.
   This overrides the open question's recommendation to keep `git pull` as one child, as the task asked.
 - The upstream a setup gives (pull and push) is one `git branch --set-upstream-to=TRACKING -- B` when the
   remote-tracking ref is there (git writes `.remote` and `.merge` together, `.rebase` under its own
@@ -1388,7 +1390,7 @@ Row 12 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-
   Cancel during a push kills git: `unknown` ("Killed by KILL; the write may have happened"). A credentials failure is
   `unreached` with "git asks no credentials here: … (git fetch in a terminal asks them)".
 - Waiting. A remote child that prints nothing for `Vc.remoteQuiet` (20 s) has the echo area say "Fetching origin:
-  nothing from the remote for 20 s: M-x list-jobs, then c, cancels it", again after each such stretch; the
+  waiting on the remote, nothing from it for 20 s: M-x list-jobs, then c, cancels it", again after each such stretch; the
   30-minute bound stays.
 - The busy slot. Besides `Vc.busy` (per root), each remote kind names its common git directory (`prepared.shared`,
   `Vc.commonDir`): while one runs, a fetch, pull or push (and so a setup's upstream write) in any work tree sharing
@@ -1409,8 +1411,9 @@ Deviations from the native commands:
   - Remote rejections and unreachable remotes are process-errors, not messages.
   - An untrusted project's push to a local path or `file://` URL is refused: git runs that repository's own hooks
     for a local transport, and `core.hooksPath` does not reach them (local_repo_env clears it).
-  - An HTTP redirect is not followed (`http.followRedirects=false` for every transport child, the user's own
-    setting overridden): git's default follows the first request's redirect to any host.
+  - An HTTP redirect is not followed (`http.followRedirects=false` for every transport child, unless the user's
+    own configuration or a trusted project's sets it): git's default follows the first request's redirect to any
+    host.
   - The busy text is the interface's ("X still runs in this repository; nothing done").
   - `M-x git-fetch` from a buffer that is not a Git view is refused, as in row 11.
   - `branch.<n>.pushRemote` and `remote.pushDefault` are ignored: `p u` pushes to the upstream's remote, and the
@@ -1439,7 +1442,7 @@ Threat list, checked:
     untouched).
   - Redirection: the question shows the effective URL; `insteadOf` and a `pushurl` that differs are both shown and
     witnessed (a change before dispatch is `stale`, tested); an HTTP redirect is not followed (tested against a
-    loopback server redirecting to another).
+    loopback server redirecting to another; the user's own `followRedirects=true` is honoured).
   - Display: user info, query and fragment are not shown; a configured URL or rewrite holding a line feed is refused
     (git lists URLs a line).
   - Submodules: `--no-recurse-submodules`, `submodule.recurse=false`.
