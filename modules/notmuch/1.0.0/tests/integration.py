@@ -712,14 +712,21 @@ SENT = "Mail sent and filed in Sent"
 
 
 def draft_expression(draft):
-    # {LONG} is a 1200-character line, built in Scheme rather than typed.
-    pieces = draft.split("{LONG}")
-    return "(string-append " + ' (make-string 1200 #\\x) '.join(map(scheme_literal, pieces)) + ")"
+    # {LONG} is a 1200-character line and {LINE} a 990-character one, built in Scheme rather than typed.
+    parts = []
+    for i, piece in enumerate(draft.split("{LONG}")):
+        if i:
+            parts.append("(make-string 1200 #\\x)")
+        for j, chunk in enumerate(piece.split("{LINE}")):
+            if j:
+                parts.append("(make-string 990 #\\y)")
+            parts.append(scheme_literal(chunk))
+    return "(string-append " + " ".join(parts) + ")"
 
 
 def plain_payload(draft):
     # What a plain send delivers as the body: the draft's body with a final newline.
-    body = draft.replace("{LONG}", "x" * 1200).split("\n\n", 1)[1]
+    body = draft.replace("{LONG}", "x" * 1200).replace("{LINE}", "y" * 990).split("\n\n", 1)[1]
     return body if body == "" or body.endswith("\n") else body + "\n"
 
 
@@ -857,12 +864,15 @@ def exercise_markdown(term, env):
     data = send_open_draft(term, root / "plain-toggled.eml", False)
     require(without_varying(data) == case["delivered"], f"A draft toggled off changed:\n{without_varying(data)}")
     # A plain draft past the Markdown size bound sends as before: one text/plain part, the body intact.
+    # 7bit lines, because quoted-printable encoding of this much text takes edwind past a frame command's 2 s
+    # deadline, with or without Markdown drafts.
     big = ("From: Fixture User <fixture-user@example.org>\nTo: big@example.org\nSubject: Big plain\n\n"
-           + "{LONG}\n" * 230)
+           + "{LINE}\n" * 270)
     require(len(plain_payload(big)) > 262144, "The big plain draft is under the Markdown bound")
     open_draft(term, big, "Big plain draft")
     sent = BytesParser(policy=policy.default).parsebytes(send_open_draft(term, root / "plain-big.eml", False))
     require(sent.get_content_type() == "text/plain" and not sent.is_multipart(), "Big plain draft is not text/plain")
+    require(sent["Content-Transfer-Encoding"] == "7bit", "Big plain draft was re-encoded")
     require(sent.get_content() == plain_payload(big), "Big plain draft body changed")
 
     # 2. notmuch-compose-markdown makes new drafts Markdown: non-ASCII, every header kind, Bcc and filing.
