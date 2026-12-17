@@ -4449,12 +4449,12 @@ const pushKind = (how: 'push' | 'setup' | 'force'): VcWriteOp => ({ backend: 'gi
       const lines = x.out.split('\n').map(l => l.split('\t')).filter(([f, s]) => /^[ +*!=-]$/.test(f) && s === spec);
       const ok = lines.filter(([f]) => f !== '!'), no = lines.filter(([f]) => f === '!'), summary = shown(no[0]?.[2] ?? '');
       const unknown = (why: string): VcWriteOutcome => ({ kind: 'unknown', text: `Not known whether ${shown(branch)} was pushed to ${to}: ${why}; f u fetches it, to see (see *vc-process*)` });
-      if (ok.length && (no.length || x.code !== 0)) return { kind: 'unknown', text: `Pushed ${shown(branch)} to ${to} at some of its URLs, not all: ${summary || reason(x)} (see *vc-process*)` };
       /* the remote took the pack, then said nothing of the ref: it may have updated it. With several push URLs, one
          that git says nothing of, or not clearly, makes the whole push unknown, whatever the others said */
       const unclear = no.find(([, , s]) => /remote failed to report status|remote end hung up/.test(s ?? ''));
       if (remote.push.length > 1 && (unclear || lines.length < remote.push.length && x.code !== 0))
         return unknown(`at one of its URLs git said ${unclear ? shown(unclear[2]) : `nothing of the ref (${reason(x)})`}, and it may have been pushed there`);
+      if (ok.length && (no.length || x.code !== 0)) return { kind: 'unknown', text: `Pushed ${shown(branch)} to ${to} at some of its URLs, not all: ${summary || reason(x)} (see *vc-process*)` };
       if (no.length) {
         if (/\(stale info\)/.test(summary)) return { kind: 'rejected', text: `Not force-pushed: ${to} is no longer where it was when asked (someone pushed): f u fetches it, to see what a force push would discard` };
         if (/\((non-fast-forward|fetch first)\)/.test(summary)) return { kind: 'rejected', text: `Not pushed: ${to} has commits ${shown(branch)} does not: pull them (F u) first, or force push (p f)` };

@@ -1380,6 +1380,10 @@ test('follow-up 2: a dangling symbolic remote-tracking ref is refused as a push\
   expect(/symbolic/.test(lastMessage()) && !ran(n, 'push'), 'p u refused: its remote-tracking ref is a dangling symbolic ref');
   expect(rev(dir, 'refs/heads/gone') === '', 'refs/heads/gone not created through origin/x by the push');
   git(dir, 'update-ref', '-d', 'refs/heads/gone');   // made by the push before its fix: the fetch case on its own
+  /* reached by the glob refspec alone it is not found (for-each-ref omits it), and git skips it: nothing written */
+  m = marked();
+  await keys('f u'); await done(m);
+  expect(rev(dir, 'refs/heads/gone') === '' && git(dir, 'symbolic-ref', 'refs/remotes/origin/x').trim() === 'refs/heads/gone', 'a glob refspec does not write through the dangling origin/x');
   git(dir, 'config', '--add', 'remote.origin.fetch', '+refs/heads/x:refs/remotes/origin/x');
   for (const k of ['f u', 'F u']) {
     m = marked(); n = proc.calls.length;
@@ -1467,6 +1471,7 @@ test('follow-up 4: a push reads the branch once: moved between two reads of the 
 test('follow-up 5: two push URLs, the first rejecting the push and the second taking it without a status line, is unknown, saying it may have been pushed', async () => {
   const { dir, endpoint } = fixture('fu-5');
   const second = mkdir('fu-5-second.git');
+  let m: number;
   git(second, 'init', '-q', '--bare', '-b', 'main');
   git(dir, 'push', '-q', second, 'main');
   theirs(endpoint, 'fu-5-other');
@@ -1476,9 +1481,22 @@ test('follow-up 5: two push URLs, the first rejecting the push and the second ta
   git(dir, 'config', '--add', 'remote.origin.pushurl', endpoint);
   git(dir, 'config', '--add', 'remote.origin.pushurl', second);
   await status(dir);
-  const m = marked();
+  m = marked();
   await keys('p u'); await done(m);
   expect(rev(second, 'main') === rev(dir, 'main'), 'the control: the second URL took the push');
   expect(!/Not (force-)?pushed/.test(lastMessage()) && /may have been pushed/.test(lastMessage()), 'unknown, not "Not pushed"');
+  /* the other way round: the first takes it, the second says nothing; not "some of its URLs, not all" */
+  const first = mkdir('fu-5-first.git');
+  git(first, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'push', '-q', first, 'main');
+  commit(dir, 'c.txt', 'c\n', 'more');
+  git(dir, 'config', '--unset-all', 'remote.origin.pushurl');
+  git(dir, 'config', '--add', 'remote.origin.pushurl', first);
+  git(dir, 'config', '--add', 'remote.origin.pushurl', second);
+  await keys('g r');
+  m = marked();
+  await keys('p u'); await done(m);
+  expect(rev(first, 'main') === rev(dir, 'main') && rev(second, 'main') === rev(dir, 'main'), 'the control: both took the push');
+  expect(!/not all/.test(lastMessage()) && /may have been pushed/.test(lastMessage()), 'unknown, saying it may have been pushed at the second');
   noProblems();
 });
