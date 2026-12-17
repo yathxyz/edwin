@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `(markdown->html text)` (`scm/markdown-html.scm`) turns Markdown into an HTML body for mail, for the Markdown drafts
+  still to come: every character escaped, raw HTML shown as text, links only to http, https and mailto, images as
+  links, a single newline as `<br>` and a `-- ` signature as `<pre>`.
 - notmuch, attached: a large HTML-only message no longer times out and leaves the show view half drawn. One redraw
   converts at most `notmuch-show-html-text-limit` (262,144) characters of HTML to text; a larger part shows
   `[HTML part N: too large to show as text]`. Standalone Edwin still converts it whole. Attached views add one line
