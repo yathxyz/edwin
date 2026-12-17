@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Git's fetch, pull and push commands (`f u`, `f a`, `F u`, `p u`, `p f`) are now Scheme in `scm/worktree-git.scm`,
+  with the same keys. A device key still runs fetch, pull and a plain push with no question; started from a macro,
+  queued or unread keys, Scheme or a page they now ask, naming the remote, its URL (without a password) and the
+  refs ("Pull origin/main (https://example.org/x.git) into main (merge)?"), and a fresh `y` is needed. If the
+  branch, its upstream or the remote's URL moved between the key and git running, nothing is done ("… changed since
+  the plan; nothing pushed"). `F u` is now a fetch of the upstream branch followed by the merge or rebase of `m m`
+  and `r u`: the question says which, from your configuration; conflicts and stops are said as `m m` and `r u` say
+  them; a pull while a merge or rebase is in progress is refused with that operation's keys; a branch whose upstream
+  is a local branch is refused (`m m` merges it); on a branch with no upstream, the upstream is written only after
+  `y`, once fetched, and `branch.autoSetupRebase` is honoured (the question then says rebase). `p u` pushes the
+  commit the branch is at with an explicit refspec (`<commit>:refs/heads/x`), no tags and no other branch, and sets
+  the upstream after the push. `p f` now names up to three of the remote commits it discards ("… discarding 5
+  commits of origin/main not in main: 1a2b3c4 fix, … and 2 more?") and leases the exact commit it named. `f a` now
+  fetches the remotes by name (`git fetch --multiple`), leaving out those `remote.<name>.skipFetchAll` marks, and
+  never prunes tags. Refused before asking: a remote that is also a remote group (`remotes.<name>`), a fetch
+  refspec that writes outside `refs/remotes/<name>/`, and, in a project not trusted, a push to a repository on this
+  machine (git would run its hooks). A remote's rejection, an unreachable remote and a push cancelled while it runs
+  are now errors (the last one "the write may have happened"). While another write runs in the repository the
+  message is "… still runs in this repository; nothing done".
 - Git's commit commands (`c c`, `c a`, `c w`, `c f`) are now Scheme in `scm/worktree-git.scm`, with the same keys,
   message buffer and template. They now work only in a Git status or log view: `M-x git-commit` from a file buffer
   says "Not a Git or JJ view", and from a jj view "jj has its own commands…". Amending or rewording a commit a

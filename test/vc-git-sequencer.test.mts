@@ -700,8 +700,8 @@ for (const [command, sub, chord, said] of [
         await ed.keys('y');
       }
       await until(() => gate.entered, `background ${command} dispatch`);
-      /* while it runs, a remote command in the repository is refused */
-      assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), / still runs in .*: see \*vc-process\*$/);
+      /* while it runs, r i in the repository is refused (one write at a time) */
+      assert.match(String(await errorOf(Promise.resolve().then(() => L('git-rebase-interactive')))), / still runs in .*: see \*vc-process\*$/);
       Ed.setWindowBuffer(Ed.getBufferCreate('*background sequencer destination*'));
     } finally { gate.resume(); }
     try {

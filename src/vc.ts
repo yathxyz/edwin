@@ -575,7 +575,7 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
 // Only declarative settings used to interpret tracked data and display upstream/remote names
 // cross into the private config. Never forward includes, command names, helper-specific
 // subsections or extension switches that could cause another config file to be opened.
-const DATA_KEYS = '^(core\\.(filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)|log\\.diffmerges|branch\\..+\\.(remote|merge|pushremote|rebase)|pull\\.(rebase|ff)|remote\\..+\\.(url|pushurl|fetch)|url\\..+\\.(insteadof|pushinsteadof))$';
+const DATA_KEYS = '^(core\\.(filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)|log\\.diffmerges|branch\\..+\\.(remote|merge|pushremote|rebase)|branch\\.autosetuprebase|pull\\.(rebase|ff)|remote\\..+\\.(url|pushurl|fetch|skipfetchall)|remotes\\..+|url\\..+\\.(insteadof|pushinsteadof))$';
 const DATA_KEY = new RegExp(DATA_KEYS);
 // Keep real local scope: e.g. remote get-url does not recognize command-scope URLs as
 // configured remotes. Only DATA_KEY-matched keys enter this encoder. Section and variable

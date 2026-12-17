@@ -3739,7 +3739,7 @@ function refView(b: SchemeValue) {
 L.D<SchemeProcedure>('%git-ref-check', 'VIEW', 'Refuse what %git-ref-read would refuse before it asks anything, without waiting: VIEW not the selected Git view, the image replaying, another write running in its repository.',
   args => { if (args.length !== 1) return signal('wrong-number-of-arguments', '%git-ref-check', args.length); refView(args[0]); return true; });
 Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
-  'In VIEW, the selected Git status or log view, read in the minibuffer what the write WHICH (checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed, reset-hard, fixup, merge, cherry-pick, revert or rebase) acts on, with the host\'s prompts, defaults (the row at point) and completion: a list of its targets and its options, for vc-write-prepare, which checks them again; for merge, cherry-pick, revert and rebase a list of the kind that runs (the start, or git-sequence-step going on with the same operation in progress), its targets and its options, the commits of a Visual selection taken for a cherry-pick or a revert unasked. Refused while another write (a fetch, a push) runs in the repository, before any prompt.',
+  'In VIEW, the selected Git status or log view, read in the minibuffer what the write WHICH (checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed, reset-hard, fixup, merge, cherry-pick, revert, rebase, fetch, fetch-all, pull, push or push-force) acts on, with the host\'s prompts, defaults (the row at point) and completion: a list of its targets and its options, for vc-write-prepare, which checks them again; for merge, cherry-pick, revert, rebase and the remote commands a list of the kind that runs (the start, or git-sequence-step going on with the same operation in progress), its targets and its options, the commits of a Visual selection taken for a cherry-pick or a revert unasked. Refused while another write (a fetch, a push) runs in the repository, before any prompt.',
   async args => {
     if (args.length !== 2) return signal('wrong-number-of-arguments', '%git-ref-read', args.length);
     const which = args[1] instanceof L.Sym ? args[1].name : '', { view: v, issue: issued } = refView(args[0]), r = v.repo;
@@ -3863,7 +3863,29 @@ Ed.blockingEditorPrimitive('%git-ref-read', 'VIEW WHICH',
         const t = named ? ref(named, await resolve(r, named, false) ?? undefined) : typed(rev, await commitOf(r, rev));
         return L.list(intern('git-' + kind), L.list(t), L.NIL);
       }
-      default: return signal('user-error', 'WHICH is checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed, reset-hard, fixup, merge, cherry-pick, revert or rebase') as never;
+      /* the remote commands: the kind that runs, its targets (a remote, a remote-tracking branch, read for that
+         command alone) and its options */
+      case 'fetch': {
+        const branch = await currentBranch(r), up = branch === null ? null : await upstreamOf(r, branch);
+        const name = up && up.remote !== '.' ? up.remote : await askRemote(r, 'Fetch from remote');
+        return L.list(intern('git-fetch'), L.list(issue('remote', { value: name, label: name })), L.NIL);
+      }
+      case 'fetch-all': return L.list(intern('git-fetch-all'), L.NIL, L.NIL);
+      case 'push-force': return L.list(intern('git-push-force'), L.NIL, L.NIL);
+      case 'pull': case 'push': {
+        const branch = await branchFor(r, which === 'pull' ? 'pull into it' : 'push it'), up = await upstreamOf(r, branch);
+        if (up) return L.list(intern('git-' + which), L.NIL, L.NIL);
+        if (which === 'push') {
+          const name = await askRemote(r, `Set upstream of ${shown(branch)} and push to remote`);
+          return L.list(intern('git-push-setup'), L.list(issue('remote', { value: name, label: name })), L.NIL);
+        }
+        const refs = await readRefs(r), mine = refs.remotes.find(n => n.endsWith('/' + branch));
+        if (!refs.remotes.length) signal('user-error', `${shown(branch)} has no upstream, and there is no remote branch to pull from: f u fetches them`);
+        const name = await ask(`Set upstream of ${shown(branch)} and pull from`, refs.remotes, mine, true);
+        if (!refs.remotes.includes(name)) signal('user-error', `Not a remote branch: ${shown(name)}`);
+        return L.list(intern('git-pull-setup'), L.list(ref('refs/remotes/' + name, await resolve(r, 'refs/remotes/' + name, false) ?? undefined)), L.NIL);
+      }
+      default: return signal('user-error', 'WHICH is checkout, branch-create, branch-new, branch-rename, branch-delete, tag-create, tag-delete, stash, stash-index, stash-apply, stash-pop, stash-drop, reset-soft, reset-mixed, reset-hard, fixup, merge, cherry-pick, revert, rebase, fetch, fetch-all, pull, push or push-force') as never;
     }
     }
   });
@@ -3876,18 +3898,37 @@ Ed.blockingEditorPrimitive('%git-refresh-views', 'VIEW',
     return true;
   });
 
-/* ---------- fetch, pull and push ---------- */
-/* Each reaches a remote: so long at most (a large fetch over a slow link, a push's hooks), its progress in
-   *vc-process* as it comes. It runs once the command has ended, so the frame takes keys meanwhile; one at a time
-   in a repository. */
+/* ---------- fetch, pull and push: kinds of the write interface ----------
+   f u, f a, F u, p u and p f are Scheme (scm/worktree-git.scm). %git-ref-read reads what each acts on: f u's remote
+   (the upstream's, else one asked for), F u's remote-tracking branch and p u's remote when the branch has no
+   upstream yet (git-pull-setup, git-push-setup), and says which kind runs. Scheme passes only those targets: the
+   remote, the refs, the refspecs and the URL are the host's, read from git's configuration, pinned in the plan and
+   read again right before git runs. Fetch, pull and a plain push are outward: unasked on the device key that started
+   the command, else after a fresh y naming the remote, its URL as git will use it (insteadOf applied) and the refs;
+   a force push always asks, naming the commits of the remote branch it discards. Each runs in the background, its
+   progress in *vc-process*, and is killed on cancel (its outcome unknown). Every push gives git one refspec,
+   `<pinned commit>:refs/heads/<branch>` (no push.default, remote.<n>.push, followTags, mirror or signing); a force
+   push leases the commit the question showed. A fetch is refused when a refspec of the remote writes outside its
+   own remote-tracking refs; F u fetches the upstream's branch alone, then merges or rebases the commit fetched as m m
+   and r e do. The upstream a setup gives the branch is written once the fetch or the push is done. */
 const REMOTE = { timeout: 1800000, maxBytes: MAX_BYTES, lossy: true, progress: true };
-const JJ_REMOTE = 'jj fetches and pushes with its own commands: f f, f a, p p, p c and p d in jj\'s log (SPC g J); SPC g G\'s status buffer works on its git repository';
 /* the remote, merge, cherry-pick, revert or rebase command that runs, by repository root: the slot shared with
    jj's remote commands and Scheme's writes */
 const busy = Vc.busy;
 
-/* R's remotes, by name: those its configuration (a read) gives a URL. A name that holds a control character, is
-   not UTF-8 or starts with `-` is left out. */
+/* A name Edwin gives git as a remote's or a branch's, as git holds it: no control character, no byte that is not
+   UTF-8 (read as U+FFFD), not a switch; a branch's nothing a ref name may not hold, so that it goes into a refspec
+   whole. */
+const BAD_NAME = /[\u0000-\u001f\u007f�]/;
+function remoteOk(n: string): string {
+  if (!n || BAD_NAME.test(n) || n.startsWith('-') || !n.isWellFormed()) signal('user-error', `Not a remote name Edwin gives git: ${whole(n)}`);
+  return n;
+}
+function branchOk(n: string): string {
+  if (!/^[^\u0000- :~^?*[\\\u007f�]+$/.test(n) || n.startsWith('-') || !n.isWellFormed()) signal('user-error', `Not a branch name Edwin gives git: ${whole(n)}`);
+  return n;
+}
+/* R's remotes, by name: those its configuration (a read) gives a URL, but a name remoteOk refuses. */
 async function readRemotes(r: VcRepo): Promise<string[]> {
   const x = await Vc.run(r, ['config', '--null', '--name-only', '--get-regexp', '^remote\\..+\\.url$'], { ...READ, lossy: true });
   if (x.code === 1 && !badRead(x)) return [];
@@ -3895,7 +3936,7 @@ async function readRemotes(r: VcRepo): Promise<string[]> {
   const names = new Set<string>();
   for (const k of x.out.split('\0')) {
     const m = /^remote\.(.+)\.url$/s.exec(k);
-    if (m && !/[\u0000-\u001f\u007f�]/.test(m[1]) && !m[1].startsWith('-')) names.add(m[1]);
+    if (m && !BAD_NAME.test(m[1]) && !m[1].startsWith('-')) names.add(m[1]);
   }
   return [...names];
 }
@@ -3909,7 +3950,7 @@ async function upstreamOf(r: VcRepo, branch: string): Promise<GitUpstream | null
     const [ref, tracking, remote, merge] = l.split('\0');
     if (ref !== 'refs/heads/' + branch || !tracking || !remote) continue;
     /* the branch there goes into a refspec: no `:` and nothing else a ref name may not hold */
-    if (!/^refs\/heads\/[^\u0000- :~^?*[\\\u007f]+$/.test(merge) || /[\u0000-\u001f\u007f�]/.test(remote)) return null;
+    if (!/^refs\/heads\/[^\u0000- :~^?*[\\\u007f�]+$/.test(merge) || BAD_NAME.test(remote) || BAD_NAME.test(tracking)) return null;
     return { remote, ref: merge, tracking };
   }
   return null;
@@ -3918,7 +3959,7 @@ const upstreamName = (u: GitUpstream) => (u.remote === '.' ? '' : shown(u.remote
 /* The branch a pull or a push is for: HEAD's; a detached HEAD refused. */
 async function branchFor(r: VcRepo, doing: string): Promise<string> {
   const b = await currentBranch(r);
-  return b ?? signal('user-error', `HEAD is detached: check out a branch (b b) to ${doing}`) as never;
+  return branchOk(b ?? signal('user-error', `HEAD is detached: check out a branch (b b) to ${doing}`) as never);
 }
 /* A remote read at PROMPT, origin (else the first) by default; refused when R has none. */
 async function askRemote(r: VcRepo, prompt: string): Promise<string> {
@@ -3927,21 +3968,329 @@ async function askRemote(r: VcRepo, prompt: string): Promise<string> {
   const name = await ask(prompt, remotes, remotes.includes('origin') ? 'origin' : remotes[0], true);
   return remotes.includes(name) ? name : signal('user-error', `Not a remote: ${shown(name)}`) as never;
 }
-/* Raise git's failure X to reach a remote, WHAT saying what was not done; when it wanted credentials, where they
-   come from: nothing is asked here. */
-function unreached(x: EdProcResult, what: string): never {
-  const way = inTheWay(x);
-  if (way) return signal('user-error', `${what}: ${way}`) as never;
-  const creds = /terminal prompts disabled|Permission denied \(|Host key verification failed|Authentication failed|could not read (Username|Password)/i.test(x.err)
-    ? '; git asks no credentials here: they come from your credential helper or ssh agent' : '';
-  return signal('process-error', `${what}: ${reason(x)}${creds} (see *vc-process*)`) as never;
+async function configValue(r: VcRepo, key: string, all = false) {
+  const x = await Vc.run(r, ['config', '--null', all ? '--get-all' : '--get', key], READ);
+  if (x.code === 1 && !badRead(x)) return '';
+  if (x.code !== 0 || badRead(x)) failed(x, 'git config');
+  return x.out;
+}
+const values = (s: string) => s.split('\0').slice(0, -1);
+/* The URLs git uses for REMOTE (PUSH: to push), insteadOf and pushInsteadOf applied; null when there is no such
+   remote. */
+async function remoteUrls(r: VcRepo, remote: string, push = false): Promise<string[] | null> {
+  const x = await Vc.run(r, ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', '--end-of-options', remote], READ);
+  if (x.code === 2 && !badRead(x)) return null; // No remote of that name.
+  if (x.code !== 0 || badRead(x) || !x.out) failed(x, 'git remote get-url');
+  return x.out.replace(/\n$/, '').split('\n');
+}
+/* A URL as a question shows it, the user name and password of an URL left out. */
+const urlShown = (u: string) => whole(u.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, '$1'));
+/* Whether git reaches URL on this machine: a path, or file://; not a remote helper (`X::`), another scheme, or ssh's
+   `host:path`. */
+const isLocal = (u: string) => !/^[A-Za-z][A-Za-z0-9+.-]*::/.test(u) &&
+  (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(u) ? /^file:\/\//i.test(u) : !/^[^/]+:/.test(u));
+/* The part REF a refspec pattern PAT (one `*` at most) matches: null when it does not. */
+function matched(pat: string, ref: string): string | null {
+  const i = pat.indexOf('*');
+  if (i < 0) return pat === ref ? '' : null;
+  const pre = pat.slice(0, i), post = pat.slice(i + 1);
+  return ref.length > pre.length + post.length && ref.startsWith(pre) && ref.endsWith(post) ? ref.slice(pre.length, ref.length - post.length) : null;
+}
+/* REMOTE as a plan pins it: the URL a fetch uses and those a push does (PUSH), its fetch refspecs, and SIG, all of
+   it, for the witness. Refused: a remote that a remote group of the same name shadows (git would fetch the group),
+   a fetch refspec that writes outside the remote's own remote-tracking refs (refs/remotes/REMOTE/), and, in a
+   project not trusted, a push to a repository on this machine, whose own hooks git runs (git's switches cannot turn
+   them off). The repository's own transport programs are refused by Vc as `git remote get-url` runs. */
+interface GitRemote { name: string; url: string; push: string[]; specs: string[]; sig: string }
+async function remoteRead(r: VcRepo, name: string, push: boolean): Promise<GitRemote> {
+  const [urls, pushUrls, specs, group] = await Promise.all([remoteUrls(r, name), push ? remoteUrls(r, name, true) : null,
+    configValue(r, `remote.${name}.fetch`, true), configValue(r, `remotes.${name}`, true)]);
+  if (!urls || push && !pushUrls) return signal('user-error', `No remote named ${whole(name)}`) as never;
+  if (group) signal('user-error', `${whole(name)} is also a remote group (remotes.${whole(name)}), which git would reach instead: run git in a terminal`);
+  for (const s of values(specs)) {
+    const dst = s.startsWith('^') ? '' : s.replace(/^\+/, '').split(':')[1];
+    if (dst && !dst.startsWith(`refs/remotes/${name}/`))
+      signal('user-error', `${whole(name)}'s fetch refspec ${whole(s)} writes outside refs/remotes/${whole(name)}/: fetch it in a terminal`);
+  }
+  if (push && !Ed.proc.projectTrusted(r.root) && pushUrls!.some(isLocal))
+    signal('user-error', `${whole(name)} pushes to a repository on this machine, whose own hooks git would run: trust the project, or push in a terminal`);
+  return { name, url: urls[0], push: pushUrls ?? [], specs: values(specs), sig: JSON.stringify([urls, pushUrls, specs]) };
+}
+/* The remote-tracking ref REMOTE's fetch refspecs give the branch REF there; null for none. */
+function trackingOf(remote: GitRemote, ref: string): string | null {
+  for (const s of remote.specs) {
+    if (s.startsWith('^')) continue;
+    const [src, dst] = s.replace(/^\+/, '').split(':'), m = dst ? matched(src, ref) : null;
+    if (m !== null) return dst.replace('*', m);
+  }
+  return null;
+}
+/* The remote and its branch whose fetch refspecs give the remote-tracking ref TRACKING, as git branch
+   --set-upstream-to finds them; null for none. */
+async function trackedBy(r: VcRepo, tracking: string): Promise<{ remote: string; ref: string } | null> {
+  for (const remote of await readRemotes(r))
+    for (const s of values(await configValue(r, `remote.${remote}.fetch`, true))) {
+      if (s.startsWith('^')) continue;
+      const [src, dst] = s.replace(/^\+/, '').split(':'), m = dst ? matched(dst, tracking) : null;
+      const ref = m === null ? '' : src.replace('*', m);
+      if (ref.startsWith('refs/heads/') && /^refs\/heads\/[^\u0000- :~^?*[\\\u007f�]+$/.test(ref)) return { remote, ref };
+    }
+  return null;
 }
 
+/* The diagnostics, each a whole line, that say git wanted credentials or a host key it may not ask for here: git's
+   own for HTTP (no prompt allowed, or the ones given refused) and ssh's. A server's words (`remote: …`) decide
+   nothing. */
+const CREDENTIALS = /^(fatal: could not read (Username|Password) for '[^'\n]*': terminal prompts disabled|fatal: Authentication failed for '[^'\n]*'|[^\s:@]+@[^\s:]+: Permission denied \([^)\n]*\)\.|Permission denied \([^)\n]*\)\.|Host key verification failed\.)$/m;
+/* git's failure X to reach a remote, WHAT saying what was not done (VERB: what to run in a terminal): unreached when
+   it wanted credentials or a host key, which are not asked here, else failed. */
+function remoteFailure(x: EdProcResult, what: string, verb: string): VcWriteOutcome {
+  const own = x.err.split('\n').filter(l => !l.startsWith('remote:')).join('\n');
+  if (CREDENTIALS.test(own))
+    return { kind: 'unreached', text: `${what}: ${reason(x)}; git asks no credentials here: they come from your credential helper or ssh agent (git ${verb} in a terminal asks them) (see *vc-process*)` };
+  return gitFailed(x, what);
+}
+/* A fetch's --porcelain lines, `FLAG OLD NEW REF`, for the refs it changed (not FETCH_HEAD, not one up to date). */
+const fetched = (x: EdProcResult) => x.out.split('\n').flatMap(l => {
+  const m = /^([^=]) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) (.+)$/.exec(l);
+  return m && m[4] !== 'FETCH_HEAD' ? [{ flag: m[1], old: m[2], now: m[3], ref: m[4] }] : [];
+});
+/* Whether every ref of LINES is where git said it put it (pruned: gone). */
+async function landed(r: VcRepo, lines: ReturnType<typeof fetched>): Promise<boolean> {
+  for (const l of lines) if (await resolve(r, l.ref, false) !== (/^0+$/.test(l.now) ? null : l.now)) return false;
+  return true;
+}
+const count = (n: number) => n ? `${n} ref${n === 1 ? '' : 's'} updated` : 'nothing new';
+
+/* f u, f a: fetch from the remote read (f u), or from every remote but those remote.<n>.skipFetchAll leaves out (f
+   a, git fetch --multiple with their names: one added since is not fetched). */
+async function fetchAllNames(r: VcRepo): Promise<string[]> {
+  const names: string[] = [];
+  for (const n of await readRemotes(r)) {
+    const x = await Vc.run(r, ['config', '--type=bool', '--get', `remote.${n}.skipFetchAll`], READ);
+    if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
+    if (x.out.trim() !== 'true') names.push(n);
+  }
+  return names;
+}
+const fetchKind = (all: boolean): VcWriteOp => ({ backend: 'git', operands: all ? [] : ['remote'], outward: true, async prepare(r, ts, options) {
+  takes(options, '', all ? 'git-fetch-all' : 'git-fetch');
+  if (!all && ts[0].read !== 'fetch') signal('user-error', 'git-fetch: a remote read for another command');
+  const read = async () => {
+    const names = all ? await fetchAllNames(r) : [remoteOk(ts[0].value)];
+    if (!names.length) signal('user-error', `${shown(r.root)} has no remote (git remote add NAME URL adds one)`);
+    return Promise.all(names.map(n => remoteRead(r, n, false)));
+  };
+  const remotes = await read(), names = remotes.map(x => x.name), sig = JSON.stringify(remotes.map(x => x.sig));
+  const from = all ? 'all remotes' : shown(names[0]);
+  let question = `Fetch from ${remotes.map(x => `${whole(x.name)} (${urlShown(x.url)})`).join(', ')}?`;
+  if (question.length > QUESTION_LENGTH) question = `Fetch from ${names.length} remotes: ${names.map(whole).join(', ')}?`;
+  return { class: 'outward', question, name: `Fetching ${from}`, remote: true, refresh: () => refreshViews(r),
+    witness: async () => JSON.stringify((await read()).map(x => x.sig)) === sig || isStale(`The remotes or their URLs changed since the plan; nothing fetched from ${from}`),
+    async run(child) {
+      const x = await child(['fetch', '--progress', '--porcelain', '--no-prune-tags', ...(all ? ['--multiple'] : []), '--end-of-options', ...names], REMOTE);
+      if (ended(x)) return x;
+      const lines = fetched(x);
+      if (x.code !== 0) return lines.length ? { kind: 'unknown', text: `Fetched from ${from} in part (${count(lines.length)}), then: ${reason(x)} (see *vc-process*)` }
+        : remoteFailure(x, `Not fetched from ${from}`, 'fetch');
+      if (!await landed(r, lines)) return { kind: 'unknown', text: `Fetched ${from}, but its refs are not where git said: another write moved them; the status shows where they are` };
+      return { kind: 'done', text: `Fetched ${from}: ${count(lines.length)}` };
+    } };
+} });
+
+/* How F u reconciles a branch with what it fetches, as the user's configuration says it (branch.<b>.rebase, else
+   pull.rebase; pull.ff): HOW and the switches of git merge it takes; SAID, whether a setting says it (when none
+   does, git refuses diverged branches). A rebase that keeps merges or is interactive is refused. AUTO: the upstream
+   setup writes branch.<b>.rebase=true (branch.autoSetupRebase). */
+async function pullHow(r: VcRepo, branch: string, auto: boolean) {
+  const pattern = '^branch\\.' + branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.rebase$|^pull\\.rebase$|^pull\\.ff$';
+  const x = await Vc.run(r, ['config', '--null', '--get-regexp', pattern], READ);
+  if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
+  let own: string | null = null, rebase: string | null = null, ff: string | null = null;
+  for (const entry of values(x.out)) {
+    const nl = entry.indexOf('\n'), key = entry.slice(0, nl < 0 ? undefined : nl), value = nl < 0 ? 'true' : entry.slice(nl + 1);
+    if (key === 'pull.ff') ff = value; else if (key === 'pull.rebase') rebase = value; else own = value;   // the last one is git's
+  }
+  const set = auto ? 'true' : own ?? rebase, v = (set ?? 'false').toLowerCase();
+  if (/^(merges|m|interactive|i)$/.test(v)) signal('user-error', `Your git configuration says to pull with rebase=${shown(v)}: git pull in a terminal does it`);
+  const ffv = (ff ?? '').toLowerCase(), only = ffv === 'only', isRebase = !only && /^(true|yes|on|1)$/.test(v);
+  return { how: isRebase ? 'rebase' as const : 'merge' as const, mode: only ? 'fast-forward only' : isRebase ? 'rebase' : 'merge',
+    ff: only ? ['--ff-only'] : /^(false|no|off|0)$/.test(ffv) ? ['--no-ff'] : [], said: set !== null || ff !== null, key: JSON.stringify([auto ? null : own, rebase, ff]) };
+}
+/* branch.autoSetupRebase: whether an upstream setup makes the branch rebase on pull, as git's does. */
+async function autoRebase(r: VcRepo) {
+  return /^(always|remote)$/.test((await configValue(r, 'branch.autoSetupRebase')).replace(/\0$/, ''));
+}
+/* Give BRANCH the upstream REF of REMOTE (and branch.<b>.rebase=true when AUTO), as git's setup writes it. */
+async function setUpstream(child: VcWriteChild, branch: string, remote: string, ref: string, auto: boolean): Promise<EdProcResult | null> {
+  const set = [['remote', remote], ['merge', ref], ...(auto ? [['rebase', 'true']] : [])];
+  for (const [field, value] of set) {
+    const x = await child(['config', '--local', '--no-includes', '--replace-all', '--', `branch.${branch}.${field}`, value], WRITE);
+    if (ended(x) || x.code !== 0) return x;
+  }
+  return null;
+}
+/* An error a step of a run raised after git wrote (the fetch done, the push made) as an outcome, after WHAT. */
+function afterWrite(e: unknown, what: string): VcWriteOutcome {
+  if (e instanceof L.SchemeError && (e.kind === 'vc-write-stale' || e.kind === 'user-error'))
+    return { kind: e.kind === 'user-error' ? 'refused' : 'stale', text: `${what}, but ${Ed.errorText(e)}` };
+  throw e;
+}
+
+/* F u: fetch the upstream's branch (F u on a branch with no upstream: the remote-tracking branch read, its remote
+   and branch as its remote's fetch refspecs give them), then merge (m m) or rebase (r e) the commit fetched, as the
+   user's configuration says; a setup gives the branch that upstream once the fetch is done. Refused, before asking,
+   while a merge, a cherry-pick, a revert or a rebase is in progress or a conflict is left, and for a rebase with
+   uncommitted changes, as m m and r e are. */
+const pullKind = (setup: boolean): VcWriteOp => ({ backend: 'git', operands: setup ? ['ref'] : [], outward: true, async prepare(r, ts, options) {
+  takes(options, '', setup ? 'git-pull-setup' : 'git-pull');
+  const branch = await branchFor(r, 'pull into it');
+  let up: GitUpstream;
+  if (setup) {
+    const t = ts[0];
+    if (t.read !== 'pull') signal('user-error', 'git-pull-setup: a remote branch read for another command');
+    const tracking = refUnder(t, 'refs/remotes/'), by = await trackedBy(r, tracking);
+    if (!by) return signal('user-error', `No remote's fetch refspec gives ${shown(t.label)}: nothing pulled`) as never;
+    up = { ...by, tracking };
+  } else {
+    const u = await upstreamOf(r, branch);
+    if (!u) return signal('user-error', `${shown(branch)} has no upstream: F u asks for one`) as never;
+    if (u.remote === '.') return signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(u)}: m m merges it, r u rebases onto it`) as never;
+    up = u;
+  }
+  const auto = setup && await autoRebase(r), how = await pullHow(r, branch, auto), kind = how.how;
+  await seqIdle(r, kind);
+  if (kind === 'rebase') await clean(r);
+  const remote = await remoteRead(r, remoteOk(up.remote), false), from = setup ? shown(shortRef(up.tracking)) : upstreamName(up);
+  if (trackingOf(remote, up.ref) !== up.tracking) signal('user-error', `${from} is not where ${shown(up.remote)}'s fetch refspecs put ${shown(up.ref.slice(11))}: nothing pulled`);
+  const local = async () => JSON.stringify([await startKey(r), await currentBranch(r), (await pullHow(r, branch, auto)).key, setup && await autoRebase(r)]);
+  const full = async () => JSON.stringify([await local(), await upstreamOf(r, branch), await resolve(r, up.tracking, false), (await remoteRead(r, up.remote, false)).sig]);
+  const sig = await full(), sigLocal = await local(), head = (await resolve(r, 'HEAD'))!;
+  const changed = 'HEAD, the work tree, the upstream or the pull settings changed since the plan; nothing pulled';
+  let stage: 'fetch' | 'local' | 'inner' = 'fetch', inner: VcWritePrepared | null = null;
+  return { class: 'outward', name: `Pulling ${from} into ${shown(branch)}`, remote: true, refresh: () => refreshViews(r),
+    question: `Pull ${from} (${urlShown(remote.url)}) into ${shown(branch)} (${how.mode}${setup ? '; set it as upstream' : ''})?`,
+    async witness() {
+      if (stage === 'inner') return inner!.witness();
+      return (stage === 'fetch' ? await full() === sig : await local() === sigLocal) || isStale(changed);
+    },
+    async run(child) {
+      const x = await child(['fetch', '--progress', '--porcelain', '--no-prune-tags', '--end-of-options', up.remote, up.ref], REMOTE);
+      if (ended(x)) return x;
+      const lines = fetched(x), oid = /^\* 0+ ([0-9a-f]{40,64}) FETCH_HEAD$/m.exec(x.out)?.[1];
+      if (x.code !== 0) return lines.length ? { kind: 'unknown', text: `Fetched ${from} in part, then: ${reason(x)}; nothing pulled (see *vc-process*)` }
+        : remoteFailure(x, 'Not pulled', 'pull');
+      if (!oid) return { kind: 'unknown', text: `Fetched ${from}, but git did not say which commit; nothing pulled (see *vc-process*)` };
+      const got = `Fetched ${from}`;
+      let ff = false;
+      stage = 'local';
+      try {
+        if (setup) {
+          const w = await setUpstream(child, branch, up.remote, up.ref, auto);
+          if (w) return ended(w) ? w : { kind: 'failed', text: `${got}, but its upstream was not set: ${reason(w)}; nothing pulled (see *vc-process*)` };
+          if (JSON.stringify(await upstreamOf(r, branch)) !== JSON.stringify(up)) return { kind: 'unknown', text: `${got} and set ${shown(branch)}'s upstream, but it is not ${from} now; nothing pulled` };
+        }
+        if (await isAncestor(r, oid, head)) return { kind: 'done', text: `${shown(branch)} is up to date with ${from}` };
+        ff = await isAncestor(r, head, oid);
+        if (!ff && kind === 'merge' && (how.ff[0] === '--ff-only' || !how.said))
+          return { kind: 'failed', text: how.said ? `${got}; not pulled: ${shown(branch)} and ${from} have diverged, and pull.ff=only allows a fast-forward alone`
+            : `${got}; not pulled: ${shown(branch)} and ${from} have diverged, and your git configuration does not say how to reconcile them (pull.rebase, pull.ff)` };
+        const st = await seqIdle(r, kind), it = from;
+        inner = kind === 'rebase' ? await rebasePlan(r, st, oid, it, [])
+          : await mergePlan(r, st, { oid, raw: oid, it }, [], await mergeMessage(r, up.ref, oid, urlShown(remote.url).replace(/\/+$/, '').replace(/(.{5})\.git$/, '$1')), how.ff);
+        if (await local() !== sigLocal) isStale(changed);
+      } catch (e) { return afterWrite(e, got); }
+      stage = 'inner';
+      const o = await inner.run(child);
+      if ('code' in o || o.kind !== 'done') return o;
+      const now = await resolve(r, 'HEAD');
+      return { kind: 'done', text: now === head ? `${shown(branch)} is up to date with ${from}`
+        : `Pulled ${from} into ${shown(branch)}: now at ${await described(r, now!)}${ff && now === oid ? ' (fast-forward)' : ''}` };
+    } };
+} });
+
+/* p u and p f: push the current branch, as the commit it is at, to its upstream (p u on a branch with no upstream:
+   to the remote read, its branch of the same name, which becomes the upstream once pushed). p f leases the commit
+   the remote-tracking branch is at, which the question names with what it discards. */
+const pushKind = (how: 'push' | 'setup' | 'force'): VcWriteOp => ({ backend: 'git', operands: how === 'setup' ? ['remote'] : [], outward: true, async prepare(r, ts, options) {
+  const name = how === 'push' ? 'git-push' : how === 'setup' ? 'git-push-setup' : 'git-push-force', force = how === 'force';
+  takes(options, '', name);
+  const branch = await branchFor(r, 'push it'), local = `refs/heads/${branch}`;
+  let up: GitUpstream | null = null, remoteName: string;
+  if (how === 'setup') {
+    if (ts[0].read !== 'push') signal('user-error', `${name}: a remote read for another command`);
+    remoteName = remoteOk(ts[0].value);
+  } else {
+    up = await upstreamOf(r, branch);
+    if (!up) return signal('user-error', `${shown(branch)} has no upstream: p u pushes it and sets one`) as never;
+    if (up.remote === '.') return signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(up)}: nothing to push to a remote`) as never;
+    remoteName = remoteOk(up.remote);
+  }
+  const remote = await remoteRead(r, remoteName, true), ref = up?.ref ?? local, to = up ? upstreamName(up) : `${shown(remoteName)}/${shown(branch)}`;
+  const tracking = up?.tracking ?? trackingOf(remote, ref), auto = how === 'setup' && await autoRebase(r);
+  const [source, lease] = await Promise.all([resolve(r, local), force && tracking ? resolve(r, tracking) : null]);
+  if (!source) return signal('user-error', `${shown(branch)} has no commit to push`) as never;
+  if (force && !lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
+  const sigOf = async () => JSON.stringify([await currentBranch(r), await resolve(r, local, false), await upstreamOf(r, branch),
+    tracking && await resolve(r, tracking, false), (await remoteRead(r, remoteName, true)).sig, how === 'setup' && await autoRebase(r)]);
+  const sig = await sigOf(), localSig = JSON.stringify([await currentBranch(r), await resolve(r, local, false)]);
+  const where = `${to} (${remote.push.map(urlShown).join(', ')}) at ${source.slice(0, 7)}`;
+  let question = `Push ${shown(branch)} to ${where}${how === 'setup' ? ', setting its upstream' : ''}?`;
+  if (force) {
+    const x = await Vc.run(r, ['rev-list', '--max-count=4', `${source}..${lease}`, '--'], { ...READ, lossy: true }), c = await Vc.run(r, ['rev-list', '--count', `${source}..${lease}`, '--'], { ...READ, lossy: true });
+    if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
+    if (c.code !== 0 || badRead(c)) failed(c, 'git rev-list');
+    const n = +c.out.trim(), lost = x.out.split('\n').filter(l => l).slice(0, 3);
+    const named = n ? `, discarding ${n} commit${n === 1 ? '' : 's'} of ${to} not in ${shown(branch)}: ` : '';
+    const more = n > lost.length ? ` and ${n - lost.length} more` : '';
+    question = `Force push ${shown(branch)} to ${where}${named}${n ? (await Promise.all(lost.map(o => described(r, o)))).join(', ') + more : ''}?`;
+    if (question.length > QUESTION_LENGTH) question = `Force push ${shown(branch)} to ${where}${named}${lost.map(o => o.slice(0, 7)).join(', ')}${more}?`;
+    if (question.length > QUESTION_LENGTH) signal('user-error', `Naming what a force push of ${shown(branch)} would discard makes the question too long: git push --force-with-lease in a terminal does it`);
+  }
+  let stage: 'push' | 'local' = 'push';
+  return { class: force ? 'destructive-outward' : 'outward', question, name: `${force ? 'Force-pushing' : 'Pushing'} ${shown(branch)} to ${to}`, remote: true,
+    refresh: () => refreshViews(r),
+    async witness() {
+      if (stage === 'local') return JSON.stringify([await currentBranch(r), await resolve(r, local, false)]) === localSig || isStale(`${shown(branch)} moved after the push; its upstream not set`);
+      return await sigOf() === sig || isStale(`${shown(branch)}, ${to} or ${shown(remoteName)}'s URLs changed since the plan; nothing pushed`);
+    },
+    async run(child) {
+      const x = await child(['push', '--progress', '--porcelain', '--no-follow-tags', '--no-signed', '--no-mirror', '--no-atomic',
+        ...(force ? [`--force-with-lease=${ref}:${lease}`] : []), '--end-of-options', remoteName, `${source}:${ref}`], REMOTE);
+      if (ended(x)) return x;
+      /* --porcelain: `FLAG\tFROM:TO\tSUMMARY` for the ref, once for each URL pushed to */
+      const lines = x.out.split('\n').map(l => l.split('\t')).filter(([f, spec]) => /^[ +*!=-]$/.test(f) && spec === `${source}:${ref}`);
+      const ok = lines.filter(([f]) => f !== '!'), no = lines.filter(([f]) => f === '!'), summary = shown(no[0]?.[2] ?? '');
+      if (ok.length && (no.length || x.code !== 0)) return { kind: 'unknown', text: `Pushed ${shown(branch)} to ${to} at some of its URLs, not all: ${summary || reason(x)} (see *vc-process*)` };
+      if (no.length) {
+        if (/\(stale info\)/.test(summary)) return { kind: 'rejected', text: `Not force-pushed: ${to} is no longer where it was when asked (someone pushed): f u fetches it, to see what a force push would discard` };
+        if (/\((non-fast-forward|fetch first)\)/.test(summary)) return { kind: 'rejected', text: `Not pushed: ${to} has commits ${shown(branch)} does not: pull them (F u) first, or force push (p f)` };
+        return { kind: 'rejected', text: `Not pushed: ${summary} (see *vc-process*)` };
+      }
+      if (x.code !== 0 || !ok.length) {
+        if (/^error: failed to push some refs/m.test(x.err) && !/^(error|fatal): (?!failed to push some refs)/m.test(x.err))
+          return { kind: 'rejected', text: 'Not pushed: the pre-push hook refused it (see *vc-process*)' };
+        return remoteFailure(x, 'Not pushed', 'push');
+      }
+      if (tracking && await resolve(r, tracking, false) !== source)
+        return { kind: 'unknown', text: `Pushed ${shown(branch)} to ${to}, but ${shown(shortRef(tracking))} is not at ${source.slice(0, 7)}: another write moved it` };
+      const flag = ok[0][0], did = flag === '=' ? `${to} is already at ${source.slice(0, 7)}: nothing to push`
+        : flag === '*' ? `Pushed ${shown(branch)} to ${to}, a new branch there` : `${flag === '+' ? 'Force-pushed' : 'Pushed'} ${shown(branch)} to ${to} (${shown(ok[0][2] ?? '')})`;
+      if (how !== 'setup') return { kind: 'done', text: did };
+      stage = 'local';
+      try {
+        const w = await setUpstream(child, branch, remoteName, ref, auto);
+        if (w) return ended(w) ? w : { kind: 'failed', text: `${did}; its upstream was not set: ${reason(w)} (see *vc-process*)` };
+      } catch (e) { return afterWrite(e, did); }
+      return { kind: 'done', text: `${did}; ${to} is now its upstream` };
+    } };
+} });
+
 /* Run the operation PREP readies (asking what it needs) on the current buffer B's git repository, a jj workspace
-   refused (JJ says why): PREP gives what is starting (`Fetching origin`) and the operation, or null for nothing.
+   refused (JJ says why): PREP gives what is starting (`Rebasing`) and the operation, or null for nothing.
    The command ends once it has started; when it ends, the repository's status and log buffers are read again and
-   what it did is said. One at a time in a repository, whether it reaches a remote or is r i's rebase: STARTING
-   names the command in the refusal while PREP readies it. */
+   what it did is said. One at a time in a repository: STARTING names the command in the refusal while PREP readies
+   it. */
 async function backgroundOp(jj: string, starting: string, prep: (r: VcRepo, at: HistoryPlace) => Promise<[string, () => Promise<string>] | null>): Promise<false> {
   const b = cur(), r = gitRepo(jj);
   const running = busy.get(r.root);
@@ -3967,307 +4316,10 @@ async function backgroundOp(jj: string, starting: string, prep: (r: VcRepo, at: 
   })();
   return false;
 }
-type RemoteRun = [string, () => Promise<string>] | null;
-type RemotePrep = (r: VcRepo, check: () => void, fresh: boolean) => Promise<RemoteRun>;
-const remoteOp = (prep: RemotePrep) => {
-  const key = Ed.takeFreshKey();
-  return backgroundOp(JJ_REMOTE, 'A remote command', r => prep(r, Vc.origin(r), !!key && key.buffer === cur() && key.ver === cur().ver));
-};
-
-async function configValue(r: VcRepo, key: string, all = false) {
-  const x = await Vc.run(r, ['config', '--null', all ? '--get-all' : '--get', key], READ);
-  if (x.code === 1 && !badRead(x)) return '';
-  if (x.code !== 0 || badRead(x)) failed(x, 'git config');
-  return x.out;
-}
-
-/* Read both the effective URLs (never shown) and the configured destination refs. */
-async function fetchTarget(r: VcRepo, name: string) {
-  return Promise.all([remoteUrls(r, name), configValue(r, `remote.${name}.fetch`, true)]);
-}
-
-/* f u and f a: fetch from the current branch's upstream's remote (one asked for when it has none), or from every
-   remote. */
-async function fetchPrep(r: VcRepo, check: () => void, fresh: boolean, all: boolean): Promise<RemoteRun> {
-  check();
-  const branch = all ? null : await currentBranch(r);
-  const up = branch === null ? null : await upstreamOf(r, branch);
-  check();
-  const names = all ? await readRemotes(r) : [up && up.remote !== '.' ? up.remote : await askRemote(r, 'Fetch from remote')];
-  if (!names.length) signal('user-error', `${shown(r.root)} has no remote (git remote add NAME URL adds one)`);
-  check();
-  const targets = await Promise.all(names.map(n => fetchTarget(r, n)));
-  check();
-  const from = all ? 'all remotes' : shown(names[0]), checkRepo = Vc.repoBinding(r);
-  const beforeWrite = async () => {
-    checkRepo();
-    const now = all ? await readRemotes(r) : names;
-    if (JSON.stringify(now) !== JSON.stringify(names) ||
-        JSON.stringify(await Promise.all(now.map(n => fetchTarget(r, n)))) !== JSON.stringify(targets))
-      signal('user-error', `The fetch targets changed ${fresh ? 'before dispatch' : 'while asking'}; nothing fetched`);
-    checkRepo();
-  };
-  if (!fresh) {
-    const detail = names.slice(0, 5).map((n, i) => `${shown(n)}${targets[i][1] ? ` (${shown(targets[i][1].slice(0, 160).replaceAll('\0', ' ').trim())})` : ''}`);
-    const from = detail.join(', ') + (names.length > detail.length ? ` and ${names.length - detail.length} more` : '');
-    if (!await Ed.yesOrNo(`Fetch from ${from}?`, check, true)) { Ed.message('Nothing fetched'); return null; }
-    check();
-  }
-  return [`Fetching ${from}`, () => fetchRun(r, all ? ['--all'] : ['--end-of-options', names[0]], from, beforeWrite)];
-}
-async function fetchRun(r: VcRepo, args: string[], from: string, beforeWrite: NonNullable<VcRunOptions['beforeWrite']>): Promise<string> {
-  const x = await Vc.run(r, ['fetch', '--progress', '--porcelain', ...args], { ...REMOTE, beforeWrite });
-  if (x.error || x.timedOut || x.truncated) failed(x, 'git fetch');
-  if (x.code !== 0) unreached(x, `Not fetched from ${from}`);
-  /* --porcelain: a line per ref it changed, `FLAG OLD NEW REF` */
-  const n = x.out.split('\n').filter(l => /^. [0-9a-f]+ [0-9a-f]+ /.test(l)).length;
-  return `Fetched ${from}: ${n ? `${n} ref${n === 1 ? '' : 's'} updated` : 'nothing new'}`;
-}
-
-/* The local values Git's --set-upstream-to can edit. Exclude includes and worktree overrides: Git
-   doesn't write to those files here. Read all values, including old merge refspecs with no usable upstream. */
-interface LocalUpstreamSettings { remote: (string | null)[]; merge: (string | null)[]; rebase: (string | null)[] }
-async function localUpstreamSettings(r: VcRepo, branch: string, branchPattern: string) {
-  const prefix = `branch.${branch}.`, pattern = `${branchPattern}(remote|merge|rebase)$`;
-  const x = await Vc.run(r, ['config', '--local', '--no-includes', '--null', '--get-regexp', pattern], READ);
-  if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
-  const values: LocalUpstreamSettings = { remote: [], merge: [], rebase: [] };
-  for (const entry of x.out.slice(0, -1).split('\0')) {
-    if (!entry) continue;
-    const nl = entry.indexOf('\n'), key = entry.slice(prefix.length, nl < 0 ? undefined : nl) as keyof typeof values;
-    values[key].push(nl < 0 ? null : entry.slice(nl + 1));
-  }
-  return values;
-}
-
-async function restoreUpstream(r: VcRepo, branch: string, branchPattern: string, before: LocalUpstreamSettings, written: LocalUpstreamSettings, checkRepo: () => void) {
-  checkRepo();
-  const now = await localUpstreamSettings(r, branch, branchPattern);
-  const beforeWrite = async () => { checkRepo(); };
-  const left: string[] = [];
-  for (const field of ['remote', 'merge', 'rebase'] as const) {
-    const key = `branch.${branch}.${field}`, old = before[field], current = JSON.stringify(now[field]);
-    if (current !== JSON.stringify(written[field])) {
-      left.push(`left ${shown(key)} unchanged because it changed after setup`);
-      continue;
-    }
-    if (current === JSON.stringify(old)) continue;
-    if (!old.every(value => value !== null)) {
-      left.push(`left ${shown(key)} unchanged because its previous value was valueless`);
-      continue;
-    }
-    const args = ['config', '--local', '--no-includes'], [first, ...rest] = old;
-    const restore = first === undefined ? ['--unset-all', '--', key] : ['--replace-all', '--', key, first];
-    const x = await gitWrite(r, [...args, ...restore], beforeWrite);
-    if (x.code !== 0) refused(x, 'Could not restore the previous upstream settings');
-    for (const value of rest) {
-      const add = await gitWrite(r, [...args, '--add', '--', key, value], beforeWrite);
-      if (add.code !== 0) refused(add, 'Could not restore the previous upstream settings');
-    }
-  }
-  if (left.length) signal('process-error', left.join('; '));
-}
-
-/* Asking for values alone cannot distinguish an implicit true from an explicit empty (false). */
-async function pullRebaseSettings(r: VcRepo, branchPattern: string) {
-  const x = await Vc.run(r, ['config', '--null', '--get-regexp', `${branchPattern}rebase$|^pull\\.rebase$`], READ);
-  if (x.code !== 0 && x.code !== 1 || badRead(x)) failed(x, 'git config');
-  let branchRebase = '', rebaseDefault = '';
-  for (const entry of x.out.slice(0, -1).split('\0')) {
-    if (!entry) continue;
-    const nl = entry.indexOf('\n'), value = (nl < 0 ? 'true' : entry.slice(nl + 1)) + '\0';
-    if (entry.startsWith('branch.')) branchRebase = value; else rebaseDefault = value;
-  }
-  return { branchRebase, rebaseDefault };
-}
-
-function pullMode({ branchRebase, rebaseDefault, ff }: { branchRebase: string; rebaseDefault: string; ff: string }) {
-  const rebase = (branchRebase || rebaseDefault).replace(/\0$/, '');
-  return ff === 'only\0' ? 'fast-forward only' : !/^(?:false|no|off|0|)$/i.test(rebase) ? 'rebase' : 'merge';
-}
-
-/* F u: pull the current branch's upstream into it, merging or rebasing as the user's git configuration says
-   (pull.rebase, pull.ff). A branch with no upstream is given one first, asked for among the remote branches. */
-async function pullPrep(r: VcRepo, check: () => void, fresh: boolean): Promise<RemoteRun> {
-  const branch = await branchFor(r, 'pull into it');
-  check();
-  await unmerged(r, 'Not pulled');
-  check();
-  const up = await upstreamOf(r, branch);
-  let selected: string | null = null;
-  if (!up) {
-    const refs = await readRefs(r), mine = refs.remotes.find(n => n.endsWith('/' + branch));
-    if (!refs.remotes.length) signal('user-error', `${shown(branch)} has no upstream, and there is no remote branch to pull from: f u fetches them`);
-    check();
-    const name = await ask(`Set upstream of ${shown(branch)} and pull from`, refs.remotes, mine, true);
-    if (!refs.remotes.includes(name)) signal('user-error', `Not a remote branch: ${shown(name)}`);
-    selected = `refs/remotes/${name}`;
-  }
-  check();
-  const tracking = up?.tracking ?? selected!, from = up ? upstreamName(up) : shown(shortRef(tracking));
-  const branchPattern = '^branch\\.' + branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.';
-  // With no upstream yet, Git uses the fetch refspecs to assign the remote at dispatch.
-  const capture = async () => {
-    const remotes = up ? (up.remote === '.' ? [] : [up.remote]) : await readRemotes(r);
-    const [branchNow, head, tip, upstream, targets, rebase, ff, conflicts, local, merge] = await Promise.all([
-      currentBranch(r), resolve(r, 'HEAD'), resolve(r, tracking), upstreamOf(r, branch),
-      Promise.all(remotes.map(n => fetchTarget(r, n))),
-      pullRebaseSettings(r, branchPattern), configValue(r, 'pull.ff'), conflicted(r),
-      selected ? localUpstreamSettings(r, branch, branchPattern) : null, selected ? configValue(r, `branch.${branch}.merge`, true) : '',
-    ]);
-    return { branchNow, head, tip, upstream, remotes, targets, ...rebase, ff, conflicts, local, merge };
-  };
-  const before = await capture();
-  check();
-  const checkRepo = Vc.repoBinding(r);
-  let asked = false;
-  const stale = () => signal('user-error', `HEAD, the upstream or the pull settings changed ${asked ? 'while asking' : 'before dispatch'}; nothing pulled`);
-  if (before.branchNow !== branch || JSON.stringify(before.upstream) !== JSON.stringify(up) || selected && !before.tip || before.conflicts.length) stale();
-  const how = fresh ? null : pullMode(before);
-  if (how !== null) {
-    asked = true;
-    const setup = selected ? '; set it as upstream' : '';
-    if (!await Ed.yesOrNo(`Pull ${from} into ${shown(branch)} (${how}${setup})?`, check, true)) { Ed.message('Nothing pulled'); return null; }
-    check();
-  }
-  let expected = before;
-  const beforeWrite = async () => {
-    checkRepo();
-    const now = await capture();
-    checkRepo();
-    if (JSON.stringify(now) !== JSON.stringify(expected)) stale();
-  };
-  return [`Pulling ${from} into ${shown(branch)}`, async () => {
-    const pull = () => pullRun(r, branch, from, before.head, beforeWrite);
-    if (!selected) return pull();
-    let setup = false;
-    let written: LocalUpstreamSettings | null = null;
-    try {
-      const x = await gitWrite(r, ['branch', '--set-upstream-to=' + selected, '--end-of-options', branch], async () => {
-        await beforeWrite();
-        setup = true;
-      });
-      checkRepo();
-      const after = await capture();
-      checkRepo();
-      written = after.local;
-      if (x.code !== 0) refused(x, 'No upstream set');
-      const { upstream, branchRebase, local, merge } = after;
-      if (upstream?.tracking !== selected || !before.remotes.includes(upstream.remote)) stale();
-      expected = { ...before, upstream, branchRebase, local, merge };
-      if (JSON.stringify(after) !== JSON.stringify(expected)) stale();
-      const mode = how === null ? null : pullMode(after);
-      if (mode !== how) signal('user-error', `Setting the upstream would change the pull mode from ${how} to ${mode}; nothing pulled`);
-      if (merge !== upstream!.ref + '\0') stale();
-      return await pull();
-    } catch (e) {
-      if (setup) {
-        try {
-          if (!written) signal('process-error', 'left upstream settings unchanged because the values written could not be read');
-          await restoreUpstream(r, branch, branchPattern, before.local!, written!, checkRepo);
-        }
-        catch (rollback) {
-          signal('process-error', `${Ed.errorText(e)}; could not restore the previous upstream settings: ${Ed.errorText(rollback)}`);
-        }
-      }
-      throw e;
-    }
-  }];
-}
-async function pullRun(r: VcRepo, branch: string, from: string, before: string | null, beforeWrite: NonNullable<VcRunOptions['beforeWrite']>): Promise<string> {
-  const x = await Vc.run(r, ['pull', '--progress'], { ...REMOTE, beforeWrite });
-  if (x.error || x.timedOut || x.truncated) failed(x, 'git pull');
-  if (x.code !== 0) {
-    if (/^CONFLICT /m.test(x.out + '\n' + x.err)) {
-      const files = await conflicted(r), rebase = /^Could not apply /m.test(x.out + '\n' + x.err);
-      return `Pulled ${from} with conflicts${files.length ? ' in ' + listed(files) : ''}: resolve them and stage them (s), then ${rebase ? SEQ.rebase.keys : SEQ.merge.keys}`;
-    }
-    if (/divergent branches/.test(x.err)) signal('user-error', `Not pulled: ${shown(branch)} and ${from} have diverged, and your git configuration does not say how to reconcile them (pull.rebase, pull.ff)`);
-    unreached(x, 'Not pulled');
-  }
-  const after = await resolve(r, 'HEAD');
-  if (!after || after === before) return `${shown(branch)} is up to date with ${from}`;
-  return `Pulled ${from} into ${shown(branch)}: now at ${await described(r, after)}${/^Fast-forward$/m.test(x.out) ? ' (fast-forward)' : ''}`;
-}
-
-/* Effective URLs are internal to the comparison. */
-async function remoteUrls(r: VcRepo, remote: string, push = false) {
-  const x = await Vc.run(r, ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', '--end-of-options', remote], READ);
-  if (x.code === 2 && !badRead(x)) return null; // No remote of that name.
-  if (x.code !== 0 || badRead(x) || !x.out) failed(x, 'git remote get-url');
-  return x.out;
-}
-
-/* p u and p f: push the current branch to its upstream (p u to a remote asked for, setting it as the upstream,
-   when it has none); p f force-pushes after asking, its lease the commit the remote-tracking branch is at when
-   asked, so what is overwritten is what the question named. */
-async function pushPrep(r: VcRepo, check: () => void, fresh: boolean, force: boolean): Promise<RemoteRun> {
-  const branch = await branchFor(r, 'push it'), up = await upstreamOf(r, branch);
-  check();
-  if (up?.remote === '.') signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(up)}: nothing to push to a remote`);
-  if (!up && force) return signal('user-error', `${shown(branch)} has no upstream: p u pushes it and sets one`);
-  const remote = up?.remote ?? await askRemote(r, `Set upstream of ${shown(branch)} and push to remote`);
-  check();
-  const local = `refs/heads/${branch}`, ref = up?.ref ?? local, to = up ? upstreamName(up) : `${shown(remote)}/${shown(branch)}`;
-  const [lease, source, destination] = await Promise.all([up ? resolve(r, up.tracking) : null, resolve(r, local), remoteUrls(r, remote, true)]);
-  check();
-  if (!destination) signal('user-error', `No push remote named ${shown(remote)}`);
-  if (force && !lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
-  if (!source) return signal('user-error', `${shown(branch)} has no commit to push`);
-  if (force || !fresh) {
-    let detail = '';
-    if (force) {
-      const x = await Vc.run(r, ['rev-list', '--count', `${source}..${lease}`, '--'], { ...READ, lossy: true });
-      if (x.code !== 0 || badRead(x)) failed(x, 'git rev-list');
-      const n = +x.out.trim();
-      if (n) detail = `, discarding ${n} commit${n === 1 ? '' : 's'} of ${to} not in ${shown(branch)} (the last ${await described(r, lease!)})`;
-    } else detail = ` at ${source.slice(0, 7)}${up ? '' : ', setting its upstream'}`;
-    check();
-    if (!await Ed.yesOrNo(`${force ? 'Force push' : 'Push'} ${shown(branch)} to ${to}${detail}?`, check, true)) { Ed.message('Nothing pushed'); return null; }
-    check();
-  }
-  const checkRepo = Vc.repoBinding(r), when = force || !fresh ? 'while asking' : 'before dispatch';
-  const beforeWrite = async () => {
-    checkRepo();
-    const [urls, tracking, now, head, branchNow] = await Promise.all([remoteUrls(r, remote, true), up && resolve(r, up.tracking),
-      upstreamOf(r, branch), force ? null : resolve(r, 'HEAD'), force ? null : currentBranch(r)]);
-    checkRepo();
-    if (urls !== destination) signal('user-error', `The push destination for ${to} changed ${when}; nothing pushed`);
-    // Force-push uses the approved source OID even if the local branch has since moved.
-    if (tracking !== lease || JSON.stringify(now) !== JSON.stringify(up) || !force && (head !== source || branchNow !== branch))
-      signal('user-error', `The refs for the push to ${to} changed ${when}; nothing pushed`);
-  };
-  const extra = force ? ['--no-follow-tags', '--no-mirror', `--force-with-lease=${ref}:${lease}`] : up ? [] : ['--set-upstream'];
-  return [`${force ? 'Force-pushing' : 'Pushing'} ${shown(branch)} to ${to}`, () => pushRun(r, branch, remote, ref, extra, to,
-    { source: force ? source : local, beforeWrite })];
-}
-async function pushRun(r: VcRepo, branch: string, remote: string, ref: string, extra: string[], to: string,
-                       { source = `refs/heads/${branch}`, beforeWrite }: Pick<VcRunOptions, 'beforeWrite'> & { source?: string } = {}): Promise<string> {
-  const x = await Vc.run(r, ['push', '--progress', '--porcelain', ...extra, '--end-of-options', remote, `${source}:${ref}`], { ...REMOTE, beforeWrite });
-  if (x.error || x.timedOut || x.truncated) failed(x, 'git push');
-  /* --porcelain: `FLAG\tFROM:TO\tSUMMARY` for the ref */
-  const line = x.out.split('\n').find(l => /^[ +*!=-]\t/.test(l)), [flag, , summary = ''] = line ? line.split('\t') : [];
-  if (flag === '!') {
-    if (/\(stale info\)/.test(summary)) signal('user-error', `Not force-pushed: ${to} is no longer where it was when asked (someone pushed): f u fetches it, to see what a force push would discard`);
-    if (/\((non-fast-forward|fetch first)\)/.test(summary)) signal('user-error', `Not pushed: ${to} has commits ${shown(branch)} does not: pull them (F u) first, or force push (p f)`);
-    signal('process-error', `Not pushed: ${shown(summary)} (see *vc-process*)`);
-  }
-  if (x.code !== 0 || !line) {
-    if (/^error: failed to push some refs/m.test(x.err) && !/^(error|fatal): (?!failed to push some refs)/m.test(x.err)) signal('process-error', `Not pushed: the pre-push hook refused it (see *vc-process*)`);
-    unreached(x, 'Not pushed');
-  }
-  if (flag === '=') return `${to} is already at ${shown(branch)}: nothing to push`;
-  const upstream = extra.includes('--set-upstream') ? `; ${to} is now its upstream` : '';
-  if (flag === '*') return `Pushed ${shown(branch)} to ${to}, a new branch there${upstream}`;
-  return `${flag === '+' ? 'Force-pushed' : 'Pushed'} ${shown(branch)} to ${to} (${shown(summary)})${upstream}`;
-}
-
-CMD('git-fetch', '', '', 'Fetch from the current branch\'s upstream\'s remote, or one asked for (f u), in the background: its progress in *vc-process*.', () => remoteOp((r, check, fresh) => fetchPrep(r, check, fresh, false)));
-CMD('git-fetch-all', '', '', 'Fetch from every remote (f a), in the background.', () => remoteOp((r, check, fresh) => fetchPrep(r, check, fresh, true)));
-CMD('git-pull', '', '', 'Pull the current branch\'s upstream into it (F u), merging or rebasing as your git configuration says; a branch with no upstream is given one first. In the background: its progress in *vc-process*.', () => remoteOp(pullPrep));
-CMD('git-push', '', '', 'Push the current branch to its upstream (p u), or to a remote asked for, which becomes its upstream. In the background: its progress in *vc-process*.', () => remoteOp((r, check, fresh) => pushPrep(r, check, fresh, false)));
-CMD('git-push-force', '', '', 'Force push the current branch to its upstream (p f), after asking, with the commits it would discard named: --force-with-lease, so a push someone made since is not overwritten.', () => remoteOp((r, check) => pushPrep(r, check, false, true)));
-for (const n of ['git-fetch', 'git-fetch-all', 'git-pull', 'git-push']) L.put(intern(n), 'cooperative-command', true);
+Object.assign(Ed.vcWriteOps, {
+  'git-fetch': fetchKind(false), 'git-fetch-all': fetchKind(true), 'git-pull': pullKind(false), 'git-pull-setup': pullKind(true),
+  'git-push': pushKind('push'), 'git-push-setup': pushKind('setup'), 'git-push-force': pushKind('force'),
+});
 
 /* ---------- merge, cherry-pick, revert and rebase: kinds of the write interface ----------
    m m, m a, A A, A s, A a, _ _, _ s, _ a, r e, r u, r r, r s and r a are Scheme (scm/worktree-git.scm); r i and its
@@ -4451,11 +4503,12 @@ async function withEditor(ed: RebaseEditor, run: () => Promise<EdProcResult>): P
 
 /* The message git merge gives a merge of REF (a branch, a remote-tracking branch, a tag) at OID (an annotated tag's
    object, whose message it takes in), as git fmt-merge-msg writes it (a read: the user's merge.log and
-   merge.suppressDest are not read). */
-async function mergeMessage(r: VcRepo, ref: string, oid: string): Promise<string> {
+   merge.suppressDest are not read); OF: the repository it came from, as git pull names it (its URL, no trailing
+   `/` or `.git`), this one by default. */
+async function mergeMessage(r: VcRepo, ref: string, oid: string, of = '.'): Promise<string> {
   const [, kind, name] = /^refs\/(heads|remotes|tags)\/(.+)$/.exec(ref) ?? [];
   const what = kind === 'heads' ? `branch '${name}'` : kind === 'remotes' ? `remote-tracking branch '${name}'` : kind === 'tags' ? `tag '${name}'` : `'${ref}'`;
-  const x = await Vc.run(r, ['fmt-merge-msg'], { ...READ, lossy: true, input: `${oid}\t\t${what} of .\n` });
+  const x = await Vc.run(r, ['fmt-merge-msg'], { ...READ, lossy: true, input: `${oid}\t\t${what} of ${of}\n` });
   if (x.code !== 0 || badRead(x) || !x.out.trim()) failed(x, 'git fmt-merge-msg');
   return x.out.trim();
 }
@@ -4469,23 +4522,28 @@ async function mergeMessage(r: VcRepo, ref: string, oid: string): Promise<string
 const mergeKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], async prepare(r, [t], options) {
   takes(options, '', 'git-merge');
   readFor(t, 'merge');
-  const st = await seqIdle(r, 'merge'), target = await seqTarget(r, t), head = await headLabel(r), refs = target.ref ? [target.ref] : [];
-  const message = target.ref ? await mergeMessage(r, target.ref, target.raw) : null;
-  const key = await startKey(r, refs), same = async () => await startKey(r, refs) === key;
+  const st = await seqIdle(r, 'merge'), target = await seqTarget(r, t), refs = target.ref ? [target.ref] : [];
+  return mergePlan(r, st, target, refs, target.ref ? await mergeMessage(r, target.ref, target.raw) : null);
+} };
+/* The merge of TARGET into HEAD (m m's, F u's), at the state ST seqIdle read: git given its object RAW, with MESSAGE
+   (null: git's own for a hash) and FF (git merge's switch for pull.ff); the witness reads REFS, which must stay
+   where they are. */
+async function mergePlan(r: VcRepo, st: SeqState, target: { oid: string; raw: string; it: string }, refs: string[], message: string | null, ff: string[] = []): Promise<VcWritePrepared> {
+  const head = await headLabel(r), key = await startKey(r, refs), same = async () => await startKey(r, refs) === key;
   return { class: 'plain', name: `Merging ${target.it} into ${head}`, background: true, refresh: () => refreshViews(r),
     witness: async () => await same() || isStale('HEAD, the index, the work tree or what is merged changed since the plan; nothing merged'),
     async run(child) {
-      const x = await child(['merge', '--no-edit', '--no-autostash', ...(message !== null ? ['-m', message] : []), '--end-of-options', target.raw], { ...LONG, keepMessage: true });
-      let ff = false;
+      const x = await child(['merge', '--no-edit', '--no-autostash', ...ff, ...(message !== null ? ['-m', message] : []), '--end-of-options', target.raw], { ...LONG, keepMessage: true });
+      let fast = false;
       return seqOutcome(r, 'merge', x, 'Not merged', same, () => seqEnded(r, st, async now => {
         if (now.oid === st.oid) return await isAncestor(r, target.oid, st.oid!) ? null : `HEAD did not move, and has not ${target.oid.slice(0, 7)}`;
-        if (now.oid === target.oid && await isAncestor(r, st.oid!, target.oid)) { ff = true; return null; }
+        if (now.oid === target.oid && await isAncestor(r, st.oid!, target.oid)) { fast = true; return null; }
         const parents = await parentsOf(r, now.oid!);
         return parents.join(' ') === `${st.oid} ${target.oid}` ? null : `its commit is not a merge of ${st.oid!.slice(0, 7)} and ${target.oid.slice(0, 7)}`;
       }, async now => now.oid === st.oid ? `${head} already has ${target.it}: nothing merged`
-        : `Merged ${target.it} into ${head}: now at ${await described(r, now.oid!)}${ff ? ' (fast-forward)' : ''}`));
+        : `Merged ${target.it} into ${head}: now at ${await described(r, now.oid!)}${fast ? ' (fast-forward)' : ''}`));
     } };
-} };
+}
 
 /* A A and _ _: the commits of a Visual selection (in the order shown: a cherry-pick takes them oldest first, a revert
    newest first), the commit at point, or one or a range `A..B` typed at its prompt, both ends resolved there, so
@@ -4535,9 +4593,12 @@ const pickKind = (kind: 'cherry-pick' | 'revert'): VcWriteOp => ({ backend: 'git
    be what it was when the plan read it (WAS). A work tree
    with uncommitted changes is refused: git would refuse it, or stash it (rebase.autoStash) where an abort could not
    name it. */
-async function rebasePlan(r: VcRepo, st: SeqState, oid: string, it: string, refs: string[], also = async () => '', was = ''): Promise<VcWritePrepared> {
+async function clean(r: VcRepo) {
   const m = await readStatus(r), dirty = [...m.staged, ...m.unstaged];
   if (dirty.length) signal('user-error', `Not rebased: ${listed(dirty.map(f => f.path))} ${dirty.length === 1 ? 'has' : 'have'} uncommitted changes; commit or stash them (z z) first`);
+}
+async function rebasePlan(r: VcRepo, st: SeqState, oid: string, it: string, refs: string[], also = async () => '', was = ''): Promise<VcWritePrepared> {
+  await clean(r);
   const now = async () => JSON.stringify([await startKey(r, refs), await also()]);
   const head = await headLabel(r), key = await now(), same = async () => await now() === key;
   for (const ref of refs) if (await resolve(r, ref) !== oid) isStale('What it rebases onto changed since the plan; nothing rebased');
@@ -4937,7 +4998,7 @@ const asked = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 
 for (const n of ['git-status-toggle', 'git-status-next-section', 'git-status-previous-section',
   'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit',
-  'git-fetch', 'git-fetch-all', 'git-pull', 'git-push', 'git-push-force', 'git-rebase-interactive', 'git-rebase-todo-finish', 'git-rebase-todo-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
+  'git-rebase-interactive', 'git-rebase-todo-finish', 'git-rebase-todo-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['git-rebase-todo-mode'] = 'Git Rebase Todo';
 Ed.MODE_NAMES['git-status-mode'] = 'Git Status';
 Ed.MODE_NAMES['git-log-mode'] = 'Git Log';
