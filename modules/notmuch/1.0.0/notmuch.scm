@@ -335,14 +335,14 @@
     (or (and (string? filename) (not (string-null? filename)))
         (string-ci=? (notmuch--get part "content-disposition" "") "attachment"))))
 
-;; A body candidate is a list of (plain . text) and (html . text) segments.
-;; A multipart/alternative contributes exactly one child; mixed parts retain order.
+;; A body candidate is a list of (plain . part) and (html . part) segments, each part with
+;; string content. A multipart/alternative contributes exactly one child; mixed parts retain order.
 (define (notmuch--mime-body part)
   (let ((type (notmuch--mime-type part)) (content (notmuch--get part "content")))
     (cond
      ((notmuch--mime-explicit-attachment? part) '())
      ((and (string? content) (or (string=? type "text/plain") (string=? type "text/html")))
-      (list (cons (if (string=? type "text/plain") 'plain 'html) content)))
+      (list (cons (if (string=? type "text/plain") 'plain 'html) part)))
      ((not (pair? content)) '())
      ((string=? type "multipart/alternative")
       (let choose ((parts content) (fallback '()))
@@ -450,15 +450,43 @@
                   (scan (if decoded (+ end 1) j) hidden)))
                (else (emit c) (scan j hidden)))))))))))
 
-(define (notmuch--plain-body message)
-  "Return MESSAGE's selected body as display-safe plain text, or #f."
+;; The most UTF-16 code units of HTML a frame is given to show as a page (docs/design/mail-html.md).
+(define notmuch--html-page-limit 2097152)
+
+(defvar notmuch-show-html-text-limit 262144
+  "Characters of HTML one redraw of an attached show view converts to text.
+edwind must finish a frame's command within 2 s; HTML past this budget is named, not converted.")
+
+(define (notmuch--plain-body message #!optional budget)
+  "Return MESSAGE's selected body as display-safe plain text, or #f.
+BUDGET, a one-element vector, holds the characters of HTML still to be converted; a larger part is named instead."
   (let* ((segments (apply append (map notmuch--mime-body (notmuch--get message "body" '()))))
          (texts (filter (lambda (text) (not (string-null? (string-trim text))))
                         (map (lambda (segment)
-                               (if (eq? (car segment) 'plain) (notmuch--safe-text (cdr segment))
-                                   (notmuch--html-text (cdr segment))))
+                               (let ((text (notmuch--get (cdr segment) "content")))
+                                 (cond ((eq? (car segment) 'plain) (notmuch--safe-text text))
+                                       ((and (not (default-object? budget))
+                                             (> (string-length text) (vector-ref budget 0)))
+                                        (format #f "[HTML part ~a: too large to show as text]"
+                                                (notmuch--show-attachment-number (cdr segment))))
+                                       (else
+                                        (unless (default-object? budget)
+                                          (vector-set! budget 0 (- (vector-ref budget 0) (string-length text))))
+                                        (notmuch--html-text text)))))
                              segments))))
     (and (pair? texts) (string-join texts "\n\n"))))
+
+(define (notmuch--html-parts parts)
+  "The text/html leaves of PARTS that are not attachments, in order, the unchosen alternatives included."
+  (append-map (lambda (part)
+                (let ((type (notmuch--mime-type part)) (content (notmuch--get part "content")))
+                  (cond ((notmuch--mime-explicit-attachment? part) '())
+                        ((string=? type "text/html") (list part))
+                        ((and (string-prefix? "multipart/" type) (list? content)
+                              (not (string=? type "multipart/encrypted")))
+                         (notmuch--html-parts content))
+                        (else '()))))
+              parts))
 
 (define (notmuch--mime-attachments parts)
   (apply append
@@ -514,11 +542,13 @@
     (when (and (null? old) preferred) (vector-set! preferred 2 #t))
     (cons preferred entries)))
 
+(define (notmuch--show-span-at pos)
+  (let next ((spans notmuch--show-spans) (hit #f))
+    (if (or (null? spans) (> (vector-ref (car spans) 0) pos)) hit
+        (next (cdr spans) (car spans)))))
+
 (define (notmuch--show-span-at-point)
-  (let ((pos (point)))
-    (let next ((spans notmuch--show-spans) (hit #f))
-      (if (or (null? spans) (> (vector-ref (car spans) 0) pos)) hit
-          (next (cdr spans) (car spans))))))
+  (notmuch--show-span-at (point)))
 
 (define (notmuch--show-current-entry)
   (let ((span (notmuch--show-span-at-point)))
@@ -567,7 +597,8 @@
                     (lines (cdr group) n)))))))
 
 (define (notmuch--show-render entry #!optional target-action)
-  (let ((target (point-min)) (spans '()))
+  ;; Attached, edwind draws the view within a frame command's deadline: bound the HTML converted.
+  (let ((target (point-min)) (spans '()) (budget (vector notmuch-show-html-text-limit)))
     (with-inhibit-read-only
       (erase-buffer)
       (insert "Notmuch Show: " (notmuch--one-line notmuch--show-query) "\n\n")
@@ -597,7 +628,7 @@
                              (insert (notmuch--one-line (car pair)) ": " (notmuch--one-line (cdr pair)) "\n")))
                          headers)
                (insert "\n"))
-             (let ((text (notmuch--plain-body mail)))
+             (let ((text (if (image-server?) (notmuch--plain-body mail budget) (notmuch--plain-body mail))))
                (when text (notmuch--show-insert-body item text action!)))
              (for-each
               (lambda (part)
@@ -606,7 +637,18 @@
                            (insert "[Attachment " (notmuch--show-attachment-number part) ": "
                                    (notmuch--one-line (notmuch--get part "filename" "(unnamed)")) " ("
                                    (notmuch--one-line (notmuch--mime-type part)) ")]\n"))))
-              (notmuch--mime-attachments (notmuch--get mail "body" '()))))
+              (notmuch--mime-attachments (notmuch--get mail "body" '())))
+             ;; Attached, a frame can open an HTML part as a page (notmuch-show-html-part).
+             (when (image-server?)
+               (for-each
+                (lambda (part)
+                  (action! 'html (notmuch--get part "id")
+                           (lambda ()
+                             (insert "[HTML part " (notmuch--show-attachment-number part)
+                                     (if (> (string-length (notmuch--get part "content" "")) notmuch--html-page-limit)
+                                         ": over 2 MiB, too large to open as a page]\n"
+                                         ": H opens it as a page]\n")))))
+                (notmuch--html-parts (notmuch--get mail "body" '())))))
            (set! spans (cons (vector start item) spans))
            (insert "\n")))
        notmuch--show-entries)
@@ -714,12 +756,75 @@
                      #f path)
     (message "Saved attachment to ~a" path)))
 
+(define (notmuch--short text)
+  (let ((line (notmuch--one-line text)))
+    (if (> (string-length line) 1024) (substring line 0 1024) line)))
+
+(define (notmuch--html-part-target buffer-name pos version)
+  "Return (MESSAGE . PART) for the HTML part at POS of a show buffer as a frame saw it at VERSION."
+  (let ((buf (and (string? buffer-name) (get-buffer buffer-name))))
+    (unless (and buf (with-current-buffer buf (eq? (major-mode) 'notmuch-show-mode)))
+      (user-error "Not a notmuch show buffer"))
+    (unless (and (exact-integer? version) (eqv? version (buffer-server-version buf)))
+      (user-error "The message view changed or is not current; select the message again"))
+    (with-current-buffer buf
+      (unless (and (exact-integer? pos) (<= (point-min) pos (point-max)))
+        (user-error "No notmuch message at that position"))
+      ;; Only text properties Edwin drew name a part. Message text, which mail can forge, never does.
+      (let* ((span (or (notmuch--show-span-at pos) (user-error "No notmuch message at that position")))
+             (mail (vector-ref (vector-ref span 1) 0))
+             (parts (notmuch--html-parts (notmuch--get mail "body" '())))
+             (action (get-text-property pos 'notmuch-action))
+             (part (if (and action (eq? (car action) 'html))
+                       (find (lambda (part) (equal? (notmuch--get part "id") (cdr action))) parts)
+                       (and (pair? parts) (car parts)))))
+        (unless part (user-error "This message has no HTML part"))
+        (cons mail part)))))
+
+(define (notmuch--html-page-check html n)
+  (when (> (string-length html) notmuch--html-page-limit)
+    (user-error (format #f "HTML part ~a is over 2 MiB, too large to open as a page" n)))
+  html)
+
+(define (notmuch-show-html-part buffer-name pos version)
+  "Return (HTML INFO) for the HTML part at POS in the notmuch show buffer BUFFER-NAME, as a frame saw it
+at shared VERSION (buffer-server-version): the part of the HTML line at POS, else the first HTML part of
+the message there. HTML is the part's text, untrusted and unrendered, at most 2 MiB. INFO is an alist of
+one-line strings: subject, from, date and message-id."
+  (let* ((target (notmuch--html-part-target buffer-name pos version))
+         (mail (car target)) (part (cdr target))
+         (n (notmuch--show-attachment-number part))
+         (query (notmuch--query-term "id" (notmuch--get mail "id")))
+         (headers (notmuch--get mail "headers" '())))
+    (notmuch--html-page-check (notmuch--get part "content" "") n)
+    (let* ((meta (notmuch--json "show" "--format=json" "--decrypt=false" "--exclude=false"
+                                (string-append "--part=" n) "--" query))
+           (charset (string-downcase (notmuch--get meta "content-charset" ""))))
+      (unless (string=? (notmuch--mime-type meta) "text/html")
+        (user-error "The message changed; select it again"))
+      ;; notmuch's JSON drops bytes invalid in a declared UTF-8. The raw part keeps them, and Edwin
+      ;; decodes it with U+FFFD for each. Other charsets need notmuch's conversion, so take its JSON.
+      (list (notmuch--html-page-check
+             (if (member charset '("utf-8" "utf8" "us-ascii" ""))
+                 (notmuch--run "show" "--format=raw" "--decrypt=false" "--exclude=false"
+                               (string-append "--part=" n) "--" query)
+                 (let ((content (notmuch--get (notmuch--json "show" "--format=json" "--decrypt=false"
+                                                             "--exclude=false" "--include-html"
+                                                             (string-append "--part=" n) "--" query)
+                                              "content")))
+                   (if (string? content) content (user-error "notmuch returned no HTML for this part"))))
+             n)
+            (list (cons 'subject (notmuch--short (notmuch--get headers "Subject" "")))
+                  (cons 'from (notmuch--short (notmuch--get headers "From" "")))
+                  (cons 'date (notmuch--short (notmuch--get headers "Date" "")))
+                  (cons 'message-id (notmuch--short (notmuch--get mail "id" ""))))))))
+
 (define-command (notmuch-show-activate)
   "Toggle the fold at point, save the attachment at point, or toggle the message."
   (interactive)
   (let ((action (notmuch--show-action-at-point)))
-    (cond ((not action) (notmuch-show-toggle-message))
-          ((eq? (car action) 'attachment) (notmuch-show-save-attachment))
+    (cond ((and action (eq? (car action) 'attachment)) (notmuch-show-save-attachment))
+          ((not (and action (eq? (car action) 'fold))) (notmuch-show-toggle-message))
           (else (let* ((entry (notmuch--show-current-entry)) (n (cdr action)) (open (vector-ref entry 4)))
                   (vector-set! entry 4 (if (memv n open) (filter (lambda (id) (not (= n id))) open) (cons n open)))
                   (notmuch--show-render entry (cons 'fold n)))))))

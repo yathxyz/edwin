@@ -94,7 +94,11 @@ the session. `M-x notmuch-address-refresh` clears that cache without reindexing 
 This is a local first version, not an Emacs package replacement. There is no Tree
 or unthreaded view, mail retrieval, tag undo, forwarding, outgoing attachments,
 or MIME editor. Show prefers a text alternative; HTML-only content is reduced
-to plain text without fetching remote content. Attachments are saved as bytes to
+to plain text without fetching remote content. Attached, one redraw converts at most
+`notmuch-show-html-text-limit` characters of HTML, so edwind ends a frame's command
+within its 2 s; a larger part is named, not converted. Attached views add one
+`[HTML part N: …]` line per HTML part; `notmuch-show-html-part` on edwind returns the
+part at such a line, as untrusted text of at most 2 MiB, for a Workbench page. Attachments are saved as bytes to
 an explicitly chosen new file (up to 4 MiB, under a writable root on edwind).
 On Unix the destination filesystem must support hard links. Attached saves require Linux
 with `/proc/self/fd`: staging, publication and cleanup use the same open directory, so an
@@ -107,8 +111,9 @@ ordinary ASCII mailbox addresses (no address groups or SMTPUTF8).
 
 The integration test drives standalone and attached terminal frames against separate
 synthetic Maildirs. It uses a private sendmail sink, never a real mailbox or transport.
-The fixtures in `tests/fixtures/html` (hostile markup, ISO-8859-1, wrong and unknown charsets) and two
-generated oversize messages pin today's text rendering of HTML; their remote URLs name a loopback
+The fixtures in `tests/fixtures/html` (hostile markup, ISO-8859-1, wrong and unknown charsets) and
+generated large and oversize messages pin the text rendering of HTML and, attached, the exact HTML
+`notmuch-show-html-part` returns to a frame and what it refuses; their remote URLs name a loopback
 receiver that must see no connection.
 Run the packaged binaries with their fixture hub using:
 

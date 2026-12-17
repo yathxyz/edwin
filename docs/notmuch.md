@@ -36,6 +36,12 @@ The bindings use live command names, not copies of procedures. With the search v
 `edwinclient -e '(procedure-source notmuch-first-thread)'` shows the Scheme for `<`.
 Redefining that command on edwind changes what `<` does in the already-open view.
 
-HTML is displayed only as text; no remote content is requested. There is no decryption, signing,
+HTML is displayed only as text; no remote content is requested. Attached, edwind must finish a
+frame's command within 2 s, so one redraw converts at most `notmuch-show-html-text-limit` (262,144)
+characters of HTML; a part past that shows `[HTML part N: too large to show as text]`. Attached
+views also add a line per HTML part, `[HTML part N: H opens it as a page]`, for the Workbench mail
+page of [the HTML mail design](design/mail-html.md); `H` arrives with that page. On edwind,
+`(notmuch-show-html-part NAME POINT VERSION)` returns the part's HTML, unrendered, at most 2 MiB.
+There is no decryption, signing,
 or signature verification. See the [module README](../modules/notmuch/1.0.0/README.md) for
 configuration, keys, limits and the isolated integration test.
