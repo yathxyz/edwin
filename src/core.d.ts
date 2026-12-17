@@ -3273,21 +3273,9 @@ interface VcApi {
   /* ask once, fresh, whether to save TARGETS (by default saveTargets), named in the question, before DOING, and
      save exactly them on y (true once saved); CANCEL ends the question */
   offerSave(r: VcRepo, doing: string, targets?: VcSaveTarget[], cancel?: EdPromptCancel): Promise<boolean>;
-  /* the conflicts git's or jj's markers mark in a text, in order */
-  conflicts(text: string): VcConflict[];
 }
 /* vc.ts: a changed buffer to offer to save, as it was when listed */
 interface VcSaveTarget { b: EdBuffer; file: string | null; ver: number; dirty: number }
-/* vc.ts: a conflict between markers, from its opening marker's line start to the end of its closing marker's
-   line; its two sides as they are kept (jj's side #1 and #2), or, for one that is malformed, why (style null). */
-interface VcConflict {
-  start: number;
-  end: number;
-  style: 'git' | 'jj' | null;
-  ours: string;
-  theirs: string;
-  why: string | null;
-}
 
 /* vc-diff.ts: a unified diff as files and hunks, and the partial patches staging applies. A hunk's lines keep
    their first character (' ', '-', '+', '\'); a path is unprefixed and unquoted, null for /dev/null; a mode is
