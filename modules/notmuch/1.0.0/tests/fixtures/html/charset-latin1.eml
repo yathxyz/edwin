@@ -1,0 +1,20 @@
+From: Hostile Sender <sender@example.org>
+To: Fixture Reader <reader@example.com>
+Date: Mon, 01 Dec 2025 10:00:00 +0000
+Message-ID: <edwin-html-latin1@example.org>
+Subject: Latin-1 alternative fixture
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="latin1-alt"
+
+--latin1-alt
+Content-Type: text/plain; charset=iso-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+Latin-1 plain: caf=E9 cr=E8me =A35.
+
+--latin1-alt
+Content-Type: text/html; charset=iso-8859-1
+Content-Transfer-Encoding: 8bit
+
+<p>Latin-1 HTML alternative: café.</p>
+--latin1-alt--

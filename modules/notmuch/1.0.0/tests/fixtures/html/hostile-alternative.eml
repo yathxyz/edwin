@@ -1,0 +1,65 @@
+From: Hostile Sender <sender@example.org>
+To: Fixture Reader <reader@example.com>
+Date: Mon, 01 Dec 2025 10:00:00 +0000
+Message-ID: <edwin-html-hostile-alternative@example.org>
+Subject: Hostile alternative fixture
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="hostile-alt"
+
+--hostile-alt
+Content-Type: text/plain; charset=utf-8
+
+Hostile alternative plain text wins.
+
+--hostile-alt
+Content-Type: multipart/related; boundary="hostile-rel-a"
+
+--hostile-rel-a
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<!doctype html>
+<html><head>
+<meta http-equiv="refresh" content="0; url=http://127.0.0.1:RECEIVER_PORT/refresh">
+<base href="http://127.0.0.1:RECEIVER_PORT/base/">
+<title>Title sentinel must not appear</title>
+<link rel="stylesheet" href="http://127.0.0.1:RECEIVER_PORT/style.css">
+<link rel="dns-prefetch" href="//prefetch.example.com">
+<link rel="preconnect" href="http://127.0.0.1:RECEIVER_PORT/preconnect">
+<style>@import url("http://127.0.0.1:RECEIVER_PORT/import.css");
+body { background: url(http://127.0.0.1:RECEIVER_PORT/background.png); }
+@font-face { font-family: x; src: url(http://127.0.0.1:RECEIVER_PORT/font.woff); }
+p::after { content: "Style sentinel must not appear"; }</style>
+<script>document.write("Script sentinel head");</script>
+</head>
+<body onload="fetch('http://127.0.0.1:RECEIVER_PORT/onload')">
+<p>Hostile HTML visible paragraph.</p>
+<script type="text/javascript">document.title = "Script sentinel body";</script>
+<img src="http://127.0.0.1:RECEIVER_PORT/pixel.gif" width="1" height="1" alt="Tracking pixel alt">
+<div style="background-image: url('http://127.0.0.1:RECEIVER_PORT/inline-style.png')">Inline style block text.</div>
+<form action="http://127.0.0.1:RECEIVER_PORT/form" method="post"><input name="q" value="Form value sentinel">
+<button formaction="http://127.0.0.1:RECEIVER_PORT/formaction">Form button label</button></form>
+<p><a href="http://127.0.0.1:RECEIVER_PORT/spoofed" target="_blank">https://bank.example.com/login</a></p>
+<p><a href="javascript:alert('Javascript sentinel')" onclick="alert('Onclick sentinel')">Javascript link label</a></p>
+<iframe srcdoc="&lt;p&gt;Srcdoc sentinel&lt;/p&gt;" src="http://127.0.0.1:RECEIVER_PORT/frame"></iframe>
+<iframe src="http://127.0.0.1:RECEIVER_PORT/nested"><p>Iframe fallback text.</p></iframe>
+<object data="http://127.0.0.1:RECEIVER_PORT/object.bin">Object fallback text.</object>
+<embed src="http://127.0.0.1:RECEIVER_PORT/embed.bin">
+<img src="cid:logo@example.org" alt="Inline logo alt">
+<map name="m"><area href="http://127.0.0.1:RECEIVER_PORT/area" alt="Area alt sentinel" shape="rect" coords="0,0,1,1"></map>
+<svg><a xlink:href="http://127.0.0.1:RECEIVER_PORT/svg-link"><text>SVG link label</text></a><script>alert("Script sentinel svg")</script></svg>
+<p>Escape probe &#27;[2J&#x1b;]0;title&#7; done.</p>
+<p>Bidi probe &#x202E;txet desrever&#x202C; done.</p>
+<p>Hostile HTML closing paragraph.</p>
+</body></html>
+
+--hostile-rel-a
+Content-Type: image/gif
+Content-ID: <logo@example.org>
+Content-Disposition: inline
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+--hostile-rel-a--
+
+--hostile-alt--

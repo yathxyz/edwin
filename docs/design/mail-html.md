@@ -35,7 +35,9 @@ All reading is in [`notmuch.scm`](../../modules/notmuch/1.0.0/notmuch.scm). Edwi
   `notmuch show --format=json --decrypt=false --include-html --part=0`.
 - **Limits.** `process-run-async` captures at most 4 MiB per stream; more is a `process-error`
   ([threads.md](../threads.md#asynchronous-processes)). A thread whose JSON (HTML included)
-  exceeds 4 MiB therefore fails to open today.
+  exceeds 4 MiB therefore fails to open today. Attached, a command from a frame also has a 2 s
+  deadline on edwind: an HTML-only part of about 2 MiB takes longer than that to convert to text, so
+  its thread does not open ("Timed out: the command passed its deadline").
 - When attached, notmuch commands are `:where 'server`. Row commands carry `server-row-target`,
   which `server/threads.mts` refuses unless the frame's buffer version matches the daemon's.
 
@@ -165,7 +167,7 @@ handles links outside the frame. Cost: artifact keyboard handoff is bridge scrip
 | Fake host prompts drawn by CSS | Cannot be stopped inside the frame. The host labels the pane "HTML from this message" above it, with From and Subject shown as escaped text. |
 | `cid:` references | Not resolved; `img-src data:` refuses the scheme (deferred, below). |
 | Huge or deeply nested messages | 2 MiB cap on the daemon and in Workbench; the 4 MiB capture limit behind it. |
-| Character sets | notmuch's JSON gives the part as Unicode text; `srcdoc` is a string, so the mail's own charset declaration has no effect. Workbench refuses an ill-formed string (`isWellFormed`). |
+| Character sets | notmuch converts known charsets, drops bytes invalid in a declared UTF-8 and passes an unknown charset's bytes through; Edwin replaces malformed UTF-8 with U+FFFD. `srcdoc` is a string, so the mail's own charset declaration has no effect. Workbench refuses an ill-formed string (`isWellFormed`). |
 | Control and bidi characters in headers or links | Shown escaped by `visibleControls`, as for artifacts. |
 
 **Sanitising still needed**, as DOM removal on the inert parse, never string rewriting: every
@@ -286,8 +288,6 @@ HTML; `format=flowed`; signing; keeping mail pages after a reload.
 
 ## Unverified
 
-- That notmuch's JSON gives `text/html` content already converted to UTF-8 for every declared
-  charset, and what it does with an unknown one.
 - That `show --format=json --include-html --part=N` returns the part with its `content`.
 - That daemon Scheme can compare a version with `sb.ver` as `server/threads.mts` does; if not,
   the core step adds that check too.
