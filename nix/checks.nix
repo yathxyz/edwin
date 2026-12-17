@@ -727,13 +727,14 @@ in
   # refused with the git command to run; z i with nothing staged. A [core "x"] bare = true not taken as bare; a
   # worktree's refs/worktree/ ref to a branch read in that worktree; an upstream rewound while the witness reads
   # the worktrees stale; a stash git dropped by mistake and already put back not stored twice.
-  # Fetch, pull and push (test/vc-remote.test.mts), against local bare remotes and a loopback HTTP server: p u
-  # setting the upstream, its progress in *vc-process*; F u fast-forward, merged and with a conflict, git's
-  # divergence refusal; f u and f a; a rejected push, p f asking (n pushes nothing), a stale lease refused, the
-  # forced push; the repository's own uploadpack, receivepack, gitProxy, alternateRefsCommand, vcs helper, ext::
-  # remote, sshCommand, askPass and credential helpers running nothing, the user's sshCommand and helper running
-  # instead, no prompt waited for; a detached HEAD, a local upstream, a second operation (also while the first
-  # readies), a jj workspace and the replay refused.
+  # Fetch, pull and push (test/vc-git-remotes.test.mts): Scheme commands over the write interface, against local
+  # bare remotes and a loopback HTTP server. A device key runs f u, f a, F u and p u unasked; a macro, queued or
+  # unread keys and a page or Scheme start ask or are refused; the upstream or branch moved before dispatch is
+  # stale; F u sets the upstream only after consent and names merge or rebase; p f asks always, names the commits
+  # it discards and leases an explicit commit; cancel during a push is unknown; the repository's own transport
+  # programs, a dash-named remote, a group shadowing a remote, a fetch refspec outside its refs and an untrusted
+  # push to a local path refused; credentials never prompted; hostile Scheme (retained, foreign or misread
+  # targets, its own remote or refspec, its own consent) refused; a second write and the replay refused.
   # jj's remotes and bookmarks (test/vc-jj-remote.test.mts), against local bare remotes: f f and f a (jj git fetch),
   # b c with names that would be switches, b s asking before a backwards or sideways move, p p pushing the
   # bookmarks at point (a new one tracked) and asking before a sideways or backward move on the remote (n pushes
@@ -828,12 +829,12 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
         node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-git-remotes.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-sequencer,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-remotes,vc-git-sequencer,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
         EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off' \
-          ${edwin}/edwin/test/vc-{remote,rebase}.test.mts
+          ${edwin}/edwin/test/vc-rebase.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';

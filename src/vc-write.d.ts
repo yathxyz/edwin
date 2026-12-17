@@ -53,6 +53,8 @@ interface VcWritePrepared {
   question?: string;
   name: string;
   remote?: boolean;
+  /* the common git directory a remote command shares with linked work trees: one such command at a time there */
+  shared?: string;
   /* runs after its command has ended, as a remote write does (a commit whose hooks may take long): commit! returns
      pending, and the host says the outcome */
   background?: boolean;
@@ -76,6 +78,8 @@ interface VcWriteOp {
   operands: readonly (VcWriteKind | readonly VcWriteKind[])[];
   rest?: VcWriteKind;
   outward?: boolean;
+  /* the command an outward kind runs unasked for: only the device key the host dispatched to it counts */
+  command?: string;
   prepare(repo: VcRepo, operands: VcWriteOperand[], options: SchemeValue[], view: VcWriteView): Promise<VcWritePrepared>;
 }
 /* Host code that reads in the minibuffer what a write acts on (a ref, a stash): the selected view B as the write

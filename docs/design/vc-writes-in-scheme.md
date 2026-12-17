@@ -1316,12 +1316,183 @@ Accepted limits, plainly:
     which keeps row 4's rules, not row 10's: it is not `fresh`, so a finish that is not a fresh `C-c C-c` is asked
     about rather than refused, and the message is not seen by the plan's witness.
 
+Row 12 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-remotes.test.mts`, which replaces
+`test/vc-remote.test.mts`):
+
+- Seven kinds, all `outward` and `remote` (run through `background()`, pending, the host says the outcome):
+  `git-fetch` (one `remote` target), `git-fetch-all` (none), `git-pull` (none: the host reads the upstream),
+  `git-pull-setup` (one `ref` target, a remote-tracking branch), `git-push` (none), `git-push-setup` (one `remote`
+  target) and `git-push-force` (none, class `destructive-outward`). None takes options. The setup kinds exist
+  because a kind's operand count is fixed. Scheme's five commands (`git-fetch`, `-fetch-all`, `git-pull`,
+  `git-push`, `-push-force`) call `%git-ref-read`, which returns the kind with its targets: the setup kind when the
+  branch has no upstream, after the native prompts ("Fetch from remote", "Set upstream of B and push to remote",
+  "Set upstream of B and pull from"). A target carries the command it was read for (`read`), and each kind refuses a
+  target read for another ("git-fetch: a remote read for another command").
+- Consent. Fetch, pull and plain push take the starting key (`takeFreshKey`): a device key on the view as it is runs
+  them with no question, and only when the host dispatched that key to the kind's own command (`EdFreshKey.command`
+  against `VcWriteOp.command`: `git-fetch`, `git-fetch-all`, `git-pull`, `git-push`; jj's `jj-git-fetch`, … alike).
+  A command of Scheme's own that calls `vc-write-run` for the kind is asked, and so is `M-x git-fetch`. Any other
+  start (a macro, queued or unread keys, Scheme's `call-interactively`, a page's `<cmd:…>`) asks a fresh y. Force
+  push is `destructive-outward`, so it asks even after a device key. The question names the remote, its effective
+  URL (`git remote get-url --all`, so `insteadOf` and `pushInsteadOf` applied; for a push every push URL; user info,
+  query and fragment removed), the proxy git reaches it through when one is set (any scope), and what moves: "Fetch
+  from origin (URL: +refs/heads/*:refs/remotes/origin/*)?" (each remote's refspecs; a remote with none fetches its
+  HEAD to FETCH_HEAD alone), "Pull origin/trunk, tracked as origin/main (URL) into main (rebase; set it as
+  upstream)?" (the tracking name only when it differs), "Push main to origin/main (URL) at 1a2b3c4?". A fetch question
+  past 512 characters is refused, not shortened; a force push names hashes, then refuses.
+- Freshness. The question, the initial witness and git's argv are built from one reading of the remote
+  (`remoteRead`: its name, URLs, push URLs, refspecs, every transport setting and the symbolic refs under its
+  tracking refs, in `sig`). The witness re-reads at dispatch: for a fetch, each remote by name (so `f a`'s remotes
+  swapping is stale even when their URLs are equal); for a pull, HEAD and its branch, the pull settings, the
+  upstream and its raw settings, the remote-tracking ref and the remote; for a push, the branch, its commit, the
+  upstream, the remote-tracking ref and the remote; for a setup's upstream write, the branch, its commit and its
+  raw upstream settings. Any change is `stale`, and git does not run.
+- Pull is a fetch of the upstream branch alone (`fetch … --end-of-options REMOTE refs/heads/X`), then row 11's merge
+  or rebase plan on the commit fetched, read from `FETCH_HEAD`'s porcelain line, so the commit is pinned and row 11's
+  guards (in-progress refusal, clean tree for a rebase, post-checks, conflict and stop texts) apply. The mode comes
+  from `branch.B.rebase`, else `pull.rebase`, and `pull.ff`, parsed as git pull parses them (`maybeBool`: any case
+  of true/yes/on, false/no/off, '' false, an integer with an optional unit); a value git refuses is refused in git's
+  words ("invalid value for 'pull.rebase': 'foo'", `preserve` among them), `merges`/`m` is refused (git pull in a
+  terminal), `interactive`/`i` is refused pointing at `r i`. A rebase pull rebases `--onto=FETCHED FORK` where FORK is
+  `git merge-base --fork-point TRACKING HEAD`, read at prepare (before the fetch moves TRACKING), as git pull does;
+  with no fork point, onto the commit fetched. Project trust the merge or rebase needs (drivers, hooks:
+  `Vc.writeTrust`) is asked before the fetch child; declined, nothing is fetched. A merge or rebase refused before
+  its child spawns (trust revoked, stale) is "Fetched X; not merged: …", not "the write may have happened". Diverged
+  with nothing configured, or with `pull.ff=only`, is refused after the fetch, as git refuses it, and before any
+  upstream is written. The merge message is git pull's ("Merge branch 'main' of URL"). A setup pull writes the
+  upstream after the fetch, once the diverged and `pull.ff=only` checks pass, and before the merge or rebase plan
+  is built, never before consent; a refusal of that plan afterwards (clean tree, an operation begun) leaves it
+  written.
+  This overrides the open question's recommendation to keep `git pull` as one child, as the task asked.
+- The upstream a setup gives (pull and push) is one `git branch --set-upstream-to=TRACKING -- B` when the
+  remote-tracking ref is there (git writes `.remote` and `.merge` together, `.rebase` under its own
+  `branch.autoSetupRebase`), else the `config --local --no-includes --replace-all` writes of row 12's first cut. It
+  is read again afterwards: an upstream that is not the one planned (a worktree's own setting, another write) is
+  `unknown`.
+- Push pins `<oid>^{commit}:refs/heads/X` (`push --porcelain --no-follow-tags --no-signed --no-mirror --no-atomic
+  --end-of-options REMOTE OID^{commit}:REF`): a bare hex source is a ref name first to git, so a branch named as the
+  commit would be pushed instead; `^{commit}` is an object expression no ref shadows. `remote.N.push`,
+  `push.default`, `push.followTags` and mirror settings push nothing else. A setup push writes the upstream after the
+  push. Force push adds `--force-with-lease=REF:OID`, OID the remote-tracking commit the question showed; the
+  question names up to three lost commits (`rev-list OID..LEASE`) "and N more". In a shallow clone, a commit of
+  `OID..LEASE` with no parents here (the shallow boundary) refuses it: the count would stop there. A lease someone
+  pushed past is rejected by git, and said so.
+- Outcomes. A fetch's porcelain `!` lines are refusals, not updates: they are not counted or post-read, and are
+  named with why (a tag: would clobber existing tag; otherwise non-fast-forward when the old commit is not an
+  ancestor), with git's reason; such a fetch is `rejected`, one that reports updates then fails otherwise is
+  `unknown`; `done` only after the post-read finds every updated ref where git's porcelain said it put it. git's
+  reason (`reason`) takes the indented lines a sentence goes on with ("…; try running 'git remote prune origin' to
+  remove …"). A push whose URLs report different results is `unknown`; with several push URLs the message says the
+  update one made, not another's "already there"; a rejected ref (non-fast-forward, stale lease, the remote's hook)
+  is `rejected`; a push that ends with no status line is `unknown` ("Not known whether main was pushed…") unless git
+  says it did not reach the remote's repository (credentials, host, path), which is `unreached` or `failed`; "remote
+  failed to report status" is `unknown`; a push whose tracking ref is not at the source afterwards is `unknown`.
+  Cancel during a push kills git: `unknown` ("Killed by KILL; the write may have happened"). A credentials failure is
+  `unreached` with "git asks no credentials here: … (git fetch in a terminal asks them)".
+- Waiting. A remote child that prints nothing for `Vc.remoteQuiet` (20 s) has the echo area say "Fetching origin:
+  waiting on the remote, nothing from it for 20 s: M-x list-jobs, then c, cancels it", again after each such stretch; the
+  30-minute bound stays.
+- The busy slot. Besides `Vc.busy` (per root), each remote kind names its common git directory (`prepared.shared`,
+  `Vc.commonDir`): while one runs, a fetch, pull or push (and so a setup's upstream write) in any work tree sharing
+  that directory is refused, at prepare and before asking or running.
+- The isolated read configuration now carries `remotes.*`, `remote.*.skipfetchall` and `branch.autosetuprebase`:
+  without them the group check, `f a`'s skip list and the setup rebase read nothing, silently. They are names and
+  booleans; no program or file is named by them.
+
+Deviations from the native commands:
+
+  - `F u` is fetch plus `m m`/`r u`, not `git pull`: its conflict and stop texts are row 11's, and a pull during a
+    merge or rebase is refused with that operation's keys. It does not stash: with `rebase.autoStash` a dirty tree is
+    refused before asking (a rebase pull), and a merge pull is refused by git when the changes are in the way.
+  - In a trusted project `F u` runs the hooks `m m` and `r u` run (reference-transaction, pre-merge-commit,
+    prepare-commit-msg, commit-msg, post-merge); `git pull` runs them too, but the first cut ran none.
+  - A pull whose upstream is a local branch is refused ("m m merges it, r u rebases onto it").
+  - `f a` fetches the remotes by name with `--multiple`, honouring `skipFetchAll`, and passes `--no-prune-tags`.
+  - Remote rejections and unreachable remotes are process-errors, not messages.
+  - An untrusted project's push to a local path or `file://` URL is refused: git runs that repository's own hooks
+    for a local transport, and `core.hooksPath` does not reach them (local_repo_env clears it).
+  - An HTTP redirect is not followed (`http.followRedirects=false` for every transport child, unless the user's
+    own configuration or a trusted project's sets it): git's default follows the first request's redirect to any
+    host.
+  - The busy text is the interface's ("X still runs in this repository; nothing done").
+  - `M-x git-fetch` from a buffer that is not a Git view is refused, as in row 11.
+  - `branch.<n>.pushRemote` and `remote.pushDefault` are ignored: `p u` pushes to the upstream's remote, and the
+    question and the message name it.
+  - `p u` pushes to the upstream's branch, whatever its name: `main` whose upstream is `origin/trunk` pushes to
+    `trunk` (git's `push.default=simple` would refuse), and the question and the message say "origin/trunk".
+
+Threat list, checked:
+
+  - Transport programs: the repository's own `uploadpack`, `receivepack`, `core.gitProxy`,
+    `core.alternateRefsCommand`, any `vcs`, `sshCommand`, `askPass` and credential helpers are refused or dropped by
+    `transportEnv` (tested through f u, f a, F u and p u, with plain git as control). `GIT_SSH` is cleared and ssh
+    runs with `BatchMode=yes`; `ext::` is never allowed. Remote helpers: every URL (after `insteadOf`) must be
+    https, http, ssh (also scp-like), git or a local path, and any `remote.N.vcs` is refused naming the helper
+    (tested: `foo::`, `foo://`, `insteadOf` to `foo::`, `vcs=foo`, with `git-remote-foo` on PATH as control).
+  - Transport settings: for a network child, the repository's own (local, worktree, included) `http.*` (by URL
+    too), `remote.N.proxy`/`proxyAuthMethod`/`vcs`, `ssh.*`, `credential.*`, `protocol.*` and `fetch`/`transfer.bundleURI`
+    are refused, naming the key, in a project not trusted, at prepare (`Vc.transportConfig`) and again at spawn
+    (`transportEnv`). The allowlist: `credential.helper` (dropped, the user's kept), `protocol.version` (wire format
+    only) and `url.*.insteadOf` (its URL is the one shown and checked). Not in the class: `submodule.*` (no
+    recursion), `uploadpack.*`/`receive.*` (serving side), `core.sshCommand`/`askPass` (overridden). In a trusted
+    project they apply, and the question names the proxy. The user's global and system settings apply (tested: a
+    global `http.proxy` is used in a project not trusted; a repository's `http.proxy`, `remote.origin.proxy`,
+    `http.<url>.proxy`, `http.cookieFile` with `saveCookies`, `sslVerify`, `extraHeader`, `curloptResolve`,
+    `followRedirects`, `sslCAInfo` and an included `http.proxy` refused, the proxy server and the cookie file
+    untouched).
+  - Redirection: the question shows the effective URL; `insteadOf` and a `pushurl` that differs are both shown and
+    witnessed (a change before dispatch is `stale`, tested); an HTTP redirect is not followed (tested against a
+    loopback server redirecting to another; the user's own `followRedirects=true` is honoured).
+  - Display: user info, query and fragment are not shown; a configured URL or rewrite holding a line feed is refused
+    (git lists URLs a line).
+  - Submodules: `--no-recurse-submodules`, `submodule.recurse=false`.
+  - Hooks: a fetch runs none; a push's `pre-push` only in a trusted project; the remote's own hooks for a local
+    remote only in a trusted project (see deviations); a pull's merge or rebase hooks only in a trusted project, its
+    trust asked before the fetch.
+  - Names: remotes and branches with control characters, U+FFFD or a leading `-` are refused; a remote that a group of
+    the same name shadows is refused; a fetch refspec writing outside `refs/remotes/N/` is refused; a symbolic ref
+    under `refs/remotes/N/` (but `HEAD` naming one there) is refused for fetch and push alike (a fetch skips one, a
+    push's tracking update writes through it, tested).
+  - Refspecs and leases: explicit `OID^{commit}:refs/heads/X` (tested with a branch named as the commit);
+    `--force-with-lease=REF:OID`; a shallow boundary inside `SOURCE..LEASE` refused.
+  - Consent: a device key counts for its own command alone (tested with a Scheme command of its own).
+  - No hang: `GIT_TERMINAL_PROMPT=0`, askpass empty, ssh batch mode, a 30-minute bound, the terminal hint on
+    `unreached` (tested against a loopback server answering 401), and the waiting message after `Vc.remoteQuiet`
+    of silence (tested against one that never answers).
+  - Races: one remote command per common git directory and one write per root while it runs; between the last
+    witness and git's own reads another process can still move a ref or a setting, which the lease (force push), the
+    post-read (`unknown`) or the upstream's read-back (`unknown`) catches.
+
+Guards removed in a scratch copy (a `git worktree add`), each making its test fail: pull's `outward` class (a macro's
+y pulled), force push's `destructive-outward` class (a device key force-pushed unasked), the push witness and the
+pull witness (a move before dispatch ran git), the explicit lease (`--force` pushed past someone's commit), the group,
+refspec and untrusted local push refusals, the check that a fetch's remote was read for `f u`, and each of the
+review cases at the end of the suite (`review A` … `review S`) with its own fix reverted.
+
+Accepted limits, plainly:
+
+  - Writes outside Edwin: between the witness and git's own reads another process can change the configuration;
+    git reads it again itself. The lease, the post-read and the read-back catch what moved refs or the upstream; a
+    changed URL in that window is not caught.
+  - A remote command in one work tree does not hold off a local write (merge, rebase, commit) in another work tree
+    of the same repository: those write that work tree's HEAD and index, and refs a fetch does not write
+    (`refs/heads/*`), so the two do not touch the same refs; a branch's upstream settings written by the other work
+    tree's branch commands are caught by the setup's witness.
+  - Several push URLs are all pushed to; the question lists them, and mixed results are `unknown`.
+  - The pull's merge message names the URL as the question shows it (user info, query and fragment removed), not
+    git's raw URL.
+  - A trusted project's own transport settings apply; only a proxy is named in the question.
+  - Tags: a fetch follows tags as git's configuration says (`tagOpt`, auto-follow), and the question does not name
+    them; a tag git refuses to move is named in the outcome.
+  - Redefining the command itself (`git-push`) in Scheme still runs it unasked on its key: the key is bound to the
+    command's name, not its definition.
+
 ## Open questions
 
 | Question | Recommendation |
 |---|---|
 | Should the process primitives (`make-process`, `call-process`, `shell-command`) be gated, given they bypass this interface? | Yes, but as its own change under row 17, not here. Recommend they require the starting fresh key or a fresh y when the caller was not started by a device key. Until then, describe this interface as a guarantee for the write path, not a sandbox. Once they are gated, revisit the starting-key rule for outward operations. |
 | Should Scheme be able to supply commit message text, for example from an agent? | No. Scheme may insert text into the host message buffer like any other buffer. The message stays in a buffer the user sees until a fresh key finishes it. That key may be a rebound one (see Commit messages), and the commit is local. |
-| Can `git pull` stay one child, or should it become fetch plus merge or rebase? | Keep `git pull`. The plan reads `pull.rebase` and `branch.NAME.rebase` and names the result in the question. Its upstream write moves to dispatch. |
+| Can `git pull` stay one child, or should it become fetch plus merge or rebase? | Overridden by row 12 (see Row 12 as built): fetch of the upstream branch, then row 11's merge or rebase on the commit fetched. The recommendation was: keep `git pull`; the plan reads `pull.rebase` and `branch.NAME.rebase` and names the result in the question; its upstream write moves to dispatch. |
 | Should branch delete use `update-ref -d` like tags? | Overridden by row 8 (see Row 8 as built): it uses `update-ref -d` with the old oid, then removes the config section, and checks where the branch is in use itself. The recommendation was: no; `branch -D` also removes the branch's config section; keep it and recheck the oid in `beforeWrite`; the remaining window is local and small. |
 | Should a local write be cancellable after spawn? | No. Killing Git mid-write leaves locks and half-applied state. Make it non-cancellable with its existing timeout; cancel remote operations only. |

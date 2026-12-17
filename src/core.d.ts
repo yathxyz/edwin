@@ -1256,6 +1256,8 @@ interface EdKeyEvent {
 interface EdFreshKey {
   readonly frame: EdFrameState; readonly window: EdWindow | null | undefined; readonly generation: number;
   readonly buffer: EdBuffer; readonly ver: number; readonly pt: number; readonly locals: unknown;
+  /* the command the host dispatched the key to */
+  readonly command: SchemeValue;
 }
 /* An entry of the key queue: K, typed by the user (REAL) or replayed. */
 interface EdQueuedKey {
@@ -3248,6 +3250,17 @@ interface VcApi {
   untrusted(e: unknown): boolean;
   /* whether git SUB, a write run now in R with its hooks, would find one to run (R trusted, a hook there) */
   hooked(r: VcRepo, sub: string): Promise<boolean>;
+  /* the settings of every scope that bear on git's transport (TRANSPORT_SETTINGS), R's own (local, worktree and the
+     files they include) marked LOCAL; refused, naming it, a setting R's own configuration may not make (R not
+     trusted) */
+  transportConfig(r: VcRepo): Promise<{ key: string; value: string; local: boolean }[]>;
+  /* R's common git directory, the one its linked work trees share */
+  commonDir(r: VcRepo): Promise<string>;
+  /* git SUB run in R as a write: true when its drivers or hooks may run (trust asked, as the command loop asks it,
+     when it needs it); refused (untrusted) when declined */
+  writeTrust(r: VcRepo, sub: string): Promise<boolean>;
+  /* how long, in ms, a remote command may print nothing before Edwin says it waits on the remote */
+  remoteQuiet: number;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;

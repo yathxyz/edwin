@@ -738,6 +738,17 @@ test('a repository naming its own transport programs: receivepack and uploadpack
     n = proc.calls.length; m = marked();
     await keys('f a');
     await done(m);
+    /* a project not trusted: its own protocol settings refused before jj runs */
+    assert.match(lastMessage(), /'s own configuration sets protocol\.allow, which a project not trusted may not set for git's transport/);
+    assert.equal(ops(n, 'git', 'fetch').length, 0);
+    /* a trusted one: jj runs, git refuses the transport (protocol.ext.allow=never) */
+    Ed.host.storage.set(`project-trust:${fs.realpathSync(ws)}`, 'yes');
+    try {
+      await keys('g r');
+      m = marked();
+      await keys('f a');
+      await done(m);
+    } finally { Ed.host.storage.remove(`project-trust:${fs.realpathSync(ws)}`); }
     assert.match(lastMessage(), /^process-error: jj git fetch failed \(exit 1\): /);
     assert.match(Ed.getBuffer('*vc-process*').text, /transport 'ext' not allowed/);
     assert.ok(!ranMark('ext'), 'no ext:: command ran');
@@ -1050,8 +1061,10 @@ for (const subcommand of ['fetch', 'push']) {
   });
 }
 
-/* The starting key counts only where it was pressed: on this view, in this window, with point where it was. A
-   command that first goes to another view, another window on the same log, or moves point asks. */
+/* The starting key counts only where it was pressed: on this view, in this window, with point where it was, and for
+   the command it was bound to. The key is bound to jj-git-fetch itself; a pre-command hook goes to another view,
+   another window on the same log, or moves point, after the key was read. 'version' reads the log again, which
+   needs a command of its own: that asks because the key is not bound to jj-git-fetch, and because the view moved. */
 for (const change of ['none', 'buffer', 'window', 'point', 'version']) {
   test(`jj fetch asks after a device start from a different ${change}`, async () => {
     const name = `starting-key-${change}`, dir = path.join(root, name);
@@ -1072,9 +1085,14 @@ for (const change of ['none', 'buffer', 'window', 'point', 'version']) {
            (goto-char p))`;
     try {
       Ed.setWindowBuffer(b);
-      ed.eval(`(define-command (test-jj-starting-key) (interactive) ${prepare} (jj-git-fetch))
-        (set-command-cooperative! 'test-jj-starting-key)
-        (global-set-key "<f16>" 'test-jj-starting-key)`);
+      if (change === 'version')
+        ed.eval(`(define-command (test-jj-starting-key) (interactive) ${prepare} (jj-git-fetch))
+          (set-command-cooperative! 'test-jj-starting-key)
+          (global-set-key "<f16>" 'test-jj-starting-key)`);
+      else
+        ed.eval(`(define test-jj-starting-once #t)
+          (set! pre-command-hook (list (lambda () (when test-jj-starting-once (set! test-jj-starting-once #f) ${prepare}))))
+          (global-set-key "<f16>" 'jj-git-fetch)`);
       /* the log the key is pressed on is out of date: reading it again changes its text */
       if (change === 'version') jj(dir, 'describe', '-m', 'described after the log was read');
       const mark = marked(), n = proc.calls.length;
@@ -1091,7 +1109,7 @@ for (const change of ['none', 'buffer', 'window', 'point', 'version']) {
       await ed.keys('n');
       assert.equal(lastMessage(), 'Nothing fetched');
       assert.deepEqual(ops(n, 'git', 'fetch'), []);
-    } finally { if (spare) { Ed.selectWindow(original); Ed.deleteWindow(spare); } }
+    } finally { ed.eval("(set! pre-command-hook '())"); if (spare) { Ed.selectWindow(original); Ed.deleteWindow(spare); } }
   });
 }
 

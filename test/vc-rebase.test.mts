@@ -440,7 +440,7 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   /* while the todo is open the repository is busy */
   const todo = E.current;
   visit(path.join(work, 'b.txt'));
-  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), /^Rebasing main interactively from [0-9a-f]+ c2 still runs in .*: see \*vc-process\*$/);
+  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-rebase-interactive')))), /^Rebasing main interactively from [0-9a-f]+ c2 still runs in .*: see \*vc-process\*$/);
   Ed.setWindowBuffer(todo);
   await keys('C-c C-k');
   await until(() => lastMessage() === 'Rebase aborted (C-c C-k): nothing changed', 'the todo abort result');

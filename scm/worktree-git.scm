@@ -1,4 +1,4 @@
-;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets, discards, commits, merges, cherry-picks, reverts and rebases
+;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets, discards, commits, merges, cherry-picks, reverts, rebases, fetches, pulls and pushes
 
 ;; b b, b c, b n, b m, b x, t t, t x, z z, z i, z a, z p, z k, O s, O m and O h
 ;; in a Git status or log view: the host reads in the minibuffer what each acts
@@ -22,6 +22,10 @@
 ;; progress; m a, A s, A a, _ s, _ a, r r, r s and r a go on with, skip in or
 ;; abort the one in progress. They run in the background: the host says when
 ;; they start and how they end (a conflict stops them, what to do then said).
+;; f u, f a, F u, p u and p f fetch, pull and push the same way: the host reads
+;; the remote (or, for a branch with no upstream, asks for one), the refs and
+;; the URL git will use, and runs them unasked only on the device key that
+;; started the command, else after a fresh y; a force push always asks.
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
                         (stash-pop . "popped") (stash-drop . "dropped")
                         (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")
@@ -29,7 +33,9 @@
                         (merge . "done: the merge is where it was")
                         (cherry-pick . "done: the cherry-pick is where it was")
                         (revert . "done: the revert is where it was")
-                        (rebase . "done: the rebase is where it was")))
+                        (rebase . "done: the rebase is where it was")
+                        (fetch . "fetched") (fetch-all . "fetched") (pull . "pulled")
+                        (push . "pushed") (push-force . "pushed")))
 (define (git--said view which outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -175,6 +181,21 @@
 (define-command (git-rebase-skip)
   "Skip the commit the rebase in progress stopped at (r s), after asking, with every uncommitted change it discards named, and go on with the rest."
   (git--step 'rebase 'skip))
+(define-command (git-fetch)
+  "Fetch from the current branch's upstream's remote, or one asked for (f u), in the background: its progress in *vc-process*."
+  (git--sequence 'fetch))
+(define-command (git-fetch-all)
+  "Fetch from every remote (f a), in the background."
+  (git--sequence 'fetch-all))
+(define-command (git-pull)
+  "Fetch the current branch's upstream and merge or rebase it into the branch (F u), as your git configuration says; a branch with no upstream is given one asked for. In the background: its progress in *vc-process*."
+  (git--sequence 'pull))
+(define-command (git-push)
+  "Push the current branch to its upstream (p u), or to a remote asked for, which becomes its upstream. In the background: its progress in *vc-process*."
+  (git--sequence 'push))
+(define-command (git-push-force)
+  "Force push the current branch to its upstream (p f), always after asking, with the commits it would discard named: --force-with-lease, so a push someone made since is not overwritten."
+  (git--sequence 'push-force))
 (define-command (git-rebase-abort)
   "Abort the rebase in progress (r a), after asking, with every uncommitted change it discards named: the branch back where it was before it."
   (git--step 'rebase 'abort))
@@ -186,7 +207,8 @@
                                      git-commit git-commit-amend git-commit-reword git-commit-fixup
                                      git-merge git-merge-abort git-cherry-pick git-cherry-pick-skip git-cherry-pick-abort
                                      git-revert git-revert-skip git-revert-abort git-rebase git-rebase-upstream
-                                     git-rebase-continue git-rebase-skip git-rebase-abort))
+                                     git-rebase-continue git-rebase-skip git-rebase-abort
+                                     git-fetch git-fetch-all git-pull git-push git-push-force))
 (for-each set-command-cooperative! git--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) git--commands)
 (provide 'worktree-git)

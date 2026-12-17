@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- Git's fetch, pull and push commands (`f u`, `f a`, `F u`, `p u`, `p f`) are now Scheme in `scm/worktree-git.scm`,
+  with the same keys. A device key still runs fetch, pull and a plain push with no question, but only when it was
+  bound to that very command: started from a macro, queued or unread keys, `M-x`, Scheme (a command of its own that
+  asks for the operation) or a page they now ask, naming the remote, its URL (without a user name, password, query
+  or fragment), the proxy git goes through if any, and the refs or refspecs ("Fetch from origin
+  (https://example.org/x.git: +refs/heads/*:refs/remotes/origin/*)?", "Pull origin/main (https://example.org/x.git)
+  into main (merge)?"), and a fresh `y` is needed; a question too long to name them all is refused, not shortened.
+  If the branch, its upstream, its upstream settings or the remote's URL, refspecs or transport settings moved
+  between the reading the question was made from and git running, nothing is done ("… changed since the plan;
+  nothing pushed"). `F u` is now a fetch of the upstream branch followed by the merge or rebase of `m m` and `r u`:
+  the question says which, from your configuration; a value of `pull.rebase`, `branch.<name>.rebase` or `pull.ff`
+  that git refuses is refused with git's words ("invalid value for 'pull.rebase': 'foo'"), where Edwin used to
+  merge; `rebase=interactive` is refused (`f u`, then `r i`); a rebase pull replays the branch's own commits from
+  the fork point, as `git pull --rebase` does, so commits the upstream dropped are not brought back. Conflicts and
+  stops are said as `m m` and `r u` say them; a pull while a merge or rebase is in progress is refused with that
+  operation's keys; a branch whose upstream is a local branch is refused (`m m` merges it). `F u` with uncommitted
+  changes no longer stashes them when `rebase.autoStash` or `merge.autoStash` is set: a rebase pull is refused before
+  asking, and a merge pull is refused by git when they are in the way; stash them (`z z`) first. In a trusted
+  project `F u` now runs the hooks `m m` and `r u` run (reference-transaction, pre-merge-commit, prepare-commit-msg,
+  commit-msg, post-merge); where they or the repository's drivers need project trust, it is asked before anything is
+  fetched, and a merge refused after the fetch says "Fetched origin/main; not merged: …". On a branch with no
+  upstream, `F u` writes the upstream (one `git branch --set-upstream-to`, so `branch.autoSetupRebase` is honoured,
+  and the question then says rebase) after `y` (or a device key with no question), after the fetch, once the
+  check that the branches may be reconciled has passed (diverged with nothing configured, or `pull.ff=only`, is
+  refused first, upstream unwritten), and before the merge or rebase is planned: if that plan is then refused (the
+  tree is not clean for a rebase, another operation began), the upstream stays written. Declined, or refused before
+  the fetch, it is not written. `p u` pushes the commit the branch is at with an explicit refspec
+  (`<commit>^{commit}:refs/heads/x`, which no branch named as the commit can shadow), no tags and no other branch,
+  and sets the upstream after the push, unless another write set one meanwhile. `p f` now names up to three of the
+  remote commits it discards ("… discarding 5 commits of origin/main not in main: 1a2b3c4 fix, … and 2 more?") and
+  leases the exact commit it named; in a shallow clone whose history of the remote branch is cut short it is
+  refused. `f a` now fetches the remotes by name (`git fetch --multiple`), leaving out those
+  `remote.<name>.skipFetchAll` marks, and never prunes tags. Refused before asking: a remote that is also a remote
+  group (`remotes.<name>`); a URL, after `insteadOf`, whose transport is not https, http, ssh, git or a local path,
+  and a `remote.<name>.vcs` (a remote helper program); a URL holding a line break; a fetch refspec that writes
+  outside `refs/remotes/<name>/`, and a symbolic ref there (git would write through it); and, in a project not
+  trusted, a push to a repository on this machine (git would run its hooks) and any HTTP, proxy, credential, ssh,
+  protocol or bundle-URI setting of the repository's own configuration (`http.proxy`, `http.cookieFile`,
+  `http.sslVerify`, `http.extraHeader`, …), named in the refusal; your own global and system settings still apply.
+  An HTTP redirect is no longer followed, unless your own configuration sets `http.followRedirects`. A remote's rejection, an unreachable remote and a push cancelled while it
+  runs are now errors (the last one "the write may have happened"); a push whose connection went before git said
+  how it ended is "not known" rather than "Not pushed"; a fetch names the refs it did not update and why ("not
+  updated: refs/tags/v1 (would clobber existing tag)"), and git's reason is shown whole. A remote that says nothing
+  for 20 seconds is said in the echo area ("… waiting on the remote, nothing from it for 20 s: M-x list-jobs, then c, cancels
+  it"). While another write runs in the repository, or a remote command in another work tree of it, the message is
+  "… still runs in this repository; nothing done".
 - Git's commit commands (`c c`, `c a`, `c w`, `c f`) are now Scheme in `scm/worktree-git.scm`, with the same keys,
   message buffer and template. They now work only in a Git status or log view: `M-x git-commit` from a file buffer
   says "Not a Git or JJ view", and from a jj view "jj has its own commands…". Amending or rewording a commit a
