@@ -739,13 +739,23 @@ def open_draft(term, draft, stage):
     term.evaluate(f"(evil-emacs-state) (erase-buffer) (insert {draft_expression(draft)})")
 
 
+def expect_review(term, markdown):
+    """The send review is up, and lists the parts exactly when MARKDOWN."""
+    term.expect("Send review", "type yes to send", log=False)
+    if term.client:
+        # Read the daemon's review buffer: what a frame draws of it depends on presentation timing.
+        review = term.cli('(with-current-buffer "*notmuch send confirmation*" (buffer-string))')
+        require((PARTS_LINE in review) == markdown, f"Review (Markdown {markdown}): {review}")
+    elif markdown:
+        term.expect("Markdown review lists the parts", PARTS_LINE)
+    else:
+        term.expect("Plain review has no parts line", "Confirm sending", absent=(PARTS_LINE,))
+
+
 def send_open_draft(term, sink, markdown):
     term.evaluate(file_transport(sink), owner=True)
     term.keys("C-c", "C-c")
-    if markdown:
-        term.expect("Markdown review lists the parts", PARTS_LINE, "type yes to send")
-    else:
-        term.expect("Plain review has no parts line", "type yes to send", absent=(PARTS_LINE,))
+    expect_review(term, markdown)
     require(not sink.exists(), "Sent before confirmation")
     term.enter("yes")
     term.expect("Draft sent and filed", SENT, absent=("type yes to send",), log=False)
@@ -802,7 +812,7 @@ def refuse_markdown(term, setup, refusal, sink, restore):
     term.evaluate(restore, owner=True)
     # Still an unsent draft: it can be sent once the cause is gone.
     term.keys("C-c", "C-c")
-    term.expect("The refused draft can still be sent", PARTS_LINE, "type yes to send", log=False)
+    expect_review(term, True)
     term.keys("C-g")
     term.expect("Cancelled the retry", "Refused *Markdown* draft.", absent=("type yes to send",), log=False)
     require(not sink.exists(), "Cancelling the retry reached the sink")
