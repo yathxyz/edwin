@@ -3532,6 +3532,11 @@ abort for sequenced operations, with their state shown in the status buffer.
 - **Also changed:** the status buffer of vc-git.test.mts's fixture, which holds a merge conflict, now shows
   `Merging HASH side`, and its read-only check counts `rev-parse` among the reads (as does
   vc-stage.test.mts's `n` check).
+- **Since the write interface's row 11** (docs/design/vc-writes-in-scheme.md), all but `r i` are Scheme commands
+  over it (`scm/worktree-git.scm`, tests in test/vc-git-sequencer.test.mts), working in a Git status or log view
+  only. Merge and rebase pass `--no-autostash`, a rebase also `--no-update-refs --no-rebase-merges
+  --no-autosquash` and the commit it was asked onto, refused with uncommitted changes; skip and abort questions
+  name the files they discard; an abort runs no hook. docs/changes.md lists what changed.
 - **Checked by**, on ex44 (the build host): `nix build .#checks.x86_64-linux.edwin-vc` (147 passed, 0 failed,
   test/vc-sequencer.test.mts's 11 among them) and `nix build .#checks.x86_64-linux.edwin-typecheck` (passed);
   edwin-headless (21 passed) and edit-frame (24 passed), which load scm/evil.scm. With real git 2.55 and

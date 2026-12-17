@@ -1258,6 +1258,9 @@ Accepted limits, plainly:
   - The marker question names staged files git's `diff --check` reports; a marker git does not count (another
     marker size) is not asked about, as natively.
   - `r i` stays native; the shared helpers it uses (`seqSaid` over the new outcome, `rebaseEditor`) are the kinds'.
+  - A reword or squash message that `r r` or `r s` reaches is written in `rebaseEditor`'s buffer, shared with `r i`,
+    which keeps row 4's rules, not row 10's: it is not `fresh`, so a finish that is not a fresh `C-c C-c` is asked
+    about rather than refused, and the message is not seen by the plan's witness.
 
 ## Open questions
 

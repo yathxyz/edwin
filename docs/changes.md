@@ -53,8 +53,8 @@
   commit (pre-merge-commit): …"). After git, HEAD and its parents are checked: a merge, pick, revert or rebase that
   did not end as planned, or a failure after git changed something, is said as an error, not as done. A
   cherry-pick or revert of several commits takes them only from a Visual selection; a range typed at the prompt
-  is the only range. While one of them runs, the other write commands say "Merging other into main still runs in
-  this repository; nothing done".
+  is the only range. While one of them runs, a fetch, push or other write in the repository is refused, and they
+  are refused while one runs.
 
 ## 0.19.0
 

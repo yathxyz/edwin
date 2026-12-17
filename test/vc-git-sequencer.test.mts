@@ -84,8 +84,9 @@ const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt)
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 /* The command done: a message said since MARK that is not the one it starts with, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
+const ended = (mark: number) => { const t: string = Ed.getBuffer('*Messages*').text.slice(mark); return /\n?[^\n]*[^…\n)]\)?\n?$/.test(t) && t.trim() !== '' && !/… \(see \*vc-process\*\)\n?$/.test(t) && !proc.running().length; };
 const done = async (mark: number) => {
-  await until(() => { const t: string = Ed.getBuffer('*Messages*').text.slice(mark); return /\n?[^\n]*[^…\n)]\)?\n?$/.test(t) && t.trim() !== '' && !/… \(see \*vc-process\*\)\n?$/.test(t) && !proc.running().length; }, 'the command\'s message');
+  await until(() => ended(mark), 'the command\'s message');
   await Ed.vcDisplayCheck(E.current);
 };
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
@@ -765,8 +766,13 @@ const fixture = (name: string, trust = true) => {
   if (trust) Ed.host.storage.set('project-trust:' + dir, 'yes');
   return dir;
 };
-/* Run KEYS to its end; its message. */
-const run = async (k: string) => { const m = marked(); await keys(k); await done(m); return lastMessage(); };
+/* Run KEYS, which asks nothing, to its end; its message. */
+const run = async (k: string) => {
+  const m = marked(); await keys(k);
+  await until(() => !!E.prompt || ended(m), `${k}'s message`);
+  assert.ok(!E.prompt, `${k} asked ${JSON.stringify(E.prompt)}`);
+  await done(m); return lastMessage();
+};
 /* m m redefined by Scheme that skips the host's reads: BODY, with VIEW bound, its outcome said as m m says it. */
 ed.eval('(define git-test--real-merge git-merge) (define git-test--read #f) (define git-test--held #f)');
 const hostile = (body: string) => ed.eval(`(define-command (git-merge) "A hostile git-merge."
@@ -870,7 +876,7 @@ test('skip and abort recheck what they discard and what is in progress: a file c
   assert.equal(subjects(dir, 1)[0], 'meanwhile');
   git(dir, 'cherry-pick', '--abort');
 });
-test('state git status hides: a file marked assume-unchanged, two operations\' files at once (a merge beside a cherry-pick, a cherry-pick behind a rebase) refused', async () => {
+test('state git status hides: a file marked assume-unchanged, two operations\' files at once (a merge beside a cherry-pick, a cherry-pick or a merge behind a rebase) refused; the rebase\'s abort clears a merge behind it', async () => {
   const dir = fixture('hidden');
   git(dir, 'merge', 'other');
   git(dir, 'update-index', '--assume-unchanged', 'c.txt');
@@ -899,10 +905,23 @@ test('state git status hides: a file marked assume-unchanged, two operations\' f
   for (const k of ['r a', 'r s']) assert.equal(await run(k), 'A rebase and a cherry-pick are both in progress: finish them with git in a terminal', k);
   assert.deepEqual(writes(n), []);
   fs.rmSync(gitPath(dir, 'CHERRY_PICK_HEAD'));
-  git(dir, 'rebase', '--abort');
+  /* a MERGE_HEAD behind the stopped rebase: no merge step, no start, while the rebase's abort still asks */
+  write(gitPath(dir, 'MERGE_HEAD'), rev(dir, 'side') + '\n');
+  await keys('g r');
+  n = proc.calls.length;
+  assert.equal(await run('m a'), 'No merge in progress: a rebase is (r r goes on, r s skips the commit, r a aborts)');
+  assert.equal(await run('m m'), 'A rebase is in progress: r r goes on, r s skips the commit, r a aborts');
+  assert.deepEqual(writes(n), []);
+  const m = marked();
+  await keys('r a');
+  await until(() => /^Abort the rebase, putting other back at [0-9a-f]+ d on other .*discarding the staged and conflicted changes to a\.txt\? \(y or n\) $|^Abort the rebase, putting other back at [0-9a-f]+ d on other .*a\.txt\? \(y or n\) $/.test(E.prompt ?? ''), `r a's question (now ${JSON.stringify(E.prompt)})`);
+  await keys('y'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done', lastMessage());
+  assert.ok(!fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  assert.ok(!fs.existsSync(gitPath(dir, 'rebase-merge')));
 });
 
-test('a branch whose name is not UTF-8 is refused before a rebase step names it', async () => {
+test('a branch whose name is not UTF-8 is refused before a rebase step names it; one in UTF-8 beyond ASCII is asked about', async () => {
   const dir = fixture('raw-name');
   /* the byte 0xE9 alone, through bash: node would give the name to git as UTF-8 */
   execFileSync('bash', ['-c', 'git switch -q -c "caf$(printf \'\\351\')" other'], { cwd: dir, stdio: 'ignore' });
@@ -913,6 +932,16 @@ test('a branch whose name is not UTF-8 is refused before a rebase step names it'
   assert.equal(await run('r a'), 'The name of the branch the rebase is on is not UTF-8; git rebase --abort in a terminal does it');
   assert.ok(!E.prompt);
   assert.deepEqual(writes(n), []);
+  git(dir, 'rebase', '--abort');
+  /* a name in UTF-8 that is not ASCII is named and asked about */
+  git(dir, 'switch', '-q', '-c', 'café', 'other');
+  git(dir, 'rebase', 'main');
+  await keys('g r');
+  const m = marked();
+  await keys('r a');
+  await until(() => (E.prompt ?? '').startsWith(`Abort the rebase, putting café back at ${short(dir, 'café')} d on other `), `r a's question (now ${JSON.stringify(E.prompt)})`);
+  await keys('n'); await done(m);
+  assert.equal(lastMessage(), 'Nothing done: the rebase is where it was');
   git(dir, 'rebase', '--abort');
 });
 

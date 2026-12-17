@@ -3927,8 +3927,8 @@ function unreached(x: EdProcResult, what: string): never {
 /* Run the operation PREP readies (asking what it needs) on the current buffer B's git repository, a jj workspace
    refused (JJ says why): PREP gives what is starting (`Fetching origin`) and the operation, or null for nothing.
    The command ends once it has started; when it ends, the repository's status and log buffers are read again and
-   what it did is said. One at a time in a repository, whether it reaches a remote or is a merge, cherry-pick,
-   revert or rebase: STARTING names the command in the refusal while PREP readies it. */
+   what it did is said. One at a time in a repository, whether it reaches a remote or is r i's rebase: STARTING
+   names the command in the refusal while PREP readies it. */
 async function backgroundOp(jj: string, starting: string, prep: (r: VcRepo, at: HistoryPlace) => Promise<[string, () => Promise<string>] | null>): Promise<false> {
   const b = cur(), r = gitRepo(jj);
   const running = busy.get(r.root);
