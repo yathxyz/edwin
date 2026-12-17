@@ -90,7 +90,8 @@ words. Edwin adds Date and Message-ID. Bcc appears only in the copy given to the
 `yes`, and passes the message on stdin (at most 4 MiB) to `notmuch-sendmail-command`, a literal
 argv such as `("sendmail" "-t")`. A sent copy is filed with
 `notmuch insert --no-hooks --decrypt=false --create-folder --folder=F +sent -unread -inbox`.
-There are no outgoing attachments.
+There are no outgoing attachments. Step 8 added Markdown drafts beside this path; a plain draft is
+still built exactly so.
 
 ## What blocks a direct reuse
 
@@ -239,7 +240,12 @@ backticks included, takes under 2 s on ex44 (`test/scheme-markdown-html.test.mts
 
 **Opt-in per draft.** A header cannot carry the choice, because delivery rejects unknown headers.
 `notmuch-compose-markdown` (default `#f`) sets it for new drafts; `C-c m` toggles the draft's
-permanent local flag, shown in the mode line. The send confirmation lists the parts.
+permanent local flag, shown in the mode line. The send confirmation lists the parts. Step 8 found
+that a frame's mode line cannot show it: edwind sends frames a shared buffer's major mode, not its
+locals (`meta()` in `server/buffers.mts`). So the lighter shows only standalone; attached, `C-c m`
+reports the new state and the review lists the parts. Step 8 also added `markdown-html.scm` to native Edwin's
+shipped sources (`native/src/sources.rs`), which step 7 had left out, so standalone native Edwin
+could not `(require 'markdown-html)`.
 
 **Message shape.** Top-level headers as today, then:
 
@@ -260,10 +266,15 @@ Content-Transfer-Encoding: quoted-printable
 ```
 
 Plain first and HTML last, as RFC 2046 orders by preference. "Unchanged" means the decoded plain
-payload equals the draft body after today's CRLF normalisation. The boundary must be absent from
+payload equals the draft body after today's CRLF normalisation, plus the final newline a plain send
+adds. The HTML document is `<!doctype html><html><head><meta charset="utf-8"></head><body>`, a
+newline, the converter's output and `</body></html>` with a newline. The boundary must be absent from
 both encoded parts. Bcc stays only in the transport copy. The message is checked against the
 4 MiB `:input` limit before the prompt. The sent copy files the same text. No attachments are
-sent today or added here.
+sent today or added here. Conversion is refused, before the prompt, past `notmuch-compose-markdown-limit`
+(262,144) characters of body or `notmuch-compose-markdown-seconds` (5) of conversion. The time is
+checked after the conversion ends: a deadline that interrupts needs `with-timeout`, which only
+edwind has, and the size bound already keeps the converter under about 2 s.
 
 ## Testing, with the synthetic mailbox only
 

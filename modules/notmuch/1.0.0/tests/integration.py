@@ -704,6 +704,213 @@ def signaled_transport_locks_draft(term, env):
     require(count(term.root, env, "folder:Sent") == 1, "An unacknowledged message was filed as sent")
 
 
+PLAIN_GOLDEN = FIXTURES / "plain-golden.json"
+HTML_HEAD = '<!doctype html><html><head><meta charset="utf-8"></head><body>\n'
+HTML_TAIL = "</body></html>\n"
+PARTS_LINE = "Parts: text/plain, the Markdown as written; text/html, made from it"
+SENT = "Mail sent and filed in Sent"
+
+
+def draft_expression(draft):
+    # {LONG} is a 1200-character line, built in Scheme rather than typed.
+    pieces = draft.split("{LONG}")
+    return "(string-append " + ' (make-string 1200 #\\x) '.join(map(scheme_literal, pieces)) + ")"
+
+
+def plain_payload(draft):
+    # What a plain send delivers as the body: the draft's body with a final newline.
+    body = draft.replace("{LONG}", "x" * 1200).split("\n\n", 1)[1]
+    return body if body == "" or body.endswith("\n") else body + "\n"
+
+
+def without_varying(data):
+    # Date and Message-ID differ between any two sends; nothing else may.
+    head, sep, body = data.decode("utf-8").partition("\n\n")
+    return "\n".join(line for line in head.split("\n") if not line.startswith(("Date: ", "Message-ID: "))) + sep + body
+
+
+def open_draft(term, draft, stage):
+    term.mx("notmuch-compose")
+    term.expect(stage, "(Notmuch Draft", "To:", log=False)
+    term.evaluate(f"(evil-emacs-state) (erase-buffer) (insert {draft_expression(draft)})")
+
+
+def send_open_draft(term, sink, markdown):
+    term.evaluate(file_transport(sink), owner=True)
+    term.keys("C-c", "C-c")
+    if markdown:
+        term.expect("Markdown review lists the parts", PARTS_LINE, "type yes to send")
+    else:
+        term.expect("Plain review has no parts line", "type yes to send", absent=(PARTS_LINE,))
+    require(not sink.exists(), "Sent before confirmation")
+    term.enter("yes")
+    term.expect("Draft sent and filed", SENT, absent=("type yes to send",), log=False)
+    require(sink.is_file(), "The confirmed send did not reach the sink")
+    return sink.read_bytes()
+
+
+def filed_copy(root, env, sent):
+    mid = sent["Message-ID"].strip("<>")
+    return subprocess.run(["notmuch", "show", "--format=raw", "--", f"id:{mid}"], cwd=root, env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, check=True).stdout
+
+
+def check_alternative(term, env, data, plain, encoding):
+    """The delivered multipart: shape, charsets, the plain part equal to PLAIN, the HTML part the converter's output."""
+    sent = BytesParser(policy=policy.default).parsebytes(data)
+    require(not sent.defects, f"Defects in the delivered message: {sent.defects!r}")
+    require(sent.get_content_type() == "multipart/alternative", f"Not multipart/alternative: {sent.get_content_type()}")
+    boundary = sent.get_boundary()
+    require(boundary and boundary.startswith("=_edwin_"), f"Unexpected boundary {boundary!r}")
+    parts = list(sent.iter_parts())
+    require([p.get_content_type() for p in parts] == ["text/plain", "text/html"], f"Parts: {parts!r}")
+    for part in parts:
+        require(not part.defects, f"Defects in a part: {part.defects!r}")
+        require(part.get_content_charset() == "utf-8", f"Charset of {part.get_content_type()}: {part.get_content_charset()}")
+        require(boundary not in part.get_payload(decode=False), "The boundary occurs in a part")
+    require(parts[0]["Content-Transfer-Encoding"] == encoding, f"Plain encoding {parts[0]['Content-Transfer-Encoding']!r}")
+    require(parts[1]["Content-Transfer-Encoding"] == "quoted-printable", "HTML is not quoted-printable")
+    require(parts[0].get_content() == plain, f"Plain part differs from the draft:\n{parts[0].get_content()!r}\n{plain!r}")
+    html = parts[1].get_content()
+    require(html.startswith(HTML_HEAD) and html.endswith(HTML_TAIL), f"HTML is not the minimal document: {html[:200]!r}")
+    fragment = html[len(HTML_HEAD):-len(HTML_TAIL)]
+    require(all(len(line) <= 998 for line in data.split(b"\n")), "A line over 998 octets")
+    require(all(len(line) <= 76 for line in parts[1].get_payload(decode=False).split("\n")), "HTML line over 76")
+    # The converter itself, in the image that sent the mail.
+    term.evaluate("(require 'markdown-html)"
+                  f" (unless (string=? (markdown->html {scheme_literal(plain)}) {scheme_literal(fragment)})"
+                  ' (error "The HTML part is not the converter output"))', owner=True)
+    filed = filed_copy(term.root, env, sent)
+    bcc = sent["Bcc"]
+    expected = data if bcc is None else data.replace(f"Bcc: {bcc}\n".encode(), b"", 1)
+    require(filed == expected, "The filed copy is not the delivered message without Bcc")
+    return sent, fragment
+
+
+def refuse_markdown(term, setup, refusal, sink, restore):
+    open_draft(term, "From: Fixture User <fixture-user@example.org>\nTo: refused@example.org\nSubject: Refused\n\n"
+               "Refused *Markdown* draft.\n", "Draft to refuse")
+    term.keys("C-c", "m")
+    term.evaluate(setup + " " + file_transport(sink), owner=True)
+    term.keys("C-c", "C-c")
+    term.expect(f"Refused: {refusal}", refusal, "Refused *Markdown* draft.", absent=("type yes to send", PARTS_LINE))
+    require(not sink.exists(), "A refused Markdown draft reached the sink")
+    term.evaluate(restore, owner=True)
+    # Still an unsent draft: it can be sent once the cause is gone.
+    term.keys("C-c", "C-c")
+    term.expect("The refused draft can still be sent", PARTS_LINE, "type yes to send", log=False)
+    term.keys("C-g")
+    term.expect("Cancelled the retry", "Refused *Markdown* draft.", absent=("type yes to send",), log=False)
+    require(not sink.exists(), "Cancelling the retry reached the sink")
+    term.keys("C-c", "C-k")
+    term.expect("Discard refused draft", DISCARD_DRAFT, log=False)
+    term.keys("y")
+    term.expect("Refused draft discarded", absent=(DISCARD_DRAFT,), log=False)
+
+
+def hostile_quote(root, env):
+    mail = EmailMessage(policy=policy.SMTP)
+    mail["From"] = Address("Hostile Quoter", "quoter", "example.org")
+    mail["To"] = Address("Fixture User", "fixture-user", "example.invalid")
+    mail["Date"] = "Tue, 02 Dec 2025 10:00:00 +0000"
+    mail["Message-ID"] = "<edwin-markdown-hostile@example.org>"
+    mail["Subject"] = "Hostile quote fixture"
+    mail.set_content('<script>alert("quoted")</script> <img src="http://127.0.0.1:9/x.gif"> & <b>bold</b>\n'
+                     "[click](javascript:alert(1)) <a href=\"http://evil.example.com\">link</a>\n")
+    (root / "mail" / "new" / "edwin-markdown-hostile").write_bytes(mail.as_bytes())
+    command(["notmuch", "new", "--no-hooks"], root, env)
+
+
+def exercise_markdown(term, env):
+    root = term.root
+    # 1. Flag off, the default: each plain draft is delivered byte for byte as before Markdown drafts existed.
+    for i, case in enumerate(json.loads(PLAIN_GOLDEN.read_text(encoding="utf-8"))):
+        open_draft(term, case["draft"], f"Plain golden draft {i}")
+        term.expect("A plain draft shows no Markdown flag", "(Notmuch Draft", absent=(" Markdown)",), log=False)
+        data = send_open_draft(term, root / f"plain-golden-{i}.eml", False)
+        require(without_varying(data) == case["delivered"], f"Plain draft {i} changed:\n{without_varying(data)}")
+    print("Plain drafts delivered unchanged.", flush=True)
+
+    # 2. notmuch-compose-markdown makes new drafts Markdown: non-ASCII, every header kind, Bcc and filing.
+    term.evaluate("(set! notmuch-compose-markdown #t)", owner=True)
+    golden = json.loads(PLAIN_GOLDEN.read_text(encoding="utf-8"))[1]["draft"].split("\n\n", 1)[0]
+    draft = (golden + "\n\n# Café *naïve* “quoted” 😀\n\nA [link](https://example.org/a?b=1&c=2) and `code`.\n\n"
+             "- one\n- two ü\n\n.\ntrailing space \n-- \nFixture User")
+    open_draft(term, draft, "Markdown draft by default")
+    term.evaluate("(set! notmuch-compose-markdown #f)", owner=True)
+    if not term.client:  # An attached frame's mode line does not show the draft's locals (docs/notmuch.md).
+        term.expect("The mode line shows the Markdown flag", "Markdown)", log=False)
+    data = send_open_draft(term, root / "markdown-headers.eml", True)
+    sent, fragment = check_alternative(term, env, data, plain_payload(draft), "quoted-printable")
+    golden_head = json.loads(PLAIN_GOLDEN.read_text(encoding="utf-8"))[1]["delivered"].split("\n\n", 1)[0]
+    content = ("Content-Type:", "Content-Transfer-Encoding:", "MIME-Version:")
+    require([l for l in without_varying(data).split("\n\n", 1)[0].split("\n") if not l.startswith(content)] ==
+            [l for l in golden_head.split("\n") if not l.startswith(content)],
+            "Markdown top-level headers differ from the same plain draft's")
+    require("<h1>Café <em>naïve</em> “quoted” 😀</h1>" in fragment and
+            '<a href="https://example.org/a?b=1&amp;c=2">link</a>' in fragment, f"Unexpected HTML: {fragment}")
+
+    # 3. A line equal to the first boundary candidate: that candidate is skipped.
+    term.evaluate('(define fixture-boundary notmuch--compose-boundary)'
+                  ' (define fixture-candidates (list "=_edwin_collide" "=_edwin_chosen"))'
+                  ' (set! notmuch--compose-boundary (lambda () (let ((b (car fixture-candidates)))'
+                  ' (set! fixture-candidates (cdr fixture-candidates)) b)))', owner=True)
+    draft = ("From: Fixture User <fixture-user@example.org>\nTo: boundary@example.org\nSubject: Boundary\n\n"
+             "Before.\n--=_edwin_collide\nContent-Type: text/html\n\n<p>forged</p>\n--=_edwin_collide--\nAfter.\n")
+    open_draft(term, draft, "Boundary draft")
+    term.keys("C-c", "m")
+    term.expect("C-c m turns Markdown on", "Markdown draft: sent as its text and an HTML part", log=False)
+    data = send_open_draft(term, root / "markdown-boundary.eml", True)
+    term.evaluate("(set! notmuch--compose-boundary fixture-boundary)", owner=True)
+    sent, _ = check_alternative(term, env, data, plain_payload(draft), "7bit")
+    require(sent.get_boundary() == "=_edwin_chosen", f"Boundary {sent.get_boundary()!r} was not the second candidate")
+
+    # 4. Long lines: the plain part is quoted-printable as for plain, and every line stays short.
+    draft = ("From: Fixture User <fixture-user@example.org>\nTo: long@example.org\nSubject: Long lines\n\n"
+             "Paragraph {LONG} end.\n\n    indented code {LONG}\n")
+    open_draft(term, draft, "Long-line draft")
+    term.keys("C-c", "m")
+    term.expect("Long-line draft is Markdown", "Markdown draft: sent as its text and an HTML part", log=False)
+    check_alternative(term, env, send_open_draft(term, root / "markdown-long.eml", True), plain_payload(draft),
+                      "quoted-printable")
+
+    # 5. A reply quoting HTML-looking text: the quote arrives escaped, never as markup.
+    hostile_quote(root, env)
+    show_message(term, "edwin-markdown-hostile")
+    term.expect("Hostile quote shown", "*Notmuch Show: id:edwin-markdown-hostile@example.org*", "Hostile Quoter")
+    term.row("Hostile Quoter")
+    term.keys("r")
+    term.expect("Reply to the hostile quote", "To: Hostile Quoter <quoter@example.org>", "> <script>")
+    term.keys("C-c", "m")
+    term.expect("Reply is Markdown", "Markdown draft: sent as its text and an HTML part", log=False)
+    data = send_open_draft(term, root / "markdown-reply.eml", True)
+    sent = BytesParser(policy=policy.default).parsebytes(data)
+    plain = list(sent.iter_parts())[0].get_content()
+    require("> <script>" in plain, f"Reply did not quote the text: {plain!r}")
+    _, fragment = check_alternative(term, env, data, plain, "7bit")
+    require(str(sent["In-Reply-To"]) == "<edwin-markdown-hostile@example.org>", "Reply lost In-Reply-To")
+    for bad in ("<script", "<img", "<b>", 'href="javascript', 'href="http://evil'):
+        require(bad not in fragment, f"{bad} in the HTML part: {fragment}")
+    require("&lt;script&gt;alert(&quot;quoted&quot;)&lt;/script&gt;" in fragment and "<blockquote>" in fragment,
+            f"Quote not escaped: {fragment}")
+
+    # 6. Refusals: nothing reaches the sink and the draft stays a draft.
+    refuse_markdown(term, '(define fixture-converter markdown->html)'
+                    ' (set! markdown->html (lambda (text) (error "fixture converter failure")))',
+                    "Markdown conversion failed; mail not sent", root / "refused-error.eml",
+                    "(set! markdown->html fixture-converter)")
+    refuse_markdown(term, "(set! notmuch-compose-markdown-limit 10)",
+                    "Markdown draft over 10 characters; mail not sent", root / "refused-size.eml",
+                    "(set! notmuch-compose-markdown-limit 262144)")
+    refuse_markdown(term, '(set! markdown->html (lambda (text) (let ((end (+ (real-time) 200)))'
+                    ' (let wait () (when (< (real-time) end) (wait)))) "<p>late</p>\\n"))'
+                    " (set! notmuch-compose-markdown-seconds 0.05)",
+                    "Markdown conversion took over 0.05 s; mail not sent", root / "refused-time.eml",
+                    "(set! markdown->html fixture-converter) (set! notmuch-compose-markdown-seconds 5)")
+    print("Markdown drafts: multipart shape, converter output, boundary, long lines, escaped quote, refusals.",
+          flush=True)
+
+
 def close_frame_during_review(term):
     sink = term.root / "frame-closed.eml"
     term.mx("notmuch-compose")
@@ -849,6 +1056,7 @@ def exercise(term, env, outbound):
             "The accepted message was not filed as read in the configured Sent folder")
     print("Binary attachment bytes, database tags, inert HTML and sent filing verified.", flush=True)
     signaled_transport_locks_draft(term, env)
+    exercise_markdown(term, env)
     if term.client:
         close_frame_during_review(term)
 

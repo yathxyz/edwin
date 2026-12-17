@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- `(markdown->html text)` (`scm/markdown-html.scm`) turns Markdown into an HTML body for mail, for the Markdown drafts
-  still to come: every character escaped, raw HTML shown as text, links only to http, https and mailto, images as
+- notmuch: Markdown drafts. `C-c m` in a draft (or `notmuch-compose-markdown` for every new one) sends it as
+  `multipart/alternative`: the text exactly as a plain send would deliver it, then an HTML part made by
+  `markdown->html`. The review lists the parts; a failed, too large or too slow conversion refuses the send. Plain
+  drafts, the default, are delivered byte for byte as before.
+- `(markdown->html text)` (`scm/markdown-html.scm`) turns Markdown into an HTML body for mail, for Markdown drafts: every character escaped, raw HTML shown as text, links only to http, https and mailto, images as
   links, a single newline as `<br>` and a `-- ` signature as `<pre>`.
 - notmuch, attached: a large HTML-only message no longer times out and leaves the show view half drawn. One redraw
   converts at most `notmuch-show-html-text-limit` (262,144) characters of HTML to text; a larger part shows

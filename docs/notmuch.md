@@ -22,6 +22,9 @@ Open `M-x notmuch`. Use `RET` on a saved search or tag, `s` to search, `RET` on 
 thread, and `m` to compose. `r` replies to the sender and `R` replies to all. `C-c C-c`
 shows the recipients and sends only after you type `yes`. Sending is disabled until you set
 `notmuch-sendmail-command`, for example `'("sendmail" "-t")`; sent filing is optional.
+`C-c m` makes the draft a Markdown draft: it is then sent as its text plus an HTML part made
+from it, and the review lists both parts. `notmuch-compose-markdown` makes every new draft one;
+the default is plain. See [Markdown drafts](../modules/notmuch/1.0.0/README.md#markdown-drafts).
 `C-g` interrupts a pending search. Edwin does not fetch mail or run an indexer.
 
 In a draft, `C-c TAB` completes a name or partial email address in To, Cc or Bcc.

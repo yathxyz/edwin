@@ -893,6 +893,13 @@ one-line strings: subject, from, date and message-id."
 It must take recipients only from To, Cc, and Bcc, and strip Bcc before delivery.")
 (defcustom notmuch-sent-folder #f
   "Maildir-relative folder for a sent copy, or #f to disable filing.")
+(defcustom notmuch-compose-markdown #f
+  "Whether a new draft is a Markdown draft, sent as its text plus an HTML part made from it.
+C-c m toggles one draft.")
+(defvar notmuch-compose-markdown-limit 262144
+  "Characters at most in the body of a Markdown draft; a longer one is refused, not sent.")
+(defvar notmuch-compose-markdown-seconds 5
+  "Seconds at most that making a Markdown draft's HTML may take; past that, sending is refused.")
 (defcustom notmuch-default-from #f
   "Configured email for a new message, or #f to use notmuch's user.primary_email.
 Replies use the identity selected by notmuch when it matches a configured address.")
@@ -901,6 +908,10 @@ Replies use the identity selected by notmuch when it matches a configured addres
 (defvar-local notmuch--compose-pending-copy #f "Draft snapshot and wire text of an already accepted but unfiled message.")
 (put 'notmuch--compose-state 'permanent-local #t)
 (put 'notmuch--compose-pending-copy 'permanent-local #t)
+(define-minor-mode notmuch-compose-markdown-mode
+  "Whether this draft is sent as Markdown: its text as written, plus an HTML part made from it."
+  :variable 'notmuch--compose-markdown :lighter " Markdown")
+(put 'notmuch--compose-markdown 'permanent-local #t)
 
 (define-derived-mode notmuch-compose-mode text-mode "Notmuch Draft"
   "Edit one plain-text mail draft. Separate its headers from its body with an empty line."
@@ -1279,6 +1290,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
     (set-buffer draft)
     (notmuch-compose-mode)
     (setq-local notmuch--compose-state 'draft)
+    (when notmuch-compose-markdown (setq-local notmuch--compose-markdown #t))
     (insert "From: " from "\nTo: ")
     (let ((recipient-position (point)))
       (insert (notmuch--get headers "To" "") "\n")
@@ -1421,8 +1433,46 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
       (user-error (string-append name " exceeds the mail header line limit")))
     line))
 
-(define (notmuch--compose-delivery text)
-  "Build #(transport-message sent-copy confirmation-recipients) from draft TEXT. Never dispatch."
+(define notmuch--compose-html-head "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>\n")
+(define notmuch--compose-html-tail "</body></html>\n")
+
+(define (notmuch--compose-html body)
+  "The HTML document for a Markdown draft's BODY, or a user-error. Nothing is sent without it."
+  (when (> (string-length body) notmuch-compose-markdown-limit)
+    (user-error (format "Markdown draft over ~a characters; mail not sent" notmuch-compose-markdown-limit)))
+  (let* ((start (real-time))
+         (fragment (guard (failure ((not (quit? failure))
+                                    (user-error (string-append "Markdown conversion failed; mail not sent: "
+                                                               (error-message failure)))))
+                     (require 'markdown-html)
+                     (markdown->html body))))
+    (unless (string? fragment) (user-error "Markdown conversion returned no text; mail not sent"))
+    (when (> (- (real-time) start) (* 1000 notmuch-compose-markdown-seconds))
+      (user-error (format "Markdown conversion took over ~a s; mail not sent" notmuch-compose-markdown-seconds)))
+    (string-append notmuch--compose-html-head fragment notmuch--compose-html-tail)))
+
+(define (notmuch--compose-boundary)
+  (format "=_edwin_~a~a" (number->string (random 4294967296) 16) (number->string (random 4294967296) 16)))
+
+(define (notmuch--compose-alternative plain-head plain html)
+  "(TOP-LEVEL-CONTENT-TYPE . BODY) of a multipart/alternative of PLAIN, already encoded under PLAIN-HEAD, and HTML."
+  (let* ((html (notmuch--compose-qp-body html))
+         (boundary (let loop ((tries 0))
+                     (when (= tries 16) (user-error "No MIME boundary absent from the message; mail not sent"))
+                     (let ((candidate (notmuch--compose-boundary)))
+                       (if (or (string-search-forward candidate plain 0) (string-search-forward candidate html 0))
+                           (loop (+ tries 1))
+                           candidate)))))
+    ;; The line break before each delimiter belongs to the delimiter, so a part keeps its last newline.
+    (cons (string-append "Content-Type: multipart/alternative; boundary=\"" boundary "\"\n")
+          (string-append "\n--" boundary "\n" plain-head "\n" plain
+                         "\n--" boundary "\nContent-Type: text/html; charset=UTF-8\n"
+                         "Content-Transfer-Encoding: quoted-printable\n\n" html
+                         "\n--" boundary "--\n"))))
+
+(define (notmuch--compose-delivery text #!optional markdown?)
+  "Build #(transport-message sent-copy confirmation-recipients) from draft TEXT. Never dispatch.
+With MARKDOWN?, the body is multipart/alternative: TEXT's body as plain text, and HTML made from it."
   (let* ((parsed (notmuch--compose-parse text)) (headers (car parsed)) (body (cdr parsed)))
     (for-each (lambda (header)
                 (unless (assoc (car header) notmuch--compose-field-names)
@@ -1466,14 +1516,21 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
                                   (notmuch--get notmuch--compose-field-names name)
                                   (regexp-replace (regexp ">[ \\t]+<") value ">\n <")) common))))
                   '("in-reply-to" "references"))
-        (display (string-append "Date: " (notmuch--compose-date time) "\nMessage-ID: " message-id "\n"
-                                "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n"
-                                "Content-Transfer-Encoding: " (if qp? "quoted-printable\n" "7bit\n")) common)
-        (let* ((head (get-output-string common))
-               (content (string-append "\n" (if qp? (notmuch--compose-qp-body body) body)
-                                       (if (or (string-null? body) (string-suffix? "\n" body)) "" "\n")))
-               (copy (string-append head content)))
-          (vector (if bcc (string-append head (wire-address-field "Bcc" bcc) content) copy)
+        (let* ((plain-head (string-append "Content-Type: text/plain; charset=UTF-8\n"
+                                          "Content-Transfer-Encoding: " (if qp? "quoted-printable\n" "7bit\n")))
+               (plain (string-append (if qp? (notmuch--compose-qp-body body) body)
+                                     (if (or (string-null? body) (string-suffix? "\n" body)) "" "\n")))
+               (alternative (and (not (default-object? markdown?))
+                                 (notmuch--compose-alternative plain-head plain (notmuch--compose-html body))))
+               (head (string-append (get-output-string common)
+                                    "Date: " (notmuch--compose-date time) "\nMessage-ID: " message-id "\n"
+                                    "MIME-Version: 1.0\n" (if alternative (car alternative) plain-head)))
+               (content (if alternative (cdr alternative) (string-append "\n" plain)))
+               (copy (string-append head content))
+               (transport (if bcc (string-append head (wire-address-field "Bcc" bcc) content) copy)))
+          (when (and alternative (> (string->utf8-length transport) 4194304))
+            (user-error "Markdown message over 4 MiB; mail not sent"))
+          (vector transport
                   copy
                   (string-join
                    (map (lambda (entry)
@@ -1525,12 +1582,15 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (notmuch--compose-close-sent buffer (car pending))
   (message "Mail sent and filed in ~a" folder))
 
-(define (notmuch--compose-confirm recipients argv)
+(define (notmuch--compose-confirm recipients argv markdown?)
   ;; A long recipient list can be clipped in the one-line terminal minibuffer.
   (call-with-temporary-buffer
    "*notmuch send confirmation*"
    (string-append "Confirm sending this message to:\n\n"
                   (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
+                  (if markdown?
+                      "\n\nParts: text/plain, the Markdown as written; text/html, made from it"
+                      "")
                   "\n\nTransport argv: "
                   ;; Quote argument boundaries and escape nonprinting/bidi characters.
                   (string-map (lambda (c) (if (char<=? #\space c #\~) c
@@ -1556,15 +1616,17 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 (define (notmuch--send-draft buffer)
     (let* ((argv (notmuch--compose-transport))
            (snapshot (buffer-string))
-           (delivery (notmuch--compose-delivery snapshot))
+           (markdown? (buffer-local-value 'notmuch--compose-markdown buffer))
+           (delivery (notmuch--compose-delivery snapshot markdown?))
            (folder (notmuch--compose-folder)))
-      (if (not (notmuch--compose-confirm (vector-ref delivery 2) argv))
+      (if (not (notmuch--compose-confirm (vector-ref delivery 2) argv markdown?))
           (message "Mail not sent; draft kept")
           (begin
             (unless (and (memq buffer (buffer-list))
                          (eq? (major-mode buffer) 'notmuch-compose-mode)
                          (eq? (buffer-local-value 'notmuch--compose-state buffer) 'draft)
                          (= (buffer-size buffer) (buffer-size buffer #t))
+                         (eq? markdown? (buffer-local-value 'notmuch--compose-markdown buffer))
                          (string=? snapshot (with-current-buffer buffer (buffer-string))))
               (user-error "Draft changed or was closed during confirmation; mail not sent"))
             (let ((previous-read-only (buffer-read-only? buffer)))
@@ -1601,6 +1663,15 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
     (let ((folder (or (notmuch--compose-folder) (user-error "Set notmuch-sent-folder to file the sent copy"))))
       (notmuch--compose-file-copy buffer folder copy))))
 
+(define-command (notmuch-compose-toggle-markdown)
+  "Toggle whether this draft is sent as Markdown: its text as written, plus an HTML part made from it."
+  (interactive)
+  (unless (and (eq? (major-mode) 'notmuch-compose-mode) (eq? notmuch--compose-state 'draft))
+    (user-error "This buffer is not an unsent notmuch draft"))
+  (notmuch-compose-markdown-mode (if notmuch--compose-markdown 0 1))
+  (message (if notmuch--compose-markdown "Markdown draft: sent as its text and an HTML part made from it"
+               "Plain draft: sent as its text only")))
+
 (define-command (notmuch-compose-discard)
   "Discard the current draft buffer without sending it."
   (interactive)
@@ -1613,9 +1684,10 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 (define-key notmuch-compose-mode-map "C-c C-s" 'notmuch-compose-send)
 (define-key notmuch-compose-mode-map "C-c C-k" 'notmuch-compose-discard)
 (define-key notmuch-compose-mode-map "C-c TAB" 'notmuch-complete-address)
+(define-key notmuch-compose-mode-map "C-c m" 'notmuch-compose-toggle-markdown)
 (evil-define-key '(normal insert visual replace operator motion emacs) 'notmuch-compose-mode
   "C-c C-c" 'notmuch-compose-send "C-c C-s" 'notmuch-compose-send "C-c C-k" 'notmuch-compose-discard
-  "C-c TAB" 'notmuch-complete-address)
+  "C-c TAB" 'notmuch-complete-address "C-c m" 'notmuch-compose-toggle-markdown)
 
 ;; Only a standalone desktop owns its local image. Attached frames use the
 ;; daemon's commands even for navigation: row and MIME identities aren't text.
@@ -1634,7 +1706,8 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
    notmuch-search-edit notmuch-show notmuch-show-refresh notmuch-show-save-attachment
    notmuch-show-activate notmuch-show-reply notmuch-show-reply-all notmuch-show-add-tag
    notmuch-show-remove-tag notmuch-show-mark-read notmuch-show-archive notmuch-show-archive-thread
-   notmuch-compose notmuch-compose-send notmuch-compose-discard notmuch-compose-retry-filing))
+   notmuch-compose notmuch-compose-send notmuch-compose-discard notmuch-compose-retry-filing
+   notmuch-compose-toggle-markdown notmuch-compose-markdown-mode))
 
 ;; A shared listing can be repainted with different identities at exactly the
 ;; same character offsets. Resolve point only against the frame's version.
