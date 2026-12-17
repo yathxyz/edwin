@@ -2891,13 +2891,6 @@ const fixupKind: VcWriteOp = { backend: 'git', operands: ['commit'], async prepa
 const WRITE = { timeout: 120000, maxBytes: MAX_BYTES, lossy: true };
 const JJ_HISTORY = 'jj has its own commands for its changes and bookmarks; SPC g G\'s status buffer works on its git repository';
 
-/* git ARGS in R, a write: its result, whatever its exit; one that could not run, ran too long or printed too much
-   raised. */
-async function gitWrite(r: VcRepo, args: string[], beforeWrite?: VcRunOptions['beforeWrite']): Promise<EdProcResult> {
-  const x = await Vc.run(r, args, { ...WRITE, beforeWrite });
-  if (x.error || x.timedOut || x.truncated) failed(x, `git ${args[0]}`);
-  return x;
-}
 const firstLine = (s: string) => shown(s.split('\n').find(l => l.trim()) || '').trim();
 /* NAMES for a message: the first five, then how many more. */
 const listed = (names: string[]) => names.slice(0, 5).map(pathLabel).join(', ') + (names.length > 5 ? ` and ${names.length - 5} more` : '');

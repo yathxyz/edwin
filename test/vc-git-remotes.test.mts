@@ -279,6 +279,9 @@ test('fresh input: a macro, keys queued or unread by Scheme, a command a page or
   commit(dir, 'b.txt', 'b\n', 'mine');
   await keys('g r');
   await forged('push', 'p u', 'push');
+  git(dir, 'fetch', '-q');
+  await keys('g r');
+  await forged('push-force', 'p f', 'push');
   Ed.feedKey('<cmd:git-push>');
   await question(`Push main to origin/main (${endpoint}) at ${short(dir, 'HEAD')}?`);
   m = marked();
@@ -353,6 +356,7 @@ test('stale: the upstream ref, the local branch or the URL moved between the key
     finally { gate.resume(); }
     await done(m);
     assert.match(lastMessage(), /changed since the plan; nothing (fetched|pulled|pushed)/, `${chord}: ${change}`);
+    assert.doesNotMatch(lastMessage(), /^process-error:|may have happened/, 'stale: not unknown, not failed');
     assert.deepEqual(writes(n), [], 'git did not run');
     undo(); await keys('g r');
   }
