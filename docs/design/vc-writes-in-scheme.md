@@ -1519,12 +1519,16 @@ evaluators):
 - The reader looks only at lines that start with seven of one marker character, found by string search, so a file
   is read in time proportional to its marker-shaped lines: a 1 MB file with one conflict is checked in a few
   milliseconds in either evaluator; one made of 120,000 `-------` lines takes about half a second.
-- One difference: the commands read the accessible text, so in a narrowed buffer a conflict outside the restriction
-  is not seen (the native ones read the whole text and could move point outside it).
+- The commands read the whole text in a narrowed buffer too (`%buffer-lines` when it is narrowed), so a conflict
+  outside the restriction still counts ("No conflict left" is not said while one is there) and resolving one that
+  crosses the restriction is refused as the native edit refused it ("Outside the narrowed buffer"). One difference:
+  `] n` and `[ n` towards a conflict outside the restriction stop at its edge (`goto-char` clamps), where the native
+  commands put point outside it.
 - Pinned before the move, on the TypeScript commands, and passing unchanged after it in both evaluators: git's and
   jj's markers resolved as `git merge-file` and `jj resolve` resolve them, nested, unterminated and malformed
   markers refused with their messages, labels, CRLF, a closing marker on a last line with no newline and point at
-  the end, read-only's message, point after each command, one undo step, and no child started by any key.
+  the end, read-only's message, point after each command, one undo step, `.` repeating a resolution, a narrowed
+  buffer, and no child started by any key (a control shows `host.proc` counting a child `Ed.proc` starts).
 
 ## Open questions
 

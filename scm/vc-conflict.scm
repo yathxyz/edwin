@@ -28,7 +28,7 @@
 ;; label ending `(no terminating newline)` gives its side without its last newline. Anything else between the
 ;; markers (an opening marker of the same length, markers out of order or missing, a diff line with no ` `, `-` or
 ;; `+`, jj's snapshot style's `-------`, more than two sides) makes the conflict malformed: it is found, and
-;; refused, never resolved by a guess. The commands read the buffer's accessible text; no child runs.
+;; refused, never resolved by a guess. The commands read the buffer's whole text, narrowed or not; no child runs.
 
 ;; A marker: its character, its length, its label, its line's start and the next line's start.
 (define (vc-conflict--ch m) (vector-ref m 0))
@@ -179,10 +179,14 @@
              => (lambda (c) (each (cdr ms) (vc-conflict--end c) (cons c out))))
             (else (each (cdr ms) from out))))))
 
+;; The current buffer's whole text, its restriction aside.
+(define (vc-conflict--text)
+  (if (= (buffer-size) (buffer-size #f #t)) (buffer-string) (string-join (vector->list (%buffer-lines)) "\n")))
+
 (define (vc--conflict-check)
   "find-file-hook: turn vc-conflict-mode on in a visited file that holds a conflict."
   (unless (or (not (buffer-file-name)) vc-conflict-enabled)
-    (let ((text (buffer-string)))
+    (let ((text (vc-conflict--text)))
       (when (and (or (string-prefix? "<<<<<<<" text) (string-search-forward "\n<<<<<<<" text 0))
                  (pair? (vc-conflicts text #f)))
         (vc-conflict-mode 1))))
@@ -190,20 +194,20 @@
 (add-hook! 'find-file-hook vc--conflict-check)
 
 (define (vc-conflict--move forward?)
-  (let* ((base (point-min)) (pt (- (point) base))
-         (cs (vc-conflicts (buffer-string) #f))
+  (let* ((pt (- (point) 1))
+         (cs (vc-conflicts (vc-conflict--text) #f))
          (c (if forward? (find (lambda (c) (> (vc-conflict--start c) pt)) cs)
                 (let back ((cs cs) (found #f))
                   (if (and (pair? cs) (< (vc-conflict--start (car cs)) pt)) (back (cdr cs) (car cs)) found)))))
     (unless c (user-error (if forward? "No later conflict" "No earlier conflict")))
-    (goto-char (+ base (vc-conflict--start c)))
+    (goto-char (+ 1 (vc-conflict--start c)))
     (when (vc-conflict--why c) (message "This conflict ~a: resolve it by hand" (vc-conflict--why c)))
     #f))
 
 ;; Resolve the conflict around point with what KEEP takes from its ours and theirs, as one change, point at its
 ;; start. A malformed conflict is left as it is, said why.
 (define (vc-conflict--keep keep diff3)
-  (let* ((base (point-min)) (pt (- (point) base)) (text (buffer-string)) (len (string-length text))
+  (let* ((pt (- (point) 1)) (text (vc-conflict--text)) (len (string-length text))
          (c (find (lambda (c) (and (<= (vc-conflict--start c) pt)
                                    (or (< pt (vc-conflict--end c)) (= len pt (vc-conflict--end c)))))
                   (vc-conflicts text diff3)))
@@ -212,9 +216,13 @@
     (when (equal? why vc-conflict--ambiguous)
       (user-error "This conflict ~a: resolve it by hand, or use C-c ^ d u/l/a if you know Git used diff3 or zdiff3" why))
     (when why (user-error "This conflict ~a: resolve it by hand" why))
-    (replace-region (+ base (vc-conflict--start c)) (+ base (vc-conflict--end c)) (keep (vector-ref c 2) (vector-ref c 3)))
-    (goto-char (+ base (vc-conflict--start c)))
-    (when (null? (vc-conflicts (buffer-string) #f)) (message "No conflict left"))
+    ;; a read-only buffer says so first, as the edit would
+    (when (and (not (buffer-read-only?))
+               (or (< (+ 1 (vc-conflict--start c)) (point-min)) (> (+ 1 (vc-conflict--end c)) (point-max))))
+      (signal 'args-out-of-range "Outside the narrowed buffer"))
+    (replace-region (+ 1 (vc-conflict--start c)) (+ 1 (vc-conflict--end c)) (keep (vector-ref c 2) (vector-ref c 3)))
+    (goto-char (+ 1 (vc-conflict--start c)))
+    (when (null? (vc-conflicts (vc-conflict--text) #f)) (message "No conflict left"))
     #f))
 (define (vc-conflict--ours ours theirs) ours)
 (define (vc-conflict--theirs ours theirs) theirs)

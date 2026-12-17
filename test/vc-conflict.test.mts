@@ -37,7 +37,9 @@ after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
-assert.equal(Ed.host.proc, proc, 'Ed.proc starts its children through the counting host.proc');
+/* the control: a child Ed.proc starts is counted */
+await Ed.proc.run(['git', '--version'], { cwd: root });
+assert.ok(proc.calls.length > 0, 'Ed.proc starts its children through the counting host.proc');
 host.files = {
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
@@ -598,4 +600,45 @@ test('one resolution is one undo step, and point comes back to where it was befo
     assert.ok(!b.modified, `${key}: unmodified again`);
     kill(b);
   }
+});
+
+test('a narrowed buffer: the conflicts outside the restriction still count, an edit outside it is refused', async () => {
+  const one = '<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n', two = '<<<<<<< c\no\n=======\nt\n>>>>>>> d\n';
+  const text = 'top\n' + one + 'mid\n' + two + 'end\n', s2 = text.indexOf(two);
+  const b = visitText(text);
+  /* narrowed to the second conflict: resolved, and a conflict is left outside, so none is said to be left */
+  L('narrow-to-region', s2 + 1, s2 + two.length + 1);
+  b.pt = s2 + 12;
+  await keys('[ n');
+  assert.equal(b.pt, s2, '[ n to its opening marker');
+  ed.eval('(message "-")');
+  await keys('C-c ^ l');
+  assert.equal(b.text, 'top\n' + one + 'mid\nt\nend\n');
+  assert.equal(b.pt, s2);
+  assert.equal(lastMessage(), '-', 'the conflict outside is still there');
+  await keys('u');
+  assert.equal(b.text, text);
+  /* narrowed to part of the first conflict: it is still found, and its resolution refused */
+  L('widen');
+  L('narrow-to-region', text.indexOf('x\n') + 1, text.indexOf('y\n') + 1);
+  b.pt = text.indexOf('x\n') + 1;
+  ed.eval('(message "-")');
+  await keys('C-c ^ u');
+  assert.equal(b.text, text);
+  assert.equal(lastMessage(), 'Args out of range: Outside the narrowed buffer');
+  L('widen');
+  kill(b);
+});
+
+test('. repeats a resolution on the conflict at point', async () => {
+  const one = '<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n';
+  const text = one + 'mid\n' + one.replace('x', 'p').replace('y', 'q');
+  const b = visitText(text);
+  b.pt = 2;
+  await keys('C-c ^ u');
+  assert.equal(b.text, 'x\nmid\n' + one.replace('x', 'p').replace('y', 'q'));
+  b.pt = b.text.indexOf('<<<<<<<') + 2;
+  await keys('.');
+  assert.equal(b.text, 'x\nmid\np\n');
+  kill(b);
 });

@@ -789,7 +789,8 @@ in
   # mode on at a visit and still on after the last resolution, so undo brings it back with its keys, ] n and [ n,
   # Insert state and read-only; ] b, [ b and markdown-mode's ] ] and C-c C-t still theirs while the mode is on;
   # labels, CRLF, a closing marker on a last line with no newline, a buffer of nested and unterminated markers,
-  # point after each command and one undo step each; no command starts a child. In both evaluators.
+  # point after each command and one undo step each, . repeating one, a narrowed buffer; no command starts a child.
+  # In both evaluators.
   # The interactive rebase (test/vc-rebase.test.mts): r i's todo in git-rebase-todo-mode, M-k reordering and s
   # squashing to the end with the squash's message written, r, e, d, f and p, a reword's message, a stop at an
   # edit gone on with by r r; C-c C-k, Z Q and a kill aborting with nothing left; a reword's message aborted; a
