@@ -1521,7 +1521,7 @@ With MARKDOWN?, the body is multipart/alternative: TEXT's body as plain text, an
                (ending (if (or (string-null? body) (string-suffix? "\n" body)) "" "\n"))
                (plain (string-append (if qp? (notmuch--compose-qp-body body) body) ending))
                ;; The HTML is made from the text the plain part carries, final newline included.
-               (alternative (and (not (default-object? markdown?))
+               (alternative (and (not (default-object? markdown?)) markdown?
                                  (notmuch--compose-alternative
                                   plain-head plain (notmuch--compose-html (string-append body ending)))))
                (head (string-append (get-output-string common)

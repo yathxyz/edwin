@@ -847,6 +847,24 @@ def exercise_markdown(term, env):
         require(without_varying(data) == case["delivered"], f"Plain draft {i} changed:\n{without_varying(data)}")
     print("Plain drafts delivered unchanged.", flush=True)
 
+    # Toggled on, then off again: plain, byte for byte as before.
+    case = json.loads(PLAIN_GOLDEN.read_text(encoding="utf-8"))[0]
+    open_draft(term, case["draft"], "Draft toggled twice")
+    term.keys("C-c", "m")
+    term.expect("Toggled on", "Markdown draft: sent as its text and an HTML part", log=False)
+    term.keys("C-c", "m")
+    term.expect("Toggled off", "Plain draft: sent as its text only", log=False)
+    data = send_open_draft(term, root / "plain-toggled.eml", False)
+    require(without_varying(data) == case["delivered"], f"A draft toggled off changed:\n{without_varying(data)}")
+    # A plain draft past the Markdown size bound sends as before: one text/plain part, the body intact.
+    big = ("From: Fixture User <fixture-user@example.org>\nTo: big@example.org\nSubject: Big plain\n\n"
+           + "{LONG}\n" * 230)
+    require(len(plain_payload(big)) > 262144, "The big plain draft is under the Markdown bound")
+    open_draft(term, big, "Big plain draft")
+    sent = BytesParser(policy=policy.default).parsebytes(send_open_draft(term, root / "plain-big.eml", False))
+    require(sent.get_content_type() == "text/plain" and not sent.is_multipart(), "Big plain draft is not text/plain")
+    require(sent.get_content() == plain_payload(big), "Big plain draft body changed")
+
     # 2. notmuch-compose-markdown makes new drafts Markdown: non-ASCII, every header kind, Bcc and filing.
     term.evaluate("(set! notmuch-compose-markdown #t)", owner=True)
     golden = json.loads(PLAIN_GOLDEN.read_text(encoding="utf-8"))[1]["draft"].split("\n\n", 1)[0]
@@ -865,6 +883,26 @@ def exercise_markdown(term, env):
             "Markdown top-level headers differ from the same plain draft's")
     require("<h1>Café <em>naïve</em> “quoted” 😀</h1>" in fragment and
             '<a href="https://example.org/a?b=1&amp;c=2">link</a>' in fragment, f"Unexpected HTML: {fragment}")
+
+    # After a Markdown draft, a new draft and a reply start plain while the setting is off.
+    for stage, start in (("New draft after a Markdown one", lambda: term.mx("notmuch-compose")),
+                         ("Reply after a Markdown one", lambda: (show_message(term, "edwin-html-latin1"),
+                                                                 term.expect("Show for a reply", "Latin-1 plain"),
+                                                                 term.row("Latin-1 plain"), term.keys("r")))):
+        term.evaluate('(switch-to-buffer (get-buffer-create "*fixture-between-drafts*"))')
+        term.expect("Between drafts", "*fixture-between-drafts*", absent=("(Notmuch Draft",), log=False)
+        start()
+        term.expect(stage, "(Notmuch Draft", log=False)
+        # On the image that owns drafts: one unsent draft exists, and no unsent draft is Markdown.
+        term.evaluate("(let ((drafts (filter (lambda (b) (with-current-buffer b (and (eq? (major-mode) 'notmuch-compose-mode)"
+                      " (eq? notmuch--compose-state 'draft)))) (buffer-list))))"
+                      " (unless (and (= (length drafts) 1)"
+                      " (not (buffer-local-value 'notmuch--compose-markdown (car drafts))))"
+                      ' (error "A new draft started as Markdown" drafts)))', owner=True)
+        term.keys("C-c", "C-k")
+        term.expect("Discard", "and discard its unsaved changes? (y or n)", log=False)
+        term.keys("y")
+        term.expect("Discarded", absent=("and discard its unsaved changes?",), log=False)
 
     # 3. A line equal to the first boundary candidate: that candidate is skipped.
     term.evaluate('(define fixture-boundary notmuch--compose-boundary)'
