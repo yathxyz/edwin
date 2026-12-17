@@ -37,7 +37,8 @@ All reading is in [`notmuch.scm`](../../modules/notmuch/1.0.0/notmuch.scm). Edwi
   ([threads.md](../threads.md#asynchronous-processes)). A thread whose JSON (HTML included)
   exceeds 4 MiB therefore fails to open today. Attached, a command from a frame also has a 2 s
   deadline on edwind: an HTML-only part of about 2 MiB takes longer than that to convert to text, so
-  its thread does not open ("Timed out: the command passed its deadline").
+  the command times out ("Timed out: the command passed its deadline") and leaves the show buffer
+  half drawn.
 - When attached, notmuch commands are `:where 'server`. Row commands carry `server-row-target`,
   which `server/threads.mts` refuses unless the frame's buffer version matches the daemon's.
 
@@ -116,9 +117,13 @@ terminal attached to edwind) it says the page needs Workbench and does nothing e
 ### How the HTML reaches the page
 
 1. The frame-local command calls `server-eval-async`, as `notmuch-complete-address` already does,
-   with the buffer's name, point and settled shared version. Frame Scheme cannot read that today:
-   `(buffer-version)` in a frame returns the local `ver` (`src/pool.ts`), while row commands send
-   `sver` (`ctxNow` in `src/sync.ts`). A small core primitive exposes `sver` when settled.
+   with the buffer's name, point and settled shared version. `(buffer-version)` cannot give that
+   version: in a frame it is the replica's own count of changes (`src/pool.ts`), and on edwind it
+   counts every Edwin change rather than every sequenced batch. So `(buffer-server-version)`
+   (step 2) returns, in a frame, the version row commands send (`ctxNow` in `src/sync.ts`), or `#f`
+   while a local edit is unacknowledged or the replica is opening; on edwind it returns the
+   buffer's sequenced version, or `#f` while a thread holds unsequenced edits. Both are `#f` for an
+   unshared buffer.
 2. On the daemon, a module procedure checks the buffer is a notmuch show view at that version,
    finds the message and HTML part at point (the control line, or the message's first HTML
    part), and runs `notmuch show --format=json --decrypt=false --include-html --part=N -- id:…`.
@@ -286,11 +291,24 @@ Remote images; `cid:` images; any script in the mail frame; HTML replies or quot
 standalone Edwin; draft HTML preview; outgoing attachments; Markdown tables, footnotes and inline
 HTML; `format=flowed`; signing; keeping mail pages after a reload.
 
+## Found by the fixtures
+
+Step 1 pinned two faults that no step above was written to fix. Neither is fixed yet.
+
+- **Invalid bytes in mail declared UTF-8 vanish.** notmuch drops them from its JSON, so the text
+  view shows "caf nave" for "café naïve" with no sign that anything is missing. Step 3 should take
+  this: it reads the part through the same JSON, so the page would lose the same bytes. It should
+  read a part declared UTF-8 raw (`--format=raw --part=N`), where Edwin's decoding turns bad bytes
+  into U+FFFD, or at least say on the control line that the part was damaged.
+- **A large HTML-only message breaks the attached show view.** A 2.3 MiB HTML-only message takes
+  about 3 s to convert to text on edwind, passes the 2 s limit on a frame's command and leaves the
+  show buffer half drawn. Step 3 should take this, since it changes the attached show view: above
+  a size limit, show a line saying the part is too large to convert (the page can still open it,
+  up to its 2 MiB cap) instead of converting it, so the command ends in time.
+
 ## Unverified
 
 - That `show --format=json --include-html --part=N` returns the part with its `content`.
-- That daemon Scheme can compare a version with `sb.ver` as `server/threads.mts` does; if not,
-  the core step adds that check too.
 - That meta refresh and nested `srcdoc` frames are fully contained by the inherited policy, the
   sandbox and the outer `frame-src 'none'`. The step 4 tests check each one.
 - That removing `<link>` and setting the prefetch-control meta stops every DNS prefetch. Chromium

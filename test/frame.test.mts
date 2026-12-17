@@ -809,6 +809,40 @@ test('remote edits arrive with their origin and transform against the pending lo
   off(); w.close();
 });
 
+test('buffer-server-version: the frame reads the settled sequenced version, and edwind compares the same number', { timeout: 8000 }, async () => {
+  const id = note('server-version.md', 'abc\n');
+  const b = await sync.open(id); show(b); await settled(b);
+  const frameVersion = () => L.evalText('(buffer-server-version)');
+  const onEdwind = async (form: string) => {
+    L.evalText(`(define server-version-probe 'waiting)
+      (future-then (server-eval-async '${form}) (lambda (v) (set! server-version-probe v)))`);
+    await until(() => L.evalText('server-version-probe') !== L.evalText("'waiting"), 'the edwind reply');
+    return L.evalText('server-version-probe');
+  };
+  assert.equal(frameVersion(), b.sver);
+  /* Not (buffer-version): that is the mirror's own count of local changes. */
+  assert.notEqual(Number(L.evalText('(buffer-version)')), b.sver);
+  /* A local batch not yet acknowledged has no server version yet. */
+  Ed.applyOps(b, [[0, '', 'L']], 'local');
+  assert.ok(b.inflight);
+  assert.equal(frameVersion(), false);
+  await settled(b);
+  assert.equal(frameVersion(), b.sver);
+  /* One remote batch of two ops is one server version; edwind's buffer-version counts the ops. */
+  const w = await client(); await w.open(id);
+  const ack = await w.edit(id, b.sver, [[0, '', 'X'], [5, '', 'Y']]);
+  assert.equal(ack.t, 'ack');
+  await until(() => b.sver === ack.ver, 'the remote batch');
+  assert.equal(frameVersion(), ack.ver);
+  const name = JSON.stringify(b.name);
+  assert.equal(await onEdwind(`(buffer-server-version (get-buffer ${name}))`), ack.ver);
+  assert.notEqual(await onEdwind(`(buffer-version (get-buffer ${name}))`), ack.ver);
+  /* An unshared buffer has none, in the frame and on edwind. */
+  assert.equal(L.evalText('(buffer-server-version (get-buffer-create " *unshared*"))'), false);
+  assert.equal(await onEdwind('(buffer-server-version (get-buffer-create " *unshared*"))'), false);
+  w.close();
+});
+
 test('randomised convergence: 200 interleaved steps of frame and writer edits end with equal texts', async () => {
   const id = note('c.md', 'the quick brown fox\njumps over\n');
   const b = await sync.open(id); show(b);
