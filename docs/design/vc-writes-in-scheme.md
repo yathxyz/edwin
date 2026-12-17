@@ -1204,9 +1204,10 @@ Row 11 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-
   refuse a target read for another command ("git-revert: a commit read for another command"), so a commit typed at
   `m m`'s prompt cannot be given to a revert. Other kinds (reset, checkout, branch, tag, stash, fixup) do not check
   `read`; their targets are commits or refs they validate themselves, as before.
-- Pinning. A ref target must still be at the object it was issued at (else `stale`). `m m` gives git the commit the
-  ref was at, never its name, with the message git would give the name (`-m`, from `git fmt-merge-msg`: "Merge
-  branch 'other'"); the witness reads the ref again, and once it has passed nothing git does reads the ref. That
+- Pinning. A ref target must still be at the object it was issued at (else `stale`). `m m` gives git the object the
+  ref was at (the commit; an annotated tag's own object, so git keeps its native tag handling and puts the tag's
+  message in the merge's), never its name, with the message git would give the name (`-m`, from `git
+  fmt-merge-msg`: "Merge branch 'other'", "Merge tag 'v1'" and the tag's message); the witness reads the ref again, and once it has passed nothing git does reads the ref. That
   also closes a fetch in a linked work tree (whose busy slot is its own, by root) moving the ref between the
   witness and git: the merge is of the commit chosen. `r e` and `r u` give git the commit; their plan checks after
   its baseline that the ref is still at it, and `r u`'s witness also reads which upstream the branch has
@@ -1253,8 +1254,10 @@ Row 11 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-
   filter (`clean`, `smudge`, `process`), merge driver, diff setting or gpg setting, every step and start, the abort
   included, asks for project trust before git runs (`gitWriteTrust` in `src/vc.ts`, which `hooks: false` does not
   bypass), and on n nothing runs ("git merge in … needs project trust to run its configured drivers; not written",
-  tested with a smudge filter). rerere runs no program. An exec line in a rebase todo needs trust, asked in the run
-  and checked by the witness. So nothing the repository configures runs without trust. A merge refused by `pre-merge-commit` (git prints "Not committing
+  tested with a smudge filter; this was so before this round). Hooks run only in a trusted project; an exec line in
+  a rebase todo needs trust, asked in the run and checked by the witness; every git runs with `core.fsmonitor=false`
+  and an empty `diff.external`; rerere runs no program. Those are the program-running settings checked; no others
+  were audited for this row. A merge refused by `pre-merge-commit` (git prints "Not committing
   merge; use 'git commit' to complete the merge.", and a hook could have run) is `rejected`.
 - After git. A start that ended with nothing in progress is checked: HEAD on the same raw ref, and a merge HEAD at
   the target (fast-forward), a merge commit whose parents are exactly the old HEAD and the target, or unchanged

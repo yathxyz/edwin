@@ -1283,6 +1283,17 @@ test('what a start or a step reads is what runs: m m merges the commit the branc
   assert.equal(lastOutcome()!.kind, 'done', lastMessage());
   assert.equal(rev(dir, 'HEAD^2'), SIDE, 'the commit side was at when chosen');
   assert.equal(subjects(dir, 1)[0], "Merge branch 'side'");
+  /* an annotated tag: given to git as the tag's object, as git merge would take its name, its message in the merge's */
+  git(dir, 'reset', '-q', '--hard', SECOND);
+  git(dir, 'tag', '-a', 'v1', '-m', 'tag body', SIDE);
+  await keys('g r');
+  m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('v1'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done', lastMessage());
+  assert.equal(argvOf('merge').at(-1), rev(dir, 'refs/tags/v1'), 'the tag\'s own object');
+  assert.notEqual(rev(dir, 'refs/tags/v1'), SIDE);
+  assert.equal(rev(dir, 'HEAD^2'), SIDE);
+  assert.match(messageOf(dir, 'HEAD'), /^Merge tag 'v1'\n\ntag body\n/);
   git(dir, 'reset', '-q', '--hard', SECOND);
   /* r u: the branch's upstream changed before git runs */
   git(dir, 'update-ref', 'refs/heads/side', SIDE);
@@ -1433,4 +1444,23 @@ test('an untrusted project: a step whose git could run a configured driver asks 
   assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
   assert.ok(!fs.existsSync(path.join(dir, 'ran')));
   git(dir, 'merge', '--abort');
+});
+
+test('r e checks, after the plan reads what the rebase is checked against, that the branch it rebases onto is still at the commit chosen', async () => {
+  const dir = fixture('pinned-rebase');
+  await status(dir);
+  const SIDE = rev(dir, 'side'), HEAD = rev(dir, 'HEAD');
+  /* another process moves side right after the plan resolved the commit it was at, before the plan's own baseline */
+  const run0 = Vc.run;
+  let moved = false;
+  Vc.run = async (repo, args, opts) => {
+    const x = await run0(repo, args, opts);
+    if (!moved && args.includes(`${SIDE}^{commit}`)) { moved = true; git(dir, 'update-ref', 'refs/heads/side', rev(dir, 'other')); }
+    return x;
+  };
+  const m = marked();
+  try { await keys('r e'); await asked('Rebase main onto: '); await answer('side'); await done(m); } finally { Vc.run = run0; }
+  assert.ok(moved);
+  assert.match(lastMessage(), /What it rebases onto changed since the plan; nothing rebased$/);
+  assert.equal(rev(dir, 'HEAD'), HEAD);
 });

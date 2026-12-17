@@ -4363,16 +4363,16 @@ async function startKey(r: VcRepo, refs: string[] = []): Promise<string> {
   return JSON.stringify([st.key, at, records(m.staged), records(m.unstaged), records(m.unmerged)]);
 }
 /* A merge's or a rebase's target T: the commit it names, pinned; for a ref, its name and the object it was at when
-   it was chosen, which it must still be at. */
-async function seqTarget(r: VcRepo, t: VcWriteOperand): Promise<{ oid: string; ref: string | null; it: string }> {
+   it was chosen (RAW: an annotated tag's own object), which it must still be at. */
+async function seqTarget(r: VcRepo, t: VcWriteOperand): Promise<{ oid: string; raw: string; ref: string | null; it: string }> {
   if (t.kind === 'commit') {
     if (!OID.test(t.value) || await resolve(r, t.value) !== t.value) signal('user-error', `Not a commit: ${shown(t.label)}`);
-    return { oid: t.value, ref: null, it: await described(r, t.value) };
+    return { oid: t.value, raw: t.value, ref: null, it: await described(r, t.value) };
   }
   const ref = refUnder(t, 'refs/'), raw = await resolve(r, ref, false);
   if (!raw || t.oid !== undefined && raw !== t.oid) isStale(`${shown(shortRef(ref))} moved since it was chosen; nothing done`);
   const oid = await resolve(r, raw!) || signal('user-error', `Not a commit: ${shown(t.label)}`) as never;
-  return { oid, ref, it: shown(shortRef(ref)) };
+  return { oid, raw: raw!, ref, it: shown(shortRef(ref)) };
 }
 
 /* git's reason a merge, cherry-pick, revert or rebase gave: its first `error:` or `fatal:` line, else its first
@@ -4449,8 +4449,9 @@ async function withEditor(ed: RebaseEditor, run: () => Promise<EdProcResult>): P
   }
 }
 
-/* The message git merge gives a merge of REF (a branch, a remote-tracking branch, a tag) at OID, as git
-   fmt-merge-msg writes it (a read: the user's merge.log and merge.suppressDest are not read). */
+/* The message git merge gives a merge of REF (a branch, a remote-tracking branch, a tag) at OID (an annotated tag's
+   object, whose message it takes in), as git fmt-merge-msg writes it (a read: the user's merge.log and
+   merge.suppressDest are not read). */
 async function mergeMessage(r: VcRepo, ref: string, oid: string): Promise<string> {
   const [, kind, name] = /^refs\/(heads|remotes|tags)\/(.+)$/.exec(ref) ?? [];
   const what = kind === 'heads' ? `branch '${name}'` : kind === 'remotes' ? `remote-tracking branch '${name}'` : kind === 'tags' ? `tag '${name}'` : `'${ref}'`;
@@ -4459,7 +4460,9 @@ async function mergeMessage(r: VcRepo, ref: string, oid: string): Promise<string
   return x.out.trim();
 }
 /* m m: the commit or ref chosen merged into HEAD, with git's own message (--no-edit). A ref is given to git as the
-   commit it was at when chosen, witnessed there right before git runs, with the message git would give its name
+   object it was at when chosen (an annotated tag's object, as git merge would take its name: no fast-forward where
+   a tag is not in refs/tags, its message in the merge's), witnessed there right before git runs, with the message
+   git would give its name
    (fmt-merge-msg): git never reads the ref, so another write moving it after the witness (a fetch in a linked work
    tree, which has a busy slot of its own) changes nothing merged. A commit is given as its hash. The merge's parents
    are checked after. Local changes git would overwrite stop it (git's refusal); others it carries. */
@@ -4467,12 +4470,12 @@ const mergeKind: VcWriteOp = { backend: 'git', operands: [['ref', 'commit']], as
   takes(options, '', 'git-merge');
   readFor(t, 'merge');
   const st = await seqIdle(r, 'merge'), target = await seqTarget(r, t), head = await headLabel(r), refs = target.ref ? [target.ref] : [];
-  const message = target.ref ? await mergeMessage(r, target.ref, target.oid) : null;
+  const message = target.ref ? await mergeMessage(r, target.ref, target.raw) : null;
   const key = await startKey(r, refs), same = async () => await startKey(r, refs) === key;
   return { class: 'plain', name: `Merging ${target.it} into ${head}`, background: true, refresh: () => refreshViews(r),
     witness: async () => await same() || isStale('HEAD, the index, the work tree or what is merged changed since the plan; nothing merged'),
     async run(child) {
-      const x = await child(['merge', '--no-edit', '--no-autostash', ...(message !== null ? ['-m', message] : []), '--end-of-options', target.oid], { ...LONG, keepMessage: true });
+      const x = await child(['merge', '--no-edit', '--no-autostash', ...(message !== null ? ['-m', message] : []), '--end-of-options', target.raw], { ...LONG, keepMessage: true });
       let ff = false;
       return seqOutcome(r, 'merge', x, 'Not merged', same, () => seqEnded(r, st, async now => {
         if (now.oid === st.oid) return await isAncestor(r, target.oid, st.oid!) ? null : `HEAD did not move, and has not ${target.oid.slice(0, 7)}`;
