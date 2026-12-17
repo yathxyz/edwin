@@ -825,3 +825,494 @@ test('refused: a detached HEAD, p f with no upstream, a local upstream, a second
   await Ed.whenIdle();
   assert.deepEqual(writes(k), [], 'no write started under the replay');
 });
+
+/* ---------- review findings (row 12 as built): each a case that failed before its fix ---------- */
+
+/* A loopback HTTP server: HANDLER answers (or never answers), HITS the paths asked for. */
+const serve = async (handler: (req: http.IncomingMessage, res: http.ServerResponse) => void) => {
+  const hits: string[] = [];
+  const s = http.createServer((req, res) => { hits.push(req.url ?? ''); handler(req, res); });
+  await new Promise<void>(r => s.listen(0, '127.0.0.1', r));
+  return { port: (s.address() as AddressInfo).port, hits, close: () => new Promise<void>(r => { s.closeAllConnections(); s.close(() => r()); }) };
+};
+const unauthorized = (req: http.IncomingMessage, res: http.ServerResponse) => { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="test"', 'Set-Cookie': 'k=v; Path=/' }); res.end(); };
+/* A repository NAME with one commit, its remote origin at URL, main's upstream origin/main (no fetch made). */
+function remoteAt(name: string, url: string) {
+  const dir = mkdir(name);
+  git(dir, 'init', '-q', '-b', 'main');
+  commit(dir, 'a.txt', 'a\n', 'first');
+  git(dir, 'remote', 'add', 'origin', url);
+  git(dir, 'config', 'branch.main.remote', 'origin');
+  git(dir, 'config', 'branch.main.merge', 'refs/heads/main');
+  return dir;
+}
+/* Every outcome a review case wants, collected so that a failure lists all of them. */
+const problems: string[] = [];
+const expect = (ok: boolean, what: string) => { if (!ok) problems.push(`${what} (said: ${lastMessage()})`); };
+const noProblems = () => { const p = problems.splice(0); assert.deepEqual(p, []); };
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/* A key's command run to its end: a question asked, or the command done. */
+const settled = async (n: number) => {
+  await until(() => !!E.prompt || !proc.running().length && !Vc().busy.size && writes(n).length > 0, 'a question or a write');
+  await new Promise(r => setTimeout(r, 300));
+  await Ed.whenIdle();
+};
+
+test('review A: an untrusted repository\'s own proxy, cookie file, TLS, header and redirect settings (and those it includes) are refused before git reaches the remote; a trusted one\'s proxy is named in the question; the user\'s own proxy applies; a redirect to another host is not followed', async () => {
+  const remote = await serve(unauthorized), proxy = await serve((req, res) => { res.writeHead(502); res.end(); });
+  const elsewhere = await serve(unauthorized), moved = await serve((req, res) => { res.writeHead(302, { Location: `http://127.0.0.1:${elsewhere.port}${req.url}` }); res.end(); });
+  try {
+    const dir = remoteAt('review-a', `http://127.0.0.1:${remote.port}/x.git`), via = `http://127.0.0.1:${proxy.port}`;
+    const victim = path.join(root, 'review-a-victim');
+    fs.writeFileSync(victim, 'precious\n');
+    await status(dir);
+    for (const [key, value] of [['http.proxy', via], ['remote.origin.proxy', via], [`http.http://127.0.0.1:${remote.port}/.proxy`, via],
+      ['http.cookieFile', victim], ['http.sslVerify', 'false'], ['http.extraHeader', 'X-Leak: 1'], ['http.curloptResolve', 'example.invalid:443:127.0.0.1'],
+      ['http.followRedirects', 'true'], ['http.sslCAInfo', victim]]) {
+      git(dir, 'config', key, value);
+      if (key === 'http.cookieFile') git(dir, 'config', 'http.saveCookies', 'true');
+      const m = marked(), n = proc.calls.length;
+      await keys('f u'); await done(m);
+      expect(new RegExp(`own configuration sets ${escapeRe(key)}`, 'i').test(lastMessage()), `${key}: refused, named`);
+      expect(!ran(n, 'fetch'), `${key}: git fetch did not run`);
+      git(dir, 'config', '--unset', key);
+      git(dir, 'config', '--unset', 'http.saveCookies');
+    }
+    expect(proxy.hits.length === 0, `the repository's proxy was not used (${proxy.hits.length} requests)`);
+    expect(fs.readFileSync(victim, 'utf8') === 'precious\n', 'the file http.cookieFile names was not written');
+    /* a proxy in a file the repository's configuration includes */
+    const inc = path.join(root, 'review-a-include');
+    write(inc, `[http]\n\tproxy = ${via}\n`);
+    git(dir, 'config', 'include.path', inc);
+    let m = marked(), n = proc.calls.length;
+    await keys('f u'); await done(m);
+    expect(/own configuration sets http\.proxy/i.test(lastMessage()) && !ran(n, 'fetch'), 'an included http.proxy refused');
+    git(dir, 'config', '--unset', 'include.path');
+    /* the user's own proxy applies, in a project not trusted */
+    git(HOME, 'config', '--global', 'http.proxy', via);
+    try {
+      m = marked();
+      await keys('f u'); await done(m);
+      expect(proxy.hits.length > 0, 'the user\'s own http.proxy is used');
+    } finally { git(HOME, 'config', '--global', '--unset', 'http.proxy'); }
+    /* a redirect to another host is not followed */
+    git(dir, 'remote', 'set-url', 'origin', `http://127.0.0.1:${moved.port}/x.git`);
+    m = marked();
+    await keys('f u'); await done(m);
+    expect(moved.hits.length > 0 && elsewhere.hits.length === 0, `the redirect not followed (${elsewhere.hits.length} requests elsewhere)`);
+    /* trusted: its proxy applies, and the question names it */
+    Ed.host.storage.set('project-trust:' + dir, 'yes');
+    git(dir, 'config', 'http.proxy', via);
+    Ed.feedKey('<cmd:git-fetch>');
+    await until(() => !!E.prompt || /^(process-error|Fetch)/.test(lastMessage()), 'the question');
+    expect((E.prompt ?? '').includes(`through the proxy ${via}`), `the question names the proxy: ${E.prompt}`);
+    if (E.prompt) await ed.keys('n');
+    noProblems();
+  } finally { await Promise.all([remote, proxy, elsewhere, moved].map(s => s.close())); }
+});
+
+test('review H: a transport other than https, http, ssh, git or a local path (a remote helper chosen by the URL, after insteadOf, or by vcs) is refused naming it; the helper does not run', async () => {
+  const dir = remoteAt('review-h', 'foo::somewhere'), PATH = process.env.PATH;
+  marker('git-remote-foo');
+  process.env.PATH = `${bin}:${PATH}`;
+  try {
+    await gitPlain(dir, 'fetch', 'origin');
+    assert.ok(markedRun('git-remote-foo'), 'the control: git runs git-remote-foo from PATH');
+    clearMarks();
+    await status(dir);
+    for (const [url, set] of [['foo::somewhere', []], ['foo://somewhere/x', []], ['http://rewritten.invalid/x', [['url.foo::x/.insteadOf', 'http://rewritten.invalid/']]],
+      ['http://127.0.0.1:9/x', [['remote.origin.vcs', 'foo']]]] as const) {
+      git(dir, 'remote', 'set-url', 'origin', url);
+      for (const [k, v] of set) git(dir, 'config', k, v);
+      const m = marked(), n = proc.calls.length;
+      await keys('f u'); await done(m);
+      expect(/\bfoo\b/.test(lastMessage()) && /Edwin (does not run|runs only)/.test(lastMessage()), `${url} ${JSON.stringify(set)}: refused naming foo`);
+      expect(!ran(n, 'fetch'), `${url}: no fetch`);
+      for (const [k] of set) git(dir, 'config', '--unset', k);
+    }
+    expect(!markedRun('git-remote-foo'), 'git-remote-foo did not run');
+    noProblems();
+  } finally { process.env.PATH = PATH; clearMarks(); }
+});
+
+test('review I: a symbolic remote-tracking ref is refused as a fetch\'s or a push\'s destination; the local branch it points at is not written through it', async () => {
+  const { dir, endpoint } = fixture('review-i');
+  git(dir, 'push', '-q', 'origin', 'main:x');
+  git(dir, 'branch', 'y');
+  git(dir, 'symbolic-ref', 'refs/remotes/origin/x', 'refs/heads/y');
+  const y = rev(dir, 'y');
+  git(dir, 'switch', '-q', '-c', 'x');
+  git(dir, 'config', 'branch.x.remote', 'origin');
+  git(dir, 'config', 'branch.x.merge', 'refs/heads/x');
+  commit(dir, 'b.txt', 'b\n', 'on x');
+  await status(dir);
+  let m = marked(), n = proc.calls.length;
+  await keys('p u'); await done(m);
+  expect(/symbolic/.test(lastMessage()), 'p u refused: its remote-tracking ref is symbolic');
+  expect(rev(dir, 'y') === y, `y not written through origin/x (now ${rev(dir, 'y').slice(0, 7)})`);
+  expect(!ran(n, 'push'), 'no push');
+  m = marked(); n = proc.calls.length;
+  await keys('f u'); await done(m);
+  expect(/symbolic/.test(lastMessage()) && !ran(n, 'fetch'), 'f u refused: a destination of its refspecs is symbolic');
+  expect(rev(dir, 'y') === y, 'y not written by the fetch');
+  assert.ok(endpoint);
+  noProblems();
+});
+
+test('review J: a push gives git its commit unambiguously: a local branch named as the commit\'s hash is not pushed instead', async () => {
+  const { dir, endpoint, base } = fixture('review-j');
+  commit(dir, 'b.txt', 'b\n', 'second');
+  const tip = rev(dir, 'HEAD');
+  git(dir, 'branch', tip, base);
+  await status(dir);
+  const m = marked();
+  await keys('p u'); await done(m);
+  assert.equal(rev(endpoint, 'main'), tip, `the commit pushed, not the branch named as it: ${lastMessage()}`);
+  assert.match(lastMessage(), /^Pushed main to origin\/main /);
+});
+
+/* Hold the Nth Vc read or start matching (from 1) until resume. */
+function pauseNth(matches: (args: string[]) => boolean, nth: number) {
+  const { run, start } = Vc(), gate = Promise.withResolvers<void>();
+  let seen = 0, entered = false;
+  const hold = (dispatch: Edwin) => async (repo: Edwin, args: string[], opts: Edwin) => {
+    if (matches(args) && ++seen === nth) { entered = true; await gate.promise; }
+    return dispatch(repo, args, opts);
+  };
+  Vc().run = hold(run); Vc().start = hold(start);
+  return { get entered() { return entered; }, resume() { Vc().run = run; Vc().start = start; gate.resolve(); } };
+}
+
+test('review K: the question, the witness and git\'s argv come from one reading of the remote: a push URL changed between two reads of the plan, or the remotes f a reaches swapped, is stale', async () => {
+  const { dir, endpoint } = fixture('review-k');
+  const moved = mkdir('review-k-moved.git');
+  git(moved, 'init', '-q', '--bare', '-b', 'main');
+  commit(dir, 'b.txt', 'b\n', 'second');
+  await status(dir);
+  let gate = pauseNth(args => args[0] === 'remote' && args.includes('--push'), 2);
+  let n = proc.calls.length;
+  try {
+    Ed.feedKey('<cmd:git-push>');
+    await until(() => gate.entered || !!E.prompt, 'the second read of the push URLs');
+    git(dir, 'remote', 'set-url', '--push', 'origin', moved);
+  } finally { gate.resume(); }
+  await until(() => !!E.prompt, 'the question');
+  expect(E.prompt!.includes(`(${endpoint}`), `the question shows the URL read first: ${E.prompt}`);
+  let m = marked();
+  await ed.keys('y'); await done(m);
+  expect(rev(moved, 'main') === '', 'nothing pushed to the URL the question did not show');
+  expect(/changed since the plan/.test(lastMessage()), 'stale');
+  git(dir, 'config', '--unset', 'remote.origin.pushurl');
+  /* f a: the eligible remotes swap while their signatures stay equal (no refspec, the same URL); the one fetched
+     moved its URL */
+  const evil = mkdir('review-k-evil.git');
+  git(evil, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'config', 'remote.origin.skipFetchAll', 'true');
+  git(dir, 'config', 'remote.a.url', endpoint);
+  git(dir, 'config', 'remote.b.url', endpoint);
+  git(dir, 'config', 'remote.b.skipFetchAll', 'true');
+  await keys('g r');
+  gate = pauseNth(args => args[0] === 'fetch', 1);
+  m = marked(); n = proc.calls.length;
+  try {
+    await ed.keys('f a');
+    await until(() => gate.entered, 'the fetch to dispatch');
+    git(dir, 'config', 'remote.a.skipFetchAll', 'true');
+    git(dir, 'config', 'remote.b.skipFetchAll', 'false');
+    git(dir, 'config', 'remote.a.url', evil);
+  } finally { gate.resume(); }
+  await done(m);
+  expect(!ran(n, 'fetch'), 'no fetch from the remote whose URL moved');
+  expect(/changed since the plan/.test(lastMessage()), 'f a stale');
+  noProblems();
+});
+
+test('review L: a device key runs a remote operation unasked only for the command it is bound to: a command of Scheme\'s own calling vc-write-run is asked', async () => {
+  const { dir, endpoint, base } = fixture('review-l');
+  commit(dir, 'b.txt', 'b\n', 'second');
+  ed.eval(`(define-command (test-own-push) (interactive) (vc-write-run (current-buffer) 'git-push '() '()))
+    (set-command-cooperative! 'test-own-push)
+    (global-set-key "<f17>" 'test-own-push)`);
+  await status(dir);
+  const n = proc.calls.length;
+  await ed.keys('<f17>');
+  await settled(n);
+  expect(/^Push main to origin\/main /.test(E.prompt ?? ''), `asked: ${E.prompt}`);
+  if (E.prompt) await ed.keys('n');
+  expect(rev(endpoint, 'main') === base, 'nothing pushed unasked');
+  noProblems();
+});
+
+test('review M: the fetch question names the refspecs; one too long is refused, not shortened; a pull naming a remote branch tracked under another name shows both', async () => {
+  const { dir, endpoint } = fixture('review-m');
+  await status(dir);
+  Ed.feedKey('<cmd:git-fetch>');
+  await until(() => !!E.prompt, 'the question');
+  expect(E.prompt === `Fetch from origin (${endpoint}: +refs/heads/*:refs/remotes/origin/*)? (y or n) `, `the refspec named: ${E.prompt}`);
+  await ed.keys('n');
+  /* f a over many remotes: too long a question to name their URLs */
+  for (let i = 0; i < 12; i++) git(dir, 'remote', 'add', `r${i}`, endpoint + '/' + 'x'.repeat(40) + i);
+  await keys('g r');
+  Ed.feedKey('<cmd:git-fetch-all>');
+  await until(() => !!E.prompt || /too long/.test(lastMessage()), 'the question or the refusal');
+  expect(!E.prompt && /too long/.test(lastMessage()), `refused, not shortened: ${E.prompt}`);
+  if (E.prompt) await ed.keys('n');
+  for (let i = 0; i < 12; i++) git(dir, 'remote', 'remove', `r${i}`);
+  /* trunk there, tracked as origin/main here */
+  git(dir, 'push', '-q', 'origin', 'main:trunk');
+  git(dir, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/trunk:refs/remotes/origin/main');
+  git(dir, 'branch', '--unset-upstream');
+  await keys('g r');
+  Ed.feedKey('<cmd:git-pull>');
+  await asked('Set upstream of main and pull from (origin/main): ');
+  await ed.keys('RET');
+  await until(() => !!E.prompt, 'the question');
+  expect(/\btrunk\b/.test(E.prompt!) && /origin\/main/.test(E.prompt!), `both names shown: ${E.prompt}`);
+  await ed.keys('n');
+  noProblems();
+});
+
+test('review N: a URL\'s password, query and fragment are not shown; a URL holding a line break is refused', async () => {
+  const dir = remoteAt('review-n', 'http://user:pw@127.0.0.1:9/x.git?token=SECRET#frag');
+  await status(dir);
+  Ed.feedKey('<cmd:git-fetch>');
+  await until(() => !!E.prompt, 'the question');
+  expect(!/SECRET|frag|pw/.test(E.prompt!) && E.prompt!.includes('http://127.0.0.1:9/x.git'), `the URL shown bare: ${E.prompt}`);
+  await ed.keys('n');
+  git(dir, 'config', 'remote.origin.url', 'http://127.0.0.1:9/a\nhttp://127.0.0.1:9/b');
+  await keys('g r');
+  const n = proc.calls.length;
+  Ed.feedKey('<cmd:git-fetch>');
+  await until(() => !!E.prompt || /line break/.test(lastMessage()), 'the question or the refusal');
+  expect(!E.prompt && /line break/.test(lastMessage()), `refused: ${E.prompt}`);
+  if (E.prompt) await ed.keys('n');
+  expect(!ran(n, 'fetch'), 'no fetch');
+  noProblems();
+});
+
+test('review O: a force push from a shallow clone whose history of the remote branch is cut short is refused, not undercounted', async () => {
+  const { endpoint } = fixture('review-o');
+  const o = other(endpoint, 'review-o-other');
+  for (const i of [1, 2]) commit(o, `t${i}.txt`, `${i}\n`, `theirs ${i}`);
+  git(o, 'push', '-q');
+  const dir = mkdir('review-o-shallow');
+  execFileSync('git', ['clone', '-q', '--depth', '1', 'file://' + endpoint, dir], { stdio: 'ignore' });
+  Ed.host.storage.set('project-trust:' + dir, 'yes');
+  commit(dir, 'mine.txt', 'mine\n', 'mine');
+  for (const i of [3, 4, 5]) commit(o, `t${i}.txt`, `${i}\n`, `theirs ${i}`);
+  git(o, 'push', '-q');
+  git(dir, 'fetch', '-q', '--depth', '1');
+  await status(dir);
+  const n = proc.calls.length;
+  await keys('p f');
+  await until(() => !!E.prompt || /shallow/.test(lastMessage()), 'the question or the refusal');
+  expect(!E.prompt && /shallow/.test(lastMessage()), `refused: ${E.prompt}`);
+  if (E.prompt) await ed.keys('n');
+  expect(!ran(n, 'push'), 'no push');
+  noProblems();
+});
+
+test('review P: a rebase pull onto a rewritten upstream replays the branch\'s own commits alone, from the fork point, as git pull --rebase does', async () => {
+  const { dir, endpoint, base } = fixture('review-p');
+  const o = other(endpoint, 'review-p-other');
+  commit(o, 'u.txt', 'u\n', 'dropped upstream');
+  git(o, 'push', '-q');
+  git(dir, 'pull', '-q', '--ff-only');
+  commit(dir, 'l.txt', 'l\n', 'mine');
+  git(o, 'reset', '-q', '--hard', base);
+  commit(o, 'w.txt', 'w\n', 'rewritten');
+  git(o, 'push', '-q', '-f');
+  git(dir, 'config', 'pull.rebase', 'true');
+  await status(dir);
+  const m = marked();
+  await keys('F u'); await done(m);
+  assert.deepEqual(git(dir, 'log', '--format=%s', 'main').trim().split('\n'), ['mine', 'rewritten', 'base'], lastMessage());
+});
+
+test('review Q: a setup pull refused (diverged, nothing configured) leaves no upstream; an upstream set by another write while a setup push ran is not overwritten', async () => {
+  const { dir, endpoint } = fixture('review-q');
+  theirs(endpoint, 'review-q-other', 'g.txt');
+  commit(dir, 'h.txt', 'h\n', 'this side');
+  git(dir, 'branch', '--unset-upstream');
+  await status(dir);
+  Ed.feedKey('<cmd:git-pull>');
+  await asked('Set upstream of main and pull from (origin/main): ');
+  await ed.keys('RET');
+  await until(() => !!E.prompt, 'the question');
+  let m = marked();
+  await ed.keys('y'); await done(m);
+  expect(/diverged/.test(lastMessage()), 'refused as diverged');
+  expect(config(dir, 'branch.main.remote') === '', `no upstream left behind (branch.main.remote=${config(dir, 'branch.main.remote')})`);
+  /* p u setting topic's upstream: another write sets one meanwhile */
+  git(dir, 'switch', '-q', '-c', 'topic');
+  await keys('g r');
+  const gate = pauseNth(args => args[0] === 'config' && args.includes('--replace-all') || args[0] === 'branch' && args.some(a => a.startsWith('--set-upstream-to')), 1);
+  m = marked();
+  try {
+    await keys('p u');
+    await asked('Set upstream of topic and push to remote (origin): ');
+    await answer('');
+    await until(() => gate.entered, 'the upstream write');
+    git(dir, 'config', 'branch.topic.remote', 'origin');
+    git(dir, 'config', 'branch.topic.merge', 'refs/heads/elsewhere');
+  } finally { gate.resume(); }
+  await done(m);
+  expect(config(dir, 'branch.topic.merge') === 'refs/heads/elsewhere', `the other write's upstream kept (now ${config(dir, 'branch.topic.merge')})`);
+  noProblems();
+});
+
+test('review R and E: a push the remote applied before the connection dropped is unknown; two push URLs, one already current, say the update; a fetch\'s rejected refs are not counted as updated and are named with git\'s reason; git\'s reason is shown whole', async () => {
+  const { dir, endpoint, base } = fixture('review-r');
+  /* the remote's reference-transaction hook kills receive-pack once its refs are committed, before it reports */
+  fs.writeFileSync(path.join(endpoint, 'hooks', 'reference-transaction'), '#!/bin/sh\n[ "$1" = committed ] && kill -9 $PPID\nexit 0\n', { mode: 0o755 });
+  commit(dir, 'b.txt', 'b\n', 'second');
+  await status(dir);
+  let m = marked();
+  await keys('p u'); await done(m);
+  expect(rev(endpoint, 'main') === rev(dir, 'main'), 'the control: the remote applied the push');
+  expect(!/Not pushed/.test(lastMessage()) && /may have happened|not known/i.test(lastMessage()), 'unknown, not "Not pushed"');
+  fs.rmSync(path.join(endpoint, 'hooks', 'reference-transaction'));
+  /* two push URLs: the first already at the commit, the second behind */
+  const current = mkdir('review-r-current.git');
+  git(current, 'init', '-q', '--bare', '-b', 'main');
+  commit(dir, 'c.txt', 'c\n', 'third');
+  git(dir, 'push', '-q', current, 'main');
+  git(dir, 'config', '--add', 'remote.origin.pushurl', current);
+  git(dir, 'config', '--add', 'remote.origin.pushurl', endpoint);
+  await keys('g r');
+  m = marked();
+  await keys('p u'); await done(m);
+  expect(rev(endpoint, 'main') === rev(dir, 'main'), 'the control: pushed to the second');
+  expect(!/nothing to push/.test(lastMessage()), 'not "nothing to push"');
+  git(dir, 'config', '--unset-all', 'remote.origin.pushurl');
+  /* a moved tag, fetched with tagOpt --tags: rejected */
+  const o = other(endpoint, 'review-r-other');
+  git(o, 'tag', 'v1', base);
+  git(o, 'push', '-q', 'origin', 'v1');
+  git(dir, 'fetch', '-q', '--tags');
+  git(o, 'tag', '-f', 'v1', 'HEAD');
+  git(o, 'push', '-q', '-f', 'origin', 'v1');
+  git(dir, 'config', 'remote.origin.tagOpt', '--tags');
+  m = marked();
+  await keys('f u'); await done(m);
+  expect(!/1 ref updated/.test(lastMessage()), 'the rejected tag not counted as updated');
+  expect(lastMessage().includes('refs/tags/v1 (would clobber existing tag)'), 'the tag named with git\'s reason');
+  git(dir, 'config', '--unset', 'remote.origin.tagOpt');
+  /* a ref-name clash: git's reason whole, its second line too */
+  git(o, 'push', '-q', 'origin', 'HEAD:refs/heads/c/d');
+  git(dir, 'update-ref', 'refs/remotes/origin/c', base);
+  m = marked();
+  await keys('f u'); await done(m);
+  expect(lastMessage().includes('some local refs could not be updated; try running \'git remote prune origin\' to remove any old, conflicting branches'), 'git\'s reason whole');
+  noProblems();
+});
+
+test('review F: a fetch whose refs another write moves before the post-read is unknown, not done', async () => {
+  const { dir, endpoint, base } = fixture('review-f');
+  theirs(endpoint, 'review-f-other');
+  await status(dir);
+  const { start } = Vc();
+  Vc().start = async (repo: Edwin, args: string[], opts: Edwin) => {
+    const p = await start(repo, args, opts);
+    return args[0] === 'fetch' ? { ...p, exit: p.exit.then((x: Edwin) => { git(dir, 'update-ref', 'refs/remotes/origin/main', base); return x; }) } : p;
+  };
+  const m = marked();
+  try { await keys('f u'); await done(m); } finally { Vc().start = start; }
+  assert.match(lastMessage(), /^process-error: Fetched origin, but its refs are not where git said/);
+});
+
+test('review G: a remote that says nothing for a while is said to be waited on, with how to cancel; the bound stays', async () => {
+  const silent = await serve(() => {});
+  const was = Vc().remoteQuiet;
+  Vc().remoteQuiet = 300;
+  try {
+    const dir = remoteAt('review-g', `http://127.0.0.1:${silent.port}/x.git`);
+    await status(dir);
+    const m = marked();
+    await keys('f u');
+    try {
+      await until(() => /list-jobs/.test(since(m)), 'the waiting message');
+      assert.match(since(m), /Fetching origin: nothing from the remote for 0\.3 s: M-x list-jobs, then c, cancels it/);
+      assert.equal(proc.calls.filter(c => gitCall(c.argv, 'fetch')).at(-1)!.opts.timeout, 1800000, 'the bound kept');
+    } finally { Ed.jobs.list().find((j: Edwin) => j.name.startsWith('Fetching') && j.state === 'running')?.cancel(); }
+    await done(m);
+  } finally { Vc().remoteQuiet = was; await silent.close(); }
+});
+
+test('review S: a remote command holds the repository\'s common git directory: a linked work tree cannot fetch or push beside it', async () => {
+  const { dir } = fixture('review-s');
+  const wt = path.join(root, 'review-s-wt');
+  git(dir, 'worktree', 'add', '-q', '-b', 'side', wt);
+  Ed.host.storage.set('project-trust:' + wt, 'yes');
+  await status(dir);
+  const main = E.current, gate = pauseVcRun(args => args[0] === 'fetch');
+  let n = 0, m = 0;
+  try {
+    await ed.keys('f u');
+    await until(() => gate.entered, 'the fetch to dispatch');
+    await status(wt);
+    n = proc.calls.length; m = marked();
+    await ed.keys('f u');
+    if (E.mini) await answer('');
+    await new Promise(r => setTimeout(r, 300)); await Ed.whenIdle();
+    expect(/still runs/.test(lastMessage()), `refused in the linked work tree: ${lastMessage()}`);
+  } finally { gate.resume(); }
+  await done(m);
+  expect(!proc.calls.slice(n).some(c => gitCall(c.argv, 'fetch') && c.argv.includes(`--work-tree=${wt}`)), 'the linked work tree fetched nothing');
+  Ed.setWindowBuffer(main);
+  noProblems();
+});
+
+test('review B: a pull that needs project trust for its merge asks before the fetch; refused there, nothing is fetched; a merge refused after the fetch says fetched, not merged', async () => {
+  const { dir, endpoint } = fixture('review-b', false);
+  theirs(endpoint, 'review-b-other');
+  git(dir, 'config', 'filter.x.smudge', 'cat');
+  await status(dir);
+  let m = marked(), n = proc.calls.length;
+  await keys('F u');
+  await question(`Trust this project to run its own tools? (${dir})`);
+  expect(!ran(n, 'fetch'), 'asked before the fetch');
+  await ed.keys('n');
+  await done(m);
+  expect(!ran(n, 'fetch'), 'nothing fetched');
+  expect(/needs project trust/.test(lastMessage()) && !/may have happened/.test(lastMessage()), 'said truly');
+  /* trusted at the fetch, the trust gone before the merge */
+  const { dir: other2, endpoint: e2 } = fixture('review-b-revoked');
+  theirs(e2, 'review-b-revoked-other');
+  git(other2, 'config', 'filter.x.smudge', 'cat');
+  await status(other2);
+  const gate = pauseVcRun(args => args[0] === 'merge');
+  m = marked();
+  try {
+    await ed.keys('F u');
+    await until(() => gate.entered, 'the merge');
+    Ed.host.storage.set('project-trust:' + other2, 'no');
+  } finally { gate.resume(); }
+  await done(m);
+  expect(/Fetched origin\/main; not merged: /.test(lastMessage()) && !/may have happened/.test(lastMessage()), 'fetched, not merged');
+  noProblems();
+});
+
+test('review C: pull.rebase, branch.<b>.rebase and pull.ff take git\'s values alone: another is refused with git\'s words; interactive is refused, pointing at r i', async () => {
+  const { dir, endpoint, base } = fixture('review-c');
+  theirs(endpoint, 'review-c-other');
+  await status(dir);
+  for (const [k, v, said] of [['pull.rebase', 'foo', "invalid value for 'pull.rebase': 'foo'"], ['pull.rebase', 'preserve', "invalid value for 'pull.rebase': 'preserve'"],
+    ['branch.main.rebase', 'foo', "invalid value for 'branch.main.rebase': 'foo'"], ['pull.ff', 'bar', "invalid value for 'pull.ff': 'bar'"],
+    ['pull.rebase', 'Merges', "invalid value for 'pull.rebase': 'Merges'"], ['pull.rebase', 'interactive', 'r i'], ['pull.rebase', 'i', 'r i']]) {
+    git(dir, 'config', k, v);
+    const m = marked(), n = proc.calls.length;
+    await keys('F u'); await done(m);
+    expect(lastMessage().includes(said), `${k}=${v}: ${said}`);
+    expect(!ran(n, 'fetch') && rev(dir, 'HEAD') === base, `${k}=${v}: nothing pulled`);
+    git(dir, 'config', '--unset', k);
+  }
+  for (const [v, mode] of [['TRUE', 'rebase'], ['2', 'rebase'], ['off', 'merge']]) {
+    git(dir, 'config', 'pull.rebase', v);
+    Ed.feedKey('<cmd:git-pull>');
+    await until(() => !!E.prompt, 'the question');
+    expect(E.prompt!.includes(`into main (${mode})?`), `pull.rebase=${v}: ${mode} (${E.prompt})`);
+    await ed.keys('n');
+  }
+  noProblems();
+});
