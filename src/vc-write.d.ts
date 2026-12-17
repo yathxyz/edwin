@@ -8,8 +8,10 @@ type VcOutcomeKind = 'done' | 'declined' | 'refused' | 'stale' | 'untrusted' | '
 /* One issued row: the value an operation acts on (a full commit id, a stash's commit, a jj revset Edwin built),
    the stash's name for a stash, the object a ref was at in the listing it was chosen from, how a question
    names it, for a commit read in the minibuffer, the revision typed there, and PICKED for a commit c f's reader
-   took from the line at point, the one target a fixup runs with unasked. */
-interface VcWriteIssued { value: string; label: string; name?: string; oid?: string; typed?: string; picked?: true }
+   took from the line at point, the one target a fixup runs with unasked. A commit row's line in its listing is AT
+   (commits picked together go in the order shown); RANGE marks the range `OID..OID` the reader of that command
+   resolved from what was typed at its prompt, the one value it takes that is not a commit's hash. */
+interface VcWriteIssued { value: string; label: string; name?: string; oid?: string; typed?: string; picked?: true; at?: number; range?: 'cherry-pick' | 'revert' }
 /* A Git or JJ view as the write interface sees it: its pinned repository, whether the listing it showed when
    this was taken is still shown, the issued values of KIND at point (SELECTION: in the Visual selection), and
    one chosen in the minibuffer. A JJ view also names the operation its listing was read at. */

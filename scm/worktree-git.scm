@@ -1,4 +1,4 @@
-;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets, discards and commits
+;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets, discards, commits, merges, cherry-picks, reverts and rebases
 
 ;; b b, b c, b n, b m, b x, t t, t x, z z, z i, z a, z p, z k, O s, O m and O h
 ;; in a Git status or log view: the host reads in the minibuffer what each acts
@@ -16,11 +16,20 @@
 ;; amend or reword of a published commit asks first); only a fresh C-c C-c
 ;; pressed there commits, and the host says the outcome. c f commits the
 ;; staged changes as a fixup of the commit at point, or one asked for, which
-;; the host asks about, in the background.
+;; the host asks about, in the background. m m, A A, _ _, r e and r u start a
+;; merge, a cherry-pick, a revert or a rebase on what the host reads (the
+;; commits of a Visual selection for A and _), or go on with the same one in
+;; progress; m a, A s, A a, _ s, _ a, r r, r s and r a go on with, skip in or
+;; abort the one in progress. They run in the background: the host says when
+;; they start and how they end (a conflict stops them, what to do then said).
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
                         (stash-pop . "popped") (stash-drop . "dropped")
                         (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")
-                        (amend . "amended") (reword . "reworded") (fixup . "committed")))
+                        (amend . "amended") (reword . "reworded") (fixup . "committed")
+                        (merge . "done: the merge is where it was")
+                        (cherry-pick . "done: the cherry-pick is where it was")
+                        (revert . "done: the revert is where it was")
+                        (rebase . "done: the rebase is where it was")))
 (define (git--said view which outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -45,6 +54,19 @@
   (let ((view (current-buffer)))
     (%git-ref-check view)
     (git--said view mode (vc-write-run view 'git-commit '() (list mode)))))
+
+;; a merge, cherry-pick, revert or rebase says that it runs in the background
+(define (git--seq-said view which outcome)
+  (if (eq? (vc-outcome-kind outcome) 'pending)
+      (message "~a" (vc-outcome-text outcome))
+      (git--said view which outcome)))
+(define (git--sequence which)
+  (let* ((view (current-buffer)) (read (and (%git-ref-check view) (%git-ref-read view which))))
+    (git--seq-said view which (vc-write-run view (car read) (cadr read) (caddr read)))))
+(define (git--step which step)
+  (let ((view (current-buffer)))
+    (%git-ref-check view)
+    (git--seq-said view which (vc-write-run view 'git-sequence-step '() (list which step)))))
 
 (define-command (git-commit)
   "Commit the staged changes (c c) with a message written in a buffer: C-c C-c commits, C-c C-k aborts."
@@ -115,12 +137,56 @@
       (if (null? files)
           (message "Nothing to discard here")
           (git--said view 'discard (vc-write-run view 'git-discard files '()))))))
+(define-command (git-merge)
+  "Merge a branch or a revision into HEAD (m m), the one at point by default, with git's message; while a merge is in progress, commit it. In the background; a conflict is said with its files."
+  (git--sequence 'merge))
+(define-command (git-merge-abort)
+  "Abort the merge in progress (m a), after asking, with the files whose changes are lost named: the index and the work tree back as HEAD has them."
+  (git--step 'merge 'abort))
+(define-command (git-cherry-pick)
+  "Cherry-pick the commits selected, or a commit or a range A..B asked for (A A), the commit at point by default; while a cherry-pick is in progress, go on with it. In the background; a conflict is said with its files."
+  (git--sequence 'cherry-pick))
+(define-command (git-cherry-pick-skip)
+  "Skip the commit the cherry-pick in progress stopped at (A s), after asking, and go on with the rest."
+  (git--step 'cherry-pick 'skip))
+(define-command (git-cherry-pick-abort)
+  "Abort the cherry-pick in progress (A a), after asking: HEAD back where it was before it."
+  (git--step 'cherry-pick 'abort))
+(define-command (git-revert)
+  "Revert the commits selected, or a commit or a range A..B asked for (_ _), the commit at point by default, each by a commit of its own with git's message; while a revert is in progress, go on with it."
+  (git--sequence 'revert))
+(define-command (git-revert-skip)
+  "Skip the commit the revert in progress stopped at (_ s), after asking, and go on with the rest."
+  (git--step 'revert 'skip))
+(define-command (git-revert-abort)
+  "Abort the revert in progress (_ a), after asking: HEAD back where it was before it."
+  (git--step 'revert 'abort))
+(define-command (git-rebase)
+  "Rebase HEAD onto a branch or a revision (r e), the one at point by default; refused with uncommitted changes. In the background; a conflict is said with its files."
+  (git--sequence 'rebase))
+(define-command (git-rebase-upstream)
+  "Rebase the current branch onto its upstream (r u), as last fetched; refused with uncommitted changes."
+  (let ((view (current-buffer)))
+    (%git-ref-check view)
+    (git--seq-said view 'rebase (vc-write-run view 'git-rebase-upstream '() '()))))
+(define-command (git-rebase-continue)
+  "Go on with the rebase in progress (r r): refused while a conflict is left; asks when a staged file still holds a conflict marker."
+  (git--step 'rebase 'continue))
+(define-command (git-rebase-skip)
+  "Skip the commit the rebase in progress stopped at (r s), after asking, with every uncommitted change it discards named, and go on with the rest."
+  (git--step 'rebase 'skip))
+(define-command (git-rebase-abort)
+  "Abort the rebase in progress (r a), after asking, with every uncommitted change it discards named: the branch back where it was before it."
+  (git--step 'rebase 'abort))
 
 (define git--commands '(git-checkout git-branch-create git-branch-new git-branch-delete git-branch-rename
                                      git-stash git-stash-index git-stash-apply git-stash-pop git-stash-drop
                                      git-tag-create git-tag-delete
                                      git-reset-soft git-reset-mixed git-reset-hard git-status-discard
-                                     git-commit git-commit-amend git-commit-reword git-commit-fixup))
+                                     git-commit git-commit-amend git-commit-reword git-commit-fixup
+                                     git-merge git-merge-abort git-cherry-pick git-cherry-pick-skip git-cherry-pick-abort
+                                     git-revert git-revert-skip git-revert-abort git-rebase git-rebase-upstream
+                                     git-rebase-continue git-rebase-skip git-rebase-abort))
 (for-each set-command-cooperative! git--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) git--commands)
 (provide 'worktree-git)

@@ -1180,6 +1180,85 @@ Accepted limits, plainly:
   - The message is kept in memory only, per Edwin process, the last 16.
   - A rebound key that runs `vc-message-finish` on a fresh press still finishes (as row 4 accepted).
 
+Row 11 as built (`src/vc-git.ts`, `scm/worktree-git.scm`, tests in `test/vc-git-sequencer.test.mts`, which replaces
+`test/vc-sequencer.test.mts`):
+
+- Six kinds. `git-merge` and `git-rebase` take one `ref` or `commit` target, `git-rebase-upstream` none (the host
+  reads the upstream), `git-cherry-pick` and `git-revert` 1 to 256 `commit` targets, and `git-sequence-step` none,
+  with two symbols as options: the operation (`merge`, `cherry-pick`, `revert`, `rebase`) and the step (`continue`,
+  `skip`, `abort`; a merge has no skip). Every kind runs in the background (`pending`, the host says the outcome),
+  as `c f` does; the Scheme commands say the pending text, as the native ones did.
+- The reader. `%git-ref-read` gains `merge`, `cherry-pick`, `revert` and `rebase`, and for these returns the kind
+  too: `git-sequence-step` with `(KIND continue)` when the same operation is in progress (the native "the same key
+  goes on"), else the start, on the commits of the Visual selection (A, _), else on what it asks with the native
+  prompts. A ref is issued with the object it was at, a typed revision as its commit with `typed`; a typed range
+  `A..B` as one target `OID..OID`, both ends resolved by the reader, marked `range` with the command's kind on the
+  issued record. Only the reader sets it: a range is refused anywhere else (another kind's, mixed with commits),
+  and every other commit target must be a full hash that names a commit.
+- Selection order. A commit row from the Visual selection carries its line (`at`, issued record only); commits
+  taken together must all carry one, and are given to git in the order shown, oldest first for a pick, newest
+  first for a revert. Two targets at point, or one from another command's reader, are refused, since nothing says
+  the order the user saw.
+- Pinning. A ref target must still be at the object it was issued at (else `stale`); `m m` gives git the ref's name
+  (its message names it), and the witness reads the ref again. `r e` and `r u` give git the commit, never the name.
+- What is in progress is read by each operation's own files, not git status's precedence: the rebase (rebase-merge
+  or rebase-apply), `MERGE_HEAD`'s commits, `CHERRY_PICK_HEAD`, `REVERT_HEAD` (read exactly, as files or reftable
+  root refs), a sequencer stopped between steps, and `sequencer/head`. A start runs with none of them; a step with
+  its own operation's alone (a rebase may have a merge's, as `rebase -r` leaves one), so a merge beside a
+  cherry-pick, or a cherry-pick behind a stopped rebase, is refused for every step: "finish them with git in a
+  terminal".
+- The witness of a start is all of that, HEAD's raw ref and commit, the pinned refs and git status's records of the
+  index and work tree; of going on, that and the staged and conflicted records; of a skip or abort, that and the
+  read the question was made from (`resetRead`), each file's entry on disk included. Any change while asking is
+  `stale`, nothing run.
+- Questions. Skip and abort always ask, with the native text and a clause naming what they discard, from
+  `resetRead`: a merge abort and a pick's or revert's skip and abort are git's `reset --merge` (the staged and
+  conflicted files; other files' unstaged changes stay, which git refuses to touch where a reset file has some), a
+  rebase's skip and abort a hard reset (every uncommitted change, and for the abort the untracked files the
+  original commit overwrites). Refused, never asked: a file marked assume-unchanged, a file that cannot be
+  verified, an index that cannot, a question over 512 characters, a rebase branch whose head-name is not UTF-8
+  (checked as read: the file's size against the decoded text's UTF-8 length, since the file codec falls back to
+  Latin-1). Going on asks only when a staged file holds a conflict marker, naming the files.
+- Deviations. Merge and rebase pass `--no-autostash`: an autostash would be popped by an abort the question could
+  not name. A rebase passes `--no-update-refs`, `--no-rebase-merges` and `--no-autosquash`, so it moves its own
+  branch only, as the question and post-check assume; those are `r i`'s. `r e` and `r u` refuse uncommitted
+  changes (git refused them too, unless it stashed). Aborts run with `hooks: false`: no `post-checkout` hook, no
+  trust question, even in a trusted project. A merge refused by `pre-merge-commit` (git prints "Not committing
+  merge; use 'git commit' to complete the merge.", and a hook could have run) is `rejected`.
+- After git. A start that ended with nothing in progress is checked: HEAD on the same raw ref, and a merge HEAD at
+  the target (fast-forward), a merge commit whose parents are exactly the old HEAD and the target, or unchanged
+  with the target already in it; a pick or revert of N commits with `HEAD~N` the old HEAD; a rebase with the onto
+  commit in HEAD's history. Going on is checked likewise (a merge's parents against the `MERGE_HEAD` read; a rebase
+  back on its branch); an abort with HEAD where it began (the merge's HEAD, `sequencer/head`, the rebase's
+  `orig-head` on its branch). Anything else is `unknown`, never done. A stop (a conflict, an empty commit, an
+  edit) is `stopped`, naming the operation and its keys. A failure with nothing changed is `failed` with git's
+  reason; with anything changed `unknown` ("but git changed HEAD, the index, the work tree or what is in progress
+  before it failed"); `The pre-rebase hook refused to rebase` is `rejected`.
+- Editors. A merge, pick and revert take git's prepared message (`keepMessage`); a rebase going on may reach a
+  reword or squash, written in the frame's message buffer as natively (`rebaseEditor`, its buffers disposed of when
+  git exits, shared with `r i`); its exec lines need project trust, asked in the run, checked in the witness.
+- Busy. Each takes the per-root slot while it runs, so the remote commands and the other writes are refused
+  meanwhile; `r i` keeps the native slot.
+- Hostile Scheme, tested: a target kept past `g r`, one from the log used in the status view, a range typed for a
+  cherry-pick used for a revert, a reset, or with another commit, two commits at point, a typed commit from the
+  reset's reader beside one at point, a branch moved after the reader read it, `apply` for an abort, and options as
+  text, a merge skip, one symbol or an unknown operation; a macro's y to a skip, an abort or a marker question.
+
+Accepted limits, plainly:
+
+  - Between the last witness and git's own reads another process can still change the repository; the post-check
+    turns that into `unknown`, not `stale`, and git's write is made.
+  - `rejected` for a merge is inferred from git's own line and whether a hook could run, as row 10 infers it.
+  - A rebase whose todo is rewritten by a hook between steps is checked only by where it ends (its branch, the onto
+    commit in its history), not commit by commit.
+  - A merge's done check needs the target as the second parent: an octopus or a `MERGE_MODE` that drops a head
+    reduces the parents and is `unknown`.
+  - Merge and rebase from a ref with a name that is not UTF-8 are not reachable from the prompt (completion and typed
+    names are text); a branch HEAD is on with such a name is only named in messages, never in a question.
+  - The marker question names staged files git's `diff --check` reports; a marker git does not count (another
+    marker size) is not asked about, as natively.
+  - `r i` stays native; the shared helpers it uses (`seqSaid` over the new outcome, `rebaseEditor`) are the kinds'.
+
 ## Open questions
 
 | Question | Recommendation |

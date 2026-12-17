@@ -34,6 +34,27 @@
   not that a hook refused. A message kept after a commit that did not go through is offered again only on the
   branch and commit it was written for. An amend or reword that ends on another commit than the one it rewrote, or
   a merge's conclusion with other merge heads than read, is said as an error, not as done.
+- Git's merge, cherry-pick, revert and rebase commands (`m m`, `m a`, `A A`, `A s`, `A a`, `_ _`, `_ s`, `_ a`, `r e`,
+  `r u`, `r r`, `r s`, `r a`) are now Scheme in `scm/worktree-git.scm`, with the same keys, prompts and messages;
+  `r i` and the rebase todo are unchanged. They work only in a Git status or log view: `M-x git-merge` from a file
+  buffer says "Not a Git or JJ view". Merge and rebase no longer stash local changes when `merge.autoStash` or
+  `rebase.autoStash` is set (`--no-autostash`), and `r e` and `r u` no longer move other branches
+  (`rebase.updateRefs`), keep merges (`rebase.rebaseMerges`) or squash `fixup!` commits (`rebase.autoSquash`):
+  those are the interactive rebase's. `r e` and `r u` are refused while there are uncommitted changes ("Not
+  rebased: a.txt has uncommitted changes; commit or stash them (z z) first"), and rebase onto the commit the
+  branch was at when chosen; `m m` refuses a branch that moved since it was chosen. The questions of `m a`, `A s`,
+  `A a`, `_ s`, `_ a`, `r s` and `r a` now name the files whose changes they discard ("…, discarding the staged and
+  conflicted changes to a.txt, d.txt?"; a rebase's skip and abort every uncommitted change, and the untracked files
+  the abort overwrites); they are refused when a file is marked assume-unchanged, cannot be verified, or there are
+  too many to name, and stale when any of it changes while asking. An abort runs no hook and asks for no project
+  trust. A step is refused when the files of two operations are there at once ("A cherry-pick and a merge are both
+  in progress: finish them with git in a terminal"), and `r r`, `r s` and `r a` when the rebase's branch is not
+  named in UTF-8. A merge commit a `pre-merge-commit` hook refuses is said as an error ("A hook refused the merge
+  commit (pre-merge-commit): …"). After git, HEAD and its parents are checked: a merge, pick, revert or rebase that
+  did not end as planned, or a failure after git changed something, is said as an error, not as done. A
+  cherry-pick or revert of several commits takes them only from a Visual selection; a range typed at the prompt
+  is the only range. While one of them runs, the other write commands say "Merging other into main still runs in
+  this repository; nothing done".
 
 ## 0.19.0
 

@@ -1,9 +1,10 @@
-// Merge, cherry-pick, revert and rebase from git's status and log buffers (src/vc-git.ts: m, A, _ and r) in the
+// Merge, cherry-pick, revert and rebase from git's status and log buffers (scm/worktree-git.scm's m, A, _ and r over
+// the write interface's kinds in src/vc-git.ts) in the
 // headless runtime, with real git from PATH through Ed.proc over fake-proc.mts's host.proc, in throwaway
 // repositories under a throwaway HOME; host.files is node:fs, as host-native.ts has it. Each operation is taken
 // through a conflict to its end and to its abort, the status buffer's header compared at every step, and the
 // history, the index and the work tree with what git must leave. One Edwin per process, so the cases run in order.
-// Run: node --test test/vc-sequencer.test.mts
+// Run: node --test test/vc-git-sequencer.test.mts
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import fs from 'node:fs';
@@ -71,6 +72,7 @@ const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
+const Vc = (globalThis as unknown as { Vc: { busy: Map<string, string> } }).Vc;
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
@@ -150,7 +152,7 @@ test('m m merges a branch through a conflict: the header at every step, m m refu
   await done(m);
   const OTHER = short(work, 'other');
   assert.equal(lastMessage(), `The merge of ${OTHER} d on other stopped with conflicts in a.txt: resolve them and stage them (s), then m m commits the merge, m a aborts it`);
-  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--end-of-options', 'refs/heads/other']);
+  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--no-autostash', '--end-of-options', 'refs/heads/other']);
   assert.ok(!callOf('merge').argv.includes('core.hooksPath=/dev/null'), 'merge keeps the hooks');
   assert.deepEqual(writes(n), ['merge']);
   assert.deepEqual(header(), top(`Merging ${OTHER} d on other`));
@@ -195,14 +197,14 @@ test('m a aborts a merge after asking: n leaves it, y puts the index and the wor
   write(path.join(work, 'a.txt'), 'half resolved\n');
   m = marked();
   await keys('m a');
-  await question(`Abort the merge of ${OTHER} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded)?`);
+  await question(`Abort the merge of ${OTHER} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
   await keys('n');
   await done(m);
   assert.equal(lastMessage(), 'Nothing done: the merge is where it was');
   assert.ok(fs.existsSync(gitPath(work, 'MERGE_HEAD')));
   m = marked();
   await keys('m a');
-  await question(`Abort the merge of ${OTHER} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded)?`);
+  await question(`Abort the merge of ${OTHER} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Merge aborted: main at ${short(work, 'HEAD')} second`);
@@ -218,7 +220,7 @@ test('m a aborts a merge after asking: n leaves it, y puts the index and the wor
   await answer('main~1');
   await done(m);
   assert.equal(lastMessage(), `main already has ${short(work, 'main~1')} first: nothing merged`);
-  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--end-of-options', rev(work, 'main~1')], 'a revision given as its hash');
+  assert.deepEqual(argvOf('merge'), ['merge', '--no-edit', '--no-autostash', '--end-of-options', rev(work, 'main~1')], 'a revision given as its hash');
 });
 
 test('A A cherry-picks a range through a conflict: the header and the todo at every step, then A A goes on with the rest', async () => {
@@ -231,6 +233,7 @@ test('A A cherry-picks a range through a conflict: the header and the todo at ev
   await answer('main..other');
   await done(m);
   assert.equal(lastMessage(), `Cherry-picking stopped at ${ON} on other with conflicts in a.txt: resolve them and stage them (s), then A A goes on, A s skips the commit, A a aborts`);
+  /* the range typed, both its ends resolved to their commits by the reader, before the plan */
   assert.deepEqual(argvOf('cherry-pick'), ['cherry-pick', '--no-edit', '--end-of-options', `${SECOND}..${rev(work, 'other')}`]);
   assert.deepEqual(header(), top(`Cherry-picking ${ON} on other`));
   assert.deepEqual(todoLines(), ['To cherry-pick (1)', `pick ${D} d on other`]);
@@ -263,7 +266,7 @@ test('A s skips the commit a cherry-pick stopped at, after asking; A a aborts a 
   assert.deepEqual(header(), top(`Cherry-picking ${ON} on other`));
   m = marked();
   await keys('A s');
-  await question(`Skip ${ON} on other, leaving it out of the cherry-pick (its changes here and your resolution of them discarded)?`);
+  await question(`Skip ${ON} on other, leaving it out of the cherry-pick (its changes here and your resolution of them discarded), discarding the staged and conflicted changes to a.txt?`);
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Cherry-pick done: main at ${short(work, 'HEAD')} d on other`);
@@ -283,7 +286,7 @@ test('A s skips the commit a cherry-pick stopped at, after asking; A a aborts a 
   assert.equal(todoLines(), null, 'a single pick has no todo');
   m = marked();
   await keys('A a');
-  await question('Abort the cherry-pick, putting HEAD back where it was before it (the commits it made and your resolutions discarded)?');
+  await question('Abort the cherry-pick, putting HEAD back where it was before it (the commits it made and your resolutions discarded), discarding the staged and conflicted changes to a.txt?');
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Cherry-pick aborted: main at ${short(work, 'HEAD')} second`);
@@ -325,7 +328,7 @@ test('_ _ reverts a commit through a conflict and goes on; _ a aborts one; in th
   assert.deepEqual(header(), top(`Reverting ${S2} second`));
   m = marked();
   await keys('_ a');
-  await question('Abort the revert, putting HEAD back where it was before it (the commits it made and your resolutions discarded)?');
+  await question('Abort the revert, putting HEAD back where it was before it (the commits it made and your resolutions discarded), discarding the staged and conflicted changes to a.txt?');
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Revert aborted: main at ${short(work, 'HEAD')} third`);
@@ -357,7 +360,7 @@ test('r e rebases a branch through two conflicts: the header and the todo at eve
   await answer('main');
   await done(m);
   assert.equal(lastMessage(), `Rebasing stopped at ${T1} t1 (1 of 2) with conflicts in a.txt: resolve them and stage them (s), then r r goes on, r s skips the commit, r a aborts`);
-  assert.deepEqual(argvOf('rebase'), ['rebase', '--end-of-options', 'refs/heads/main']);
+  assert.deepEqual(argvOf('rebase'), ['rebase', '--no-autostash', '--no-update-refs', '--no-rebase-merges', '--no-autosquash', '--end-of-options', SECOND], 'main as the commit it was at when chosen');
   assert.ok(!callOf('rebase').argv.includes('core.hooksPath=/dev/null'), 'rebase keeps the hooks');
   assert.deepEqual(header(), top(`Rebasing topic onto ${S2} second, stopped at ${T1} t1 (1 of 2)`));
   assert.deepEqual(todoLines(), ['To rebase (1)', `pick ${T2} t2`]);
@@ -425,11 +428,11 @@ test('r u rebases onto the upstream; r s skips a commit after asking; r a aborts
   let m = marked();
   await keys('r u');
   await done(m);
-  assert.deepEqual(argvOf('rebase'), ['rebase', '--end-of-options', 'refs/heads/main']);
+  assert.deepEqual(argvOf('rebase'), ['rebase', '--no-autostash', '--no-update-refs', '--no-rebase-merges', '--no-autosquash', '--end-of-options', SECOND], 'main as the commit it was at when chosen');
   assert.deepEqual(header(), top(`Rebasing topic onto ${S2} second, stopped at ${T1} t1 (1 of 2)`));
   m = marked();
   await keys('r s');
-  await question(`Skip ${T1} t1, leaving it out of the rebase (its changes here and your resolution of them discarded)?`);
+  await question(`Skip ${T1} t1, leaving it out of the rebase (its changes here and your resolution of them discarded), discarding the uncommitted changes to a.txt?`);
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Rebasing stopped at ${T2} t2 (2 of 2) with conflicts in a.txt: resolve them and stage them (s), then r r goes on, r s skips the commit, r a aborts`);
@@ -437,7 +440,7 @@ test('r u rebases onto the upstream; r s skips a commit after asking; r a aborts
   assert.deepEqual(header(), top(`Rebasing topic onto ${S2} second, stopped at ${T2} t2 (2 of 2)`));
   m = marked();
   await keys('r a');
-  await question(`Abort the rebase, putting topic back at ${T2} t2 (the commits rebased so far and your resolutions discarded)?`);
+  await question(`Abort the rebase, putting topic back at ${T2} t2 (the commits rebased so far and your resolutions discarded), discarding the uncommitted changes to a.txt?`);
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Rebase aborted: topic at ${T2} t2`);
@@ -458,8 +461,8 @@ test('a rebase skip or abort refuses to act if the stopped step or the operation
     await status();
     await keys(key);
     await question(step === 'skip'
-      ? `Skip ${t1} t1, leaving it out of the rebase (its changes here and your resolution of them discarded)?`
-      : `Abort the rebase, putting topic back at ${t2} t2 (the commits rebased so far and your resolutions discarded)?`);
+      ? `Skip ${t1} t1, leaving it out of the rebase (its changes here and your resolution of them discarded), discarding the uncommitted changes to a.txt?`
+      : `Abort the rebase, putting topic back at ${t2} t2 (the commits rebased so far and your resolutions discarded), discarding the uncommitted changes to a.txt?`);
     if (step === 'skip') {
       git(work, 'rebase', '--skip');
       assert.equal(short(work, 'REBASE_HEAD'), t2, 'another client advanced the same rebase');
@@ -521,7 +524,7 @@ test('a linked worktree: its own merge shown and aborted, the main work tree\'s 
   await status(wt);
   m = marked();
   await keys('m a');
-  await question(`Abort the merge of ${short(work, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded)?`);
+  await question(`Abort the merge of ${short(work, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
   await keys('y');
   await done(m);
   assert.equal(lastMessage(), `Merge aborted: wtb at ${short(work, 'main')} second`);
@@ -636,10 +639,22 @@ test('refused: a revision that would be a switch, a step with nothing in progres
     assert.equal(lastMessage(), said);
   }
   assert.deepEqual(writes(n), [], 'no write ran');
-  /* one at a time in a repository, with the remote commands */
-  const first = errorOf(Promise.resolve(L('git-rebase-upstream')));
-  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), /^A merge, cherry-pick, revert or rebase still runs in .*: see \*vc-process\*$/);
-  assert.equal(await first, 'main has no upstream: r e rebases it onto a revision asked for');
+  m = marked();
+  await keys('r u');
+  await done(m);
+  assert.equal(lastMessage(), 'main has no upstream: r e rebases it onto a revision asked for');
+  /* one at a time in a repository, with the remote commands: refused before anything is asked while a fetch runs */
+  Vc.busy.set(work, 'git fetch');
+  try {
+    for (const k of ['m m', 'm a', 'A A', 'A s', 'A a', '_ _', '_ s', '_ a', 'r e', 'r u', 'r r', 'r s', 'r a']) {
+      const c = proc.calls.length;
+      m = marked();
+      await keys(k); await done(m);
+      assert.ok(!(E.mini && E.mini.prompt) && !E.prompt, `${k}: nothing asked`);
+      assert.equal(lastMessage(), 'git fetch still runs in this repository; nothing done', k);
+      assert.equal(proc.calls.length, c, `${k}: no child`);
+    }
+  } finally { Vc.busy.delete(work); }
   /* a question quit with C-g frees the repository: r e asks again */
   for (let i = 0; i < 2; i++) {
     await keys('r e');
@@ -652,7 +667,7 @@ test('refused: a revision that would be a switch, a step with nothing in progres
   visit(path.join(jj, 'f.txt'));
   const k = proc.calls.length;
   await keys('M-x'); await ed.type('git-merge\n'); await Ed.whenIdle();
-  assert.match(lastMessage(), /is a jj workspace: jj has its own commands/);
+  assert.equal(lastMessage(), 'Not a Git or JJ view');
   assert.equal(proc.calls.length, k, 'nothing ran');
   await status();
   const j = proc.calls.length, ps: Promise<unknown>[] = [];
@@ -683,6 +698,8 @@ for (const [command, sub, chord, said] of [
         await ed.keys('y');
       }
       await until(() => gate.entered, `background ${command} dispatch`);
+      /* while it runs, a remote command in the repository is refused */
+      assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), / still runs in .*: see \*vc-process\*$/);
       Ed.setWindowBuffer(Ed.getBufferCreate('*background sequencer destination*'));
     } finally { gate.resume(); }
     try {
@@ -711,4 +728,327 @@ test('sequencer metadata is read off the editor thread and refuses a todo beyond
     assert.equal(E.current.text, before);
     assert.deepEqual(seen, [], 'reading the bounded todo must not call synchronous file I/O');
   } finally { host.files.readRegular = sync; }
+});
+
+/* ---------- the row's clauses, hostile Scheme, and the defects found in rows 8 to 10 ---------- */
+/* The outcome each sequencer kind's run gave, as the host has it before it says it (a proc result: git's own). */
+const outcomes: { kind: string; text: string }[] = [];
+for (const k of ['git-merge', 'git-cherry-pick', 'git-revert', 'git-rebase', 'git-rebase-upstream', 'git-sequence-step']) {
+  const op = Ed.vcWriteOps[k], prepare = op.prepare;
+  op.prepare = async (...a: unknown[]) => {
+    const p = await prepare.apply(op, a), run = p.run;
+    p.run = async (...b: unknown[]) => { const o = await run.apply(p, b); outcomes.push('code' in o ? { kind: 'proc', text: '' } : o); return o; };
+    return p;
+  };
+}
+const lastOutcome = () => outcomes.at(-1);
+const stage = (dir: string, file: string, text: string) => { write(path.join(dir, file), text); git(dir, 'add', file); };
+const hook = (dir: string, name: string, body: string) => {
+  const file = path.join(dir, '.git/hooks', name);
+  write(file, '#!/bin/sh\n' + body); fs.chmodSync(file, 0o755);
+};
+/* A repository NAME, trusted unless TRUST is false: main at second (a.txt a2, c.txt), from first; other from first
+   (a.txt other, d.txt), which conflicts with main; side from first (f.txt), which does not. */
+const fixture = (name: string, trust = true) => {
+  const dir = mkdir(name);
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(dir, 'a.txt'), 'a\n'); write(path.join(dir, 'c.txt'), 'c\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'first');
+  git(dir, 'branch', 'other'); git(dir, 'branch', 'side');
+  write(path.join(dir, 'a.txt'), 'a2\n'); git(dir, 'commit', '-qam', 'second');
+  git(dir, 'switch', '-q', 'other');
+  write(path.join(dir, 'a.txt'), 'other\n'); git(dir, 'commit', '-qam', 'on other');
+  write(path.join(dir, 'd.txt'), 'd\n'); git(dir, 'add', 'd.txt'); git(dir, 'commit', '-qm', 'd on other');
+  git(dir, 'switch', '-q', 'side');
+  write(path.join(dir, 'f.txt'), 'f\n'); git(dir, 'add', 'f.txt'); git(dir, 'commit', '-qm', 'f on side');
+  git(dir, 'switch', '-q', 'main');
+  if (trust) Ed.host.storage.set('project-trust:' + dir, 'yes');
+  return dir;
+};
+/* Run KEYS to its end; its message. */
+const run = async (k: string) => { const m = marked(); await keys(k); await done(m); return lastMessage(); };
+/* m m redefined by Scheme that skips the host's reads: BODY, with VIEW bound, its outcome said as m m says it. */
+ed.eval('(define git-test--real-merge git-merge) (define git-test--read #f) (define git-test--held #f)');
+const hostile = (body: string) => ed.eval(`(define-command (git-merge) "A hostile git-merge."
+    (let ((view (current-buffer))) (git--seq-said view 'merge ${body})))
+  (set-command-cooperative! 'git-merge)`);
+const restore = () => ed.eval('(set! git-merge git-test--real-merge)');
+
+test('a conflict is stopped, naming the operation and its keys; a run that ends as planned is done', async () => {
+  const dir = fixture('clause-stopped');
+  await status(dir);
+  for (const [k, prompt, answerWith, said] of [
+    ['m m', 'Merge into main: ', 'other', /^The merge of [0-9a-f]+ d on other stopped with conflicts in a\.txt: .*then m m commits the merge, m a aborts it$/],
+    ['A A', `Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `, 'other~1', /^Cherry-picking stopped at [0-9a-f]+ on other with conflicts in a\.txt: .*then A A goes on, A s skips the commit, A a aborts$/],
+    ['_ _', `Revert commit or range A..B (${short(dir, 'HEAD')}): `, 'HEAD', null],
+  ] as const) {
+    const m = marked();
+    await keys(k); await asked(prompt); await answer(answerWith); await done(m);
+    if (said) {
+      assert.equal(lastOutcome()!.kind, 'stopped', k);
+      assert.match(lastMessage(), said);
+      git(dir, k === 'm m' ? 'merge' : 'cherry-pick', '--abort');
+      await keys('g r');
+    } else {
+      assert.equal(lastOutcome()!.kind, 'done', k);
+      assert.match(lastMessage(), /^Reverted [0-9a-f]+ second: main at [0-9a-f]+ Revert "second"$/);
+    }
+  }
+  git(dir, 'switch', '-q', 'side');
+  await keys('g r');
+  const m = marked();
+  await keys('r e'); await asked('Rebase side onto: '); await answer('main'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done');
+  assert.match(lastMessage(), /^Rebased side onto main: now at [0-9a-f]+ f on side$/);
+  assert.equal(rev(dir, 'side~1'), rev(dir, 'main'));
+});
+
+test('skip and abort name what they discard: a cherry-pick\'s skip the staged and conflicted files (others\' unstaged changes kept), a rebase\'s every uncommitted change', async () => {
+  const dir = fixture('loss');
+  await status(dir);
+  let m = marked();
+  await keys('A A'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer('other~1'); await done(m);
+  write(path.join(dir, 'c.txt'), 'kept\n');
+  await keys('g r');
+  m = marked();
+  await keys('A s');
+  await question(`Skip ${short(dir, 'other~1')} on other, leaving it out of the cherry-pick (its changes here and your resolution of them discarded), discarding the staged and conflicted changes to a.txt?`);
+  await keys('y'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done');
+  assert.equal(read(path.join(dir, 'c.txt')), 'kept\n', 'git cherry-pick --skip keeps another file\'s unstaged change');
+  git(dir, 'checkout', '--', 'c.txt');
+  git(dir, 'switch', '-q', 'other');
+  git(dir, 'rebase', 'main');
+  write(path.join(dir, 'c.txt'), 'lost\n');
+  await keys('g r');
+  m = marked();
+  await keys('r s');
+  await question(`Skip ${short(dir, 'REBASE_HEAD')} on other, leaving it out of the rebase (its changes here and your resolution of them discarded), discarding the uncommitted changes to a.txt, c.txt?`);
+  await keys('n'); await done(m);
+  assert.equal(lastMessage(), 'Nothing done: the rebase is where it was');
+  /* the abort names an untracked file that the branch's commit would overwrite */
+  git(dir, 'checkout', '--', 'c.txt');
+  write(path.join(dir, 'd.txt'), 'mine\n');
+  await keys('g r');
+  m = marked();
+  await keys('r a');
+  await question(`Abort the rebase, putting other back at ${short(dir, 'other')} d on other (the commits rebased so far and your resolutions discarded), discarding the uncommitted changes to a.txt, and overwriting the untracked file d.txt?`);
+  await keys('n'); await done(m);
+  git(dir, 'rebase', '--abort');
+});
+
+test('skip and abort recheck what they discard and what is in progress: a file changed or an operation begun while asking is stale, nothing run', async () => {
+  const dir = fixture('recheck');
+  await status(dir);
+  let m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('other'); await done(m);
+  m = marked();
+  await keys('m a');
+  await question(`Abort the merge of ${short(dir, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
+  stage(dir, 'c.txt', 'staged while asking\n');
+  let n = proc.calls.length;
+  await keys('y'); await done(m);
+  assert.equal(lastMessage(), 'The merge changed while asking; no merge step run');
+  assert.deepEqual(writes(n), []);
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  assert.equal(git(dir, 'show', ':c.txt'), 'staged while asking\n');
+  git(dir, 'merge', '--abort');
+  /* a cherry-pick's abort, the cherry-pick ended and another begun at the same commit while asking */
+  await keys('g r');
+  m = marked();
+  await keys('A A'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer('other~1'); await done(m);
+  m = marked();
+  await keys('A a');
+  await question('Abort the cherry-pick, putting HEAD back where it was before it (the commits it made and your resolutions discarded), discarding the staged and conflicted changes to a.txt?');
+  git(dir, 'cherry-pick', '--abort');
+  git(dir, 'commit', '--allow-empty', '-qm', 'meanwhile');
+  git(dir, 'cherry-pick', 'other~1');
+  n = proc.calls.length;
+  await keys('y'); await done(m);
+  assert.equal(lastMessage(), 'The cherry-pick changed while asking; no cherry-pick step run');
+  assert.deepEqual(writes(n), []);
+  assert.equal(subjects(dir, 1)[0], 'meanwhile');
+  git(dir, 'cherry-pick', '--abort');
+});
+test('state git status hides: a file marked assume-unchanged, two operations\' files at once (a merge beside a cherry-pick, a cherry-pick behind a rebase) refused', async () => {
+  const dir = fixture('hidden');
+  git(dir, 'merge', 'other');
+  git(dir, 'update-index', '--assume-unchanged', 'c.txt');
+  await status(dir);
+  let n = proc.calls.length;
+  assert.equal(await run('m a'), 'No merge step run: c.txt is marked assume-unchanged, so git status does not show changes to it; git merge --abort in a terminal does it');
+  assert.ok(!E.prompt);
+  assert.deepEqual(writes(n), []);
+  git(dir, 'update-index', '--no-assume-unchanged', 'c.txt');
+  git(dir, 'merge', '--abort');
+  /* a cherry-pick stopped, and a MERGE_HEAD beside it, which git status shows behind the cherry-pick */
+  git(dir, 'cherry-pick', 'other~1');
+  write(gitPath(dir, 'MERGE_HEAD'), rev(dir, 'side') + '\n');
+  await keys('g r');
+  n = proc.calls.length;
+  for (const k of ['A a', 'A s', 'm a']) assert.match(await run(k), /^A (cherry-pick|merge) and a (merge|cherry-pick) are both in progress: finish them with git in a terminal$/, k);
+  assert.deepEqual(writes(n), []);
+  fs.rmSync(gitPath(dir, 'MERGE_HEAD'));
+  git(dir, 'cherry-pick', '--abort');
+  /* a rebase stopped, a CHERRY_PICK_HEAD behind it */
+  git(dir, 'switch', '-q', 'other');
+  git(dir, 'rebase', 'main');
+  write(gitPath(dir, 'CHERRY_PICK_HEAD'), rev(dir, 'side') + '\n');
+  await keys('g r');
+  n = proc.calls.length;
+  for (const k of ['r a', 'r s']) assert.equal(await run(k), 'A rebase and a cherry-pick are both in progress: finish them with git in a terminal', k);
+  assert.deepEqual(writes(n), []);
+  fs.rmSync(gitPath(dir, 'CHERRY_PICK_HEAD'));
+  git(dir, 'rebase', '--abort');
+});
+
+test('a branch whose name is not UTF-8 is refused before a rebase step names it', async () => {
+  const dir = fixture('raw-name');
+  /* the byte 0xE9 alone, through bash: node would give the name to git as UTF-8 */
+  execFileSync('bash', ['-c', 'git switch -q -c "caf$(printf \'\\351\')" other'], { cwd: dir, stdio: 'ignore' });
+  git(dir, 'rebase', 'main');
+  assert.ok(fs.existsSync(gitPath(dir, 'rebase-merge')));
+  await status(dir);
+  const n = proc.calls.length;
+  assert.equal(await run('r a'), 'The name of the branch the rebase is on is not UTF-8; git rebase --abort in a terminal does it');
+  assert.ok(!E.prompt);
+  assert.deepEqual(writes(n), []);
+  git(dir, 'rebase', '--abort');
+});
+
+test('hooks: an untrusted project\'s merge asks for trust and runs none on n; an abort runs no hook at all; a trusted pre-merge-commit hook\'s refusal is rejected, git\'s own refusal failed', async () => {
+  const dir = fixture('hooks', false), ran = path.join(dir, 'ran');
+  hook(dir, 'pre-merge-commit', `touch '${ran}'\nexit 1\n`);
+  hook(dir, 'post-checkout', `touch '${ran}'\n`);
+  await status(dir);
+  let m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('side');
+  await question(`Trust this project to run its own tools? (${dir})`);
+  await keys('n'); await done(m);
+  assert.equal(lastMessage(), `git merge in ${dir} needs project trust to run its hooks; not written`);
+  assert.equal(fs.existsSync(ran), false);
+  assert.equal(rev(dir, 'HEAD'), rev(dir, 'main'));
+  /* an abort in the untrusted project: no question, no hook */
+  git(dir, '-c', 'core.hooksPath=/dev/null', 'merge', 'other');
+  await keys('g r');
+  m = marked();
+  await keys('m a');
+  await question(`Abort the merge of ${short(dir, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
+  await keys('y'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'done');
+  assert.ok(callOf('merge').argv.includes('core.hooksPath=/dev/null'), 'the abort runs no hook');
+  assert.equal(fs.existsSync(ran), false);
+  /* trusted: the hook refuses the merge commit */
+  Ed.host.storage.set('project-trust:' + dir, 'yes');
+  m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'rejected');
+  assert.match(lastMessage(), /^process-error: A hook refused the merge commit \(pre-merge-commit\): The merge of [0-9a-f]+ f on side stopped, m m commits the merge, m a aborts it \(see \*vc-process\*\)$/);
+  assert.ok(fs.existsSync(ran));
+  git(dir, 'merge', '--abort');
+  fs.rmSync(ran);
+  /* git's own refusal: a local change the merge would overwrite; no hook named */
+  write(path.join(dir, 'f.txt'), 'mine\n');
+  await keys('g r');
+  m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.doesNotMatch(lastMessage(), /hook/);
+  assert.match(lastMessage(), /^process-error: Not merged: /);
+  fs.rmSync(path.join(dir, 'f.txt'));
+});
+
+test('done only when checked: a post-merge hook that moves HEAD makes the merge unknown; a failed abort that changed nothing is failed, not unknown', async () => {
+  const dir = fixture('checked');
+  hook(dir, 'post-merge', 'git commit -q --allow-empty -m sneaky\n');
+  const second = rev(dir, 'main');
+  await status(dir);
+  let m = marked();
+  await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'unknown');
+  assert.match(lastMessage(), /^process-error: git ended, but not as planned: its commit is not a merge of [0-9a-f]+ and [0-9a-f]+, HEAD at [0-9a-f]+; git log and git status show what it did$/);
+  fs.rmSync(path.join(dir, '.git/hooks/post-merge'));
+  git(dir, 'reset', '-q', '--hard', second);
+  /* git merge --abort refusing a file staged and changed again: nothing changed, so failed */
+  git(dir, 'merge', 'other');
+  stage(dir, 'd.txt', 'staged\n');
+  write(path.join(dir, 'd.txt'), 'and changed\n');
+  await keys('g r');
+  m = marked();
+  await keys('m a');
+  await question(`Abort the merge of ${short(dir, 'other')} d on other, putting the index and the work tree back as HEAD has them (your resolutions discarded), discarding the staged and conflicted changes to a.txt, d.txt?`);
+  await keys('y'); await done(m);
+  assert.equal(lastOutcome()!.kind, 'failed');
+  assert.match(lastMessage(), /^process-error: The merge is not aborted: /);
+  assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')));
+  git(dir, 'reset', '-q', '--merge');
+});
+
+test('hostile Scheme: a retained target, one from another view, a typed range used by another command, commits not taken together from a listing, a ref moved since it was read, a decision that does not answer, options not taken', async () => {
+  const dir = fixture('hostile');
+  await status(dir);
+  const refused = async (text: string | RegExp) => {
+    const n = proc.calls.length, said = await run('m m');
+    assert.ok(!E.prompt && !(E.mini && E.mini.prompt), 'nothing asked');
+    if (typeof text === 'string') assert.equal(said, text); else assert.match(said, text);
+    assert.deepEqual(writes(n), []);
+  };
+  try {
+    goTo(lines().find(l => / first$/.test(l))!);
+    ed.eval('(set! git-test--held (vc-write-target (current-buffer) \'commit))');
+    hostile(`(vc-write-run view 'git-cherry-pick (list git-test--held) '())`);
+    await keys('g r');
+    await refused('Not a target this view issued in its current listing');
+    /* from the log, used in the status view */
+    const statusView = E.current;
+    await keys('l l');
+    await until(() => E.current.mode === 'git-log-mode' && lines().some(l => / first /.test(l)) && !proc.running().length, 'the log');
+    goTo(lines().find(l => / first /.test(l))!);
+    ed.eval('(set! git-test--held (vc-write-target (current-buffer) \'commit))');
+    Ed.setWindowBuffer(statusView);
+    await refused('Not a target this view issued in its current listing');
+    /* a range typed at A A's prompt, used for a revert, a reset, and with another commit */
+    goTo(lines()[0]);
+    for (const [body, said] of [
+      [`(vc-write-run view 'git-revert (cadr git-test--read) '())`, 'Not a range typed for git revert: main..other'],
+      [`(vc-write-run view 'git-reset (cadr git-test--read) (list 'hard))`, /^Not a commit: main\.\.other$/],
+      [`(vc-write-run view 'git-cherry-pick (cons (vc-write-target view 'commit) (cadr git-test--read)) '())`, 'Not a range typed for git cherry-pick: main..other'],
+    ] as const) {
+      hostile(`(begin (set! git-test--read (%git-ref-read view 'cherry-pick)) ${body})`);
+      const n = proc.calls.length, m = marked();
+      await keys('m m'); await asked(`Cherry-pick commit or range A..B (${short(dir, 'HEAD')}): `); await answer('main..other'); await done(m);
+      if (typeof said === 'string') assert.equal(lastMessage(), said); else assert.match(lastMessage(), said);
+      assert.deepEqual(writes(n), []);
+    }
+    /* two commits at point, or one typed at another command's prompt beside one at point: no listing order, refused */
+    goTo(lines().find(l => / first$/.test(l))!);
+    hostile(`(vc-write-run view 'git-cherry-pick (list (vc-write-target view 'commit) (vc-write-target view 'commit)) '())`);
+    await refused('git-cherry-pick: commits are taken together only from a listing, in the order it shows them');
+    hostile(`(vc-write-run view 'git-revert (list (car (car (%git-ref-read view 'reset-hard))) (vc-write-target view 'commit)) '())`);
+    let n = proc.calls.length, m = marked();
+    await keys('m m'); await asked(`Hard reset main to (${short(dir, 'main~1')}): `); await answer('main~1'); await done(m);
+    assert.equal(lastMessage(), 'git-revert: commits are taken together only from a listing, in the order it shows them');
+    assert.deepEqual(writes(n), []);
+    /* a branch read at m m's prompt, moved before the plan */
+    goTo(lines()[0]);
+    hostile(`(begin (set! git-test--read (%git-ref-read view 'merge)) (vc-write-run view 'git-sequence-step '() '()))`);
+    m = marked();
+    await keys('m m'); await asked('Merge into main: '); await answer('side'); await done(m);
+    git(dir, 'branch', '-f', 'side', 'main~1');
+    hostile(`(vc-write-run view (car git-test--read) (cadr git-test--read) (caddr git-test--read))`);
+    await refused('side moved since it was chosen; nothing done');
+    /* a skip or abort plan given apply, as if it asked nothing; options not taken */
+    git(dir, 'merge', 'other');
+    await keys('g r');
+    hostile(`(vc-write-commit! (vc-write-prepare view 'git-sequence-step '() (list 'merge 'abort)) 'apply)`);
+    await refused('The decision does not authorize this plan');
+    for (const options of [`(list "merge" "abort")`, `(list 'merge 'skip)`, `(list 'merge)`, `(list 'bisect 'abort)`]) {
+      hostile(`(vc-write-run view 'git-sequence-step '() ${options})`);
+      await refused('git-sequence-step: not the options it takes');
+    }
+    hostile(`(vc-write-run view 'git-rebase-upstream '() (list 'interactive))`);
+    await refused('git-rebase-upstream: not the options it takes');
+    assert.ok(fs.existsSync(gitPath(dir, 'MERGE_HEAD')), 'the merge left as it was');
+    git(dir, 'merge', '--abort');
+  } finally { restore(); }
 });
