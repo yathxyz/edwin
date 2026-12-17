@@ -4143,7 +4143,6 @@ async function remoteChild(child: VcWriteChild, name: string, args: string[]): P
   const quiet = Vc.remoteQuiet, arm = () => {
     clearTimeout(timer);
     timer = setTimeout(() => { Ed.message(`${name}: waiting on the remote, nothing from it for ${quiet / 1000} s: M-x list-jobs, then c, cancels it`); Ed.scheduleRender(); }, quiet);
-    timer.unref?.();   // never what keeps the process alive; cleared when the child ends
   };
   arm();
   try { return await child(args, { ...REMOTE, onOut: arm, onErr: arm }); } finally { clearTimeout(timer); }
