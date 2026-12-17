@@ -1518,10 +1518,12 @@ With MARKDOWN?, the body is multipart/alternative: TEXT's body as plain text, an
                   '("in-reply-to" "references"))
         (let* ((plain-head (string-append "Content-Type: text/plain; charset=UTF-8\n"
                                           "Content-Transfer-Encoding: " (if qp? "quoted-printable\n" "7bit\n")))
-               (plain (string-append (if qp? (notmuch--compose-qp-body body) body)
-                                     (if (or (string-null? body) (string-suffix? "\n" body)) "" "\n")))
+               (ending (if (or (string-null? body) (string-suffix? "\n" body)) "" "\n"))
+               (plain (string-append (if qp? (notmuch--compose-qp-body body) body) ending))
+               ;; The HTML is made from the text the plain part carries, final newline included.
                (alternative (and (not (default-object? markdown?))
-                                 (notmuch--compose-alternative plain-head plain (notmuch--compose-html body))))
+                                 (notmuch--compose-alternative
+                                  plain-head plain (notmuch--compose-html (string-append body ending)))))
                (head (string-append (get-output-string common)
                                     "Date: " (notmuch--compose-date time) "\nMessage-ID: " message-id "\n"
                                     "MIME-Version: 1.0\n" (if alternative (car alternative) plain-head)))
