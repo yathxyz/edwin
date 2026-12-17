@@ -414,7 +414,8 @@ HTML_VIEWS = (
     ("edwin-html-latin1", ("Latin-1 plain: café crème £5.",), ("Latin-1 HTML alternative",)),
     # notmuch decodes ISO-8859-1 as Windows-1252.
     ("edwin-html-latin1-only", ("Latin-1 HTML: naïve café £5.\nWindows-1252 bytes: “quoted” €.",), ()),
-    # Bytes invalid in the declared UTF-8 are silently dropped by notmuch.
+    # Bytes invalid in the declared UTF-8 are silently dropped by notmuch's JSON, so by the text view.
+    # The page reads the raw part instead (HTML_PAGES).
     ("edwin-html-wrong-charset", ("Declared UTF-8: caf nave end.",), ("café",)),
     # notmuch passes an unknown charset's bytes through unconverted; Edwin replaces the invalid UTF-8,
     # and the part's own <meta charset> has no effect.
@@ -422,6 +423,29 @@ HTML_VIEWS = (
     # A 2.3 MiB HTML alternative still fits notmuch's JSON under the 4 MiB capture limit; the plain part wins.
     ("edwin-html-oversize", ("Oversize plain alternative wins.",), ("Oversize filler",)),
 )
+# Attached, the show view adds one line per HTML part (step 3 of docs/design/mail-html.md); standalone adds none.
+HTML_LINES = {
+    "edwin-html-hostile-alternative": ("[HTML part 4: H opens it as a page]",),
+    "edwin-html-hostile-only": ("[HTML part 2: H opens it as a page]",),
+    "edwin-html-latin1": ("[HTML part 3: H opens it as a page]",),
+    "edwin-html-latin1-only": ("[HTML part 1: H opens it as a page]",),
+    "edwin-html-wrong-charset": ("[HTML part 1: H opens it as a page]",),
+    "edwin-html-unknown-charset": ("[HTML part 1: H opens it as a page]",),
+    "edwin-html-oversize": ("[HTML part 3: over 2 MiB, too large to open as a page]",),
+}
+# What notmuch-show-html-part returns for a fixture: its file, the codec Edwin's text matches and the part's line.
+# A part declared UTF-8 is read raw, so bad bytes become U+FFFD; notmuch converts ISO-8859-1 as Windows-1252
+# and passes an unknown charset's bytes through.
+HTML_PAGES = (
+    ("edwin-html-hostile-alternative", "hostile-alternative.eml", "utf-8", 4),
+    ("edwin-html-hostile-only", "hostile-html.eml", "utf-8", 2),
+    ("edwin-html-latin1-only", "charset-latin1-html.eml", "cp1252", 1),
+    ("edwin-html-wrong-charset", "charset-wrong.eml", "utf-8", 1),
+    ("edwin-html-unknown-charset", "charset-unknown.eml", "utf-8", 1),
+)
+
+
+MULTIBYTE_HTML = "<html><body><p>" + "\u00e9" * 1_048_577 + "</p></body></html>\n"
 
 
 def oversize_message(name, subject, plain, size):
@@ -446,12 +470,28 @@ def html_fixtures(root, env, port):
     for fixture in sorted(HTML_FIXTURES.glob("*.eml")):
         data = fixture.read_bytes().replace(RECEIVER_PORT, str(port).encode())
         (root / "mail" / "new" / fixture.name).write_bytes(data)
-    # Generated rather than committed: HTML parts over the design's 2 MiB cap, and one over the 4 MiB capture limit.
+    # Generated rather than committed: HTML parts over the design's 2 MiB cap, one just under it,
+    # and one over the 4 MiB capture limit.
     for name, subject, plain, size in (
             ("edwin-html-oversize", "Oversize HTML fixture", "Oversize plain alternative wins.", 2_300_000),
             ("edwin-html-oversize-only", "Oversize HTML-only fixture", None, 2_300_000),
+            ("edwin-html-large-only", "Large HTML-only fixture", None, 2_000_000),
             ("edwin-html-over-capture", "Over capture HTML fixture", "Over capture plain.", 4_500_000)):
         (root / "mail" / "new" / name).write_bytes(oversize_message(name, subject, plain, size))
+    # Just over the 2 MiB cap in UTF-8 bytes while about half of it in characters.
+    mail = EmailMessage(policy=policy.SMTP)
+    mail["From"] = Address("Oversize Sender", "sender", "example.org")
+    mail["Message-ID"] = "<edwin-html-multibyte-only@example.org>"
+    mail["Subject"] = "Multibyte HTML-only fixture"
+    mail.set_content(MULTIBYTE_HTML, subtype="html")
+    (root / "mail" / "new" / "edwin-html-multibyte-only").write_bytes(mail.as_bytes())
+    # Declared UTF-8, but past the 4 MiB capture limit in bytes notmuch's JSON drops: the view opens,
+    # and only the raw read meets the limit.
+    (root / "mail" / "new" / "edwin-html-invalid-bulk").write_bytes(
+        b"From: Oversize Sender <sender@example.org>\nMessage-ID: <edwin-html-invalid-bulk@example.org>\n"
+        b"Subject: Invalid bulk HTML fixture\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8\n"
+        b"Content-Transfer-Encoding: 8bit\n\n<html><body><p>Invalid bulk first line.</p>\n"
+        + (b"\xff" * 900 + b"\n") * 5000 + b"</body></html>\n")
     command(["notmuch", "new", "--no-hooks"], root, env)
 
 
@@ -474,6 +514,83 @@ def check_show_text(term, present, absent):
                   " (string (integer->char #x202e)) (string (integer->char #x202c)))))")
 
 
+def scheme_literal(text):
+    # Printable ASCII only, so that the terminal types it unchanged.
+    return '"' + "".join(c if 0x20 <= ord(c) < 0x7f and c not in '"\\' else
+                         "\\" + c if c in '"\\' else f"\\x{ord(c):x};" for c in text) + '"'
+
+
+def html_payload(path, codec):
+    mail = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
+    part = next(part for part in mail.walk() if part.get_content_type() == "text/html")
+    return part.get_payload(decode=True).decode(codec, errors="replace")
+
+
+def html_page(term, tag, check="#t", args="(buffer-name) (point) (buffer-server-version)"):
+    # The path the frame's command will take: server-eval-async from the frame, with the frame's settled version.
+    # Evaluation shows a future's value when it settles, so return #t at once; the answer's message then
+    # replaces it in the echo area, and the caller waits for that message.
+    # It is assembled in Scheme: the typed expression, still on screen, must not match it.
+    term.mx("eval-in-frame")
+    term.expect("Scheme prompt", "Eval in frame:", log=False)
+    term.enter(f"(begin (future-then (server-eval-async (list 'notmuch-show-html-part {args}))"
+               f' (lambda (r) (if {check} (message "html-page-~a-{tag}" \'ok)'
+               f' (message "html-page-~a-{tag}: ~s" \'wrong (substring (car r) 0 (min 160 (string-length (car r)))))))'
+               f' (lambda (e) (message "html-page-~a-{tag}: ~a" \'refused (error-message e)))) #t)')
+
+
+def exercise_html_pages(term):
+    for mid, name, codec, part in HTML_PAGES:
+        expected = html_payload(term.root / "mail" / "new" / name, codec)
+        if mid == "edwin-html-wrong-charset":
+            require("caf\ufffd na\ufffdve" in expected, "Expected U+FFFD for the invalid UTF-8 bytes")
+        show_message(term, mid)
+        term.expect(f"Show {mid} for its page", f"*Notmuch Show: id:{mid}@example.org*", f"[HTML part {part}:")
+        check = (f"(and (equal? (car r) {scheme_literal(expected)})"
+                 f" (equal? (cdr (assq 'message-id (cadr r))) \"{mid}@example.org\"))")
+        # Point on the message summary chooses its first HTML part; on a part's line, that part.
+        html_page(term, mid + "-summary", check)
+        term.expect(f"Page HTML of {mid} from its summary", f"html-page-ok-{mid}-summary")
+        term.row(f"[HTML part {part}:")
+        html_page(term, mid + "-line", check)
+        term.expect(f"Page HTML of {mid} from its line", f"html-page-ok-{mid}-line")
+    html_page(term, "stale", args="(buffer-name) (point) (+ 1 (buffer-server-version))")
+    term.expect("A stale version is refused", "html-page-refused-stale: The message view changed or is not current")
+    html_page(term, "listing", args='"*notmuch-hello*" (point) (buffer-server-version)')
+    term.expect("A buffer that is not a show view is refused", "html-page-refused-listing: Not a notmuch show buffer")
+    # Over the text budget but under the page cap: named in the view, and the page gets it whole.
+    expected = html_payload(term.root / "mail" / "new" / "edwin-html-large-only", "utf-8")
+    require(2_000_000 < len(expected) <= 2_097_152, f"Large fixture is {len(expected)} characters")
+    show_message(term, "edwin-html-large-only")
+    term.expect("Large HTML-only view names the part", "*Notmuch Show: id:edwin-html-large-only@example.org*",
+                "[HTML part 1: too large to show as text]",
+                "[HTML part 1: H opens it as a page]", absent=("Oversize HTML first line.", "Timed out"))
+    html_page(term, "large", f"(and (= (string-length (car r)) {len(expected)})"
+                             f" (string-prefix? {scheme_literal(expected[:60])} (car r))"
+                             f" (string-suffix? {scheme_literal(expected[-40:])} (car r)))")
+    term.expect("Large page HTML arrives whole", "html-page-ok-large")
+    show_message(term, "edwin-html-oversize-only")
+    term.expect("Oversize HTML-only view opens in time", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
+                "[HTML part 1: too large to show as text]",
+                "[HTML part 1: over 2 MiB, too large to open as a page]",
+                absent=("Oversize HTML first line.", "Timed out"))
+    html_page(term, "oversize")
+    term.expect("Oversize page is refused", "html-page-refused-oversize: HTML part 1 is over 2 MiB")
+    # The cap counts UTF-8 bytes, not characters.
+    require(len(MULTIBYTE_HTML) < 2_097_152 < len(MULTIBYTE_HTML.encode()), "Multibyte fixture misses the cap")
+    show_message(term, "edwin-html-multibyte-only")
+    term.expect("Multibyte view names the part", "*Notmuch Show: id:edwin-html-multibyte-only@example.org*",
+                "[HTML part 1: over 2 MiB, too large to open as a page]", absent=("Timed out",))
+    html_page(term, "multibyte")
+    term.expect("Multibyte page is refused", "html-page-refused-multibyte: HTML part 1 is over 2 MiB")
+    # The raw read stops at the process primitive's 4 MiB capture limit; the child is stopped.
+    show_message(term, "edwin-html-invalid-bulk")
+    term.expect("Invalid bulk view opens", "*Notmuch Show: id:edwin-html-invalid-bulk@example.org*",
+                "Invalid bulk first line.", "[HTML part 1: H opens it as a page]")
+    html_page(term, "capture")
+    term.expect("Raw read past the capture limit is refused", "html-page-refused-capture: process-error: process-run-async: Hub pipe adapter exited without a complete result")
+
+
 def exercise_html(term, env):
     # Remote URLs in the fixtures name this loopback receiver. The text view must never connect to it.
     with socket.socket() as receiver:
@@ -487,18 +604,24 @@ def exercise_html(term, env):
                         *(line for text in present for line in text.split("\n")))
             if mid == "edwin-html-unknown-charset" and not term.client:
                 term.expect("Malformed UTF-8 is reported", "Subprocess output contained malformed UTF-8")
-            check_show_text(term, present, (*absent, f":{port}"))
+            lines = HTML_LINES[mid]
+            if term.client:
+                check_show_text(term, (*present, *lines), (*absent, f":{port}"))
+            else:
+                check_show_text(term, present, (*absent, f":{port}", "[HTML part"))
         # An HTML-only part of 2.3 MiB is converted whole. That takes about 3 s, which standalone waits for.
-        # Attached, the same conversion on edwind passes the 2 s frame deadline ("notmuch-show: Timed out") and
-        # leaves the shared show buffer with headers only; that depends on speed, so it is not asserted here.
-        if not term.client:
+        # Attached, edwind must finish within a frame command's 2 s, so the view names the part instead.
+        if term.client:
+            exercise_html_pages(term)
+        else:
             show_message(term, "edwin-html-oversize-only")
             term.expect("Oversize HTML-only text rendering", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
                         "Oversize HTML first line.")
             check_show_text(term, ("Oversize HTML first line.\nOversize filler line.", "Oversize HTML last line."),
                             ("<p", f":{port}"))
-            show_message(term, "edwin-html-oversize")
-            term.expect("Back to the oversize alternative", "Oversize plain alternative wins.")
+        show_message(term, "edwin-html-oversize")
+        term.expect("Back to the oversize alternative", "*Notmuch Show: id:edwin-html-oversize@example.org*",
+                    "Oversize plain alternative wins.")
         # Over the capture limit the thread does not open; the previous view stays.
         show_message(term, "edwin-html-over-capture")
         refusal = ("process-run-async: Hub pipe adapter exited without a complete result" if term.client

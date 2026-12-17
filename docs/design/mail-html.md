@@ -36,9 +36,9 @@ All reading is in [`notmuch.scm`](../../modules/notmuch/1.0.0/notmuch.scm). Edwi
 - **Limits.** `process-run-async` captures at most 4 MiB per stream; more is a `process-error`
   ([threads.md](../threads.md#asynchronous-processes)). A thread whose JSON (HTML included)
   exceeds 4 MiB therefore fails to open today. Attached, a command from a frame also has a 2 s
-  deadline on edwind: an HTML-only part of about 2 MiB takes longer than that to convert to text, so
-  the command times out ("Timed out: the command passed its deadline") and leaves the show buffer
-  half drawn.
+  deadline on edwind, and converting a 2.3 MiB HTML part to text took about 3 s there, so an attached
+  view converts at most `notmuch-show-html-text-limit` (256 Ki) characters of HTML per redraw and
+  names larger parts instead (step 3).
 - When attached, notmuch commands are `:where 'server`. Row commands carry `server-row-target`,
   which `server/threads.mts` refuses unless the frame's buffer version matches the daemon's.
 
@@ -110,8 +110,9 @@ There are no outgoing attachments.
 
 The text rendering stays everywhere, Workbench included; the HTML page is an extra action. When
 attached (`(image-local?)` is false) the show view adds one control line per HTML part, for
-example `[HTML part 3: H opens it as a page]`, with no mail content in it. Standalone Edwin draws
-none, so its view is as today. `H` is frame-local; where `wb-show-mail-html` is unbound (a
+example `[HTML part 3: H opens it as a page]`, with no mail content in it; a part over the 2 MiB
+cap says `over 2 MiB, too large to open as a page` instead. Standalone Edwin draws none, so its
+view is as today. `H` is frame-local; where `wb-show-mail-html` is unbound (a
 terminal attached to edwind) it says the page needs Workbench and does nothing else.
 
 ### How the HTML reaches the page
@@ -124,10 +125,17 @@ terminal attached to edwind) it says the page needs Workbench and does nothing e
    while a local edit is unacknowledged or the replica is opening; on edwind it returns the
    buffer's sequenced version, or `#f` while a thread holds unsequenced edits. Both are `#f` for an
    unshared buffer.
-2. On the daemon, a module procedure checks the buffer is a notmuch show view at that version,
-   finds the message and HTML part at point (the control line, or the message's first HTML
-   part), and runs `notmuch show --format=json --decrypt=false --include-html --part=N -- id:…`.
-   It returns the text with subject, from, date and message id, or refuses a part over 2 MiB.
+2. On the daemon, `(notmuch-show-html-part NAME POINT VERSION)` checks the buffer is a notmuch
+   show view at that version, finds the message and HTML part at point (the control line, or the
+   message's first HTML part), and reads the part's charset with
+   `notmuch show --format=json --decrypt=false --exclude=false --part=N -- id:…`. A part declared
+   UTF-8 (or US-ASCII, or none) is then read raw (`--format=raw --part=N`), so Edwin's decoding
+   turns bad bytes into U+FFFD; any other charset is read from the same JSON with `--include-html`,
+   which converts it. It returns `(HTML INFO)`, INFO an alist of one-line subject, from, date and
+   message id, or refuses a part over 2 MiB in UTF-8 bytes (never fewer than its UTF-16 code units).
+   Each read is bounded before that check: the hub adapter kills a child whose output passes 4 MiB.
+   Cost: the type and charset come from one notmuch call and the HTML from another, so a mailbox
+   change between them could return a different part than the one checked.
 3. The frame calls a new Workbench procedure `(wb-show-mail-html HTML INFO)`: one well-formed
    string of at most 2,097,152 code units and an alist of short strings. It opens a transient
    Editor layout tab, "Mail: subject". The HTML lives in memory only, never in the board, the
@@ -171,8 +179,8 @@ handles links outside the frame. Cost: artifact keyboard handoff is bridge scrip
 | Link-text spoofing | The host's link list shows the text beside the real address and marks mismatches (below). |
 | Fake host prompts drawn by CSS | Cannot be stopped inside the frame. The host labels the pane "HTML from this message" above it, with From and Subject shown as escaped text. |
 | `cid:` references | Not resolved; `img-src data:` refuses the scheme (deferred, below). |
-| Huge or deeply nested messages | 2 MiB cap on the daemon and in Workbench; the 4 MiB capture limit behind it. |
-| Character sets | notmuch converts known charsets, drops bytes invalid in a declared UTF-8 and passes an unknown charset's bytes through; Edwin replaces malformed UTF-8 with U+FFFD. `srcdoc` is a string, so the mail's own charset declaration has no effect. Workbench refuses an ill-formed string (`isWellFormed`). |
+| Huge or deeply nested messages | 2 MiB cap on the daemon (UTF-8 bytes) and in Workbench (code units); the 4 MiB capture limit, which stops the child, behind it. |
+| Character sets | notmuch's JSON converts known charsets, drops bytes invalid in a declared UTF-8 and passes an unknown charset's bytes through; Edwin replaces malformed UTF-8 with U+FFFD. A part declared UTF-8 is read raw, so its bad bytes become U+FFFD rather than vanish. `srcdoc` is a string, so the mail's own charset declaration has no effect. Workbench refuses an ill-formed string (`isWellFormed`). |
 | Control and bidi characters in headers or links | Shown escaped by `visibleControls`, as for artifacts. |
 
 **Sanitising still needed**, as DOM removal on the inert parse, never string rewriting: every
@@ -293,22 +301,25 @@ HTML; `format=flowed`; signing; keeping mail pages after a reload.
 
 ## Found by the fixtures
 
-Step 1 pinned two faults that no step above was written to fix. Neither is fixed yet.
+Step 1 pinned two faults that no step above was written to fix. Step 3 fixed both.
 
 - **Invalid bytes in mail declared UTF-8 vanish.** notmuch drops them from its JSON, so the text
-  view shows "caf nave" for "café naïve" with no sign that anything is missing. Step 3 should take
-  this: it reads the part through the same JSON, so the page would lose the same bytes. It should
-  read a part declared UTF-8 raw (`--format=raw --part=N`), where Edwin's decoding turns bad bytes
-  into U+FFFD, or at least say on the control line that the part was damaged.
-- **A large HTML-only message breaks the attached show view.** A 2.3 MiB HTML-only message takes
-  about 3 s to convert to text on edwind, passes the 2 s limit on a frame's command and leaves the
-  show buffer half drawn. Step 3 should take this, since it changes the attached show view: above
-  a size limit, show a line saying the part is too large to convert (the page can still open it,
-  up to its 2 MiB cap) instead of converting it, so the command ends in time.
+  view shows "caf nave" for "café naïve" with no sign that anything is missing. The page reads a
+  part declared UTF-8 raw, so it shows "caf� na�ve". The text view still reads the JSON
+  and still drops them.
+- **A large HTML-only message breaks the attached show view.** A 2.3 MiB HTML-only message took
+  about 3 s to convert to text on edwind, passed the 2 s limit on a frame's command and left the
+  show buffer half drawn. An attached redraw now converts at most `notmuch-show-html-text-limit`
+  characters of HTML in all; a part past that budget shows `[HTML part N: too large to show as
+  text]`, and the page can still open it up to its 2 MiB cap. Standalone, with no deadline and no
+  page, still converts it whole.
+
+`show --format=json --include-html --part=N` does return the part with its `content`, but then
+leaves out `content-charset`; without `--include-html` it gives the charset and no content. Hence
+the two reads in step 3.
 
 ## Unverified
 
-- That `show --format=json --include-html --part=N` returns the part with its `content`.
 - That meta refresh and nested `srcdoc` frames are fully contained by the inherited policy, the
   sandbox and the outer `frame-src 'none'`. The step 4 tests check each one.
 - That removing `<link>` and setting the prefetch-control meta stops every DNS prefetch. Chromium

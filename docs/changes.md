@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- notmuch, attached: a large HTML-only message no longer times out and leaves the show view half drawn. One redraw
+  converts at most `notmuch-show-html-text-limit` (262,144) characters of HTML to text; a larger part shows
+  `[HTML part N: too large to show as text]`. Standalone Edwin still converts it whole. Attached views add one line
+  per HTML part, `[HTML part N: H opens it as a page]` (`over 2 MiB, too large to open as a page` past the cap), for
+  the Workbench mail page still to come; `RET` there toggles the message. On edwind,
+  `(notmuch-show-html-part NAME POINT VERSION)` returns that part's HTML, at most 2 MiB of UTF-8, with its subject, from,
+  date and message id, refusing a buffer that is not a show view or has changed since VERSION. A part declared
+  UTF-8 is read raw, so bytes invalid in it become U+FFFD instead of vanishing.
+
 ## 0.20.0
 
 - The conflict-marker commands (`] n`, `[ n`, `C-c ^ n`, `C-c ^ p`, `C-c ^ u`, `C-c ^ l`, `C-c ^ a` and the
