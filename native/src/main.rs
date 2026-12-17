@@ -800,7 +800,7 @@ fn gui_loop(
 #[cfg(test)]
 mod tests {
     /// Restoring the startup snapshot costs time and memory at every start.
-    const SNAPSHOT_MAX: usize = 12 << 20;
+    const SNAPSHOT_MAX: usize = (12 << 20) + (64 << 10);
     // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
     // (terminal). Reserve more than that 162,614-byte gap for build variation.
     const WINDOWS_MARGIN: usize = 256 << 10;

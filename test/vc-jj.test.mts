@@ -428,14 +428,14 @@ test('refused: outside a jj workspace; git\'s commands in a jj buffer; under the
   await keys('SPC g J');
   assert.equal(lastMessage(), `Not in a jj workspace: ${gitOnly}`);
   assert.equal(proc.calls.length, n, 'nothing ran');
-  /* git's log and commit from a jj buffer: the jj workspace refused, no git run with jj's repository */
+  /* git's log and commit from a jj view: the jj workspace refused, no git run with jj's repository */
   from(path.join(ws, 'a.txt'));
   await keys('SPC g g');
   const k = proc.calls.length;
   await keys('M-x'); await ed.type('git-log\n'); await Ed.whenIdle();
   assert.match(lastMessage(), /is a jj workspace: use jj log/);
   await keys('M-x'); await ed.type('git-commit\n'); await Ed.whenIdle();
-  assert.match(lastMessage(), /is a jj workspace: describe its change with jj/);
+  assert.match(lastMessage(), /^jj has its own commands for its changes and bookmarks/);
   assert.equal(proc.calls.length, k, 'nothing ran');
   /* SPC g G there is git's status of the colocated repository */
   await keys('SPC g G');

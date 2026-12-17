@@ -1732,12 +1732,16 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "u" 'git-status-unstage
   "x" 'git-status-discard)
 ;; c c, c a, c w and c f commit, amend, reword and fix up, as evil-collection
-;; binds magit's commit transient (c) and its suffixes.
-(evil-define-key 'motion 'git-status-mode
-  "c c" 'git-commit
-  "c a" 'git-commit-amend
-  "c w" 'git-commit-reword
-  "c f" 'git-commit-fixup)
+;; binds magit's commit transient (c) and its suffixes, in the status and the
+;; log buffers: c f there fixes up the commit at point.
+(for-each
+ (lambda (mode)
+   (evil-define-key 'motion mode
+     "c c" 'git-commit
+     "c a" 'git-commit-amend
+     "c w" 'git-commit-reword
+     "c f" 'git-commit-fixup))
+ '(git-status-mode git-log-mode))
 ;; l l shows HEAD's log, as evil-collection binds magit's log transient (l)
 ;; and its suffix.
 (evil-define-key 'motion 'git-status-mode

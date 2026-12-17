@@ -77,7 +77,7 @@ function abortMessage(b: EdBuffer) {
    is), or null when the user aborts or kills the buffer. NAME must not name a live buffer: a message is never
    written over another buffer, nor over a message still being written. */
 function message(opts: VcMessageOptions): Promise<string | null> {
-  const { name, text = '', comment = '#', raw = false, beforeFinish } = opts;
+  const { name, text = '', comment = '#', raw = false, beforeFinish, fresh } = opts;
   if (typeof name !== 'string' || !name) signal('error', 'Vc.message needs a buffer name');
   if (typeof text !== 'string' || typeof comment !== 'string' || !comment) signal('error', 'Vc.message: TEXT is a string and COMMENT a non-empty one');
   if (Ed.getBuffer(name)) signal('user-error', `${name} is already open: finish (C-c C-c) or abort (C-c C-k) the message there first`);
@@ -93,7 +93,7 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   } catch (e) { retireMessage(b, name, ver, b.mode); throw e; }
   const { promise, resolve } = Promise.withResolvers<string | null>();
   messageOwners.set(b, name);
-  b.vcMessage = { comment, raw, beforeFinish, done: resolve };
+  b.vcMessage = { comment, raw, beforeFinish, fresh, done: resolve };
   Ed.setWindowBuffer(b); Ed.scheduleRender();
   return promise;
 }
@@ -113,7 +113,10 @@ CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what
     if (b.vcMessage !== p || b.ver !== ver)
       signal('user-error', 'The commit message changed while asking; nothing committed');
   };
-  if ((!key || key.buffer !== b || key.ver !== ver) &&
+  const pressed = !!key && key.buffer === b && key.ver === ver;
+  if (!pressed && p.fresh)
+    signal('user-error', 'Only C-c C-c pressed in this buffer finishes its message, not a macro\'s nor a command that changed it first: press C-c C-c here (a fresh C-c C-c); nothing done');
+  if (!pressed &&
       !await Ed.yesOrNo(`Finish message ${JSON.stringify(msg.split('\n', 1)[0].slice(0, 120))}?`, check, true)) {
     Ed.message('Message kept open');
     return false;
@@ -519,10 +522,35 @@ async function gitPlace(r: VcRepo, read = false): Promise<GitPlace> {
   return { root, gitDir: admin, commonDir: common, hooks, object, refs };
 }
 
+/* A write refused for want of project trust: a user-error, which the write interface tells apart (untrusted). */
+const untrusted = new WeakSet<object>();
+function untrustedError(text: string): never {
+  const e = new L.SchemeError('user-error', text, []);
+  untrusted.add(e);
+  throw e;
+}
 /* The project must be allowed to run its own commands before a write can use its drivers or hooks.
    Configuration is checked conservatively: a write may change attributes or enter a sequencer, so the
    paths mentioned by its arguments are not necessarily all the paths Git will pass through drivers. */
-async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: string[], command: number, env = ENV.git): Promise<boolean> {
+/* Whether git SUB would find a hook of its own to run: a hook.* setting, or an executable file (or a link) in the
+   hooks directory HOOKSPATH for one of the events it may raise. */
+function hookIn(hooksPath: string, sub: string, settings: GitSetting[]): boolean {
+  const hooks = sub === 'commit' ? COMMIT_HOOKS : sub === 'push' ? ['pre-push'] : SEQ_HOOKS;
+  return GIT_HOOKED.has(sub) && (settings.some(({ key }) => key.startsWith('hook.')) ||
+    [...hooks, ...WRITE_HOOKS].some(name => {
+      const e = entryOf(inDir(hooksPath, name));
+      return e?.kind === 'link' || e?.kind === 'file' && !!(e.mode & 0o111);
+    }));
+}
+/* Whether git SUB, a write, run now in R with its hooks, would find one to run: it runs them only in a trusted
+   project. */
+async function hooked(r: VcRepo, sub: string): Promise<boolean> {
+  if (!Ed.proc.projectTrusted(r.root) || !GIT_HOOKED.has(sub)) return false;
+  const git = await gitPlace(r), pin = [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`];
+  return hookIn(git.hooks, sub, await gitConfig(r, '^hook\\..+\\.(event|command)', 'hooks', pin, { ...ENV.git, GIT_COMMON_DIR: git.commonDir }));
+}
+/* HOOKS false: the write runs none (NO_HOOKS), so only its drivers need trust. */
+async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: string[], command: number, env = ENV.git, hooks = true): Promise<boolean> {
   if (Ed.proc.projectTrusted(r.root)) return true;
   const settings = await gitConfig(r, '^(filter\\..+\\.(clean|smudge|process|required)|merge\\..+\\.driver|diff\\..+\\.(textconv|command)|gpg\\.|hook\\..+\\.(event|command))',
     'write drivers and hooks', pin, env);
@@ -535,16 +563,11 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
     if (/^(merge|diff)\./.test(key)) return true;
     return key.startsWith('filter.') && (key.endsWith('.required') ? !/^(?:false|no|off|0)$/i.test(value) : !!value);
   });
-  const hooks = sub === 'commit' ? COMMIT_HOOKS : sub === 'push' ? ['pre-push'] : SEQ_HOOKS;
-  const hook = GIT_HOOKED.has(sub) && (settings.some(({ key }) => key.startsWith('hook.')) ||
-    [...hooks, ...WRITE_HOOKS].some(name => {
-      const e = entryOf(inDir(hooksPath, name));
-      return e?.kind === 'link' || e?.kind === 'file' && !!(e.mode & 0o111);
-    }));
+  const hook = hooks && hookIn(hooksPath, sub, settings);
   if (!driver && !hook) return false;
   if (!await Ed.proc.requestProjectTrust(r.root, command)) {
     const programs = driver ? hook ? 'configured drivers and hooks' : 'configured drivers' : 'hooks';
-    signal('user-error', `git ${sub} in ${r.root} needs project trust to run its ${programs}; not written`);
+    untrustedError(`git ${sub} in ${r.root} needs project trust to run its ${programs}; not written`);
   }
   return true;
 }
@@ -960,7 +983,7 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    is refused. */
 interface ProofRead { place?: GitPlace }
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proof?: ProofRead): Promise<EdProc> {
-  const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, spawned, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, spawned, hooks, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
@@ -1031,12 +1054,12 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
       if (checkedIndex || ['add', 'apply', 'restore', 'clean', 'rm', 'update-index', 'read-tree', 'checkout-index', 'mv'].includes(sub) ||
           sub === 'reset' && args[1] === '-q' && args[2] === '--' ||
           sub === 'checkout' && args[1] === '-q' && args[2] === '--no-recurse-submodules' && args[3] === '--') viewPlace = git;
-      const trusted = sub !== 'config' && !viewPlace && await gitWriteTrust(r, git.hooks, sub, pin, command, env);
+      const trusted = sub !== 'config' && !viewPlace && await gitWriteTrust(r, git.hooks, sub, pin, command, env, hooks !== false);
       trustedWrite = trusted;
       pre.splice(1, 0, '--no-lazy-fetch', ...pin);
       /* A trusted root does not confer trust on separate submodule worktrees. */
       pre.push('-c', 'submodule.recurse=false');
-      if (!trusted || !GIT_HOOKED.has(sub)) pre.push(...NO_HOOKS);
+      if (!trusted || !GIT_HOOKED.has(sub) || hooks === false) pre.push(...NO_HOOKS);
       if (sub === 'rebase' || sub === 'pull') pre.push('-c', 'rebase.instructionFormat=%s');
       if (GIT_TRANSPORT.has(sub)) {
         pre.push('-c', 'protocol.ext.allow=never');
@@ -1066,7 +1089,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proo
   const checkTrust = () => {
     binding?.check();
     if (trustedWrite && !Ed.proc.projectTrusted(r.root))
-      signal('user-error', `Project trust was revoked for ${r.root}; not written`);
+      untrustedError(`Project trust was revoked for ${r.root}; not written`);
   };
   if (checkedIndex) {
     const check = () => { scope!.check(); checkTrust(); };
@@ -1390,5 +1413,5 @@ for (const [side, key, keep] of [
 /* The write that runs in the background, by repository root: one at a time, whichever command started it. */
 const busy = new Map<string, string>();
 globalThis.Vc = { message, abortMessage, cleanMessage, origin, repoBinding, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
-  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy };
+  runIndexProof, saveTargets, offerSave, conflicts, pathLabel, busy, untrusted: e => untrusted.has(e as object), hooked };
 })();

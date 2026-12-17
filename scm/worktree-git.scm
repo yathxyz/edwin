@@ -1,4 +1,4 @@
-;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets and discards
+;;; worktree-git.scm --- Git's checkout, branches, tags, stashes, resets, discards and commits
 
 ;; b b, b c, b n, b m, b x, t t, t x, z z, z i, z a, z p, z k, O s, O m and O h
 ;; in a Git status or log view: the host reads in the minibuffer what each acts
@@ -11,10 +11,16 @@
 ;; key answers. They wait for the write, so they run as cooperative commands; the
 ;; views are read again after anything that may have written, the outcome said
 ;; first (an error as the refresh ends, even when it is quit), so that a C-g
-;; meanwhile does not lose it.
+;; meanwhile does not lose it. In the status and the log view, c c, c a and
+;; c w open the host's message buffer for the commit their plan reads (an
+;; amend or reword of a published commit asks first); only a fresh C-c C-c
+;; pressed there commits, and the host says the outcome. c f commits the
+;; staged changes as a fixup of the commit at point, or one asked for, which
+;; the host asks about, in the background.
 (define git--not-done '((branch-delete . "deleted") (tag-delete . "deleted")
                         (stash-pop . "popped") (stash-drop . "dropped")
-                        (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")))
+                        (reset-mixed . "reset") (reset-hard . "reset") (discard . "discarded")
+                        (amend . "amended") (reword . "reworded") (fixup . "committed")))
 (define (git--said view which outcome)
   (let ((text (vc-outcome-text outcome)))
     (case (vc-outcome-kind outcome)
@@ -34,6 +40,24 @@
 (define (git--write op which)
   (let* ((view (current-buffer)) (read (and (%git-ref-check view) (%git-ref-read view which))))
     (git--said view which (vc-write-run view op (car read) (cadr read)))))
+
+(define (git--commit mode)
+  (let ((view (current-buffer)))
+    (%git-ref-check view)
+    (git--said view mode (vc-write-run view 'git-commit '() (list mode)))))
+
+(define-command (git-commit)
+  "Commit the staged changes (c c) with a message written in a buffer: C-c C-c commits, C-c C-k aborts."
+  (git--commit 'new))
+(define-command (git-commit-amend)
+  "Amend HEAD's commit with the staged changes (c a), its message edited in a buffer; a published commit only after asking."
+  (git--commit 'amend))
+(define-command (git-commit-reword)
+  "Reword HEAD's commit (c w): its message alone, edited in a buffer, no hook run and the staged changes left; a published commit only after asking."
+  (git--commit 'reword))
+(define-command (git-commit-fixup)
+  "Commit the staged changes as a fixup of the commit at point, or one asked for (c f), for git rebase --autosquash; one asked for only after asking, with the commit it names."
+  (git--write 'git-commit-fixup 'fixup))
 
 (define-command (git-checkout)
   "Check out a branch or a revision (b b), the branch or commit at point by default: a local branch becomes HEAD, anything else is checked out detached. Local changes git would overwrite stop it."
@@ -95,7 +119,8 @@
 (define git--commands '(git-checkout git-branch-create git-branch-new git-branch-delete git-branch-rename
                                      git-stash git-stash-index git-stash-apply git-stash-pop git-stash-drop
                                      git-tag-create git-tag-delete
-                                     git-reset-soft git-reset-mixed git-reset-hard git-status-discard))
+                                     git-reset-soft git-reset-mixed git-reset-hard git-status-discard
+                                     git-commit git-commit-amend git-commit-reword git-commit-fixup))
 (for-each set-command-cooperative! git--commands)
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) git--commands)
 (provide 'worktree-git)

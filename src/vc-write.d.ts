@@ -6,9 +6,10 @@ type VcWriteClass = 'plain' | 'outward' | 'destructive' | 'destructive-outward';
 type VcOutcomeKind = 'done' | 'declined' | 'refused' | 'stale' | 'untrusted' | 'stopped' | 'unreached' |
   'rejected' | 'failed' | 'cancelled' | 'unknown' | 'pending';
 /* One issued row: the value an operation acts on (a full commit id, a stash's commit, a jj revset Edwin built),
-   the stash's name for a stash, the object a ref was at in the listing it was chosen from, and how a question
-   names it. */
-interface VcWriteIssued { value: string; label: string; name?: string; oid?: string }
+   the stash's name for a stash, the object a ref was at in the listing it was chosen from, how a question
+   names it, for a commit read in the minibuffer, the revision typed there, and PICKED for a commit c f's reader
+   took from the line at point, the one target a fixup runs with unasked. */
+interface VcWriteIssued { value: string; label: string; name?: string; oid?: string; typed?: string; picked?: true }
 /* A Git or JJ view as the write interface sees it: its pinned repository, whether the listing it showed when
    this was taken is still shown, the issued values of KIND at point (SELECTION: in the Visual selection), and
    one chosen in the minibuffer. A JJ view also names the operation its listing was read at. */
@@ -22,15 +23,21 @@ interface VcWriteView {
   choose?(kind: VcWriteKind, prompt: string, def?: VcWriteIssued): Promise<VcWriteIssued | null>;
 }
 interface VcWriteOperand extends VcWriteIssued { kind: VcWriteKind }
-/* RECOVER: a local child run after a remote one that ended by itself, run even when cancelled since, never killed */
-type VcWriteChild = (args: string[], opts?: VcRunOptions & { input?: string; recover?: boolean }) => Promise<EdProcResult>;
+/* RECOVER: a local child run after a remote one that ended by itself, run even when cancelled since, never killed;
+   KEPT: at most so many characters kept, the head of its output and the tail of its error output (an output with no
+   bound of its own, such as a commit's hooks print) */
+type VcWriteChild = (args: string[], opts?: VcRunOptions & { input?: string; recover?: boolean; kept?: number }) => Promise<EdProcResult>;
 interface VcWriteOutcome { kind: VcOutcomeKind; text: string }
 /* The message an operation runs with, written by the user in the host's buffer NAME (vc-message-mode), from TEXT,
    its comment lines those starting with COMMENT. KEEP is told null once the buffer is open (what it kept is in
    the buffer now), and the message when a run with it ends other than done, for the next plan to start from. */
 /* The message buffer's name, text and comment prefix; KEEP keeps a message not taken for the next plan (null lets it
-   go); CHECK refuses a message the run could not give (it is kept and the buffer stays open). */
-interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void; check?(msg: string): void }
+   go); CHECK refuses a message the run could not give (it is kept and the buffer stays open); ROWLESS: the run needs
+   no row of the view (its witness checks what it depends on), so it still runs when the view was read again while
+   the message was written. */
+/* fresh: only a fresh C-c C-c pressed in the buffer finishes it, wherever the buffer was shown meanwhile; a
+   non-fresh finish is refused, not asked (a y/n question cannot show the whole message) */
+interface VcWriteMessage { name: string; text: string; comment: string; keep(msg: string | null): void; check?(msg: string): void; rowless?: boolean; fresh?: true }
 /* What an operation's prepare read: its class, the question it asks when its class needs one, what its job is
    called, whether it contacts a remote (cancellable after spawn), what it offers to save first (the phrase of the
    save question: `jj new`; vc-write-commit! asks it fresh about the repository's changed buffers as they were at
@@ -42,6 +49,9 @@ interface VcWritePrepared {
   question?: string;
   name: string;
   remote?: boolean;
+  /* runs after its command has ended, as a remote write does (a commit whose hooks may take long): commit! returns
+     pending, and the host says the outcome */
+  background?: boolean;
   save?: string;
   /* read the views again after a write the host says itself (its command was quit while it ran, or it waited
      for a message) */
