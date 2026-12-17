@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.20.0
+
 - The conflict-marker commands (`] n`, `[ n`, `C-c ^ n`, `C-c ^ p`, `C-c ^ u`, `C-c ^ l`, `C-c ^ a` and the
   `C-c ^ d` forms) are now Scheme in `scm/vc-conflict.scm`, with the same keys, messages and point, and so is the
   reading of git's and jj's markers and the check that turns `vc-conflict-mode` on in a visited file. They edit the
