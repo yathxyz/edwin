@@ -394,3 +394,5 @@
   (let* ((lines (list->vector (string-split (markdown-html--clean text) #\newline)))
          (blocks (markdown-html--blocks lines 0 (vector-length lines) 0 #f)))
     (if (null? blocks) "" (string-append (string-join blocks "\n") "\n"))))
+
+(provide 'markdown-html)
