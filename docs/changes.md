@@ -35,15 +35,19 @@
   leases the exact commit it named; in a shallow clone whose history of the remote branch is cut short it is
   refused. `f a` now fetches the remotes by name (`git fetch --multiple`), leaving out those
   `remote.<name>.skipFetchAll` marks, and never prunes tags. Refused before asking: a remote that is also a remote
-  group (`remotes.<name>`); a URL, after `insteadOf`, whose transport is not https, http, ssh, git or a local path,
-  and a `remote.<name>.vcs` (a remote helper program); a URL holding a line break; a fetch refspec that writes
-  outside `refs/remotes/<name>/`, and a symbolic ref there (git would write through it); and, in a project not
+  group (`remotes.<name>`); a URL, after `insteadOf`, whose transport is not https, http, ssh, git or a local path
+  as git reads it (any `name::` form, `ssh::` and `file::` too, and a scheme in another case, `SSH://`, run a
+  remote helper), and a `remote.<name>.vcs` (a remote helper program); a URL holding a line break; a fetch refspec
+  that writes outside `refs/remotes/<name>/` or to `refs/remotes/<name>/HEAD`, and a symbolic ref there, one whose
+  target is missing too (git would write through it); and, in a project not
   trusted, a push to a repository on this machine (git would run its hooks) and any HTTP, proxy, credential, ssh,
   protocol or bundle-URI setting of the repository's own configuration (`http.proxy`, `http.cookieFile`,
   `http.sslVerify`, `http.extraHeader`, …), named in the refusal; your own global and system settings still apply.
   An HTTP redirect is no longer followed, unless your own configuration sets `http.followRedirects`. A remote's rejection, an unreachable remote and a push cancelled while it
   runs are now errors (the last one "the write may have happened"); a push whose connection went before git said
-  how it ended is "not known" rather than "Not pushed"; a fetch names the refs it did not update and why ("not
+  how it ended is "not known" rather than "Not pushed", with several push URLs too when another one rejected it; a
+  proxy's password is not shown, even one given with no scheme (`user:password@host:port`); a branch that moves
+  while `p u` reads it is stale, never pushed at the commit first read; a fetch names the refs it did not update and why ("not
   updated: refs/tags/v1 (would clobber existing tag)"), and git's reason is shown whole. A remote that says nothing
   for 20 seconds is said in the echo area ("… waiting on the remote, nothing from it for 20 s: M-x list-jobs, then c, cancels
   it"). While another write runs in the repository, or a remote command in another work tree of it, the message is

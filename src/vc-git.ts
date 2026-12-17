@@ -3985,22 +3985,28 @@ async function remoteUrls(r: VcRepo, remote: string, push = false): Promise<stri
 /* A URL as a question shows it: of an URL with a scheme, the user name and password, the query and the fragment
    left out (they may hold a credential). */
 const urlShown = (u: string) => whole(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(u) ? u.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, '$1').replace(/[?#].*$/s, '') : u);
-/* Whether git reaches URL on this machine: a path, or file://; not a remote helper (`X::`), another scheme, or ssh's
-   `host:path`. */
-const isLocal = (u: string) => !/^[A-Za-z][A-Za-z0-9+.-]*::/.test(u) &&
-  (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(u) ? /^file:\/\//i.test(u) : !/^[^/]+:/.test(u));
-/* The transport git takes for URL: the remote helper `X::` names, the scheme of `X://`, ssh for `host:path`, else a
-   path (file). Edwin runs git's own transports alone; any other is a remote helper, a program git looks up by its
-   name (git-remote-X). */
-function transportOf(u: string): string {
-  const named = /^([A-Za-z][A-Za-z0-9+.-]*)::/.exec(u)?.[1] ?? /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(u)?.[1];
-  return named ?? (/^[^/]+:/.test(u) ? 'ssh' : 'file');
+/* A proxy as a question shows it: with or without a scheme (git takes `user:password@host:port`), the user name and
+   password left out. */
+const proxyShown = (p: string) => whole(p.replace(/^((?:[A-Za-z][A-Za-z0-9+.-]*:\/\/)?)[^/]*@/, '$1'));
+/* The transport git takes for URL, as git's transport_get reads it: NAME, and HELPER when git runs the remote
+   helper git-remote-NAME for it: any `NAME::` (`ssh::` too), and a scheme `NAME://` that is not one of git's own,
+   matched as git matches them, case and all (`SSH://` is a helper); else ssh for `host:path`, else a path (file).
+   http and https are git's own helpers. */
+const SCHEME = '[A-Za-z0-9][A-Za-z0-9+.-]*';
+function transportOf(u: string): { name: string; helper: boolean } {
+  const helper = new RegExp(`^(${SCHEME})?::`).exec(u);
+  if (helper) return { name: helper[1] ?? '', helper: true };
+  const scheme = new RegExp(`^(${SCHEME}):\\/\\/`).exec(u)?.[1];
+  if (scheme !== undefined) return { name: scheme, helper: !/^(https?|ssh|git|file|git\+ssh|ssh\+git)$/.test(scheme) };
+  return { name: /^[^/]+:/.test(u) ? 'ssh' : 'file', helper: false };
 }
-const TRANSPORTS = /^(https?|ssh|git|file|git\+ssh|ssh\+git)$/i;
+/* Whether git reaches URL on this machine (a path, or file://), its own hooks run there. */
+const isLocal = (u: string) => { const t = transportOf(u); return !t.helper && t.name === 'file'; };
 /* The proxy git reaches URL through, as REMOTE's settings (all scopes) give it: remote.<n>.proxy, else the
    http.<url>.proxy whose URL is the longest that URL starts with, else http.proxy; '' for none. */
 function proxyOf(settings: { key: string; value: string }[], remote: string, url: string): string {
-  if (!/^https?$/i.test(transportOf(url))) return '';
+  const t = transportOf(url);
+  if (t.helper || !/^https?$/.test(t.name)) return '';
   let proxy: string | undefined, len = -1;
   for (const { key, value } of settings) {
     if (key === `remote.${remote}.proxy`) return settings.filter(s => s.key === key).at(-1)!.value;
@@ -4017,57 +4023,73 @@ function matched(pat: string, ref: string): string | null {
   return ref.length > pre.length + post.length && ref.startsWith(pre) && ref.endsWith(post) ? ref.slice(pre.length, ref.length - post.length) : null;
 }
 const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/* The symbolic refs among REMOTE's remote-tracking refs, `REF -> TARGET`, but its HEAD naming one of them: a fetch
-   or a push's update of the remote-tracking ref would write through it, to wherever it points. */
-async function symbolicTracking(r: VcRepo, remote: string): Promise<string[]> {
+/* The symbolic refs among REMOTE's remote-tracking refs, `REF -> TARGET`, but its HEAD naming one of them, and
+   among DESTS, the refs git writes by name (an explicit refspec's destination, a push's remote-tracking ref), HEAD
+   too: git writes through them, to wherever they point. for-each-ref leaves out one whose target is not there, which
+   git writes through all the same (creating the target), so DESTS are read one by one (symbolic-ref reads the ref
+   itself); git's glob refspecs skip a symbolic destination. */
+async function symbolicTracking(r: VcRepo, remote: string, dests: string[]): Promise<string[]> {
   const under = `refs/remotes/${remote}/`;
   const x = await Vc.run(r, ['for-each-ref', '--format=%(refname)%00%(symref)', under], { ...READ, lossy: true });
   if (x.code !== 0 || badRead(x)) failed(x, 'git for-each-ref');
-  return x.out.split('\n').flatMap(l => {
+  const named = await Promise.all([...new Set(dests)].map(async d => {
+    const y = await Vc.run(r, ['symbolic-ref', '--quiet', '--no-recurse', '--end-of-options', d], { ...READ, lossy: true });
+    if (y.code === 1 && !badRead(y)) return [];
+    if (y.code !== 0 || badRead(y)) failed(y, 'git symbolic-ref');
+    return [`${d} -> ${y.out.trim()}`];
+  }));
+  return [...x.out.split('\n').flatMap(l => {
     const [ref, to] = l.split('\0');
     return ref?.startsWith(under) && to && !(ref === under + 'HEAD' && to.startsWith(under)) ? [`${ref} -> ${to}`] : [];
-  });
+  }), ...named.flat()];
 }
 /* REMOTE as a plan pins it: the URL a fetch uses and those a push does (PUSH), its fetch refspecs, the proxy it is
    reached through, and SIG, all of it with its name, for the witness. Refused: a remote that a remote group of the
    same name shadows (git would fetch the group); a configured URL holding a line break (git lists one URL a line);
    a transport other than git's own, after insteadOf, or a vcs helper (a program git would run); a fetch refspec
-   that writes outside the remote's own remote-tracking refs (refs/remotes/REMOTE/) and a symbolic ref among those
-   (written through); in a project not trusted, a transport setting of the repository's own (Vc.transportConfig)
+   that writes outside the remote's own remote-tracking refs (refs/remotes/REMOTE/) or to its HEAD, and a symbolic
+   ref among those (written through; REF, the remote branch pushed or pulled, names its remote-tracking ref); in a project not trusted, a transport setting of the repository's own (Vc.transportConfig)
    and a push to a repository on this machine, whose own hooks git runs (git's switches cannot turn them off). The
    repository's own transport programs are refused by Vc as git runs. */
 interface GitRemote { name: string; url: string; push: string[]; specs: string[]; proxy: string; sig: string }
-async function remoteRead(r: VcRepo, name: string, push: boolean): Promise<GitRemote> {
+async function remoteRead(r: VcRepo, name: string, push: boolean, ref?: string): Promise<GitRemote> {
   const raw = await Vc.run(r, ['config', '--null', '--get-regexp', `^remote\\.${reEscape(name)}\\.(url|pushurl)$|^url\\..+\\.(insteadof|pushinsteadof)$`], READ);
   if (raw.code !== 0 && raw.code !== 1 || badRead(raw)) failed(raw, 'git config');
   if (values(raw.out).some(e => e.slice(e.indexOf('\n') + 1).includes('\n')))
     signal('user-error', `${whole(name)}'s URL, or a URL rewriting it, holds a line break: fix it with git config`);
-  const [urls, pushUrls, specs, group, transport, symbolic] = await Promise.all([remoteUrls(r, name), push ? remoteUrls(r, name, true) : null,
-    configValue(r, `remote.${name}.fetch`, true), configValue(r, `remotes.${name}`, true), Vc.transportConfig(r), symbolicTracking(r, name)]);
+  const [urls, pushUrls, specs, group, transport] = await Promise.all([remoteUrls(r, name), push ? remoteUrls(r, name, true) : null,
+    configValue(r, `remote.${name}.fetch`, true), configValue(r, `remotes.${name}`, true), Vc.transportConfig(r)]);
   if (!urls || push && !pushUrls) return signal('user-error', `No remote named ${whole(name)}`) as never;
   if (group) signal('user-error', `${whole(name)} is also a remote group (remotes.${whole(name)}), which git would reach instead: run git in a terminal`);
   const vcs = transport.find(s => s.key === `remote.${name}.vcs`);
   if (vcs) signal('user-error', `${whole(name)} names the remote helper ${whole(vcs.value)} (remote.${whole(name)}.vcs): Edwin does not run remote helpers; run git in a terminal`);
   for (const u of [...urls, ...pushUrls ?? []]) {
     const t = transportOf(u);
-    if (!TRANSPORTS.test(t)) signal('user-error', `${whole(name)}'s URL ${urlShown(u)} takes the transport ${whole(t)}, a remote helper: Edwin runs only https, http, ssh, git and local paths; run git in a terminal`);
+    if (t.helper) signal('user-error', `${whole(name)}'s URL ${urlShown(u)} runs the remote helper git-remote-${whole(t.name)}: Edwin runs only https, http, ssh, git and local paths; run git in a terminal`);
   }
+  const dests: string[] = [];
   for (const s of values(specs)) {
     const dst = s.startsWith('^') ? '' : s.replace(/^\+/, '').split(':')[1];
     if (dst && !dst.startsWith(`refs/remotes/${name}/`))
       signal('user-error', `${whole(name)}'s fetch refspec ${whole(s)} writes outside refs/remotes/${whole(name)}/: fetch it in a terminal`);
+    if (dst === `refs/remotes/${name}/HEAD`)
+      signal('user-error', `${whole(name)}'s fetch refspec ${whole(s)} writes to refs/remotes/${whole(name)}/HEAD, which git keeps as a symbolic ref: fetch it in a terminal`);
+    if (dst && !dst.includes('*')) dests.push(dst);
   }
+  const tracking = ref && trackingOf({ specs: values(specs) }, ref);
+  if (tracking) dests.push(tracking);
+  const symbolic = await symbolicTracking(r, name, dests);
   if (symbolic.length) signal('user-error', `${whole(symbolic[0])} is a symbolic ref: git would write ${whole(name)}'s branch through it; git symbolic-ref --delete removes it`);
   if (push && !Ed.proc.projectTrusted(r.root) && pushUrls!.some(isLocal))
     signal('user-error', `${whole(name)} pushes to a repository on this machine, whose own hooks git would run: trust the project, or push in a terminal`);
-  const proxy = [...new Set((push ? pushUrls! : urls).map(u => proxyOf(transport, name, u)))].filter(p => p).join(', ');
+  const proxy = [...new Set((push ? pushUrls! : urls).map(u => proxyOf(transport, name, u)))].filter(p => p).map(proxyShown).join(', ');
   return { name, url: urls[0], push: pushUrls ?? [], specs: values(specs), proxy,
     sig: JSON.stringify([name, urls, pushUrls, specs, transport, symbolic]) };
 }
 /* How a question names where REMOTE is reached: its URLS, and the proxy. */
-const reached = (urls: string[], remote: GitRemote) => urls.map(urlShown).join(', ') + (remote.proxy ? ` through the proxy ${urlShown(remote.proxy)}` : '');
+const reached = (urls: string[], remote: GitRemote) => urls.map(urlShown).join(', ') + (remote.proxy ? ` through the proxy ${remote.proxy}` : '');
 /* The remote-tracking ref REMOTE's fetch refspecs give the branch REF there; null for none. */
-function trackingOf(remote: GitRemote, ref: string): string | null {
+function trackingOf(remote: { specs: string[] }, ref: string): string | null {
   for (const s of remote.specs) {
     if (s.startsWith('^')) continue;
     const [src, dst] = s.replace(/^\+/, '').split(':'), m = dst ? matched(src, ref) : null;
@@ -4291,10 +4313,10 @@ const pullKind = (setup: boolean): VcWriteOp => ({ backend: 'git', operands: set
   const auto = setup && await autoRebase(r), how = await pullHow(r, branch, auto), kind = how.how;
   await seqIdle(r, kind);
   if (kind === 'rebase') await clean(r);
-  const remote = await remoteRead(r, remoteOk(up.remote), false), from = upstreamName(up), tracked = shown(shortRef(up.tracking));
+  const remote = await remoteRead(r, remoteOk(up.remote), false, up.ref), from = upstreamName(up), tracked = shown(shortRef(up.tracking));
   if (trackingOf(remote, up.ref) !== up.tracking) signal('user-error', `${tracked} is not where ${shown(up.remote)}'s fetch refspecs put ${shown(up.ref.slice(11))}: nothing pulled`);
   const local = async () => JSON.stringify([await startKey(r), await currentBranch(r), (await pullHow(r, branch, auto)).key, setup && await autoRebase(r), await upstreamSettings(r, branch)]);
-  const full = async () => JSON.stringify([await local(), await upstreamOf(r, branch), await resolve(r, up.tracking, false), (await remoteRead(r, up.remote, false)).sig]);
+  const full = async () => JSON.stringify([await local(), await upstreamOf(r, branch), await resolve(r, up.tracking, false), (await remoteRead(r, up.remote, false, up.ref)).sig]);
   /* the witness starts from what the question was made of: the branch, the pull settings, the upstream and the
      remote as read above */
   let sigLocal = JSON.stringify([await startKey(r), branch, how.key, auto, await upstreamSettings(r, branch)]);
@@ -4376,18 +4398,19 @@ const pushKind = (how: 'push' | 'setup' | 'force'): VcWriteOp => ({ backend: 'gi
     if (up.remote === '.') return signal('user-error', `${shown(branch)}'s upstream is the local branch ${upstreamName(up)}: nothing to push to a remote`) as never;
     remoteName = remoteOk(up.remote);
   }
-  const remote = await remoteRead(r, remoteName, true), ref = up?.ref ?? local, to = up ? upstreamName(up) : `${shown(remoteName)}/${shown(branch)}`;
+  const ref = up?.ref ?? local, remote = await remoteRead(r, remoteName, true, ref), to = up ? upstreamName(up) : `${shown(remoteName)}/${shown(branch)}`;
   const tracking = up?.tracking ?? trackingOf(remote, ref), auto = how === 'setup' && await autoRebase(r);
-  const [source, raw, trackingAt, lease] = await Promise.all([resolve(r, local), resolve(r, local, false), tracking ? resolve(r, tracking, false) : null,
-    force && tracking ? resolve(r, tracking) : null]);
+  /* each ref read once: the commits pushed and leased are peeled from what was read, which the witness holds */
+  const [raw, trackingAt] = await Promise.all([resolve(r, local, false), tracking ? resolve(r, tracking, false) : null]);
+  const [source, lease] = await Promise.all([raw && resolve(r, raw), force && trackingAt ? resolve(r, trackingAt) : null]);
   if (!source) return signal('user-error', `${shown(branch)} has no commit to push`) as never;
   if (force && !lease) signal('user-error', `${to} has not been fetched: f u fetches it, to see what a force push would discard`);
   const sigOf = async (rm?: GitRemote) => JSON.stringify([await currentBranch(r), await resolve(r, local, false), await upstreamOf(r, branch),
-    tracking && await resolve(r, tracking, false), (rm ?? await remoteRead(r, remoteName, true)).sig, how === 'setup' && await autoRebase(r)]);
+    tracking && await resolve(r, tracking, false), (rm ?? await remoteRead(r, remoteName, true, ref)).sig, how === 'setup' && await autoRebase(r)]);
   /* the question's reading: what the witness compares with */
   const sig = JSON.stringify([branch, raw, up, tracking && trackingAt, remote.sig, auto]);
   const localOf = async () => JSON.stringify([await currentBranch(r), await resolve(r, local, false), await upstreamSettings(r, branch)]);
-  const localSig = await localOf(), spec = `${source}^{commit}:${ref}`;
+  const localSig = JSON.stringify([branch, raw, await upstreamSettings(r, branch)]), spec = `${source}^{commit}:${ref}`;
   const where = `${to} (${reached(remote.push, remote)}) at ${source.slice(0, 7)}`;
   let question = `Push ${shown(branch)} to ${where}${how === 'setup' ? ', setting its upstream' : ''}?`;
   if (force) {
@@ -4427,11 +4450,15 @@ const pushKind = (how: 'push' | 'setup' | 'force'): VcWriteOp => ({ backend: 'gi
       const ok = lines.filter(([f]) => f !== '!'), no = lines.filter(([f]) => f === '!'), summary = shown(no[0]?.[2] ?? '');
       const unknown = (why: string): VcWriteOutcome => ({ kind: 'unknown', text: `Not known whether ${shown(branch)} was pushed to ${to}: ${why}; f u fetches it, to see (see *vc-process*)` });
       if (ok.length && (no.length || x.code !== 0)) return { kind: 'unknown', text: `Pushed ${shown(branch)} to ${to} at some of its URLs, not all: ${summary || reason(x)} (see *vc-process*)` };
+      /* the remote took the pack, then said nothing of the ref: it may have updated it. With several push URLs, one
+         that git says nothing of, or not clearly, makes the whole push unknown, whatever the others said */
+      const unclear = no.find(([, , s]) => /remote failed to report status|remote end hung up/.test(s ?? ''));
+      if (remote.push.length > 1 && (unclear || lines.length < remote.push.length && x.code !== 0))
+        return unknown(`at one of its URLs git said ${unclear ? shown(unclear[2]) : `nothing of the ref (${reason(x)})`}, and it may have been pushed there`);
       if (no.length) {
         if (/\(stale info\)/.test(summary)) return { kind: 'rejected', text: `Not force-pushed: ${to} is no longer where it was when asked (someone pushed): f u fetches it, to see what a force push would discard` };
         if (/\((non-fast-forward|fetch first)\)/.test(summary)) return { kind: 'rejected', text: `Not pushed: ${to} has commits ${shown(branch)} does not: pull them (F u) first, or force push (p f)` };
-        /* the remote took the pack, then said nothing of the ref: it may have updated it */
-        if (/remote failed to report status|remote end hung up/.test(summary)) return unknown(summary);
+        if (unclear) return unknown(`${summary}: it may have been pushed`);
         return { kind: 'rejected', text: `Not pushed: ${summary} (see *vc-process*)` };
       }
       if (x.code !== 0 || !ok.length) {
