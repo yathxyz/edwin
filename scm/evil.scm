@@ -1707,7 +1707,6 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-c 1" 'diff-take-ours "C-c 2" 'diff-take-theirs "C-c 3" 'diff-take-both)
 (define-key side-diff-closed-map "C-c C-q" 'diff-close)
 (evil--bind side-diff-normal-map "] c" 'diff-next-change "[ c" 'diff-previous-change)
-(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(diff-next-change diff-previous-change))
 
 ;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
 ;; the section at point, g r reads the repository again, C-j and C-k step

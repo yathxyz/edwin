@@ -65,6 +65,67 @@
 (define (%scheme-help-text signature body file line)
   (string-append signature "\n\n" (or body "Not documented.") "\n"
                  (if file (format "\n~a:~a\n" file line) "")))
+;; Help at point: the name at point when it names a procedure or a macro, else the call around point.
+(define (scheme-help--name-char? c)
+  (and (char? c) (not (char-whitespace? c)) (not (memv c '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\' #\` #\,)))))
+(define (scheme-help--name-end from)
+  (let loop ((p from)) (if (scheme-help--name-char? (char-after p)) (loop (+ p 1)) p)))
+;; The head of the list around point, ending at or before point; with OPENING?, of the list whose
+;; parenthesis point is on.
+(define (scheme-help--call-at-point opening?)
+  (let* ((here (point))
+         (on-opening (and opening? (eqv? (char-after here) #\()
+                          (eqv? (scan-syntax 'enclosing-list (+ here 1) -1) here)))
+         (open (if on-opening here (scan-syntax 'enclosing-list here -1))))
+    (and open
+         (let* ((start (let skip ((p (+ open 1)))
+                         (let ((c (char-after p))) (if (and (char? c) (char-whitespace? c)) (skip (+ p 1)) p))))
+                (end (scheme-help--name-end start)))
+           (and (< start end) (or on-opening (<= end here)) (buffer-substring start end))))))
+(define (scheme-help--name-at-point)
+  (let* ((here (point))
+         (start (let loop ((p here)) (if (scheme-help--name-char? (char-before p)) (loop (- p 1)) p)))
+         (name (buffer-substring start (scheme-help--name-end here))))
+    (if (or (%scheme-procedure-help name) (macro? (string->symbol name))) name
+        (or (scheme-help--call-at-point #t) name))))
+;; The attached server is asked only for what is not known here.
+(define (scheme-help--at-point doc?)
+  (let ((name (scheme-help--name-at-point)))
+    (when (string-null? name) (user-error "No Scheme name at point"))
+    (let* ((sym (string->symbol name))
+           (proc (%scheme-procedure-help name))
+           (local (find-definition-location sym))
+           (file (and local (car local)))
+           (remote (and (not (and proc (vector-ref proc 1) file)) (%scheme-remote-documentation name)))
+           (loc (cond (file (list file (cadr local) (cadddr local)))
+                      ((and remote (vector-ref remote 2) (vector-ref remote 3))
+                       (list (vector-ref remote 2) (vector-ref remote 3) (or (vector-ref remote 4) 0)))
+                      (else #f)))
+           (args (and remote (vector-ref remote 0)))
+           ;; Shown after the visit, as the window it leaves is where *Help* goes beside.
+           (help (lambda (found)
+                   (when doc?
+                     (%show-special "*Help*"
+                                    (%scheme-help-text
+                                     (cond (proc (vector-ref proc 0))
+                                           ((and args (not (string-null? args))) (string-append "(" name " " args ")"))
+                                           (else name))
+                                     (or (if proc (vector-ref proc 1) (variable-documentation sym)) (and remote (vector-ref remote 1)))
+                                     (and loc (car loc)) (and loc (cadr loc)))
+                                    #f))
+                   #f)))
+      (if loc
+          (%visit-definition (car loc) (or (cadr loc) 1) (caddr loc) help)
+          (begin (help #f) (message "No source location for ~a" name) #f)))))
+(define-command (scheme-help-at-point)
+  "Show full documentation for the Scheme name at point and visit its definition."
+  (interactive)
+  (scheme-help--at-point #t))
+(define-command (scheme-find-definition-at-point)
+  "Visit the definition of the Scheme name at point."
+  (interactive)
+  (scheme-help--at-point #f))
+(for-each set-command-cooperative! '(scheme-help-at-point scheme-find-definition-at-point))
 
 ;; Named dispatch binds the displayed stop before command lookup, like step.
 (define-command (debugger-next-page) "Next page of stack frames." (interactive) (:where 'server)

@@ -285,9 +285,48 @@
 (define-command (diff-toggle-ignore-case)
   "Toggle ignoring case in this comparison."
   (diff--toggle 'case))
+;; Change navigation: the host keeps the aligned rows and the change point was last moved to.
+;; COUNT as the command had it: a number or a numeric string, 1 when absent, zero or below 1; a count that is
+;; not whole finds no change.
+(define (diff--count count)
+  (let ((x (cond ((number? count) count)
+                 ((string? count) (string->number (string-trim count)))
+                 (else #f))))
+    (if (and (real? x) (not (nan? x)) (not (zero? x))) (max 1 x) 1)))
+(define (diff--step direction count)
+  (let* ((near (%diff-changes-near)) (total (vector-ref near 0))
+         (first (vector-ref near (if (> direction 0) 1 2)))
+         (n (diff--count count))
+         (index (and first (+ first (* (- n 1) direction)))))
+    (unless (and index (integer? index) (>= index 0) (< index total))
+      (user-error (if (> direction 0) "No next change" "No previous change")))
+    (%diff-goto-change! (exact index) (vector-ref near 3))
+    (message "Change ~a of ~a" (+ (exact index) 1) total)
+    #f))
+(define-command (diff-next-change #!optional count)
+  "Go to the next change in the comparison."
+  (interactive "p")
+  (diff--step 1 count))
+(define-command (diff-previous-change #!optional count)
+  "Go to the previous change in the comparison."
+  (interactive "p")
+  (diff--step -1 count))
+(define-command (diff-close)
+  "Close the comparison tab and restore its previous layout."
+  (unless (%diff-close!) (user-error "Not in a comparison tab"))
+  #f)
+(define-command (evil-diffsplit file)
+  "Compare the current buffer with FILE (:diffsplit FILE)."
+  (interactive "<a>")
+  (unless file (user-error "Usage: :diffsplit FILE"))
+  (%diff-open-files (current-buffer) file))
+(put 'evil-diffsplit 'evil-ex-address 'none)
+(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(diff-next-change diff-previous-change))
+(set-command-cooperative! 'evil-diffsplit)
 (set-command-cooperative! 'diff-files)
 (for-each (lambda (cmd) (put cmd 'multiple-cursors 'once))
           '(diff-files diff-buffers diff-buffer-with-file diff-take-change diff-push-change diff-take-ours
-                       diff-take-theirs diff-take-both diff-toggle-ignore-whitespace diff-toggle-ignore-case))
+                       diff-take-theirs diff-take-both diff-toggle-ignore-whitespace diff-toggle-ignore-case
+                       diff-next-change diff-previous-change diff-close evil-diffsplit))
 
 (provide 'worktree-history)
