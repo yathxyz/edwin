@@ -498,6 +498,12 @@ test('o lists a task\'s outgoing links; RET in the list follows the link on its 
   assert.match(E.current.name, /Gamma waiting task/);
   assert.ok(Ed.windowFor(dash()) === dashWindow, 'the dashboard stays in its window');
   Ed.setWindowBuffer(list); E.current = list;
+  const missing = Ed.getBufferCreate('missing-target');
+  list.readOnly = false; list.text += `- [Gone](brain:${id(99)}) · note\n`; list.readOnly = true;
+  list.pt = list.text.indexOf('- [Gone');
+  await saying(/Brain link: /, () => keys('RET'));
+  assert.equal(E.current, list, 'a link that cannot be opened leaves the list selected');
+  void missing;
   await keys('q');
   assert.ok(!Ed.windowFor(list), 'q leaves the list');
   delete (T(2) as Partial<Task> & { links?: unknown }).links;

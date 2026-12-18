@@ -358,3 +358,11 @@ test('diff-close outside a comparison tab refuses', async () => {
   assert.equal((E.frame ?? E.implicit).tab, tab);
   assert.match(await errorText('<cmd:diff-next-change>'), /Not in a comparison pane/);
 });
+
+test('the comparison commands keep their properties: no repeat, one run over cursors, :diffsplit takes no address', () => {
+  const prop = (c: string, p: string) => ed.L.prop(ed.L.intern(c), p);
+  assert.equal(prop('evil-diffsplit', 'evil-ex-address'), ed.L.intern('none'));
+  for (const c of ['diff-next-change', 'diff-previous-change']) assert.equal(prop(c, 'evil-repeat'), ed.L.intern('abort'), c);
+  for (const c of ['evil-diffsplit', 'diff-next-change', 'diff-previous-change', 'diff-close'])
+    assert.equal(prop(c, 'multiple-cursors'), ed.L.intern('once'), c);
+});
