@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `format-buffer` and `format-on-save-mode` are now Scheme in `scm/prog.scm`, with the same keys and messages; the
+  formatter's launch and the line diff stay in the host. `format-on-save-commands` names the commands whose saves
+  format and the buffers each saves. `(format-buffer)` from code that cannot wait (not a command marked
+  `set-command-cooperative!`) now refuses with `cannot-block` instead of formatting in the background.
+
 ## 0.21.0
 
 - notmuch: in Workbench, `H` in an attached show view opens the HTML part at point (the part on its

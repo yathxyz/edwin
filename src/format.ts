@@ -1,31 +1,28 @@
-/* Formatting a buffer with an external program (docs/steps.md, "format-buffer"): the buffer's text on the
-   formatter's standard input, what it prints on its standard output put in the buffer's place as a line diff
-   (Ed.applyLineDiff), so point, the mark and every marker on a line the formatter leaves alone stay where they
-   were, and the whole change is one undo step. Past the diff's budget (more than 1000 differing lines, or its
-   work limit: Rope.diffLines in src/text.ts) the diff is one replacement of everything between the common
-   prefix and suffix; then point, the windows' points and the markers inside it keep their line number and
-   column, clamped (keepLines), which is their line only where the formatter changed no line count above them.
+/* Formatting a buffer with an external program (docs/steps.md, "format-buffer"), the host half: the formatter's
+   declaration, its launch and the line diff that applies its output. The commands, format-on-save-mode, which
+   saves format which buffers and the messages are Scheme (scm/prog.scm, docs/scheme-moves.md).
 
-   The formatter of each major mode is an argv declared by define-formatter (scm/prog.scm), through
-   %format-declare here. The argv is kept here, not in a Scheme variable, and a declaration made while the image
-   replays is skipped, with a message: an argv the image set would otherwise run on the user's next SPC b f
-   (R16.15). An element of the argv that is the symbol file stands for the buffer's file name, absolute, so it
-   never reads as an option.
+   The formatter's output takes the buffer's place as a line diff (Ed.applyLineDiff), so point, the mark and every
+   marker on a line the formatter leaves alone stay where they were, and the change is one undo step. Past the diff's
+   budget (more than 1000 differing lines, or its work limit: Rope.diffLines in src/text.ts) the diff is one
+   replacement between the common prefix and suffix; then point, the windows' points and the markers inside it keep
+   their line number and column, clamped (keepLines).
 
-   The child is Ed.proc's: only the desktop runs it, in the file's directory. An arbitrary formatter can
-   discover and execute project configuration even when its executable came from outside the checkout,
-   so both manual formatting and format on save require project trust. C-g kills the formatter and
-   quits; past FORMAT_TIMEOUT it is killed.
+   The formatter of each major mode is an argv declared by define-formatter through %format-declare. It is kept
+   here, never in a Scheme variable, and a declaration made while the image replays is skipped, with a message: an
+   argv the image set would otherwise run on the user's next SPC b f (R16.15). The symbol file in it stands for the
+   buffer's file name, absolute. Scheme names no program, argument or buffer: %format-buffer runs the current
+   buffer's formatter on it.
 
-   Nothing in the buffer changes unless the formatter exited 0 with whole UTF-8 output within FORMAT_MAX_BYTES,
-   printed something for a buffer that holds something, and the buffer did not change while it ran. Else the
-   echo area says why, and what it wrote to its error output is in *Format Output*.
-
-   format-on-save-mode (below) runs the same before a save the user typed. */
+   The child is Ed.proc's: only the desktop runs it, in the file's directory, and only with project trust, since a
+   formatter can discover and execute project configuration. C-g kills it and quits; past FORMAT_TIMEOUT it is
+   killed. Nothing in the buffer changes unless it exited 0 with whole UTF-8 output within FORMAT_MAX_BYTES, printed
+   something for a buffer that holds something, and the buffer did not change while it ran; its error output is in
+   *Format Output*. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks;
-const { signal, CMD, D } = L;
+const { signal, D } = L;
 
 /* How long a formatter may run, and how much it may print (output and error together). */
 const FORMAT_TIMEOUT = 30_000;
@@ -114,12 +111,14 @@ function keepLines(b: EdBuffer, old: string) {
   };
 }
 
-/* What a run of B's formatter came to: CHANGED when its output replaced the text, FAILED when the text was left
-   because the formatter failed or the buffer changed or went meanwhile, and what to say (a failure without the
-   words on what was left). */
-interface FormatResult { changed: boolean; failed: boolean; msg: string }
+/* What a run of B's formatter came to: FORMATTED when its output replaced the text, UNCHANGED when it printed the
+   text back, FAILED when the text was left because the formatter failed or the buffer changed or went meanwhile;
+   PROG names the program and WHY, for FAILED, what happened. Scheme says it (scm/prog.scm). */
+interface FormatResult { kind: 'formatted' | 'unchanged' | 'failed'; prog: string; why: string }
 
-async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSaveApproval): Promise<FormatResult> {
+/* The checks made before anything waits, which refuse by signalling; then the run itself. ON-SAVE (the hook below,
+   never Scheme) lets a file save format a note whose point is in a fence body. */
+function prepareFormat(b: EdBuffer, onSave = false, approved?: EdFormatSaveApproval): () => Promise<FormatResult> {
   // Unknown fence languages have no inline facade. The explicit command still
   // cannot hand their note to a formatter; an intentional file save can.
   const body = !onSave && !b.excerpt && H.fenceBody?.(b, b.pt);
@@ -138,13 +137,18 @@ async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSave
   const files = Ed.host.files;
   const dir = file ? parentOf(file) : files ? files.cwd : null;
   if (dir && files && !files.exists(dir)) signal('user-error', `${prog} runs in ${dir}, which does not exist yet; create it first`);
+  return () => runFormatter(b, prog, args, dir, onSave, approved);
+}
+
+async function runFormatter(b: EdBuffer, prog: string, args: string[], dir: string | null, onSave: boolean,
+    approved?: EdFormatSaveApproval): Promise<FormatResult> {
   // There is no generic no-config flag for user-defined formatter argv.
   const cwd = dir || '/', ver = b.ver, visited = b.file;
-  if (!await Ed.proc.requestProjectTrust(cwd)) return { changed: false, failed: true, msg: `Formatting skipped: the project is untrusted` };
+  const left = (why: string): FormatResult => ({ kind: 'failed', prog, why });
+  if (!await Ed.proc.requestProjectTrust(cwd)) return left('Formatting skipped: the project is untrusted');
   const launch = await Ed.proc.toolFor(args, cwd, { requireTrust: true });
   approved?.check();
-  if (b.file !== visited || Ed.changedSince(b, ver) || !E.buffers.includes(b))
-    return { changed: false, failed: true, msg: `${b.name} changed before ${prog} started` };
+  if (b.file !== visited || Ed.changedSince(b, ver) || !E.buffers.includes(b)) return left(`${b.name} changed before ${prog} started`);
   const text = b.text;
   const out: string[] = [], err: string[] = [];
   const p = Ed.proc.spawn(launch.argv, { cwd: dir || undefined, env: launch.env, clearEnv: launch.clearEnv,
@@ -152,7 +156,6 @@ async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSave
   try { if (text) p.write(text); p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
   const x = await Ed.jobs.waitFor(p.exit, () => { p.kill('KILL'); });
   const result = out.join('');
-  const left = (msg: string): FormatResult => ({ changed: false, failed: true, msg });
   const failed = (msg: string) => { const line = keepError(err.join('')); return left(line ? `${msg}: ${line}` : msg); };
   if (x.error) return failed(`${prog} stopped: ${x.error}`);
   if (x.timedOut) return failed(`${prog} took longer than ${FORMAT_TIMEOUT / 1000} s`);
@@ -164,7 +167,7 @@ async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSave
   if (!E.buffers.includes(b)) return left(`${b.name} was killed while ${prog} ran`);
   if (b.file !== visited) return left(`${b.name} changed its visited file while ${prog} ran`);
   if (Ed.changedSince(b, ver)) return left(`${b.name} changed while ${prog} ran`);
-  if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
+  if (result === text) return { kind: 'unchanged', prog, why: '' };
   approved?.check();
   Ed.checkRO(b);
   // The save's undo snapshot starts after formatting, even in the current buffer.
@@ -176,76 +179,77 @@ async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSave
   if (applied.length) b.modified = true;
   if (before) Ed.recordUndo(b, before, false);
   approved?.changed();
-  return { changed: true, failed: false, msg: `Formatted ${b.name} with ${prog}` };
-}
-
-async function formatBuffer(b: EdBuffer): Promise<boolean> {
-  const r = await runFormatter(b);
-  Ed.message(r.failed ? `${r.msg}; the buffer is left as it was` : r.msg);
-  return r.changed;
+  return { kind: 'formatted', prog, why: '' };
 }
 
 /* ---------- format-on-save-mode: the formatter runs before a save the user typed ----------
-   Saving is synchronous (save-buffer, and the callers that save and go straight on: vc's offer to save,
-   C-x C-c's !), and a formatter is a child to wait for. So the formatting is done before a command
-   that saves runs, when the command loop calls it (Ed.callInteractively asks hooks.formatOnSave, below): the
-   current buffer for SPC f s, C-x C-s and M-x save-buffer, :w without a file name, :wq, :x and ZZ; every buffer
-   they save for :wa, :wqa and :xa. A save from code formats nothing. A buffer is formatted when
-   format-on-save-mode is on in it (per language: format-on-save-modes, scm/prog.scm), it is modified, writable
-   and visits a file on this machine, its mode has a formatter and processes can start here; else it is saved
-   as it is, with nothing said. A formatter that fails leaves the text as it was and the save goes on; once the
-   command is done the echo area says why. C-g while one runs quits the command, nothing saved.
-   The argv is still only define-formatter's, never the image's: turning the mode on starts no process, and
-   the formatter starts on the user's own save. */
-const MODE_VAR = 'format-on-save-enabled';
-Ed.defineMinorMode({ name: 'format-on-save-mode', pretty: 'Format on save', doc: "Toggle formatting this buffer with its mode's formatter (format-buffer) before a save typed by the user: SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa. format-on-save-modes turns it on per language. The state is format-on-save-enabled." });
-
-/* The buffers the command NAME, given ARGS, saves. */
-const noFile = (a: SchemeValue) => a === undefined || a === false || a === L.NIL;
-const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
-  'save-buffer': () => [E.current],
-  'evil-write': a => (noFile(a[0]) ? [E.current] : []),
-  'evil-save-and-quit': () => [E.current],
-  'evil-save-modified-and-close': () => (E.current.modified ? [E.current] : []),
-  'evil-write-all': () => E.buffers.slice(),
-  'evil-save-and-quit-all': () => E.buffers.slice(),
-};
-const formatsOnSave = (b: EdBuffer) => L.truthy(Ed.localValue(b, MODE_VAR)) && b.modified && !b.readOnly
-  && formatters.has(b.mode) && localFile(b) !== null && Ed.proc.available();
+   The mode, which commands format which buffers, and what is said are Scheme (scm/prog.scm). Saving is
+   synchronous, and a formatter is a child to wait for, so the formatting is done before a command that saves runs,
+   when the command loop calls this hook (Ed.callInteractively asks hooks.formatOnSave), and before a save from an
+   excerpt list asks its question (saveListSource). Scheme's format-on-save-commands names the commands and, given
+   their arguments, the buffers they save; format-on-save-buffer? says which of those are formatted. A formatter
+   that fails leaves the text as it was and the save goes on; once the command is done format-on-save-report says
+   why. C-g while one runs quits the command, nothing saved. The argv is still only define-formatter's. */
+const wants = (b: SchemeValue) => E.buffers.includes(b as EdBuffer) && L.truthy(L.call('format-on-save-buffer?', [b]));
 
 /* Formats each of BS in turn; what failed is said by the function it gives, called once the save is done. */
 async function beforeSave(bs: EdBuffer[], approved?: EdFormatSaveApproval): Promise<() => void> {
-  const why: string[] = [];
+  const why: SchemeValue[] = [];
   for (const b of bs) {
-    if (!E.buffers.includes(b) || !formatsOnSave(b)) continue;
+    if (!wants(b)) continue;
     try {
-      const r = await runFormatter(b, true, approved);
-      if (r.failed) why.push(`${r.msg}; ${b.name} is saved as it was`);
+      const r = await prepareFormat(b, true, approved)();
+      if (r.kind === 'failed') why.push(new L.S.Pair(b.name, r.why));
     } catch (e) {
       if (L.isQuit(e)) throw e;
-      why.push(`${Ed.errorText(e)}; ${b.name} is saved as it was`);
+      why.push(new L.S.Pair(b.name, Ed.errorText(e)));
     }
   }
-  return () => { if (why.length) Ed.message(why.join('; ')); };
+  return () => { if (why.length) L.call('format-on-save-report', [L.listOf(why)]); };
+}
+/* The procedure format-on-save-commands gives the command NAME, or null: a walk of a short alist. */
+function savesOf(name: string): SchemeValue | null {
+  for (let p = L.get('format-on-save-commands') as SchemeValue; p instanceof L.S.Pair; p = p.cdr) {
+    const e = p.car;
+    if (e instanceof L.S.Pair && e.car instanceof L.S.Sym && e.car.name === name) return e.cdr;
+  }
+  return null;
 }
 H.formatOnSave = (name, args, approved) => {
-  if (approved) return formatsOnSave(approved.source) ? beforeSave([approved.source], approved) : null;
+  if (approved) return wants(approved.source) ? beforeSave([approved.source], approved) : null;
   if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
-  const pick = SAVES[name];
+  const pick = savesOf(name);
   if (!pick) return null;
-  const bs = pick(args);
+  const bs = (L.arr(L.apply(pick, [L.listOf(args)])) as SchemeValue[])
+    .filter((b): b is EdBuffer => E.buffers.includes(b as EdBuffer));
   if (bs.length === 1 && bs[0].excerpt) {
     Ed.checkExcerptSave(bs[0]);
     if (!Ed.excerptBounds(bs[0])) return null;
     bs[0] = bs[0].excerpt.source!;
   }
-  const targets = bs.filter(formatsOnSave);
+  const targets = bs.filter(wants);
   return targets.length ? beforeSave(targets) : null;
 };
 
 D('%format-declare', 'MODES COMMAND', 'Declare COMMAND (an argv, or #f) the formatter of MODES (define-formatter, scm/prog.scm).',
   ([m, c]: SchemeValue[]) => declare(m, c));
+D('%format-ready?', 'BUFFER', "#t when BUFFER's major mode has a formatter, BUFFER visits a file on this machine and processes can start here. Starts nothing.",
+  ([b]: SchemeValue[]) => E.buffers.includes(b as EdBuffer) && formatters.has((b as EdBuffer).mode) && localFile(b as EdBuffer) !== null && Ed.proc.available());
 
-CMD('format-buffer', '', '', "Format the buffer with its major mode's formatter (define-formatter), run in the file's directory with the buffer's text on its standard input (SPC b f). Its output takes the buffer's place line by line, so point stays on an unchanged line (past 1000 changed lines, on its line number); nothing changes when it fails.",
-  async () => formatBuffer(E.current));
+/* format-buffer (scm/prog.scm) runs this: the current buffer's formatter, the one define-formatter declared for its
+   mode, on the current buffer. The refusals come before anything waits, so they reach any caller; the run needs a
+   caller that can wait. */
+const FORMAT_DOC = "Run the current buffer's formatter (define-formatter) on it and apply its output as a line diff: #(KIND PROGRAM WHY), KIND formatted, unchanged or failed (text left as it was), WHY what happened when it failed. Refuses, starting nothing, a buffer that is read-only, an excerpt or has no formatter, while the image replays or where processes cannot start. Needs a cooperative command.";
+const formatPrim = L.D<SchemeProcedure>('%format-buffer', '', FORMAT_DOC, (args: SchemeValue[]) => {
+  if (args.length) return signal('wrong-number-of-arguments', '%format-buffer', args.length);
+  prepareFormat(E.current);
+  return signal('cannot-block', '%format-buffer: this caller cannot wait; call format-buffer interactively');
+});
+formatPrim.gen = function* (args: SchemeValue[]) {
+  if (args.length) return signal('wrong-number-of-arguments', '%format-buffer', args.length);
+  const run = prepareFormat(E.current);
+  if (!L.S.canSuspendHere()) return signal('cannot-block', '%format-buffer: this caller cannot wait; call format-buffer interactively');
+  const r = (yield new L.S.Block(run(), '%format-buffer')) as FormatResult;
+  return [L.intern(r.kind), r.prog, r.why] as SchemeValue;
+};
 })();
