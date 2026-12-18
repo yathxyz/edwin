@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `edwin --web`: attached Edwin in your own browser, with no proxy. It starts your edwind (or uses the one
+  running) and serves edwin-web on loopback only, under a host name drawn at each start. It prints a link whose
+  one-time key is exchanged for an HttpOnly, SameSite=Strict session cookie. Every request and WebSocket upgrade
+  needs that cookie, the exact Host and, where the served mode requires one, the exact Origin. This is
+  `edwin-front --local`; it refuses a non-loopback address and any proxy setting. The served mode
+  (`services.edwind.front`) is unchanged. See `docs/standalone.md` and `docs/design/front-local.md`.
+
 ## 0.22.0
 
 - Scheme indentation for your own forms: `(put 'with-widget 'scheme-indent-function 1)` in your init indents

@@ -56,10 +56,11 @@ fn main() {
     gui::run_clipboard_helper();
 
     // `edwin --daemon` (in the background) and `edwin --fg-daemon` start the user's edwind, as Emacs's do: through
-    // edwin-daemon beside this program, which the package installs with edwind.
+    // edwin-daemon beside this program, which the package installs with edwind. `edwin --web` serves attached
+    // Edwin to this user's browser on loopback, through edwin-web-local beside it.
     if let Some(a) = std::env::args_os()
         .nth(1)
-        .filter(|a| !is_client() && (a == "--daemon" || a == "--fg-daemon"))
+        .filter(|a| !is_client() && (a == "--daemon" || a == "--fg-daemon" || a == "--web"))
     {
         eprintln!("edwin: {}", sys::run_daemon(a.to_str().unwrap()));
         std::process::exit(1);

@@ -11,12 +11,13 @@
       edwind = pkgs.callPackage ./nix/edwind.nix { };
       # The tree-sitter grammars and query files of the languages scm/prog.scm declares (nix/grammars.nix).
       edwin-grammars = pkgs.callPackage ./nix/grammars.nix { };
-      # Edwin on the desktop: edwin (terminal and window), edwin --daemon, edwinclient and edwind (nix/edwin.nix).
+      # Edwin on the desktop: edwin (terminal and window), edwin --daemon, edwinclient, edwin --web and edwind
+      # (nix/edwin.nix).
       edwin = pkgs.callPackage ./nix/edwin.nix {
-        inherit edwind;
+        inherit edwind edwin-web;
         grammars = edwin-grammars;
       };
-      # The frame runtime a web page serves (nix/web.nix): Workbench serves it at /edwin/.
+      # The frame runtime a web page serves (nix/web.nix): Workbench serves it at /edwin/, edwin --web at /.
       edwin-web = pkgs.callPackage ./nix/web.nix { };
       edwin-embed = pkgs.callPackage ./nix/embed.nix { };
     in

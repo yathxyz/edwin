@@ -19,6 +19,31 @@ An attached frame defaults to **Server** files. An existing **Browser files** or
 
 The `edwin-browser-files` Nix check serves the static package to headless Chromium and tests both storage backends, write refusal, recovery, touch actions and routing with a real attached frame.
 
+## Attached Edwin in your browser
+
+`edwin --web` opens attached Edwin in a browser on your own machine. It needs no server or proxy:
+
+```
+$ edwin --web
+Open Edwin with this link (it works once):
+http://edwin-3f9c….localhost:43261/.edwin/login?key=…
+```
+
+It starts your own edwind as `edwin --daemon` does, unless one already answers on
+`$XDG_RUNTIME_DIR/edwin/edit.sock`. It then serves Edwin on loopback only (127.0.0.1 and ::1, on a free port)
+until you press Ctrl-C; edwind keeps running. Open the link in your browser. The first visit exchanges the link's
+key for a session cookie and loads the editor. The link does not work a second time, so for another browser, or
+after closing this one, stop it and run `edwin --web` again. `--listen 127.0.0.1:PORT` (or `[::1]:PORT`) picks
+the port; any other address is refused.
+
+The link is printed to this terminal only. Anyone who has it before you use it can open your editor as you, and
+that includes running programs as your user. Do not paste it elsewhere. Other users on the machine cannot use the
+session. Programs running as you can, as they can use your files anyway. The browser must resolve `*.localhost`
+to loopback, as current Chromium and Firefox do. [The design note](design/front-local.md) lists what is checked
+and why.
+
+To serve Edwin to other machines, use `services.edwind.front` behind an authenticating proxy instead.
+
 ## Native coverage
 
 Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.

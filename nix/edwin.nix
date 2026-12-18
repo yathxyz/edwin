@@ -1,7 +1,8 @@
 # edwin, Edwin on the desktop (native/, DT1 and DT2): the terminal program (`edwin`, `edwin -nw`), the
 # window (`edwin -g`), the user's own daemon (`edwin --daemon`, which runs edwind through edwin-daemon), and its
 # client (`edwinclient`, a link to edwin, which is the client by that name), as Emacs ships emacs,
-# emacs --daemon and emacsclient. edwin never attaches to an edwind; edwinclient always does.
+# emacs --daemon and emacsclient. edwin never attaches to an edwind; edwinclient always does, and so does
+# `edwin --web` (edwin-web-local), attached Edwin in this user's browser on loopback.
 {
   lib,
   bash,
@@ -19,6 +20,8 @@
   makeFontsConf,
   dejavu_fonts,
   edwind,
+  # The frame runtime (nix/web.nix) that edwin --web serves.
+  edwin-web,
   # The tree-sitter grammars and query files (nix/grammars.nix), linked as share/edwin/grammars.
   grammars,
   coreutils,
@@ -199,6 +202,34 @@ let
     fi
     echo "edwin: edwind started (log: $log)" >&2
   '';
+  # edwin --web: attached Edwin in this user's browser. The user's edwind (started as edwin --daemon starts it,
+  # unless one answers), and edwin-front's local mode (server/front.mts, docs/design/front-local.md) in the
+  # foreground, which listens on loopback only and prints a link that works once. Ctrl-C stops the front; the
+  # edwind stays, as edwin --daemon's does.
+  webLocal = writeShellScript "edwin-web-local" ''
+    set -eu
+    usage() {
+      cat <<'EOF'
+    Usage: edwin --web [--listen 127.0.0.1:PORT | --listen [::1]:PORT]      (edwin-web-local)
+    Open attached Edwin in your browser: start your own edwind unless one answers on
+    $XDG_RUNTIME_DIR/edwin/edit.sock, serve Edwin on this machine's loopback only, and print a link that signs this
+    browser in once. Ctrl-C stops serving; edwind keeps running.
+
+      --listen ADDRESS:PORT  127.0.0.1 or [::1], and a port (default 127.0.0.1 and a free port)
+      -h, --help             show this text
+    EOF
+    }
+    for a in "$@"; do
+      case $a in -h | --help) usage; exit 0 ;; esac
+    done
+    sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR for edwind's socket}/edwin/edit.sock
+    answers() {
+      ${nodejs}/bin/node -e 'require("net").connect(process.argv[1]).on("connect", () => process.exit(0)).on("error", () => process.exit(1))' "$sock"
+    }
+    # Of two starts, the second exits 1 or 3 and --wait sees the first's edwind answer.
+    answers || ${daemon} || ${daemon} --wait
+    exec ${edwind}/bin/edwin-front --local --web-root ${edwin-web} --edit-socket "$sock" "$@"
+  '';
 in
 rustPlatform.buildRustPackage {
   pname = "edwin";
@@ -297,6 +328,7 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     ln -s edwin $out/bin/edwinclient
     ln -s ${daemon} $out/bin/edwin-daemon
+    ln -s ${webLocal} $out/bin/edwin-web-local
     ln -s ${edwind}/bin/edwind $out/bin/edwind
     mkdir -p $out/share/edwin
     ln -s ${grammars} $out/share/edwin/grammars
@@ -313,6 +345,7 @@ rustPlatform.buildRustPackage {
     runHook preInstallCheck
     $out/bin/edwin --version | grep -q '^edwin '
     $out/bin/edwinclient --version | grep -q '^edwinclient '
+    $out/bin/edwin-web-local --help | grep -q '^Usage: edwin --web'
     status=0
     env -u EDWIN_SOCKET -u XDG_RUNTIME_DIR $out/bin/edwinclient a.txt 2>"$TMPDIR/err" || status=$?
     test "$status" = 1

@@ -102,31 +102,33 @@ pub(crate) fn configure_child_session(command: &mut std::process::Command) -> st
     Ok(())
 }
 
+/// `--daemon` and `--fg-daemon` run edwin-daemon, `--web` edwin-web-local, in place of this program.
 pub fn run_daemon(flag: &str) -> String {
     use std::os::unix::process::CommandExt;
 
-    match daemon_program() {
+    let name = if flag == "--web" { "edwin-web-local" } else { "edwin-daemon" };
+    match beside(name) {
         Some(d) => {
             let mut cmd = std::process::Command::new(d);
             if flag == "--fg-daemon" {
                 cmd.arg("--fg");
             }
-            // The rest of the line, checked by edwin-daemon before it starts anything.
+            // The rest of the line, checked by the program before it starts anything.
             cmd.args(std::env::args_os().skip(2));
             let err = cmd.exec();
-            format!("cannot start edwin-daemon: {err}")
+            format!("cannot start {name}: {err}")
         }
-        None => format!(
-            "{flag} needs edwin-daemon beside edwin (the Nix package installs it with edwind)"
-        ),
+        None => {
+            format!("{flag} needs {name} beside edwin (the Nix package installs it with edwind)")
+        }
     }
 }
 
-/// edwin-daemon beside this program (the real file: a link named edwinclient leads here too).
-fn daemon_program() -> Option<PathBuf> {
+/// NAME beside this program (the real file: a link named edwinclient leads here too).
+fn beside(name: &str) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .and_then(|e| Some(e.parent()?.join("edwin-daemon")))
+        .and_then(|e| Some(e.parent()?.join(name)))
         .filter(|d| d.exists())
 }
 
@@ -153,7 +155,7 @@ pub fn start_daemon(
 ) -> Result<(OsString, u32), String> {
     // -a: the user's own edwind, started as `edwin --daemon` starts it (it outlives the frame).
     let sock = user_socket().ok_or("-a needs XDG_RUNTIME_DIR for the daemon's socket")?;
-    let daemon = daemon_program()
+    let daemon = beside("edwin-daemon")
         .ok_or("-a needs edwin-daemon beside the edwin program (the Nix package installs it)")?;
     match std::process::Command::new(daemon)
         .stdin(std::process::Stdio::null())

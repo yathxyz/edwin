@@ -881,8 +881,9 @@ in
 
   # Processes through the hub (R4.43-R4.45), against the fake hub.
   edit-process = suite "process" [ "process.test.mts" ];
-  # edwin-front (server/front.mts): the floor, edwin-web from memory, and /edit's line relay and close codes.
-  edit-front = suite "front" [ "front.test.mts" ];
+  # edwin-front (server/front.mts): the floor, edwin-web from memory, and /edit's line relay and close codes; and
+  # local mode, its one-time key, session cookie and Host and Origin checks.
+  edit-front = suite "front" [ "front.test.mts" "front-local.test.mts" ];
 
   # Source blocks in notes (hypernotes H1: scm/babel.scm, server/babel.mts): the reader and writer, then the
   # engine against a real edwind and the fake hub, for Markdown.
