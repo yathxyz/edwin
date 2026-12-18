@@ -223,7 +223,8 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   '(evil-delete evil-change evil-upcase evil-downcase evil-invert-case evil-rot13
                 evil-replace-region evil-visual-paste))
 
-;;;; Formatters: format-buffer (SPC b f, src/format.ts) runs the buffer's mode's formatter
+;;;; Formatters: format-buffer (SPC b f) runs the buffer's mode's formatter. The host (src/format.ts) keeps
+;;;; the argv, the launch and the line diff; the commands, format-on-save-mode and what is said are here.
 
 (define (define-formatter modes command)
   "(define-formatter MODES COMMAND) makes COMMAND the formatter format-buffer runs in buffers of MODES (a mode, or
@@ -246,18 +247,53 @@ its formatter. Skipped, with a message, while the image replays."
 (define-formatter '(c-mode c++-mode) '("clang-format" "--assume-filename" file))
 (define-formatter 'sh-mode '("shfmt" "--filename" file))
 
-;; Format on save (format-on-save-mode, src/format.ts): off in every language unless its mode is listed here.
+(define-command (format-buffer)
+  "Format the buffer with its major mode's formatter (define-formatter), run in the file's directory with the buffer's text on its standard input (SPC b f). Its output takes the buffer's place line by line, so point stays on an unchanged line (past 1000 changed lines, on its line number); nothing changes when it fails."
+  (let* ((buffer (current-buffer))
+         (r (%format-buffer))
+         (kind (vector-ref r 0)) (prog (vector-ref r 1)))
+    (message "~a" (case kind
+                    ((formatted) (string-append "Formatted " (buffer-name buffer) " with " prog))
+                    ((unchanged) (string-append (buffer-name buffer) " is formatted already (" prog ")"))
+                    (else (string-append (vector-ref r 2) "; the buffer is left as it was"))))
+    (eq? kind 'formatted)))
+(set-command-cooperative! 'format-buffer)
+
+;; Format on save: off in every language unless its mode is listed here.
 (define format-on-save-modes '()
   "The major modes whose buffers turn format-on-save-mode on as the mode starts, so that a save typed by the user
 (SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa) runs format-buffer first in a trusted project.
 Empty: no language formats on save unless listed, as in (set! format-on-save-modes '(nix-mode rust-mode))
 in init.scm. Buffers already open keep their state; M-x format-on-save-mode turns it on or off in one buffer.")
 
+(define-minor-mode format-on-save-mode
+  "Toggle formatting this buffer with its mode's formatter (format-buffer) before a save typed by the user: SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa. format-on-save-modes turns it on per language. The state is format-on-save-enabled."
+  :pretty "Format on save")
+
 (define (format-on-save--turn-on)
   "On prog-mode-hook: turn format-on-save-mode on when the buffer's major mode is in format-on-save-modes."
   (when (memq (major-mode) format-on-save-modes) (format-on-save-mode 1)))
 
 (add-hook! 'prog-mode-hook format-on-save--turn-on)
+
+;; The host knows which buffers each save writes, and formats only those that are in format-on-save-mode,
+;; modified, writable, visiting a file on this machine with a formatter; these can only narrow that.
+(define format-on-save-commands
+  '(save-buffer evil-write evil-save-and-quit evil-save-modified-and-close evil-write-all evil-save-and-quit-all)
+  "The commands whose saves format first: SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa and the like. Take one out to save
+without formatting; a command the host does not know as a save formats nothing, listed or not. :w FILE writes a
+copy and formats nothing.")
+
+(define (format-on-save-buffer? buffer)
+  "Whether a save may format BUFFER, which the save writes and which is otherwise eligible. Redefine it to keep
+formatting from some buffers; it can only say no."
+  (and (minor-mode-active-p 'format-on-save-mode buffer)
+       (%format-ready? buffer)))
+
+(define (format-on-save-report failures)
+  "Say, once the save is done, why each of FAILURES, pairs of a buffer's name and what went wrong, was saved unformatted."
+  (message "~a" (string-join (map (lambda (f) (string-append (cdr f) "; " (car f) " is saved as it was")) failures)
+                             "; ")))
 
 ;;;; ws-butler: trailing blanks removed on save from the lines that changed, and from no others
 

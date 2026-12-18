@@ -526,3 +526,228 @@ test('incomplete formatter output cannot change text or overwrite an unrelated e
     assert.ok(E.buffers.some((o: Edwin) => o !== unrelated && o.name.startsWith('*Format Output*') && o.text === 'worker still active\n'));
   } finally { proc.spawn = spawn; Ed.closeServerBuffer(unrelated); }
 });
+
+/* ---------- the save-time order, and hostile callers of format-buffer ---------- */
+
+test('on save the formatter runs first: before-save-hook sees its text, after-save-hook runs next, and a failure is said last', async () => {
+  L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  L.evalText(`(begin (define fmt-order '())
+    (define (fmt-before) (set! fmt-order (cons (list 'before (buffer-string)) fmt-order)))
+    (define (fmt-after) (set! fmt-order (cons (list 'after (buffer-string)) fmt-order)) (message "after-save ran"))
+    (add-hook! 'before-save-hook fmt-before) (add-hook! 'after-save-hook fmt-after))`);
+  const order = () => L.evalText('(reverse fmt-order)');
+  try {
+    const b = typed('order/a.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(b), 'ABC\n');
+    assert.equal(L.evalText(`(equal? (reverse fmt-order) '((before "ABC\n") (after "ABC\n")))`), true, L.S.toString?.(order()) ?? 'order');
+    assert.equal(E.echo, 'after-save ran', 'nothing said after a save that formatted');
+    L.evalText(`(set! fmt-order '())`);
+    L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "echo nope >&2; exit 3"))`);
+    const c = typed('order/b.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(c), 'abc\n');
+    assert.equal(L.evalText(`(equal? (reverse fmt-order) '((before "abc\n") (after "abc\n")))`), true);
+    assert.match(E.echo, /^sh exited with code 3: nope; \*format-\d+\* is saved as it was$/, 'the failure is said after after-save-hook');
+  } finally {
+    L.evalText(`(begin (remove-hook! 'before-save-hook fmt-before) (remove-hook! 'after-save-hook fmt-after))`);
+  }
+});
+
+test('two format-buffer runs at once on one buffer: both start, the first applies, the second leaves the text', async t => {
+  const gate = path.join(root, 'twice-gate');
+  execFileSync('mkfifo', [gate]);
+  const writer = fs.openSync(gate, 'r+');
+  t.after(() => fs.closeSync(writer));
+  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "read -r gate < \\"$1\\"; tr a-z A-Z" "sh" ${JSON.stringify(gate)}))`);
+  const b = visit('t/twice.txt', 'fmt-test-mode', 'abc\n');
+  const calls = proc.calls.length;
+  const first = Ed.callInteractively(L.S.intern('format-buffer'));
+  await until(() => proc.running().length === 1, 'the first formatter');
+  const second = Ed.callInteractively(L.S.intern('format-buffer'));
+  await until(() => proc.running().length === 2, 'the second formatter');
+  assert.equal(proc.calls.length, calls + 2, 'no refusal while one runs');
+  fs.writeSync(writer, '\n');
+  await until(() => b.text === 'ABC\n', 'the first output applied');
+  assert.match(E.echo, /^Formatted \*format-\d+\* with sh$/);
+  fs.writeSync(writer, '\n');
+  await first; await second; await settled();
+  assert.equal(b.text, 'ABC\n');
+  assert.match(E.echo, /^\*format-\d+\* changed while sh ran; the buffer is left as it was$/);
+});
+
+test('format-buffer in a buffer of another kind: a special buffer, one with no formatter, a read-only one', async () => {
+  const calls = proc.calls.length;
+  const s = visit(null, 'special-mode', 'x\n');
+  await format();
+  assert.match(E.echo, /No formatter for special-mode/);
+  assert.equal(s.text, 'x\n');
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const r = visit('t/ro.txt', 'fmt-test-mode', 'abc\n');
+  r.readOnly = true;
+  await format();
+  assert.match(E.echo, /read-only/i);
+  assert.equal(r.text, 'abc\n');
+  assert.equal(proc.calls.length, calls, 'nothing spawned');
+});
+
+test('%format-buffer: only the current buffer, only from a caller that can wait, refusing as format-buffer refuses', async t => {
+  L.evalText(`(begin (define fmt-probe-result #f)
+    (define-command (fmt-probe) (set! fmt-probe-result #f) (set! fmt-probe-result (%format-buffer)))
+    (set-command-cooperative! 'fmt-probe))`);
+  const probe = () => Ed.callInteractively(L.S.intern('fmt-probe'));
+  const result = () => { const r = L.evalText('fmt-probe-result'); return r === false ? r : [(r[0] as { name: string }).name, r[1], r[2]]; };
+  const calls = proc.calls.length;
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = visit('prim/a.txt', 'fmt-test-mode', 'abc\n');
+  /* Arguments are refused: no buffer, program, argument or on-save flag can be passed. */
+  assert.throws(() => L.evalText('(%format-buffer (current-buffer))'), (e: unknown) => L.S.conditionIs(e, 'wrong-number-of-arguments'));
+  /* A caller that cannot wait is refused before anything starts. */
+  assert.throws(() => L.evalText('(%format-buffer)'), (e: unknown) => L.S.conditionIs(e, 'cannot-block'));
+  assert.equal(proc.calls.length, calls, 'nothing spawned');
+  await probe(); await settled();
+  assert.deepEqual(result(), ['formatted', 'tr', '']);
+  assert.equal(b.text, 'ABC\n');
+  await probe(); await settled();
+  assert.deepEqual(result(), ['unchanged', 'tr', '']);
+  /* Another kind of buffer, and a read-only one: refused by a signal, nothing spawned. */
+  const before = proc.calls.length;
+  visit(null, 'special-mode', 'x\n');
+  await assert.rejects(probe(), /No formatter for special-mode/);
+  const r = visit('prim/ro.txt', 'fmt-test-mode', 'abc\n');
+  r.readOnly = true;
+  await assert.rejects(probe(), (e: unknown) => /read-only/i.test(Ed.errorText(e)));
+  assert.equal(r.text, 'abc\n');
+  assert.equal(proc.calls.length, before, 'nothing spawned');
+  /* %format-ready? answers only for a live buffer. */
+  assert.equal(L.evalText('(%format-ready? "prim/a.txt")'), false);
+  assert.equal(L.evalText('(%format-ready? 42)'), false);
+  /* While it runs: two at once, a switch of buffers, an edit, a kill. */
+  const gate = path.join(root, 'prim-gate');
+  execFileSync('mkfifo', [gate]);
+  const writer = fs.openSync(gate, 'r+');
+  t.after(() => fs.closeSync(writer));
+  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "read -r gate < \\"$1\\"; tr a-z A-Z" "sh" ${JSON.stringify(gate)}))`);
+  const release = async (n: number) => { fs.writeSync(writer, '\n'); await until(() => proc.running().length === n, 'a formatter to end'); await settled(); };
+  const c = visit('prim/c.txt', 'fmt-test-mode', 'abc\n');
+  const first = probe();
+  await until(() => proc.running().length === 1, 'the formatter');
+  const second = probe();
+  await until(() => proc.running().length === 2, 'the second formatter');
+  /* The window shows another buffer meanwhile: the run still acts on the buffer it started in. */
+  const other = visit('prim/other.txt', 'fmt-test-mode', 'xyz\n');
+  fs.writeSync(writer, '\n');
+  await until(() => c.text === 'ABC\n', 'the first output applied');
+  fs.writeSync(writer, '\n');
+  await first; await second; await settled();
+  assert.deepEqual(result(), ['failed', 'sh', `${c.name} changed while sh ran`]);
+  assert.equal(c.text, 'ABC\n'); assert.equal(other.text, 'xyz\n');
+  const d = visit('prim/d.txt', 'fmt-test-mode', 'abc\n');
+  const edited = probe();
+  await until(() => proc.running().length === 1, 'the formatter');
+  Ed.replaceText(d, 0, 0, 'z');
+  await release(0); await edited;
+  assert.deepEqual(result(), ['failed', 'sh', `${d.name} changed while sh ran`]);
+  assert.equal(d.text, 'zabc\n');
+  const k = visit('prim/k.txt', 'fmt-test-mode', 'abc\n');
+  const killed = probe();
+  await until(() => proc.running().length === 1, 'the formatter');
+  const name = k.name;
+  await keys('<cmd:kill-current-buffer>');
+  assert.equal(Ed.bufferLive(k), false);
+  await release(0); await killed;
+  assert.deepEqual(result(), ['failed', 'sh', `${name} was killed while sh ran`]);
+  assert.equal(proc.calls.length, before + 4);
+});
+
+test('format-on-save policy only narrows: an unlisted command formats nothing; a listed non-save, :w FILE, another buffer and an ineligible one are never formatted', async () => {
+  L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  L.evalText('(begin (define fmt-saved-commands format-on-save-commands) (define fmt-saved-pred format-on-save-buffer?))');
+  try {
+    L.evalText(`(set! format-on-save-commands '())`);
+    const a = typed('policy/a.txt', 'fmt-test-mode', 'abc\n');
+    const calls = proc.calls.length;
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(a), 'abc\n', 'save-buffer taken out: saved as typed');
+    assert.equal(proc.calls.length, calls, 'nothing spawned');
+    /* A predicate that says yes to everything, and a command that does not save listed. */
+    L.evalText(`(begin (set! format-on-save-commands (cons 'find-file fmt-saved-commands))
+                       (set! format-on-save-buffer? (lambda (b) #t)))`);
+    assert.equal(Ed.hooks.formatOnSave('find-file', []), null, 'a listed command that does not save');
+    const other = typed('policy/other.txt', 'fmt-test-mode', 'other\n');
+    const off = typed('policy/off.txt', 'fmt-test-mode', 'off\n');
+    L.call('format-on-save-mode', [0]);
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'mode off: not eligible, whatever Scheme says');
+    const clean = typed('policy/clean.txt', 'fmt-test-mode', 'clean\n'); Ed.markSaved(clean);
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'unmodified');
+    const nofile = typed(null, 'fmt-test-mode', 'nofile\n');
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'no file');
+    const b = typed('policy/b.txt', 'fmt-test-mode', 'abc\n');
+    await keys(`: w SPC ${path.join(root, 'policy/copy.txt').split('').join(' ')} RET`); await settled();
+    assert.equal(b.text, 'abc\n', ':w FILE formats nothing');
+    await keys(': w RET'); await settled();
+    assert.equal(saved(b), 'ABC\n', ':w formats the current buffer');
+    assert.equal(other.text, 'other\n', 'and no other');
+    assert.equal(off.text, 'off\n'); assert.equal(nofile.text, 'nofile\n');
+    assert.equal(proc.calls.length, calls + 1);
+  } finally { L.evalText('(begin (set! format-on-save-commands fmt-saved-commands) (set! format-on-save-buffer? fmt-saved-pred))'); }
+});
+
+test('an error in the format-on-save policy saves unformatted and is reported; one in the report does not undo the save', async () => {
+  L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
+  L.evalText('(begin (define fmt-saved-pred format-on-save-buffer?) (define fmt-saved-report format-on-save-report) (define fmt-saved-commands format-on-save-commands))');
+  try {
+    L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+    L.evalText(`(set! format-on-save-buffer? (lambda (b) (error "policy broke")))`);
+    const a = typed('policy-err/a.txt', 'fmt-test-mode', 'abc\n'), calls = proc.calls.length;
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(a), 'abc\n'); assert.equal(a.modified, false);
+    assert.match(E.echo, /policy broke/);
+    assert.equal(proc.calls.length, calls);
+    L.evalText(`(set! format-on-save-buffer? fmt-saved-pred)`);
+    L.evalText(`(set! format-on-save-commands 42)`);
+    const c = typed('policy-err/c.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(c), 'abc\n', 'a malformed list formats nothing and saves');
+    L.evalText(`(set! format-on-save-commands fmt-saved-commands)`);
+    L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "exit 4"))`);
+    L.evalText(`(set! format-on-save-report (lambda (f) (error "report broke")))`);
+    const b = typed('policy-err/b.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(b), 'abc\n'); assert.equal(b.modified, false);
+    assert.match(E.echo, /report broke/);
+  } finally {
+    L.evalText('(begin (set! format-on-save-buffer? fmt-saved-pred) (set! format-on-save-report fmt-saved-report) (set! format-on-save-commands fmt-saved-commands))');
+  }
+});
+
+test('format-buffer names the buffer as it is when the formatter ends', async t => {
+  const gate = path.join(root, 'rename-gate');
+  execFileSync('mkfifo', [gate]);
+  const writer = fs.openSync(gate, 'r+');
+  t.after(() => fs.closeSync(writer));
+  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "read -r gate < \\"$1\\"; tr a-z A-Z" "sh" ${JSON.stringify(gate)}))`);
+  const b = visit('t/rename.txt', 'fmt-test-mode', 'abc\n');
+  const run = Ed.callInteractively(L.S.intern('format-buffer'));
+  await until(() => proc.running().length === 1, 'the formatter');
+  L.call('rename-buffer', ['*renamed-while-formatting*']);
+  fs.writeSync(writer, '\n');
+  await run; await settled();
+  assert.equal(b.text, 'ABC\n');
+  assert.equal(E.echo, 'Formatted *renamed-while-formatting* with sh');
+});
+
+test('SPC b f in an untrusted project asks, and on n starts nothing and leaves the buffer', async () => {
+  const project = path.join(root, 'untrusted-explicit');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true });
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = visit('untrusted-explicit/a.txt', 'fmt-test-mode', 'abc\n'), calls = proc.calls.length;
+  const run = keys('SPC b f');
+  await until(() => /Trust this project to run its own tools/.test(E.prompt || ''), 'the trust prompt');
+  Ed.feedKey('n', true, undefined, true); await run; await settled();
+  assert.equal(b.text, 'abc\n'); assert.equal(b.modified, false);
+  assert.equal(E.echo, 'Formatting skipped: the project is untrusted; the buffer is left as it was');
+  assert.equal(proc.calls.length, calls, 'nothing spawned');
+});
