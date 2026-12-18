@@ -474,3 +474,75 @@ test('a task text, a note draft and the task draft can each be left, also after 
       if (Ed.bufferLive(b)) { await keys('a'); assert.equal(E.current, b, `${what}: a takes it up again`); await physical('C-c C-k'); await physical('y'); }
     }
 });
+
+test('o lists a task\'s outgoing links; RET in the list follows the link on its line, refuses a line with none, and q leaves', async () => {
+  reset();
+  Object.assign(T(2), { links: [
+    { rel: 'links_to', id: T(3).id, kind: 'task', title: 'Gamma waiting task' },
+    { rel: 'links_to', id: id(90), kind: 'note', title: 'Recent note' },
+  ] });
+  await open(); Ed.deleteOtherWindows(); Ed.setWindowBuffer(dash());
+  on('Beta next task', 'Next tasks');
+  await keys('o');
+  await until(() => E.current.name === '*Brain follow*', 'the link list');
+  const list = E.current, dashWindow = Ed.windowFor(dash());
+  assert.equal(list.text, '# Follow outgoing link: Beta next task\n\n## links to (2)\n' +
+    `- [Gamma waiting task](brain:${T(3).id}) · task\n- [Recent note](brain:${id(90)}) · note\n`);
+  assert.equal(list.mode, 'brain-mode');
+  list.pt = 0;
+  await saying(/No Brain link on this line/, () => keys('RET'));
+  assert.equal(E.current, list);
+  list.pt = list.text.indexOf('- [Gamma');
+  await keys('RET');
+  await until(() => E.current !== list, 'the link to open');
+  assert.match(E.current.name, /Gamma waiting task/);
+  assert.ok(Ed.windowFor(dash()) === dashWindow, 'the dashboard stays in its window');
+  Ed.setWindowBuffer(list); E.current = list;
+  const missing = Ed.getBufferCreate('missing-target');
+  list.readOnly = false; list.text += `- [Gone](brain:${id(99)}) · note\n`; list.readOnly = true;
+  list.pt = list.text.indexOf('- [Gone');
+  await saying(/Brain link: /, () => keys('RET'));
+  assert.equal(E.current, list, 'a link that cannot be opened leaves the list selected');
+  void missing;
+  await keys('q');
+  assert.ok(!Ed.windowFor(list), 'q leaves the list');
+  delete (T(2) as Partial<Task> & { links?: unknown }).links;
+});
+
+test('o on a task with one link opens it, and following a link outside a dashboard link list is refused', async () => {
+  reset();
+  Object.assign(T(2), { links: [{ rel: 'links_to', id: T(3).id, kind: 'task', title: 'Gamma waiting task' }] });
+  await open(); Ed.deleteOtherWindows(); Ed.setWindowBuffer(dash());
+  on('Beta next task', 'Next tasks');
+  await keys('o');
+  await until(() => /Gamma waiting task/.test(E.current.name), 'the one link');
+  const other = Ed.getBufferCreate('not-a-link-list');
+  other.text = `- [Gamma waiting task](brain:${T(3).id})\n`; other.pt = 3;
+  Ed.setWindowBuffer(other); E.current = other;
+  await assert.rejects(async () => L.call('brain-status-follow-link', []), /Not in a Brain status link list/);
+  delete (T(2) as Partial<Task> & { links?: unknown }).links;
+});
+
+test('a link whose Brain answer arrives after a minibuffer opened is not opened', async t => {
+  reset();
+  Object.assign(T(2), { links: [
+    { rel: 'links_to', id: T(3).id, kind: 'task', title: 'Gamma waiting task' },
+    { rel: 'links_to', id: id(90), kind: 'note', title: 'Recent note' },
+  ] });
+  await open(); Ed.deleteOtherWindows(); Ed.setWindowBuffer(dash());
+  on('Beta next task', 'Next tasks');
+  await keys('o');
+  await until(() => E.current.name === '*Brain follow*', 'the link list');
+  const list = E.current;
+  list.pt = list.text.indexOf('- [Gamma');
+  const h = hold(t, 'show');
+  Ed.feedKey('RET');
+  await h.arrived.promise;
+  void Ed.callInteractively(L.intern('execute-extended-command')).catch(() => {});
+  await until(() => E.mini, 'the minibuffer');
+  h.release.resolve();
+  await sleep(50); await Ed.whenIdle();
+  assert.ok(!E.buffers.some((b: { name: string }) => /Gamma waiting task/.test(b.name) && Ed.windowFor(b)), 'the link is not shown');
+  await keys('C-g');
+  delete (T(2) as Partial<Task> & { links?: unknown }).links;
+});

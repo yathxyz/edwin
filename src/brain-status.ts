@@ -581,21 +581,25 @@ prim('%brain-status-links', 'BACK', 'Follow the link of the item at point, or li
   });
 });
 CMD('%brain-status-exit-visual', '', '', 'Return from a Brain status region to Motion state.', () => { Evil.setState(E.current, 'motion'); return false; });
-const linksMap = new Ed.Keymap('brain-status-links'), previousMaps = H.stateMaps;
+/* A link list the dashboard showed takes brain-status-links-map's keys (brain-agenda.scm) outside Normal state. */
+const previousMaps = H.stateMaps;
 H.stateMaps = b => {
-  const maps = previousMaps?.(b) || [];
-  return linkBuffers.has(b) && b.mode === 'brain-mode' && Evil.stateOf(b) !== 'normal' ? [linksMap, ...maps] : maps;
+  const maps = previousMaps?.(b) || [], links = L.get('brain-status-links-map');
+  return linkBuffers.has(b) && b.mode === 'brain-mode' && Evil.stateOf(b) !== 'normal' && links instanceof Ed.Keymap ? [links, ...maps] : maps;
 };
-Ed.defineKey(linksMap, 'RET', intern('brain-status-follow-link'));
-Ed.defineKey(linksMap, 'q', intern('quit-window'));
-CMD('brain-status-follow-link', '', '', 'Follow the link on this row of a Brain status link list.', () => {
+/* Open REF from a link list, dropped when its window is left, its buffer changed or a minibuffer opened meanwhile. */
+const openLink = async ([ref]: SchemeValue[]): Promise<SchemeValue> => {
+  if (typeof ref !== 'string' || !ref) return signal('wrong-type-argument', 'Expected a Brain reference', ref);
   const b = E.current, w = E.sel;
   if (!linkBuffers.has(b)) return signal('user-error', 'Not in a Brain status link list');
-  const link = cli.linkOnLine(b);
-  if (!link?.target.startsWith('brain:')) return signal('user-error', 'No Brain link on this line');
-  return start('Brain link', async () => {
-    await open(link.target.slice(6), () => E.sel === w && w?.buffer === b && !E.mini);
-    Ed.scheduleRender();
-  });
-});
+  await open(ref, () => E.sel === w && w?.buffer === b && !E.mini);
+  Ed.scheduleRender();
+  return false;
+};
+const openLinkProc = L.D<SchemeProcedure>('%brain-status-open-link', 'REF', 'Open REF from this dashboard link list, unless its window was left meanwhile (internal).', openLink);
+openLinkProc.gen = function* (args: SchemeValue[]): SchemeGen {
+  if (!L.S.canSuspendHere()) return openLink(args) as unknown as SchemeValue; // tail result awaited by the command loop
+  return (yield new L.S.Block(openLink(args), 'the Brain link')) as SchemeValue;
+};
+prim('%brain-status-link-list?', '', 'Whether the current buffer is a link list the dashboard showed', () => linkBuffers.has(E.current));
 })();
