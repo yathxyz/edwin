@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- save-place and recentf are Scheme (`scm/save-place.scm`), with the same variables and `recentf-cleanup`. New
+  hooks: `find-file-functions`, called with the buffer, whether the visit read the file afresh and the file, before
+  `find-file-hook`; `after-write-functions`, called with a buffer and its file after it is written. An error
+  in either is reported and the visit or save goes on. The stores keep at most 5000 files whatever
+  `save-place-limit` or `recentf-max-saved-items` say; a store over 4 MiB, or one that is not sound, is not read
+  and the next write replaces it.
 - `format-buffer` and `format-on-save-mode` are now Scheme in `scm/prog.scm`, with the same keys and messages; the
   formatter's launch and the line diff stay in the host. `format-on-save-commands` lists the commands whose saves
   format; take one out to save it unformatted. `(format-buffer)` from code that cannot wait (not a command marked
