@@ -466,6 +466,87 @@ test('fs-project-files falls back to the daemon workspace, never to the notes ho
   assert.deepEqual((await project({ dir: path.parse(local.root).root }, client)).names, []);
 });
 
+test('fs-project-files keeps at most three inventory threads alive; a waiting inventory frees its place when cancelled or its client goes', async t => {
+  const local = makeDir();
+  let server: EdwindChild | undefined, client: EditClient | undefined, other: EditClient | undefined;
+  t.after(async () => { other?.close(); client?.close(); if (server) await stopEdwind(server); fs.rmSync(local.root, { recursive: true, force: true }); });
+  const linger = path.join(local.root, 'linger'), hold = path.join(local.root, 'hold'), stats = path.join(local.root, 'threads');
+  fs.mkdirSync(linger); fs.writeFileSync(path.join(linger, 'a.txt'), ''); fs.writeFileSync(hold, '');
+  // Inventory threads stay alive after their last reply while HOLD exists, as slow thread teardown does on a
+  // loaded machine. The daemon's own thread (itself a worker) counts the inventory threads alive.
+  server = await startEdwind(local, { nodeArgs: preload(`
+    import fs from 'node:fs';
+    import wt from 'node:worker_threads';
+    import { syncBuiltinESMExports } from 'node:module';
+    if (wt.workerData?.mode === 'run') {
+      const Base = wt.Worker;
+      let live = 0, max = 0, made = 0;
+      // Replaced whole, so that the test never reads a half-written file.
+      const note = () => { fs.writeFileSync(${JSON.stringify(stats + '.new')}, JSON.stringify({ live, max, made })); fs.renameSync(${JSON.stringify(stats + '.new')}, ${JSON.stringify(stats)}); };
+      wt.Worker = class extends Base {
+        constructor(url, options) {
+          super(url, options);
+          if (!options?.workerData?.projectInventory) return;
+          made++; max = Math.max(max, ++live); note();
+          this.once('exit', () => { live--; note(); });
+        }
+      };
+      syncBuiltinESMExports();
+    } else if (wt.workerData?.projectInventory?.dir === ${JSON.stringify(linger)}) {
+      const timer = setInterval(() => { if (!fs.existsSync(${JSON.stringify(hold)})) clearInterval(timer); }, 10);
+    }
+  `) });
+  client = new EditClient(local.cfg.socket);
+  await client.connect(); assert.equal((await client.hello()).t, 'welcome');
+  const threads = () => JSON.parse(fs.readFileSync(stats, 'utf8'));
+  const start = async (on: EditClient) => {
+    const r = await on.call('fs-project-files', [{ dir: linger }]);
+    assert.equal(r.t, 'result', JSON.stringify(r));
+    return r.value.cursor as string;
+  };
+  const threeStart = async () => {
+    const cursors = [await start(client!), await start(client!), await start(client!)];
+    for (const cursor of cursors) assert.deepEqual((await client!.call('fs-project-files-cancel', [{ cursor }])).value, { canceled: true });
+  };
+  // Finished inventories free their slots at once; their threads, not yet exited, hold every thread.
+  for (let i = 0; i < 3; i++) assert.equal((await project({ dir: linger }, client)).names.length, 1);
+  assert.deepEqual(threads(), { live: 3, max: 3, made: 3 });
+
+  // A fourth inventory waits for a thread. Cancelled, it frees its slot: three more can start.
+  let cursor = await start(client);
+  const waiting = client.call('fs-project-files', [{ cursor }]);
+  assert.equal((await client.call('status')).t, 'result');
+  assert.deepEqual((await client.call('fs-project-files-cancel', [{ cursor }])).value, { canceled: true });
+  assert.equal((await waiting).code, 'bad_request');
+  await threeStart();
+
+  // So does a waiting inventory whose client goes away.
+  other = new EditClient(local.cfg.socket);
+  await other.connect(); assert.equal((await other.hello()).t, 'welcome');
+  cursor = await start(other);
+  const abandoned = other.call('fs-project-files', [{ cursor }]).catch(() => undefined);
+  assert.equal((await other.call('status')).t, 'result');
+  other.close();
+  await abandoned;
+  for (let i = 0; ; i++) {
+    const r = await client.call('fs-project-files', [{ dir: linger }]);
+    if (r.t === 'result') { await client.call('fs-project-files-cancel', [{ cursor: r.value.cursor }]); break; }
+    assert.ok(i < 100, 'the departed client still holds its place');
+    await sleep(20);
+  }
+  await threeStart();
+  assert.deepEqual(threads(), { live: 3, max: 3, made: 3 }, 'no waiting inventory started a thread');
+
+  // A burst of three more waits for the lingering threads, then each gets one: never more than three alive.
+  const burst = [0, 1, 2].map(() => project({ dir: linger }, client!));
+  assert.equal((await client.call('status')).t, 'result');
+  assert.deepEqual(threads(), { live: 3, max: 3, made: 3 });
+  fs.rmSync(hold);
+  for (const done of await Promise.all(burst)) assert.equal(done.names.length, 1);
+  for (let i = 0; threads().live; i++) { assert.ok(i < 500, 'inventory threads did not exit'); await sleep(20); }
+  assert.deepEqual(threads(), { live: 0, max: 3, made: 6 });
+});
+
 test('fs-project-files bounds a synthetic 200k-entry ignored directory and cancels an in-flight stalled pull', async t => {
   const local = makeDir();
   let server: EdwindChild | undefined, client: EditClient | undefined;
