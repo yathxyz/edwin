@@ -481,6 +481,10 @@ export class Fs {
   declare server: Server;
   declare auth: Authority;
   private readonly projects = new Map<string, ProjectCursor>();
+  /* Inventory slots (projects) end with the last reply; worker threads are bounded apart, until they
+     exit. A first pull waits for a thread here; each waiter holds a slot, so at most PROJECT_SCANS wait. */
+  private projectWorkers = 0;
+  private readonly projectQueue: ProjectCursor[] = [];
   private readonly listings = new Set<{ client: Client; frame: EditorFrame | null; request: unknown; cancel(): void }>();
   constructor(server: Server) { this.server = server; this.auth = server.buffers.auth; }
 
@@ -491,6 +495,8 @@ export class Fs {
     scan.detach?.();
     scan.pending?.reject(error);
     scan.pending = undefined;
+    const queued = this.projectQueue.indexOf(scan);
+    if (queued >= 0) this.projectQueue.splice(queued, 1);
     // Keep an occupied slot until exit, including when a stuck filesystem delays termination.
     if (!scan.worker) this.projects.delete(scan.cursor);
     else if (terminate) void scan.worker.terminate().catch(() => {});
@@ -522,35 +528,49 @@ export class Fs {
     const scan = this.projectScan(client, frame, cursor);
     if (!scan) throw projectExpired();
     if (scan.pending) throw new ProtoError('bad_request', 'Project inventory pull already in progress');
-    try {
-      if (!scan.worker) {
-        const worker = new Worker(new URL(import.meta.url), { workerData: { projectInventory: scan.options } });
-        scan.worker = worker;
-        worker.on('message', (reply: ProjectReply) => {
-          const pending = scan.pending;
-          if (!pending) return;
-          scan.pending = undefined;
-          // A final reply comes after the worker has closed its handles, so its slot is free at once;
-          // only a terminated worker keeps its slot until it exits.
-          if (!('page' in reply)) {
-            pending.reject(new ProtoError(reply.code, reply.msg));
-            this.expireProject(scan, undefined, false);
-            this.projects.delete(scan.cursor);
-          } else {
-            if (reply.more) this.armProject(scan);
-            else { this.expireProject(scan, undefined, false); this.projects.delete(scan.cursor); }
-            pending.resolve(reply.more ? { ...reply.page, cursor: scan.cursor } : reply.page);
-          }
-        });
-        worker.once('error', e => this.expireProject(scan, bad(e)));
-        worker.once('exit', () => { this.expireProject(scan, undefined, false); this.projects.delete(scan.cursor); });
+    this.armProject(scan);
+    return new Promise((resolve, reject) => {
+      scan.pending = { resolve, reject };
+      if (scan.worker) this.pullProject(scan);
+      else if (this.projectWorkers < PROJECT_SCANS) this.startProject(scan);
+      else this.projectQueue.push(scan);
+    });
+  }
+
+  private pullProject(scan: ProjectCursor): void {
+    try { scan.worker!.postMessage(null); } catch (e) { this.expireProject(scan, bad(e)); }
+  }
+
+  private startProject(scan: ProjectCursor): void {
+    let worker: Worker;
+    try { worker = new Worker(new URL(import.meta.url), { workerData: { projectInventory: scan.options } }); }
+    catch (e) { this.expireProject(scan, bad(e)); return; }
+    this.projectWorkers++;
+    scan.worker = worker;
+    worker.on('message', (reply: ProjectReply) => {
+      const pending = scan.pending;
+      if (!pending) return;
+      scan.pending = undefined;
+      // A final reply comes after the worker has closed its handles, so its slot is free at once;
+      // its thread counts against projectWorkers until it exits.
+      if (!('page' in reply)) {
+        pending.reject(new ProtoError(reply.code, reply.msg));
+        this.expireProject(scan, undefined, false);
+        this.projects.delete(scan.cursor);
+      } else {
+        if (reply.more) this.armProject(scan);
+        else { this.expireProject(scan, undefined, false); this.projects.delete(scan.cursor); }
+        pending.resolve(reply.more ? { ...reply.page, cursor: scan.cursor } : reply.page);
       }
-      this.armProject(scan);
-      return new Promise((resolve, reject) => {
-        scan.pending = { resolve, reject };
-        try { scan.worker!.postMessage(null); } catch (e) { this.expireProject(scan, bad(e)); }
-      });
-    } catch (e) { this.expireProject(scan); throw bad(e); }
+    });
+    worker.once('error', e => this.expireProject(scan, bad(e)));
+    worker.once('exit', () => {
+      this.projectWorkers--;
+      this.expireProject(scan, undefined, false);
+      this.projects.delete(scan.cursor);
+      while (this.projectWorkers < PROJECT_SCANS && this.projectQueue.length) this.startProject(this.projectQueue.shift()!);
+    });
+    this.pullProject(scan);
   }
 
   private cancelProject(client: Client, frame: EditorFrame | null, cursor: unknown): { canceled: boolean } {
