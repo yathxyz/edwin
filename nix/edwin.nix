@@ -229,7 +229,7 @@ let
         try { process.stdout.write(loadConfig(process.argv[1]).socket); } catch (e) { console.error(`edwin: ''${e.message}`); process.exit(1); }' \
         "$EDWIND_CONFIG")
     else
-      sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR (or EDWIND_CONFIG) for edwind's socket}/edwin/edit.sock
+      sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR (or EDWIND_CONFIG) for the edwind socket}/edwin/edit.sock
     fi
     answers() {
       ${nodejs}/bin/node -e 'require("net").connect(process.argv[1]).on("connect", () => process.exit(0)).on("error", () => process.exit(1))' "$sock"
