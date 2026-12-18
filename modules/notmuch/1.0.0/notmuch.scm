@@ -826,6 +826,25 @@ one-line strings: subject, from, date and message-id."
                   (cons 'date (notmuch--short (notmuch--get headers "Date" "")))
                   (cons 'message-id (notmuch--short (notmuch--get mail "id" ""))))))))
 
+(define-command (notmuch-show-html-page)
+  "Open the HTML part at point as a Workbench page: the part of the HTML line at point, else the first
+HTML part of the message there. Only a frame attached to edwind inside Workbench can do this."
+  (interactive) (:where 'frame)
+  (unless (eq? (major-mode) 'notmuch-show-mode) (user-error "Not a notmuch show buffer"))
+  (when (image-local?) (user-error "Opening an HTML part as a page needs Edwin attached to edwind"))
+  ;; Looked up when the command runs, in the frame: only Workbench's runtime defines it.
+  (unless (bound? 'wb-show-mail-html) (user-error "Opening an HTML part as a page needs Workbench"))
+  (let ((version (or (buffer-server-version)
+                     (user-error "The message view is still updating; try again"))))
+    ;; The HTML goes to wb-show-mail-html only: never to a buffer, the kill ring or the echo area.
+    ;; So return #f, not the future, whose value an evaluation would show.
+    (future-then (server-eval-async (list 'notmuch-show-html-part (buffer-name) (point) version))
+                 (lambda (result)
+                   (guard (err (else (message "~a" (error-message err))))
+                     (wb-show-mail-html (car result) (cadr result))))
+                 (lambda (err) (message "~a" (error-message err))))
+    #f))
+
 (define-command (notmuch-show-activate)
   "Toggle the fold at point, save the attachment at point, or toggle the message."
   (interactive)
@@ -877,7 +896,7 @@ one-line strings: subject, from, date and message-id."
                  ("n" . notmuch-show-next-open-message) ("p" . notmuch-show-previous-open-message)
                  ("] m" . notmuch-show-next-message) ("[ m" . notmuch-show-previous-message)
                  ("h" . notmuch-show-toggle-headers) ("w" . notmuch-show-save-attachment)
-                 ("r" . notmuch-show-reply) ("R" . notmuch-show-reply-all)
+                 ("H" . notmuch-show-html-page) ("r". notmuch-show-reply) ("R" . notmuch-show-reply-all)
                  ("+" . notmuch-show-add-tag) ("-" . notmuch-show-remove-tag)
                  ("C-c C-r" . notmuch-show-mark-read) ("a" . notmuch-show-archive)
                  ("A" . notmuch-show-archive-thread) ("s" . notmuch-search)

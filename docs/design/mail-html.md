@@ -288,7 +288,11 @@ fixtures: a hostile message with a script sentinel, remote and CSS `url()` image
 - Edwin integration: the daemon procedure returns the exact decoded HTML text for the right
   part; it refuses a stale version, a non-show buffer and the oversize part; the control line
   appears only when attached; and the standalone show view of the existing fixtures is unchanged
-  (including the absent "Unchosen HTML alternative marker").
+  (including the absent "Unchosen HTML alternative marker"). With a stub `wb-show-mail-html` defined in
+  the attached frame, `H` passes exactly what the daemon procedure returns, from a message's summary and
+  from a part's line (a message with two HTML parts checks the choice); it says so where the procedure is
+  unbound, standalone and while the view is unsettled, shows the oversize refusal, and leaves the HTML in
+  no frame or edwind buffer, kill ring entry or echo text.
 - Workbench UI test (Playwright, beside `tests/ui/sections`): open each fixture through
   `wb-show-mail-html`. Assert the loopback receiver saw **zero** requests, including after
   a pause past the refresh delay. Click every anchor and area in the fixture: zero requests and
@@ -313,7 +317,10 @@ Each step is one pull request with its tests and doc updates.
    directly by its tests, with the loopback no-request tests.
 5. Workbench: `wb-show-mail-html` and the Links list with link review generalised, with spoofing
    warning and scheme rules.
-6. Edwin: the frame-local `H` command that joins steps 3 and 5, guarded by `bound?`.
+6. Edwin: the frame-local `H` command that joins steps 3 and 5, guarded by `bound?`. Done as
+   `notmuch-show-html-page`: it refuses standalone (`(image-local?)`, even in Workbench), where
+   `wb-show-mail-html` is unbound and while `(buffer-server-version)` is `#f`, and returns `#f` rather
+   than the future, whose value an evaluation would print.
 7. Edwin: `scm/markdown-html.scm` with its unit tests.
 8. Edwin: Markdown drafts: the per-draft flag, `multipart/alternative` delivery and the
    confirmation listing, with the sink test.

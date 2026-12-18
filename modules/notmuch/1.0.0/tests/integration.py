@@ -446,6 +446,8 @@ HTML_PAGES = (
 
 
 MULTIBYTE_HTML = "<html><body><p>" + "\u00e9" * 1_048_577 + "</p></body></html>\n"
+TWO_PARTS = ("<html><body><p>First HTML part text.</p></body></html>\n",
+             "<html><body><p>Second HTML part text.</p></body></html>\n")
 
 
 def oversize_message(name, subject, plain, size):
@@ -485,6 +487,18 @@ def html_fixtures(root, env, port):
     mail["Subject"] = "Multibyte HTML-only fixture"
     mail.set_content(MULTIBYTE_HTML, subtype="html")
     (root / "mail" / "new" / "edwin-html-multibyte-only").write_bytes(mail.as_bytes())
+    # Two HTML parts in one message, so that H on a part's line must choose that part. LF line ends, as
+    # TWO_PARTS has them: the part is read raw.
+    mail = EmailMessage(policy=policy.default)
+    mail["From"] = Address("Hostile Sender", "sender", "example.org")
+    mail["Message-ID"] = "<edwin-html-two-parts@example.org>"
+    mail["Subject"] = "Two HTML parts fixture"
+    mail.set_content(TWO_PARTS[0], subtype="html")
+    mail.make_mixed()
+    second = EmailMessage(policy=policy.default)
+    second.set_content(TWO_PARTS[1], subtype="html")
+    mail.attach(second)
+    (root / "mail" / "new" / "edwin-html-two-parts").write_bytes(mail.as_bytes())
     # Declared UTF-8, but past the 4 MiB capture limit in bytes notmuch's JSON drops: the view opens,
     # and only the raw read meets the limit.
     (root / "mail" / "new" / "edwin-html-invalid-bulk").write_bytes(
@@ -591,6 +605,96 @@ def exercise_html_pages(term):
     term.expect("Raw read past the capture limit is refused", "html-page-refused-capture: process-error: process-run-async: Hub pipe adapter exited without a complete result")
 
 
+# A stand-in for Workbench's frame-local procedure: it keeps what H passes and says only that it was called.
+H_STUB = ("(define wb-test-got #f)"
+          " (define (wb-show-mail-html html info) (set! wb-test-got (list html info)) (message \"h-stub-~a\" 'called) #t)")
+H_STANDALONE = "Opening an HTML part as a page needs Edwin attached to edwind"
+H_UNBOUND = "Opening an HTML part as a page needs Workbench"
+
+
+def press_h(term, stage, *present):
+    term.evaluate("(set! wb-test-got #f)")
+    term.keys("H")
+    term.expect(stage, *(present or ("h-stub-called",)), log=False)
+
+
+def h_not_called(term):
+    term.evaluate('(when wb-test-got (error "H called wb-show-mail-html"))')
+
+
+def h_passed(term, tag, mid, length, *, contains=None):
+    # What the stub received is exactly what the daemon procedure returns for the same buffer, point and version.
+    check = f"(= (string-length (car wb-test-got)) {length})"
+    if contains:
+        check += f" (string-search-forward {scheme_string(contains)} (car wb-test-got) 0)"
+    term.evaluate(f"(unless (and wb-test-got {check}"
+                  f" (equal? (cdr (assq 'message-id (cadr wb-test-got))) \"{mid}@example.org\"))"
+                  ' (error "H passed another part"))')
+    term.mx("eval-in-frame")
+    term.expect("Scheme prompt", "Eval in frame:", log=False)
+    term.enter("(begin (future-then (server-eval-async (list 'notmuch-show-html-part"
+               " (buffer-name) (point) (buffer-server-version)))"
+               f" (lambda (r) (message (if (equal? r wb-test-got) \"h-same-~a-{tag}\" \"h-differs-~a-{tag}\") 'as))"
+               f" (lambda (e) (message \"h-same-~a-{tag}: ~a\" 'refused (error-message e)))) #t)")
+    term.expect(f"H passes what the daemon returns for {tag}", f"h-same-as-{tag}")
+    # The HTML went only to the stub: no frame buffer (*Messages* included), kill ring entry or echo text has it.
+    term.evaluate("(let ((html (car wb-test-got)))"
+                  " (for-each (lambda (b) (when (string-search-forward html (with-current-buffer b (buffer-string)) 0)"
+                  ' (error "HTML in a frame buffer:" (buffer-name b)))) (buffer-list))'
+                  " (let loop ((i 0)) (when (< i (kill-ring-length))"
+                  ' (when (string-search-forward html (current-kill i) 0) (error "HTML in the kill ring"))'
+                  " (loop (+ i 1))))"
+                  " (let ((m (current-message))) (when (and (string? m) (string-search-forward html m 0))"
+                  ' (error "HTML in the echo area"))))')
+
+
+def exercise_h_command(term):
+    # Step 6 of docs/design/mail-html.md: H in an attached frame, through a stub of Workbench's procedure.
+    show_message(term, "edwin-html-hostile-only")
+    term.expect("Show for H without Workbench", "*Notmuch Show: id:edwin-html-hostile-only@example.org*")
+    term.keys("H")
+    term.expect("H without wb-show-mail-html says so", H_UNBOUND)
+    term.evaluate(H_STUB)
+    for mid, name, codec, part in HTML_PAGES:
+        expected = html_payload(term.root / "mail" / "new" / name, codec)
+        show_message(term, mid)
+        term.expect(f"Show {mid} for H", f"*Notmuch Show: id:{mid}@example.org*", f"[HTML part {part}:")
+        press_h(term, f"H on the summary of {mid}")
+        h_passed(term, mid + "-summary", mid, len(expected))
+        term.row(f"[HTML part {part}:")
+        press_h(term, f"H on the part line of {mid}")
+        h_passed(term, mid + "-line", mid, len(expected))
+        # Nor did it reach a buffer on edwind.
+        found = term.cli(f"(let ((html {scheme_string(expected)}) (found #f))"
+                         " (for-each (lambda (b) (when (string-search-forward html (with-current-buffer b (buffer-string)) 0)"
+                         " (set! found (buffer-name b)))) (buffer-list)) found)")
+        require(found == "#f", f"The HTML of {mid} is in an edwind buffer: {found}")
+    mid = "edwin-html-two-parts"
+    show_message(term, mid)
+    term.expect("Show two HTML parts", f"*Notmuch Show: id:{mid}@example.org*",
+                "[HTML part 2: H opens it as a page]", "[HTML part 3: H opens it as a page]")
+    mail = BytesParser(policy=policy.default).parsebytes((term.root / "mail" / "new" / mid).read_bytes())
+    parts = [part.get_payload(decode=True).decode() for part in mail.walk() if part.get_content_type() == "text/html"]
+    require(parts == list(TWO_PARTS), f"Two-part fixture holds {parts!r}")
+    for part, html, text in ((3, TWO_PARTS[1], "Second HTML part text."), (2, TWO_PARTS[0], "First HTML part text.")):
+        term.row(f"[HTML part {part}:")
+        press_h(term, f"H on HTML part {part}")
+        h_passed(term, f"{mid}-{part}", mid, len(html), contains=text)
+    # A local edit the daemon has not acknowledged leaves the view unsettled: H refuses without asking it.
+    # The daemon would refuse an edit to its read-only view, so it lets this one through.
+    term.cli(f'(set-buffer-read-only! #f (get-buffer "*Notmuch Show: id:{mid}@example.org*"))')
+    term.evaluate("(set! wb-test-got #f)"
+                  ' (guard (e (#t (unless (string-search-forward "still updating" (error-message e) 0) (raise e))))'
+                  ' (with-inhibit-read-only (save-excursion (goto-char (point-max)) (insert " ")))'
+                  ' (notmuch-show-html-page) (error "H ran in an unsettled view"))')
+    h_not_called(term)
+    show_message(term, "edwin-html-oversize-only")
+    term.expect("Show oversize for H", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
+                "[HTML part 1: over 2 MiB, too large to open as a page]")
+    press_h(term, "H on an oversize part shows the refusal", "HTML part 1 is over 2 MiB, too large to open as a page")
+    h_not_called(term)
+
+
 def exercise_html(term, env):
     # Remote URLs in the fixtures name this loopback receiver. The text view must never connect to it.
     with socket.socket() as receiver:
@@ -612,8 +716,16 @@ def exercise_html(term, env):
         # An HTML-only part of 2.3 MiB is converted whole. That takes about 3 s, which standalone waits for.
         # Attached, edwind must finish within a frame command's 2 s, so the view names the part instead.
         if term.client:
+            # Before the step-3 checks, which type HTML into the minibuffer.
+            exercise_h_command(term)
             exercise_html_pages(term)
         else:
+            # Standalone, H refuses even where the procedure is bound (Edwin's own page in Workbench).
+            show_message(term, "edwin-html-hostile-only")
+            term.expect("Standalone show for H", "*Notmuch Show: id:edwin-html-hostile-only@example.org*")
+            term.evaluate(H_STUB)
+            press_h(term, "Standalone H says so", H_STANDALONE)
+            h_not_called(term)
             show_message(term, "edwin-html-oversize-only")
             term.expect("Oversize HTML-only text rendering", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
                         "Oversize HTML first line.")
