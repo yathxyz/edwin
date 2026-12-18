@@ -61,7 +61,6 @@ type AIAnthropicAnswer = { type: string; error?: AIErrorBody; stop_reason: strin
 type AIAnthropicBlock = { type: string; id?: string; name?: string; text?: string; json?: string };
 type AIRegion = { readonly s: number; readonly e: number; set(text: string): void; reset(pos: number): void; release(): void };
 type AIRewriteTarget = { b: EdBuffer; ver: number; s: number; e: number };
-type AIChatTurn = { role: 'user' | 'assistant'; lines: string[] };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
 // Native Edwin also uses the generator evaluator for live Scheme, but owns its page-style adapters.
 const daemonImage = Ed.host.kind === 'node' && globalThis.SCHEME_MODE === 'gen';
@@ -888,15 +887,23 @@ function chatMarkdown(text: string, final: boolean) {
   });
   return final && fence ? out + (out.endsWith('\n') ? '' : '\n') + fence : out;
 }
-function parseChat(text: string) {
-  const turns: AIChatTurn[] = [];
-  let turn: AIChatTurn | null = null, fence: string | null = null;
-  for (const line of text.split('\n')) {
-    const role = !fence && chatRole(line);
-    if (role) { turn = { role, lines: [] }; turns.push(turn); }
-    else { turn?.lines.push(line); fence = nextFence(line, fence); }
+/* The turns of the chat note TEXT, by Scheme's gptel-note-turns (scm/ai.scm), copied out of Scheme and checked as
+   what the TypeScript parser could give: user and assistant turns of nonempty strings, no more turns than TEXT has
+   lines and no more text than TEXT has. Scheme is called once; the request is built from this copy only. */
+function parseChat(text: string): AIMessage[] {
+  const v = L.call('gptel-note-turns', [text]), out: AIMessage[] = [];
+  let lines = 1, total = 0, p = v;
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) lines++;
+  for (; p instanceof L.Pair; p = p.cdr) {
+    if (out.length === lines) return signal('user-error', 'gptel-note-turns gave more turns than the note has lines');
+    const t = p.car, role = t instanceof L.Pair && t.car instanceof Sym ? t.car.name : null, content = t instanceof L.Pair ? t.cdr : null;
+    if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string' || !content)
+      return signal('wrong-type-argument', 'A chat turn is (ROLE . CONTENT): ROLE user or assistant, CONTENT a nonempty string', t);
+    if ((total += content.length) > text.length) return signal('user-error', 'gptel-note-turns gave more text than the note has');
+    out.push({ role, content });
   }
-  return turns.map(t => ({ role: t.role, content: t.lines.join('\n').trim() })).filter(t => t.content);
+  if (p !== NIL) return signal('wrong-type-argument', 'gptel-note-turns must return a list', v);
+  return out;
 }
 /* The source range must still refer to the exact buffer text for daemon disclosure.
    Both callers ignore headings inside fences; pi otherwise allows a note without a heading. */
@@ -1022,10 +1029,15 @@ function describe(res: AISendResult) {
 }
 /* Every send edits B: a read-only buffer is refused before the request goes out, as Emacs refuses the edit. */
 const busy = (b: EdBuffer) => { if (runningAnswers().some(job => job.owner === b)) signal('user-error', 'gptel: a request is already running in this buffer (C-c C-k aborts it)'); Ed.checkRO(b); };
+/* After Scheme chose what to send: the buffer is still current, unedited and idle, or nothing is sent. */
+function unchanged(b: EdBuffer, ver: number) {
+  if (!alive(b) || cur() !== b || b.ver !== ver) signal('user-error', 'gptel: the buffer changed while the prompt was read; nothing was sent');
+  busy(b);
+}
 function sendChat(b: EdBuffer) {
   busy(b);
-  const upto = eol(b.rope, b.pt);
-  const turns = parseChat(b.rope.slice(0, upto));
+  const ver = b.ver, turns = parseChat(b.rope.slice(0, eol(b.rope, b.pt)));
+  unchanged(b, ver);
   if (!turns.length || turns[turns.length - 1].role !== 'user') signal('user-error', `gptel: nothing to send; type your prompt under "${USER_HEADING}"`);
   const preset = presetOfBuffer(b);
   const sys = systemFor(preset);
@@ -1084,25 +1096,32 @@ CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-sen
 });
 
 /* ---------- one-shot in any other buffer, and rewrites ---------- */
-/* The active region (Evil visual selection or Emacs mark), deactivated, or null. */
-function takeRegion(b: EdBuffer): [number, number] | null {
-  if (E.evil && EC.stateOf(b) === 'visual') { const [s, e] = EC.visualBounds(b); EC.setState(b, 'normal'); return [s, e]; }
-  if (b.markActive && b.mark !== null && b.mark !== b.pt) { b.markActive = false; return [Math.min(b.pt, b.mark), Math.max(b.pt, b.mark)]; }
+/* The active region (Evil visual selection or Emacs mark) and how to deactivate it, or null. */
+function activeRegion(b: EdBuffer): { s: number; e: number; take(): void } | null {
+  if (E.evil && EC.stateOf(b) === 'visual') { const [s, e] = EC.visualBounds(b); return { s, e, take: () => EC.setState(b, 'normal') }; }
+  if (b.markActive && b.mark !== null && b.mark !== b.pt) return { s: Math.min(b.pt, b.mark), e: Math.max(b.pt, b.mark), take: () => { b.markActive = false; } };
   return null;
 }
-const WORDISH = /[\p{L}\p{N}_.,;:!?'"-]/u;
+function takeRegion(b: EdBuffer): [number, number] | null {
+  const r = activeRegion(b);
+  r?.take();
+  return r && [r.s, r.e];
+}
+/* Scheme's gptel-prompt-bounds (scm/ai.scm) places the prompt; the host holds it to what the command could send:
+   within the region, or else ending between point and the end of its line, at most 8000 characters. */
 function sendOneShot(b: EdBuffer) {
   busy(b);
-  let prompt: string, at: number;
-  const r = takeRegion(b);
-  if (r) { prompt = b.rope.slice(r[0], r[1]); at = r[1]; }
-  else {
-    /* The prompt ends at the end of the word at point, as gptel--at-word-end does: under Evil's
-       normal state the cursor character is after point and belongs to the prompt. */
-    let end = b.pt;
-    while (end < b.rope.length && WORDISH.test(b.rope.at(end)!)) end++;
-    prompt = b.rope.slice(Math.max(0, end - 8000), end); at = end;
-  }
+  const ver = b.ver, pt = b.pt, r = activeRegion(b);
+  const v = L.call('gptel-prompt-bounds', [b.rope.slice(0, b.rope.length), pt, r ? L.cons(r.s, r.e) : false]);
+  unchanged(b, ver);
+  const now = activeRegion(b);
+  if (b.pt !== pt || now?.s !== r?.s || now?.e !== r?.e) signal('user-error', 'gptel: point or the region moved while the prompt was read; nothing was sent');
+  const offset = (x: SchemeValue) => Number.isSafeInteger(x) ? x as number : NaN;
+  const s = v instanceof L.Pair ? offset(v.car) : NaN, at = v instanceof L.Pair ? offset(v.cdr) : NaN;
+  if (!(s >= 0 && s <= at && (r ? r.s <= s && at <= r.e : pt <= at && at <= eol(b.rope, pt) && at - s <= 8000)))
+    return signal('user-error', 'gptel-prompt-bounds must give (START . END) within the region, or else ending between point and the end of its line, at most 8000 characters', v);
+  r?.take();
+  const prompt = b.rope.slice(s, at);
   if (!prompt.trim()) signal('user-error', 'gptel: nothing to send');
   const preset = presetNamed(String(L.get('gptel-preset')));
   const sys = preset.system || '';

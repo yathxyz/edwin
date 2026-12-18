@@ -44,7 +44,7 @@ export function pageFrame(mode: 'direct' | 'gen', reply: Reply = () => answer())
     L.evalText(`(gptel-make-preset '${name} :backend "${name}")`);
     L.set('gptel-backend', name); L.set('gptel-preset', L.intern(name)); L.set('gptel-model', false);
   };
-  return { Ed, E, L, posts, settle, keys, type, prompt, until, backend };
+  return { Ed, E, L, AI: (ctx as Core).EdAI, posts, settle, keys, type, prompt, until, backend };
 }
 
 /* The owner's chats: ai-chat-new-view, -view-list, -reopen-view, -export-markdown and -import-pi-view, answered at once

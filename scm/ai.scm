@@ -79,6 +79,57 @@
 ;;; Commands.  The host keeps the request: keys, endpoints, the stream, its review and its cancellation.
 ;;; Native Edwin and attached frames replace gptel-send and gptel-abort with edwind's (gptel.scm).
 
+;;; What gptel-send sends.  The host calls these once per send with text it took from the buffer, checks
+;;; what they return and builds the request; its review shows that request and nothing else is sent.
+
+(define gptel--you-rx (regexp "^## You[ \\t]*$" ""))
+(define gptel--assistant-rx (regexp "^## Assistant(?: — .+)?[ \\t]*$" ""))
+(define gptel--fence-rx (regexp "^ {0,3}(`{3,}|~{3,})(.*)$" ""))
+(define (gptel--chat-role line)
+  (cond ((regexp-match gptel--you-rx line) 'user)
+        ((regexp-match gptel--assistant-rx line) 'assistant)
+        (else #f)))
+;; The fence open after LINE, given the fence OPEN before it (#f outside one): CommonMark's backtick and
+;; tilde fences, indented at most three spaces; a backtick fence's info string has no backtick.
+(define (gptel--next-fence line open)
+  (let ((m (regexp-match gptel--fence-rx line)))
+    (cond ((not m) open)
+          (open (if (and (string-prefix? open (cadr m)) (string-null? (string-trim (caddr m)))) #f open))
+          ((or (not (char=? (string-ref (cadr m) 0) #\`)) (not (string-search-forward "`" (caddr m) 0))) (cadr m))
+          (else #f))))
+
+(define (gptel-note-turns text)
+  "The turns of the chat note TEXT, oldest first, as a list of (ROLE . CONTENT).
+A turn starts at a \"## You\" (ROLE user) or \"## Assistant\" or \"## Assistant — LABEL\" (ROLE assistant)
+heading outside a code fence; CONTENT is the trimmed text up to the next one. Text before the first heading
+and empty turns are left out. The host refuses any other ROLE, a CONTENT that is not a nonempty string, more
+turns than TEXT has lines and more text than TEXT has."
+  (define (close role body turns)
+    (let ((content (and role (string-trim (string-join (reverse body) "\n")))))
+      (if (and content (not (string-null? content))) (cons (cons role content) turns) turns)))
+  (let loop ((lines (string-split text #\newline)) (fence #f) (role #f) (body '()) (turns '()))
+    (if (null? lines)
+        (reverse (close role body turns))
+        (let* ((line (car lines))
+               (heading (and (not fence) (gptel--chat-role line))))
+          (if heading
+              (loop (cdr lines) fence heading '() (close role body turns))
+              (loop (cdr lines) (gptel--next-fence line fence) role (if role (cons line body) body) turns))))))
+
+(define gptel--wordish-rx (regexp "[\\p{L}\\p{N}_.,;:!?'\"-]" "u"))
+(define (gptel-prompt-bounds text point region)
+  "Where the one-shot prompt in TEXT, the whole buffer, lies, as (START . END), offsets from 0; the answer
+goes at END. REGION is the active region as (START . END), or #f. With a region, the region. Otherwise the
+prompt ends at the end of the word at POINT, as gptel--at-word-end does (under Evil's normal state the cursor
+character is after point and belongs to the prompt), and is at most its last 8000 characters. The host
+refuses a range outside the region, or, without one, ending before POINT or past its line, or over 8000."
+  (or region
+      (let loop ((end point))
+        (if (and (< end (string-length text))
+                 (regexp-match-index gptel--wordish-rx (string (string-ref text end))))
+            (loop (+ end 1))
+            (cons (max 0 (- end 8000)) end)))))
+
 (define-command (gptel-send)
   "Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) and insert the answer."
   (interactive)
