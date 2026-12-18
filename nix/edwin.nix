@@ -231,6 +231,17 @@ let
     else
       sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR (or EDWIND_CONFIG) for the edwind socket}/edwin/edit.sock
     fi
+    # Nothing is asked of a listener at $sock unless it and its directory are this user's and no one else can
+    # write them (edwin-front checks again before every relay).
+    for f in "''${sock%/*}" "$sock"; do
+      if [ -e "$f" ] || [ -L "$f" ]; then
+        s=$(${coreutils}/bin/stat -c '%u %a' "$f")
+        mode=''${s#* }
+        if [ "''${s%% *}" != "$(${coreutils}/bin/id -u)" ] || [ $(( 0$mode & 022 )) != 0 ] || [ -L "$f" ]; then
+          echo "edwin: $f must be yours, not a link, and writable by no one else; not using it" >&2; exit 1
+        fi
+      fi
+    done
     answers() {
       ${nodejs}/bin/node -e 'require("net").connect(process.argv[1]).on("connect", () => process.exit(0)).on("error", () => process.exit(1))' "$sock"
     }
@@ -365,8 +376,8 @@ rustPlatform.buildRustPackage {
     runHook postInstallCheck
   '';
 
-  # The edwin-daemon-models check runs the daemon script without building the program.
-  passthru = { inherit daemon; };
+  # The edwin-daemon-models and edwin-web-local checks run these scripts without building the program.
+  passthru = { inherit daemon webLocal; };
 
   meta = {
     description = "Edwin on the desktop: a terminal editor and $EDITOR, a window, and a daemon whose frames edwinclient opens";

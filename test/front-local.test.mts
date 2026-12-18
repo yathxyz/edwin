@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { start, startLocal, parseLocal, LOGIN, SESSION_COOKIE } from '../server/front.mts';
+import { start, startLocal, parseLocal, localAuthority, untrustedSocket, LOGIN, SESSION_COOKIE, PROTOCOL, TICKET_KEY, CLOSE } from '../server/front.mts';
 import type { Front, LocalFront } from '../server/front.mts';
 
 const { WebSocket } = createRequire(new URL('../server/front.mts', import.meta.url))('ws');
@@ -35,6 +35,7 @@ const edwind = net.createServer(s => {
   s.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { s.write(`echo:${buf.slice(0, i)}\n`); buf = buf.slice(i + 1); } });
 });
 await new Promise<void>(r => edwind.listen(sockPath, () => r()));
+fs.chmodSync(sockPath, 0o600);
 
 const fronts: Front[] = [];
 const logged: string[] = [];
@@ -58,22 +59,26 @@ function req(port: number, p: string, headers: Record<string, string>, method = 
     r.end();
   });
 }
-function upgrade(port: number, headers: Record<string, string>, p = '/edit') {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${p}`, { headers, perMessageDeflate: false });
+function upgrade(port: number, headers: Record<string, string>, p = '/edit', protocols: string[] = []) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${p}`, protocols, { headers, perMessageDeflate: false });
   const got: string[] = [];
   ws.on('message', (d: Buffer) => got.push(d.toString()));
+  const closed = new Promise<{ code: number; reason: string }>(r => ws.once('close', (code: number, reason: Buffer) => r({ code, reason: reason.toString() })));
   const opened = new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('unexpected-response', (_r: unknown, res: http.IncomingMessage) => reject(new Error(`HTTP ${res.statusCode}`))); ws.once('error', reject); });
   opened.catch(() => {});
-  return { ws, got, opened };
+  return { ws, got, opened, closed };
 }
 const until = async (f: () => boolean, ms = 3000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); } };
 
-/* Exchange the link's key; returns the Cookie header value the browser would send. */
+/* The ticket the login page stores in sessionStorage. */
+const ticketOf = (body: string) => body.match(new RegExp(`sessionStorage\\.setItem\\("${TICKET_KEY}", "([0-9a-f]{64})"\\)`))![1];
+
+/* Exchange the link's key: the Cookie header value the browser would send, and the tab's ticket as the page offers it. */
 async function signIn(a: Awaited<ReturnType<typeof local>>) {
   const r = await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host });
-  assert.equal(r.status, 303);
-  const set = r.headers['set-cookie']![0];
-  return set.split(';', 1)[0];
+  assert.equal(r.status, 200);
+  const ticket = ticketOf(r.body);
+  return { cookie: r.headers['set-cookie']![0].split(';', 1)[0], ticket, offer: [PROTOCOL, `${PROTOCOL}.${ticket}`] };
 }
 
 test('the link: a fresh .localhost name, loopback, and a 256-bit key', async () => {
@@ -86,11 +91,14 @@ test('the link: a fresh .localhost name, loopback, and a 256-bit key', async () 
   for (const s of a.f.servers) assert.equal((s.address() as net.AddressInfo).port, a.port, 'both loopback addresses on one port');
 });
 
-test('the key is exchanged once, for an HttpOnly SameSite=Strict host-only cookie, and leaves the URL', async () => {
+test('the key is exchanged once, for an HttpOnly SameSite=Strict host-only cookie and a tab ticket, and leaves the URL', async () => {
   const a = await local();
   const r = await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host });
-  assert.equal(r.status, 303);
-  assert.equal(r.headers.location, '/');
+  assert.equal(r.status, 200);
+  assert.match(r.headers['content-type']!, /^text\/html/);
+  assert.match(r.body, /location\.replace\('\/'\)/, 'the page leaves for a clean / without a history entry');
+  assert.ok(!r.body.includes(a.key), 'the page does not carry the key');
+  const ticket = ticketOf(r.body);
   assert.equal(r.headers['cache-control'], 'no-store');
   assert.equal(r.headers['referrer-policy'], 'no-referrer');
   const set = r.headers['set-cookie']!;
@@ -99,6 +107,7 @@ test('the key is exchanged once, for an HttpOnly SameSite=Strict host-only cooki
   assert.doesNotMatch(set[0], /Domain|Max-Age|Expires/i);
   const cookie = set[0].split(';', 1)[0];
   assert.ok(!cookie.includes(a.key), 'the session is not the key');
+  assert.ok(!cookie.includes(ticket) && ticket !== a.key, 'the ticket is neither');
   const page = await req(a.port, '/', { host: a.host, cookie });
   assert.equal(page.status, 200);
   assert.equal(page.body, '<p>console</p>');
@@ -129,12 +138,12 @@ test('a wrong, malformed, missing or smuggled key is refused and does not spend 
   assert.equal((await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host, origin: a.origin }, 'POST')).status, 403, 'POST');
   assert.equal((await req(a.port, `${LOGIN}?key=${a.key}`, { host: `127.0.0.1:${a.port}` })).status, 403, 'right key, wrong Host');
   assert.equal((await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host, origin: 'https://evil.example' })).status, 403, 'right key, foreign Origin');
-  assert.equal((await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host })).status, 303, 'the key still works after the refusals');
+  assert.equal((await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host })).status, 200, 'the key still works after the refusals');
 });
 
 test('without the session cookie nothing is served: the page, assets and /edit', async () => {
   const a = await local();
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   const bad = `${SESSION_COOKIE}=${'0'.repeat(64)}`;
   for (const [h, why] of [
     [{ host: a.host }, 'no cookie'],
@@ -145,14 +154,14 @@ test('without the session cookie nothing is served: the page, assets and /edit',
   ] as [Record<string, string>, string][]) {
     assert.equal((await req(a.port, '/', h)).status, 401, why);
     assert.equal((await req(a.port, '/scm/emacs.scm', h)).status, 401, why);
-    await assert.rejects(upgrade(a.port, { ...h, origin: a.origin }).opened, /HTTP 401/, why);
+    await assert.rejects(upgrade(a.port, { ...h, origin: a.origin }, '/edit', offer).opened, /HTTP 401/, why);
   }
   assert.equal((await req(a.port, '/scm/emacs.scm', { host: a.host, cookie: `other=1; ${cookie}` })).status, 200, 'among other cookies');
 });
 
 test('Host and Origin are exact on every request: wrong ones are refused, the cookie notwithstanding', async () => {
   const a = await local();
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   const ok = { host: a.host, cookie };
   assert.equal((await req(a.port, '/', ok)).status, 200);
   assert.equal((await req(a.port, '/', { ...ok, host: a.host.toUpperCase() })).status, 200, 'Host is case-insensitive');
@@ -167,15 +176,16 @@ test('Host and Origin are exact on every request: wrong ones are refused, the co
 
 test('the upgrade: Host and Origin exact, then /edit relays', async () => {
   const a = await local();
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   await assert.rejects(upgrade(a.port, { host: a.host, cookie }).opened, /HTTP 403/, 'no Origin');
   await assert.rejects(upgrade(a.port, { host: a.host, cookie, origin: 'https://evil.example' }).opened, /HTTP 403/, 'cross-site Origin');
   await assert.rejects(upgrade(a.port, { host: a.host, cookie, origin: `http://127.0.0.1:${a.port}` }).opened, /HTTP 403/, 'loopback Origin, other name');
   await assert.rejects(upgrade(a.port, { host: `127.0.0.1:${a.port}`, cookie, origin: a.origin }).opened, /HTTP 403/, 'wrong Host');
   await assert.rejects(upgrade(a.port, { host: `rebind.evil.example:${a.port}`, cookie, origin: `http://rebind.evil.example:${a.port}` }).opened, /HTTP 403/, 'a rebound name');
-  await assert.rejects(upgrade(a.port, { host: a.host, cookie, origin: a.origin }, '/other').opened, /HTTP 404/, 'only /edit upgrades');
-  const c = upgrade(a.port, { host: a.host, cookie, origin: a.origin });
+  await assert.rejects(upgrade(a.port, { host: a.host, cookie, origin: a.origin }, '/other', offer).opened, /HTTP 404/, 'only /edit upgrades');
+  const c = upgrade(a.port, { host: a.host, cookie, origin: a.origin }, '/edit', offer);
   await c.opened;
+  assert.equal(c.ws.protocol, PROTOCOL, 'the handshake answers the plain protocol, never the ticket');
   c.ws.send('{"t":"hello"}');
   await until(() => c.got.length === 2);
   assert.deepEqual(c.got, ['{"t":"welcome"}', 'echo:{"t":"hello"}']);
@@ -185,7 +195,7 @@ test('the upgrade: Host and Origin exact, then /edit relays', async () => {
 test('::1 on the same port answers with the same checks', async t => {
   const a = await local();
   if (a.f.servers.length < 2) { t.skip('this host has no ::1'); return; }
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   assert.equal((await req(a.port, '/', { host: a.host, cookie }, 'GET', '::1')).status, 200);
   assert.equal((await req(a.port, '/', { host: a.host }, 'GET', '::1')).status, 401);
   assert.equal((await req(a.port, '/', { host: `[::1]:${a.port}`, cookie }, 'GET', '::1')).status, 403);
@@ -208,7 +218,7 @@ test('a non-loopback address is refused; so are proxy settings', async () => {
 
 test('the served floor never takes the local cookie', async () => {
   const a = await local();
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   const served = await start({
     listen: { host: '127.0.0.1', port: 0 }, publicOrigin: 'https://edwin.example', host: 'edwin.example', trustedProxy: '127.0.0.1',
     secret: Buffer.from('x'.repeat(48)), webRoot: web, editSocket: sockPath,
@@ -223,13 +233,13 @@ test('the served floor never takes the local cookie', async () => {
 
 test('nothing secret is logged', async () => {
   const a = await local();
-  const cookie = await signIn(a);
+  const { cookie, ticket, offer } = await signIn(a);
   await req(a.port, '/', { host: a.host });
   await req(a.port, `${LOGIN}?key=${a.key}`, { host: a.host });
   await req(a.port, '/', { host: a.host, cookie });
   const all = logged.join('\n');
   assert.match(all, /login/);
-  for (const secret of [a.key, cookie.split('=')[1], a.url.hostname]) assert.ok(!all.includes(secret), 'a secret in the log');
+  for (const secret of [a.key, cookie.split('=')[1], ticket, a.url.hostname]) assert.ok(!all.includes(secret), 'a secret in the log');
 });
 
 test('edwin-front --local prints the link on stdout only, and refuses a proxy setting', async () => {
@@ -254,4 +264,90 @@ test('edwin-front --local prints the link on stdout only, and refuses a proxy se
   assert.equal(wide.code, 1);
   assert.match(wide.err, /127\.0\.0\.1 or ::1 only/);
   assert.equal(wide.out, '');
+});
+
+test('the cookie alone fetches the static client but never opens /edit: the tab ticket is required', async () => {
+  const a = await local();
+  const { cookie, ticket } = await signIn(a);
+  const h = { host: a.host, cookie, origin: a.origin };
+  assert.equal((await req(a.port, '/', { host: a.host, cookie })).status, 200, 'the static client');
+  const wrong = ticket.replace(/^./, c => (c === '0' ? '1' : '0'));
+  for (const [offer, p, why] of [
+    [[], '/edit', 'no ticket'],
+    [[PROTOCOL], '/edit', 'the protocol without a ticket'],
+    [[`${PROTOCOL}.${ticket}`], '/edit', 'a ticket without the protocol'],
+    [[PROTOCOL, `${PROTOCOL}.${wrong}`], '/edit', 'a wrong ticket'],
+    [[PROTOCOL, `${PROTOCOL}.${ticket}`, `${PROTOCOL}.${wrong}`], '/edit', 'two tickets'],
+    [[PROTOCOL, `${PROTOCOL}.${ticket.toUpperCase()}`], '/edit', 'a ticket in capitals'],
+    [[], `/edit?ticket=${ticket}`, 'a ticket in the URL'],
+  ] as [string[], string, string][]) await assert.rejects(upgrade(a.port, h, p, offer).opened, /HTTP 401/, why);
+  const b = await local();
+  const other = await signIn(b);
+  await assert.rejects(upgrade(a.port, h, '/edit', other.offer).opened, /HTTP 401/, "another front's ticket");
+  const c = upgrade(a.port, h, '/edit', [PROTOCOL, `${PROTOCOL}.${ticket}`]);
+  await c.opened;
+  c.ws.close();
+});
+
+test('a clean stop closes /edit with 4000, which tells the page to forget its ticket', async () => {
+  const a = await local();
+  const { cookie, offer } = await signIn(a);
+  const c = upgrade(a.port, { host: a.host, cookie, origin: a.origin }, '/edit', offer);
+  await c.opened;
+  await fronts.splice(fronts.indexOf(a.f), 1)[0].stop();
+  assert.equal((await c.closed).code, CLOSE.LOCAL_STOPPED);
+  const page = fs.readFileSync(fileURLToPath(new URL('../console/index.html', import.meta.url)), 'utf8');
+  assert.match(page, /e\.code === 4000\) try \{ sessionStorage\.removeItem\(ticketKey\)/, 'the console page forgets it on 4000');
+  assert.ok(page.includes(`'${TICKET_KEY}'`) && page.includes(`'${PROTOCOL}', '${PROTOCOL}.' + ticket`), 'and offers it as the front expects');
+});
+
+test("edwind's socket must be this user's, with no write for group or others, and no link", async () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-front-sock-'));
+  const sock = path.join(other, 'edit.sock');
+  const srv = net.createServer(s => s.destroy());
+  await new Promise<void>(r => srv.listen(sock, () => r()));
+  try {
+    fs.chmodSync(sock, 0o600);
+    assert.equal(untrustedSocket(sock), null);
+    fs.chmodSync(other, 0o777);
+    assert.match(untrustedSocket(sock)!, /directory of yours/);
+    await assert.rejects(startLocal({ listen: { host: '127.0.0.1', port: 0 }, webRoot: web, editSocket: sock }, () => {}), /directory of yours/);
+    fs.chmodSync(other, 0o700);
+    fs.chmodSync(sock, 0o666);
+    assert.match(untrustedSocket(sock)!, /socket of yours/);
+    fs.chmodSync(sock, 0o600);
+    fs.symlinkSync(sock, path.join(other, 'link.sock'));
+    assert.match(untrustedSocket(path.join(other, 'link.sock'))!, /socket of yours/);
+    assert.match(untrustedSocket(path.join(other, 'missing.sock'))!, /ENOENT/);
+    /* Checked again before each relay: a socket made writable after the start is not used. */
+    const a = await local();
+    const { cookie, offer } = await signIn(a);
+    fs.chmodSync(sockPath, 0o622);
+    const c = upgrade(a.port, { host: a.host, cookie, origin: a.origin }, '/edit', offer);
+    assert.equal((await c.closed).code, CLOSE.UNAVAILABLE);
+  } finally {
+    fs.chmodSync(sockPath, 0o600);
+    srv.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test('Expect: the gate answers before Node would send 100 Continue or 417', async () => {
+  const a = await local();
+  const { cookie } = await signIn(a);
+  const first = (headers: string) => new Promise<string>((resolve, reject) => {
+    const s = net.connect(a.port, '127.0.0.1', () => s.write(`POST / HTTP/1.1\r\nhost: ${a.host}\r\norigin: ${a.origin}\r\ncontent-length: 5\r\n${headers}\r\n`));
+    let got = '';
+    s.on('data', d => { got += d; if (got.includes('\r\n')) { s.destroy(); resolve(got.split('\r\n', 1)[0]); } });
+    s.on('error', reject);
+  });
+  assert.equal(await first('expect: 100-continue\r\n'), 'HTTP/1.1 401 Unauthorized', '100-continue without the cookie');
+  assert.equal(await first('expect: something\r\n'), 'HTTP/1.1 401 Unauthorized', 'another expectation without the cookie');
+  assert.equal(await first(`expect: 100-continue\r\ncookie: ${cookie}\r\n`), 'HTTP/1.1 100 Continue', 'with the cookie');
+  assert.equal(await first(`expect: something\r\ncookie: ${cookie}\r\n`), 'HTTP/1.1 417 Expectation Failed', 'with the cookie');
+});
+
+test('Host and Origin follow the browser: no default port', () => {
+  assert.deepEqual(localAuthority('edwin-ab.localhost', 80), { host: 'edwin-ab.localhost', origin: 'http://edwin-ab.localhost' });
+  assert.deepEqual(localAuthority('edwin-ab.localhost', 8080), { host: 'edwin-ab.localhost:8080', origin: 'http://edwin-ab.localhost:8080' });
 });

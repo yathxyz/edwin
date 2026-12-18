@@ -3,9 +3,10 @@
 ## Unreleased
 
 - `edwin --web`: attached Edwin in your own browser, with no proxy. It starts your edwind (or uses the one
-  running) and serves edwin-web on loopback only, under a host name drawn at each start. It prints a link whose
-  one-time key is exchanged for an HttpOnly, SameSite=Strict session cookie. Every request and WebSocket upgrade
-  needs that cookie, the exact Host and, where the served mode requires one, the exact Origin. This is
+  running) and serves edwin-web on loopback only, under a host name drawn at each start; it is meant for a
+  single-user machine. It prints a link whose one-time key is exchanged for an HttpOnly, SameSite=Strict session
+  cookie and a ticket kept in that tab's sessionStorage. Every request needs the cookie; `/edit` also needs the
+  ticket. Host and Origin must match exactly, and edwind's socket must be yours and writable by no one else. This is
   `edwin-front --local`; it refuses a non-loopback address and any proxy setting. The served mode
   (`services.edwind.front`) is unchanged. See `docs/standalone.md` and `docs/design/front-local.md`.
 

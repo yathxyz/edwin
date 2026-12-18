@@ -952,6 +952,34 @@ in
         touch $out
       '';
 
+  # edwin --web's launcher (edwin-web-local) refuses an edwind socket, or its directory, that is not the user's own
+  # or that others can write, or that is a link, before it asks anything of it; also when EDWIND_CONFIG names it.
+  # The script alone, without building the program.
+  edwin-web-local =
+    let
+      web = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.passthru.webLocal;
+    in
+    pkgs.runCommand "edwin-web-local" { } ''
+      refused() {
+        if "$@" 2>err; then echo "not refused: $*"; exit 1; fi
+        grep -q 'writable by no one else; not using it' err || { cat err; exit 1; }
+      }
+      mkdir -p run/edwin && run=$PWD/run
+      chmod 777 run/edwin
+      XDG_RUNTIME_DIR=$run refused ${web}
+      chmod 720 run/edwin
+      XDG_RUNTIME_DIR=$run refused ${web}
+      chmod 700 run/edwin
+      ln -s /nonexistent run/edwin/edit.sock
+      XDG_RUNTIME_DIR=$run refused ${web}
+      rm run/edwin/edit.sock
+      mkdir -m 777 open
+      echo "{\"socket\":\"$PWD/open/edit.sock\",\"notesDir\":\"$PWD\",\"stateDir\":\"$PWD\",\"configDir\":\"$PWD\"}" > edit.json
+      EDWIND_CONFIG=$PWD/edit.json refused ${web}
+      ${web} --help | grep -q '^Usage: edwin --web'
+      touch $out
+    '';
+
   # Installed Scheme, in standalone and attached terminals. Only the synthetic mail and hub fixtures are inputs.
   edwin-notmuch =
     pkgs.runCommand "edwin-notmuch"

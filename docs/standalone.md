@@ -31,14 +31,17 @@ http://edwin-3f9c….localhost:43261/.edwin/login?key=…
 
 It starts your own edwind as `edwin --daemon` does, unless one already answers on
 `$XDG_RUNTIME_DIR/edwin/edit.sock`. It then serves Edwin on loopback only (127.0.0.1 and ::1, on a free port)
-until you press Ctrl-C; edwind keeps running. Open the link in your browser. The first visit exchanges the link's
-key for a session cookie and loads the editor. The link does not work a second time, so for another browser, or
-after closing this one, stop it and run `edwin --web` again. `--listen 127.0.0.1:PORT` (or `[::1]:PORT`) picks
+until you press Ctrl-C; edwind keeps running. Open the link in your browser. The first visit signs that tab in
+and loads the editor. Reloading the tab keeps it signed in. The link does not work a second time, and a new tab
+opened on the same address cannot reach edwind. For another tab or browser, run `edwin --web` again; each run
+prints its own link, and all of them attach to the same edwind. `--listen 127.0.0.1:PORT` (or `[::1]:PORT`) picks
 the port; any other address is refused.
 
-The link is printed to this terminal only. Anyone who has it before you use it can open your editor as you, and
+`edwin --web` is meant for a single-user machine. The link is printed to this terminal only. Anyone who has it before you use it can open your editor as you, and
 that includes running programs as your user. Do not paste it elsewhere. Other users on the machine cannot use the
-session. Programs running as you can, as they can use your files anyway. The browser must resolve `*.localhost`
+session. Programs running as you can, as they can use your files anyway. Once you stop it, another user on a
+shared machine could take over its address, so close its tabs when you stop it. edwind's socket and its directory
+must be yours and writable by no one else, or `edwin --web` refuses to use them. The browser must resolve `*.localhost`
 to loopback, as current Chromium and Firefox do. [The design note](design/front-local.md) lists what is checked
 and why.
 

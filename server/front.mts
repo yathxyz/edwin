@@ -12,13 +12,14 @@
 // Local mode (`--local`, startLocal) is the same front for one user's browser on this machine, with no proxy: it
 // listens on loopback only (127.0.0.1 and ::1 on one port), on a host name drawn at each start
 // (edwin-<32 hex>.localhost, since cookies are not isolated by port), and prints a link whose one-time key is
-// exchanged for a session cookie (HttpOnly, SameSite=Strict, host-only). Every request but that exchange carries the
-// cookie, and the target, Host and Origin checks are the served mode's own. The modes share no state: the served
+// exchanged for a session cookie (HttpOnly, SameSite=Strict, host-only) and a ticket the page keeps in this tab's
+// sessionStorage. Every request but that exchange carries the cookie; /edit also offers the ticket as a subprotocol,
+// since a cookie is shared by every port of its host. The target, Host and Origin checks are the served mode's own. The modes share no state: the served
 // floor never reads a cookie, and local mode takes no proxy setting. docs/design/front-local.md has the threat model.
 //
 // Close codes, in the order they are checked: a failed connect is 1013; a binary frame or a text frame holding a
 // newline is 1003; a frame or a line over MAX_LINE is 1009; edwind closing its end is 1011; edwin-front stopping is
-// 1012; a browser silent for WS_DEAD_MS is 1001.
+// 1012 (4000 in local mode, which tells the page to forget its ticket); a browser silent for WS_DEAD_MS is 1001.
 //
 //   edwin-front --config front.json
 //   edwin-front --local --web-root DIR --edit-socket SOCK [--listen 127.0.0.1:PORT | --listen [::1]:PORT]
@@ -49,7 +50,7 @@ const TOTAL_MAX = 128 << 20;
 const DEPTH_MAX = 16;
 const LISTEN = /^(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([0-9]{1,5})$/;
 
-export const CLOSE = { GOING_AWAY: 1001, UNSUPPORTED: 1003, TOO_BIG: 1009, LOST: 1011, RESTART: 1012, UNAVAILABLE: 1013 } as const;
+export const CLOSE = { GOING_AWAY: 1001, UNSUPPORTED: 1003, TOO_BIG: 1009, LOST: 1011, RESTART: 1012, UNAVAILABLE: 1013, LOCAL_STOPPED: 4000 } as const;
 
 export interface FrontConfig {
   listen: { host: string; port: number };
@@ -93,7 +94,7 @@ const canonicalIp = (ip: string) => (ip.startsWith('::ffff:') && net.isIPv4(ip.s
 
 /* ---------- the floor ---------- */
 export type Deny = 'source' | 'target' | 'secret' | 'host' | 'origin';
-export type LocalDeny = 'source' | 'target' | 'host' | 'origin' | 'key' | 'session';
+export type LocalDeny = 'source' | 'target' | 'host' | 'origin' | 'key' | 'session' | 'ticket';
 
 const one = (req: IncomingMessage, name: string): string | undefined => { const v = req.headersDistinct[name]; return v && v.length === 1 ? v[0] : undefined; };
 
@@ -238,24 +239,46 @@ export interface Front { server: http.Server; stop(): Promise<void> }
 /* A mode's decision on a request or an upgrade: refuse it with STATUS, or (a request only) answer it itself. */
 type Gate = (req: IncomingMessage, res: ServerResponse | null) => { status: 401 | 403; why: string } | 'answered' | null;
 
-/* GATE on every request and upgrade of SERVERS, then edwin-web from memory or /edit's relay; returns the stop. */
-function handle(servers: http.Server[], assets: Map<string, Asset>, editSocket: string, gate: Gate, log: Log): () => Promise<void> {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINE, perMessageDeflate: false, clientTracking: false });
+/* What local mode adds to handle(); the served mode passes none of it. */
+interface LocalHandling {
+  /* The close code a stop sends. */
+  stopCode: number;
+  /* The subprotocol the handshake answers with (never the ticket the browser offered beside it). */
+  protocol: string;
+  /* Why edwind's socket is not to be trusted now, or null. */
+  untrusted: () => string | null;
+}
+
+/* GATE on every request and upgrade of SERVERS, then edwin-web from memory or /edit's relay; returns the stop. In
+   local mode GATE also runs before Node would answer `Expect` (100 Continue, 417) on its own. */
+function handle(servers: http.Server[], assets: Map<string, Asset>, editSocket: string, gate: Gate, log: Log, local?: LocalHandling): () => Promise<void> {
+  const wss = new WebSocketServer({
+    noServer: true, maxPayload: MAX_LINE, perMessageDeflate: false, clientTracking: false,
+    ...(local ? { handleProtocols: () => local.protocol } : {}),
+  });
   const stops = new Map<WebSocket, (code: number, reason: string) => void>();
   const refuse = (socket: Duplex, status: string) => { socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); };
+  /* The gate's answer to a request; true when it may go on. */
+  const admit = (req: IncomingMessage, res: ServerResponse) => {
+    const g = gate(req, res);
+    if (g === 'answered') return false;
+    if (g) { log('deny', { why: g.why }); res.writeHead(g.status, HEADERS).end(g.status === 401 ? 'unauthorized\n' : 'forbidden\n'); return false; }
+    return true;
+  };
   for (const server of servers) {
-    server.on('request', (req: IncomingMessage, res: ServerResponse) => {
-      const g = gate(req, res);
-      if (g === 'answered') return;
-      if (g) { log('deny', { why: g.why }); res.writeHead(g.status, HEADERS).end(g.status === 401 ? 'unauthorized\n' : 'forbidden\n'); return; }
-      serve(assets, req, res);
-    });
+    server.on('request', (req: IncomingMessage, res: ServerResponse) => { if (admit(req, res)) serve(assets, req, res); });
+    if (local) {
+      server.on('checkContinue', (req: IncomingMessage, res: ServerResponse) => { if (admit(req, res)) { res.writeContinue(); serve(assets, req, res); } });
+      server.on('checkExpectation', (req: IncomingMessage, res: ServerResponse) => { if (admit(req, res)) res.writeHead(417, HEADERS).end(); });
+    }
     server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
       socket.on('error', () => socket.destroy());
       const g = gate(req, null);
       if (g && g !== 'answered') { log('deny', { why: g.why, upgrade: true }); return refuse(socket, g.status === 401 ? '401 Unauthorized' : '403 Forbidden'); }
       if (req.url!.split('?', 1)[0] !== ROUTE) return refuse(socket, '404 Not Found');
       wss.handleUpgrade(req, socket, head, ws => {
+        const why = local?.untrusted();
+        if (why) { log('untrusted-socket'); ws.close(CLOSE.UNAVAILABLE, 'edwind socket not trusted'); return; }
         log('open');
         stops.set(ws, relay(editSocket, ws, log));
         ws.on('close', () => stops.delete(ws));
@@ -263,7 +286,7 @@ function handle(servers: http.Server[], assets: Map<string, Asset>, editSocket: 
     });
   }
   return () => new Promise<void>(done => {
-    for (const stop of stops.values()) stop(CLOSE.RESTART, 'edwin-front restarting');
+    for (const stop of stops.values()) stop(local ? local.stopCode : CLOSE.RESTART, local ? 'edwin --web stopped' : 'edwin-front restarting');
     let left = servers.length;
     for (const server of servers) { server.close(() => { if (--left === 0) done(); }); server.closeIdleConnections(); }
   });
@@ -292,6 +315,10 @@ export function start(cfg: FrontConfig, log: Log): Promise<Front> {
 /* ---------- local mode ---------- */
 export const LOGIN = '/.edwin/login';
 export const SESSION_COOKIE = 'edwin-local';
+/* The /edit subprotocol the page offers, with `edwin-local.<ticket>` beside it, and the sessionStorage key that
+   holds the ticket (console/index.html). */
+export const PROTOCOL = 'edwin-local';
+export const TICKET_KEY = 'edwin-local-ticket';
 const LOOPBACK = ['127.0.0.1', '::1'];
 const SECRET_HEX = /^[0-9a-f]{64}$/;
 
@@ -308,6 +335,41 @@ export interface LocalFront extends Front {
   /* http://edwin-<32 hex>.localhost:PORT/.edwin/login?key=<64 hex>: works once. Print it; never log it. */
   link: string;
 }
+
+/* The Host and Origin a browser sends for NAME on PORT: without the port when it is the scheme's default. */
+export function localAuthority(name: string, port: number): { host: string; origin: string } {
+  const u = new URL(`http://${name}:${port}`);
+  return { host: u.host, origin: u.origin };
+}
+
+/* Why SOCK is not to be trusted as this user's edwind, or null: it and its directory must be this user's, with no
+   write for group or others, and neither a symbolic link. */
+export function untrustedSocket(sock: string): string | null {
+  const uid = process.geteuid!(), dir = path.dirname(sock);
+  const bad = (st: fs.Stats) => st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o022) !== 0;
+  try {
+    const d = fs.lstatSync(dir);
+    if (!d.isDirectory() || bad(d)) return `${dir} must be a directory of yours that only you can write`;
+    const s = fs.lstatSync(sock);
+    if (!s.isSocket() || bad(s)) return `${sock} must be a socket of yours that only you can write`;
+  } catch (e) { return `${sock}: ${(e as NodeJS.ErrnoException).code}`; }
+  return null;
+}
+
+/* The ticket among the /edit subprotocols: exactly PROTOCOL and one `PROTOCOL.<64 hex>`, else undefined. */
+function offeredTicket(req: IncomingMessage): string | undefined {
+  const offered = (req.headersDistinct['sec-websocket-protocol'] || []).flatMap(h => h.split(',')).map(p => p.trim());
+  const tickets = offered.filter(p => p.startsWith(PROTOCOL + '.'));
+  if (!offered.includes(PROTOCOL) || tickets.length !== 1) return undefined;
+  return tickets[0].slice(PROTOCOL.length + 1);
+}
+
+/* The exchange's answer: the page stores the ticket in this tab's sessionStorage, then leaves for a clean `/`. */
+const loginPage = (ticket: string) => `<!doctype html><meta charset="utf-8"><title>Edwin</title><script>
+try { sessionStorage.setItem(${JSON.stringify(TICKET_KEY)}, ${JSON.stringify(ticket)}); location.replace('/'); }
+catch (e) { document.documentElement.textContent = 'Edwin cannot sign in: this browser keeps no session storage for the page.'; }
+</script>
+`;
 
 const isLoopbackPeer = (ip: string) => { ip = canonicalIp(ip); return ip === '::1' || (net.isIPv4(ip) && ip.startsWith('127.')); };
 const digest = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest();
@@ -332,8 +394,12 @@ function sessionCookie(req: IncomingMessage): string | undefined {
 export async function startLocal(cfg: LocalConfig, log: Log): Promise<LocalFront> {
   if (!LOOPBACK.includes(cfg.listen.host)) throw new Error(`local mode listens on 127.0.0.1 or ::1 only, not ${cfg.listen.host}`);
   const assets = loadAssets(cfg.webRoot);
+  const why = untrustedSocket(cfg.editSocket);
+  if (why) throw new Error(why);
   const key = crypto.randomBytes(32).toString('hex'), session = crypto.randomBytes(32).toString('hex');
-  const keyHash = digest(key), sessionHash = digest(session);
+  /* The cookie only fetches the static client; /edit also needs this, which only the signed-in tab holds. */
+  const ticket = crypto.randomBytes(32).toString('hex');
+  const keyHash = digest(key), sessionHash = digest(session), ticketHash = digest(ticket);
   let keyUsed = false;
   /* Cookies are not isolated by port: a name drawn here keeps the cookie from every other loopback server. */
   const name = `edwin-${crypto.randomBytes(16).toString('hex')}.localhost`;
@@ -350,15 +416,19 @@ export async function startLocal(cfg: LocalConfig, log: Log): Promise<LocalFront
         || !SECRET_HEX.test(given[0]) || !sameSecret(given[0], keyHash)) return { status: 403, why: 'key' };
       keyUsed = true;
       log('login');
-      /* To a clean `/`: the key leaves the address bar, and it is spent anyway. */
-      res.writeHead(303, {
-        ...HEADERS, 'cache-control': 'no-store', location: '/',
+      const body = Buffer.from(loginPage(ticket));
+      res.writeHead(200, {
+        ...HEADERS, 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8', 'content-length': body.length,
         'set-cookie': `${SESSION_COOKIE}=${session}; Path=/; HttpOnly; SameSite=Strict`,
-      }).end();
+      }).end(body);
       return 'answered';
     }
     const got = sessionCookie(req);
     if (got === undefined || !SECRET_HEX.test(got) || !sameSecret(got, sessionHash)) return { status: 401, why: 'session' };
+    if (!res) {
+      const t = offeredTicket(req);
+      if (t === undefined || !SECRET_HEX.test(t) || !sameSecret(t, ticketHash)) return { status: 401, why: 'ticket' };
+    }
     return null;
   };
   const other = cfg.listen.host === '127.0.0.1' ? '::1' : '127.0.0.1';
@@ -381,9 +451,9 @@ export async function startLocal(cfg: LocalConfig, log: Log): Promise<LocalFront
         throw new Error(`cannot listen on ${other} port ${port} as well (${code})`);
       }
     }
-    host = `${name}:${port}`;
-    origin = `http://${host}`;
-    const stop = handle(servers, assets, cfg.editSocket, gate, log);
+    ({ host, origin } = localAuthority(name, port));
+    const stop = handle(servers, assets, cfg.editSocket, gate, log,
+      { stopCode: CLOSE.LOCAL_STOPPED, protocol: PROTOCOL, untrusted: () => untrustedSocket(cfg.editSocket) });
     log('listen', { local: true, addresses: servers.map(s => (s.address() as net.AddressInfo).address), port, assets: assets.size });
     return { server: primary, servers, stop, link: `${origin}${LOGIN}?key=${key}` };
   }
