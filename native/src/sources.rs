@@ -211,6 +211,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("vc-write.scm", include_str!("../../scm/vc-write.scm")),
     ("worktree-git.scm", include_str!("../../scm/worktree-git.scm")),
     ("vc-conflict.scm", include_str!("../../scm/vc-conflict.scm")),
+    ("save-place.scm", include_str!("../../scm/save-place.scm")),
     ("lispy.scm", include_str!("../../scm/lispy.scm")),
     ("markdown-edit.scm", include_str!("../../scm/markdown-edit.scm")),
     ("markdown-html.scm", include_str!("../../scm/markdown-html.scm")),

@@ -1,4 +1,4 @@
-/* The rest of the daily desktop stack: savehist, save-place, recentf and prescient persistence,
+/* The rest of the daily desktop stack: savehist and prescient persistence, the save-place and recentf stores,
    yasnippet, the Modus theme commands, project inventory and search,
    the which-key delay, Evil state cursors and snipe highlights.
    Loads before evil-ex.ts (boot evaluates init.scm, which uses define-snippet and the
@@ -9,7 +9,7 @@ type StackSnippet = { template: string; doc: string };
 type StackSavehist = { kinds?: Record<string, unknown>; mini?: unknown; ex?: unknown; search?: unknown; kills?: unknown };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
-const { D, CMD } = L;
+const { D } = L;
 const cur = () => E.current;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const nameOf = (x: SchemeValue) => x instanceof Sym ? x.name : str(x);
@@ -40,15 +40,9 @@ const persistent = (f: () => void) => { readers.push(f); f(); };
 Ed.reloadPersistent = () => { for (const f of readers) { try { f(); } catch (e) { console.error(e); } } };
 const flushAll = () => { for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } } };
 host.onSuspend(flushAll);
-const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 
 L.defvar('savehist-mode', true, 'Non-#f keeps the minibuffer histories (M-x, files, buffers, ex, search) across reloads.');
-L.defvar('save-place-mode', true, 'Non-#f puts point back where it was the last time a file was visited.');
-L.defvar('save-place-ignore-files-regexp', '(^|/)(COMMIT_EDITMSG|MERGE_MSG|TAG_EDITMSG|EDIT_DESCRIPTION|git-rebase-todo|addp-hunk-edit\\.diff|svn-commit\\.tmp)$', 'Files whose place is not restored or kept (a regexp on the file name): the messages git and others hand to $EDITOR start at the top, as in Emacs and Vim.');
-L.defvar('save-place-limit', 600, 'How many files save-place remembers; the least recently visited go first.');
 L.defvar('savehist-additional-variables', listOf([intern('kill-ring'), intern('search-ring')]), 'What savehist keeps besides the minibuffer histories: kill-ring (the last 40 kills) and search-ring.');
-L.defvar('recentf-mode', true, 'Non-#f orders find-file and consult-recent-file by last visit.');
-L.defvar('recentf-max-saved-items', 300, 'How many recently visited files are remembered.');
 L.defvar('prescient-persist-mode', true, 'Non-#f keeps the prescient frequency table (M-x, buffers, files) across reloads.');
 L.defvar('which-key-idle-delay', 1.0, 'Seconds a prefix key waits before its bindings are listed in the echo area.');
 L.defvar('evil-want-C-u-delete', true, 'Non-#f: C-u in Insert state deletes back to the indentation; #f: C-u is the prefix argument (init.scm binds it).');
@@ -138,31 +132,103 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
   });
 }
 
-/* ---------- save-place and recentf ---------- */
-/* File -> point, the least recently visited first (a file moves to the end when visited). */
-/* With a file system (host.files) the keys are absolute paths, and a file is offered by its label (relative
-   to the working directory, or under ~), which visit resolves again. */
-const places: Record<string, number> = Object.create(null);
+/* ---------- save-place and recentf: the stores ----------
+   The policy is Scheme (scm/save-place.scm): what is recorded and when, the limits, the ignored files and when point
+   is put back. Here are the stores: edwin:places maps a file to its 0-based point, the least recently visited first;
+   edwin:recentf lists files, the most recently visited first. Scheme never names a path: each primitive takes a live
+   buffer and acts on the file it visits. The host bounds what is read back and what is kept. */
+const STORE_MAX_ENTRIES = 5000, STORE_MAX_PATH = 4096, STORE_MAX_BYTES = 1 << 22;
+const places = new Map<string, number>();
 let recent: string[] = [];
+const storable = (f: unknown): f is string => typeof f === 'string' && f !== '' && f.length <= STORE_MAX_PATH;
+/* A table as stored, or DFLT when it is larger than STORE_MAX_BYTES or not JSON. */
+const stored = (k: string, dflt: unknown) => {
+  try { const v = host.storage.get('edwin:' + k); if (v !== null && v.length > STORE_MAX_BYTES) return dflt; } catch (e) { /* Meta falls back */ }
+  return Meta.get(k, dflt);
+};
 persistent(() => {
-  for (const k of Object.keys(places)) delete places[k];
-  Object.assign(places, Meta.get('places', {}));
-  recent = ((Meta.get('recentf', []) as unknown[] | null) || []).filter(s => typeof s === 'string');
+  places.clear();
+  const p = stored('places', null);
+  if (p && typeof p === 'object' && !Array.isArray(p))
+    for (const [f, pt] of Object.entries(p).filter(([f, pt]) => storable(f) && Number.isSafeInteger(pt) && pt >= 0).slice(-STORE_MAX_ENTRIES))
+      places.set(f, pt);
+  const r = stored('recentf', null);
+  recent = Array.isArray(r) ? [...new Set(r.filter(storable))].slice(0, STORE_MAX_ENTRIES) : [];
 });
 const fsys = (): Partial<EdHostFiles> | null => host.files || null;
 const label = (f: string) => (fsys() && fsys()!.label ? fsys()!.label!(f) : f);
-function placeOf(name: string, pt: number) { delete places[name]; places[name] = pt; }
-/* Keep save-place-limit files, dropping those deleted from the store and not open in a buffer. */
+/* How many of NEWEST (the most recent first) fit in STORE_MAX_BYTES of JSON, with room for a point each. */
+const fitting = (newest: string[]) => {
+  let n = 0, bytes = 2;
+  for (const f of newest) { bytes += JSON.stringify(f).length + 24; if (bytes > STORE_MAX_BYTES) break; n++; }
+  return n;
+};
+/* Drop files deleted from the store and not open in a buffer, then the oldest past what fits. */
 const savePlaces = later(() => {
   if (!fsys() && !host.asyncFiles) {
     const all = new Set(Ed.Store.list());
     for (const b of E.buffers) if (b.file) all.add(b.file);
-    for (const f of Object.keys(places)) if (!all.has(f)) delete places[f];
+    for (const f of [...places.keys()]) if (!all.has(f)) places.delete(f);
   }
-  const keys = Object.keys(places), max = Math.max(0, Number(L.get('save-place-limit')) || 0);
-  for (const f of keys.slice(0, Math.max(0, keys.length - max))) delete places[f];
-  Meta.set('places', places);
+  const keys = [...places.keys()], keep = fitting(keys.slice().reverse());
+  for (const f of keys.slice(0, keys.length - keep)) places.delete(f);
+  Meta.set('places', Object.fromEntries(places));
 }, 1000);
+const saveRecent = later(() => { recent.length = Math.min(recent.length, fitting(recent)); Meta.set('recentf', recent); }, 500);
+
+/* The file BUFFER visits, when it is live and visits one the stores can hold; else null. */
+function storeKey(x: SchemeValue, who: string): string | null {
+  if (!(x instanceof Ed.Buffer)) return signal('wrong-type-argument', who + ': expected a buffer, got', x);
+  const b = x as EdBuffer;
+  return Ed.bufferLive(b) && storable(b.file) ? b.file : null;
+}
+/* A limit Scheme gives, as a count from 0 to STORE_MAX_ENTRIES. */
+function storeLimit(x: SchemeValue, who: string): number {
+  if (typeof x === 'bigint') return x > 0n ? STORE_MAX_ENTRIES : 0;
+  if (typeof x !== 'number') return signal('wrong-type-argument', who + ': expected a number, got', x);
+  return Number.isNaN(x) ? 0 : Math.max(0, Math.min(STORE_MAX_ENTRIES, Math.floor(x)));
+}
+D('%save-place-get', 'BUFFER', 'The point save-place remembers for the file BUFFER visits (1-based), or #f. A killed buffer or one visiting no file has none.',
+  ([b]: SchemeValue[]) => { const f = storeKey(b, '%save-place-get'), pt = f === null ? undefined : places.get(f); return pt === undefined ? false : pt + 1; });
+D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file it visits, as the most recently visited, keeping at most LIMIT files (at most 5000). #f, recording nothing, when BUFFER is killed or visits no file.",
+  ([b, limit]: SchemeValue[]) => {
+    const f = storeKey(b, '%save-place-record!'), max = storeLimit(limit, '%save-place-record!');
+    if (f === null) return false;
+    places.delete(f); places.set(f, (b as EdBuffer).pt);
+    for (const k of places.keys()) { if (places.size <= max) break; places.delete(k); }
+    savePlaces(); return true;
+  });
+D('%recentf-record!', 'BUFFER LIMIT', 'Put the file BUFFER visits first in the recent files, keeping at most LIMIT (at most 5000). #f, recording nothing, when BUFFER is killed or visits no file.',
+  ([b, limit]: SchemeValue[]) => {
+    const f = storeKey(b, '%recentf-record!'), max = storeLimit(limit, '%recentf-record!');
+    if (f === null) return false;
+    recent = [f, ...recent.filter(x => x !== f)].slice(0, max);
+    saveRecent(); return true;
+  });
+D('%recentf-cleanup!', '', 'Forget the recent files that no longer exist; remote files are kept. The number forgotten.', () => {
+  const was = recent.length;
+  if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
+  else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
+  saveRecent(); return was - recent.length;
+});
+
+/* The policy runs with BUFFER current. Whatever it raises, a quit too, is reported, and the visit, save, kill or
+   command that called it goes on: the policy can keep something from being recorded, never stop the user. */
+function policy(b: EdBuffer, run: () => void) {
+  const was = E.current; E.current = b;
+  try { L.resetOps(); run(); }
+  catch (e) { try { Ed.reportError(e); } catch (e2) { console.error(e2); } }
+  finally { E.current = was; }
+}
+function runFileFunctions(hook: string, b: EdBuffer, args: SchemeValue[]) {
+  let fns: SchemeValue[] = [];
+  policy(b, () => { fns = L.hookFns(hook); });
+  for (const f of fns) policy(b, () => { L.apply(f, args); });
+}
+L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER and FRESH each time a file is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before the buffer is shown and before find-file-hook (save-place puts point back here). An error is reported and the visit goes on.');
+L.defvar('after-write-functions', NIL, 'Procedures called with BUFFER, current, after BUFFER is written to the file it visits. An error is reported and the save goes on.');
+H.visited = (b, _name, fresh) => { if (Ed.bufferLive(b) && b.file) runFileFunctions('find-file-functions', b, [b, !!fresh]); };
+H.wrote = (b, name) => { if (Ed.bufferLive(b) && b.file === name) runFileFunctions('after-write-functions', b, [b]); };
 
 /* Show a filename on one line, distinguishing a raw Unix byte from a literal backslash escape. */
 const escapeInPath = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\udc80-\udcff]/gu;
@@ -174,26 +240,10 @@ function displayPath(s: string) {
   });
 }
 
-const saveRecent = later(() => Meta.set('recentf', recent), 500);
-function touchRecent(name: string) {
-  if (!truthy(L.get('recentf-mode'))) return;
-  const i = recent.indexOf(name);
-  if (i >= 0) recent.splice(i, 1);
-  recent.unshift(name);
-  const max = Number(L.get('recentf-max-saved-items')) || 300;
-  if (recent.length > max) recent.length = max;
-  saveRecent();
-}
-const placeIgnored = (name: string) => { const re = L.get('save-place-ignore-files-regexp'); try { return typeof re === 'string' && re !== '' && new RegExp(re).test(name); } catch (e) { return false; } };
-H.visited = (b, name, fresh) => {
-  touchRecent(name);
-  if (fresh && truthy(L.get('save-place-mode')) && !placeIgnored(name) && own(places, name) && typeof places[name] === 'number') { b.pt = Math.max(0, Math.min(b.rope.length, places[name])); placeOf(name, places[name]); }
-};
-H.wrote = (b, name) => touchRecent(name);
 /* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
 H.recentVisits = (verify = true) => {
   const fs = fsys(), names = new Set<string>();
-  const max = Math.min(5000, Math.max(0, Number(L.get('recentf-max-saved-items')) || 300));
+  const max = Math.min(STORE_MAX_ENTRIES, Math.max(0, Number(L.get('recentf-max-saved-items')) || 300));
   for (let i = 0; i < recent.length && i < max; i++) {
     const f = recent[i];
     if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
@@ -215,17 +265,14 @@ H.recentFiles = () => {
   return out;
 };
 D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentVisits!(false)));
-CMD('recentf-cleanup', '', '', 'Forget recent files that no longer exist.', () => {
-  if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
-  else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
-  saveRecent(); return false;
-});
+/* After a command that leaves point in a file buffer elsewhere than remembered, outside the minibuffer, Scheme's
+   save-place-to-alist decides whether to remember it. */
 {
-  const prev = H.postCommand;
+  const prev = H.postCommand, record = intern('save-place-to-alist');
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
     const c = E.current;
-    if (c.file && !E.mini && places[c.file] !== c.pt && !placeIgnored(c.file)) { placeOf(c.file, c.pt); savePlaces(); }
+    if (c.file && !E.mini && places.get(c.file) !== c.pt && L.fnOrNull(record)) policy(c, () => { L.call(record.name, []); });
   };
 }
 
@@ -1120,7 +1167,7 @@ D('%visit-grep-position', 'FILE LINE COL WINDOW RECORD', 'Visit FILE (including 
   const b = E.buffers.find(x => x.file === name) || Ed.getBuffer(name) || Ed.visit(name);
   return b instanceof Promise ? b.then(go) : go(b);
 });
-globalThis.Stack = { Meta, places: () => places, recent: () => recent, projectScope, projectFiles, displayPath };
+globalThis.Stack = { Meta, projectScope, projectFiles, displayPath };
 
 /* ---------- the echo area: which-key waits, the root carries the Evil state, snipe matches are boxed ---------- */
 /* The bindings of a pending prefix are rendered at once (the echo text is what it always was) and

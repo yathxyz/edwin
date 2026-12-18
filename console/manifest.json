@@ -135,6 +135,7 @@
   "scm/lifecycle-buffers.scm",
   "scm/lifecycle-save.scm",
   "scm/lifecycle-revert.scm",
+  "scm/save-place.scm",
   "scm/saved-layouts.scm",
   "scm/notes-civil.scm",
   "scm/notes-date.scm",

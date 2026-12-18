@@ -245,3 +245,180 @@ test('kill-emacs after file visits flushes the stores', async () => {
   assert.equal(recent()[0], abs('quit.txt'));
   exits.length = 0;
 });
+
+/* ---------- the primitives under the policy, and the policy failing ---------- */
+
+const raises = (src: string, re: RegExp) => assert.throws(() => ev(src), re, src);
+const storeText = () => [host.storage.get('edwin:places'), host.storage.get('edwin:recentf')];
+
+test('find-file-functions get the buffer and whether the visit read the file afresh', async () => {
+  await fresh();
+  write('h.txt', 'x\n');
+  ev(`(define ff-seen '()) (define (ff-record b fresh) (set! ff-seen (cons (list (buffer-file-name b) (eq? b (current-buffer)) fresh) ff-seen)))
+      (add-hook! 'find-file-functions ff-record #t)`);
+  try {
+    await visit('h.txt');
+    Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
+    await visit('h.txt');
+    assert.deepEqual(L.arr(ev('(reverse ff-seen)')).map((x: Edwin) => L.arr(x)), [[abs('h.txt'), true, true], [abs('h.txt'), true, false]]);
+  } finally { ev(`(remove-hook! 'find-file-functions ff-record)`); }
+});
+
+test('the primitives take only a buffer: a path, a name, a symbol or a number is refused and records nothing', async () => {
+  await fresh();
+  const before = storeText();
+  for (const bad of [`"${abs('a.txt')}"`, '"/etc/passwd"', "'a.txt", '42', "'()", '(list (current-buffer))'])
+    for (const call of [`(%save-place-get ${bad})`, `(%save-place-record! ${bad} 10)`, `(%recentf-record! ${bad} 10)`])
+      raises(call, /expected a buffer/);
+  host.suspend();
+  assert.deepEqual(storeText(), before);
+});
+
+test('a buffer visiting no file, a killed one, or one whose file name is too long, has no place and records nothing', async () => {
+  await fresh();
+  write('k.txt', LINES);
+  ev('(define named (get-buffer-create "/etc/passwd"))');
+  assert.equal(ev('(%save-place-get named)'), false);
+  assert.equal(ev('(%save-place-record! named 10)'), false);
+  assert.equal(ev('(%recentf-record! named 10)'), false);
+  ev('(kill-buffer named)');
+  await visit('k.txt');
+  await keys('j');
+  ev('(define killed (current-buffer))');
+  Ed.closeServerBuffer(E.buffers.find((b: Edwin) => b.file === abs('k.txt')));
+  host.suspend();
+  const before = storeText();
+  assert.equal(ev('(%save-place-get killed)'), false);
+  assert.equal(ev('(%save-place-record! killed 10)'), false);
+  assert.equal(ev('(%recentf-record! killed 10)'), false);
+  const long = Ed.getBufferCreate('*long*');
+  long.file = '/' + 'x'.repeat(5000);
+  assert.equal(ev('(%save-place-record! (get-buffer "*long*") 10)'), false);
+  assert.equal(ev('(%recentf-record! (get-buffer "*long*") 10)'), false);
+  long.file = null; Ed.closeServerBuffer(long);
+  host.suspend();
+  assert.deepEqual(storeText(), before, 'nothing recorded');
+  assert.equal('/etc/passwd' in places(), false);
+});
+
+test('limits: a huge one is the host\'s 5000, a negative or NaN one keeps nothing, a non-number is refused', async () => {
+  await fresh();
+  const many = Array.from({ length: 6000 }, (_, i) => abs(`many/${i}.txt`));
+  host.storage.set('edwin:recentf', JSON.stringify(many));
+  host.storage.set('edwin:places', JSON.stringify(Object.fromEntries(many.map((f, i) => [f, i]))));
+  Ed.reloadPersistent();
+  ev('(set! recentf-max-saved-items 1e9) (set! save-place-limit (expt 10 30))');
+  write('lim.txt', LINES);
+  try { await visit('lim.txt'); } finally { ev('(set! recentf-max-saved-items 300) (set! save-place-limit 600)'); }
+  ev('(define lim (current-buffer))');
+  assert.equal(ev('(%recentf-record! lim (expt 10 30))'), true);
+  assert.equal(ev('(%save-place-record! lim 1e300)'), true);
+  host.suspend();
+  assert.equal(recent().length, 5000);
+  assert.equal(recent()[0], abs('lim.txt'));
+  assert.equal(Object.keys(places()).length, 5000);
+  assert.equal(Object.keys(places()).at(-1), abs('lim.txt'));
+  raises('(%recentf-record! lim "10")', /expected a number/);
+  raises('(%save-place-record! lim #t)', /expected a number/);
+  assert.equal(ev('(%recentf-record! lim -5)'), true);
+  assert.equal(ev('(%save-place-record! lim +nan.0)'), true);
+  host.suspend();
+  assert.deepEqual(recent(), []);
+  assert.deepEqual(places(), {});
+});
+
+test('a corrupt store is read as far as it is sound; one past the size bound is read as empty and replaced', async () => {
+  await fresh();
+  write('sound.txt', LINES);
+  host.storage.set('edwin:places', '{"__proto__": 5, "/neg": -1, "/frac": 1.5, "/str": "7", "/big": 1e300, "' + abs('sound.txt') + '": 4}');
+  host.storage.set('edwin:recentf', JSON.stringify([1, null, { a: 1 }, ['x'], '', 'x'.repeat(5000), abs('sound.txt'), abs('sound.txt')]));
+  Ed.reloadPersistent();
+  assert.deepEqual(L.arr(ev('(recentf-list)')), ['sound.txt']);
+  await visit('sound.txt');
+  assert.equal(E.current.pt, 4);
+  host.suspend();
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  assert.deepEqual(Object.keys(places()).filter(f => f.startsWith('/') && f !== abs('sound.txt')), []);
+  assert.equal(Object.getPrototypeOf(places()), Object.prototype);
+  // Text that is not JSON reads as what this session last wrote (Meta's in-memory copy), as before.
+  for (const junk of ['{not json', 'null', '[1,2,3]', '"text"', '42']) {
+    await fresh();
+    host.storage.set('edwin:places', junk); host.storage.set('edwin:recentf', junk);
+    Ed.reloadPersistent();
+    await visit('sound.txt');
+    if (junk !== '{not json') assert.equal(E.current.pt, 0, junk);
+    assert.equal(E.current.file, abs('sound.txt'), junk);
+  }
+  await fresh();
+  const huge = JSON.stringify(Object.fromEntries([[abs('sound.txt'), 4], ...Array.from({ length: 60000 }, (_, i) => [abs('pad/' + 'p'.repeat(64) + i), 1])]));
+  assert.ok(huge.length > 1 << 22);
+  host.storage.set('edwin:places', huge);
+  host.storage.set('edwin:recentf', JSON.stringify(Array.from({ length: 60000 }, (_, i) => abs('pad/' + 'p'.repeat(64) + i))));
+  Ed.reloadPersistent();
+  assert.deepEqual(L.arr(ev('(recentf-list)')), []);
+  await visit('sound.txt');
+  assert.equal(E.current.pt, 0, 'an oversize store is not read');
+  await keys('j');
+  await fresh();
+  assert.deepEqual(places(), { [abs('sound.txt')]: 4 });
+  assert.deepEqual(recent(), [abs('sound.txt')]);
+});
+
+/* Redefines NAMES to raise for the length of BODY. */
+async function failing(names: string[], raise: string, body: () => Promise<void>) {
+  for (const n of names) ev(`(define ${n}--kept ${n}) (define (${n} . _) ${raise})`);
+  try { await body(); } finally { for (const n of names) ev(`(set! ${n} ${n}--kept)`); }
+}
+const POLICY = ['save-place-find-file-hook', 'recentf-track-opened-file', 'save-place-to-alist'];
+
+for (const [what, raise] of [['an error', '(error "policy broke")'], ['a raised non-condition', "(raise 'policy-broke)"], ['a quit', '(keyboard-quit)']]) {
+  test(`${what} in the policy does not stop a visit, its conflict check, a save, a kill or kill-emacs`, async () => {
+    await fresh();
+    write('pv.txt', 'a\n<<<<<<< ours\nb\n=======\nc\n>>>>>>> theirs\n');
+    await visit('pv.txt');
+    ev('(vc-conflict-mode 0)');
+    await keys('j');
+    await fresh();
+    const before = storeText();
+    await failing(POLICY, raise, async () => {
+      await visit('pv.txt');
+      assert.equal(E.current.file, abs('pv.txt'));
+      assert.equal(E.current.text.startsWith('a\n<<<<<<<'), true);
+      assert.equal(E.current.pt, 0, 'not restored');
+      assert.equal(ev('vc-conflict-enabled'), true, 'the conflict check ran');
+      await type('ix');
+      await keys('ESC');
+      await type(':w\n');
+      assert.equal(fs.readFileSync(abs('pv.txt'), 'utf8').startsWith('xa\n'), true);
+      assert.equal(E.current.modified, false);
+      const b = E.current;
+      await type(':bd\n');
+      assert.equal(Ed.bufferLive(b), false, 'killed');
+      await visit('pv.txt');
+      await keys('j j');
+      await keys('<cmd:kill-emacs>');
+      assert.deepEqual(exits, [0]);
+      exits.length = 0;
+      assert.deepEqual(storeText(), before, 'nothing recorded');
+    });
+  });
+}
+
+test('a find-file-functions that is not a list of procedures does not stop a visit', async () => {
+  await fresh();
+  write('junk.txt', LINES);
+  ev("(define ff-kept find-file-functions) (set! find-file-functions 42)");
+  try {
+    await visit('junk.txt');
+    assert.equal(E.current.file, abs('junk.txt'));
+    assert.equal(E.current.text, LINES);
+  } finally { ev('(set! find-file-functions ff-kept)'); }
+  ev("(set! after-write-functions (list 'no-such-procedure 7))");
+  try {
+    await type('ix');
+    await keys('ESC');
+    await type(':w\n');
+    assert.equal(fs.readFileSync(abs('junk.txt'), 'utf8'), 'x' + LINES);
+    assert.equal(E.current.modified, false);
+  } finally { ev("(set! after-write-functions (list 'recentf-track-opened-file))"); }
+});
