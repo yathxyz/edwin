@@ -481,7 +481,8 @@ test('fs-project-files keeps at most three inventory threads alive; a waiting in
     if (wt.workerData?.mode === 'run') {
       const Base = wt.Worker;
       let live = 0, max = 0, made = 0;
-      const note = () => fs.writeFileSync(${JSON.stringify(stats)}, JSON.stringify({ live, max, made }));
+      // Replaced whole, so that the test never reads a half-written file.
+      const note = () => { fs.writeFileSync(${JSON.stringify(stats + '.new')}, JSON.stringify({ live, max, made })); fs.renameSync(${JSON.stringify(stats + '.new')}, ${JSON.stringify(stats)}); };
       wt.Worker = class extends Base {
         constructor(url, options) {
           super(url, options);
