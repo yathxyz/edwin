@@ -1366,7 +1366,20 @@ test('the files of an operation behind a rebase: a pick git stopped as empty in 
   git(dir, '-c', 'sequence.editor=true', 'rebase', '-i', 'main');
   assert.equal(rev(dir, 'CHERRY_PICK_HEAD'), rev(dir, 'REBASE_HEAD'), 'git stopped at the pick it found empty');
   await status(dir);
-  let said = await run('r r');
+  /* the plan reads CHERRY_PICK_HEAD after REBASE_HEAD and the witness before it: the same files, not changed */
+  const files = host.files as unknown as { readRegularTextAsync: (n: string, limit: number) => Promise<string | null> };
+  const read0 = files.readRegularTextAsync;
+  let late = 'CHERRY_PICK_HEAD';
+  files.readRegularTextAsync = async (n, limit) => { if (path.basename(n) === late) await new Promise(r => setTimeout(r, 20)); return read0(n, limit); };
+  const m = marked(), gate = pauseVcRun(args => args[0] === 'rebase');
+  try {
+    await keys('r r');
+    await until(() => gate.entered || ended(m), 'r r\'s dispatch');
+    assert.ok(gate.entered, `r r: ${lastMessage()} ${E.prompt ?? ''}`);
+    late = 'REBASE_HEAD';
+  } finally { gate.resume(); }
+  try { await done(m); } finally { files.readRegularTextAsync = read0; }
+  let said = lastMessage();
   assert.match(said, /^Rebase done: dup at [0-9a-f]+ g$/);
   assert.deepEqual(subjects(dir, 2), ['g', 'third']);
   /* a merge started by hand at an edit stop is not the rebase's own */
