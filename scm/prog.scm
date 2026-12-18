@@ -249,12 +249,12 @@ its formatter. Skipped, with a message, while the image replays."
 
 (define-command (format-buffer)
   "Format the buffer with its major mode's formatter (define-formatter), run in the file's directory with the buffer's text on its standard input (SPC b f). Its output takes the buffer's place line by line, so point stays on an unchanged line (past 1000 changed lines, on its line number); nothing changes when it fails."
-  (let* ((name (buffer-name))
+  (let* ((buffer (current-buffer))
          (r (%format-buffer))
          (kind (vector-ref r 0)) (prog (vector-ref r 1)))
     (message "~a" (case kind
-                    ((formatted) (string-append "Formatted " name " with " prog))
-                    ((unchanged) (string-append name " is formatted already (" prog ")"))
+                    ((formatted) (string-append "Formatted " (buffer-name buffer) " with " prog))
+                    ((unchanged) (string-append (buffer-name buffer) " is formatted already (" prog ")"))
                     (else (string-append (vector-ref r 2) "; the buffer is left as it was"))))
     (eq? kind 'formatted)))
 (set-command-cooperative! 'format-buffer)
@@ -276,27 +276,18 @@ in init.scm. Buffers already open keep their state; M-x format-on-save-mode turn
 
 (add-hook! 'prog-mode-hook format-on-save--turn-on)
 
-(define (format-on-save--current args) (list (current-buffer)))
+;; The host knows which buffers each save writes, and formats only those that are in format-on-save-mode,
+;; modified, writable, visiting a file on this machine with a formatter; these can only narrow that.
 (define format-on-save-commands
-  (list (cons 'save-buffer format-on-save--current)
-        (cons 'evil-write (lambda (args)
-                            (if (or (null? args) (not (car args)) (null? (car args))) (list (current-buffer)) '())))
-        (cons 'evil-save-and-quit format-on-save--current)
-        (cons 'evil-save-modified-and-close
-              (lambda (args) (if (buffer-modified-p) (list (current-buffer)) '())))
-        (cons 'evil-write-all (lambda (args) (buffer-list)))
-        (cons 'evil-save-and-quit-all (lambda (args) (buffer-list))))
-  "The commands whose saves format first, each with a procedure from the command's arguments to the buffers it saves.
-Only a command the user runs formats (the command loop asks before running it); a save from code formats nothing.
-:w FILE writes a copy and formats nothing. A typed save-buffer, and a save from an excerpt list, format the buffer
-the save approved, whatever the procedure returns; without its entry they format nothing.")
+  '(save-buffer evil-write evil-save-and-quit evil-save-modified-and-close evil-write-all evil-save-and-quit-all)
+  "The commands whose saves format first: SPC f s, C-x C-s, :w, :wq, :x, ZZ, :wa and the like. Take one out to save
+without formatting; a command the host does not know as a save formats nothing, listed or not. :w FILE writes a
+copy and formats nothing.")
 
 (define (format-on-save-buffer? buffer)
-  "Whether a save formats BUFFER first: format-on-save-mode is on in it, it is modified and writable, and
-%format-ready? (its mode has a formatter, it visits a file on this machine, processes can start here)."
+  "Whether a save may format BUFFER, which the save writes and which is otherwise eligible. Redefine it to keep
+formatting from some buffers; it can only say no."
   (and (minor-mode-active-p 'format-on-save-mode buffer)
-       (buffer-modified-p buffer)
-       (not (buffer-read-only? buffer))
        (%format-ready? buffer)))
 
 (define (format-on-save-report failures)

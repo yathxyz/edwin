@@ -661,30 +661,82 @@ test('%format-buffer: only the current buffer, only from a caller that can wait,
   assert.equal(proc.calls.length, before + 4);
 });
 
-test("format-on-save-commands decides: without save-buffer's entry SPC f s formats nothing; what it names that is not a live buffer is passed over", async () => {
+test('format-on-save policy only narrows: an unlisted command formats nothing; a listed non-save, :w FILE, another buffer and an ineligible one are never formatted', async () => {
   L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
   L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
-  L.evalText('(define fmt-saved-commands format-on-save-commands)');
+  L.evalText('(begin (define fmt-saved-commands format-on-save-commands) (define fmt-saved-pred format-on-save-buffer?))');
   try {
     L.evalText(`(set! format-on-save-commands '())`);
     const a = typed('policy/a.txt', 'fmt-test-mode', 'abc\n');
     const calls = proc.calls.length;
     await keys('SPC f s'); await settled();
-    assert.equal(saved(a), 'abc\n', 'no entry: saved as typed');
+    assert.equal(saved(a), 'abc\n', 'save-buffer taken out: saved as typed');
     assert.equal(proc.calls.length, calls, 'nothing spawned');
-    L.evalText(`(set! format-on-save-commands (list (cons 'save-buffer (lambda (args) (list "a" 42 #f)))
-                                                  (cons 'evil-write (lambda (args) (list "a" 42 #f)))))`);
+    /* A predicate that says yes to everything, and a command that does not save listed. */
+    L.evalText(`(begin (set! format-on-save-commands (cons 'find-file fmt-saved-commands))
+                       (set! format-on-save-buffer? (lambda (b) #t)))`);
+    assert.equal(Ed.hooks.formatOnSave('find-file', []), null, 'a listed command that does not save');
+    const other = typed('policy/other.txt', 'fmt-test-mode', 'other\n');
+    const off = typed('policy/off.txt', 'fmt-test-mode', 'off\n');
+    L.call('format-on-save-mode', [0]);
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'mode off: not eligible, whatever Scheme says');
+    const clean = typed('policy/clean.txt', 'fmt-test-mode', 'clean\n'); Ed.markSaved(clean);
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'unmodified');
+    const nofile = typed(null, 'fmt-test-mode', 'nofile\n');
+    assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'no file');
     const b = typed('policy/b.txt', 'fmt-test-mode', 'abc\n');
-    assert.equal(Ed.hooks.formatOnSave('evil-write', []), null);
+    await keys(`: w SPC ${path.join(root, 'policy/copy.txt').split('').join(' ')} RET`); await settled();
+    assert.equal(b.text, 'abc\n', ':w FILE formats nothing');
     await keys(': w RET'); await settled();
-    assert.equal(saved(b), 'abc\n');
-    assert.equal(proc.calls.length, calls, 'nothing spawned');
-    /* A typed save-buffer formats the buffer its save approved, whatever the procedure returns. */
-    const c = typed('policy/c.txt', 'fmt-test-mode', 'abc\n');
-    await keys('SPC f s'); await settled();
-    assert.equal(saved(c), 'ABC\n');
+    assert.equal(saved(b), 'ABC\n', ':w formats the current buffer');
+    assert.equal(other.text, 'other\n', 'and no other');
+    assert.equal(off.text, 'off\n'); assert.equal(nofile.text, 'nofile\n');
     assert.equal(proc.calls.length, calls + 1);
-  } finally { L.evalText('(set! format-on-save-commands fmt-saved-commands)'); }
+  } finally { L.evalText('(begin (set! format-on-save-commands fmt-saved-commands) (set! format-on-save-buffer? fmt-saved-pred))'); }
+});
+
+test('an error in the format-on-save policy saves unformatted and is reported; one in the report does not undo the save', async () => {
+  L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
+  L.evalText('(begin (define fmt-saved-pred format-on-save-buffer?) (define fmt-saved-report format-on-save-report) (define fmt-saved-commands format-on-save-commands))');
+  try {
+    L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+    L.evalText(`(set! format-on-save-buffer? (lambda (b) (error "policy broke")))`);
+    const a = typed('policy-err/a.txt', 'fmt-test-mode', 'abc\n'), calls = proc.calls.length;
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(a), 'abc\n'); assert.equal(a.modified, false);
+    assert.match(E.echo, /policy broke/);
+    assert.equal(proc.calls.length, calls);
+    L.evalText(`(set! format-on-save-buffer? fmt-saved-pred)`);
+    L.evalText(`(set! format-on-save-commands 42)`);
+    const c = typed('policy-err/c.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(c), 'abc\n', 'a malformed list formats nothing and saves');
+    L.evalText(`(set! format-on-save-commands fmt-saved-commands)`);
+    L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "exit 4"))`);
+    L.evalText(`(set! format-on-save-report (lambda (f) (error "report broke")))`);
+    const b = typed('policy-err/b.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(b), 'abc\n'); assert.equal(b.modified, false);
+    assert.match(E.echo, /report broke/);
+  } finally {
+    L.evalText('(begin (set! format-on-save-buffer? fmt-saved-pred) (set! format-on-save-report fmt-saved-report) (set! format-on-save-commands fmt-saved-commands))');
+  }
+});
+
+test('format-buffer names the buffer as it is when the formatter ends', async t => {
+  const gate = path.join(root, 'rename-gate');
+  execFileSync('mkfifo', [gate]);
+  const writer = fs.openSync(gate, 'r+');
+  t.after(() => fs.closeSync(writer));
+  L.evalText(`(define-formatter 'fmt-test-mode '("sh" "-c" "read -r gate < \\"$1\\"; tr a-z A-Z" "sh" ${JSON.stringify(gate)}))`);
+  const b = visit('t/rename.txt', 'fmt-test-mode', 'abc\n');
+  const run = Ed.callInteractively(L.S.intern('format-buffer'));
+  await until(() => proc.running().length === 1, 'the formatter');
+  L.call('rename-buffer', ['*renamed-while-formatting*']);
+  fs.writeSync(writer, '\n');
+  await run; await settled();
+  assert.equal(b.text, 'ABC\n');
+  assert.equal(E.echo, 'Formatted *renamed-while-formatting* with sh');
 });
 
 test('SPC b f in an untrusted project asks, and on n starts nothing and leaves the buffer', async () => {

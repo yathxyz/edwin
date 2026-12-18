@@ -183,11 +183,33 @@ async function runFormatter(b: EdBuffer, prog: string, args: string[], dir: stri
 }
 
 /* ---------- format on save: the command loop (Ed.callInteractively) and a save from an excerpt list
-   (saveListSource) call this hook before a save the user typed; what is formatted is Scheme's to say (scm/prog.scm). */
-const wants = (b: SchemeValue) => E.buffers.includes(b as EdBuffer) && L.truthy(L.call('format-on-save-buffer?', [b]));
+   (saveListSource) call this hook before a save the user typed. The host decides which buffers the save writes and
+   whether each may be formatted; Scheme (scm/prog.scm) may only narrow that: format-on-save-commands drops commands,
+   format-on-save-buffer? vetoes buffers, format-on-save-report words the failures. An error in that policy saves
+   unformatted and is reported once the command is done; only a quit stops the save. */
+const MODE_VAR = 'format-on-save-enabled';
+/* The buffers the command NAME, given ARGS, saves. */
+const noFile = (a: SchemeValue) => a === undefined || a === false || a === L.NIL;
+const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
+  'save-buffer': () => [E.current],
+  'evil-write': a => (noFile(a[0]) ? [E.current] : []),
+  'evil-save-and-quit': () => [E.current],
+  'evil-save-modified-and-close': () => (E.current.modified ? [E.current] : []),
+  'evil-write-all': () => E.buffers.slice(),
+  'evil-save-and-quit-all': () => E.buffers.slice(),
+};
+const eligible = (b: EdBuffer) => E.buffers.includes(b) && L.truthy(Ed.localValue(b, MODE_VAR)) && b.modified && !b.readOnly
+  && formatters.has(b.mode) && localFile(b) !== null && Ed.proc.available();
+/* Whether Scheme's format-on-save-commands still lists NAME. */
+function listed(name: string): boolean {
+  for (let p = L.get('format-on-save-commands') as SchemeValue; p instanceof L.S.Pair; p = p.cdr)
+    if (p.car instanceof L.S.Sym && p.car.name === name) return true;
+  return false;
+}
 
 /* Formats each of BS in turn; what failed is said by the function it gives, called once the save is done. */
-async function beforeSave(bs: EdBuffer[], approved?: EdFormatSaveApproval): Promise<() => void> {
+async function beforeSave(bs: EdBuffer[], wants: (b: EdBuffer) => boolean, errors: unknown[],
+    approved?: EdFormatSaveApproval): Promise<() => void> {
   const why: SchemeValue[] = [];
   for (const b of bs) {
     if (!wants(b)) continue;
@@ -199,30 +221,35 @@ async function beforeSave(bs: EdBuffer[], approved?: EdFormatSaveApproval): Prom
       why.push(new L.S.Pair(b.name, Ed.errorText(e)));
     }
   }
-  return () => { if (why.length) L.call('format-on-save-report', [L.listOf(why)]); };
-}
-/* The procedure format-on-save-commands gives the command NAME, or null: a walk of a short alist. */
-function savesOf(name: string): SchemeValue | null {
-  for (let p = L.get('format-on-save-commands') as SchemeValue; p instanceof L.S.Pair; p = p.cdr) {
-    const e = p.car;
-    if (e instanceof L.S.Pair && e.car instanceof L.S.Sym && e.car.name === name) return e.cdr;
-  }
-  return null;
+  return () => {
+    for (const e of errors) Ed.reportError(e);
+    if (!why.length) return;
+    try { L.call('format-on-save-report', [L.listOf(why)]); } catch (e) { if (!L.isQuit(e)) Ed.reportError(e); }
+  };
 }
 H.formatOnSave = (name, args, approved) => {
-  const pick = savesOf(name);
-  if (!pick) return null;
-  if (approved) return wants(approved.source) ? beforeSave([approved.source], approved) : null;
-  if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
-  const bs = (L.arr(L.apply(pick, [L.listOf(args)])) as SchemeValue[])
-    .filter((b): b is EdBuffer => E.buffers.includes(b as EdBuffer));
-  if (bs.length === 1 && bs[0].excerpt) {
-    Ed.checkExcerptSave(bs[0]);
-    if (!Ed.excerptBounds(bs[0])) return null;
-    bs[0] = bs[0].excerpt.source!;
+  const saves = SAVES[name];
+  if (!saves) return null;
+  const errors: unknown[] = [];
+  const guard = <T>(f: () => T, no: T): T => {
+    try { return f(); } catch (e) { if (L.isQuit(e)) throw e; errors.push(e); return no; }
+  };
+  const wants = (b: EdBuffer) => eligible(b) && guard(() => L.truthy(L.call('format-on-save-buffer?', [b])), false);
+  const reportOnly = () => (errors.length ? Promise.resolve(() => { for (const e of errors) Ed.reportError(e); }) : null);
+  if (!guard(() => listed(name), false)) return reportOnly();
+  let bs: EdBuffer[];
+  if (approved) bs = [approved.source];
+  else {
+    if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
+    bs = saves(args);
+    if (bs.length === 1 && bs[0].excerpt) {
+      Ed.checkExcerptSave(bs[0]);
+      if (!Ed.excerptBounds(bs[0])) return null;
+      bs[0] = bs[0].excerpt.source!;
+    }
   }
   const targets = bs.filter(wants);
-  return targets.length ? beforeSave(targets) : null;
+  return targets.length ? beforeSave(targets, wants, errors, approved) : reportOnly();
 };
 
 D('%format-declare', 'MODES COMMAND', 'Declare COMMAND (an argv, or #f) the formatter of MODES (define-formatter, scm/prog.scm).',
