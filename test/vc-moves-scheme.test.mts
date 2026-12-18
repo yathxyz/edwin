@@ -366,3 +366,44 @@ test('the comparison commands keep their properties: no repeat, one run over cur
   for (const c of ['evil-diffsplit', 'diff-next-change', 'diff-previous-change', 'diff-close'])
     assert.equal(prop(c, 'multiple-cursors'), ed.L.intern('once'), c);
 });
+
+test('a count is taken as the command took it: a numeric string counts, below 1 is 1, a fraction finds no change', async () => {
+  left.text = 'a\nb\nc\nd\ne\nf\ng\n'; right.text = 'a\nB\nc\nD\ne\nF\ng\n';
+  show(left);
+  await ed.L.call('diff-start', [left, right]);
+  await ready(); leftPane();
+  left.pt = 0; ed.eval('(diff-next-change "2")');
+  assert.equal(lastMessage(), 'Change 2 of 3'); assert.equal(left.pt, Ed.lineStartB(left, 4));
+  left.pt = 0; ed.eval('(diff-next-change -2)');
+  assert.equal(lastMessage(), 'Change 1 of 3');
+  left.pt = 0;
+  assert.throws(() => ed.eval('(diff-next-change 1.5)'), /No next change/);
+  assert.equal(left.pt, 0);
+  await ed.keys('C-c C-q');
+});
+
+test('an index from %diff-changes-near moves point only in the pane and alignment it was given for', async () => {
+  left.text = 'a\nb\nc\n'; right.text = 'a\nB\nc\n';
+  show(left);
+  await ed.L.call('diff-start', [left, right]);
+  await ready(); leftPane();
+  const near = ed.eval('(%diff-changes-near)');
+  const token = near[3];
+  assert.throws(() => ed.eval(`(%diff-goto-change! 0 ${token + 1})`), /Comparison changed/);
+  Ed.selectWindow(Ed.windowList().find((w: Edwin) => w.buffer === right)); E.current = right;
+  assert.throws(() => ed.eval(`(%diff-goto-change! 0 ${token})`), /Comparison changed/);
+  leftPane();
+  ed.eval(`(%diff-goto-change! 0 ${token})`);
+  assert.equal(left.pt, Ed.lineStartB(left, 2));
+  await ed.keys('C-c C-q');
+});
+
+test('%diff-open-files compares only the buffer of the selected window with a file', async () => {
+  const file = path.join(root, 'diffsplit.txt');
+  show(left);
+  const tab = (E.frame ?? E.implicit).tab;
+  await assert.rejects(async () => ed.L.call('%diff-open-files', [right, file]), /Compare the buffer of the selected window/);
+  const gone = Ed.getBufferCreate('moves-gone'); ed.L.call('kill-buffer', [gone]);
+  await assert.rejects(async () => ed.L.call('%diff-open-files', [gone, file]), /Compare the buffer of the selected window/);
+  assert.equal((E.frame ?? E.implicit).tab, tab);
+});

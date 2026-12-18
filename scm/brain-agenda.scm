@@ -602,7 +602,8 @@
 (define-command (brain-status-backlinks) "List the backlinks of the item at point (l)." (interactive) (%brain-status-links #t))
 (define-command (brain-status-quit) "Quit the dashboard's window (q)." (interactive) (quit-window) #f)
 ;; The lists o and l show (several outgoing links, or backlinks): RET follows the Brain link on the line, q leaves.
-;; The host gives these keys to a list it showed, outside Normal state.
+;; The host gives these keys to a list it showed, outside Normal state, and opens a link only while its window
+;; still shows the list and no minibuffer is open.
 (define brain-status-links-map (make-sparse-keymap "brain-status-links-map"))
 (define-key brain-status-links-map "RET" 'brain-status-follow-link)
 (define-key brain-status-links-map "q" 'quit-window)
@@ -614,7 +615,7 @@
     (unless (and (string? target) (string-prefix? "brain:" target) (> (string-length target) 6))
       (user-error "No Brain link on this line"))
     (guard (e ((error? e) (message "Brain link: ~a" (condition/report-string e)) #f))
-      (%brain-open (substring target 6 (string-length target)) #f))))
+      (%brain-status-open-link (substring target 6 (string-length target))))))
 (define brain-status--keys
   '(("TAB" brain-status-fold "Fold or unfold section") ("g" brain-status-refresh "Refresh") ("x" brain-status-done "Mark done")
     ("t" brain-status-state "Change state") ("p" brain-status-priority "Set priority") ("d" brain-status-due "Set or clear due date")

@@ -101,19 +101,22 @@
                       ((and remote (vector-ref remote 2) (vector-ref remote 3))
                        (list (vector-ref remote 2) (vector-ref remote 3) (or (vector-ref remote 4) 0)))
                       (else #f)))
-           (args (and remote (vector-ref remote 0))))
-      (when doc?
-        (%show-special "*Help*"
-                       (%scheme-help-text
-                        (cond (proc (vector-ref proc 0))
-                              ((and args (not (string-null? args))) (string-append "(" name " " args ")"))
-                              (else name))
-                        (or (if proc (vector-ref proc 1) (variable-documentation sym)) (and remote (vector-ref remote 1)))
-                        (and loc (car loc)) (and loc (cadr loc)))
-                       #f))
+           (args (and remote (vector-ref remote 0)))
+           ;; Shown after the visit, as the window it leaves is where *Help* goes beside.
+           (help (lambda (found)
+                   (when doc?
+                     (%show-special "*Help*"
+                                    (%scheme-help-text
+                                     (cond (proc (vector-ref proc 0))
+                                           ((and args (not (string-null? args))) (string-append "(" name " " args ")"))
+                                           (else name))
+                                     (or (if proc (vector-ref proc 1) (variable-documentation sym)) (and remote (vector-ref remote 1)))
+                                     (and loc (car loc)) (and loc (cadr loc)))
+                                    #f))
+                   #f)))
       (if loc
-          (%visit-definition (car loc) (or (cadr loc) 1) (caddr loc))
-          (begin (message "No source location for ~a" name) #f)))))
+          (%visit-definition (car loc) (or (cadr loc) 1) (caddr loc) help)
+          (begin (help #f) (message "No source location for ~a" name) #f)))))
 (define-command (scheme-help-at-point)
   "Show full documentation for the Scheme name at point and visit its definition."
   (interactive)

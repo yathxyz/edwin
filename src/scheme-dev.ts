@@ -916,8 +916,11 @@ D('find-definition-location', 'NAME', 'Return (file line kind column) for NAME.'
   const loc = definition(name);
   return S.list(loc?.file || false, loc?.line ?? false, intern(macro ? 'macro' : isProcedure(f) && f.scope ? 'procedure' : 'primitive'), loc?.col ?? 0);
 });
-D('%visit-definition', 'FILE LINE [COL]', 'Visit a definition in the frame.', ([file, line, col]: SchemeValue[]) =>
-  visitDefinition({ file: S.str(file), line: S.int(line), col: col === undefined ? 0 : S.int(col) }).then(ok => { if (!ok) Ed.message(`Definition: ${file}:${line}`); return ok; }));
+D('%visit-definition', 'FILE LINE [COL AFTER]', 'Visit a definition in the frame; then call AFTER, if given, with whether it was found, and answer its value.', ([file, line, col, after]: SchemeValue[]) =>
+  visitDefinition({ file: S.str(file), line: S.int(line), col: col === undefined || col === false ? 0 : S.int(col) }).then(ok => {
+    if (!ok) Ed.message(`Definition: ${file}:${line}`);
+    return isProcedure(after) ? L.apply(after, [ok]) : ok;
+  }));
 D('%show-special', 'NAME TEXT [SELECT]', 'Display a read-only buffer with TEXT; with SELECT #f, without selecting it.', ([name, text, select]: SchemeValue[]) => {
   if (select !== false) return special(S.str(name), 'special-mode', S.str(text));
   const b = special(S.str(name), 'special-mode', S.str(text), false);
@@ -998,8 +1001,10 @@ remoteDocumentation.gen = function* ([x]: SchemeValue[]): SchemeGen {
   if (!dev.remoteEvaluate) return false;
   if (!S.canSuspendHere()) return signal('cannot-block', '%scheme-remote-documentation: this caller cannot wait');
   const d = (yield new S.Block(remoteDoc(x instanceof S.Sym ? x.name : S.str(x)), 'Scheme documentation')) as Documentation | null;
-  const text = (v: unknown) => typeof v === 'string' ? v : false, int = (v: unknown) => Number.isSafeInteger(v) ? v as number : false;
-  return d ? [text(d.args), text(d.doc), text(d.file), int(d.line), int(d.col)] : false;
+  // What JavaScript took as missing is #f: an empty text, a line below 1; column 0 stays.
+  const text = (v: unknown) => typeof v === 'string' && v ? v : false;
+  const at = (v: unknown, least: number) => Number.isSafeInteger(v) && (v as number) >= least ? v as number : false;
+  return d ? [typeof d.args === 'string' ? d.args : false, text(d.doc), text(d.file), at(d.line, 1), at(d.col, 0)] : false;
 };
 
 const previousPost = H.postCommand;

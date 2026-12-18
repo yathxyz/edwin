@@ -1420,3 +1420,33 @@ test('help at point refuses no name, and says when a name has no source location
   assert.equal(ed.Ed.getBuffer('*Help*').text, 'review-no-such-name-anywhere\n\nNot documented.\n');
   assert.equal(ed.E.current, b, 'help does not select *Help*');
 });
+
+test('help at point visits first: a definition shown in another window is selected there, *Help* goes beside it', async () => {
+  const source = ed.Ed.getBufferCreate('review-order-definition.scm');
+  source.text = '(define (review-ordered x) "Ordered." x)\n';
+  await evaluateLive(source.text, source);
+  const caller = ed.Ed.getBufferCreate('review-order-call.scm');
+  caller.text = '(review-ordered 1)\n'; caller.pt = 3;
+  ed.Ed.deleteOtherWindows(ed.E.sel); ed.Ed.setWindowBuffer(caller);
+  const callerWindow = ed.E.sel, sourceWindow = ed.Ed.splitWindow(callerWindow, 'right');
+  ed.Ed.setWindowBuffer(source, sourceWindow); ed.Ed.selectWindow(callerWindow);
+  assert.equal(await ed.L.call('scheme-help-at-point'), false, 'the command answers #f, as before');
+  assert.equal(ed.E.sel, sourceWindow, 'the window showing the definition is selected');
+  assert.equal(sourceWindow.buffer, source);
+  assert.ok(ed.Ed.windowFor(ed.Ed.getBuffer('*Help*')), '*Help* is shown');
+  assert.equal(await ed.L.call('scheme-find-definition-at-point'), false);
+  ed.Ed.deleteOtherWindows(ed.E.sel);
+});
+
+test('help at point takes an empty file, line 0 and empty text from the attached server as missing', async () => {
+  const sync = ed.Ed.sync, remote = liveDev.remoteEvaluate;
+  ed.Ed.sync = { ...(sync ?? {}), call: async () => ({ value: { args: '', doc: '', file: '', line: 0, col: 0 } }) };
+  liveDev.remoteEvaluate = () => true;
+  try {
+    const b = ed.Ed.getBufferCreate('review-remote.scm');
+    b.text = 'review-remote-only-name\n'; b.pt = 3;
+    ed.Ed.deleteOtherWindows(ed.E.sel); ed.Ed.setWindowBuffer(b);
+    assert.match(await messagesSince(() => ed.Ed.callInteractively(ed.L.intern('scheme-help-at-point'))), /No source location for review-remote-only-name/);
+    assert.equal(ed.Ed.getBuffer('*Help*').text, 'review-remote-only-name\n\nNot documented.\n');
+  } finally { ed.Ed.sync = sync; liveDev.remoteEvaluate = remote; }
+});

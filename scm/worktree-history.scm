@@ -286,15 +286,22 @@
   "Toggle ignoring case in this comparison."
   (diff--toggle 'case))
 ;; Change navigation: the host keeps the aligned rows and the change point was last moved to.
+;; COUNT as the command had it: a number or a numeric string, 1 when absent, zero or below 1; a count that is
+;; not whole finds no change.
+(define (diff--count count)
+  (let ((x (cond ((number? count) count)
+                 ((string? count) (string->number (string-trim count)))
+                 (else #f))))
+    (if (and (real? x) (not (nan? x)) (not (zero? x))) (max 1 x) 1)))
 (define (diff--step direction count)
   (let* ((near (%diff-changes-near)) (total (vector-ref near 0))
          (first (vector-ref near (if (> direction 0) 1 2)))
-         (n (if (and (integer? count) (> count 1)) count 1))
+         (n (diff--count count))
          (index (and first (+ first (* (- n 1) direction)))))
-    (unless (and index (>= index 0) (< index total))
+    (unless (and index (integer? index) (>= index 0) (< index total))
       (user-error (if (> direction 0) "No next change" "No previous change")))
-    (%diff-goto-change! index)
-    (message "Change ~a of ~a" (+ index 1) total)
+    (%diff-goto-change! (exact index) (vector-ref near 3))
+    (message "Change ~a of ~a" (+ (exact index) 1) total)
     #f))
 (define-command (diff-next-change #!optional count)
   "Go to the next change in the comparison."

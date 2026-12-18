@@ -605,8 +605,12 @@ function merge(push: boolean) {
    in one call, against the texts the comparison was computed from. */
 D('%diff-open-files', 'LEFT RIGHT', 'Compare the files LEFT and RIGHT side by side in their own tab; LEFT may be a live buffer.', async ([a, b]: SchemeValue[]) => {
   if (a instanceof Ed.Buffer && typeof b === 'string') {
-    const f = frame(), tab = f.tab, other = await fileBuffer(b);
+    // The buffer of the selected window only, as :diffsplit compares; it must still be there after the read.
+    const f = frame(), tab = f.tab, w = E.sel;
+    if (!w || w.buffer !== a || E.current !== a || !Ed.bufferLive(a)) return fail('Compare the buffer of the selected window');
+    const other = await fileBuffer(b);
     assertUnchanged(f, tab);
+    if (E.sel !== w || w.buffer !== a || !Ed.bufferLive(a)) return fail('Window changed while opening the comparison');
     await open([{ buffer: a }, { buffer: other }]);
     return false;
   }
@@ -637,13 +641,19 @@ D('%diff-buffer-with-file', 'BUFFER', 'Compare BUFFER with a read-only snapshot 
   await open([{ name: `${b.name} on disk`, text }, { buffer: b }], { focus: 1 });
   return false;
 });
-D('%diff-changes-near', '', 'In the selected pane: #(COUNT NEXT PREVIOUS), the number of changes and the indices of the first after and the last before point’s row, or #f.', () => {
-  const { changes, row } = changesHere();
+/* The last answer of %diff-changes-near: %diff-goto-change! takes an index only with its token, for the same pane
+   and alignment. */
+let near: { token: number; session: Session; projection: SideDiffAlignment; window: EdWindow; column: number } | null = null, nearTokens = 0;
+D('%diff-changes-near', '', 'In the selected pane: #(COUNT NEXT PREVIOUS TOKEN), the number of changes, the indices of the first after and the last before point’s row or #f, and the token %diff-goto-change! takes.', () => {
+  const { s, p, i, w, changes, row } = changesHere();
   const next = changes.findIndex(h => h.from > row), previous = changes.findLastIndex(h => h.from < row);
-  return [changes.length, next < 0 ? false : next, previous < 0 ? false : previous];
+  near = { token: ++nearTokens, session: s, projection: p, window: w, column: i };
+  return [changes.length, next < 0 ? false : next, previous < 0 ? false : previous, near.token];
 });
-D('%diff-goto-change!', 'INDEX', 'Move point in the selected pane to the start of change INDEX.', ([index]: SchemeValue[]) => {
+D('%diff-goto-change!', 'INDEX TOKEN', 'Move point in the selected pane to the start of change INDEX, as %diff-changes-near answered with TOKEN.', ([index, token]: SchemeValue[]) => {
   const { s, p, i, w, b, changes } = changesHere();
+  if (!near || near.token !== token || near.session !== s || near.projection !== p || near.window !== w || near.column !== i)
+    return signal('user-error', 'Comparison changed; find the change again');
   if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) >= changes.length)
     return signal('args-out-of-range', 'no such change', index);
   const h = changes[index as number];

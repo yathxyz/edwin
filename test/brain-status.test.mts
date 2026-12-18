@@ -522,3 +522,27 @@ test('o on a task with one link opens it, and following a link outside a dashboa
   await assert.rejects(async () => L.call('brain-status-follow-link', []), /Not in a Brain status link list/);
   delete (T(2) as Partial<Task> & { links?: unknown }).links;
 });
+
+test('a link whose Brain answer arrives after a minibuffer opened is not opened', async t => {
+  reset();
+  Object.assign(T(2), { links: [
+    { rel: 'links_to', id: T(3).id, kind: 'task', title: 'Gamma waiting task' },
+    { rel: 'links_to', id: id(90), kind: 'note', title: 'Recent note' },
+  ] });
+  await open(); Ed.deleteOtherWindows(); Ed.setWindowBuffer(dash());
+  on('Beta next task', 'Next tasks');
+  await keys('o');
+  await until(() => E.current.name === '*Brain follow*', 'the link list');
+  const list = E.current;
+  list.pt = list.text.indexOf('- [Gamma');
+  const h = hold(t, 'show');
+  Ed.feedKey('RET');
+  await h.arrived.promise;
+  void Ed.callInteractively(L.intern('execute-extended-command')).catch(() => {});
+  await until(() => E.mini, 'the minibuffer');
+  h.release.resolve();
+  await sleep(50); await Ed.whenIdle();
+  assert.ok(!E.buffers.some((b: { name: string }) => /Gamma waiting task/.test(b.name) && Ed.windowFor(b)), 'the link is not shown');
+  await keys('C-g');
+  delete (T(2) as Partial<Task> & { links?: unknown }).links;
+});
