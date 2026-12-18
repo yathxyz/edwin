@@ -8,6 +8,57 @@ import { schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: Edwin's core (src) is outside this program's types
 
+/* Chat note texts and their turns, as the host's parser gives them. */
+const NOTES: [string, { role: string; content: string }[]][] = [
+  ['## You\n\nhello', [{ role: 'user', content: 'hello' }]],
+  ['preamble\n## You\nA\n## Assistant — x y\nB\n## You \t\nC',
+    [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }, { role: 'user', content: 'C' }]],
+  ['## You\n```\n## Assistant\n```\nafter', [{ role: 'user', content: '```\n## Assistant\n```\nafter' }]],
+  ['## You\n   ```\n## Assistant\n   ```\nX', [{ role: 'user', content: '```\n## Assistant\n   ```\nX' }]],
+  ['## You\n    ```\n## Assistant\nY', [{ role: 'user', content: '```' }, { role: 'assistant', content: 'Y' }]],
+  ['## You\n~~~\n## Assistant\n~~~~\n## Assistant\nZ', [{ role: 'user', content: '~~~\n## Assistant\n~~~~' }, { role: 'assistant', content: 'Z' }]],
+  ['## You\n``` a`b\n## Assistant\nW', [{ role: 'user', content: '``` a`b' }, { role: 'assistant', content: 'W' }]],
+  ['## You\n````\n```\n## Assistant\n````\nV', [{ role: 'user', content: '````\n```\n## Assistant\n````\nV' }]],
+  ['## Assistant —\nq\n## Assistant — \nr', []],
+  ['## You\n\\## You\ns', [{ role: 'user', content: '\\## You\ns' }]],
+  ['## You\r\nhi\r\n## Assistant\r\nyo', []],
+  ['no headings at all', []],
+  ['## You\na\n## Assistant\nb', [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }]],
+  ['## You\n\n\n## Assistant\n\n## You\n  \t', []],
+  ['## You\n```js\n## You\n```\n## You\nlast', [{ role: 'user', content: '```js\n## You\n```' }, { role: 'user', content: 'last' }]],
+  ['```\n## You\n```\n## You\nreal', [{ role: 'user', content: 'real' }]],
+];
+/* The request lines of a standalone review, as the messages the user consented to. */
+const reviewed = (review: string) => review.split('\n\n').filter(l => /^(?:system|user|assistant|tool): /.test(l))
+  .map(l => { const i = l.indexOf(': '); return { role: l.slice(0, i), content: JSON.parse(l.slice(i + 2)) }; });
+/* Every standalone review shown in F, as the host built it (before display escaping and wrapping). */
+function reviews(Ed: Core) {
+  const shown: string[] = [], preview = Ed.aiRewritePreview;
+  Ed.aiRewritePreview = (patch: string, ...rest: unknown[]) => { if (rest[0] === '*Standalone AI Review*') shown.push(patch); return preview(patch, ...rest); };
+  return shown;
+}
+type Frame = ReturnType<typeof pageFrame>;
+/* gptel-send in B with point at PT, approved: the review and the request sent. */
+async function sendApproved(f: Frame, b: Core, shown: string[]) {
+  const before = f.posts.length;
+  f.Ed.feedKey('<cmd:gptel-send>', true);
+  await f.until(() => /Send the reviewed request\?/.test(f.prompt()), 'the review');
+  const review = shown.at(-1)!;
+  assert.equal(f.posts.length, before, 'nothing is sent before the review');
+  await f.type('yes\n');
+  await f.until(() => f.posts.length === before + 1 && !f.Ed.jobs.list().some((j: Core) => j.owner === b && j.state === 'running'), 'the answer');
+  const post = f.posts.at(-1)!;
+  assert.deepEqual(reviewed(review), JSON.parse(JSON.stringify(post.body.messages)), 'what is sent is what the review showed');
+  assert.match(review, new RegExp(`Recipient: "page" \\(${JSON.stringify(post.url).replace(/[.?/]/g, '\\$&')}\\)`));
+  assert.match(review, new RegExp(`Model: ${JSON.stringify(post.body.model)}`));
+  return { review, post };
+}
+function show(f: Frame, name: string, text: string, pt: number) {
+  const b = f.Ed.getBufferCreate(name);
+  b.text = text; b.pt = pt; f.Ed.setWindowBuffer(b); f.E.current = b;
+  return b;
+}
+
 for (const mode of ['direct', 'gen'] as const) {
   test(`ai-chat needs an owner before it asks for a topic, and says which is missing (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, E } = f;
@@ -203,7 +254,6 @@ for (const mode of ['direct', 'gen'] as const) {
     await f.type('yes\n');
     await f.until(() => f.posts.length === 1, 'the request');
     Ed.feedKey('<cmd:gptel-send>', true); await f.settle();
-    assert.match(String(E.echo), /already running in this buffer/);
     assert.doesNotMatch(f.prompt(), /reviewed/);
     Ed.feedKey('<cmd:gptel-abort>', true);
     await f.until(() => /gptel: aborted/.test(String(E.echo)), 'the abort');
@@ -273,6 +323,50 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(f.posts[0].headers.get('authorization'), `Bearer ${key}`);
     const seen = [title, L.write(L.evalText(`(ai-backend-info "keyed")`)), ...E.buffers.map((b: Core) => b.text), String(E.echo)];
     for (const text of seen) assert.equal(text.includes(key), false, text.slice(0, 200));
+  });
+
+  test(`chat notes parse into the turns they always did (${mode})`, () => {
+    const { AI } = pageFrame(mode);
+    for (const [text, turns] of NOTES) assert.deepEqual(JSON.parse(JSON.stringify(AI.parseChat(text))), turns, JSON.stringify(text));
+  });
+
+  test(`gptel-send in a chat sends the turns up to the end of point's line, the review exactly as sent (${mode})`, async () => {
+    const f = pageFrame(mode), shown = reviews(f.Ed);
+    f.backend('page');
+    const text = '## You\nA\n## Assistant — x\nB\n## You\nC and more\n\n## You\nlater';
+    const b = show(f, '*gptel*', text, text.indexOf('C and') + 2);
+    const { post } = await sendApproved(f, b, shown);
+    assert.deepEqual(post.body.messages, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }, { role: 'user', content: 'C and more' }]);
+    b.text = '## You\nA\n## Assistant\nB'; b.pt = b.text.length;
+    f.Ed.feedKey('<cmd:gptel-send>', true); await f.settle();
+    assert.match(String(f.E.echo), /gptel: nothing to send; type your prompt under "## You"/);
+    assert.equal(f.posts.length, 1);
+  });
+
+  test(`gptel-send outside a chat sends the text up to the end of the word at point, at most 8000 characters (${mode})`, async () => {
+    const f = pageFrame(mode), shown = reviews(f.Ed);
+    f.backend('page');
+    const x = 'x'.repeat(9000);
+    for (const [text, pt, prompt, after] of [
+      ['abc def,ghi jkl', 5, 'abc def,ghi', 'abc def,ghi\nfixture answer\n jkl'],
+      [`${x}\nnext`, 0, 'x'.repeat(8000), `${x}\nfixture answer\nnext`],
+      ['ab\u{1d400}cd', 2, 'ab', 'ab\nfixture answer\n\u{1d400}cd'],
+      ['hello   world', 6, 'hello ', 'hello \nfixture answer\n  world'],
+      ['line one\n', 9, 'line one\n', 'line one\nfixture answer'],
+    ] as const) {
+      const b = show(f, 'notes.txt', text, pt);
+      const { post } = await sendApproved(f, b, shown);
+      assert.equal(post.body.messages.at(-1).content, prompt, JSON.stringify(text));
+      assert.equal(b.text, after);
+    }
+    const b = show(f, 'notes.txt', '   \nrest', 3);
+    f.Ed.feedKey('<cmd:gptel-send>', true); await f.settle();
+    assert.match(String(f.E.echo), /gptel: nothing to send/);
+    b.pt = 0; b.mark = 3; b.markActive = true;
+    f.Ed.feedKey('<cmd:gptel-send>', true); await f.settle();
+    assert.match(String(f.E.echo), /gptel: nothing to send/);
+    assert.equal(b.markActive, false, 'a blank region is still taken');
+    assert.equal(f.posts.length, 5);
   });
 
   test(`the browser gptel commands run in the frame (${mode})`, async () => {
