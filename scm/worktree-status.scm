@@ -80,6 +80,53 @@
 (for-each (lambda (c) (set-command-cooperative! c) (put c 'evil-repeat 'abort))
           '(vc-status git-status git-status-more git-status-refresh))
 (evil-define-key 'motion 'git-status-mode "+" 'git-status-more)
+;;; The section commands of Git's and jj's views (TAB, C-j, C-k, g j, g k), over
+;;; what the host drew (%git-sections): each section by its index, the heading's
+;;; line and the line past its end, its parent, and whether it folds and is
+;;; folded. %git-section-toggle! folds one and draws the view again, point on
+;;; its heading, or on the line it was on across any redraw.
+(define-command (git-status-toggle)
+  "Fold or unfold the section at point (TAB): a part of the status, a file's hunks, or a hunk."
+  (let* ((r (%git-sections)) (at (vector-ref r 2)))
+    (if (and at (vector-ref (vector-ref (vector-ref r 3) at) 3))
+        (%git-section-toggle! (vector-ref r 0) at)
+        (message "Nothing to fold here")))
+  #f)
+;; Point to the heading of the next (DIR 1) or previous (-1) section, at any
+;; depth, or, SIBLING?, of the same parent; back from within a section's body,
+;; its own heading.
+(define (git--section-move dir sibling?)
+  (let* ((r (%git-sections)) (line (vector-ref r 1)) (at (vector-ref r 2)) (all (vector-ref r 3))
+         (n (vector-length all))
+         (field (lambda (k i) (vector-ref (vector-ref all k) i)))
+         (find (lambda (from step ok?)
+                 (let loop ((k from)) (cond ((or (< k 0) (>= k n)) #f) ((ok? k) k) (else (loop (+ k step)))))))
+         (same? (lambda (k) (eqv? (field k 2) (field at 2))))
+         (target (cond ((not sibling?)
+                        (if (> dir 0) (find 0 1 (lambda (k) (> (field k 0) line)))
+                            (find (- n 1) -1 (lambda (k) (< (field k 0) line)))))
+                       ((not at) #f)
+                       ((> dir 0) (find (+ at 1) 1 same?))
+                       ((< (field at 0) line) at)
+                       (else (find (- at 1) -1 same?)))))
+    (if target (goto-char (field target 5))
+        (message (if (> dir 0) "No next section" "No previous section"))))
+  #f)
+(define-command (git-status-next-section)
+  "Point to the next section's heading, at any depth (C-j)."
+  (git--section-move 1 #f))
+(define-command (git-status-previous-section)
+  "Point to the previous section's heading, at any depth (C-k)."
+  (git--section-move -1 #f))
+(define-command (git-status-next-sibling)
+  "Point to the next section at the same depth (g j)."
+  (git--section-move 1 #t))
+(define-command (git-status-previous-sibling)
+  "Point to the previous section at the same depth (g k)."
+  (git--section-move -1 #t))
+(for-each (lambda (c) (put c 'evil-repeat 'abort))
+          '(git-status-toggle git-status-next-section git-status-previous-section
+                              git-status-next-sibling git-status-previous-sibling))
 
 ;; The request captures the row and any Visual selection synchronously.
 ;; Do not retry a refused hunk as a whole-file operation.

@@ -1429,40 +1429,38 @@ L.D('%worktree-refresh-other', '', 'Refresh the current native revision or exter
   return refresh(b).then(() => false);
 });
 
-/* The innermost section point's line is in. */
-function sectionAt(b: EdBuffer): GitSection | null {
-  viewOf(b);
-  const r = here(b).row;
-  return r ? r.sec : null;
-}
-CMD('git-status-toggle', '', '', 'Fold or unfold the section at point (TAB): a part of the status, a file\'s hunks, or a hunk.', () => {
-  const b = cur(), v = viewOf(b), s = sectionAt(b);
-  if (!s || !s.body || !s.parent) { Ed.message('Nothing to fold here'); return false; }
-  v.folds.set(s.id, !folded(v, s.id));
-  draw(b, s.id);
-  return false;
-});
-/* Point to the heading of the next (DIR 1) or previous (-1) section, at any depth, or, SIBLING, of the same
-   parent. */
-function move(b: EdBuffer, dir: number, sibling: boolean) {
-  const v = viewOf(b), { line } = here(b), at = line - 1;
+/* The section commands (TAB, C-j, C-k, g j, g k) are Scheme (scm/worktree-status.scm) over these two. A token
+   names one drawing of one buffer; a section is its index in the drawing, in the order the headings are drawn. No
+   section's key (a path) is given, no Git runs, and only the view's own folds change. */
+class SectionsToken { __print() { return '#<git-sections>'; } }
+const sectionTokens = new WeakMap<EdBuffer, { version: number; token: SectionsToken }>();
+function sectionsOf(v: GitView): GitSection[] {
   const all: GitSection[] = [];
   const walk = (s: GitSection) => { for (const c of s.children) { all.push(c); walk(c); } };
-  walk(v.top);
-  let target: GitSection | undefined;
-  if (sibling) {
-    const s = sectionAt(b), list = s && s.parent ? s.parent.children : [];
-    const i = s ? list.indexOf(s) : -1;
-    target = i < 0 ? undefined : dir > 0 ? list[i + 1] : (s!.start < at ? s! : list[i - 1]);
-  } else target = dir > 0 ? all.find(s => s.start > at) : [...all].reverse().find(s => s.start < at);
-  if (!target) { Ed.message(dir > 0 ? 'No next section' : 'No previous section'); return false; }
-  b.pt = lineStartB(b, target.start + 1);
-  return false;
+  if (v.top) walk(v.top);
+  return all;
 }
-CMD('git-status-next-section', '', '', 'Point to the next section\'s heading, at any depth (C-j).', () => move(cur(), 1, false));
-CMD('git-status-previous-section', '', '', 'Point to the previous section\'s heading, at any depth (C-k).', () => move(cur(), -1, false));
-CMD('git-status-next-sibling', '', '', 'Point to the next section at the same depth (g j).', () => move(cur(), 1, true));
-CMD('git-status-previous-sibling', '', '', 'Point to the previous section at the same depth (g k).', () => move(cur(), -1, true));
+L.D('%git-sections', '', 'The sections of the Git or jj view in the current buffer as #(TOKEN LINE AT SECTIONS): TOKEN names this drawing, LINE is point\'s line from 0, AT the index of the innermost section point\'s line is in (#f: none), and SECTIONS, in the order their headings are drawn, #(START END PARENT BODY? FOLDED? POSITION): the heading\'s line and the line past the section, from 0, the parent\'s index (#f: none), whether it has a body to fold, whether it is folded, and the heading\'s position.', (args: SchemeValue[]) => {
+  if (args.length) return signal('wrong-number-of-arguments', '%git-sections', args.length);
+  const b = cur(), v = viewOf(b), { row, line } = here(b), all = sectionsOf(v), index = new Map(all.map((s, k) => [s, k]));
+  let t = sectionTokens.get(b);
+  if (t?.version !== b.ver) sectionTokens.set(b, t = { version: b.ver, token: new SectionsToken() });
+  const records = all.map(s => [s.start, s.end, (s.parent && index.get(s.parent)) ?? false, s.body, s.body && folded(v, s.id), lineStartB(b, s.start + 1) + 1]);
+  return [t.token as unknown as SchemeValue, line - 1, (row && index.get(row.sec)) ?? false, records] as SchemeValue;
+});
+L.D('%git-section-toggle!', 'TOKEN INDEX', 'Fold or unfold the section INDEX of the drawing %git-sections named TOKEN in the current buffer, and draw the view again with point on its heading.', (args: SchemeValue[]) => {
+  if (args.length !== 2) return signal('wrong-number-of-arguments', '%git-section-toggle!', args.length);
+  const [token, index] = args, b = cur(), v = viewOf(b);
+  here(b);
+  const t = sectionTokens.get(b);
+  if (!t || t.version !== b.ver || t.token !== token) return signal('user-error', 'Stale Git sections; read them again');
+  const s = Number.isInteger(index) ? sectionsOf(v)[index as number] : undefined;
+  if (!s) return signal('user-error', 'No Git section at that index', index);
+  if (!s.body) return signal('user-error', 'Nothing to fold here');
+  v.folds.set(s.id, !folded(v, s.id));
+  draw(b, s.id);
+  return true;
+});
 function rowSelection(b: EdBuffer, v: GitView, row: GitRow, path: string): SideDiffSelection {
   const win = E.sel!, frame = Ed.frameContext(), tab = frame.tab, binding = win.displayBinding, ver = b.ver, repo = v.repo;
   const origin = () => {
@@ -5200,9 +5198,7 @@ const asked = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
   return view;
 };
 
-for (const n of ['git-status-toggle', 'git-status-next-section', 'git-status-previous-section',
-  'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit',
-  'git-rebase-interactive', 'git-rebase-todo-finish', 'git-rebase-todo-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
+for (const n of ['git-status-visit', 'git-rebase-interactive', 'git-rebase-todo-finish', 'git-rebase-todo-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['git-rebase-todo-mode'] = 'Git Rebase Todo';
 Ed.MODE_NAMES['git-status-mode'] = 'Git Status';
 Ed.MODE_NAMES['git-log-mode'] = 'Git Log';
