@@ -24,6 +24,13 @@ for (const mode of ['direct', 'gen'] as const) test(`checked history report keys
   });
   await keys('g H');
   const side = E.current, p = Ed.windowList().find((w: Edwin) => w.buffer.mode === 'history-preview-mode')?.buffer;
+  const loaded = async () => {
+    const end = Date.now() + 5000;
+    while (/^Loading node/m.test(side.text)) {
+      assert.ok(Date.now() < end, 'the preview never finished loading');
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+  };
   assert.ok(p && side !== source); assert.equal(p.text, source.text);
   assert.equal(meta.mock.callCount(), 0, 'opening near the tail never materializes the full undo tree');
   assert.match(side.text, /of 146/);
@@ -44,7 +51,9 @@ for (const mode of ['direct', 'gen'] as const) test(`checked history report keys
   const sideWin = E.sel, duplicate = Ed.splitWindow(sideWin, 'below');
   Ed.setWindowBuffer(side, duplicate); Ed.selectWindow(duplicate); await keys('q');
   assert.ok(E.buffers.includes(p)); Ed.deleteWindow(duplicate); Ed.selectWindow(sideWin);
-  await keys('9 0 p'); assert.equal(p.text, 'x'.repeat(55));
+  // The node's text is replayed in 4 ms slices, so the editor goes idle while the row says "Loading node".
+  await keys('9 0 p'); await loaded();
+  assert.match(side.text, /^Node #56 ·/m); assert.equal(p.text, 'x'.repeat(55));
   await keys('d'); assert.match(p.text, /--- opening state/); await keys('d');
   const started = Promise.withResolvers<void>(), delayed = Promise.withResolvers<string>();
   const replay = t.mock.method(history, 'text', () => { started.resolve(); return delayed.promise; });
