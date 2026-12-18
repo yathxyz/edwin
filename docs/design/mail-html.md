@@ -343,9 +343,9 @@ Step 1 pinned two faults that no step above was written to fix. Step 3 fixed bot
   about 3 s to convert to text on edwind, passed the 2 s limit on a frame's command and left the
   show buffer half drawn. An attached redraw now converts at most `notmuch-show-html-text-limit`
   characters of HTML in all; a part past that budget shows `[HTML part N: too large to show as
-  text]`, and the page can still open it up to its 2 MiB cap. Standalone, with no deadline and no
-  page, still converts it whole, but only within the 8 s runaway guard on its main thread: 1.6 s for
-  2.3 MiB on an idle machine, near 8 s on an oversubscribed one.
+  text]`, and the page can still open it up to its 2 MiB cap. Standalone skips that budget and the
+  frame deadline and converts it whole, but it is still subject to its own 8 s evaluation guard: 1.6 s
+  for 2.3 MiB on an idle machine, near 8 s on an oversubscribed one.
 
 `show --format=json --include-html --part=N` does return the part with its `content`, but then
 leaves out `content-charset`; without `--include-html` it gives the charset and no content. Hence
