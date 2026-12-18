@@ -763,11 +763,13 @@ const heldAt = async (arg: string, start: () => void, stop: () => void) => {
     for (const f of hold.exits) f();
   } finally { hold = null; }
 };
-/* Every line said since MARK, once the host has had time to say an outcome. */
-const settled = async (mark: number) => {
-  await until(() => !proc.running().length, 'the children');
+/* Every line said since MARK, once the N lines expected are said (the host says a write's outcome only after it has
+   read the views again, which takes as long as the machine makes it) and it has had time to say another. */
+const settled = async (mark: number, n: number) => {
+  const said = () => Ed.getBuffer('*Messages*').text.slice(mark).split('\n').filter((l: string) => l);
+  await until(() => said().length >= n && !proc.running().length, `${n} lines said`);
   await sleep(1500); await Ed.whenIdle();
-  return Ed.getBuffer('*Messages*').text.slice(mark).split('\n').filter((l: string) => l);
+  return said();
 };
 for (const how of ['C-g', 'killing the view'] as const) test(`${how} while O h reads its plan, asks or resets, and while x asks or discards: said once, no prompt left, the repository free`, async () => {
   const dir = repoOf(how === 'C-g' ? 'quit' : 'killed');
@@ -793,18 +795,20 @@ for (const how of ['C-g', 'killing the view'] as const) test(`${how} while O h r
       if (stage === 'question') { if (how === 'C-g') await keys('C-g'); else L('kill-buffer', view); }
       else await heldAt('--hard', () => Ed.feedKey('y', true, undefined, true), stop);
     }
-    const said = await settled(m);
+    const reset = `main reset to ${short(dir, base)} base (hard)`;
+    const expect = stage !== 'child' ?
+      how === 'killing the view' ? ['The plan was cancelled; nothing done'] : stage === 'plan' ? ['Scheme command interrupted'] : ['Quit'] :
+      how === 'C-g' ? ['Scheme command interrupted', reset] : [reset];
+    const said = await settled(m, expect.length);
     if (stage !== 'child') {
-      check(stage, said, how === 'killing the view' ? ['The plan was cancelled; nothing done'] : stage === 'plan' ? ['Scheme command interrupted'] : ['Quit'],
-        how === 'C-g' && stage === 'plan' ? false : 'cancelled');
+      check(stage, said, expect, how === 'C-g' && stage === 'plan' ? false : 'cancelled');
       assert.deepEqual(writes(n), [], stage);
       assert.equal(rev(dir, 'HEAD'), later, `${stage}: not reset`);
       assert.equal(read(path.join(dir, 'a.txt')), 'dirty\n');
       git(dir, 'checkout', '-q', '--', 'a.txt');
     } else {
       /* C-g interrupts the command, whose write runs on and is said by the host; a killed view's command says it */
-      const reset = `main reset to ${short(dir, 'HEAD')} base (hard)`;
-      check(stage, said, how === 'C-g' ? ['Scheme command interrupted', reset] : [reset], how === 'C-g' ? false : 'done');
+      check(stage, said, expect, how === 'C-g' ? false : 'done');
       assert.equal(read(path.join(dir, 'a.txt')), 'base\n');
     }
   }
@@ -817,14 +821,16 @@ for (const how of ['C-g', 'killing the view'] as const) test(`${how} while O h r
     await keys('x'); await question('Discard the unstaged changes to a.txt?');
     if (stage === 'question') { if (how === 'C-g') await keys('C-g'); else L('kill-buffer', view); }
     else await heldAt('checkout', () => Ed.feedKey('y', true, undefined, true), () => how === 'C-g' ? Ed.feedKey('C-g', true) : L('kill-buffer', view));
-    const said = await settled(m);
+    const discarded = 'Discarded the unstaged changes to a.txt';
+    const expect = stage === 'question' ? how === 'killing the view' ? ['The plan was cancelled; nothing done'] : ['Quit'] :
+      how === 'C-g' ? ['Scheme command interrupted', discarded] : [discarded];
+    const said = await settled(m, expect.length);
     if (stage === 'question') {
-      check(`x ${stage}`, said, how === 'killing the view' ? ['The plan was cancelled; nothing done'] : ['Quit'], 'cancelled');
+      check(`x ${stage}`, said, expect, 'cancelled');
       assert.deepEqual(writes(n), []);
       assert.equal(read(path.join(dir, 'a.txt')), 'dirty\n');
     } else {
-      const discarded = 'Discarded the unstaged changes to a.txt';
-      check(`x ${stage}`, said, how === 'C-g' ? ['Scheme command interrupted', discarded] : [discarded], how === 'C-g' ? false : 'done');
+      check(`x ${stage}`, said, expect, how === 'C-g' ? false : 'done');
       assert.equal(read(path.join(dir, 'a.txt')), 'base\n');
     }
   }
