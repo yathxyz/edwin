@@ -918,7 +918,12 @@ D('find-definition-location', 'NAME', 'Return (file line kind column) for NAME.'
 });
 D('%visit-definition', 'FILE LINE [COL]', 'Visit a definition in the frame.', ([file, line, col]: SchemeValue[]) =>
   visitDefinition({ file: S.str(file), line: S.int(line), col: col === undefined ? 0 : S.int(col) }).then(ok => { if (!ok) Ed.message(`Definition: ${file}:${line}`); return ok; }));
-D('%show-special', 'NAME TEXT', 'Display a read-only buffer with TEXT.', ([name, text]: SchemeValue[]) => special(S.str(name), 'special-mode', S.str(text)));
+D('%show-special', 'NAME TEXT [SELECT]', 'Display a read-only buffer with TEXT; with SELECT #f, without selecting it.', ([name, text, select]: SchemeValue[]) => {
+  if (select !== false) return special(S.str(name), 'special-mode', S.str(text));
+  const b = special(S.str(name), 'special-mode', S.str(text), false);
+  Ed.popToBuffer(b, false);
+  return b;
+});
 // Install the pure formatter at boot, not by looking up mutable procedures while rendering.
 let aproposLayout: SchemeProcedure | undefined;
 D('%install-apropos-layout', 'RENDER', 'Install the shipped apropos formatter at startup.', ([render]: SchemeValue[]) => {
@@ -975,14 +980,6 @@ function callAtPoint(b: EdBuffer, includeOpening = false) {
   while (r.charAt(end) && symChar.test(r.charAt(end))) ++end;
   return start < end && (onOpening || end <= b.pt) ? r.slice(start, end) : null;
 }
-function nameAtPoint(b: EdBuffer) {
-  const r = b.rope;
-  let start = b.pt, end = start;
-  while (start > 0 && symChar.test(r.charAt(start - 1))) --start;
-  while (r.charAt(end) && symChar.test(r.charAt(end))) ++end;
-  const name = r.slice(start, end);
-  return typeof L.get(name) === 'function' || S.macros.has(name) ? name : callAtPoint(b, true) || name;
-}
 interface Documentation { args?: string; doc?: string; file?: string | null; line?: number | null; col?: number | null }
 async function remoteDoc(name: string) {
   if (!dev.remoteEvaluate) return null;
@@ -990,25 +987,20 @@ async function remoteDoc(name: string) {
   if (r.error) return null;
   return (r.value ?? null) as Documentation | null;
 }
-async function atPoint(doc: boolean) {
-  const name = nameAtPoint(E.current);
-  if (!name) return signal('user-error', 'No Scheme name at point');
-  const f = L.get(name), local = definition(name);
-  const remote = !isProcedure(f) || !f.doc || !local?.file ? await remoteDoc(name) : null;
-  const loc = (local?.file ? local : remote?.file && remote.line ? { file: remote.file, line: remote.line, col: remote.col ?? 0 } : null);
-  const found = loc ? await visitDefinition(loc) : false;
-  if (doc) {
-    const args = isProcedure(f) ? signature(name, f) : remote?.args ? `(${name} ${remote.args})` : name;
-    const body = (isProcedure(f) ? f.doc : S.gdoc.get(name)) || remote?.doc || false;
-    const text = L.call('%scheme-help-text', [args, body, loc?.file || false, loc?.line ?? false]);
-    special('*Help*', 'special-mode', S.str(text, 'scheme-help-at-point'), false);
-    Ed.popToBuffer(Ed.getBuffer('*Help*')!, false);
-  }
-  if (!found) Ed.message(loc ? `Definition: ${loc.file}:${loc.line}` : `No source location for ${name}`);
-  return false;
-}
-CMD('scheme-help-at-point', '', '', 'Show full documentation for the Scheme name at point and visit its definition.', () => atPoint(true));
-CMD('scheme-find-definition-at-point', '', '', 'Visit the definition of the Scheme name at point.', () => atPoint(false));
+/* Help at point is Scheme's (scm/debug.scm): what it needs of a procedure here and of the attached server. */
+D('%scheme-procedure-help', 'NAME', 'The #(SIGNATURE DOCUMENTATION) of the procedure NAME names here, or #f.', ([x]: SchemeValue[]) => {
+  const name = x instanceof S.Sym ? x.name : S.str(x), f = L.get(name);
+  return isProcedure(f) ? [signature(name, f), f.doc || false] : false;
+});
+const remoteDocumentation = D<SchemeProcedure>('%scheme-remote-documentation', 'NAME', 'The attached server’s #(ARGUMENTS DOCUMENTATION FILE LINE COLUMN) for NAME, or #f; #f at once when not attached.', () =>
+  dev.remoteEvaluate ? signal('cannot-block', '%scheme-remote-documentation: this caller cannot wait') : false);
+remoteDocumentation.gen = function* ([x]: SchemeValue[]): SchemeGen {
+  if (!dev.remoteEvaluate) return false;
+  if (!S.canSuspendHere()) return signal('cannot-block', '%scheme-remote-documentation: this caller cannot wait');
+  const d = (yield new S.Block(remoteDoc(x instanceof S.Sym ? x.name : S.str(x)), 'Scheme documentation')) as Documentation | null;
+  const text = (v: unknown) => typeof v === 'string' ? v : false, int = (v: unknown) => Number.isSafeInteger(v) ? v as number : false;
+  return d ? [text(d.args), text(d.doc), text(d.file), int(d.line), int(d.col)] : false;
+};
 
 const previousPost = H.postCommand;
 let pendingHint: string | null = null;

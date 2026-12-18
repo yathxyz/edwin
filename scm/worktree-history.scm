@@ -285,9 +285,40 @@
 (define-command (diff-toggle-ignore-case)
   "Toggle ignoring case in this comparison."
   (diff--toggle 'case))
+;; Change navigation: the host keeps the aligned rows and the change point was last moved to.
+(define (diff--step direction count)
+  (let* ((near (%diff-changes-near)) (total (vector-ref near 0))
+         (first (vector-ref near (if (> direction 0) 1 2)))
+         (n (if (and (integer? count) (> count 1)) count 1))
+         (index (and first (+ first (* (- n 1) direction)))))
+    (unless (and index (>= index 0) (< index total))
+      (user-error (if (> direction 0) "No next change" "No previous change")))
+    (%diff-goto-change! index)
+    (message "Change ~a of ~a" (+ index 1) total)
+    #f))
+(define-command (diff-next-change #!optional count)
+  "Go to the next change in the comparison."
+  (interactive "p")
+  (diff--step 1 count))
+(define-command (diff-previous-change #!optional count)
+  "Go to the previous change in the comparison."
+  (interactive "p")
+  (diff--step -1 count))
+(define-command (diff-close)
+  "Close the comparison tab and restore its previous layout."
+  (unless (%diff-close!) (user-error "Not in a comparison tab"))
+  #f)
+(define-command (evil-diffsplit file)
+  "Compare the current buffer with FILE (:diffsplit FILE)."
+  (interactive "<a>")
+  (unless file (user-error "Usage: :diffsplit FILE"))
+  (%diff-open-files (current-buffer) file))
+(put 'evil-diffsplit 'evil-ex-address 'none)
+(set-command-cooperative! 'evil-diffsplit)
 (set-command-cooperative! 'diff-files)
 (for-each (lambda (cmd) (put cmd 'multiple-cursors 'once))
           '(diff-files diff-buffers diff-buffer-with-file diff-take-change diff-push-change diff-take-ours
-                       diff-take-theirs diff-take-both diff-toggle-ignore-whitespace diff-toggle-ignore-case))
+                       diff-take-theirs diff-take-both diff-toggle-ignore-whitespace diff-toggle-ignore-case
+                       diff-next-change diff-previous-change diff-close evil-diffsplit))
 
 (provide 'worktree-history)

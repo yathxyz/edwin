@@ -3,7 +3,7 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
-const { CMD, D, intern, signal } = L;
+const { D, intern, signal } = L;
 const A = globalThis.EdSideDiffAlgorithm, P = globalThis.EdSideDiffAlignment;
 const fail = (message: string): never => signal('user-error', message);
 const frame = () => E.frame || E.implicit;
@@ -524,22 +524,13 @@ function conflictRows(s: Session, p: SideDiffAlignment) {
   }
   return changes;
 }
-function navigate(direction: number, count: SchemeValue) {
+/* The changes of the selected pane, in order, and the row point is on: the row of the change point was moved to,
+   while point stays there. */
+function changesHere() {
   const { session: s, column: i, window: w, buffer: b } = current(), p = ready(s);
   const changes = s.conflict ? conflictRows(s, p) : p.hunks;
   const j = s.jump;
-  const row = j?.window === w && j.point === b.pt ? j.row : rowOf(p.columns[i], b, b.pt);
-  let index = direction > 0 ? changes.findIndex(h => h.from > row) : changes.findLastIndex(h => h.from < row);
-  const n = Math.max(1, Number(count) || 1);
-  if (index >= 0) index += (n - 1) * direction;
-  const h = index < 0 ? undefined : changes[index];
-  if (!h) return fail(direction > 0 ? 'No next change' : 'No previous change');
-  b.pt = posAt(p.columns[i], b, h.from);
-  Ed.hooks.clampPoint?.(b);
-  s.jump = { window: w, point: b.pt, row: h.from };
-  s.manual = undefined;
-  Ed.message(`Change ${index + 1} of ${changes.length}`);
-  return false;
+  return { s, p, i, w, b, changes, row: j?.window === w && j.point === b.pt ? j.row : rowOf(p.columns[i], b, b.pt) };
 }
 /* File buffers keep the destination's format. Uniform CRLF lives as LF in the rope;
    for mixed endings, keep the replaced lines' terminators and inherit a neighbour for additions. */
@@ -612,7 +603,13 @@ function merge(push: boolean) {
 
 /* The commands, prompts and messages are Scheme's (scm/worktree-history.scm). Each change is chosen and applied
    in one call, against the texts the comparison was computed from. */
-D('%diff-open-files', 'LEFT RIGHT', 'Compare the files LEFT and RIGHT side by side in their own tab.', async ([a, b]: SchemeValue[]) => {
+D('%diff-open-files', 'LEFT RIGHT', 'Compare the files LEFT and RIGHT side by side in their own tab; LEFT may be a live buffer.', async ([a, b]: SchemeValue[]) => {
+  if (a instanceof Ed.Buffer && typeof b === 'string') {
+    const f = frame(), tab = f.tab, other = await fileBuffer(b);
+    assertUnchanged(f, tab);
+    await open([{ buffer: a }, { buffer: other }]);
+    return false;
+  }
   if (typeof a !== 'string' || typeof b !== 'string') return signal('wrong-type-argument', 'expected two file names', [a, b]);
   await openFiles(a, b);
   return false;
@@ -640,17 +637,22 @@ D('%diff-buffer-with-file', 'BUFFER', 'Compare BUFFER with a read-only snapshot 
   await open([{ name: `${b.name} on disk`, text }, { buffer: b }], { focus: 1 });
   return false;
 });
-CMD('evil-diffsplit', '<a>', 'FILE', 'Compare the current buffer with FILE (:diffsplit FILE).', async ([file]: SchemeValue[]) => {
-  if (L.absent(file)) return fail('Usage: :diffsplit FILE');
-  const b = E.current, f = frame(), tab = f.tab;
-  const other = await fileBuffer(String(file));
-  assertUnchanged(f, tab);
-  await open([{ buffer: b }, { buffer: other }]);
+D('%diff-changes-near', '', 'In the selected pane: #(COUNT NEXT PREVIOUS), the number of changes and the indices of the first after and the last before point’s row, or #f.', () => {
+  const { changes, row } = changesHere();
+  const next = changes.findIndex(h => h.from > row), previous = changes.findLastIndex(h => h.from < row);
+  return [changes.length, next < 0 ? false : next, previous < 0 ? false : previous];
+});
+D('%diff-goto-change!', 'INDEX', 'Move point in the selected pane to the start of change INDEX.', ([index]: SchemeValue[]) => {
+  const { s, p, i, w, b, changes } = changesHere();
+  if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) >= changes.length)
+    return signal('args-out-of-range', 'no such change', index);
+  const h = changes[index as number];
+  b.pt = posAt(p.columns[i], b, h.from);
+  Ed.hooks.clampPoint?.(b);
+  s.jump = { window: w, point: b.pt, row: h.from };
+  s.manual = undefined;
   return false;
 });
-L.put(intern('evil-diffsplit'), 'evil-ex-address', intern('none'));
-CMD('diff-next-change', 'p', '&optional COUNT', 'Go to the next change in the comparison.', ([n]: SchemeValue[]) => navigate(1, n));
-CMD('diff-previous-change', 'p', '&optional COUNT', 'Go to the previous change in the comparison.', ([n]: SchemeValue[]) => navigate(-1, n));
 D('%diff-pane', '', 'The selected comparison pane, when its comparison is ready: #(COLUMN PANES).', () => {
   const { session: s, column } = current();
   ready(s);
@@ -662,11 +664,11 @@ D('%diff-choose!', 'SIDE', 'Resolve the conflicts at point or in the region with
   const which = side === intern('ours') ? 'ours' : side === intern('theirs') ? 'theirs' : side === intern('both') ? 'both' : null;
   return which ? choose(which) : signal('wrong-type-argument', 'expected ours, theirs or both', side);
 });
-CMD('diff-close', '', '', 'Close the comparison tab and restore its previous layout.', () => {
+D('%diff-close!', '', 'Close the selected comparison tab, restoring its previous layout; #f when the selected tab is not one.', () => {
   const f = frame();
-  if (!tabs.has(f.tab)) return fail('Not in a comparison tab');
+  if (!tabs.has(f.tab)) return false;
   Ed.tabs.close(f.tabIndex);
-  return false;
+  return true;
 });
 L.defvar('diff-ignore-whitespace', false, 'Ignore whitespace in new side-by-side comparisons.');
 L.defvar('diff-ignore-case', false, 'Ignore case in new side-by-side comparisons.');
@@ -687,8 +689,6 @@ D('diff-changes', '', 'List current changes as hunks, each a list of (START END)
   ])));
   return L.listOf(p.hunks.map(h => L.listOf(p.columns.map((c, i) => L.listOf(rowRange(c, s.buffers[i], h.from, h.to).map(n => n + 1))))));
 });
-for (const name of ['evil-diffsplit', 'diff-next-change', 'diff-previous-change', 'diff-close'])
-  L.put(intern(name), 'multiple-cursors', intern('once'));
 Ed.host.page.addStyle('edwin-side-diff', `
 .edwin-frame .text.diff-pane { overflow-wrap: normal; }
 .edwin-frame .text.diff-pane .ln { min-height: 1.5em; }
