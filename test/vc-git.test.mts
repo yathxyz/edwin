@@ -232,6 +232,64 @@ test('TAB folds and unfolds: a file\'s hunks, a hunk, a section; the stashes', a
   }
 });
 
+test('%git-sections and %git-section-toggle!: indices of this drawing only; a hostile caller is refused', async () => {
+  const b = E.current, text = b.text;
+  /* the drawing: each section by index, its heading line and position, its parent's index; no key or path */
+  goTo('Untracked files (2)');
+  const [token, line, at, all] = ed.eval('(%git-sections)') as [unknown, number, number, [number, number, number | false, boolean, boolean, number][]];
+  assert.equal(line, lineOf('Untracked files (2)') - 1);
+  assert.deepEqual(all[at], [line, line + 3, false, true, false, b.pt + 1]);
+  all.forEach(([start, end, parent, body, folded, pos], k) => {
+    assert.equal(pos, Ed.lineStartB(b, start + 1) + 1);
+    assert.ok(end > start && (parent === false || parent < k && all[parent][0] < start && all[parent][1] >= end));
+    assert.ok(body || !folded);
+  });
+  assert.ok(all.some(r => r[4]), 'a folded section is said to be folded');
+  assert.ok(ed.eval('(eq? (vector-ref (%git-sections) 0) (vector-ref (%git-sections) 0))'), 'one token for one drawing');
+  assert.equal(token === null || typeof token !== 'object' ? 'not an object' : 'object', 'object');
+  /* toggle by index: folded, point on the heading; unfolded again */
+  const toggle = '(let ((r (%git-sections))) (%git-section-toggle! (vector-ref r 0) (vector-ref r 2)))';
+  ed.eval(toggle);
+  assert.equal(lineAtPoint(), 'Untracked files (2)…');
+  ed.eval(toggle);
+  assert.equal(b.text, text);
+  /* a token from before a redraw, or of another buffer, is stale */
+  ed.eval('(define git--old-sections (%git-sections))');
+  ed.eval(toggle); ed.eval(toggle);
+  assert.equal(b.text, text);
+  assert.throws(() => ed.eval('(%git-section-toggle! (vector-ref git--old-sections 0) (vector-ref git--old-sections 2))'), /Stale Git sections/);
+  assert.throws(() => ed.eval('(%git-section-toggle! \'token 0)'), /Stale Git sections/);
+  assert.throws(() => ed.eval('(%git-section-toggle! #f 0)'), /Stale Git sections/);
+  /* out of range, not an index, a section with nothing to fold, the wrong number of arguments */
+  const n = all.length;
+  for (const i of ['-1', String(n), '1.5', '"0"', '#f', '\'(0)'])
+    assert.throws(() => ed.eval(`(let ((r (%git-sections))) (%git-section-toggle! (vector-ref r 0) ${i}))`), /No Git section at that index/, i);
+  const bodyless = all.findIndex(r => !r[3]);
+  assert.ok(bodyless >= 0);
+  assert.throws(() => ed.eval(`(let ((r (%git-sections))) (%git-section-toggle! (vector-ref r 0) ${bodyless}))`), /Nothing to fold here/);
+  assert.throws(() => ed.eval('(%git-sections 0)'), /wrong-number-of-arguments|argument/i);
+  assert.throws(() => ed.eval('(%git-section-toggle! (vector-ref (%git-sections) 0))'), /wrong-number-of-arguments|argument/i);
+  assert.equal(b.text, text, 'nothing refused changed the drawing');
+  /* another Git view refuses this view's token; a buffer that is no Git view has no sections */
+  ed.eval('(define git--status-sections (%git-sections))');
+  const other = Ed.getBufferCreate('not a git view (vc-git test)');
+  Ed.setWindowBuffer(other);
+  assert.throws(() => ed.eval('(%git-sections)'), /Not a git buffer/);
+  assert.throws(() => ed.eval('(%git-section-toggle! (vector-ref git--status-sections 0) 0)'), /Not a git buffer/);
+  Ed.setWindowBuffer(b);
+  goTo('Stashes (1)…');
+  ed.eval(toggle);
+  goTo('stash@{0} On main: a stash');
+  await keys('RET');
+  assert.equal(E.current.mode, 'git-revision-mode');
+  assert.throws(() => ed.eval('(%git-section-toggle! (vector-ref git--status-sections 0) 0)'), /Stale Git sections/);
+  assert.equal(typeof ed.eval('(vector-length (vector-ref (%git-sections) 3))'), 'number');
+  Ed.setWindowBuffer(b);
+  goTo('Stashes (1)');
+  ed.eval(toggle);
+  assert.equal(b.text, text);
+});
+
 test('g r reads the repository again, keeping the folds and point; a second SPC g g reuses the buffer', async () => {
   const b = E.current;
   goTo('-two');
