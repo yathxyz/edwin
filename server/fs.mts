@@ -530,12 +530,15 @@ export class Fs {
           const pending = scan.pending;
           if (!pending) return;
           scan.pending = undefined;
+          // A final reply comes after the worker has closed its handles, so its slot is free at once;
+          // only a terminated worker keeps its slot until it exits.
           if (!('page' in reply)) {
             pending.reject(new ProtoError(reply.code, reply.msg));
             this.expireProject(scan, undefined, false);
+            this.projects.delete(scan.cursor);
           } else {
             if (reply.more) this.armProject(scan);
-            else this.expireProject(scan, undefined, false);
+            else { this.expireProject(scan, undefined, false); this.projects.delete(scan.cursor); }
             pending.resolve(reply.more ? { ...reply.page, cursor: scan.cursor } : reply.page);
           }
         });
