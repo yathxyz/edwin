@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- What the browser's `gptel-send` sends is chosen in Scheme (`scm/ai-commands.scm`), the same as before:
+  `gptel-note-turns` reads a chat note's turns and `gptel-prompt-bounds` places a one-shot prompt. Either may
+  be redefined; the host still shows the exact request before it is sent, and refuses turns other than
+  `user` and `assistant` text, and a prompt outside the region or, without one, not ending on point's line or
+  over 8000 characters.
+  An error in either now refuses the send and leaves the region active.
 - save-place and recentf are Scheme (`scm/save-place.scm`), with the same variables and `recentf-cleanup`. New
   hooks: `find-file-functions`, called with the buffer, whether the visit read the file afresh and the file, before
   `find-file-hook`; `after-write-functions`, called with a buffer and its file after it is written. An error

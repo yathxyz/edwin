@@ -467,7 +467,7 @@ for (const mode of ['direct', 'gen'] as const) {
       ['(cons 4 14)', region],
       ['(cons 0 9000)', (b: Core) => { b.text = 'x'.repeat(9000); b.pt = 9000; }],
       ['(cons 0 2)', (b: Core) => { b.pt = 5; }],
-      ['(cons 0 (string-length text))', (b: Core) => { b.pt = 1; }],
+      ['(cons 0 (+ (string-length text) 1))', (b: Core) => { b.pt = 1; }],
       ['(cons -1 3)', (b: Core) => { b.pt = 3; }],
       ['(cons 3 2)', (b: Core) => { b.pt = 2; }],
       ['(cons 0.5 3)', (b: Core) => { b.pt = 3; }],

@@ -887,7 +887,7 @@ function chatMarkdown(text: string, final: boolean) {
   });
   return final && fence ? out + (out.endsWith('\n') ? '' : '\n') + fence : out;
 }
-/* The turns of the chat note TEXT, by Scheme's gptel-note-turns (scm/ai.scm), copied out of Scheme and checked as
+/* The turns of the chat note TEXT, by Scheme's gptel-note-turns (scm/ai-commands.scm), copied out of Scheme and checked as
    what the TypeScript parser could give: user and assistant turns of nonempty strings, no more turns than TEXT has
    lines and no more text than TEXT has. Scheme is called once; the request is built from this copy only. */
 function parseChat(text: string): AIMessage[] {
@@ -1107,12 +1107,12 @@ function takeRegion(b: EdBuffer): [number, number] | null {
   r?.take();
   return r && [r.s, r.e];
 }
-/* Scheme's gptel-prompt-bounds (scm/ai.scm) places the prompt; the host holds it to what the command could send:
+/* Scheme's gptel-prompt-bounds (scm/ai-commands.scm) places the prompt; the host holds it to what the command could send:
    within the region, or else ending between point and the end of its line, at most 8000 characters. */
 function sendOneShot(b: EdBuffer) {
   busy(b);
   const ver = b.ver, pt = b.pt, r = activeRegion(b);
-  const v = L.call('gptel-prompt-bounds', [b.rope.slice(0, b.rope.length), pt, r ? L.cons(r.s, r.e) : false]);
+  const v = L.call('gptel-prompt-bounds', [b.rope.slice(0, r ? r.e : eol(b.rope, pt)), pt, r ? L.cons(r.s, r.e) : false]);
   unchanged(b, ver);
   const now = activeRegion(b);
   if (b.pt !== pt || now?.s !== r?.s || now?.e !== r?.e) signal('user-error', 'gptel: point or the region moved while the prompt was read; nothing was sent');
