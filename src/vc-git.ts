@@ -417,7 +417,11 @@ async function pseudoHeads(r: VcRepo, format: string, pseudo: string[], first: (
     const hx = await Vc.run(r, ['for-each-ref', '--include-root-refs', '--format=%(refname)%00%(objectname)', ...PSEUDO], { ...READ, lossy: true });
     if (hx.code !== 0 || badRead(hx)) failed(hx, 'git for-each-ref');
     for (const l of hx.out.split('\n')) { const [name, oid] = l.split('\0'); if (PSEUDO.includes(name) && OID.test(oid)) heads.set(name, oid); }
-  } else await Promise.all(PSEUDO.map(async (name, i) => { const oid = await first(pseudo[i]); if (OID.test(oid)) heads.set(name, oid); }));
+  } else {
+    /* set in PSEUDO's order, not as the reads end: the map's order is part of seqState's key */
+    const oids = await Promise.all(PSEUDO.map((_, i) => first(pseudo[i])));
+    PSEUDO.forEach((name, i) => { if (OID.test(oids[i])) heads.set(name, oids[i]); });
+  }
   return heads;
 }
 /* The first line of git's file P (relative to R's root, else absolute), trimmed; '' when there is none. */
