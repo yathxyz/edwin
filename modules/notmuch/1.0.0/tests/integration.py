@@ -472,12 +472,13 @@ def html_fixtures(root, env, port):
     for fixture in sorted(HTML_FIXTURES.glob("*.eml")):
         data = fixture.read_bytes().replace(RECEIVER_PORT, str(port).encode())
         (root / "mail" / "new" / fixture.name).write_bytes(data)
-    # Generated rather than committed: HTML parts over the design's 2 MiB cap, one just under it,
-    # and one over the 4 MiB capture limit.
+    # Generated rather than committed: HTML parts over the design's 2 MiB cap, one just under it, one
+    # just over notmuch-show-html-text-limit (262,144 characters) and one over the 4 MiB capture limit.
     for name, subject, plain, size in (
             ("edwin-html-oversize", "Oversize HTML fixture", "Oversize plain alternative wins.", 2_300_000),
             ("edwin-html-oversize-only", "Oversize HTML-only fixture", None, 2_300_000),
             ("edwin-html-large-only", "Large HTML-only fixture", None, 2_000_000),
+            ("edwin-html-budget-only", "Budget HTML-only fixture", None, 300_000),
             ("edwin-html-over-capture", "Over capture HTML fixture", "Over capture plain.", 4_500_000)):
         (root / "mail" / "new" / name).write_bytes(oversize_message(name, subject, plain, size))
     # Just over the 2 MiB cap in UTF-8 bytes while about half of it in characters.
@@ -713,8 +714,8 @@ def exercise_html(term, env):
                 check_show_text(term, (*present, *lines), (*absent, f":{port}"))
             else:
                 check_show_text(term, present, (*absent, f":{port}", "[HTML part"))
-        # An HTML-only part of 2.3 MiB is converted whole. That takes about 3 s, which standalone waits for.
-        # Attached, edwind must finish within a frame command's 2 s, so the view names the part instead.
+        # Attached, edwind must finish within a frame command's 2 s, so the view names an HTML part past
+        # notmuch-show-html-text-limit instead of converting it. Standalone converts it whole.
         if term.client:
             # Before the step-3 checks, which type HTML into the minibuffer.
             exercise_h_command(term)
@@ -726,9 +727,11 @@ def exercise_html(term, env):
             term.evaluate(H_STUB)
             press_h(term, "Standalone H says so", H_STANDALONE)
             h_not_called(term)
-            show_message(term, "edwin-html-oversize-only")
-            term.expect("Oversize HTML-only text rendering", "*Notmuch Show: id:edwin-html-oversize-only@example.org*",
-                        "Oversize HTML first line.")
+            # Past the attached budget, yet quick to convert: the 2.3 MiB part takes 1.6 s alone and nears the
+            # 8 s runaway guard on a loaded machine, which is not what this step is about.
+            show_message(term, "edwin-html-budget-only")
+            term.expect("HTML-only text rendering past the attached budget",
+                        "*Notmuch Show: id:edwin-html-budget-only@example.org*", "Oversize HTML first line.")
             check_show_text(term, ("Oversize HTML first line.\nOversize filler line.", "Oversize HTML last line."),
                             ("<p", f":{port}"))
         show_message(term, "edwin-html-oversize")

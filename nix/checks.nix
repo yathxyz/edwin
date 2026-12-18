@@ -240,6 +240,9 @@ in
   edwin-scheme = suite "scheme" [ "scheme*.test.mts" ];
 
   # Evaluator budgets and per-workload CPU/wall limits for key dispatch and eval in both modes.
+  # Under load the wall-time cells are biased against the current editor: in gen mode a long command
+  # yields every 32-64 ms (setTimeout) and waits for a CPU each time, which 0.5.5 never did. A failure
+  # with CPU ratios near 1 is load; rerun on a quiet machine. Do not change the gate without the owner.
   # The build tree has no Git history. Deep recursion needs more stack than Node's default.
   edwin-bench = pkgs.runCommand "edwin-bench" {
     nativeBuildInputs = [ pkgs.nodejs ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
