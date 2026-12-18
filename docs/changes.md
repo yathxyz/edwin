@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.22.0
+
 - Scheme indentation for your own forms: `(put 'with-widget 'scheme-indent-function 1)` in your init indents
   `with-widget` like `when`, as in Emacs. A value is the number of distinguished arguments (0 to 32), `defun`,
   `scheme-let-indent` or `#f` to remove the entry; the built-in forms are the defaults, so `get` reads them and `put`
