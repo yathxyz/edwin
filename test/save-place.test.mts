@@ -4,6 +4,7 @@
 // so the cases run in order. Follows EDWIN_TEST_MODE.
 // Run: node --test test/save-place.test.mts
 import { after, test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -428,4 +429,19 @@ test('a find-file-functions that is not a list of procedures does not stop a vis
     assert.equal(fs.readFileSync(abs('junk.txt'), 'utf8'), 'x' + LINES);
     assert.equal(E.current.modified, false);
   } finally { ev("(set! after-write-functions (list 'recentf-track-opened-file))"); }
+});
+
+test('the policy loads with the startup snapshot, before the shipped init.scm sets its variables', () => {
+  // The desktop program boots with deferUserInit (native/js/boot.ts); init.scm sets save-place-mode then.
+  const script = `
+    const { createHost, loadEdwin } = await import(${JSON.stringify(new URL('./headless.mts', import.meta.url).href)});
+    const host = createHost({ workers: false });
+    const Ed = loadEdwin(host);
+    Ed.boot({ host, deferUserInit: true });
+    await Ed.whenIdle();
+    console.log(JSON.stringify({ messages: Ed.getBuffer('*Messages*').text,
+      hooked: globalThis.L.evalText("(and (memq 'save-place-find-file-hook find-file-functions) #t)") }));`;
+  const out = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n').at(-1)!);
+  assert.doesNotMatch(out.messages, /Error in init\.scm/);
+  assert.equal(out.hooked, true);
 });
