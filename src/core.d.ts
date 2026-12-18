@@ -2015,6 +2015,8 @@ interface EdApi {
   lispDialect(b: EdBuffer): 'scheme' | 'elisp' | 'cl' | 'clojure' | null;
   /* each dialect's defining words (define, defun, defn ...) */
   lispDefiners: Record<string, string[]>;
+  /* scheme-mode's indent methods by head: N distinguished arguments, defun, or let (a named let has two) */
+  schemeIndent: Map<string, number | 'defun' | 'let'>;
   modeFor(name: string): string;
   MODE_NAMES: Record<string, string>;
   /* keys */

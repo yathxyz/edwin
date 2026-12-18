@@ -3994,8 +3994,27 @@ D('%defvar', 'variable value-thunk doc local', 'defvar: give VARIABLE the value 
 /* ---------- symbol properties: (put 'sym 'prop value), (get 'sym 'prop) ---------- */
 const plists = new Map<string, Map<string, SchemeValue>>();
 function symProp(name: string, prop: string) { const p = plists.get(name); const v = p ? p.get(prop) : undefined; return v === undefined ? false : v; }
-D('put', 'symbol property value', 'Set PROPERTY of SYMBOL to VALUE. (put \'var \'shared-local #t) makes a buffer-local travel with the buffer (E3).', ([s, p, v]) => {
+/* scheme-indent-function, as scheme-mode reads it: how the Lisp indenter lays out a list with this head. The indenter
+   keeps its own table (Ed.schemeIndent), seeded here into the plists, and put keeps it in step, so indenting reads
+   no property and calls no Scheme. A value is an integer from 0 to SCHEME_INDENT_MAX (the distinguished arguments),
+   defun, scheme-let-indent (Scheme's let: a named let has two), or #f, which removes the entry (a head that starts
+   with def is then a defun again). Anything else is refused and the entry is left as it was. */
+const SCHEME_INDENT_PROP = 'scheme-indent-function', SCHEME_INDENT_MAX = 32;
+function schemeIndentMethod(v: SchemeValue): number | 'defun' | 'let' | undefined {
+  if (v === false) return undefined;
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= SCHEME_INDENT_MAX) return v;
+  if (v === intern('defun')) return 'defun';
+  if (v === intern('scheme-let-indent')) return 'let';
+  return signal('wrong-type-argument', `scheme-indent-function: expected an integer from 0 to ${SCHEME_INDENT_MAX}, defun, scheme-let-indent or #f, got`, v);
+}
+for (const [name, m] of Ed.schemeIndent)
+  plists.set(name, new Map([[SCHEME_INDENT_PROP, typeof m === 'number' ? m : intern(m === 'let' ? 'scheme-let-indent' : m)]]));
+D('put', 'symbol property value', 'Set PROPERTY of SYMBOL to VALUE. (put \'var \'shared-local #t) makes a buffer-local travel with the buffer (E3). (put \'my-form \'scheme-indent-function N) indents my-form with N distinguished arguments; defun, scheme-let-indent and #f (none) are the other values.', ([s, p, v]) => {
   const n = symName(s, 'put'), k = symName(p, 'put');
+  if (k === SCHEME_INDENT_PROP) {
+    const m = schemeIndentMethod(v);
+    if (m === undefined) Ed.schemeIndent.delete(n); else Ed.schemeIndent.set(n, m);
+  }
   let pl = plists.get(n); if (!pl) plists.set(n, pl = new Map()); pl.set(k, v);
   const f = L.fnOrNull(s); if (f) L.put(s, k, v);
   return v;
