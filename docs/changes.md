@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.21.0
+
 - notmuch: in Workbench, `H` in an attached show view opens the HTML part at point (the part on its
   `[HTML part N: …]` line, else the message's first) as a page with no script and no network, through
   `wb-show-mail-html`. Standalone, in a terminal, or while the view is still updating, `H` says why and does nothing.
