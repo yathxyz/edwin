@@ -176,10 +176,15 @@ const savePlaces = later(() => {
 }, 1000);
 const saveRecent = later(() => { recent.length = Math.min(recent.length, fitting(recent)); Meta.set('recentf', recent); }, 500);
 
-/* The file BUFFER visits, when it is live and visits one the stores can hold; else null. */
+/* The visit or write the host is telling Scheme about: while its functions run, their buffer stands for the file
+   the host named, as the TypeScript keyed it. */
+let event: { b: EdBuffer; file: string } | null = null;
+/* The file BUFFER stands for: the event's file during its functions, else the file a live buffer visits, when the
+   stores can hold it; else null. */
 function storeKey(x: SchemeValue, who: string): string | null {
   if (!(x instanceof Ed.Buffer)) return signal('wrong-type-argument', who + ': expected a buffer, got', x);
   const b = x as EdBuffer;
+  if (event?.b === b) return event.file;
   return Ed.bufferLive(b) && storable(b.file) ? b.file : null;
 }
 /* A limit Scheme gives, as a count from 0 to STORE_MAX_ENTRIES. */
@@ -188,7 +193,7 @@ function storeLimit(x: SchemeValue, who: string): number {
   if (typeof x !== 'number') return signal('wrong-type-argument', who + ': expected a number, got', x);
   return Number.isNaN(x) ? 0 : Math.max(0, Math.min(STORE_MAX_ENTRIES, Math.floor(x)));
 }
-D('%save-place-get', 'BUFFER', 'The point save-place remembers for the file BUFFER visits (1-based), or #f. A killed buffer or one visiting no file has none.',
+D('%save-place-get', 'BUFFER', 'The point save-place remembers for the file BUFFER visits (1-based), or #f. A killed buffer or one visiting no file has none; during find-file-functions and after-write-functions their BUFFER stands for the file visited or written.',
   ([b]: SchemeValue[]) => { const f = storeKey(b, '%save-place-get'), pt = f === null ? undefined : places.get(f); return pt === undefined ? false : pt + 1; });
 D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file it visits, as the most recently visited, keeping at most LIMIT files (at most 5000). #f, recording nothing, when BUFFER is killed or visits no file.",
   ([b, limit]: SchemeValue[]) => {
@@ -220,15 +225,20 @@ function policy(b: EdBuffer, run: () => void) {
   catch (e) { try { Ed.reportError(e); } catch (e2) { console.error(e2); } }
   finally { E.current = was; }
 }
-function runFileFunctions(hook: string, b: EdBuffer, args: SchemeValue[]) {
-  let fns: SchemeValue[] = [];
-  policy(b, () => { fns = L.hookFns(hook); });
-  for (const f of fns) policy(b, () => { L.apply(f, args); });
+function runFileFunctions(hook: string, b: EdBuffer, file: string, args: SchemeValue[]) {
+  if (!storable(file)) return;
+  const outer = event;
+  event = { b, file };
+  try {
+    let fns: SchemeValue[] = [];
+    policy(b, () => { fns = L.hookFns(hook); });
+    for (const f of fns) policy(b, () => { L.apply(f, args); });
+  } finally { event = outer; }
 }
-L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER and FRESH each time a file is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before find-file-hook and, on a fresh local visit, before the buffer is shown (save-place puts point back here). An error is reported and the visit goes on.');
-L.defvar('after-write-functions', NIL, 'Procedures called with BUFFER, current, after BUFFER is written to the file it visits. An error is reported and the save goes on.');
-H.visited = (b, _name, fresh) => { if (Ed.bufferLive(b) && b.file) runFileFunctions('find-file-functions', b, [b, !!fresh]); };
-H.wrote = (b, name) => { if (Ed.bufferLive(b) && b.file === name) runFileFunctions('after-write-functions', b, [b]); };
+L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER, FRESH and FILE each time FILE is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before find-file-hook and, on a fresh local visit, before the buffer is shown (save-place puts point back here). An error is reported and the visit goes on.');
+L.defvar('after-write-functions', NIL, 'Procedures called with BUFFER and FILE, BUFFER current, after BUFFER is written to FILE. An error is reported and the save goes on.');
+H.visited = (b, name, fresh) => runFileFunctions('find-file-functions', b, name, [b, !!fresh, name]);
+H.wrote = (b, name) => runFileFunctions('after-write-functions', b, name, [b, name]);
 
 /* Show a filename on one line, distinguishing a raw Unix byte from a literal backslash escape. */
 const escapeInPath = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\udc80-\udcff]/gu;

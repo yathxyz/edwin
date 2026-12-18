@@ -252,17 +252,45 @@ test('kill-emacs after file visits flushes the stores', async () => {
 const raises = (src: string, re: RegExp) => assert.throws(() => ev(src), re, src);
 const storeText = () => [host.storage.get('edwin:places'), host.storage.get('edwin:recentf')];
 
-test('find-file-functions get the buffer and whether the visit read the file afresh', async () => {
+test('find-file-functions get the buffer, whether the visit read the file afresh and the file; after-write-functions the buffer and the file', async () => {
   await fresh();
   write('h.txt', 'x\n');
-  ev(`(define ff-seen '()) (define (ff-record b fresh) (set! ff-seen (cons (list (buffer-file-name b) (eq? b (current-buffer)) fresh) ff-seen)))
-      (add-hook! 'find-file-functions ff-record #t)`);
+  ev(`(define ff-seen '())
+      (define (ff-record b . rest) (set! ff-seen (cons (cons (eq? b (current-buffer)) rest) ff-seen)))
+      (add-hook! 'find-file-functions ff-record #t) (add-hook! 'after-write-functions ff-record #t)`);
   try {
     await visit('h.txt');
     Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
     await visit('h.txt');
-    assert.deepEqual(L.arr(ev('(reverse ff-seen)')).map((x: Edwin) => L.arr(x)), [[abs('h.txt'), true, true], [abs('h.txt'), true, false]]);
-  } finally { ev(`(remove-hook! 'find-file-functions ff-record)`); }
+    await type('iy');
+    await keys('ESC');
+    await type(':w\n');
+    assert.deepEqual(L.arr(ev('(reverse ff-seen)')).map((x: Edwin) => L.arr(x)),
+      [[true, true, abs('h.txt')], [true, false, abs('h.txt')], [true, abs('h.txt')]]);
+  } finally { ev(`(remove-hook! 'find-file-functions ff-record) (remove-hook! 'after-write-functions ff-record)`); }
+});
+
+test('while its functions run, the buffer of a visit or write stands for the file the host named, and no other buffer does', async () => {
+  await fresh();
+  write('ev.txt', LINES);
+  write('other.txt', LINES);
+  await visit('other.txt');
+  ev('(define other (current-buffer))');
+  ev(`(define (ev-probe b . _) (set! ev-other (%recentf-record! other 300)) (set! ev-self (%recentf-record! b 300)))
+      (define ev-other #f) (define ev-self #f) (add-hook! 'after-write-functions ev-probe #t)`);
+  try {
+    // A buffer told about a file it does not visit, as the palette's tests and an SSH visit do.
+    const scratch = Ed.getBuffer('*scratch*');
+    Ed.hooks.wrote(scratch, abs('ev.txt'));
+    assert.equal(ev('ev-self'), true);
+    assert.equal(ev('ev-other'), true);
+    host.suspend();
+    assert.deepEqual(recent().slice(0, 2), [abs('ev.txt'), abs('other.txt')], "each buffer stood for its own file");
+    assert.equal(ev('(%recentf-record! (get-buffer "*scratch*") 300)'), false, 'not once the functions are done');
+    ev('(set! ev-self #f)');
+    Ed.hooks.wrote(scratch, '/' + 'x'.repeat(5000));
+    assert.equal(ev('ev-self'), false, 'a name too long to store runs nothing');
+  } finally { ev(`(remove-hook! 'after-write-functions ev-probe)`); }
 });
 
 test('the primitives take only a buffer: a path, a name, a symbol or a number is refused and records nothing', async () => {
