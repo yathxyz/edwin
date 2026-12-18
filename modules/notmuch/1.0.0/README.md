@@ -59,7 +59,7 @@ another copy. The transport is not exposed through the daemon's process or job l
 | All read views | `s` search, `m` compose, `q` return, `=` refresh; also `g` in Emacs state, `g r` in Evil motion state |
 | Hello (`M-x notmuch`) | `RET` run the selected saved search or tag, `t` prompt for a tag, `TAB`/`S-TAB` move between entries |
 | Search | `RET` open thread, `n`/`p` next/previous thread, `<`/`>` first/last, `+`/`-` add/remove tag, `a` archive, `C-c C-r` mark read, `E` edit query, `l` filter query, `t` filter by tag, `r`/`R` reply to sender/all for the newest message |
-| Show | `RET` toggle message or fold at point, `TAB` toggle message, `N`/`P` next/previous message, `n`/`p` next/previous expanded message, `h` toggle headers, `r`/`R` reply to sender/all, `+`/`-` tag message, `C-c C-r` mark read, `a` archive message, `A` archive thread, `w` save an attachment |
+| Show | `RET` toggle message or fold at point, `TAB` toggle message, `N`/`P` next/previous message, `n`/`p` next/previous expanded message, `h` toggle headers, `r`/`R` reply to sender/all, `+`/`-` tag message, `C-c C-r` mark read, `a` archive message, `A` archive thread, `w` save an attachment, `H` open the HTML part at point as a Workbench page (attached frames in Workbench only) |
 | Compose | `C-c TAB` complete the current To/Cc/Bcc mailbox, `C-c m` toggle Markdown for this draft, `C-c C-c` or `C-c C-s` send (type `yes` after checking recipients), `C-c C-k` discard with confirmation |
 
 In Evil, use `j`/`k` for navigation and ordinary insert-mode editing in a draft.
@@ -99,7 +99,8 @@ to plain text without fetching remote content. Attached, one redraw converts at 
 `notmuch-show-html-text-limit` characters of HTML, so edwind ends a frame's command
 within its 2 s; a larger part is named, not converted. Attached views add one
 `[HTML part N: …]` line per HTML part; `notmuch-show-html-part` on edwind returns the
-part at such a line, as untrusted text of at most 2 MiB of UTF-8, for a Workbench page. Attachments are saved as bytes to
+part at such a line, as untrusted text of at most 2 MiB of UTF-8, and `H` in a frame inside Workbench
+hands it to `wb-show-mail-html`, nowhere else. Attachments are saved as bytes to
 an explicitly chosen new file (up to 4 MiB, under a writable root on edwind).
 On Unix the destination filesystem must support hard links. Attached saves require Linux
 with `/proc/self/fd`: staging, publication and cleanup use the same open directory, so an
@@ -132,7 +133,8 @@ The integration test drives standalone and attached terminal frames against sepa
 synthetic Maildirs. It uses a private sendmail sink, never a real mailbox or transport.
 The fixtures in `tests/fixtures/html` (hostile markup, ISO-8859-1, wrong and unknown charsets) and
 generated large and oversize messages pin the text rendering of HTML and, attached, the exact HTML
-`notmuch-show-html-part` returns to a frame and what it refuses; their remote URLs name a loopback
+`notmuch-show-html-part` returns to a frame and what it refuses, and that `H`, with a stub of Workbench's
+`wb-show-mail-html` in the frame, passes exactly that and leaves the HTML in no buffer or kill ring; their remote URLs name a loopback
 receiver that must see no connection. `tests/fixtures/plain-golden.json` holds two plain drafts and
 the bytes they were delivered as before Markdown drafts existed (Date and Message-ID left out);
 the test sends them again and compares, then sends Markdown drafts and parses them with Python's

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- notmuch: in Workbench, `H` in an attached show view opens the HTML part at point (the part on its
+  `[HTML part N: …]` line, else the message's first) as a page with no script and no network, through
+  `wb-show-mail-html`. Standalone, in a terminal, or while the view is still updating, `H` says why and does nothing.
 - notmuch: Markdown drafts. `C-c m` in a draft (or `notmuch-compose-markdown` for every new one) sends it as
   `multipart/alternative`: the text exactly as a plain send would deliver it, then an HTML part made by
   `markdown->html`. The review lists the parts; a failed, too large or too slow conversion refuses the send. Plain
@@ -12,7 +15,7 @@
   converts at most `notmuch-show-html-text-limit` (262,144) characters of HTML to text; a larger part shows
   `[HTML part N: too large to show as text]`. Standalone Edwin still converts it whole. Attached views add one line
   per HTML part, `[HTML part N: H opens it as a page]` (`over 2 MiB, too large to open as a page` past the cap), for
-  the Workbench mail page still to come; `RET` there toggles the message. On edwind,
+  the Workbench mail page; `RET` there toggles the message. On edwind,
   `(notmuch-show-html-part NAME POINT VERSION)` returns that part's HTML, at most 2 MiB of UTF-8, with its subject, from,
   date and message id, refusing a buffer that is not a show view or has changed since VERSION. A part declared
   UTF-8 is read raw, so bytes invalid in it become U+FFFD instead of vanishing.
