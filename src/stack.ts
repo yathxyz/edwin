@@ -135,85 +135,114 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
 /* ---------- save-place and recentf: the stores ----------
    The policy is Scheme (scm/save-place.scm): what is recorded and when, the limits, the ignored files and when point
    is put back. Here are the stores: edwin:places maps a file to its 0-based point, the least recently visited first;
-   edwin:recentf lists files, the most recently visited first. Scheme never names a path: each primitive takes a live
-   buffer and acts on the file it visits. The host bounds what is read back and what is kept. */
+   edwin:recentf lists files, the most recently visited first. Scheme never names a path, and acts only during an
+   event the host reports: a visit or write (find-file-functions, after-write-functions) or the end of a command in a
+   file buffer (save-place-to-alist). The primitives take that event's buffer and act on the file the host named. */
 const STORE_MAX_ENTRIES = 5000, STORE_MAX_PATH = 4096, STORE_MAX_BYTES = 1 << 22;
 const places = new Map<string, number>();
 let recent: string[] = [];
 const storable = (f: unknown): f is string => typeof f === 'string' && f !== '' && f.length <= STORE_MAX_PATH;
-/* A table as stored, or DFLT when it is larger than STORE_MAX_BYTES or not JSON. */
-const stored = (k: string, dflt: unknown) => {
-  try { const v = host.storage.get('edwin:' + k); if (v !== null && v.length > STORE_MAX_BYTES) return dflt; } catch (e) { /* Meta falls back */ }
-  return Meta.get(k, dflt);
-};
+/* The UTF-8 length of S. */
+function utf8Length(s: string) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
+/* A table as stored: { ok: true, v } with the parsed text, { ok: true, v: undefined } when there is none, or
+   { ok: false } when it cannot be read, is not JSON or is larger than STORE_MAX_BYTES. The text checked is the
+   text parsed. */
+function readStore(k: string): { ok: true; v: unknown } | { ok: false } {
+  let text: string | null;
+  try { text = host.storage.get('edwin:' + k); } catch (e) { return { ok: false }; }
+  if (text === null) return mem.has(k) ? { ok: false } : { ok: true, v: undefined };
+  if (text.length > STORE_MAX_BYTES || (text.length * 3 > STORE_MAX_BYTES && utf8Length(text) > STORE_MAX_BYTES)) return { ok: false };
+  try { return { ok: true, v: JSON.parse(text) }; } catch (e) { return { ok: false }; }
+}
+/* A store that cannot be read, or holds the wrong shape, leaves what is in memory as it is: the last sound state is
+   what the next write publishes. Unsound entries in a sound shape are dropped. */
 persistent(() => {
-  places.clear();
-  const p = stored('places', null);
-  if (p && typeof p === 'object' && !Array.isArray(p))
-    for (const [f, pt] of Object.entries(p).filter(([f, pt]) => storable(f) && Number.isSafeInteger(pt) && pt >= 0).slice(-STORE_MAX_ENTRIES))
+  const p = readStore('places');
+  if (p.ok && (p.v === undefined || (p.v && typeof p.v === 'object' && !Array.isArray(p.v)))) {
+    places.clear();
+    for (const [f, pt] of Object.entries((p.v ?? {}) as object).filter(([f, pt]) => storable(f) && Number.isSafeInteger(pt) && pt >= 0).slice(-STORE_MAX_ENTRIES))
       places.set(f, pt);
-  const r = stored('recentf', null);
-  recent = Array.isArray(r) ? [...new Set(r.filter(storable))].slice(0, STORE_MAX_ENTRIES) : [];
+  }
+  const r = readStore('recentf');
+  if (r.ok && (r.v === undefined || Array.isArray(r.v)))
+    recent = [...new Set(((r.v ?? []) as unknown[]).filter(storable))].slice(0, STORE_MAX_ENTRIES);
 });
 const fsys = (): Partial<EdHostFiles> | null => host.files || null;
 const label = (f: string) => (fsys() && fsys()!.label ? fsys()!.label!(f) : f);
 /* How many of NEWEST (the most recent first) fit in STORE_MAX_BYTES of JSON, with room for a point each. */
 const fitting = (newest: string[]) => {
   let n = 0, bytes = 2;
-  for (const f of newest) { bytes += JSON.stringify(f).length + 24; if (bytes > STORE_MAX_BYTES) break; n++; }
+  for (const f of newest) { bytes += utf8Length(JSON.stringify(f)) + 24; if (bytes > STORE_MAX_BYTES) break; n++; }
   return n;
 };
-/* Drop files deleted from the store and not open in a buffer, then the oldest past what fits. */
+/* A limit as a count from 0 to STORE_MAX_ENTRIES, read as the TypeScript read save-place-limit and
+   recentf-max-saved-items: Number(x), DFLT when that is 0 or not a number, then floored. */
+function limitOf(x: SchemeValue, dflt: number) {
+  const n = typeof x === 'number' || typeof x === 'bigint' || typeof x === 'string' || typeof x === 'boolean' ? Number(x) : NaN;
+  return Math.max(0, Math.min(STORE_MAX_ENTRIES, Math.floor(n || dflt)));
+}
+/* How many files save-place keeps: the limit Scheme last recorded with. */
+let placesMax = STORE_MAX_ENTRIES;
+/* Drop files deleted from the store and not open in a buffer, then the oldest past the limit and past what fits. */
 const savePlaces = later(() => {
   if (!fsys() && !host.asyncFiles) {
     const all = new Set(Ed.Store.list());
     for (const b of E.buffers) if (b.file) all.add(b.file);
     for (const f of [...places.keys()]) if (!all.has(f)) places.delete(f);
   }
-  const keys = [...places.keys()], keep = fitting(keys.slice().reverse());
+  const keys = [...places.keys()], keep = Math.min(placesMax, fitting(keys.slice().reverse()));
   for (const f of keys.slice(0, keys.length - keep)) places.delete(f);
   Meta.set('places', Object.fromEntries(places));
 }, 1000);
 const saveRecent = later(() => { recent.length = Math.min(recent.length, fitting(recent)); Meta.set('recentf', recent); }, 500);
 
-/* The visit or write the host is telling Scheme about: while its functions run, their buffer stands for the file
-   the host named, as the TypeScript keyed it. */
-let event: { b: EdBuffer; file: string } | null = null;
-/* The file BUFFER stands for: the event's file during its functions, else the file a live buffer visits, when the
-   stores can hold it; else null. */
+/* The event the host is reporting to Scheme: its buffer, the file the host named, and for a visit whether it was
+   fresh and where the visit left point. */
+type StoreEvent = { b: EdBuffer; file: string; fresh?: boolean; pt?: number };
+let event: StoreEvent | null = null;
+/* The file BUFFER stands for: the current event's file, when BUFFER is that event's, is live and the file is one
+   the stores can hold; else null. */
 function storeKey(x: SchemeValue, who: string): string | null {
   if (!(x instanceof Ed.Buffer)) return signal('wrong-type-argument', who + ': expected a buffer, got', x);
-  const b = x as EdBuffer;
-  if (event?.b === b) return event.file;
-  return Ed.bufferLive(b) && storable(b.file) ? b.file : null;
+  return event && event.b === x && Ed.bufferLive(event.b) && storable(event.file) ? event.file : null;
 }
-/* A limit Scheme gives, as a count from 0 to STORE_MAX_ENTRIES. */
-function storeLimit(x: SchemeValue, who: string): number {
-  if (typeof x === 'bigint') return x > 0n ? STORE_MAX_ENTRIES : 0;
-  if (typeof x !== 'number') return signal('wrong-type-argument', who + ': expected a number, got', x);
-  return Number.isNaN(x) ? 0 : Math.max(0, Math.min(STORE_MAX_ENTRIES, Math.floor(x)));
-}
-D('%save-place-get', 'BUFFER', 'The point save-place remembers for the file BUFFER visits (1-based), or #f. A killed buffer or one visiting no file has none; during find-file-functions and after-write-functions their BUFFER stands for the file visited or written.',
-  ([b]: SchemeValue[]) => { const f = storeKey(b, '%save-place-get'), pt = f === null ? undefined : places.get(f); return pt === undefined ? false : pt + 1; });
-D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file it visits, as the most recently visited, keeping at most LIMIT files (at most 5000). #f, recording nothing, when BUFFER is killed or visits no file.",
-  ([b, limit]: SchemeValue[]) => {
-    const f = storeKey(b, '%save-place-record!'), max = storeLimit(limit, '%save-place-record!');
-    if (f === null) return false;
-    places.delete(f); places.set(f, (b as EdBuffer).pt);
-    for (const k of places.keys()) { if (places.size <= max) break; places.delete(k); }
+D('%save-place-restore!', 'BUFFER', 'On a fresh visit, put point in BUFFER back where save-place remembers it for the file visited, clamped to the buffer, unless point has moved since the visit set it. #t when it did. Only during find-file-functions for that visit.',
+  ([x]: SchemeValue[]) => {
+    const f = storeKey(x, '%save-place-restore!'), b = x as EdBuffer, pt = f === null ? undefined : places.get(f);
+    if (pt === undefined || !event!.fresh || b.pt !== event!.pt) return false;
+    b.pt = Math.max(0, Math.min(b.rope.length, pt));
+    places.delete(f!); places.set(f!, pt);
+    return true;
+  });
+D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file of the current visit, write or command, as the most recently visited, keeping LIMIT files (Number(LIMIT), 0 when not a number; at most 5000). #f, recording nothing, outside such an event.",
+  ([x, limit]: SchemeValue[]) => {
+    const f = storeKey(x, '%save-place-record!'), b = x as EdBuffer;
+    if (f === null || !Number.isSafeInteger(b.pt) || b.pt < 0 || b.pt > b.rope.length) return false;
+    places.delete(f); places.set(f, b.pt);
+    placesMax = limitOf(limit, 0);
     savePlaces(); return true;
   });
-D('%recentf-record!', 'BUFFER LIMIT', 'Put the file BUFFER visits first in the recent files, keeping at most LIMIT (at most 5000). #f, recording nothing, when BUFFER is killed or visits no file.',
-  ([b, limit]: SchemeValue[]) => {
-    const f = storeKey(b, '%recentf-record!'), max = storeLimit(limit, '%recentf-record!');
+D('%recentf-record!', 'BUFFER LIMIT', 'Put the file of the current visit or write first in the recent files, keeping LIMIT (Number(LIMIT), 300 when 0 or not a number; at most 5000). #f, recording nothing, outside such an event.',
+  ([x, limit]: SchemeValue[]) => {
+    const f = storeKey(x, '%recentf-record!');
     if (f === null) return false;
-    recent = [f, ...recent.filter(x => x !== f)].slice(0, max);
+    recent = [f, ...recent.filter(x => x !== f)].slice(0, limitOf(limit, 300));
     saveRecent(); return true;
   });
 D('%recentf-cleanup!', '', 'Forget the recent files that no longer exist; remote files are kept. The number forgotten.', () => {
-  const was = recent.length;
-  if (fsys() && fsys()!.exists) recent = recent.filter(f => H.remoteFiles?.isPath(f) || fsys()!.exists!(f));
-  else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => all.has(f)); }
+  const was = recent.length, remote = (f: string) => !!H.remoteFiles?.isPath(f);
+  if (fsys() && fsys()!.exists) recent = recent.filter(f => remote(f) || fsys()!.exists!(f));
+  else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => remote(f) || all.has(f)); }
   saveRecent(); return was - recent.length;
 });
 
@@ -223,22 +252,24 @@ function policy(b: EdBuffer, run: () => void) {
   const was = E.current; E.current = b;
   try { L.resetOps(); run(); }
   catch (e) { try { Ed.reportError(e); } catch (e2) { console.error(e2); } }
-  finally { E.current = was; }
+  finally { if (Ed.bufferLive(was)) E.current = was; }
 }
-function runFileFunctions(hook: string, b: EdBuffer, file: string, args: SchemeValue[]) {
-  if (!storable(file)) return;
+/* Run HOOK's functions with ARGS for the event E, each guarded; none once E's buffer is killed. */
+function runEvent(e: StoreEvent, run: () => SchemeValue[], args: SchemeValue[]) {
   const outer = event;
-  event = { b, file };
+  event = e;
   try {
     let fns: SchemeValue[] = [];
-    policy(b, () => { fns = L.hookFns(hook); });
-    for (const f of fns) policy(b, () => { L.apply(f, args); });
+    policy(e.b, () => { fns = run(); });
+    for (const f of fns) { if (!Ed.bufferLive(e.b)) break; policy(e.b, () => { L.apply(f, args); }); }
   } finally { event = outer; }
 }
 L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER, FRESH and FILE each time FILE is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before find-file-hook and, on a fresh local visit, before the buffer is shown (save-place puts point back here). An error is reported and the visit goes on.');
 L.defvar('after-write-functions', NIL, 'Procedures called with BUFFER and FILE, BUFFER current, after BUFFER is written to FILE. An error is reported and the save goes on.');
-H.visited = (b, name, fresh) => runFileFunctions('find-file-functions', b, name, [b, !!fresh, name]);
-H.wrote = (b, name) => runFileFunctions('after-write-functions', b, name, [b, name]);
+H.visited = (b, name, fresh) => {
+  if (Ed.bufferLive(b)) runEvent({ b, file: name, fresh: !!fresh, pt: b.pt }, () => L.hookFns('find-file-functions'), [b, !!fresh, name]);
+};
+H.wrote = (b, name) => { if (Ed.bufferLive(b)) runEvent({ b, file: name }, () => L.hookFns('after-write-functions'), [b, name]); };
 
 /* Show a filename on one line, distinguishing a raw Unix byte from a literal backslash escape. */
 const escapeInPath = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\udc80-\udcff]/gu;
@@ -253,7 +284,7 @@ function displayPath(s: string) {
 /* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
 H.recentVisits = (verify = true) => {
   const fs = fsys(), names = new Set<string>();
-  const max = Math.min(STORE_MAX_ENTRIES, Math.max(0, Number(L.get('recentf-max-saved-items')) || 300));
+  const max = limitOf(L.get('recentf-max-saved-items'), 300);
   for (let i = 0; i < recent.length && i < max; i++) {
     const f = recent[i];
     if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
@@ -282,7 +313,7 @@ D('recentf-list', '', 'The recently visited files, most recent first.', () => li
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
     const c = E.current;
-    if (c.file && !E.mini && places.get(c.file) !== c.pt && L.fnOrNull(record)) policy(c, () => { L.call(record.name, []); });
+    if (c.file && !E.mini && places.get(c.file) !== c.pt && L.fnOrNull(record)) runEvent({ b: c, file: c.file }, () => [L.fnOrNull(record)!], []);
   };
 }
 

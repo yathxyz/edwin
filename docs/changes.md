@@ -6,7 +6,8 @@
   hooks: `find-file-functions`, called with the buffer, whether the visit read the file afresh and the file, before
   `find-file-hook`; `after-write-functions`, called with a buffer and its file after it is written. An error
   in either is reported and the visit or save goes on. The stores keep at most 5000 files whatever
-  `save-place-limit` or `recentf-max-saved-items` say, and a store file over 4 MiB is read as empty.
+  `save-place-limit` or `recentf-max-saved-items` say; a store over 4 MiB, or one that is not sound, is not read
+  and the next write replaces it.
 
 ## 0.21.0
 

@@ -270,93 +270,151 @@ test('find-file-functions get the buffer, whether the visit read the file afresh
   } finally { ev(`(remove-hook! 'find-file-functions ff-record) (remove-hook! 'after-write-functions ff-record)`); }
 });
 
-test('while its functions run, the buffer of a visit or write stands for the file the host named, and no other buffer does', async () => {
+/* Calls HOOK's functions as the host does after writing BUFFER to NAME, with PROBE (a Scheme lambda) added first. */
+function withWriteProbe(probe: string, body: () => void) {
+  ev(`(define probe ${probe}) (add-hook! 'after-write-functions probe)`);
+  try { body(); } finally { ev(`(remove-hook! 'after-write-functions probe)`); }
+}
+
+test('the primitives act only on the buffer of the event the host reports, for the file the host named', async () => {
   await fresh();
   write('ev.txt', LINES);
   write('other.txt', LINES);
   await visit('other.txt');
   ev('(define other (current-buffer))');
-  ev(`(define (ev-probe b . _) (set! ev-other (%recentf-record! other 300)) (set! ev-self (%recentf-record! b 300)))
-      (define ev-other #f) (define ev-self #f) (add-hook! 'after-write-functions ev-probe #t)`);
-  try {
-    // A buffer told about a file it does not visit, as the palette's tests and an SSH visit do.
+  const before = (host.suspend(), storeText());
+  // Outside any event no buffer has a key, a visited one included, nor one whose file name is changed.
+  for (const call of ['(%recentf-record! other 300)', '(%save-place-record! other 600)', '(%save-place-restore! other)'])
+    assert.equal(ev(call), false, call);
+  const named = Ed.getBufferCreate('*named*');
+  named.file = abs('secret.txt');
+  assert.equal(ev('(%recentf-record! (get-buffer "*named*") 300)'), false);
+  assert.equal(ev('(%save-place-record! (get-buffer "*named*") 600)'), false);
+  named.file = null; Ed.closeServerBuffer(named);
+  host.suspend();
+  assert.deepEqual(storeText(), before, 'nothing recorded outside an event');
+  // During a write event only its buffer has a key, and it is the name the host gave, not the buffer's file.
+  ev('(define ev-other #f) (define ev-self #f) (define ev-ran #f)');
+  withWriteProbe('(lambda (b . _) (set! ev-ran #t) (set! ev-other (%recentf-record! other 300)) (set! ev-self (%recentf-record! b 300)))', () => {
     const scratch = Ed.getBuffer('*scratch*');
     Ed.hooks.wrote(scratch, abs('ev.txt'));
-    assert.equal(ev('ev-self'), true);
-    assert.equal(ev('ev-other'), true);
+    assert.deepEqual([ev('ev-self'), ev('ev-other')], [true, false]);
     host.suspend();
-    assert.deepEqual(recent().slice(0, 2), [abs('ev.txt'), abs('other.txt')], "each buffer stood for its own file");
-    assert.equal(ev('(%recentf-record! (get-buffer "*scratch*") 300)'), false, 'not once the functions are done');
-    ev('(set! ev-self #f)');
+    assert.equal(recent()[0], abs('ev.txt'));
+    assert.equal(recent().includes(abs('secret.txt')), false);
+    // A name too long to store still runs the functions; only the store primitives decline it.
+    ev('(set! ev-ran #f)');
     Ed.hooks.wrote(scratch, '/' + 'x'.repeat(5000));
-    assert.equal(ev('ev-self'), false, 'a name too long to store runs nothing');
-  } finally { ev(`(remove-hook! 'after-write-functions ev-probe)`); }
+    assert.deepEqual([ev('ev-ran'), ev('ev-self')], [true, false]);
+  });
 });
 
 test('the primitives take only a buffer: a path, a name, a symbol or a number is refused and records nothing', async () => {
   await fresh();
   const before = storeText();
   for (const bad of [`"${abs('a.txt')}"`, '"/etc/passwd"', "'a.txt", '42', "'()", '(list (current-buffer))'])
-    for (const call of [`(%save-place-get ${bad})`, `(%save-place-record! ${bad} 10)`, `(%recentf-record! ${bad} 10)`])
+    for (const call of [`(%save-place-restore! ${bad})`, `(%save-place-record! ${bad} 10)`, `(%recentf-record! ${bad} 10)`])
       raises(call, /expected a buffer/);
   host.suspend();
   assert.deepEqual(storeText(), before);
 });
 
-test('a buffer visiting no file, a killed one, or one whose file name is too long, has no place and records nothing', async () => {
+test('a buffer killed by a function has no key, the functions after it do not run, and the current buffer stays live', async () => {
   await fresh();
-  write('k.txt', LINES);
-  ev('(define named (get-buffer-create "/etc/passwd"))');
-  assert.equal(ev('(%save-place-get named)'), false);
-  assert.equal(ev('(%save-place-record! named 10)'), false);
-  assert.equal(ev('(%recentf-record! named 10)'), false);
-  ev('(kill-buffer named)');
-  await visit('k.txt');
-  await keys('j');
-  ev('(define killed (current-buffer))');
-  Ed.closeServerBuffer(E.buffers.find((b: Edwin) => b.file === abs('k.txt')));
+  const doomed = Ed.getBufferCreate('*doomed*');
+  ev('(define after-ran #f) (define dead-record #t)');
+  ev(`(define (after-kill . _) (set! after-ran #t)) (add-hook! 'after-write-functions after-kill)`);
+  try {
+    withWriteProbe('(lambda (b . _) (kill-buffer b) (set! dead-record (%recentf-record! b 300)))', () => {
+      E.current = doomed;
+      Ed.hooks.wrote(doomed, abs('doomed.txt'));
+    });
+  } finally { ev(`(remove-hook! 'after-write-functions after-kill)`); }
+  assert.equal(Ed.bufferLive(doomed), false);
+  assert.deepEqual([ev('dead-record'), ev('after-ran')], [false, false]);
+  assert.equal(Ed.bufferLive(E.current), true, 'the killed buffer is not made current again');
   host.suspend();
-  const before = storeText();
-  assert.equal(ev('(%save-place-get killed)'), false);
-  assert.equal(ev('(%save-place-record! killed 10)'), false);
-  assert.equal(ev('(%recentf-record! killed 10)'), false);
-  const long = Ed.getBufferCreate('*long*');
-  long.file = '/' + 'x'.repeat(5000);
-  assert.equal(ev('(%save-place-record! (get-buffer "*long*") 10)'), false);
-  assert.equal(ev('(%recentf-record! (get-buffer "*long*") 10)'), false);
-  long.file = null; Ed.closeServerBuffer(long);
-  host.suspend();
-  assert.deepEqual(storeText(), before, 'nothing recorded');
-  assert.equal('/etc/passwd' in places(), false);
+  assert.equal(recent().includes(abs('doomed.txt')), false);
 });
 
-test('limits: a huge one is the host\'s 5000, a negative or NaN one keeps nothing, a non-number is refused', async () => {
+test('the restore acts on its buffer, only on a fresh visit, keeps a move an earlier function made, and only promotes the place', async () => {
+  await fresh();
+  write('rs.txt', LINES);
+  host.storage.set('edwin:places', JSON.stringify({ [abs('rs.txt')]: 14, [abs('zz.txt')]: 3 }));
+  Ed.reloadPersistent();
+  const b = Ed.getBufferCreate('*rs*');
+  E.current = b; ev(`(insert ${JSON.stringify(LINES)})`);
+  b.pt = 0;
+  const scratch = Ed.getBuffer('*scratch*');
+  ev('(define rs-result #f)');
+  // Another buffer current while it runs: the restore still moves its own buffer's point.
+  const fn = '(lambda (buf fresh file) (set-buffer (get-buffer "*scratch*")) (set! rs-result (%save-place-restore! buf)))';
+  ev(`(define rs-probe ${fn}) (add-hook! 'find-file-functions rs-probe)`);
+  try {
+    const scratchPt = scratch.pt;
+    Ed.hooks.visited(b, abs('rs.txt'), false);
+    assert.deepEqual([ev('rs-result'), b.pt], [false, 0], 'not on a revisit');
+    Ed.hooks.visited(b, abs('rs.txt'), true);
+    assert.deepEqual([ev('rs-result'), b.pt], [true, 14]);
+    assert.equal(scratch.pt, scratchPt);
+    // Shrunk below the place: clamped in the buffer, while the store keeps 14, promoted, until a command records.
+    b.pt = 0;
+    E.current = b; ev('(delete-region 5 (point-max))');
+    b.pt = 0;
+    Ed.hooks.visited(b, abs('rs.txt'), true);
+    assert.equal(b.pt, b.rope.length);
+    host.suspend();
+    assert.equal(places()[abs('rs.txt')], 14, 'the visit alone writes nothing: the place is promoted in memory');
+  } finally { ev(`(remove-hook! 'find-file-functions rs-probe)`); }
+  // A function ahead of save-place that moves point keeps its move.
+  ev(`(define (mover buf . _) (goto-char 2)) (add-hook! 'find-file-functions mover)`);
+  try {
+    b.pt = 0;
+    Ed.hooks.visited(b, abs('rs.txt'), true);
+    assert.equal(b.pt, 1);
+  } finally { ev(`(remove-hook! 'find-file-functions mover)`); }
+  b.pt = 999999;
+  ev('(define rec-bad #t)');
+  withWriteProbe('(lambda (b . _) (set! rec-bad (%save-place-record! b 600)))', () => Ed.hooks.wrote(b, abs('rs.txt')));
+  assert.equal(ev('rec-bad'), false, "a point outside the buffer is not recorded");
+  b.pt = 0; Ed.markSaved(b); Ed.closeServerBuffer(b);
+  assert.equal(Ed.bufferLive(b), false);
+});
+
+test('limits are read as the TypeScript read them, the same when recording and when listing', async () => {
   await fresh();
   const many = Array.from({ length: 6000 }, (_, i) => abs(`many/${i}.txt`));
   host.storage.set('edwin:recentf', JSON.stringify(many));
-  host.storage.set('edwin:places', JSON.stringify(Object.fromEntries(many.map((f, i) => [f, i]))));
   Ed.reloadPersistent();
-  ev('(set! recentf-max-saved-items 1e9) (set! save-place-limit (expt 10 30))');
-  write('lim.txt', LINES);
-  try { await visit('lim.txt'); } finally { ev('(set! recentf-max-saved-items 300) (set! save-place-limit 600)'); }
-  ev('(define lim (current-buffer))');
-  assert.equal(ev('(%recentf-record! lim (expt 10 30))'), true);
-  assert.equal(ev('(%save-place-record! lim 1e300)'), true);
-  host.suspend();
-  assert.equal(recent().length, 5000);
-  assert.equal(recent()[0], abs('lim.txt'));
-  assert.equal(Object.keys(places()).length, 5000);
-  assert.equal(Object.keys(places()).at(-1), abs('lim.txt'));
-  raises('(%recentf-record! lim "10")', /expected a number/);
-  raises('(%save-place-record! lim #t)', /expected a number/);
-  assert.equal(ev('(%recentf-record! lim -5)'), true);
-  assert.equal(ev('(%save-place-record! lim +nan.0)'), true);
-  host.suspend();
-  assert.deepEqual(recent(), []);
-  assert.deepEqual(places(), {});
+  const scratch = Ed.getBufferCreate('*lim*');
+  try {
+    for (const [value, n] of [['(expt 10 30)', 5000], ['1e9', 5000], ["'(1 2)", 300], ['2.7', 2], ['"2"', 2], ['#t', 1], ['0', 1], ['-5', 0]] as const) {
+      ev(`(set! recentf-max-saved-items ${value})`);
+      Ed.hooks.wrote(scratch, abs('lim.txt'));
+      host.suspend();
+      assert.equal(recent().length, Math.min(n, value === '0' ? 1 : n), value);
+      assert.equal(L.arr(ev('(recentf-list)')).length, n === 0 ? 0 : Math.min(n, recent().length), value);
+    }
+  } finally { ev('(set! recentf-max-saved-items 300)'); Ed.closeServerBuffer(scratch); }
 });
 
-test('a corrupt store is read as far as it is sound; one past the size bound is read as empty and replaced', async () => {
+test('save-place drops deleted files before trimming to the limit', async () => {
+  await fresh();
+  const files = host.files;
+  host.files = undefined;
+  try {
+    Ed.Store.set('kept.txt', 'x'); Ed.Store.set('new.txt', 'x');
+    host.storage.set('edwin:places', JSON.stringify({ 'kept.txt': 1, 'gone.txt': 2 }));
+    Ed.reloadPersistent();
+    const b = Ed.getBufferCreate('*trim*');
+    withWriteProbe('(lambda (b . _) (%save-place-record! b 2))', () => Ed.hooks.wrote(b, 'new.txt'));
+    host.suspend();
+    assert.deepEqual(Object.keys(places()), ['kept.txt', 'new.txt']);
+    Ed.closeServerBuffer(b);
+  } finally { host.files = files; }
+});
+
+test('a corrupt store is read as far as it is sound; one that cannot be read leaves the last sound state', async () => {
   await fresh();
   write('sound.txt', LINES);
   host.storage.set('edwin:places', '{"__proto__": 5, "/neg": -1, "/frac": 1.5, "/str": "7", "/big": 1e300, "' + abs('sound.txt') + '": 4}');
@@ -365,32 +423,41 @@ test('a corrupt store is read as far as it is sound; one past the size bound is 
   assert.deepEqual(L.arr(ev('(recentf-list)')), ['sound.txt']);
   await visit('sound.txt');
   assert.equal(E.current.pt, 4);
+  await keys('j');
   host.suspend();
   assert.equal(({} as Record<string, unknown>).polluted, undefined);
   assert.deepEqual(Object.keys(places()).filter(f => f.startsWith('/') && f !== abs('sound.txt')), []);
   assert.equal(Object.getPrototypeOf(places()), Object.prototype);
-  // Text that is not JSON reads as what this session last wrote (Meta's in-memory copy), as before.
-  for (const junk of ['{not json', 'null', '[1,2,3]', '"text"', '42']) {
+  // Not JSON, the wrong shape, over 4 MiB in UTF-8 though under 4 Mi UTF-16 units: the state in memory stays, and the
+  // next write publishes it with the new entry.
+  const wide = JSON.stringify(Array.from({ length: 1500 }, (_, i) => '/' + '€'.repeat(1000) + i));
+  assert.ok(wide.length < 1 << 22 && Buffer.byteLength(wide) > 1 << 22);
+  for (const [i, [junkPlaces, junkRecent]] of ([['{not json', '{not json'], ['null', 'null'], ['[1,2,3]', '{"a":1}'], ['"text"', '"text"'], ['42', '42'], [wide, wide]] as const).entries()) {
     await fresh();
-    host.storage.set('edwin:places', junk); host.storage.set('edwin:recentf', junk);
+    write(`other${i}.txt`, 'x\n');
+    host.storage.set('edwin:places', junkPlaces); host.storage.set('edwin:recentf', junkRecent);
     Ed.reloadPersistent();
+    assert.equal(L.arr(ev('(recentf-list)')).includes('sound.txt'), true, junkRecent.slice(0, 20));
     await visit('sound.txt');
-    if (junk !== '{not json') assert.equal(E.current.pt, 0, junk);
-    assert.equal(E.current.file, abs('sound.txt'), junk);
+    assert.equal(E.current.pt, 8, junkPlaces.slice(0, 20));
+    await visit(`other${i}.txt`);
+    await fresh();
+    assert.equal(places()[abs('sound.txt')], 8, junkPlaces.slice(0, 20));
+    assert.deepEqual(recent().slice(0, 2), [abs(`other${i}.txt`), abs('sound.txt')], junkRecent.slice(0, 20));
   }
+});
+
+test('a write keeps the store within 4 MiB of UTF-8', async () => {
   await fresh();
-  const huge = JSON.stringify(Object.fromEntries([[abs('sound.txt'), 4], ...Array.from({ length: 60000 }, (_, i) => [abs('pad/' + 'p'.repeat(64) + i), 1])]));
-  assert.ok(huge.length > 1 << 22);
-  host.storage.set('edwin:places', huge);
-  host.storage.set('edwin:recentf', JSON.stringify(Array.from({ length: 60000 }, (_, i) => abs('pad/' + 'p'.repeat(64) + i))));
-  Ed.reloadPersistent();
-  assert.deepEqual(L.arr(ev('(recentf-list)')), []);
-  await visit('sound.txt');
-  assert.equal(E.current.pt, 0, 'an oversize store is not read');
-  await keys('j');
-  await fresh();
-  assert.deepEqual(places(), { [abs('sound.txt')]: 4 });
-  assert.deepEqual(recent(), [abs('sound.txt')]);
+  const b = Ed.getBufferCreate('*wide*');
+  ev('(set! recentf-max-saved-items 5000)');
+  try {
+    for (let i = 0; i < 400; i++) Ed.hooks.wrote(b, '/' + '€'.repeat(4000) + i);
+    host.suspend();
+    const text = host.storage.get('edwin:recentf')!;
+    assert.ok(Buffer.byteLength(text) <= 1 << 22, String(Buffer.byteLength(text)));
+    assert.ok(recent().length > 300 && recent().length < 400);
+  } finally { ev('(set! recentf-max-saved-items 300)'); Ed.closeServerBuffer(b); ev('(%recentf-cleanup!)'); host.suspend(); }
 });
 
 /* Redefines NAMES to raise for the length of BODY. */
