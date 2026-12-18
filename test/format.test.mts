@@ -661,17 +661,41 @@ test('%format-buffer: only the current buffer, only from a caller that can wait,
   assert.equal(proc.calls.length, before + 4);
 });
 
-test("format-on-save-commands is policy only: what it names that is not a live buffer is passed over, and the save goes on", async () => {
+test("format-on-save-commands decides: without save-buffer's entry SPC f s formats nothing; what it names that is not a live buffer is passed over", async () => {
   L.evalText("(set! format-on-save-modes '(fmt-test-mode))");
   L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
   L.evalText('(define fmt-saved-commands format-on-save-commands)');
-  L.evalText(`(set! format-on-save-commands (list (cons 'evil-write (lambda (args) (list "a" 42 #f)))))`);
   try {
-    const b = typed('policy/a.txt', 'fmt-test-mode', 'abc\n');
+    L.evalText(`(set! format-on-save-commands '())`);
+    const a = typed('policy/a.txt', 'fmt-test-mode', 'abc\n');
     const calls = proc.calls.length;
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(a), 'abc\n', 'no entry: saved as typed');
+    assert.equal(proc.calls.length, calls, 'nothing spawned');
+    L.evalText(`(set! format-on-save-commands (list (cons 'save-buffer (lambda (args) (list "a" 42 #f)))
+                                                  (cons 'evil-write (lambda (args) (list "a" 42 #f)))))`);
+    const b = typed('policy/b.txt', 'fmt-test-mode', 'abc\n');
     assert.equal(Ed.hooks.formatOnSave('evil-write', []), null);
     await keys(': w RET'); await settled();
     assert.equal(saved(b), 'abc\n');
     assert.equal(proc.calls.length, calls, 'nothing spawned');
+    /* A typed save-buffer formats the buffer its save approved, whatever the procedure returns. */
+    const c = typed('policy/c.txt', 'fmt-test-mode', 'abc\n');
+    await keys('SPC f s'); await settled();
+    assert.equal(saved(c), 'ABC\n');
+    assert.equal(proc.calls.length, calls + 1);
   } finally { L.evalText('(set! format-on-save-commands fmt-saved-commands)'); }
+});
+
+test('SPC b f in an untrusted project asks, and on n starts nothing and leaves the buffer', async () => {
+  const project = path.join(root, 'untrusted-explicit');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true });
+  L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
+  const b = visit('untrusted-explicit/a.txt', 'fmt-test-mode', 'abc\n'), calls = proc.calls.length;
+  const run = keys('SPC b f');
+  await until(() => /Trust this project to run its own tools/.test(E.prompt || ''), 'the trust prompt');
+  Ed.feedKey('n', true, undefined, true); await run; await settled();
+  assert.equal(b.text, 'abc\n'); assert.equal(b.modified, false);
+  assert.equal(E.echo, 'Formatting skipped: the project is untrusted; the buffer is left as it was');
+  assert.equal(proc.calls.length, calls, 'nothing spawned');
 });

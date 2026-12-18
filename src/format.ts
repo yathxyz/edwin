@@ -182,14 +182,8 @@ async function runFormatter(b: EdBuffer, prog: string, args: string[], dir: stri
   return { kind: 'formatted', prog, why: '' };
 }
 
-/* ---------- format-on-save-mode: the formatter runs before a save the user typed ----------
-   The mode, which commands format which buffers, and what is said are Scheme (scm/prog.scm). Saving is
-   synchronous, and a formatter is a child to wait for, so the formatting is done before a command that saves runs,
-   when the command loop calls this hook (Ed.callInteractively asks hooks.formatOnSave), and before a save from an
-   excerpt list asks its question (saveListSource). Scheme's format-on-save-commands names the commands and, given
-   their arguments, the buffers they save; format-on-save-buffer? says which of those are formatted. A formatter
-   that fails leaves the text as it was and the save goes on; once the command is done format-on-save-report says
-   why. C-g while one runs quits the command, nothing saved. The argv is still only define-formatter's. */
+/* ---------- format on save: the command loop (Ed.callInteractively) and a save from an excerpt list
+   (saveListSource) call this hook before a save the user typed; what is formatted is Scheme's to say (scm/prog.scm). */
 const wants = (b: SchemeValue) => E.buffers.includes(b as EdBuffer) && L.truthy(L.call('format-on-save-buffer?', [b]));
 
 /* Formats each of BS in turn; what failed is said by the function it gives, called once the save is done. */
@@ -216,10 +210,10 @@ function savesOf(name: string): SchemeValue | null {
   return null;
 }
 H.formatOnSave = (name, args, approved) => {
-  if (approved) return wants(approved.source) ? beforeSave([approved.source], approved) : null;
-  if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
   const pick = savesOf(name);
   if (!pick) return null;
+  if (approved) return wants(approved.source) ? beforeSave([approved.source], approved) : null;
+  if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
   const bs = (L.arr(L.apply(pick, [L.listOf(args)])) as SchemeValue[])
     .filter((b): b is EdBuffer => E.buffers.includes(b as EdBuffer));
   if (bs.length === 1 && bs[0].excerpt) {

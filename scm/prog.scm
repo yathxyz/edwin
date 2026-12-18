@@ -288,7 +288,8 @@ in init.scm. Buffers already open keep their state; M-x format-on-save-mode turn
         (cons 'evil-save-and-quit-all (lambda (args) (buffer-list))))
   "The commands whose saves format first, each with a procedure from the command's arguments to the buffers it saves.
 Only a command the user runs formats (the command loop asks before running it); a save from code formats nothing.
-:w FILE writes a copy and formats nothing.")
+:w FILE writes a copy and formats nothing. A typed save-buffer, and a save from an excerpt list, format the buffer
+the save approved, whatever the procedure returns; without its entry they format nothing.")
 
 (define (format-on-save-buffer? buffer)
   "Whether a save formats BUFFER first: format-on-save-mode is on in it, it is modified and writable, and
