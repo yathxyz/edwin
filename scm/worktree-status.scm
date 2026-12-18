@@ -126,7 +126,7 @@
   (git--section-move -1 #t))
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
           '(git-status-toggle git-status-next-section git-status-previous-section
-            git-status-next-sibling git-status-previous-sibling))
+                              git-status-next-sibling git-status-previous-sibling))
 
 ;; The request captures the row and any Visual selection synchronously.
 ;; Do not retry a refused hunk as a whole-file operation.
