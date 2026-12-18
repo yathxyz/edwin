@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Scheme indentation for your own forms: `(put 'with-widget 'scheme-indent-function 1)` in your init indents
+  `with-widget` like `when`, as in Emacs. A value is the number of distinguished arguments (0 to 32), `defun`,
+  `scheme-let-indent` or `#f` to remove the entry; the built-in forms are the defaults, so `get` reads them and `put`
+  overrides them. Other values are refused with an error and change nothing.
 - save-place and recentf are Scheme (`scm/save-place.scm`), with the same variables and `recentf-cleanup`. New
   hooks: `find-file-functions`, called with the buffer, whether the visit read the file afresh and the file, before
   `find-file-hook`; `after-write-functions`, called with a buffer and its file after it is written. An error

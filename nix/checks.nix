@@ -403,6 +403,14 @@ in
   # % in other programming languages passing over the brackets in their strings and comments (Python's triple quotes,
   # TypeScript's template strings, Nix's '' strings, interpolations as code), with bounded work on 10,000 lines.
   edwin-structural = suite "structural" [ "structural.test.mts" ];
+  # The Scheme indent table set from Scheme with (put 'NAME 'scheme-indent-function METHOD): add, override, remove,
+  # hostile values refused, in both evaluators.
+  edwin-lisp-indent-table = pkgs.runCommand "edwin-lisp-indent-table" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/lisp-indent-table.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/lisp-indent-table.test.mts
+    touch $out
+  '';
 
   # Structural editing of Lisp code (scm/lispy.scm): lispy-mode on in every Lisp buffer,
   # *scratch* among them, and off elsewhere; slurp, barf, raise, raise-list, splice, split, join, convolute, clone and

@@ -4769,9 +4769,11 @@ function keepsBalance(t: EdText, cls: ArrayLike<number>, span: [number, number],
    (with its MIT Scheme forms, on by default, but not the -components ones) and the forms Edwin's own Scheme defines,
    given the method of their Emacs Lisp namesakes; ELISP is the declare forms of the macros Emacs and the owner's
    configuration use. In Scheme a head of more than three characters that starts with def and has no method is a
-   defun, as scheme-mode has it; Emacs Lisp no longer has that rule. */
+   defun, as scheme-mode has it; Emacs Lisp no longer has that rule. SCHEME holds the defaults; Scheme's
+   (put 'NAME 'scheme-indent-function METHOD) adds, replaces or (with #f) removes an entry, checked in
+   editor-prims.ts, so a line still costs one Map read and no call into Scheme. */
 type IndentMethod = number | 'defun' | 'let';
-const SCHEME_INDENT: Record<string, IndentMethod> = {
+const SCHEME_INDENT = new Map<string, IndentMethod>(Object.entries<IndentMethod>({
   begin: 0, case: 1, delay: 0, do: 2, lambda: 1, let: 'let', 'let*': 1, letrec: 1, 'let-values': 1, 'let*-values': 1, 'and-let*': 1,
   sequence: 0, 'let-syntax': 1, 'letrec-syntax': 1, 'syntax-rules': 'defun', 'syntax-case': 2, 'with-syntax': 1, library: 1, 'eval-when': 1,
   'call-with-input-file': 1, 'call-with-port': 1, 'with-input-from-file': 1, 'with-input-from-port': 1, 'call-with-output-file': 1,
@@ -4784,7 +4786,7 @@ const SCHEME_INDENT: Record<string, IndentMethod> = {
   'list-search-positive': 1, 'list-search-negative': 1,
   while: 1, dolist: 1, dotimes: 1, 'save-excursion': 0, 'with-current-buffer': 1, 'with-inhibit-read-only': 0, 'ignore-errors': 0,
   'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'gptel-make-preset': 1, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
-  'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun' };
+  'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun' }));
 const ELISP_INDENT: Record<string, IndentMethod> = {
   autoload: 'defun', progn: 0, defvar: 'defun', defalias: 'defun', defvaralias: 'defun', defconst: 'defun', prog1: 1, prog2: 2,
   'save-excursion': 0, 'save-restriction': 0, 'save-current-buffer': 0, 'save-match-data': 0, 'save-window-excursion': 0,
@@ -4939,8 +4941,8 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
     return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under, col, enclosing) : under;
   }
   if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal, col, enclosing);
-  const head = t.slice(h, fe), elisp = dialect === 'elisp', table = elisp ? ELISP_INDENT : SCHEME_INDENT;
-  let method: IndentMethod | undefined = own(table, head);
+  const head = t.slice(h, fe), elisp = dialect === 'elisp';
+  let method: IndentMethod | undefined = elisp ? own(ELISP_INDENT, head) : SCHEME_INDENT.get(head);
   if (method === undefined && !elisp && head.length > 3 && head.startsWith('def')) method = 'defun';
   if (method === 'let') {
     let a = fe; while (t.charAt(a) === ' ' || t.charAt(a) === '\t') a++;
@@ -9304,7 +9306,7 @@ globalThis.Ed = {
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,
-  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
+  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, schemeIndent: SCHEME_INDENT, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   appendMessages,
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, readMini, exitMini, abortMini, completeMini, historyMove,
