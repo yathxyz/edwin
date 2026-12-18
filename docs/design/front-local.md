@@ -58,6 +58,8 @@ The page headers (`frame-ancestors 'none'` and the rest) are the served mode's, 
   page.
 - **Whoever reads the terminal before the link is used**, such as a shared tmux session or a screen share. The
   link is a bearer credential until it is spent. Stop the front (Ctrl-C) and start again for a fresh one.
+- **The browser's history.** The 303 takes the key out of the address bar and the back stack, but the browser's
+  global history may still record the login URL. By then the key is spent and useless.
 - **More than one browser.** One key gives one session. For another browser, start again.
 - **Browsers that do not resolve `*.localhost` to loopback.** Current Chromium and Firefox do. Elsewhere the
   name fails to resolve, so the browser does not open the page; nothing is exposed.

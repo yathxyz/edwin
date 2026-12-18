@@ -212,8 +212,8 @@ let
       cat <<'EOF'
     Usage: edwin --web [--listen 127.0.0.1:PORT | --listen [::1]:PORT]      (edwin-web-local)
     Open attached Edwin in your browser: start your own edwind unless one answers on
-    $XDG_RUNTIME_DIR/edwin/edit.sock, serve Edwin on this machine's loopback only, and print a link that signs this
-    browser in once. Ctrl-C stops serving; edwind keeps running.
+    $XDG_RUNTIME_DIR/edwin/edit.sock (or the socket EDWIND_CONFIG names), serve Edwin on this machine's loopback
+    only, and print a link that signs this browser in once. Ctrl-C stops serving; edwind keeps running.
 
       --listen ADDRESS:PORT  127.0.0.1 or [::1], and a port (default 127.0.0.1 and a free port)
       -h, --help             show this text
@@ -222,7 +222,15 @@ let
     for a in "$@"; do
       case $a in -h | --help) usage; exit 0 ;; esac
     done
-    sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR for edwind's socket}/edwin/edit.sock
+    # The socket edwin-daemon starts edwind on, found as it finds it.
+    if [ -n "''${EDWIND_CONFIG:-}" ]; then
+      sock=$(${nodejs}/bin/node --no-warnings=ExperimentalWarning --input-type=module -e '
+        const { loadConfig } = await import("${edwind}/share/edwin/server/main.mts");
+        try { process.stdout.write(loadConfig(process.argv[1]).socket); } catch (e) { console.error(`edwin: ''${e.message}`); process.exit(1); }' \
+        "$EDWIND_CONFIG")
+    else
+      sock=''${XDG_RUNTIME_DIR:?edwin --web needs XDG_RUNTIME_DIR (or EDWIND_CONFIG) for edwind's socket}/edwin/edit.sock
+    fi
     answers() {
       ${nodejs}/bin/node -e 'require("net").connect(process.argv[1]).on("connect", () => process.exit(0)).on("error", () => process.exit(1))' "$sock"
     }
