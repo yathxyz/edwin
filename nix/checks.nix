@@ -169,6 +169,13 @@ in
     EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/key-reader.test.mts
     touch $out
   '';
+  # save-place and recentf: what is recorded and restored, limits, the stores, the visit order; both evaluators.
+  edwin-save-place = pkgs.runCommand "edwin-save-place" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/save-place.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/save-place.test.mts
+    touch $out
+  '';
 
   # Native module, worker lifecycle, tree-sitter and pseudo-terminal tests, including fake SSH, without the GUI.
   edwin-native-modules = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin.override {
