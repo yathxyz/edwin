@@ -399,6 +399,13 @@ for (const [what, raise] of [['an error', '(error "policy broke")'], ['a raised 
       await keys('<cmd:kill-emacs>');
       assert.deepEqual(exits, [0]);
       exits.length = 0;
+      await keys('g g');
+      await type('iy');
+      await keys('ESC');
+      await type(':wq\n');
+      assert.equal(fs.readFileSync(abs('pv.txt'), 'utf8').startsWith('yxa\n'), true, ':wq wrote');
+      assert.deepEqual(exits, [0], ':wq exited');
+      exits.length = 0;
       assert.deepEqual(storeText(), before, 'nothing recorded');
     });
   });

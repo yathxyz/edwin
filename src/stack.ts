@@ -225,7 +225,7 @@ function runFileFunctions(hook: string, b: EdBuffer, args: SchemeValue[]) {
   policy(b, () => { fns = L.hookFns(hook); });
   for (const f of fns) policy(b, () => { L.apply(f, args); });
 }
-L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER and FRESH each time a file is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before the buffer is shown and before find-file-hook (save-place puts point back here). An error is reported and the visit goes on.');
+L.defvar('find-file-functions', NIL, 'Procedures called with BUFFER and FRESH each time a file is visited, BUFFER current: FRESH is #t when the visit read the file into a new buffer, #f when it went to a buffer already visiting it. They run before find-file-hook and, on a fresh local visit, before the buffer is shown (save-place puts point back here). An error is reported and the visit goes on.');
 L.defvar('after-write-functions', NIL, 'Procedures called with BUFFER, current, after BUFFER is written to the file it visits. An error is reported and the save goes on.');
 H.visited = (b, _name, fresh) => { if (Ed.bufferLive(b) && b.file) runFileFunctions('find-file-functions', b, [b, !!fresh]); };
 H.wrote = (b, name) => { if (Ed.bufferLive(b) && b.file === name) runFileFunctions('after-write-functions', b, [b]); };

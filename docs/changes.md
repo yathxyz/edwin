@@ -3,8 +3,8 @@
 ## Unreleased
 
 - save-place and recentf are Scheme (`scm/save-place.scm`), with the same variables and `recentf-cleanup`. New
-  hooks: `find-file-functions`, called with the buffer and whether the visit read the file afresh, before the buffer
-  is shown and before `find-file-hook`; `after-write-functions`, called with a buffer after it is written. An error
+  hooks: `find-file-functions`, called with the buffer and whether the visit read the file afresh, before
+  `find-file-hook`; `after-write-functions`, called with a buffer after it is written. An error
   in either is reported and the visit or save goes on. The stores keep at most 5000 files whatever
   `save-place-limit` or `recentf-max-saved-items` say, and a store file over 4 MiB is read as empty.
 
