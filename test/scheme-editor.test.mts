@@ -1381,3 +1381,42 @@ test('jump to definition visits a source-defined macro at its original offset', 
   assert.equal(ed.E.current, source);
   assert.equal(ed.point(), source.text.indexOf('('));
 });
+
+const messagesSince = async (what: () => Promise<unknown>) => {
+  const log = ed.Ed.getBuffer('*Messages*'), at = log.text.length;
+  await what();
+  return log.text.slice(at);
+};
+test('help at point names the call around point, shows its documentation and visits its definition', async () => {
+  const source = ed.Ed.getBufferCreate('review-helped-definition.scm');
+  source.text = ';; helped\n(define (review-helped x y) "Doc of review-helped." x)\n';
+  await evaluateLive(source.text, source);
+  const caller = ed.Ed.getBufferCreate('review-helped-call.scm');
+  caller.text = '(review-helped 1 some-local)\n'; caller.pt = caller.text.indexOf('some-local') + 2;
+  ed.Ed.deleteOtherWindows(ed.E.sel); ed.Ed.setWindowBuffer(caller);
+  await ed.L.call('scheme-help-at-point');
+  const help = ed.Ed.getBuffer('*Help*');
+  assert.match(help.text, /^\(review-helped x y\)\n\nDoc of review-helped\.\n\n.+:2\n$/);
+  assert.equal(help.mode, 'special-mode');
+  assert.ok(ed.Ed.windowFor(help), '*Help* is shown');
+  assert.equal(ed.E.current, source, 'the definition is visited in the selected window');
+  assert.equal(ed.point(), source.text.indexOf('(define'));
+  // On the opening parenthesis the call is the one that parenthesis opens.
+  ed.Ed.deleteOtherWindows(ed.E.sel); ed.Ed.setWindowBuffer(caller); caller.pt = 0;
+  await ed.L.call('scheme-find-definition-at-point');
+  assert.equal(ed.E.current, source);
+  assert.equal(ed.point(), source.text.indexOf('(define'));
+});
+
+test('help at point refuses no name, and says when a name has no source location', async () => {
+  const b = ed.Ed.getBufferCreate('review-help-none.scm');
+  b.text = '   \nreview-no-such-name-anywhere\n'; b.pt = 1;
+  ed.Ed.deleteOtherWindows(ed.E.sel); ed.Ed.setWindowBuffer(b);
+  await assert.rejects(async () => ed.L.call('scheme-help-at-point'), /No Scheme name at point/);
+  b.pt = b.text.indexOf('no-such');
+  assert.match(await messagesSince(() => ed.L.call('scheme-find-definition-at-point')), /No source location for review-no-such-name-anywhere/);
+  assert.equal(ed.E.current, b);
+  await ed.L.call('scheme-help-at-point');
+  assert.equal(ed.Ed.getBuffer('*Help*').text, 'review-no-such-name-anywhere\n\nNot documented.\n');
+  assert.equal(ed.E.current, b, 'help does not select *Help*');
+});

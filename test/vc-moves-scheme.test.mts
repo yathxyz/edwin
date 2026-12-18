@@ -271,3 +271,90 @@ test('diff-buffers asks for two buffers; take and push say what they merged and 
   await assert.rejects(async () => ed.eval('(%diff-open-files 42 "moves-left")'), /expected two file names/);
   ed.L.call('diff-close', []);
 });
+
+/* Change navigation, closing and :diffsplit, by their keys and messages. */
+const messagesFrom = async (what: () => Promise<unknown>) => { const at = Ed.getBuffer('*Messages*').text.length; await what(); return Ed.getBuffer('*Messages*').text.slice(at); };
+const ex = (command: string) => messagesFrom(async () => { await ed.keys(':'); await ed.type(command); await ed.keys('RET'); });
+const leftPane = () => { const w = Ed.windowList().find((x: Edwin) => x.buffer === left); Ed.selectWindow(w); E.current = left; };
+test('] c and [ c step through the changes with a count, say which one, and refuse past either end', async () => {
+  left.text = 'a\nb\nc\nd\ne\nf\ng\n'; right.text = 'a\nB\nc\nD\ne\nF\ng\n';
+  show(left);
+  await ed.L.call('diff-start', [left, right]);
+  await ready(); leftPane();
+  left.pt = 0;
+  await ed.keys('] c');
+  assert.equal(left.pt, Ed.lineStartB(left, 2)); assert.equal(lastMessage(), 'Change 1 of 3');
+  left.pt = 0;
+  await ed.keys('3 ] c');
+  assert.equal(left.pt, Ed.lineStartB(left, 6)); assert.equal(lastMessage(), 'Change 3 of 3');
+  assert.match(await messagesFrom(() => ed.keys('] c')), /No next change/);
+  assert.equal(left.pt, Ed.lineStartB(left, 6), 'point stays');
+  await ed.keys('[ c');
+  assert.equal(left.pt, Ed.lineStartB(left, 4)); assert.equal(lastMessage(), 'Change 2 of 3');
+  await ed.keys('C-c C-p');
+  assert.equal(left.pt, Ed.lineStartB(left, 2)); assert.equal(lastMessage(), 'Change 1 of 3');
+  assert.match(await messagesFrom(() => ed.keys('[ c')), /No previous change/);
+  await ed.keys('C-c C-n');
+  assert.equal(lastMessage(), 'Change 2 of 3');
+  assert.equal(left.text, 'a\nb\nc\nd\ne\nf\ng\n', 'nothing edited');
+  await ed.keys('C-c C-q');
+});
+
+test('[ c after ] c into a gap in this pane goes to the change before it, not the same one', async () => {
+  left.text = 'a\nb\nc\n'; right.text = 'a\nX\nb\nY\nc\n';
+  show(left);
+  await ed.L.call('diff-start', [left, right]);
+  await ready(); leftPane();
+  left.pt = 0;
+  await ed.keys('] c ] c');
+  assert.equal(lastMessage(), 'Change 2 of 2');
+  assert.equal(left.pt, Ed.lineStartB(left, 3));
+  await ed.keys('[ c');
+  assert.equal(lastMessage(), 'Change 1 of 2');
+  assert.equal(left.pt, Ed.lineStartB(left, 2));
+  await ed.keys('C-c C-q');
+});
+
+test('] c in a three-pane conflict steps through the conflicts', async () => {
+  const text = 'x\n<<<<<<< ours\none\n=======\nuno\n>>>>>>> theirs\ny\n<<<<<<< ours\ntwo\n=======\ndos\n>>>>>>> theirs\nz\n';
+  const b = Ed.getBufferCreate('moves-conflict'); b.text = text; b.pt = 0;
+  show(b);
+  await (globalThis as unknown as { EdSideDiff: Edwin }).EdSideDiff.openConflict(b, 'moves-conflict');
+  await ready();
+  b.pt = 0;
+  await ed.keys('] c');
+  assert.equal(lastMessage(), 'Change 1 of 2'); assert.equal(b.pt, text.indexOf('<<<<<<<'));
+  await ed.keys('] c');
+  assert.equal(lastMessage(), 'Change 2 of 2'); assert.equal(b.pt, text.lastIndexOf('<<<<<<<'));
+  assert.equal(b.text, text);
+  await ed.keys('C-c C-q');
+});
+
+test(':diffsplit compares the buffer with a file, and refuses no file and /ssh:', async () => {
+  const file = path.join(root, 'diffsplit.txt');
+  fs.writeFileSync(file, 'a\nB\nc\n');
+  left.text = 'a\nb\nc\n';
+  show(left);
+  const tab = (E.frame ?? E.implicit).tab;
+  assert.match(await ex('diffsplit'), /Usage: :diffsplit FILE/);
+  assert.equal((E.frame ?? E.implicit).tab, tab);
+  assert.match(await ex('diffsplit /ssh:host:/etc/hosts'), /Side-by-side diff does not read \/ssh: files/);
+  assert.equal((E.frame ?? E.implicit).tab, tab);
+  host.files.readRegular = (n: string) => { try { return fs.readFileSync(n, 'utf8'); } catch { return null; } };
+  try { await ex(`diffsplit ${file}`); } finally { delete host.files.readRegular; }
+  await ready();
+  assert.notEqual((E.frame ?? E.implicit).tab, tab);
+  assert.deepEqual(Ed.leaves((E.frame ?? E.implicit).wroot).map((w: Edwin) => w.buffer.text), ['a\nb\nc\n', 'a\nB\nc\n']);
+  assert.equal(Ed.leaves((E.frame ?? E.implicit).wroot)[0].buffer, left);
+  assert.equal(ed.L.arr(ed.L.call('diff-changes', [])).length, 1);
+  await ed.keys('C-c C-q');
+  assert.equal((E.frame ?? E.implicit).tab, tab);
+});
+
+test('diff-close outside a comparison tab refuses', async () => {
+  show(left);
+  const tab = (E.frame ?? E.implicit).tab;
+  assert.match(await errorText('<cmd:diff-close>'), /Not in a comparison tab/);
+  assert.equal((E.frame ?? E.implicit).tab, tab);
+  assert.match(await errorText('<cmd:diff-next-change>'), /Not in a comparison pane/);
+});
