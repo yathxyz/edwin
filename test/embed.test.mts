@@ -477,7 +477,10 @@ test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, as
   const bundle = join(dir, 'edwin-embed.js'), page = join(dir, 'page.html');
   const exporter = process.env.EDWIN_EXPORT_SHARED_HTML;
   execFileSync(exporter || process.execPath, [...(exporter ? [] : [cli]), '--bundle', bundle], { stdio: 'pipe' });
-  writeFileSync(page, '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="edwin-embed.js"></script>');
+  writeFileSync(page, `<!doctype html><meta charset="utf-8"><div id="root"></div><script>
+    globalThis.reached = []; globalThis.module = { exports: 'the page' };
+    globalThis.Brain = { open(ref) { reached.push(ref); }, noteTitled(name) { reached.push(name); return name; } };
+  </script><script src="edwin-embed.js"></script>`);
   await call('Page.navigate', { url: pathToFileURL(page).href });
   await until(() => evaluate('!!globalThis.Edwin'), 'the embed bundle');
   const text = () => evaluate('editor.getText()');
@@ -489,27 +492,41 @@ test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, as
       else await key(name, 'Key' + name.toUpperCase(), name.toUpperCase().charCodeAt(0), name === name.toUpperCase() ? 8 : 0, name);
     }
   };
-  for (const [keys, mode, source, steps] of [
-    ['evil', 'text', 'one', [['Enter', 'one\n'], ['x', 'one\nx'], ['(', 'one\nx()'], ['Backspace', 'one\nx'], ['Backspace', 'one\n']]],
-    ['evil', 'markdown', '- one', [['Enter', '- one\n- '], ['x', '- one\n- x'], ['Tab', '- one\n  - x'], ['Backspace', '- one\n  - ']]],
-    ['evil', 'scheme', '(+ 1)', [['Enter', '(+ 1)\n'], ['(', '(+ 1)\n()'], ['Backspace', '(+ 1)\n']]],
+  const mount = async (keys: string, mode: string, source: string) => {
+    await evaluate(`globalThis.editor?.destroy(); globalThis.editor = Edwin.mount(document.getElementById('root'), ${JSON.stringify({ text: source, mode, keys })});
+      document.querySelector('#root textarea').focus()`);
+  };
+  for (const [keys, mode, source, steps, afterDd] of [
+    ['evil', 'text', 'one', [['Enter', 'one\n'], ['x', 'one\nx'], ['(', 'one\nx()'], ['Backspace', 'one\nx'], ['Backspace', 'one\n'], ['y', 'one\ny']], 'one'],
+    ['evil', 'markdown', '- one', [['Enter', '- one\n- '], ['x', '- one\n- x'], ['Tab', '- one\n  - x'], ['Backspace', '- one\n  - ']], '- one'],
+    ['evil', 'scheme', '(+ 1)', [['Enter', '(+ 1)\n'], ['(', '(+ 1)\n()'], ['Backspace', '(+ 1)\n'], ['x', '(+ 1)\nx']], '(+ 1)'],
     ['emacs', 'text', 'one', [['Enter', 'one\n'], ['x', 'one\nx'], ['Backspace', 'one\n']]],
     ['emacs', 'markdown', '# one', [['Enter', '# one\n'], ['x', '# one\nx'], ['Backspace', '# one\n']]],
     ['emacs', 'scheme', '(+ 1)', [['Enter', '(+ 1)\n'], ['(', '(+ 1)\n()'], ['Backspace', '(+ 1)\n']]],
-  ] as [string, string, string, [string, string][]][]) {
-    await evaluate(`globalThis.editor?.destroy(); globalThis.editor = Edwin.mount(document.getElementById('root'), ${JSON.stringify({ text: source, mode, keys })});
-      document.querySelector('#root textarea').focus()`);
+  ] as [string, string, string, [string, string][], string?][]) {
+    await mount(keys, mode, source);
     if (keys === 'evil') await press('A'); else await key('e', 'KeyE', 69, 2);
     for (const [name, expected] of steps) {
       await press(name);
       assert.equal(await text(), expected, `${keys} ${mode}: ${name}`);
     }
-    if (keys !== 'evil') continue;
+    if (afterDd === undefined) continue;
     const before = await text();
     await press('Escape', 'd', 'd');
-    assert.notEqual(await text(), before, `${mode}: dd`);
+    assert.equal((await text()).replace(/\n$/, ''), afterDd, `${mode}: dd`);
     await press('u');
     assert.equal(await text(), before, `${mode}: undo`);
   }
+  await mount('emacs', 'scheme', '(+ 1) x');
+  await key('k', 'KeyK', 75, 3);
+  assert.equal(await text(), ' x', 'C-M-k');
+
+  // Links to notes stay inside the mount, and loading leaves the page's names alone.
+  for (const link of ['[a](brain:20260101-000000)', '[[Some note]]']) {
+    await mount('evil', 'markdown', link);
+    await press('l', 'l', 'Enter');
+    await until(() => evaluate(`/Brain links do not open|No page opener/.test(document.querySelector('#root').textContent)`), `the answer to ${link}`);
+  }
+  assert.deepEqual(await evaluate('[reached, module.exports]'), [[], 'the page']);
   assert.deepEqual(exceptions, []);
 });
