@@ -43,7 +43,7 @@ function embedHost(box: HTMLElement): EdHost {
   const storage = new Map<string, string>(), attrs = new Map<string, unknown>(), styles = new Set<string>();
   const doc = box.ownerDocument, win = doc.defaultView!;
   return {
-    kind: 'browser', headless: true, loadPath: [],
+    kind: 'browser', headless: true, loadPath: ['scm'],
     storage: {
       get: key => storage.get(key) ?? null,
       set(key, value) { storage.set(key, String(value)); return true; },
@@ -413,6 +413,11 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain',
   }
   let frame: EdFrame | undefined;
   if (modal) {
+    // emacs.scm binds keys in the maps of subsystems the embed leaves out.
+    for (const map of ['vc-conflict-mode-map', 'grep-mode-map', 'xref-mode-map', 'flymake-diagnostics-buffer-mode-map', 'excerpt-list-mode-map'])
+      L.set(map, new Ed.Keymap(map));
+    // markdown.scm requires these; the embed has no brain and runs fences only in runScheme's sealed environment.
+    for (const feature of ['brain', 'babel', 'pi']) L.call('provide', [L.intern(feature)]);
     Ed.boot({ served: true, deferScratchMode: true }); // Reuse local boot without exposing the shipped settings as editable buffers.
     Ed.resetBuffers([buffer, Ed.getBuffer('*Messages*')!]);
     Ed.setWindowBuffer(buffer, Ed.E.sel);

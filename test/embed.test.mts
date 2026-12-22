@@ -471,3 +471,45 @@ test('the browser editor loads the Scheme module; a shared runner can evaluate w
   await until(() => evaluate('window.testPattern === "stopped"'), 'runner received Stop');
   assert.deepEqual(exceptions, []);
 });
+
+test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, async t => {
+  const { dir, evaluate, until, call, key, exceptions } = await openChromium(t, false);
+  const bundle = join(dir, 'edwin-embed.js'), page = join(dir, 'page.html');
+  const exporter = process.env.EDWIN_EXPORT_SHARED_HTML;
+  execFileSync(exporter || process.execPath, [...(exporter ? [] : [cli]), '--bundle', bundle], { stdio: 'pipe' });
+  writeFileSync(page, '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="edwin-embed.js"></script>');
+  await call('Page.navigate', { url: pathToFileURL(page).href });
+  await until(() => evaluate('!!globalThis.Edwin'), 'the embed bundle');
+  const text = () => evaluate('editor.getText()');
+  const press = async (...names: string[]) => {
+    for (const name of names) {
+      const special: Record<string, [string, number, string?]> = { Enter: ['Enter', 13, '\r'], Tab: ['Tab', 9], Backspace: ['Backspace', 8], Escape: ['Escape', 27] };
+      if (special[name]) { const [code, vk, typed] = special[name]; await key(name, code, vk, 0, typed); }
+      else if (name === '(') await key('(', 'Digit9', 57, 8, '(');
+      else await key(name, 'Key' + name.toUpperCase(), name.toUpperCase().charCodeAt(0), name === name.toUpperCase() ? 8 : 0, name);
+    }
+  };
+  for (const [keys, mode, source, steps] of [
+    ['evil', 'text', 'one', [['Enter', 'one\n'], ['x', 'one\nx'], ['(', 'one\nx()'], ['Backspace', 'one\nx'], ['Backspace', 'one\n']]],
+    ['evil', 'markdown', '- one', [['Enter', '- one\n- '], ['x', '- one\n- x'], ['Tab', '- one\n  - x'], ['Backspace', '- one\n  - ']]],
+    ['evil', 'scheme', '(+ 1)', [['Enter', '(+ 1)\n'], ['(', '(+ 1)\n()'], ['Backspace', '(+ 1)\n']]],
+    ['emacs', 'text', 'one', [['Enter', 'one\n'], ['x', 'one\nx'], ['Backspace', 'one\n']]],
+    ['emacs', 'markdown', '# one', [['Enter', '# one\n'], ['x', '# one\nx'], ['Backspace', '# one\n']]],
+    ['emacs', 'scheme', '(+ 1)', [['Enter', '(+ 1)\n'], ['(', '(+ 1)\n()'], ['Backspace', '(+ 1)\n']]],
+  ] as [string, string, string, [string, string][]][]) {
+    await evaluate(`globalThis.editor?.destroy(); globalThis.editor = Edwin.mount(document.getElementById('root'), ${JSON.stringify({ text: source, mode, keys })});
+      document.querySelector('#root textarea').focus()`);
+    if (keys === 'evil') await press('A'); else await key('e', 'KeyE', 69, 2);
+    for (const [name, expected] of steps) {
+      await press(name);
+      assert.equal(await text(), expected, `${keys} ${mode}: ${name}`);
+    }
+    if (keys !== 'evil') continue;
+    const before = await text();
+    await press('Escape', 'd', 'd');
+    assert.notEqual(await text(), before, `${mode}: dd`);
+    await press('u');
+    assert.equal(await text(), before, `${mode}: undo`);
+  }
+  assert.deepEqual(exceptions, []);
+});
