@@ -1,4 +1,4 @@
-;;; An agent's session for the candidate views (2 to 6): one model of nodes, and what every view shares: folds, search
+;;; An agent's session for the candidate views (2 to 7): one model of nodes, and what every view shares: folds, search
 ;;; that opens and closes them, fuzzy finding, raw records, context, forks and motion. A view is only a layout: a
 ;;; procedure that gives the items to show, in order. The present tree (scm/agent-tree.scm) is candidate 1.
 
@@ -596,10 +596,11 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-show-4) "Candidate 4." (interactive) (session-show 4))
 (define-command (session-show-5) "Candidate 5." (interactive) (session-show 5))
 (define-command (session-show-6) "Candidate 6." (interactive) (session-show 6))
+(define-command (session-show-7) "Candidate 7." (interactive) (session-show 7))
 (for-each (lambda (k)
             (let ((c (symbol-append 'session-show- (string->symbol (number->string k)))))
               (set-command-cooperative! c) (put c 'evil-repeat 'abort) (global-set-key (string-append "M-" (number->string k)) c)))
-          '(1 2 3 4 5 6))
+          '(1 2 3 4 5 6 7))
 ;; The frame got another size: the view is laid out again, two windows perhaps the other way round.
 (define-command (session-fit) "Lay the view out for the size of the frame." (interactive)
   (let ((s (find (lambda (s) (and (= session--shown (session-view-number (ss-view s))) (pair? (ss-windows s)))) session--states)))
