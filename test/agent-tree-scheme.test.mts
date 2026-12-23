@@ -382,6 +382,50 @@ for (const mode of ['direct', 'gen'] as const) {
     }
   });
 
+  // Also what a live evaluation may do once it can ask questions between two commands.
+  test(`${mode}: no Scheme, macro or key put back sends a message without a key or a fresh y of the user`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); tree.forks = true; return tree; });
+    const { E, Ed, L } = s, lens = E.current, sent = () => s.fake.calls.filter(c => c.method === 'POST').length, wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+    const asked = () => /(?:Send this message|Start a new session).*y or n/.test((E.frame ?? E.implicit).prompt ?? '');
+    const evaluate = (text: string) => { let done = false; assert.ok(s.dev.evaluate({ text, onResult: () => { done = true; } })); return () => done; };
+    const device = (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); };
+    const back = '(unread-editor-key! "y" #t)', call = "(call-interactively 'agent-message-send)";
+    const ways: [string, () => unknown][] = [
+      ['an evaluation calls the command', () => evaluate(call)],
+      ['an evaluation sends', () => evaluate('(agent-compose-send)')],
+      ['an evaluation puts back a y first', () => evaluate(`(begin ${back} ${call})`)],
+      ['an evaluation asks something else first', () => { evaluate(`(begin (y-or-n-p "Go on?") ${call})`); setTimeout(() => device('y'), 20); }],
+      ['an evaluation, and a y typed ahead of the question', () => { evaluate(call); device('y'); }],
+      ['a y typed ahead of a busy evaluation', () => { evaluate(`(begin (let loop ((i 0)) (when (< i 100000) (loop (+ i 1)))) ${call})`); device('y'); }],
+      ['M-: with the keys of the user', () => device('M-:', ...'(agent-compose-send)', 'RET')],
+      ['M-: calls the command', () => device('M-:', ...[...call].map(c => c === ' ' ? 'SPC' : c), 'RET')],
+      ['the keys put back', () => L.evalText(`(for-each (lambda (k) (unread-editor-key! k #t)) '("y" "C-c" "C-c"))`)],
+      ['a macro', () => { L.evalText('(evil-set-register #\\a "\\x03;\\x03;y")'); device('@', 'a'); }],
+      ['replayed keys', () => Ed.replayMacro(['C-c', 'C-c', 'y'], 1)],
+      ['a timer', () => L.evalText(`(run-with-timer 0 #f (lambda () ${call}))`)],
+      ['a deferred command', () => Ed.deferCommand(() => Ed.runCommand(L.intern('agent-message-send')))],
+    ];
+    for (const key of ['P', 'F']) {
+      Ed.setWindowBuffer(lens); E.current = lens; if (key === 'F') s.go('Turn 1 step 1'); await s.press(key, ...'hold on', 'ESC');
+      const page = E.current, before = sent();
+      let questions = 0;
+      for (const [way, act] of ways) {
+        assert.ok(E.current === page, way); act();
+        for (let i = 0; i < 40 && !asked(); i++) await wait(5);
+        // The question takes no answer but the user's own.
+        if (asked()) { questions++; L.evalText(back); for (let i = 0; i < 40 && asked(); i++) await wait(5); assert.ok(!asked(), `${way}: ${E.echo}`); }
+        device('C-g'); await wait(20); device('ESC'); await wait(20);
+        assert.equal(sent(), before, way); assert.equal(page.text, 'hold on', way);
+      }
+      assert.ok(questions > 1, 'some reach the question');
+      // The user's own y is one, where an evaluation may ask.
+      const done = evaluate(call); for (let i = 0; i < 100 && !asked() && !done(); i++) await wait(5);
+      if (asked()) device('y'); else device('C-c', 'C-c');
+      for (let i = 0; i < 400 && sent() === before; i++) await wait(5); await s.settle(); await s.settle();
+      assert.equal(sent(), before + 1); assert.ok(E.current !== page);
+    }
+  });
+
   test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
     const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');

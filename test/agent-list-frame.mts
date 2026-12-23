@@ -14,7 +14,7 @@ let probes = 0;
 
 export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void) {
   const fake = await new FakeAgentHub().start(); fill(fake);
-  const ctx = freshFrame(mode), { Ed, L } = ctx as Runtime, E = Ed.E;
+  const ctx = freshFrame(mode), { Ed, L, EdSchemeDev: dev } = ctx as Runtime, E = Ed.E;
   Ed.boot({ host: (ctx as Runtime).EdHost });
   Ed.makeFrame(null, { backend: { size: () => ({ cols: 200, rows: 40 }), draw() {} } });
   Ed.installAgentSessions(true);
@@ -76,5 +76,5 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
     return Ed.callInteractively(L.intern(name));
   };
   const open = async () => { Ed.feedKey('<cmd:agent-sessions>', true); await settle(); assert.equal(E.current, list()); };
-  return { fake, owner, Ed, L, E, buffers, calls, settle, list, lines, at, point, opens, open, run };
+  return { fake, owner, Ed, L, E, dev, buffers, calls, settle, list, lines, at, point, opens, open, run };
 }
