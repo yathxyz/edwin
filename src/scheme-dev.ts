@@ -503,6 +503,7 @@ function pump(job: Evaluation, input?: { value: unknown } | { error: unknown }) 
   if (!r || r.done) { finish(job, r?.value as SchemeValue, failure); return; }
   const y = r.value;
   if (y instanceof S.StepPause) {
+    Ed.endKeyTurn(job.ts); // the debugger's commands need the keys; a question after it gets a new turn
     job.pause = y; debugView = { pause: y, frames: y.frames, job };
     EdSchemeDev.highlight(y.loc);
     renderDebug(debugView);
@@ -574,6 +575,8 @@ const priorBufferKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const view = debugView;
   priorBufferKilled?.(b);
+  // The answer to its question must not go on in another buffer.
+  if (running?.current === b && Ed.keyTurnAsks(running.ts)) cancel(running);
   if (b === inspectorBuffer) { inspection = undefined; inspectorBuffer = undefined; }
   if (debugView !== view || view?.display?.buf !== b) return;
   if (inspection?.check) inspection = undefined;

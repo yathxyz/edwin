@@ -1312,7 +1312,9 @@ type EdCompleter = (input: string) => string[];
 interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
 /* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, its thread, and
    when its read started (of two guests the earlier reads). */
-interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number }
+interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number; turn?: EdKeyTurn | null }
+/* The turn of a live evaluation to ask (keyTurn): FRAME once the command loop granted it; ASKED in this slice. */
+interface EdKeyTurn { thread: SchemeThreadState; granted: Promise<void>; frame: EdFrameState | null; asked: boolean; over: boolean; end(): void }
 interface EdMiniOpts {
   cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */
@@ -2062,11 +2064,12 @@ interface EdApi {
   startKeyRead(as?: EdKeyReaderClass): EdKeyReaderClass;
   /* The same for a new question. A live evaluation has to wait for the command loop first (keyTurn). */
   askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass>;
-  keyTurn(thread?: SchemeThreadState | null): Promise<void> | null;
+  keyTurn(): EdKeyTurn | null;
   allowKeyTurns(thread: SchemeThreadState): void;
   keyTurnSlice(thread: SchemeThreadState): () => void;
   endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
+  keyTurnAsks(thread: SchemeThreadState): boolean;
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
   abortMini(): void;

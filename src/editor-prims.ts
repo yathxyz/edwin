@@ -1513,9 +1513,9 @@ const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Cal
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
-  // From a live evaluation, the command runs in the command loop's place: it may ask at any time.
-  const turn = Ed.keyTurn();
-  if (turn) { yield new L.S.Block(turn, 'the command loop'); Ed.keyTurn(); }
+  // From a live evaluation, the command runs in the command loop's place: it may ask at any time, and is waited for.
+  const turn = L.S.canSuspendHere() ? Ed.keyTurn() : null;
+  if (turn && !turn.frame) { yield new L.S.Block(turn.granted, 'the command loop'); Ed.keyTurn(); }
   const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
   if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
@@ -1539,10 +1539,10 @@ interactiveCall.gen = function* ([c]) {
       : spec === undefined || spec === false || spec === L.UNSPEC ? [] : arr(spec);
     return yield* L.S.applyG(f, values);
   }
-  if (!args) return Ed.callInteractively(c);
   // Host commands keep their direct entry: it may own an asynchronous request
   // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
-  return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  const result = !args ? Ed.callInteractively(c) : f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  return (turn && (result as unknown) instanceof Promise ? yield new L.S.Block(result as unknown as Promise<SchemeValue>, L.cmdName(c)) : result) as SchemeValue;
 };
 function syncSpec(spec: string) {
   const b = cur(), out: SchemeValue[] = [];

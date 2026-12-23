@@ -342,9 +342,9 @@ test('a TypeScript minibuffer keeps the keys over an outside question asked whil
 
 /* A live evaluation (M-:, C-x C-e, the REPL) runs outside the loop too, but the user started it: it may ask. */
 const dev = (globalThis as typeof globalThis & { EdSchemeDev: Edwin }).EdSchemeDev;
-function evaluate(text: string) {
+function evaluate(text: string, buf?: Edwin) {
   const out: { result?: string } = {};
-  assert.ok(dev.evaluate({ text, onResult: (r: Edwin) => { out.result = r.quit ? 'quit' : r.error ?? r.printed; } }));
+  assert.ok(dev.evaluate({ text, buf, onResult: (r: Edwin) => { out.result = r.quit ? 'quit' : r.error ?? r.printed; } }));
   return out;
 }
 
@@ -452,4 +452,163 @@ test('a background task is refused while an evaluation asks', async () => {
   await press('y');
   await turn(20);
   assert.equal(out.result, '#t');
+});
+
+// Feed KEYS without waiting for the loop: the test looks at what they came to.
+const feed = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k, true, undefined, true); await turn(30); };
+// The loop runs the next key, and nothing of a question is left.
+async function loopFree() {
+  const before = hits();
+  await feed('<f17>');
+  assert.equal(hits(), before + 1, 'the editor stopped reading keys');
+  assert.equal(E.prompt, null);
+  assert.equal(E.mini, null);
+}
+function show(name: string) {
+  const b = Ed.getBufferCreate(name);
+  b.text = ''; b.evilState = 'emacs';
+  Ed.setWindowBuffer(b);
+  return b;
+}
+
+test('a breakpoint in a command an evaluation calls leaves the debugger its keys, and the command can ask after it', async () => {
+  await Ed.whenIdle();
+  show('key-reader-break');
+  ev(`(define-command (key-reader-stop) (interactive) (set! key-reader-answer 'stopped) (set! key-reader-answer (y-or-n-p "After?")))
+      (breakpoint 'key-reader-stop)`);
+  try {
+    let out = evaluate("(call-interactively 'key-reader-stop)");
+    await turn(30);
+    assert.equal(E.current.name, '*Backtrace*');
+    await feed('c');
+    assert.equal(E.prompt, 'After? (y or n) ');
+    await feed('y');
+    assert.ok(out.result);
+    assert.equal(ev('key-reader-answer'), true);
+    out = evaluate("(call-interactively 'key-reader-stop)");
+    await turn(30);
+    await feed('q');
+    assert.equal(out.result, 'quit');
+  } finally { dev.interrupt(); await turn(20); ev("(clear-breakpoint 'key-reader-stop)"); }
+  await loopFree();
+});
+
+test('closing the frame an evaluation asks or waits in gives the keys to the frame that is left', async t => {
+  await Ed.whenIdle();
+  const model = () => Ed.makeFrame(null, { buffer: show('key-reader-frames'), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const stays = model();
+  t.after(() => stays.destroy());
+  L.CMD('key-reader-never', '', '', '', () => new Promise(() => {}));
+  for (const form of ["(call-interactively 'key-reader-never)", '(y-or-n-p "Closing?")', '(completing-read "Closing: " (list "alpha"))']) {
+    const closes = model();
+    Ed.selectFrame(closes);
+    const out = evaluate(form);
+    await turn(30);
+    closes.destroy();
+    assert.equal(E.frame, stays);
+    await turn(30);
+    if (!form.includes('never')) assert.equal(out.result, 'quit', form);
+    await loopFree();
+    dev.interrupt(); // The command that never ends, now without the keys.
+    await turn(20);
+    assert.equal(out.result, 'quit', form);
+  }
+});
+
+test('killing the buffer or closing the window an evaluation waits in leaves the keys usable', async () => {
+  await Ed.whenIdle();
+  L.CMD('key-reader-never', '', '', '', () => new Promise(() => {}));
+  for (const close of [() => ev('(kill-buffer "key-reader-doomed")'), () => Ed.deleteWindow(E.sel)]) {
+    Ed.splitWindow(E.sel, 'below');
+    show('key-reader-doomed');
+    const out = evaluate("(call-interactively 'key-reader-never)");
+    await turn(30);
+    close();
+    await turn(20);
+    await feed('C-g');
+    assert.equal(out.result, 'quit');
+    Ed.deleteOtherWindows(E.sel);
+    await loopFree();
+  }
+});
+
+test('killing the current buffer of an evaluation while it asks cancels it; no other buffer is edited', async () => {
+  await Ed.whenIdle();
+  const other = show('key-reader-other');
+  const forms = ['(y-or-n-p "Insert?")', '(completing-read "Insert: " (list "alpha"))', '(ignore-errors (y-or-n-p "Insert?"))',
+    '(guard (e (#t #t)) (y-or-n-p "Insert?"))', "(begin (call-interactively 'key-reader-ask) #t)"];
+  for (const form of forms) {
+    const doomed = show('key-reader-doomed');
+    const out = evaluate(`(when ${form} (insert "oops"))`);
+    await turn(30);
+    assert.ok(E.mini || E.prompt, form);
+    ev('(kill-buffer "key-reader-doomed")');
+    await turn(30);
+    assert.equal(out.result, 'quit', form);
+    assert.notEqual(E.current, doomed);
+    assert.equal(E.current.text.includes('oops') || other.text.includes('oops'), false, form);
+    await loopFree();
+    Ed.setWindowBuffer(other);
+  }
+  // Not shown yet: it waits for an open minibuffer.
+  const doomed = show('key-reader-doomed');
+  await keys('M-x');
+  const out = evaluate('(when (y-or-n-p "Insert?") (insert "oops"))', doomed);
+  await turn(20);
+  ev('(kill-buffer "key-reader-doomed")');
+  await turn(20);
+  assert.equal(out.result, 'quit');
+  await feed('C-g');
+  await loopFree();
+});
+
+test('an evaluation may kill its own current buffer, also after asking, and go on', async () => {
+  await Ed.whenIdle();
+  show('key-reader-other');
+  for (const form of ['(begin (kill-buffer (current-buffer)) 7)', '(begin (y-or-n-p "Kill?") (kill-buffer (current-buffer)) 7)']) {
+    show('key-reader-doomed');
+    const out = evaluate(form);
+    await turn(30);
+    if (E.prompt) await feed('y');
+    assert.equal(out.result, '7', form);
+    assert.equal(Ed.getBuffer('key-reader-doomed') ?? null, null);
+    await loopFree();
+  }
+});
+
+test('an evaluation cancelled at any moment of getting its turn takes no key', async () => {
+  await Ed.whenIdle();
+  for (const form of ['(y-or-n-p "Sure?")', '(completing-read "Sure: " (list "y"))', '(read-editor-key "Sure?")']) for (let depth = 0; depth < 12; depth++) {
+    const b = show('key-reader-race');
+    await Ed.whenIdle();
+    const out = evaluate(form);
+    const at = (n: number) => { if (n) queueMicrotask(() => at(n - 1)); else { dev.interrupt(); Ed.feedKey('y', true, undefined, true); } };
+    at(depth);
+    await turn(20);
+    assert.equal(out.result, 'quit', `${form} ${depth}`);
+    assert.equal(b.text, 'y', `${form} ${depth}`);
+    await loopFree();
+  }
+});
+
+test('an evaluation waits for a command it calls before its next expression', async () => {
+  await Ed.whenIdle();
+  const b = show('key-reader-lines');
+  b.text = 'one\ntwo\nthree\n';
+  let out = evaluate("(begin (call-interactively 'goto-line) (list (line-number-at-pos)))");
+  await turn(20);
+  assert.match(E.mini!.prompt, /Goto line/);
+  assert.equal(out.result, undefined);
+  await feed('3', 'RET');
+  assert.equal(out.result, '(3)');
+  out = evaluate("(begin (call-interactively 'goto-line) (call-interactively 'goto-line) (list (line-number-at-pos)))");
+  await turn(20);
+  await feed('1', 'RET', '2', 'RET');
+  assert.equal(out.result, '(2)');
+  await loopFree();
+  // Where the evaluation cannot be suspended, a command that needs no wait still runs.
+  out = evaluate("(sort (list 2 1) (lambda (a b) (call-interactively 'key-reader-probe) (< a b)))");
+  await turn(20);
+  assert.equal(out.result, '(1 2)');
+  await loopFree();
 });
