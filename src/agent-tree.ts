@@ -338,9 +338,8 @@ L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in age
 L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current agent buffer.', ([given]: SchemeValue[]) => {
   surface().status = line(given); Ed.scheduleRender(); return false;
 });
-const heading = (l: Letter) => (l.fork ? `Fork after: ${l.fork.after.slice(0, 60)}` : `to ${l.to.name}`);
 const said = Ed.hooks.modeStatus;
-Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), letters.has(b) ? `${heading(letters.get(b)!)} · C-c C-c sends, C-c C-k drops` : surfaces.get(b)?.status].filter(Boolean).join(' · ');
+Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), letters.has(b) ? 'C-c C-c sends, C-c C-k drops' : surfaces.get(b)?.status].filter(Boolean).join(' · ');
 Ed.modeParents.set('agent-tree-mode', 'special-mode');
 Ed.MODE_NAMES['agent-tree-mode'] = 'Agent';
 try { L.evalText("(require 'agent-tree)"); } catch (e) { Ed.message(`Error in agent-tree.scm: ${Ed.errorText(e)}`); }

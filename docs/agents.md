@@ -58,7 +58,7 @@ new session. Workbench says which entries can be forked; one without `/v1/observ
 
 ## Messages
 
-`P` opens a window for the message. Its mode line names the agent. `C-c C-c` or `ZZ` sends, `C-c C-k` or `ZQ` drops the
+`P` opens a window for the message. Its name says who it is for. `C-c C-c` or `ZZ` sends, `C-c C-k` or `ZQ` drops the
 message; leaving the window another way keeps it as that agent's draft until Edwin ends. Sending takes a key pressed in
 that window, or a fresh `y` when a command asks for it, so neither Scheme nor a page can send alone.
 
