@@ -278,4 +278,19 @@ for (const mode of ['direct', 'gen'] as const) {
     tree.generation = 'g2'; tree.says('After it was replaced'); await s.tick();
     assert.match(s.here(), /Prompt 4/); assert.match(s.text(), /After it was replaced/);
   });
+
+  test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
+    const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');
+    let seed = 7;
+    const pick = <T,>(of: T[]) => of[(seed = seed * 48271 % 2147483647) % of.length];
+    for (let i = 0; i < 600; i++) {
+      const given = ' '.repeat(pick([0, 1, 4, 5, 6, 9, 30])) + pick(['', '▎', '• ', '1. ', '123456. ', '12345678) ']) +
+        Array.from({ length: pick([1, 2, 6]) }, () => pick(['a', '字', 'word', '漢字漢字漢字漢字', 'unbrokenandlong', '🙂'])).join(pick([' ', '', '   ']));
+      for (const columns of [1, 10, 11, 12, 13, 17, 40]) {
+        const lines = (s.L.arr(s.L.call('agent-prose', [given, columns, true])) as Runtime[]).map(l => (s.L.arr(l) as Runtime[]).join('')), what = JSON.stringify([given, columns, lines]);
+        assert.ok(lines.every(l => width(l) <= Math.max(10, columns)), what); assert.equal(lines.map(bare).join(''), bare(given), what);
+      }
+    }
+  });
 }

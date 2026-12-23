@@ -306,7 +306,8 @@ L.D('agent-prose', 'TEXT COLUMNS [PLAIN?]', 'TEXT as a list of lines at most COL
     let hang = 0;
     while (hang < whole.length && whole[hang].ch === ' ' && hang < most / 2) hang++;
     const item = /^(?:•|▎|\d+[.)]) */u.exec(whole.slice(hang, hang + 8).map(c => c.ch).join(''));
-    const lead = Array.from({ length: hang + (item ? [...item[0]].length : 0) }, () => ({ ch: ' ', face: '' }));
+    // Always room for a wide character after it, so every line takes some of the text.
+    const lead = Array.from({ length: Math.min(most - 4, hang + (item ? [...item[0]].length : 0)) }, () => ({ ch: ' ', face: '' }));
     let rest = whole;
     while (rest.length && rest[rest.length - 1].ch === ' ') rest = rest.slice(0, -1);
     for (;;) {
@@ -318,7 +319,7 @@ L.D('agent-prose', 'TEXT COLUMNS [PLAIN?]', 'TEXT as a list of lines at most COL
         width += w;
       }
       if (at >= rest.length) break;
-      const cut = rest[at].ch === ' ' ? at : space > 0 ? space : Math.max(at, lead.length + 1);
+      const cut = rest[at].ch === ' ' || space < 0 ? at : space;
       emit(rest.slice(0, cut));
       let next = cut; while (next < rest.length && rest[next].ch === ' ') next++;
       rest = [...lead, ...rest.slice(next)];
