@@ -1855,6 +1855,8 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
+  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
+  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -1863,6 +1865,8 @@ interface EdApi {
   };
   agentSessions: {
     rpc(cmd: string, args?: unknown[]): Promise<unknown>;
+    /* the owner's commands but those that send a message or a fork, in the daemon or in this process */
+    call(cmd: string, args?: unknown[]): Promise<unknown>;
     show(id: string): Promise<EdBuffer>;
     open(sid: string, epoch?: number): Promise<EdBuffer>;
     selected(): string;
@@ -1874,6 +1878,9 @@ interface EdApi {
     still(handle: SchemeValue, when: string): void;
     /* a check that signals once the command's frame no longer has the keyboard */
     inFrame(): () => void;
+    isRow(handle: SchemeValue): boolean;
+    /* the session a list ROW stands for that is only reported to the hub */
+    reported(row: SchemeValue): { id: string; name: string } | false;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };

@@ -9,6 +9,7 @@ import { FakeAgentHub } from './fake-agent-hub.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import { transcriptFixture } from './agent-render-fixture.mts';
 import { AgentSessions } from '../server/agent-sessions.mts';
+import { FakeMessages } from './fake-agent-tree.mts';
 import { Transcript, type TranscriptReply } from '../server/agent-transcript.mts';
 import type { Server } from '../server/main.mts';
 const { createHost, loadEdwin } = createRequire(import.meta.url)('../src/host-node.cts');
@@ -77,10 +78,10 @@ test('view reservation: missing sessions and rejected detail replies leave no re
   const hub = viewFixture(t), routes: string[] = [];
   hub.request = async (_method, route) => { routes.push(route); throw absent(); };
   for (let i = 0; i < 100; i++) await assert.rejects(hub.open(`missing_${i}`), /absent/);
-  assert.equal(routes.length, 200, 'both registries were queried for each missing session');
+  assert.equal(routes.length, 100, 'each missing session was asked for once');
   assert.equal(hub.views.size, 0);
   hub.observed.set('reported', { id: 'reported' });
-  await assert.rejects(hub.open('reported'), /absent/);
+  await assert.rejects(hub.open('reported'), /only reported/);
   hub.request = async () => { throw new Error('unavailable'); };
   await assert.rejects(hub.open('unavailable'), /unavailable/);
   hub.request = async () => ({ kind: 'pty', createdAt: 2 });
@@ -88,7 +89,7 @@ test('view reservation: missing sessions and rejected detail replies leave no re
   assert.equal(hub.views.size, 0);
 });
 
-test('view reservation: a failed fallback cannot release an existing or concurrent view', async t => {
+test('view reservation: a failed read cannot release an existing or concurrent view', async t => {
   const hub = viewFixture(t), record = { sid: 'same', kind: 'pty', createdAt: 1 };
   const first = Promise.withResolvers<typeof record>(), second = Promise.withResolvers<typeof record>();
   const detail = [first, second];
@@ -113,7 +114,7 @@ test('view reservation: a failed fallback cannot release an existing or concurre
   hub.request = async () => record;
   assert.equal(await hub.open('same'), id);
   const replacement = hub.views.get(id); assert.notEqual(replacement, original);
-  late.reject(absent()); await assert.rejects(stale, /closed/);
+  late.reject(absent()); await assert.rejects(stale, /absent/);
   assert.equal(hub.views.get(id), replacement);
 });
 
@@ -180,12 +181,34 @@ test('resource bounds: a saturated journal queue refuses excess readers before s
   stub.handle = async (req, res) => { await release.promise; await handle(req, res); };
   const reads = Array.from({ length: 75 }, () => backend.readEvents('slow', 0, () => true));
   const done = Promise.allSettled(reads);
-  const queued = backend.journalWaiters.length; release.resolve();
+  const queued = backend.journals.waiters.length; release.resolve();
   const results = await done;
   assert.ok(queued <= 64);
   const refused = results.filter(r => r.status === 'rejected');
   assert.ok(refused.length > 0 && refused.every(r => /queue.*limit/i.test(String(r.reason))));
-  assert.equal(stub.calls.length, results.length - refused.length); assert.equal(backend.journalActive, 0);
+  assert.equal(stub.calls.length, results.length - refused.length); assert.equal(backend.journals.active, 0);
+});
+
+test('resource bounds: only a few reads of histories run at a time, and one entry ends at its limit', async t => {
+  const { backend, stub } = await boundsFixture(t), tree = stub.report('o'), release = Promise.withResolvers<void>(), handle = stub.handle.bind(stub);
+  let now = 0, most = 0;
+  stub.handle = async (req, res) => { most = Math.max(most, ++now); await release.promise; await handle(req, res); now--; };
+  const small = tree.push('message', 'Assistant', 'x'.repeat(20_000)), long = tree.push('message', 'Assistant', 'x'.repeat(4 * 1024 * 1024 + 5)), revision = 'g1:2.0';
+  const done = Promise.allSettled(Array.from({ length: 75 }, (_, i) => i % 2 ? backend.tree('o', {}) : backend.treeText('o', { body: small, revision })));
+  await until(() => now >= 4); await sleep(50); assert.equal(now, 4); release.resolve();
+  const refused = (await done).filter(r => r.status === 'rejected');
+  assert.equal(refused.length, 7); assert.ok(refused.every(r => /history queue at its 64-waiter limit/.test(String(r.reason)))); assert.equal(most, 4); assert.equal(backend.histories.active, 0);
+  assert.equal(await backend.treeText('o', { body: long, revision }), 'x'.repeat(4 * 1024 * 1024) + '\n[cut: the entry is longer]\n');
+});
+
+test('messages without an answer are never forgotten for a new one: at the limit that is refused', async t => {
+  const { backend, stub } = await boundsFixture(t); stub.report('o');
+  const inbox: FakeMessages = stub.messages.get('o')!, unsure = /may have arrived.*does not send them twice/;
+  for (let i = 0; i < 1024; i++) { inbox.lose = true; await assert.rejects(backend.message('o', `message ${i}`), unsure); }
+  await assert.rejects(backend.message('o', 'one more'), /Nothing was sent: 1024 messages have no answer yet/); assert.equal(inbox.messages.length, 1024);
+  for (const i of [0, 1023]) assert.equal((await backend.message('o', `message ${i}`)).id, 'm' + (i + 1));
+  assert.equal(inbox.messages.length, 1024, 'each arrived once');
+  await backend.message('o', 'one more'); assert.equal(inbox.messages.length, 1025);
 });
 
 for (const stream of [false, true]) test(`resource bounds: drip cannot prolong the absolute ${stream ? 'snapshot' : 'journal request'} deadline`, { timeout: 15000 }, async t => {
@@ -224,7 +247,7 @@ for (const stream of [false, true]) test(`resource bounds: drip cannot prolong t
   await result;
   await closed.promise;
   if (stream) assert.match(backend.status, /snapshot.*deadline/i);
-  else assert.equal(backend.journalActive, 0);
+  else assert.equal(backend.journals.active, 0);
 });
 
 for (const facts of [false, true]) test(`resource bounds: ${facts ? 'facts' : 'replay'} disagreement backs off, then recovers without a new summary`, async t => {

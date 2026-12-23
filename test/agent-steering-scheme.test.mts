@@ -15,7 +15,7 @@ const controls = (n = 2, long = '') => ({ seq: 1, e: 'session',
 let serial = 0;
 
 async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
-  const sid = `s${mode[0]}${++serial}`, session = fake.add(sid, journal);
+  const sid = `s${mode[0]}${++serial}`, session = fake.add(sid, journal); session.acp.title = sid;
   const f = await promptFrame(mode, fake), { Ed, E, L } = f, run = schemeRunner(Ed, L);
   const transcript = await Ed.agentSessions.open(sid); await f.settle();
   const frame = () => E.frame ?? E.implicit;
@@ -41,7 +41,7 @@ async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
 }
 // The session replaced under the same sid, and the transcript showing the new incarnation once it is opened again.
 async function replace(s: Awaited<ReturnType<typeof setup>>) {
-  const next = fake.add(s.sid, [controls()]); next.createdAt = s.session.createdAt + 1;
+  const next = fake.add(s.sid, [controls()]); next.acp.title = s.sid; next.createdAt = s.session.createdAt + 1;
   return next;
 }
 
@@ -100,7 +100,7 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: a redefined c that steers another view, a sid string or another option is asked or refused`, async () => {
-    const s = await setup(mode), { L, Ed } = s, other = fake.add(`x${mode}${++serial}`, [controls()]);
+    const s = await setup(mode), { L, Ed } = s, other = fake.add(`x${mode}${++serial}`, [controls()]); other.acp.title = other.sid;
     const otherView = await Ed.agentSessions.open(other.sid); await s.settle();
     L.evalText(`(define-command (test-other) (interactive) (agent-act (vector-ref (agent-view (get-buffer "${otherView.name}")) 0) 'cancel))
       (set-command-cooperative! 'test-other) (define-key agent-transcript-mode-map "c" 'test-other)`);
@@ -261,14 +261,6 @@ for (const mode of ['direct', 'gen'] as const) {
       assert.equal(await running, true);
       assert.equal(s.sent('remove').length, 1);
     } finally { gate.resolve(); fake.handle = handle; }
-    await s.stop();
-  });
-
-  test(`${mode}: a session opened as reported, read-only, has no turn job to cancel`, async () => {
-    const s = await setup(mode), { Ed } = s, id = `o_${mode}${++serial}`;
-    fake.observed.set(id, { id, host: 'remote', harness: 'codex', project: 'demo', state: 'running', model: 'm', title: 'Reported work', lastAt: 1, pending: null });
-    await Ed.agentSessions.open(id); await s.settle();
-    assert.ok(!Ed.jobs.list().some((j: Core) => j.name === `Agent turn ${id}`));
     await s.stop();
   });
 }
