@@ -1,6 +1,6 @@
 /* The Markdown index and its Scheme API, shared by native Edwin and edwind. */
 import { MARKDOWN_REF } from './notes-parse.mts';
-import type { BlockRec, CardRec, FileRec, GrepFile, GrepHit, GrepJob, HeadingRec, LinkRec, ParseResult, RawGrammar, TaskRec } from './notes-parse.mts';
+import type { BlockRec, FileRec, GrepFile, GrepHit, GrepJob, HeadingRec, LinkRec, ParseResult, RawGrammar, TaskRec } from './notes-parse.mts';
 import type { Lisp, SchemeValue } from '../server/main.mts';
 
 const byPath = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -25,7 +25,7 @@ interface NoteLocation { path: string; line: number }
 export interface Derived {
   ids: string[];
   files: Record<string, { title: string | null; path: string }>;
-  nodes: NodeRow[]; tasks: PublicTask[]; cards: CardRec[]; links: LinkRec[];
+  nodes: NodeRow[]; tasks: PublicTask[]; links: LinkRec[];
   backlinks: Record<string, number>; outlinks: Record<string, number>;
   ambiguous: AmbiguousLink[];
   resolveName: (name: string) => string | null;
@@ -34,7 +34,7 @@ export interface Derived {
 }
 /* The fields of a row that notes-query filters on: every kind of row has some of them. */
 export interface QueryRow {
-  kind?: string; tags?: string[]; title?: string | null; body?: string; prompt?: string; front?: string; back?: string; text?: string;
+  kind?: string; tags?: string[]; title?: string | null; body?: string; prompt?: string;
   dst?: string; path?: string; srcFile?: string; kw?: string; deadline?: string | null; scheduled?: string | null;
 }
 export type QueryFilters = Record<string, unknown>;
@@ -120,21 +120,20 @@ export abstract class NotesIndex {
         }
       }
     };
-    const links: LinkRec[] = [], backlinks: Record<string, number> = {}, outlinks: Record<string, number> = {}, files: Derived['files'] = {}, nodes: NodeRow[] = [], tasks: PublicTask[] = [], cards: CardRec[] = [];
+    const links: LinkRec[] = [], backlinks: Record<string, number> = {}, outlinks: Record<string, number> = {}, files: Derived['files'] = {}, nodes: NodeRow[] = [], tasks: PublicTask[] = [];
     for (const id of ids) {
       const { rec } = this.files.get(id)!;
       files[id] = { title: rec.file.title, path: id };
       nodes.push(publicFile(rec.file));
       for (const r of [...rec.headings.map(publicHeading), ...rec.blocks].sort((a, b) => a.line - b.line || (a.kind === 'heading' ? -1 : 1))) nodes.push(r);
       for (const t of rec.tasks) tasks.push(publicTask(t));
-      for (const c of rec.cards) cards.push(c);
       for (const l0 of rec.links) {
         const l = { ...l0, dstFile: resolveLink(l0) };
         links.push(l);
         if (l.dstFile && l.dstFile !== l.srcFile) { backlinks[l.dstFile] = (backlinks[l.dstFile] || 0) + 1; outlinks[l.srcFile] = (outlinks[l.srcFile] || 0) + 1; }
       }
     }
-    this.cache = { ids, files, nodes, tasks, cards, links, backlinks, outlinks, ambiguous, resolveName: (n: string) => resolveName(n, null), byAnchor, byNoteId };
+    this.cache = { ids, files, nodes, tasks, links, backlinks, outlinks, ambiguous, resolveName: (n: string) => resolveName(n, null), byAnchor, byNoteId };
     return this.cache;
   }
   /* The file id named by X: an id, a path without extension, a title or an alias. */
@@ -154,11 +153,10 @@ export abstract class NotesIndex {
     let rows: QueryRow[];
     const kind = f.kind;
     if (kind === 'task' || f['task-kw'] !== undefined || f['due-before'] !== undefined) rows = d.tasks;
-    else if (kind === 'card') rows = d.cards;
     else if (kind === 'link') rows = d.links;
     else rows = kind ? d.nodes.filter(r => r.kind === kind) : d.nodes;
     if (f.tag) { const tag = String(f.tag).replace(/^#/, '').toLowerCase(); rows = rows.filter(r => (r.tags || []).some(t => t.toLowerCase() === tag)); }
-    if (f.text) { const q = String(f.text).toLowerCase(); rows = rows.filter(r => [r.title, r.body, r.prompt, r.front, r.back, r.text, r.dst].some(s => typeof s === 'string' && s.toLowerCase().includes(q))); }
+    if (f.text) { const q = String(f.text).toLowerCase(); rows = rows.filter(r => [r.title, r.body, r.prompt, r.dst].some(s => typeof s === 'string' && s.toLowerCase().includes(q))); }
     if (f.path) { const p = String(f.path).replace(/\/$/, ''); rows = rows.filter(r => { const rp = r.path || r.srcFile || ''; return !p || rp === p || rp.startsWith(p + '/'); }); }
     if (f['linked-from']) { const src = this.fileIdOf(f['linked-from']); const set = new Set(d.links.filter(l => l.srcFile === src && l.dstFile).map(l => l.dstFile)); rows = rows.filter(r => set.has((r.path || r.srcFile)!)); }
     if (f['linked-to']) { const dst = this.fileIdOf(f['linked-to']); const set = new Set(d.links.filter(l => l.dstFile === dst && l.srcFile !== dst).map(l => l.srcFile)); rows = rows.filter(r => set.has((r.path || r.srcFile)!)); }
@@ -253,7 +251,6 @@ export function installNotesPrimitives(L: Lisp, index: NotesIndex, host: NotesPr
     def('notes-backlinks', 'file', 'The links into FILE (an id, a path without extension, a title or an alias), as alists.', ([x]) => list(index.backlinks(x)));
     def('notes-file', 'id', 'The file record of ID (an id, a title or an alias), or #f.', ([x]) => { const id = index.fileIdOf(x); return id ? toScm(publicFile(index.files.get(id)!.rec.file)) : false; });
     def('notes-tasks', '. filters', 'The tasks of the index, with the keyword FILTERS of notes-query.', (args) => list(index.query({ ...filtersOf(args), kind: 'task' })));
-    def('notes-cards', '[deck]', 'The flashcards of DECK, or all of them.', ([deck]) => list(index.derived().cards.filter(c => !deck || deck === false || c.deck === deck)));
     def('notes-rebuild', '', 'Rebuild the notes index; notes-generation changes when it is done.', () => { host.rebuild(); return true; });
     def('notes-find', '[text]', 'Titles and aliases of the notes, those containing TEXT when given: the candidates of a completing read.', ([q]) => S.listOf(index.find(q === undefined || q === false ? '' : String(q))));
     const mentions = def('unlinked-mentions', 'file', "Mentions of FILE's title or aliases in other notes that are not links, as #(path line column text).", ([x]) => S.listOf(host.unlinkedMentions(x)));

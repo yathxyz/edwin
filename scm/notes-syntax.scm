@@ -58,11 +58,6 @@
 (define notes-front-matter-keys '("title" "tags" "aliases" "alias" "id" "created"))
 ;; Fenced code: nothing inside is a heading, a task or a link.
 (define notes-fence-regexp "^[ \\t]*(`{3,}|~{3,})")
-;; Flashcards (the deck syntax of web/app.ts): a block whose fields hold `card:: kind`, with deck::, back::
-;; and status::, and `{{c1::text}}` clozes in the body. Kinds: basic, reverse, cloze, type, pen, voice.
-(define notes-card-field "card")
-(define notes-card-kinds '("basic" "reverse" "cloze" "type" "pen" "voice"))
-(define notes-cloze-regexp "\\{\\{c(\\d+)::(.*?)\\}\\}")
 ;; Journal files: journal/YYYY-MM-DD.md (also daily/ and dailies/).
 (define notes-journal-path-regexp "^(?:journal|daily|dailies)/(\\d{4})-(\\d{2})-(\\d{2})\\.md$")
 ;; A URL.
@@ -98,9 +93,6 @@
         (cons 'front-matter notes-front-matter-regexp)
         (cons 'front-matter-keys notes-front-matter-keys)
         (cons 'fence notes-fence-regexp)
-        (cons 'card-field notes-card-field)
-        (cons 'card-kinds notes-card-kinds)
-        (cons 'cloze notes-cloze-regexp)
         (cons 'journal-path notes-journal-path-regexp)
         (cons 'url notes-url-regexp)))
 
