@@ -229,9 +229,11 @@
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
   (with-current-buffer (ss-buffer s)
-    (let* ((to (and (not (default-object? to)) to)) (width (max 30 (- (agent-tree-columns) 1)))
-           (items (session--marks s width ((session-view-layout (ss-view s)) s width))))
-      (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
+    (let* ((to (and (not (default-object? to)) to))
+           (items (let draw ((columns (agent-tree-columns)) (again? #t))
+                    (let* ((width (max 30 (- columns 1))) (items (session--marks s width ((session-view-layout (ss-view s)) s width))))
+                      (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
+                      (let ((now (agent-tree-columns))) (if (and again? (< now columns)) (draw now #f) items))))))     ; more digits in the line numbers
       (ss-items! s items)
       (when to
         (let ((i (ss-shown s to)))
@@ -508,7 +510,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
           (switch-to-buffer (ss-buffer s))
           (when (session-view-start v) ((session-view-start v) s))
           (ss-render! s)
-          (if (and place (not (sn-is? place 'session))) (ss-reveal! s place #t) (session--go (car (ss-items s))))
+          (if (and place (not (sn-is? place 'session))) (ss-reveal! s place #t) (session--go (or (find si-stop? (ss-items s)) (car (ss-items s)))))
           (recenter-point 'center)
           (session--follow))))
   #f)
