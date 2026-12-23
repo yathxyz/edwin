@@ -37,15 +37,13 @@
 (define (sections--ended end things) (filter (lambda (t) (eq? (sections--end t) end)) things))
 (define (sections--failures-first things) (append-map (lambda (end) (sections--ended end things)) '(failed at-first running fine)))
 
-(define (sections--took n)                   ; without what was left at a fork
-  (let ((ends (filter-map (lambda (c) (and (not (sn-is? c 'branch)) (sn-end c))) (sn-children n))))
-    (if (and (sn-start n) (pair? ends)) (span (- (apply max ends) (sn-start n))) "")))
+(define (sections--took n) (let ((lasted (sn-lasted n))) (if lasted (span lasted) "")))
 (define (sections--errors steps) (sections--of 'error (append-map sn-children steps)))
 (define (sections--facts n)                  ; "7 files changed", "14 commands", "1 failed", "5m"
   (let* ((calls (sn-calls n)) (things (sections--things calls)) (errors (sections--errors (sections--of 'step (sn-children n)))) (took (sections--took n)))
     (define (count k one many face) (if (= k 0) '() (list (cons (count-of k one many) face))))
     (append (count (length (sections--things (sections--calls 'changed calls))) "file changed" "files changed" 'dired-dim)
-            (count (length (sections--calls 'ran calls)) "command" "commands" 'dired-dim)
+            (count (+ (length (sections--calls 'ran calls)) (length (sections--calls 'committed calls))) "command" "commands" 'dired-dim)
             (count (length (sn-helpers n)) "helper" "helpers" 'dired-dim)
             (count (+ (length errors) (length (sections--ended 'failed things))) "failed" "failed" 'session-bad)
             (count (length (sections--ended 'at-first things)) "failed at first" "failed at first" 'dired-dim)
@@ -220,7 +218,7 @@
               (if open? (append-map (lambda (n) (sections--helper s width (+ depth 1) n)) helpers) '())))))
 ;; What CHILDREN, the parts of the node OWNER, hold, by kind.
 (define (sections--body s width depth owner children)
-  (let* ((answer (sections--answer owner)) (steps (sections--of 'step children)) (calls (sections--of 'call (append-map sn-children steps))))
+  (let* ((answer (sections--answer owner)) (steps (sections--of 'step children)) (calls (sections--of 'call (append-map sn-children steps))) (commits? (pair? (sections--calls 'committed calls))))
     (define (key what) (string-append (sn-key owner) "/" what))
     (define (group kind text default) (list (sections--group s width depth (key (symbol->string kind)) text (sections--calls kind calls) default)))
     (define (each fn nodes) (map (lambda (n) (list (fn n))) nodes))
@@ -229,7 +227,7 @@
              (each (lambda (n) (sections--said s width depth n '(("✗ " . session-bad)) #t)) (sections--errors steps))
              (each (lambda (n) (sections--commit-item s width depth n)) (sections--calls 'committed calls))
              (group 'changed (lambda (cs) (string-append "Changed " (count-of (length (sections--things cs)) "file" "files"))) #t)
-             (group 'ran (lambda (cs) (string-append "Ran " (count-of (length cs) "command" "commands"))) #f)
+             (group 'ran (lambda (cs) (string-append "Ran " (count-of (length cs) (if commits? "more command" "command") (if commits? "more commands" "commands")))) #f)
              (group 'read sections--reading #f)
              (list (sections--helpers s width depth (key "helped") (sections--calls 'helped calls)))
              (group 'other (lambda (cs) (count-of (length cs) "other call" "other calls")) #f)

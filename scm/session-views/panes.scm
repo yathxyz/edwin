@@ -136,7 +136,7 @@
                         (append-map (lambda (c) (flow (min width 92) (list (dim "• ")) (panes--title c) (if (string=? (sn-text c) "") 'session-dim #f) #t))
                                     (filter (lambda (c) (not (sn-is? c 'turn))) (append-map (lambda (c) (cons c (if (sn-is? c 'turn) (sn-children c) '()))) (sn-children n)))))))))
 (define (panes--turn-entry n width)
-  (let* ((kids (sn-children n)) (end (and (pair? kids) (last kids))) (answer (and end (panes--answer? end) end)) (sum (calls-sum (sn-calls n))) (failed (sn-errors n)))
+  (let* ((kids (sn-children n)) (end (and (pair? kids) (last kids))) (answer (and end (panes--answer? end) end)) (sum (turn-did n)) (failed (sn-errors n)))
     (append (list (list '("You" . session-you) "  " (panes--about n)) '())
             (panes--prose (sn-text n) width #f)
             (cons '() (flow (- width 12) '(("Agent" . session-kind) "  ") (string-join (filter (lambda (x) (not (string=? x ""))) (list (clock (and end (sn-start end))) sum)) " · ") 'session-dim #t

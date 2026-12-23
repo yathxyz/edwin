@@ -181,7 +181,8 @@
     ((helper) (append (list (dim (string-append "  " (sn-tool n) (if (sn-took n) (string-append "  " (span (sn-took n))) ""))))
                       (if (sn-running? n) (list (cons "  running" 'session-good)) '())
                       (if (search-first--failed? n) (list (cons "  failed" 'session-bad)) (search-first--bad (apply + (map sn-errors (sn-children n)))))))
-    ((step turn) (append (search-first--sum (sn-calls n)) (search-first--bad (sn-errors n))))
+    ((step) (append (search-first--sum (sn-calls n)) (search-first--bad (sn-errors n))))
+    ((turn) (append (list (dim (string-append "  " (turn-did n)))) (search-first--bad (sn-errors n))))
     ((branch) (search-first--bad (sn-errors n)))
     (else '())))
 (define (search-first--name n)           ; the word in front, and its face
@@ -252,7 +253,7 @@
     (session-item (sn-key n) depth n fold
                   (cond ((and (sn-is? n 'step) (string=? text "")) (list (append lead (list (dim (calls-sum (filter (lambda (c) (sn-is? c 'call)) in)))) (search-first--bad (length (filter search-first--failed? in))))))
                         ((not (eq? fold 'open)) (list (one-line width lead (if (sn-is? n 'call) text (first-line text)) face (search-first--tail n))))
-                        ((sn-is? n 'call) (search-first--whole s n width lead))
+                        ((sn-is? n 'call) (search-first--whole s n width (search-first--lead width depth fold n)))
                         ((sn-is? n 'branch) (list lead))
                         (else (flow (min width 100) lead text face #f))))))
 (define (search-first--rows s width gap depth)
@@ -267,6 +268,10 @@
                        (loop (cdr ns) (if (pair? in) (cons n over) over) (cons row out))))))))))
 (define (search-first--target s)           ; the entry the engine is going to
   (let up ((n (ss-local s 'target))) (cond ((not n) #f) ((search-first--entry? n) n) ((and (sn-is? n 'call) (pair? (sn-children n))) (car (sn-children n))) (else (up (sn-parent n))))))
+;; Those in helpers apart: a prompt's own number stands without them.
+(define (search-first--gap-failed all)
+  (let ((inside (length (filter (lambda (n) (sn-up n 'helper)) all))))
+    (append (search-first--bad (- (length all) inside)) (if (> inside 0) (list (dim (format #f "  ~a failed in helpers" inside))) '()))))
 (define (search-first--gap s width gap)
   (let* ((prompts (length (filter search-first--prompt? gap))) (entries (filter search-first--counts? gap)))
     (if (and (null? entries) (= prompts 0)) '()
@@ -276,7 +281,7 @@
                (calls (if (search-first--asks? s) '() (filter (lambda (n) (and (sn-is? n 'call) (not (sn-up n 'helper)))) gap))))
           (cons (session-item key depth #f (if open? 'open 'closed)
                               (append (if (= depth 0) '(()) '())
-                                      (let ((bad (search-first--bad (length (filter search-first--failed? gap)))) (sum (if (pair? calls) (string-append " · " (string-replace (calls-sum calls) "  " " · ")) "")))
+                                      (let ((bad (search-first--gap-failed (filter search-first--failed? gap))) (sum (if (pair? calls) (string-append " · " (calls-did calls)) "")))
                                         (list (cons* (pad depth) (dim (if open? "▾ " "… ")) (dim (cut (string-append says sum) (- width (* 2 depth) 2 (pieces-width bad)))) bad)))))
                 (if open? (search-first--rows s width gap (+ depth 1)) '()))))))
 
@@ -289,7 +294,7 @@
           ((and (pair? line) (> (+ (pieces-width line) (pieces-width (car cs))) width)) (loop cs '() (cons line out)))
           (else (loop (cdr cs) (append line (car cs)) out)))))
 (define (search-first--count s)
-  (let ((hits (ss-hits s)) (entries (length (filter search-first--counts? (search-first--entries s)))) (all (length (remove (lambda (n) (sn-is? n 'branch)) (search-first--entries s)))))
+  (let ((hits (ss-hits s)) (entries (length (filter search-first--counts? (search-first--entries s)))) (all (length (filter (lambda (n) (or (search-first--prompt? n) (search-first--counts? n))) (search-first--entries s)))))
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
           ((null? hits) "nothing matches")
           (else (format #f "~a of ~a entries~a, under ~a" (length hits) all (if (search-first--many? s) ", a line each" "")
@@ -338,7 +343,7 @@
                      (cons (search-first--heading s width n (search-first--depth n) open? (if open? 0 (length (filter in? (ss-hits s))))) (append (reverse (gap-items gap)) out)))))
             (else (loop (cdr ns) '() (cons (search-first--hit s width (car ns) (search-first--depth (car ns))) (append (reverse (gap-items gap)) out))))))))
 (define-session-view! 4 'search "Search first" "The query is the view: only what matches stands there, under your prompts, and the rest is one quiet line."
-  "/ query, also -word, is:failed, file:boat · fe fd fr fa fu fh filters · ff this file · fw this word · + - lines around · ESC all" search-first--layout
+  "/ query · fe fd fr fa fu fh filters · ff this file · fw word · + - lines around · ESC all" search-first--layout
   `((words . ,(lambda (query) (search-first--values (search-first--terms query) 'word 'file)))
     (levels . ("Prompts only, with how much matches" "Hits, and the steps between them" "Hits, and every call between them"))))
 
