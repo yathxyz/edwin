@@ -8666,7 +8666,7 @@ function windowState(w: EdWindow): EcWindowState {
   const numbers = w.previewLayout ? null : nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
   const comparison = globalThis.EdSideDiff?.active(w);
   const centered = !w.previewLayout && !comparison && truthy(localValue(b, 'centered-view-enabled'));
-  const nowrap = !w.previewLayout && (!!comparison || !!b.fileFormat?.binary || (truthy(L.get('truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'))));
+  const nowrap = !w.previewLayout && (!!comparison || !!b.fileFormat?.binary || (truthy(localValue(b, 'truncate-lines')) && !truthy(localValue(b, 'visual-line-enabled'))));
   const active = selected && !E.mini && E.focused;
   const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
   const pt = Math.min(selected ? b.pt : primaryRegion?.pt ?? w.pt, b.rope.length);

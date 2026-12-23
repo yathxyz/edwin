@@ -30,7 +30,7 @@
 
 (define-record-type <agent-tree>
   (agent-tree--make agent buffer from rows under folds texts drawn tops ranges head revision total notice items new
-                    mail sent search fault busy? columns era)
+                    mail sent search fault busy? columns era seen)
   agent-tree--tree?
   (agent agent-tree--agent)
   (buffer agent-tree--buffer)
@@ -54,7 +54,8 @@
   (fault agent-tree--fault agent-tree--fault!)
   (busy? agent-tree--busy? agent-tree--busy!)
   (columns agent-tree--columns agent-tree--columns!)
-  (era agent-tree--era agent-tree--era!))               ; counts the times the rows were dropped and read again
+  (era agent-tree--era agent-tree--era!)                ; counts the times the rows were dropped and read again
+  (seen agent-tree--seen agent-tree--seen!))            ; the revision up to which every new row was taken in: polls go on from it
 
 (defvar-local agent-tree--state #f "The agent whose history this buffer shows.")
 (define agent-tree--page 256)
@@ -129,7 +130,7 @@
     (agent-tree--busy! t (not wait?)) ; what else was asked for is dropped
     (for-each hash-table-clear! (list (agent-tree--rows t) (agent-tree--under t) (agent-tree--texts t)))
     (agent-tree--tops! t '()) (agent-tree--ranges! t '())
-    (agent-tree--absorb! t page #t)
+    (agent-tree--absorb! t page #t) (agent-tree--seen! t (vector-ref page 0))
     (turns 0))
   (define (turns after)
     (agent-tree--ask t wait? `((children . 0) (after . ,after))
@@ -583,14 +584,14 @@
 (define (agent-tree--poll t)
   (agent-tree--busy! t #t)
   (agent-tree--ask
-   t #f `((since . ,(agent-tree--revision t)))
+   t #f `((since . ,(agent-tree--seen t)))
    (lambda (page)
      (let ((before (agent-tree--total t)) (newest (agent-tree--newest t)))
        (define (count!) (agent-tree--new! t (+ (agent-tree--new t) (max 0 (- (agent-tree--total t) before)))))
        (agent-tree--busy! t #f)
        (cond ((vector-ref page 6) (agent-tree--total! t (vector-ref page 1)) (count!) (agent-tree--reload t #f page))
              (else
-              (agent-tree--absorb! t page #t) (count!)
+              (agent-tree--absorb! t page #t) (agent-tree--seen! t (vector-ref page 0)) (count!)
               ;; A new turn begins, but the one being read stays open.
               (when (and newest (not (eqv? newest (agent-tree--newest t))))
                 (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
@@ -719,7 +720,7 @@
         (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (agent-tree--poll shown))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
-                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0)))
+                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f)))
           (with-current-buffer buffer (setq-local agent-tree--state t))
           (switch-to-buffer buffer)
           (agent-tree--reload t #t page)

@@ -105,8 +105,9 @@ for (const mode of ['direct', 'gen'] as const) {
     }
     assert.equal(s.E.sel.start, start); assert.equal(s.lines()[4], topLine);
     assert.match(s.Ed.modeLineText?.(s.E.sel) ?? s.L.evalText('(number->string (agent-tree--new (agent-tree--here)))'), /200/);
-    // Nothing new: nothing is asked for again or drawn.
-    await s.tick(); assert.equal(s.L.get('agent-tree-written'), 0);
+    // Nothing new: nothing is asked for again or drawn, but for the running calls when a second has passed.
+    for (let i = 0; i < 10 && (i === 0 || s.L.get('agent-tree-written') !== 0); i++) await s.tick();
+    assert.equal(s.L.get('agent-tree-written'), 0);
     await s.press('G'); assert.match(s.here(), /late-19-4/);
     tree.says('The very last'); await s.tick();
     assert.match(s.here(), /The very last/, 'point on the last node follows');
@@ -122,7 +123,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: the message being read stays open when the next step comes; a closed one stays closed under point`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.says('First line\n\nSecond part\n\nThird part'); return tree; });
-    s.go('Second part'); tree.tool('Read', 'a.ts', 'a'); tree.says('Next'); tree.tool('Read', 'b.ts', 'b'); await s.tick();
+    tree.tool('Read', 'a.ts', 'a'); await s.tick(); s.go('Second part'); tree.says('Next'); tree.tool('Read', 'b.ts', 'b'); await s.tick();
     assert.match(s.here(), /Second part/); assert.match(s.text(), /Third part/);
     s.go('Turn 1 step 1'); tree.says('More'); tree.tool('Read', 'c.ts', 'c'); await s.tick();
     assert.match(s.here(), /▸ Turn 1 step 1/); assert.doesNotMatch(s.text(), /file-1-1/);
@@ -135,12 +136,21 @@ for (const mode of ['direct', 'gen'] as const) {
     });
     await s.tick(); await s.tick();
     assert.doesNotMatch(s.text(), /too old|cannot reach|from elsewhere/);
-    await s.press('P'); assert.match(s.E.echo, /too old to take a message/);
+    await s.press('P'); assert.match(s.E.echo, /not found/, 'why is said when a message is asked for');
     s.go('Context (RET: read it)'); const lens = s.E.current; await s.press('RET'); assert.match(s.text(), /Words from elsewhere/);
     // What q leaves is not come back to by the next q.
     const left = s.E.current; await s.press('q'); assert.ok(s.E.current === lens);
     await s.press('q'); assert.ok(s.E.current !== left && s.E.current !== lens); assert.equal(s.E.current.name, '*Agent Sessions*');
     await s.press('q'); assert.ok(s.E.current !== left && s.E.current !== lens);
+  });
+
+  test(`${mode}: what came between a poll and another read is not left out`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 3); return tree; });
+    tree.says('Said meanwhile'); tree.tool('Read', 'meanwhile.ts', 'x');
+    await s.run(`(let ((t (agent-tree--here))) (agent-tree--ask t 'quiet '((node . "r1.0")) (lambda (page) (agent-tree--absorb! t page #t))) #f)`);
+    tree.says('And then'); await s.tick();
+    assert.match(s.text(), /Said meanwhile/); assert.match(s.text(), /And then/); assert.doesNotMatch(s.text(), /not loaded/);
   });
 
   test(`${mode}: a helper inside a helper opens at RET and b returns to the same node`, async t => {

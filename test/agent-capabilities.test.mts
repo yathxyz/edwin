@@ -78,6 +78,7 @@ test('steering hub: the daemon delivers a message and a fork once each; pages an
   const c = new EditClient(dir.cfg.socket, { kind: 'cli' }); await c.connect(); await c.hello();
   try {
     const message = (text: unknown) => c.call('agent-message', ['o_x', text]), fork = (text: string) => c.call('agent-fork', ['o_x', { node: 'r1.0', revision: revision(), text }]);
+    { const box = hub.messages.get('o_x')!; hub.messages.delete('o_x'); assert.match((await message('hello')).error.report, /too old to take a message/); hub.messages.set('o_x', box); }
     assert.equal((await message('hello')).value.text, 'hello');
     // The answer is lost: the same words again are the same message.
     inbox.lose = true; assert.match((await message('are you there?')).error.report, /may have arrived/);
