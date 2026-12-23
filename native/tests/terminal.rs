@@ -2925,7 +2925,12 @@ fn a_start_loads_almost_nothing_after_the_snapshot() {
         .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
         .map(|(_, name)| name)
         .collect();
-    assert_eq!(loaded, ["brain-status", "native/module-manager", "native/remote-files", "native/recovery"]);
+    assert_eq!(loaded, [
+        "brain-status", "native/module-manager", "native/remote-files",
+        // Installed with the agent settings of edit.json.
+        "agent-transcript.scm", "agent-prompts.scm", "agent-sessions.scm",
+        "native/recovery",
+    ]);
 }
 
 #[test]
