@@ -10,10 +10,10 @@
       ((down) (and (>= nt (- b 1)) (> nr l) (< nl r))))))
 
 (define (windmove--center-distance a b)
-  ;; Use twice the difference in centers; the factor of four cancels when comparing squares.
+  ;; Twice the distance; only comparisons use it.
   (let ((dx (- (+ (vector-ref a 1) (vector-ref a 3)) (+ (vector-ref b 1) (vector-ref b 3))))
         (dy (- (+ (vector-ref a 2) (vector-ref a 4)) (+ (vector-ref b 2) (vector-ref b 4)))))
-    (+ (* dx dx) (* dy dy))))
+    (sqrt (+ (* dx dx) (* dy dy)))))
 
 (define (windmove--select direction)
   (let* ((w (selected-window)) (rows (window-geometry)) (here (find (lambda (r) (eq? w (vector-ref r 0))) rows))
@@ -23,7 +23,8 @@
                           (let ((r (car rest)))
                             (if (and (not (eq? r here)) (windmove--eligible? direction here r))
                                 (let ((d (windmove--center-distance here r)))
-                                  (if (< d distance) (scan (cdr rest) r d) (scan (cdr rest) best distance)))
+                                  ;; A divider or an odd column between equal panes does not count: the first one wins.
+                                  (if (< (+ d 2) distance) (scan (cdr rest) r d) (scan (cdr rest) best distance)))
                                 (scan (cdr rest) best distance))))))))
     (unless best (user-error "No window ~a" direction))
     (select-window (vector-ref best 0)))

@@ -451,8 +451,8 @@ test('window keys move, resize, exchange and equalize the windows of a page', as
     const { E } = Ed;
     const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
     const box = w => { const r = w.el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+    await press('q'); // On the start screen a digit opens an item; elsewhere it is a count.
     const a = E.sel, c = Ed.splitWindow(a, 'below'), b = Ed.splitWindow(a, 'right');
-    await press('ESC');
     const visits = [];
     for (const k of ['C-l', 'C-j', 'C-k', 'C-l', 'C-h']) { await press(k); visits.push([a, b, c].indexOf(E.sel)); }
     const equal = [a, b, c].map(box), m = Ed.metrics(a);
@@ -477,7 +477,7 @@ test('window keys move, resize, exchange and equalize the windows of a page', as
   near(a2.w - a.w, 3 * result.ch); near(a2.h - a.h, 2 * result.lh); near(c.h - c2.h, 2 * result.lh); near(b2.h, a2.h);
   assert.deepEqual(result.again, result.equal);
   assert.ok(result.selected);
-  near(result.edge[0].h, a.h + c.h); near(result.edge[0].x, result.edge[1].w);
+  near(result.edge[0].h, a.h + c.h); near(result.edge[0].x, result.edge[1].x + result.edge[1].w);
   near(result.steps[1] - result.steps[0], 2 * result.lh); near(result.steps[2] - result.steps[1], 2 * result.lh);
   assert.equal(result.left, 2);
   assert.equal(result.shown, 2);

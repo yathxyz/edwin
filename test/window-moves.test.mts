@@ -38,6 +38,18 @@ test('C-h, C-j, C-k and C-l go to the window on that side, and say so when there
   assert.equal(draw().length, 4);
 });
 
+test('from a window as wide as two others, C-k goes to the left one at any width', async t => {
+  const { size, selected } = await grid(t);
+  await keys('C-w j C-w l C-w c');
+  for (const cols of [80, 81]) {
+    size.cols = cols;
+    await keys('C-j');
+    assert.equal(selected(), 'c');
+    await keys('C-k');
+    assert.equal(selected(), 'a', `${cols} columns`);
+  }
+});
+
 test('the four keys mean the same in every kind of buffer', () => {
   const own: Record<string, RegExp> = {
     'git-status-mode': /^git-/, 'git-revision-mode': /^git-/, 'jj-change-mode': /^(git|jj)-/, 'git-timemachine-mode': /^git-timemachine-/,
