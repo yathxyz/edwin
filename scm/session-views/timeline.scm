@@ -240,14 +240,15 @@
           (tail (if (and (timeline--narrow? width) (not (tr-is? r 'back))) (string-append "  " (span took)) "")))
       (append lead (list (cons (cut (agent-tree--one-line says) (- width (pieces-width lead) (string-length tail))) (if (tr-is? r 'branch) 'session-fork 'session-helper)) (dim tail))))))
 
-(define (timeline--legend t width)
+;; What the bars mean, and the ruler over the strips, which are STRIP wide.
+(define (timeline--legend t width #!optional strip)
   (let* ((face timeline--face) (what (list (cons "▆ " (face 1)) "reading  " (cons "▆ " (face 2)) "editing  " (cons "▆ " (face 3)) "running  " (cons "▁ " (face 4)) "thinking  " (cons "░ " (face 5)) "helpers  " (cons "✗ " 'session-bad) "failed"))
-         (strip (timeline--strip-width width)) (scale (timeline--scale t strip)) (step (find (lambda (m) (> (/ (* m 60000) scale) 7)) '(1 2 5 10 15 30 60 120 240)))
+         (strip (if (default-object? strip) (timeline--strip-width width) strip)) (beside (- width strip)) (scale (timeline--scale t strip)) (step (find (lambda (m) (> (/ (* m 60000) scale) 7)) '(1 2 5 10 15 30 60 120 240)))
          (marks (let loop ((m 0) (out '())) (if (> (+ 4 (/ (* m 60000) scale)) strip) (reverse out) (loop (+ m step) (cons (cons (/ (* m 60000) scale) (if (= m 0) "0" (span (* m 60000)))) out)))))
-         (ruler (timeline--ruler strip marks)))
-    (cond ((< (pieces-width what) (- width strip 2)) (list (append (timeline--fill what (- width strip)) (list ruler))))
-          ((>= width (pieces-width what)) (list what (list ruler)))
-          (else (list (take what 6) (drop what 6) (list ruler))))))
+         (ruler (timeline--ruler strip marks)) (over (list (make-string (if (> beside 40) beside 0) #\space) ruler)))      ; where the strips stand beside the words, else under them
+    (cond ((< (pieces-width what) (- beside 2)) (list (append (timeline--fill what beside) (list ruler))))
+          ((>= width (pieces-width what)) (list what over))
+          (else (list (take what 6) (drop what 6) over)))))
 
 ;; The task of a helper, and the call that started it, fold only their own words: what is in the helper is seen without
 ;; them. So a search for that does not open them.
