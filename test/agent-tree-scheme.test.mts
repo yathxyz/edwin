@@ -119,6 +119,30 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /Turn 1 step 2/); assert.match(s.text(), /▾ .*Prompt 1/); assert.match(s.text(), /On it/);
   });
 
+  test(`${mode}: the message being read stays open when the next step comes; a closed one stays closed under point`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.says('First line\n\nSecond part\n\nThird part'); return tree; });
+    s.go('Second part'); tree.tool('Read', 'a.ts', 'a'); tree.says('Next'); tree.tool('Read', 'b.ts', 'b'); await s.tick();
+    assert.match(s.here(), /Second part/); assert.match(s.text(), /Third part/);
+    s.go('Turn 1 step 1'); tree.says('More'); tree.tool('Read', 'c.ts', 'c'); await s.tick();
+    assert.match(s.here(), /▸ Turn 1 step 1/); assert.doesNotMatch(s.text(), /file-1-1/);
+  });
+
+  test(`${mode}: a Workbench without messages is no notice over the history; context the harness put in is read on request`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }); hub.messages.delete('o_x');
+      tree.you('Go'); tree.push('note', 'Context', 'Words from elsewhere'); tree.says('Reading.'); return tree;
+    });
+    await s.tick(); await s.tick();
+    assert.doesNotMatch(s.text(), /too old|cannot reach|from elsewhere/);
+    await s.press('P'); assert.match(s.E.echo, /too old to take a message/);
+    s.go('Context (RET: read it)'); const lens = s.E.current; await s.press('RET'); assert.match(s.text(), /Words from elsewhere/);
+    // What q leaves is not come back to by the next q.
+    const left = s.E.current; await s.press('q'); assert.ok(s.E.current === lens);
+    await s.press('q'); assert.ok(s.E.current !== left && s.E.current !== lens); assert.equal(s.E.current.name, '*Agent Sessions*');
+    await s.press('q'); assert.ok(s.E.current !== left && s.E.current !== lens);
+  });
+
   test(`${mode}: a helper inside a helper opens at RET and b returns to the same node`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' }), inner = hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' });

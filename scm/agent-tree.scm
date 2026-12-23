@@ -230,6 +230,10 @@
              (any (lambda (n) (member (agent-entry-key n) keep)) rows))
     (hash-table-set! (agent-tree--folds t) key #t))
   (hash-table-ref/default (agent-tree--folds t) key default))
+;; ROWS of the node KEY that keep it open while a reader is on them. The first is its own line, which does so only while
+;; the node is open: what is being read there does not close, and a closed node does not open under point.
+(define (agent-tree--kept t key rows)
+  (let ((i (agent-tree--item t key))) (if (and i (eq? (agent-item-fold i) 'open)) rows (cdr rows))))
 ;; A row that needs no line of its own: a call that went well, or a notice nobody wrote.
 (define (agent-tree--quiet? t n)
   (case (agent-entry-kind n)
@@ -357,7 +361,7 @@
       (let* ((said (and (agent-entry-is? (car rows) 'message) (car rows))) (made (if said (cdr rows) rows))
              (calls (filter (lambda (n) (agent-entry-is? n 'tool)) made))
              (key (if said (agent-entry-key said) (string-append "step:" (agent-entry-key (car rows)))))
-             (fold (if (agent-tree--open? t key (append made (append-map (lambda (n) (agent-tree--crew t n)) calls)) keep
+             (fold (if (agent-tree--open? t key (append (agent-tree--kept t key rows) (append-map (lambda (n) (agent-tree--crew t n)) calls)) keep
                                           (or last? (any (lambda (n) (and (agent-entry-is? n 'tool) (or (not (agent-entry-state n)) (> (agent-entry-open n) 0) (pair? (agent-tree--crew t n))))) made)))
                        'open 'closed))
              (sum (agent-tree--sum calls)) (failed (length (filter (lambda (n) (> (agent-entry-errors n) 0)) calls)))
@@ -384,12 +388,15 @@
         (else (quiet-line n depth))))
     (define (quiet-line n depth)
       (emit! (agent-entry-key n) depth 'row #f (list n) (list n)
-             (lambda () (list (one (list (pad depth) "  ") (string-append (agent-entry-label n) ": " (agent-entry-text n)) 'dired-dim '())))))
+             (lambda ()
+               ;; Context is what the harness put in, at times words from another session: it is read on request only.
+               (list (one (list (pad depth) "  ") (string-append (agent-entry-label n) (if (string=? (agent-entry-label n) "Context") " (RET: read it)" (string-append ": " (agent-entry-text n))))
+                          'dired-dim '())))))
     ;; What somebody said: whole when open, else its first line.
     (define (saying n depth open? from face)
       (let* ((key (agent-entry-key n))
              (long? (or (agent-entry-more? n) (> (string-length (words n)) (- width (* 2 depth) 2 (string-length from))) (string-index (words n) #\newline)))
-             (fold (and long? (if (agent-tree--open? t key '() keep open?) 'open 'closed))))
+             (fold (and long? (if (agent-tree--open? t key (agent-tree--kept t key (list n)) keep open?) 'open 'closed))))
         (emit! key depth 'row fold (list n) (list (words n))
                (lambda ()
                  (let ((lead (append (list (pad depth) (sign fold)) (if (string=? from "") '() (list (dim from))))))
@@ -444,8 +451,8 @@
                            '()))))))
     (define (top)
       (let* ((h (agent-tree--head t)) (state (agent-state-words (vector-ref h 2))) (trail (map car (vector-ref h 4))) (mail (agent-tree--mail t))
-             (deaf (cond ((string? mail) mail)
-                         ((and mail (not (vector-ref mail 0))) (string-append "Messages cannot reach this agent: " (or (vector-ref mail 1) "Workbench gives no reason")))
+             ;; Why messages cannot be read is said when one is written.
+             (deaf (cond ((and (vector? mail) (not (vector-ref mail 0))) (string-append "Messages cannot reach this agent: " (or (vector-ref mail 1) "Workbench gives no reason")))
                          (else #f))))
         (emit! "top" 0 'top #f '() (list (agent-tree--name t) (vector-ref h 1) state trail (agent-tree--notice t) deaf (null? (agent-tree--tops t)))
                (lambda ()
