@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The old flashcards in Markdown notes are gone: `notes-cards`, `notes-reviews` and `notes-reviews-append` (the
+  board commands, in edwind and standalone), the Scheme `notes-cards`, the `card` kind of `notes-query`, and the
+  `.reviews/*.jsonl` log. Cards, decks and reviews are brain's, through `brain-cards`, `brain-decks`,
+  `brain-reviews` and `brain-reviews-add`. `card::` lines in a note are ordinary fields now, and the notes grammar
+  has no `card-field`, `card-kinds` or `cloze`.
+
 ## 0.22.0
 
 - Scheme indentation for your own forms: `(put 'with-widget 'scheme-indent-function 1)` in your init indents

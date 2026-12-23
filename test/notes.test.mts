@@ -133,8 +133,6 @@ test('§11.3 goldens: every command over the fixture notesDir', async () => {
   const c = await client();
   assertGolden('nodes', await value(c, 'notes-nodes', [{ limit: 20000 }]));
   assertGolden('links', await value(c, 'notes-links'));
-  assertGolden('cards', await value(c, 'notes-cards'));
-  assertGolden('reviews', await value(c, 'notes-reviews'));
   assertGolden('tasks', await value(c, 'notes-tasks'));
   assertGolden('task', await value(c, 'notes-task', [{ id: 'tasks.md:3' }]));
   assertGolden('ambiguous-links', await value(c, 'notes-ambiguous-links'));
@@ -145,7 +143,7 @@ test('§11.3 goldens: every command over the fixture notesDir', async () => {
   c.close();
 });
 
-test('R11.2 record shapes: file, heading, block, task and card fields the frontend reads', async () => {
+test('R11.2 record shapes: file, heading, block and task fields the frontend reads', async () => {
   const c = await client();
   const nodes = (await value(c, 'notes-nodes', [{}])).nodes;
   const beta = nodes.find((n: Msg) => n.id === 'beta.md');
@@ -178,15 +176,6 @@ test('R11.2 record shapes: file, heading, block, task and card fields the fronte
   assert.equal(section.scheduled, '2026-10-20'); assert.equal(section.deadline, '2026-10-25');
   assert.equal(tasks.find((t: Msg) => t.id === 'gamma/delta.md:17').closed, '2026-10-02');
   assert.deepEqual(tasks.map((t: Msg) => t.kw).filter((k: string, i: number, a: string[]) => a.indexOf(k) === i).sort(), ['CANCELLED', 'DOING', 'DONE', 'HOLD', 'LATER', 'NEXT', 'TODO', 'WAITING']);
-  const cards = (await value(c, 'notes-cards')).cards;
-  assert.deepEqual(cards.map((x: Msg) => x.id), ['cards/vocab.md#^k3m9x2#fwd', 'cards/vocab.md#^k3m9x2#rev', 'cards/vocab.md#^p01x7', 'cards/vocab.md#^a0r1s', 'cards/vocab.md#^nx0m1#c1', 'cards/vocab.md#^nx0m1#c2', 'cards/vocab.md#^old01']);
-  const rev = cards.find((x: Msg) => x.id.endsWith('#rev'));
-  assert.equal(rev.kind, 'reverse'); assert.equal(rev.front, 'excellence, virtue'); assert.equal(rev.back, 'ἀρετή'); assert.equal(rev.deck, 'grc/vocab');
-  assert.equal(rev.props.card, 'reverse'); assert.equal(rev.status, 'active'); assert.ok(rev.src.startsWith('## ἀρετή ^k3m9x2\ncard:: reverse'));
-  const cl = cards.find((x: Msg) => x.id.endsWith('#c2'));
-  assert.equal(cl.kind, 'cloze'); assert.equal(cl.cloze, 2); assert.match(cl.text, /\{\{c2::mkEnableOption\}\}/); assert.ok(!cl.text.includes('\n'));
-  assert.equal(cards.find((x: Msg) => x.id.endsWith('#^old01')).status, 'retired');
-  assert.equal(cards.find((x: Msg) => x.id.endsWith('#^a0r1s')).kind, 'type');
   c.close();
 });
 
@@ -392,10 +381,9 @@ test('§11.3 notes-append appends as an edit to the buffer, creating the file; p
   const ed = await b.next(m => m.t === 'edits' && m.buf === 'inbox/cards.md');
   assert.deepEqual(ed.by, { kind: 'agent', agent: 'helper', cid: a.cid });
   assert.equal((await b.open('inbox/cards.md')).text, block + '## λόγος again ^zz10\ncard:: basic\ndeck:: inbox\nback:: word\n', 'newline-separated');
-  /* Indexed at once: the review deck sees the new cards. */
-  const cards = (await value(a, 'notes-cards')).cards;
-  assert.ok(cards.some((c: Msg) => c.id === 'inbox/cards.md#^zz9' && c.deck === 'inbox'));
-  assert.ok(cards.some((c: Msg) => c.id === 'inbox/cards.md#^zz10'));
+  /* Indexed at once. */
+  const ids = (await value(a, 'notes-nodes', [{}])).nodes.map((n: Msg) => n.id);
+  assert.ok(ids.includes('inbox/cards.md#^zz9') && ids.includes('inbox/cards.md#^zz10'));
   /* The file is written by the autosave (R8.11), not by the command. */
   const until = Date.now() + 6000;
   while (!fs.existsSync(path.join(dir.dirs.notes, 'inbox', 'cards.md')) && Date.now() < until) await sleep(100);
@@ -442,159 +430,22 @@ test('§11.3 notes-fill gives an empty note the text once: two callers at once f
   a.close(); b.close();
 });
 
-test('§11.3 notes-reviews reads .reviews/*.jsonl and notes-reviews-append appends to <host>.jsonl', async () => {
-  const a = await client();
-  const before = await value(a, 'notes-reviews');
-  assert.equal(before.reviews.length, 2);
-  assert.equal(before.dir, path.join(dir.dirs.notes, '.reviews'));
-  const lines = [{ card: 'cards/vocab.md#^p01x7', g: 4, t: '2026-10-14T09:00:00.000Z' }, { card: 'cards/vocab.md#^a0r1s', g: 1, t: '2026-10-14T09:01:00.000Z' }];
-  const r = await value(a, 'notes-reviews-append', [{ reviews: lines }]);
-  assert.deepEqual(r, { dir: before.dir, appended: 2 });
-  const file = path.join(dir.dirs.notes, '.reviews', 'test.jsonl');
-  assert.equal(fs.readFileSync(file, 'utf8'), lines.map(l => JSON.stringify(l) + '\n').join(''));
-  await value(a, 'notes-reviews-append', [{ reviews: [{ card: 'x', g: 3, t: '2026-10-14T09:02:00.000Z' }] }]);
-  const after = await value(a, 'notes-reviews');
-  assert.equal(after.reviews.length, 5);
-  assert.equal(after.reviews[after.reviews.length - 1].card, 'x');
-  assert.equal((await a.call('notes-reviews-append', [{ reviews: 'no' }])).code, 'bad_request');
-  /* .reviews is a dot-directory: never indexed. */
-  assert.ok(!(await value(a, 'notes-nodes', [{}])).nodes.some((n: Msg) => n.path.startsWith('.reviews')));
-  a.close();
-});
-
-test('R14.8 notes-reviews-append writes through the real path: a symlinked .reviews or log never leaves the write roots', async () => {
-  const a = await client();
-  const reviewsDir = path.join(dir.dirs.notes, '.reviews'), log = path.join(reviewsDir, 'test.jsonl');
-  /* ~/.ssh is on the refusal list of the test configuration (the root itself is writable). */
-  const refused = path.join(dir.dirs.home, '.ssh');
-  fs.mkdirSync(refused, { recursive: true });
-  fs.writeFileSync(path.join(refused, 'leak.jsonl'), 'keep\n');
-  const one = [{ card: 'y', g: 1, t: '2026-10-14T10:00:00.000Z' }];
-  /* The log itself is a symlink to a refused file. */
-  fs.renameSync(log, log + '.keep');
-  fs.symlinkSync(path.join(refused, 'leak.jsonl'), log);
-  try {
-    assert.equal((await a.call('notes-reviews-append', [{ reviews: one }])).code, 'refused_path');
-    assert.equal(fs.readFileSync(path.join(refused, 'leak.jsonl'), 'utf8'), 'keep\n');
-  } finally { fs.unlinkSync(log); fs.renameSync(log + '.keep', log); }
-  /* A dangling symlink as the log is refused too (appendFileSync would create its target). */
-  fs.renameSync(log, log + '.keep');
-  fs.symlinkSync(path.join(dir.root, 'outside', 'dangling.jsonl'), log);
-  try {
-    assert.equal((await a.call('notes-reviews-append', [{ reviews: one }])).code, 'refused_path');
-    assert.ok(!fs.existsSync(path.join(dir.root, 'outside', 'dangling.jsonl')));
-  } finally { fs.unlinkSync(log); fs.renameSync(log + '.keep', log); }
-  /* The .reviews directory is a symlink to a refused directory. */
-  fs.renameSync(reviewsDir, reviewsDir + '.keep');
-  fs.symlinkSync(refused, reviewsDir);
-  try {
-    assert.equal((await a.call('notes-reviews-append', [{ reviews: one }])).code, 'refused_path');
-    assert.ok(!fs.existsSync(path.join(refused, 'test.jsonl')));
-  } finally { fs.unlinkSync(reviewsDir); fs.renameSync(reviewsDir + '.keep', reviewsDir); }
-  /* Restored, the append works again. */
-  assert.deepEqual(await value(a, 'notes-reviews-append', [{ reviews: one }]), { dir: reviewsDir, appended: 1 });
-  a.close();
-});
-
-test('Stable card ids: the first review of an unanchored card mints a block anchor; its history follows the card', async () => {
-  const a = await client(), b = await client({ kind: 'frame' });
-  const note = 'cards/minted.md';
-  const text = '# Minted\n\n## first card\ncard:: basic\ndeck:: m\nback:: one\n\n## both ways\ncard:: reverse\nback:: two\n\n## kept ^keep1\ncard:: basic\nback:: three\n';
-  await value(a, 'notes-append', [{ path: note, text }]);
-  const ids = async () => (await value(a, 'notes-cards')).cards.filter((c: Msg) => c.file === note).map((c: Msg) => c.id);
-  assert.deepEqual(await ids(), [`${note}#3`, `${note}#8#fwd`, `${note}#8#rev`, `${note}#^keep1`]);
-  /* Reviews another host logged under the line ids. */
-  const reviews = path.join(dir.dirs.notes, '.reviews'), log = path.join(reviews, 'test.jsonl');
-  const old = [{ card: `${note}#3`, g: 3, t: '2026-10-10T09:00:00.000Z' }, { card: `${note}#8#fwd`, g: 2, t: '2026-10-10T09:01:00.000Z' }, { card: `${note}#8#rev`, g: 4, t: '2026-10-10T09:02:00.000Z' }];
-  fs.writeFileSync(path.join(reviews, 'phone.jsonl'), old.map(r => JSON.stringify(r) + '\n').join(''));
-  try {
-    /* The first review: an anchor on the head line, as an edit; the review and the earlier one under the new id. */
-    const size = fs.existsSync(log) ? fs.statSync(log).size : 0;
-    const r = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#3`, g: 4, t: '2026-10-14T09:00:00.000Z' }] }]);
-    const first = r.anchored[`${note}#3`];
-    assert.match(first, /^cards\/minted\.md#\^[a-z0-9]{5}$/);
-    assert.equal(r.appended, 2);
-    const label = first.split('^')[1];
-    const o = await b.open(note);
-    assert.equal(o.text, text.replace('## first card\n', `## first card ^${label}\n`));
-    const logged = () => fs.readFileSync(log, 'utf8').slice(size).trim().split('\n').map(l => JSON.parse(l));
-    assert.deepEqual(logged(), [{ ...old[0], card: first, from: `${note}#3` }, { card: first, g: 4, t: '2026-10-14T09:00:00.000Z' }]);
-    assert.deepEqual(await ids(), [first, `${note}#8#fwd`, `${note}#8#rev`, `${note}#^keep1`]);
-    /* The file is written by the autosave. */
-    const disk = () => { try { return fs.readFileSync(path.join(dir.dirs.notes, note), 'utf8'); } catch (e) { return ''; } };
-    const until = Date.now() + 6000;
-    while (!disk().includes(`^${label}`) && Date.now() < until) await sleep(100);
-    assert.ok(fs.readFileSync(path.join(dir.dirs.notes, note), 'utf8').includes(`## first card ^${label}\n`));
-    /* Again under the line id (a page that has not reloaded): the same anchor, no second copy, no second edit. */
-    const r2 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#3`, g: 3, t: '2026-10-14T09:05:00.000Z' }, { card: first, g: 3, t: '2026-10-14T09:06:00.000Z' }] }]);
-    assert.deepEqual(r2.anchored, { [`${note}#3`]: first });
-    assert.equal(r2.appended, 2);
-    assert.equal((await b.open(note)).text!.split(`^${label}`).length, 2);
-    /* A reverse card: one anchor for both sides, and both sides' history copied. */
-    const r3 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#8#rev`, g: 1, t: '2026-10-14T09:10:00.000Z' }] }]);
-    const both = r3.anchored[`${note}#8`];
-    assert.equal(r3.appended, 3);
-    const tail = logged().slice(-3);
-    assert.deepEqual(tail, [{ ...old[1], card: `${both}#fwd`, from: `${note}#8#fwd` }, { ...old[2], card: `${both}#rev`, from: `${note}#8#rev` }, { card: `${both}#rev`, g: 1, t: '2026-10-14T09:10:00.000Z' }]);
-    /* An anchored card is left alone, whichever id names it. */
-    const before = (await b.open(note)).text;
-    const r4 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#^keep1`, g: 3, t: '2026-10-14T09:20:00.000Z' }] }]);
-    assert.deepEqual(r4, { dir: reviews, appended: 1 });
-    const r5 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#12`, g: 3, t: '2026-10-14T09:21:00.000Z' }] }]);
-    assert.deepEqual(r5.anchored, { [`${note}#12`]: `${note}#^keep1` });
-    assert.equal(logged().at(-1).card, `${note}#^keep1`);
-    assert.equal((await b.open(note)).text, before);
-    /* A line that starts no card is logged as given. */
-    const r6 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#1`, g: 3, t: '2026-10-14T09:22:00.000Z' }] }]);
-    assert.deepEqual(r6, { dir: reviews, appended: 1 });
-    /* Moving the card: lines above it change, its id and its reviews stay. */
-    const o2 = await b.open(note);
-    const moved = o2.text!.replace('# Minted\n', '# Minted\n\nSome new text above.\n');
-    await b.edit(note, o2.ver!, [[0, o2.text!, moved]]);
-    const later = Date.now() + 6000;
-    while (!(await ids()).includes(`${note}#^keep1`) || (await value(a, 'notes-cards')).cards.find((c: Msg) => c.id === first)?.line !== 5) {
-      if (Date.now() > later) assert.fail('the edit was not indexed');
-      await sleep(100);
-    }
-    assert.deepEqual(await ids(), [first, `${both}#fwd`, `${both}#rev`, `${note}#^keep1`]);
-    const all = (await value(a, 'notes-reviews')).reviews.filter((x: Msg) => x.card === first && !x.from);
-    assert.equal(all.length, 3);
-  } finally { fs.rmSync(path.join(reviews, 'phone.jsonl')); }
-  a.close(); b.close();
-});
-
-test('Stable card ids: a Markdown heading card keeps its tags and heading identifier when a block anchor is minted', async () => {
+test('A Markdown heading with tags, a heading identifier and a block anchor keeps all three in the index', async () => {
   const a = await client();
   const note = 'cards/minted-heading.md';
-  await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif}\ncard:: basic\nback:: a guard\n' }]);
-  const r = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${note}#1`, g: 3, t: '2026-10-14T10:00:00.000Z' }] }]);
-  const id = r.anchored?.[`${note}#1`];
-  assert.match(id, /^cards\/minted-heading\.md#\^[a-z0-9]{5}$/);
-  const card = (await value(a, 'notes-cards')).cards.find((c: Msg) => c.id === id);
-  assert.equal(card.title, 'What is mkIf? #nixos');
+  await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif} ^mk1if\nback:: a guard\n' }]);
   const heading = (await value(a, 'notes-nodes', [{}])).nodes.find((n: Msg) => n.path === note && n.kind === 'heading');
   assert.deepEqual([heading.title, heading.tags], ['What is mkIf? #nixos', ['nixos']]);
   assert.deepEqual(await value(a, 'notes-file-by-id', ['mkif']), { path: note, line: 1 });
-  // A card head that is also a task keeps its task title and tags too.
+  // A heading that is also a task keeps its task title and tags too.
   const todo = 'cards/minted-todo.md';
-  await value(a, 'notes-append', [{ path: todo, text: '## TODO Learn mkMerge #nixos\ncard:: basic\nback:: merges\n' }]);
-  const r2 = await value(a, 'notes-reviews-append', [{ reviews: [{ card: `${todo}#1`, g: 3, t: '2026-10-14T10:00:00.000Z' }] }]);
-  assert.ok(r2.anchored[`${todo}#1`]);
+  await value(a, 'notes-append', [{ path: todo, text: '## TODO Learn mkMerge #nixos ^mk2mg\nback:: merges\n' }]);
   const task = (await value(a, 'notes-tasks')).tasks.find((t: Msg) => t.path === todo);
   assert.deepEqual([task.title, task.tags], ['Learn mkMerge #nixos', ['nixos']]);
   a.close();
 });
 
-test('Stable card ids: a minted label never collides with an anchor of the file', async () => {
-  const { freeAnchor } = await import('../src/board-reviews.mts');
-  const seq = ['aaaaa', 'bbbbb', 'ccccc'];
-  assert.equal(freeAnchor(new Set(['aaaaa', 'bbbbb']), () => seq.shift()!), 'ccccc');
-  assert.throws(() => freeAnchor(new Set(['zzzzz']), () => 'zzzzz', 5), /no free anchor label/);
-  const labels = new Set(Array.from({ length: 200 }, () => freeAnchor(new Set())));
-  for (const l of labels) assert.match(l, /^[a-z0-9]{5}$/);
-});
-
-test('R11.10 from Lisp: notes-query, notes-backlinks, notes-file, notes-tasks, notes-cards, notes-find, unlinked-mentions, notes-grep', async () => {
+test('R11.10 from Lisp: notes-query, notes-backlinks, notes-file, notes-tasks, notes-find, unlinked-mentions, notes-grep', async () => {
   const a = await client();
   const ev = async (form: string) => { const r = await a.form(form); assert.equal(r.t, 'result', JSON.stringify(r)); assert.equal(r.error, undefined, JSON.stringify(r)); return r.value; };
   const nFiles = (await value(a, 'notes-nodes', [{}])).nodes.filter((n: Msg) => n.kind === 'file').length;
@@ -620,8 +471,6 @@ test('R11.10 from Lisp: notes-query, notes-backlinks, notes-file, notes-tasks, n
   assert.equal(await ev('(cdr (assq (quote title) (notes-file "gamma/delta")))'), '"Delta"');
   assert.equal(await ev('(cdr (assq (quote path) (notes-file "Big Delta")))'), '"gamma/delta.md"');
   assert.equal(await ev('(notes-file "nothing here")'), '#f');
-  assert.equal(await ev('(length (notes-cards "grc/vocab"))'), '4');
-  assert.equal(await ev('(length (notes-cards))'), String((await value(a, 'notes-cards')).cards.length));
   assert.equal(await ev('(notes-find "alp")'), '("Alpha")');
   assert.equal(await ev('(member "Big Delta" (notes-find))') !== '#f', true);
   const um = await ev('(unlinked-mentions "Alpha")');
@@ -755,7 +604,6 @@ test('R11.5 a full rebuild of 10,000 files scans and parses once without blockin
   }
   const tasks = (await value(c, 'notes-tasks')).tasks;
   assert.equal(tasks.length, 9000 * 2 + 1000);
-  assert.equal((await value(c, 'notes-cards')).cards.length, 9000);
   const { links, backlinks } = await value(c, 'notes-links');
   assert.equal(links.filter((l: Msg) => l.dstFile).length, links.length, 'every generated link resolves');
   assert.equal(Object.keys(backlinks).length, 10000);
