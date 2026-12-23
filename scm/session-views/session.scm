@@ -297,7 +297,7 @@
 (define (session--marks s width items)
   (let ((hit (ss-local s 'hit)) (words ((session-view-words (ss-view s)) (ss-query s))) (fork (ss-fork s)))
     (define (fork-line)
-      (let ((says "╰──▸ a new session would start here, with what is not grey ")) (list (session-item "fork" 0 #f #f (list (list (cons (string-append says (make-string (max 0 (- (min width 100) (string-length says))) #\─)) 'session-fork)))))))
+      (let ((says (cut "╰──▸ a new session starts here, without the grey " width))) (list (session-item "fork" 0 #f #f (list (list (cons (string-append says (make-string (max 0 (- (min width 100) (string-length says))) #\─)) 'session-fork)))))))
     (define lost #f)      ; how deep the last node stands that is not kept: headings in it are not kept either
     (define (kept? i)
       (cond ((si-node i) => (lambda (n) (let ((kept? (sn-kept? n fork))) (set! lost (cond ((not kept?) (if (and lost (< lost (si-depth i))) lost (si-depth i))) ((and lost (> (si-depth i) lost)) lost) (else #f))) kept?)))
@@ -361,6 +361,9 @@
   (hash-table-clear! (ss-folds s)) (for-each (lambda (e) (hash-table-set! (ss-folds s) (car e) (cdr e))) (vector-ref saved 0))
   (ss-forced! s '()) (ss-local! s 'hit #f) (ss-query! s (vector-ref saved 2)) (ss-hits! s (vector-ref saved 3))
   (ss-render! s (vector-ref saved 1)))
+(define session--queries '())            ; the queries before, for M-p in the prompt, the last first
+(define (session--keep-query! query)
+  (let ((query (string-trim query))) (unless (string=? query "") (set! session--queries (cons query (delete query session--queries))))))
 (define session--searching #f)          ; steps to the next or previous hit while the prompt is open
 (define (session--hit! s n) (ss-local! s 'hit n) (if n (ss-reveal! s n) (ss-render! s)))
 (define-command (session-search)
@@ -375,7 +378,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
         (when (null? hits) (ss-forced! s '()) (ss-render! s (vector-ref saved 1)))))
     (set! session--searching (lambda (step) (session--step s step)))
     (unwind-protect
-     (begin (read-minibuffer-string "Search: " "" changed "session-search") (set! done? #t) (session--left! (vector-ref saved 1)))
+     (begin (session--keep-query! (read-minibuffer-string "Search: " "" changed (list->vector session--queries))) (set! done? #t) (session--left! (vector-ref saved 1)))
      (begin (set! session--searching #f) (unless done? (session--back! s saved)))))
   #f)
 (define (session--step s by)
@@ -401,7 +404,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (interactive)
   (let* ((s (session-here)) (query (ss-query s)))
     (if (string=? query "") (begin (ss-fork! s #f) (ss-render! s))
-        (begin ((session-view-ask (ss-view s)) s "") (message "The search is over; / and then M-p bring “~a” back" (string-trim query)))))
+        (begin (session--keep-query! query) ((session-view-ask (ss-view s)) s "") (message "The search is over; / and then M-p bring “~a” back" (string-trim query)))))
   #f)
 
 ;;;; Back to where the reader was before a jump, in whatever view

@@ -23,7 +23,8 @@
     (cond ((not n) depth)
           ((or (search-first--prompt? n) (sn-is? n 'branch 'helper)) (up (sn-parent n) (+ depth 1)))
           (else (up (sn-parent n) depth)))))
-(define (search-first--failed? n) (or (session--error? n) (and (sn-is? n 'helper) (sn-failed? (sn-parent n)))))
+;; A helper that failed counts itself, not the call that started it.
+(define (search-first--failed? n) (or (and (session--error? n) (null? (sn-children n))) (and (sn-is? n 'helper) (sn-failed? (sn-parent n)))))
 
 ;;;; The words of an entry, as lines (TEXT LOWER . FACE)
 (define (search-first--line text face) (let ((text (string-trim-right (string-replace text "\t" "  ")))) (cons* text (string-downcase text) face)))
@@ -374,9 +375,9 @@ not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper.
   (let* ((s (session-here)) (saved (session--saved s)) (from (search-first--from s)) (done? #f))
     (set! session--searching (lambda (by) (session--step s by)))
     (unwind-protect
-     (let ((text (read-minibuffer-string "Search: " (apply string-append (map (lambda (t) (string-append t " ")) (filter search-first--filter? (search-first--tokens (ss-query s))))) (lambda (text) (search-first--ask! s text from)) "session-search")))
+     (let ((text (read-minibuffer-string "Search: " (apply string-append (map (lambda (t) (string-append t " ")) (filter search-first--filter? (search-first--tokens (ss-query s))))) (lambda (text) (search-first--ask! s text from)) (list->vector session--queries))))
        (unless (string=? text (ss-query s)) (search-first--ask! s text from))
-       (session--left! (vector-ref saved 1)) (set! done? #t))
+       (session--keep-query! text) (session--left! (vector-ref saved 1)) (set! done? #t))
      (begin (set! session--searching #f) (unless done? (session--back! s saved)))))
   #f)
 ;; Put TOKEN in the query or take it out; a token that begins with INSTEAD gives way to it.
