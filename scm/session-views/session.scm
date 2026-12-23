@@ -221,9 +221,10 @@
     (and found (si-node found))))
 (define (ss-item-in items n) (find (lambda (i) (eq? (si-node i) n)) items))
 (define (ss-item-of s n) (ss-item-in (ss-items s) n))
-;; The item among ITEMS that shows N: its own, that of the first call of a step that has none, or that of the innermost node around it.
+;; The item among ITEMS that shows N: its own, or the first in it of a step or call that has none, or that of the innermost node around it.
 (define (ss-shown-in items n)
-  (let up ((n n)) (and n (or (ss-item-in items n) (and (sn-is? n 'step) (any (lambda (c) (ss-item-in items c)) (sn-children n))) (up (sn-parent n))))))
+  (define (down n) (or (ss-item-in items n) (and (sn-is? n 'step 'call) (any down (sn-children n)))))
+  (let up ((n n)) (and n (or (down n) (up (sn-parent n))))))
 (define (ss-shown s n) (ss-shown-in (ss-items s) n))
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
