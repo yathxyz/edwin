@@ -435,6 +435,24 @@ test('an attached browser lists daemon project files and previews them without v
   } finally { Ed.sync = sync; L.set('project-root', root); Ed.visit = visit; }
 });
 
+test('a large project reaches the picker in a few growing batches, since each one ranks the whole list again', async () => {
+  const names = Array.from({ length: 5000 }, (_, i) => `batch-fixture/${i}.txt`);
+  for (const name of names) Ed.Store.set(name, '');
+  try {
+    const sizes: number[] = [], seen: string[] = [], done = Promise.withResolvers<void>();
+    const start = scheme('(vector-ref (%project-inventory #t) 2)');
+    L.apply(start, ['Batches',
+      ([files]: [string[]]) => { sizes.push(files.length); seen.push(...files); return false; },
+      () => { done.resolve(); return false; }]);
+    await done.promise;
+    assert.equal(seen.length, 5000);
+    assert.equal(new Set(seen).size, 5000);
+    assert.equal(sizes[0], 128, 'the first page does not wait');
+    assert.ok(Math.max(...sizes) <= 1024, `bounded calls: ${sizes}`);
+    assert.ok(sizes.length <= 10, `${sizes.length} batches: ${sizes}`);
+  } finally { for (const name of names) Ed.Store.del(name); }
+});
+
 test('attached project picker releases a paged inventory while the next page is stalled', async () => {
   const main = show('shared-project-origin', 'unchanged'), before = Ed.sync;
   const page = Promise.withResolvers<{ value: { names: string[]; cursor: string } }>(),

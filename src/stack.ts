@@ -393,7 +393,7 @@ D('display-preference', 'KEY [VALUE]', 'Read or set an editor display preference
 
 /* ---------- project files ---------- */
 L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the current project or directory.');
-const PROJECT_LIMIT = 5000, PROJECT_WORK = 50_000, PROJECT_BATCH = 128;
+const PROJECT_LIMIT = 5000, PROJECT_WORK = 50_000, PROJECT_BATCH = 128, PROJECT_SLICE = 1024, PROJECT_WAIT_MS = 100;
 const PROJECT_SKIP: Record<string, true> = { node_modules: true, target: true, result: true, __pycache__: true, dist: true, build: true, vendor: true };
 type ProjectScanContext = Pick<EdJobContext, 'throwIfCancelled' | 'onCancel'>;
 const trimDir = (p: string) => p.replace(/\/+$/, '') || '/';
@@ -580,10 +580,15 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
         owner: !workspace && kind === 'local' ? host.files!.resolve(root ?? host.files!.cwd) : root,
         kind: kind === 'served' || kind === 'ssh' ? 'network' : 'work',
       }, async ctx => {
-        const scan = new ProjectCancel(), pending: string[][] = [];
-        let next = 0, offset = 0, count = 0, first = true, wake: (() => void) | undefined;
+        const scan = new ProjectCancel(), found: string[] = [];
+        let shown = 0, count = 0, wake: (() => void) | undefined;
         let outcome: { status: EdProjectInventory } | { error: unknown } | undefined;
         const notify = () => { const resume = wake; wake = undefined; resume?.(); };
+        const deliver = (size: number) => {
+          const names = found.splice(0, size);
+          shown += names.length;
+          call(onBatch, [names]);
+        };
         ctx.onCancel(() => { scan.cancel(); notify(); });
         void projectFiles(scope, {
           onCancel: scan.register,
@@ -594,52 +599,48 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
         }, (names, total) => {
           if (scan.cancelled || !names.length) return;
           if (count !== total) ctx.progress({ count: count = total, message: 'Files indexed' });
-          if (first) {
+          for (const name of names) found.push(name);
+          if (!shown) {
             // Make the first page visible to the reader immediately; queue the rest in bounded slices.
-            first = false;
-            try { call(onBatch, [names.length <= PROJECT_BATCH ? names : names.slice(0, PROJECT_BATCH)]); }
-            catch (error) { outcome = { error }; scan.cancel(); notify(); return; }
-            if (names.length <= PROJECT_BATCH) return;
-            offset = PROJECT_BATCH;
+            try { deliver(PROJECT_BATCH); }
+            catch (error) { outcome = { error }; scan.cancel(); }
           }
-          pending.push(names);
           notify();
         }, ownerFrame).then(
           status => { outcome ??= { status }; notify(); },
           error => { outcome ??= { error }; notify(); },
         );
         try {
-          // Transport callbacks can deliver a burst. Drain in bounded calls and yield between slices.
-          let deadline = performance.now() + 6;
+          /* The reader ranks its whole list again for each delivery. So a delivery waits until it is as long as that
+             list (or PROJECT_SLICE, which bounds one call), the scan ends, or PROJECT_WAIT_MS passes. */
+          let deadline = performance.now() + 6, waited = false;
           for (;;) {
             ctx.throwIfCancelled();
             if (outcome && 'error' in outcome) throw outcome.error;
-            if (next === pending.length) {
-              if (outcome) {
-                const { truncated, skippedNames, skippedDirs } = outcome.status;
-                const notice = call(onDone, [!!truncated, skippedNames ?? 0, skippedDirs ?? 0]);
-                if (typeof notice === 'string') ctx.progress({ count: count || undefined, message: notice });
-                return;
+            if (outcome && !found.length) {
+              const { truncated, skippedNames, skippedDirs } = outcome.status;
+              const notice = call(onDone, [!!truncated, skippedNames ?? 0, skippedDirs ?? 0]);
+              if (typeof notice === 'string') ctx.progress({ count: count || undefined, message: notice });
+              return;
+            }
+            if (found.length && (outcome || waited || found.length >= Math.min(shown, PROJECT_SLICE))) {
+              waited = false;
+              deliver(PROJECT_SLICE);
+              if (performance.now() >= deadline) {
+                await tick();
+                deadline = performance.now() + 6;
               }
-              const { promise, resolve } = Promise.withResolvers<void>();
-              wake = resolve;
-              await promise;
-              deadline = performance.now() + 6;
               continue;
             }
-            const names = pending[next], end = offset + PROJECT_BATCH;
-            const paths = offset || end < names.length ? names.slice(offset, end) : names;
-            if (end < names.length) offset = end;
-            else { offset = 0; next++; }
-            call(onBatch, [paths]);
-            if (next === pending.length) next = pending.length = 0;
-            else if (performance.now() >= deadline) {
-              await tick();
-              deadline = performance.now() + 6;
-            }
+            const { promise, resolve } = Promise.withResolvers<void>();
+            wake = resolve;
+            const timer = found.length ? setTimeout(() => { waited = true; notify(); }, PROJECT_WAIT_MS) : undefined;
+            await promise;
+            clearTimeout(timer);
+            deadline = performance.now() + 6;
           }
         } finally {
-          pending.length = 0;
+          found.length = 0;
           if (!outcome && !scan.cancelled) scan.cancel();
         }
       });
