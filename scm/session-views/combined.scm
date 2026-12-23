@@ -14,7 +14,7 @@
   (let* ((indent (max 0 (* 2 (- depth 1)))) (lead (list (make-string indent #\space) (dim "▸ ") (dim (string-append (clock (sn-start n)) " ")))) (took (sections--took n))
          (under (list (dim (string-append (string-pad-left took (+ indent 7)) " ")))) (blank (list (make-string (+ indent 8) #\space))) (answer (sections--answer n)))
     (append (let ((title (flow width lead (panes--title n) 'session-you #f))) (if (> (length title) 2) (sections--brief width lead (sn-text n) 'session-you 2) title))
-            (list (if answer (one-line width under (first-line (sn-text answer)) #f '()) (append under (list (dim (if (any sn-running? (sn-calls n)) "No answer yet" "No answer"))))))
+            (list (if answer (one-line width under (first-line (sn-text answer)) #f '()) (append under (if (panes--busy? n) (cdr panes--busy) (list (dim "No answer"))))))
             (map (lambda (line) (append blank line)) (search-first--wrap (- width indent 8) (combined--facts n))))))
 (define (combined--lines s)
   (lambda (n width depth fold)
@@ -98,14 +98,20 @@
   (panes--draw! s n)
   (unless (equal? (ss-query s) (ss-local s 'seen))
     (ss-local! s 'seen (ss-query s))
-    (when (search-first--asks? s) (ss-see! s 1 (with-current-buffer (ss-buffer s) (point))))))
+    (when (search-first--asks? s) (ss-see! s 1 (with-current-buffer (ss-buffer s) (point)) #f #t))))
+
+;; The signs of what runs turn; M stops them.
+(define (combined--drawn s)
+  (let ((turns (motion-breath (work--make "" 'run '((0 . run)) 0 '() 1 #f #f))))
+    (motion-paint! (filter (lambda (i) (and (si-node i) (panes--busy? (si-node i)))) (ss-items s)) (lambda (p) (and (eq? p panes--busy-sign) turns)))))
 
 (define-derived-mode session-combined-reader-mode session-panes-reader-mode "Entry")
 (define-session-view! 7 'combined "Combined" "Your prompts and what came of each, the whole entry beside them, and / to keep only what matches."
-  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON" combined--layout
+  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON · M motion off and on" combined--layout
   `((start . ,(lambda (s) (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks) (panes--split! s)))
     (stop . ,(lambda (s) (panes--whole!)))
     (moved . ,combined--moved)
+    (drawn . ,combined--drawn)
     (ask . ,(lambda (s query) (search-first--ask! s query (search-first--from s))))))
 
 ;;;; Keys

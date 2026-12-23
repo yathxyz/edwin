@@ -408,18 +408,20 @@
 (define (plain-of pieces) (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) pieces)))
 (define motion--rows '())        ; (KEY . WORK) of the rows that go through the states
 
-;;; Painting starts when the text is there: the engine asks for the status then.
+;; Paint the pieces of ITEMS, which are drawn already, for which FIELD-OF gives a field. For the `drawn' of any view.
+(define (motion-paint! items field-of)
+  (motion-clear!)
+  (for-each (lambda (i)
+              (let line ((lines (si-lines i)) (at (car (agent-tree-span (si-key i)))))
+                (when (pair? lines)
+                  (line (cdr lines)
+                        (+ 1 (fold-left (lambda (at p)
+                                          (let ((field (field-of p)) (end (+ at (string-length (if (pair? p) (car p) p))))) (when field (motion-put! at end field)) end))
+                                        at (car lines)))))))
+            items))
+(define (motion--drawn s) (motion-paint! (ss-items s) (lambda (p) (let ((e (assq p motion--live))) (and e (cdr e))))))
 (define (motion--status s)
   (let ((crew (sign-works (motion--sign-of 'crew))))
-    (motion-clear!)
-    (for-each (lambda (i)
-                (let line ((lines (si-lines i)) (at (car (agent-tree-span (si-key i)))))
-                  (when (pair? lines)
-                    (line (cdr lines)
-                          (+ 1 (fold-left (lambda (at p)
-                                            (let ((field (assq p motion--live)) (end (+ at (string-length (if (pair? p) (car p) p))))) (when field (motion-put! at end (cdr field))) end))
-                                          at (car lines)))))))
-              (ss-items s))
     (motion-mode-line! (motion-crew crew))
     (string-append (plain-of (cdr ((motion-crew crew) (motion-beat) #f))) "  " (crew-says crew) (if (motion-moves?) "" " · motion off"))))
 
@@ -448,8 +450,9 @@
   (let ((first? (not (motion--view)))) (session-show 8) (when first? (goto-char (point-min)))) #f)
 (define-session-view! 8 'motion "Motion" "Twelve signs of work, made of characters. Percent of one core: 30 agents in sight · 10 of 30 in sight."
   "S next state of the row · M motion off and on · RET all its states · C-j next sign · C-k previous · / search" motion--layout
-  `((start . ,motion--start) (stop . ,motion--stop) (status . ,motion--status) (ask . none)))
+  `((start . ,motion--start) (stop . ,motion--stop) (drawn . ,motion--drawn) (status . ,motion--status) (ask . none)))
 (for-each (lambda (k) (evil-define-key 'normal 'session-motion-mode (car k) (cadr k)) (set-command-cooperative! (cadr k)) (put (cadr k) 'evil-repeat 'abort))
           '(("S" motion-next-state) ("M" motion-toggle)))
 (for-each (lambda (k) (evil-define-key 'normal 'session-motion-mode (car k) (cadr k))) '(("/" evil-search-forward) ("n" evil-search-next) ("N" evil-search-previous) ("*" evil-search-word-forward) ("#" evil-search-word-backward) ("y" evil-yank) ("RET" session-toggle)))
 (set-command-cooperative! 'session-show-8) (put 'session-show-8 'evil-repeat 'abort) (global-set-key "M-8" 'session-show-8)
+(for-each (lambda (mode) (evil-define-key 'normal mode "M" 'motion-toggle)) '(session-combined-mode session-combined-reader-mode))

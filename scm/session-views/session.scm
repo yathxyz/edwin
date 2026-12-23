@@ -142,17 +142,17 @@
 
 ;;;; Views
 ;; LAYOUT is called with the state S and the width in columns, and gives items; START and STOP are called as the view
-;; comes and goes; STATUS gives what its mode line says; LEVELS are the words for the three levels; WORDS gives the words of a query to mark; ASK, called with S and a query, shows what matches it, or is none; MOVED with S and the node when point went to another node. KEYS is the line of keys shown for it.
-(define-record-type <session-view> (session--view number name title idea keys layout levels start stop moved words status ask) session-view?
+;; comes and goes; STATUS gives what its mode line says; LEVELS are the words for the three levels; WORDS gives the words of a query to mark; ASK, called with S and a query, shows what matches it, or is none; DRAWN with S when its text is there; MOVED with S and the node when point went to another node. KEYS is the line of keys shown for it.
+(define-record-type <session-view> (session--view number name title idea keys layout levels start stop moved words status ask drawn) session-view?
   (number session-view-number) (name session-view-name) (title session-view-title) (idea session-view-idea) (keys session-view-keys)
-  (layout session-view-layout) (levels session-view-levels) (start session-view-start) (stop session-view-stop) (moved session-view-moved) (words session-view-words) (status session-view-status) (ask session-view-ask))
+  (layout session-view-layout) (levels session-view-levels) (start session-view-start) (stop session-view-stop) (moved session-view-moved) (words session-view-words) (status session-view-status) (ask session-view-ask) (drawn session-view-drawn))
 (define session--views '())
 (define session-common-keys "TAB fold · S-TAB levels · / search, n N · C-o back · s find · J raw · C context · F fork · P write · ? keys")
 ;; (define-session-view! 2 'sections "Sections" "One sentence." "1-4 level · …" layout `((start . ,fn) (stop . ,fn) (moved . ,fn)))
 (define (define-session-view! number name title idea keys layout #!optional more)
   (define (given k) (let ((p (and more (not (default-object? more)) (assq k more)))) (and p (cdr p))))
   (%define-derived-mode (symbol-append 'session- name '-mode) 'session-view-mode title #f)   ; its own keys: evil-define-key 'normal 'session-NAME-mode
-  (set! session--views (sort (cons (session--view number name title idea keys layout (or (given 'levels) '("Prompts only" "Prompts and steps" "Everything down to the calls")) (given 'start) (given 'stop) (given 'moved) (or (given 'words) session--words) (or (given 'status) (lambda (s) "")) (or (given 'ask) session--ask!))
+  (set! session--views (sort (cons (session--view number name title idea keys layout (or (given 'levels) '("Prompts only" "Prompts and steps" "Everything down to the calls")) (given 'start) (given 'stop) (given 'moved) (or (given 'words) session--words) (or (given 'status) (lambda (s) "")) (or (given 'ask) session--ask!) (or (given 'drawn) (lambda (s) #f)))
                                    (remove (lambda (v) (= (session-view-number v) number)) session--views))
                              (lambda (a b) (< (session-view-number a) (session-view-number b))))))
 
@@ -260,6 +260,7 @@
             (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
             (ss-see! s (session--start (si-key i)) (point)))))
       (session--paint s)
+      ((session-view-drawn (ss-view s)) s)
       (agent-tree-status! (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
                               (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
     (session--follow))

@@ -29,13 +29,18 @@
     (if (and (sn-is? n 'helper) (= 1 (length (filter (lambda (c) (sn-is? c 'turn)) kids))))
         (append-map (lambda (c) (if (sn-is? c 'turn) (sn-children c) (list c))) kids)
         kids)))
+;; What works now: a call or a helper that runs, and the prompt they are for. The sign is this very pair, so that a view can
+;; find it among the pieces and let it move.
+(define (panes--busy? n) (or (sn-running? n) (and (sn-is? n 'turn) (pair? (sn-children n)) (any sn-running? (sn-calls (last (sn-children n)))))))
+(define panes--busy-sign (cons "◩" 'session-agent))
+(define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
 (define (panes--lines n width depth fold #!optional title)
   (let* ((title (if (default-object? title) (panes--title n) title))
          (failed (sn-errors n)) (closed? (eq? fold 'closed)) (bad? (or (sn-failed? n) (sn-is? n 'error) (and (sn-is? n 'helper) (equal? (agent-entry-state (sn-row n)) "failed"))))
          (sign (cond (fold (cons (if closed? "▸ " "▾ ") (if (or bad? (and closed? (> failed 0))) 'session-bad 'dired-dim))) (bad? '("✗ " . session-bad)) (else "  ")))
          (lead (list sign (make-string (* 2 (max 0 (- depth 1))) #\space)))
-         (tail (cond ((sn-running? n) (list (dim " running"))) ((and closed? (> failed 0)) (list (cons (format #f " ~a failed" failed) 'session-bad))) (else '()))))
+         (tail (cond ((panes--busy? n) panes--busy) ((and closed? (> failed 0)) (list (cons (format #f " ~a failed" failed) 'session-bad))) (else '()))))
     (define (row face) (list (one-line width lead title face tail)))
     (case (sn-kind n)
       ((turn)
