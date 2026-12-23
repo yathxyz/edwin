@@ -309,6 +309,26 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('Z', 'Q');
   });
 
+  test(`${mode}: each row of the record accounts for one message`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
+    const inbox = s.fake.messages.get('o_x')!, start = Date.now() - 60_000;
+    const given = (text: string, sec: number, state = 'handed') => { const at = start + sec * 1000; inbox.messages.push({ id: 'm' + inbox.messages.length, key: 'k' + inbox.messages.length, text, at, takenAt: at, agent: { state, at }, parent: null }); };
+    const row = (text: string, sec: number) => { tree.at = start + sec * 1000; tree.push('note', 'Notice', `Message from the owner, sent directly through Workbench:\n\n${text}`); };
+    const shown = async () => { for (let i = 0; i < 4; i++) await s.tick(); return s.lines().map(l => /(?:^| )(You(?:, directly)?: .*)$/.exec(l)?.[1]).filter(l => l !== undefined); };
+    given('yes', 0); given('yes', 10); row('yes', 1);
+    assert.deepEqual(await shown(), ['You, directly: yes', 'You: yes'], 'the second is not in the record yet');
+    row('yes', 11); assert.deepEqual(await shown(), ['You, directly: yes', 'You, directly: yes']);
+    // The note is cut and on one line, so the words come from the receipt: each row's own.
+    const same = 'Look at the header of the page once more, please, and after that at';
+    given(`${same}\nthe left side`, 20); given(`${same}\nthe right side`, 21);
+    row(same, 20); row(same, 21); await shown();
+    assert.deepEqual(s.lines().filter(l => /^ +the (?:left|right) side$/.test(l)).map(l => l.trim()), ['the left side', 'the right side']);
+    // One that never arrived has no row, whoever sends the same words later.
+    given('stop', 30, 'missed'); given('stop', 40); row('stop', 41);
+    assert.deepEqual((await shown()).filter(l => /stop/.test(l)), ['You, directly: stop', 'You: stop']); assert.match(s.text(), /You: stop\n +missed: the agent ended first/);
+  });
+
   test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
     const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');

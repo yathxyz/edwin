@@ -255,7 +255,7 @@
 
 ;; The nodes to show, in order, each (ITEM SOURCE DRAW): DRAW gives its lines, and only SOURCE decides them.
 (define (agent-tree--layout t width keep)
-  (let ((out '()) (now (* 1000 (current-time))) (newest (agent-tree--newest t)) (running? (agent-tree--running? t)))
+  (let ((out '()) (now (* 1000 (current-time))) (newest (agent-tree--newest t)) (running? (agent-tree--running? t)) (told (agent-tree--told t)))
     (define (emit! key depth kind fold rows source draw)
       (set! out (cons (list (vector key depth kind fold rows) (cons* width depth fold source) draw) out)))
     (define (pad depth) (make-string (* 2 depth) #\space))
@@ -277,7 +277,7 @@
     (define (words n)
       (or (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)
           ;; A note comes on one line; the receipt has the message as it was written.
-          (and (agent-tree--owners? n) (let ((r (find (lambda (r) (agent-receipt--said? r n)) (agent-tree--receipts t)))) (and r (vector-ref r 1))))
+          (and (agent-tree--owners? n) (let ((c (find (lambda (c) (eq? (cdr c) n)) told))) (and c (vector-ref (car c) 1))))
           (agent-tree--says n)))
     (define (rest n) (if (agent-tree--cut? t n) (list (dim "  (TAB: the rest)")) '()))
     ;; TEXT without its marks, for one line.
@@ -449,7 +449,7 @@
                        (list (list "    " (agent-receipt-words r)))))))
     (top)
     (when (pair? (agent-tree--tops t)) (span 1 (agent-tree--total t) 0))
-    (for-each (lambda (r) (mail #f r)) (filter (lambda (r) (agent-tree--unseen? t r)) (agent-tree--receipts t)))
+    (for-each (lambda (c) (when (agent-tree--unseen? c) (mail #f (car c)))) told)
     (for-each (lambda (s) (mail (car s) (cdr s))) (agent-tree--sent t))
     (reverse out)))
 (define (agent-tree--name t) (or (vector-ref (agent-tree--head t) 0) (agent-name (agent-tree--agent t))))
@@ -598,12 +598,21 @@
 ;; Whether the row N is the message of receipt R in the agent's own record.
 (define (agent-receipt--said? r n)
   (let ((said (agent-tree--one-line (vector-ref r 1))))
-    (and (agent-entry-is? n 'note 'turn) (agent-entry-at n) (>= (agent-entry-at n) (- (vector-ref r 2) 5000))
+    (and (agent-entry-at n) (>= (agent-entry-at n) (- (vector-ref r 2) 5000))
          (string-prefix? (substring said 0 (min 60 (string-length said))) (agent-tree--one-line (agent-tree--says n))))))
-;; Whether the history held does not show the message of receipt R itself; one settled an hour ago is history.
-(define (agent-tree--unseen? t r)
-  (and (or (agent-receipt-waiting? r) (> (vector-ref r 2) (* 1000 (- (current-time) 3600))))
-       (not (any (lambda (n) (agent-receipt--said? r n)) (agent-tree--all-rows t)))))
+;; Each receipt, oldest first, as (RECEIPT . ROW), ROW the one held that shows its message, or #f. A row carries no id of
+;; its receipt, only the words, so it stands for the oldest message it can be and for no other.
+(define (agent-tree--told t)
+  (let loop ((receipts (sort (agent-tree--receipts t) (lambda (a b) (< (vector-ref a 2) (vector-ref b 2)))))
+             (rows (sort (filter (lambda (n) (agent-entry-is? n 'note 'turn)) (agent-tree--all-rows t)) (lambda (a b) (< (agent-entry-id a) (agent-entry-id b)))))
+             (told '()))
+    (if (null? receipts) (reverse told)
+        (let* ((r (car receipts)) (n (and (not (eq? (agent-receipt--state r 4) 'missed)) (find (lambda (n) (agent-receipt--said? r n)) rows))))
+          (loop (cdr receipts) (if n (remove (lambda (x) (eq? x n)) rows) rows) (cons (cons r n) told))))))
+;; Whether the history does not show the message of TOLD itself; one settled an hour ago is history.
+(define (agent-tree--unseen? told)
+  (let ((r (car told)))
+    (and (not (cdr told)) (or (agent-receipt-waiting? r) (> (vector-ref r 2) (* 1000 (- (current-time) 3600)))))))
 (define (agent-tree--mail-take! t answer)
   (agent-tree--mail! t (if (string? answer) answer
                            (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
