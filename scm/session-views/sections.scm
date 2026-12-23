@@ -45,8 +45,8 @@
     (append (count (length (sections--things (sections--calls 'changed calls))) "file changed" "files changed" 'dired-dim)
             (count (+ (length (sections--calls 'ran calls)) (length (sections--calls 'committed calls))) "command" "commands" 'dired-dim)
             (count (length (sn-helpers n)) "helper" "helpers" 'dired-dim)
-            (count (+ (length errors) (length (sections--ended 'failed things))) "failed" "failed" 'session-bad)
-            (count (length (sections--ended 'at-first things)) "failed at first" "failed at first" 'dired-dim)
+            (let ((failed (+ (length errors) (length (filter sn-failed? calls)))) (fixed (apply + (map (lambda (t) (length (filter sn-failed? t))) (sections--ended 'at-first things)))))
+              (if (= failed 0) '() (list (cons (string-append (format #f "~a failed" failed) (cond ((= fixed 0) "") ((= fixed failed) ", fixed later") (else (format #f ", ~a fixed later" fixed)))) (if (= fixed failed) 'dired-dim 'session-bad)))))
             (if (string=? took "") '() (list (dim took))))))
 
 ;;;; Lines
@@ -146,7 +146,7 @@
   (let* ((n (car calls)) (text (sn-text n)) (mark (sections--mark calls)) (lead (append (list (pad depth) (sections--sign open?)) mark))
          (face (and (member (sn-tool n) '("Read" "Edit" "Write" "MultiEdit" "NotebookEdit")) 'session-path)) (under (list (make-string (pieces-width lead) #\space)))
          (tail (append (cond ((eq? (sections--kind n) 'changed) (sections--change calls)) ((pair? (cdr calls)) (list (dim (format #f "~a times" (length calls))))) (else '()))
-                       (case (sections--end calls) ((at-first) (list (dim "failed at first"))) ((running) (list (dim "still running"))) (else '()))))
+                       (case (sections--end calls) ((at-first) (list (dim "failed, fixed later"))) ((running) (list (dim "still running"))) (else '()))))
          (why (let ((why (sections--field n "description"))) (if why (list (dim why)) '())))
          (room (- width (pieces-width lead) (max (string-length text) (- column (pieces-width mark))))))
     (define (spread pieces) (append-map (lambda (p) (list "  " p)) pieces))
@@ -209,7 +209,7 @@
   (if (null? steps) '()
       ;; A call that is searched for has its step open too, but it is not seen here: only a step that is gone to counts.
       (let ((open? (ss-open? s key (sections--default s #f) (filter (lambda (n) (eq? n (ss-local s 'target))) steps))))
-        (cons (sections--heading width key depth open? (string-append "Said on the way, " (if (null? (cdr steps)) "once" (format #f "~a times" (length steps)))))
+        (cons (sections--heading width key depth open? (string-append "Other messages (" (number->string (length steps)) ")"))
               (if open? (map (lambda (n) (sections--said s width (+ depth 1) n (list (dim (string-append (clock (sn-start n)) "  "))) #t)) steps) '())))))
 (define (sections--helpers s width depth key calls)
   (if (null? calls) '()
@@ -218,7 +218,7 @@
               (if open? (append-map (lambda (n) (sections--helper s width (+ depth 1) n)) helpers) '())))))
 ;; What CHILDREN, the parts of the node OWNER, hold, by kind.
 (define (sections--body s width depth owner children)
-  (let* ((answer (sections--answer owner)) (steps (sections--of 'step children)) (calls (sections--of 'call (append-map sn-children steps))) (commits? (pair? (sections--calls 'committed calls))))
+  (let* ((answer (sections--answer owner)) (steps (sections--of 'step children)) (calls (sections--of 'call (append-map sn-children steps))))
     (define (key what) (string-append (sn-key owner) "/" what))
     (define (group kind text default) (list (sections--group s width depth (key (symbol->string kind)) text (sections--calls kind calls) default)))
     (define (each fn nodes) (map (lambda (n) (list (fn n))) nodes))
@@ -227,7 +227,7 @@
              (each (lambda (n) (sections--said s width depth n '(("✗ " . session-bad)) #t)) (sections--errors steps))
              (each (lambda (n) (sections--commit-item s width depth n)) (sections--calls 'committed calls))
              (group 'changed (lambda (cs) (string-append "Changed " (count-of (length (sections--things cs)) "file" "files"))) #t)
-             (group 'ran (lambda (cs) (string-append "Ran " (count-of (length cs) (if commits? "more command" "command") (if commits? "more commands" "commands")))) #f)
+             (group 'ran (lambda (cs) (string-append "Ran " (count-of (length cs) "command" "commands"))) #f)
              (group 'read sections--reading #f)
              (list (sections--helpers s width depth (key "helped") (sections--calls 'helped calls)))
              (group 'other (lambda (cs) (count-of (length cs) "other call" "other calls")) #f)
@@ -242,9 +242,9 @@
                     (lambda () (cons '() (if open? (flow (sections--wide width) lead (sn-text n) 'session-you #f) (sections--summary width lead (sn-text n) 'session-you n))))))
             (if open? (sections--body s width (+ depth 1) n (sn-children n)) '())
             (append-map (lambda (b) (sections--left s width depth b)) branches))))
-;; What was left at a fork, a section beside the prompt it follows.
+;; An abandoned branch, a section beside the prompt it follows.
 (define (sections--left s width depth n)
-  (let* ((open? (ss-open? s n #f)) (turns (sn-children n)) (lead (list (pad depth) (sections--sign open?) '("Left here  " . session-fork))))
+  (let* ((open? (ss-open? s n #f)) (turns (sn-children n)) (lead (list (pad depth) (sections--sign open?) '("Abandoned branch  " . session-fork))))
     (cons (sections--item width depth n open? #f
             (lambda () (cons '() (if open? (flow width lead (string-append (count-of (length turns) "prompt" "prompts") ", not part of what follows") 'dired-dim #t)
                                      (sections--summary width lead (sn-text n) 'dired-dim n)))))
@@ -262,30 +262,22 @@
     (cons (sections--item width depth n open? #f
             (lambda () (if open? (flow width lead (sn-text n) 'session-helper #t) (sections--summary width lead (sn-text n) 'session-helper n))))
           (if open? (append-map part (sections--of 'turn (sn-children n))) '()))))
-;; Sorted by kind, what stands above the mark of a fork is not all that comes before it: what the new session would not
-;; have is dimmed.
-(define (sections--kept? n fork)
-  (let ((left (sn-up n 'branch)))
-    (and (or (not left) (sn-within? fork left))
-         (if (sn-is? fork 'turn) (< (sn-index n) (sn-index fork)) (or (<= (sn-index n) (sn-index fork)) (sn-within? n fork))))))
-(define (sections--layout s width)
-  (let ((items (sections--parts s width 0 session--main)) (fork (ss-fork s)))
-    (define (dimmed line) (map (lambda (p) (dim (if (pair? p) (car p) p))) line))
-    (define (as-kept i)
-      (if (or (not (si-node i)) (sections--kept? (si-node i) fork)) i
-          (session-item (si-key i) (si-depth i) (si-node i) (si-fold i) (map dimmed (si-lines i)))))
-    (if fork (map as-kept items) items)))
+(define (sections--layout s width) (sections--parts s width 0 session--main))
 
 ;;;; Why
 (define-command (sections-why)
-  "From something done to what the agent said before it, and from something said to what it did next (o)."
+  "From something done to what the agent said before it, and from something said to what it did next; pressed again there, back (o)."
   (interactive)
+  (let* ((from sections--why-from) (back (and from (eq? (ss-node-at (session-here)) (cdr from)) (car from)))) (set! sections--why-from #f)
+    (if back (ss-reveal! (session-here) back #t) (sections--why)))
+  #f)
+(define sections--why-from #f)              ; (FROM . TO) of the last o
+(define (sections--why)
   (let* ((s (session-here)) (n (ss-node-at s)) (turn (sn-up n 'turn)) (all (filter (lambda (x) (eq? (sn-up x 'turn) turn)) (vector->list session--order))))
-    (define (go ok? nodes none) (let ((x (find ok? nodes))) (if x (ss-reveal! s x #t) (user-error none))))
+    (define (go ok? nodes none) (let ((x (find ok? nodes))) (if x (begin (session--left! n) (set! sections--why-from (cons n x)) (ss-reveal! s x #t)) (user-error none))))
     (cond ((sn-is? n 'call) (go (lambda (x) (and (sn-is? x 'step) (< (sn-index x) (sn-index n)) (not (sections--silent? x)))) (reverse all) "It said nothing before this"))
           ((sn-is? n 'step) (go (lambda (x) (and (sn-is? x 'call) (> (sn-index x) (sn-index n)))) all "It did nothing after this"))
-          (else (user-error "Only for what the agent did or said"))))
-  #f)
+          (else (user-error "Only for what the agent did or said")))))
 
 (define-session-view! 2 'sections "Sections" "What came of each prompt, sorted by kind and not by time: the answer first, then changes, commands, reading and helpers."
   "o why it did this, and back" sections--layout

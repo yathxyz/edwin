@@ -1,5 +1,5 @@
 ;;; Candidate 6, Context: the session as what it is for the model, one long text that is sent again with the next prompt.
-;;; Every row has its size and a bar; what is not sent (compacted away, left at a fork, after the chosen end, taken out by
+;;; Every row has its size and a bar; what is not sent (compacted away, an abandoned branch, after the chosen end, taken out by
 ;;; the reader) is dimmed. Nothing here changes a session: it is a plan for the next one.
 
 ;;;; What is in it
@@ -14,7 +14,7 @@
     (else 3)))
 (define context--entries-of (make-string-hash-table))
 (define (context--own n) (if (or (null? (sn-rows n)) (sn-is? n 'helper)) '() (list n)))
-;; The entries in N, without those that have a context of their own: helpers' and what was left at a fork.
+;; The entries in N, without those that have a context of their own: helpers' and abandoned branches.
 (define (context--entries n)
   (or (hash-table-ref/default context--entries-of (sn-key n) #f)
       (let ((found (append (context--own n) (append-map context--entries (remove (lambda (c) (sn-is? c 'helper 'branch)) (sn-children n))))))
@@ -129,10 +129,11 @@
 ;; What takes much room in ENTRIES, seen though they are folded away.
 (define (context--big c entries depth)
   (if (ss-level (cx-s c)) '()
-      (append-map (lambda (n) (context--call c n depth '())) (filter (lambda (n) (and (sn-is? n 'call) (>= (sn-tokens n) context--small) (or (context--in? (cx-held c) n) (context--in? (cx-also c) n)))) entries))))
-(define (context--call c n depth #!optional shown)
-  (let* ((open? (ss-open? (cx-s c) n #f)) (all (list n)) (own (if (default-object? shown) all shown)) (width (- (cx-width c) 1)) (under (quotient (+ (if (context--narrow? c) 4 (context--lead-width c)) (* 2 depth) 3) 2))
-         (row (context--row c (sn-key n) depth n (context--sign open?) all own (context--call-text n) #f (and (sn-failed? n) 'session-bad) '())))
+      (append-map (lambda (n) (context--call c n depth "big: ")) (filter (lambda (n) (and (sn-is? n 'call) (>= (sn-tokens n) context--small) (or (context--in? (cx-held c) n) (context--in? (cx-also c) n)))) entries))))
+;; With LABEL it is shown for its size only, though what it is in is closed.
+(define (context--call c n depth #!optional label)
+  (let* ((big? (not (default-object? label))) (open? (ss-open? (cx-s c) n #f)) (all (list n)) (own (if big? '() all)) (width (- (cx-width c) 1)) (under (quotient (+ (if (context--narrow? c) 4 (context--lead-width c)) (* 2 depth) 3) 2))
+         (row (context--row c (sn-key n) depth n (context--sign open?) all own (string-append (if big? label "") (context--call-text n)) #f (cond ((sn-failed? n) 'session-bad) (big? 'dired-dim) (else #f)) '())))
     (if (not open?) (list row)
         (cons (session-item (sn-key n) depth n 'open (append (si-lines row) (call-input-lines n width under 12) (if (pair? (sn-children n)) (cons '() (flow width (list (pad under)) (sn-output n) #f #f)) (excerpt width under (sn-output n) 'session-out 12))))
               (context--each c (sn-children n) (+ depth 1))))))
@@ -167,7 +168,7 @@
 (define (context--node c n depth)
   (case (sn-kind n)
     ((turn) (context--turn c n depth (sn-children n))) ((step) (context--step c n depth)) ((call) (context--call c n depth))
-    ((helper) (context--apart c n depth "a helper’s own history: ")) ((branch) (context--apart c n depth "left at a fork: "))
+    ((helper) (context--apart c n depth "a helper’s own history: ")) ((branch) (context--apart c n depth "abandoned branch: "))
     ((note) (context--said c n depth (string-append (if (context--compaction? n) "Summary" (sn-tool n)) ": ") 'session-kind))
     (else (context--said c n depth "✗ " 'session-bad))))
 ;; A row that is no node, for the entries in NODES; ROWS gives what is under it, FOLDED is what is seen of that when it is closed.
@@ -182,7 +183,7 @@
     (cond ((null? nodes) '())
           ((< k 2) (append (context--node c (car nodes) depth) (context--parts c (cdr nodes) depth)))
           (else (append (context--group c (string-append "few " (sn-key (car few))) depth few (append-map context--entries few)
-                                        (format #f "~a small steps: ~a" k (calls-did (append-map sn-calls few))) 'dired-dim (context--failed few)
+                                        (format #f "~a steps: ~a" k (calls-did (append-map sn-calls few))) 'dired-dim (context--failed few)
                                         (lambda () (context--each c few (+ depth 1))))
                         (context--parts c (list-tail nodes k) depth))))))
 
@@ -194,7 +195,7 @@
         (let* ((parts (sn-children turn)) (goes-on (cdr (or (memq summary parts) (list summary)))) (before (remove (lambda (n) (or (eq? n summary) (memq n goes-on))) parts))
                (whole (take top (list-index (lambda (n) (eq? n turn)) top))) (split (if (eq? turn summary) '() (list turn))) (prompts (length (filter session--prompt? (append whole split)))))
           (append (context--group c "gone" 0 (append whole before (if (eq? turn (ss-local s 'target)) split '())) (append-map context--entries (append whole before))
-                                  (format #f "Not sent any more: ~a up to ~a" (count-of prompts "prompt" "prompts") (clock (sn-start summary))) 'dired-dim '()
+                                  (format #f "Compacted, not sent any more: ~a up to ~a" (count-of prompts "prompt" "prompts") (clock (sn-start summary))) 'dired-dim '()
                                   (lambda () (append (context--each c whole 1) (append-map (lambda (t) (context--turn c t 1 before)) split))))
                   (context--node c summary 0)
                   (if (null? goes-on) '()
@@ -227,11 +228,12 @@
 (define (context--head c)
   (let* ((s (cx-s c)) (held (context--held s)) (kept (filter (lambda (n) (context--in? (cx-kept c) n)) held)) (taken (- (context--sum held) (context--sum kept))) (total (+ context--base (context--sum kept))) (end (context--end s)) (by-size? (ss-local s 'by-size)))
     (list (session-item "head" 0 #f #f
-                        (append (flow (cx-width c) '() (string-append "About " (tokens total) " of " (tokens context--window) (if end " tokens are sent if you go back to the line below" " tokens are sent with your next prompt")
-                                                                      (if (> taken 0) (string-append ", " (context--size taken) " taken out") "")) 'dired-header #t)
+                        (append (flow (cx-width c) '() (let ((about (string-append "about " (tokens total) " of " (tokens context--window) " tokens")))
+                                                          (cond ((> taken 0) (string-append "A new session without what is struck out would have " about ", " (context--size taken) " less"))
+                                                                (end (string-append "A new session from the line below would have " about)) (else (string-append (agent-tree--capital about) " are sent with your next prompt")))) 'dired-header #t)
                                 (list (context--window-bar c kept taken))
                                 (context--legend c kept)
-                                (list '() (list (dim (string-append (if (context--narrow? c) "" (if by-size? "   at  " "to here")) (string-pad-right " size" (- (context--lead-width c) (if (context--narrow? c) 0 7)))
+                                (list '() (list (dim (string-append (if (context--narrow? c) "" (if by-size? "   at  " "  total")) (string-pad-right " size" (- (context--lead-width c) (if (context--narrow? c) 0 7)))
                                                                     (if by-size? "  The biggest first (S: by time)" "  By time (S: the biggest first)"))))))))))
 ;; Its fold is only for the keys that move, which stop at what folds.
 (define (context--next c)
@@ -265,8 +267,18 @@
   (let ((entries (context--held-in s (car (context--cover s (session--item))))))
     (if (null? entries) (user-error "This is not in the context") entries)))
 (define (context--toggle! s entries) (let ((out? (not (context--all-out? s entries)))) (context--change! s (lambda () (context--put! s entries out?)))))
-(define-command (context-take-out) "Take what is at point out of the context, or put it back (x)." (interactive)
-  (let ((s (session-here))) (context--toggle! s (context--here s))))
+(define-command (context-take-out) "Take what is at point out of the context, or put it back, and go on to the next line (x)." (interactive)
+  (let* ((s (session-here)) (next (find si-stop? (session--items-after s (session--item)))))
+    (context--toggle! s (context--here s))
+    (when next (goto-char (session--start (si-key next)))))
+  #f)
+(define-command (context-take-out-selection) "Take the selected rows out of the context, or put them back (x)." (interactive)
+  (let* ((s (session-here)) (from (region-beginning)) (to (region-end)) (span (lambda (i) (agent-tree-span (si-key i))))
+         (rows (filter (lambda (i) (let ((at (span i))) (and at (< (car at) to) (> (cdr at) from)))) (ss-items s)))
+         (entries (append-map (lambda (i) (context--held-in s ((if (eq? (si-fold i) 'open) cdr car) (context--cover s i)))) rows)))
+    (evil-exit-visual-state)
+    (when (null? entries) (user-error "Nothing of this is in the context"))
+    (context--toggle! s (delete-duplicates entries))))
 (define-command (context-take-out-like)
   "Take out every entry of the kind at point that is as big or bigger, or put them back (X)."
   (interactive)
@@ -289,30 +301,11 @@
   (let ((all (car (context--cover s i)))) (cond ((null? all) #f) ((si-node i) => (lambda (n) (if (sn-is? n 'call) (or (sn-up n 'step) n) n))) (else (let ((n (last all))) (or (sn-up n 'step) n))))))
 (define (context--end-at! s n) (context--change! s (lambda () (ss-fork! s n))))
 (define-command (context-end)
-  "End the context at point: before a prompt, after anything else. Again, or on the last line, it ends now (.)."
+  "End the context at point: before a prompt, after anything else. Again, or on the last line, it ends now (E)."
   (interactive)
   (let* ((s (session-here)) (n (context--end-of (session--item) s)))
     (when (and n (sn-up n 'helper)) (user-error "A helper has a context of its own; C shows it"))
     (context--end-at! s (and n (not (eq? n (ss-fork s))) n))))
-;; The places where the context can end, by how many entries come before each, from the rows that are shown.
-(define (context--move-end by)
-  (let* ((s (session-here)) (way (context--way #f)))
-    (define (reach end) (let ((limit (context--limit end))) (length (filter (lambda (n) (<= (sn-index n) limit)) way))))
-    (let* ((now (reach (context--end s))) (ends (filter (lambda (n) (and n (not (sn-up n 'helper 'branch)))) (map (lambda (i) (context--end-of i s)) (ss-items s))))
-           (next (if (> by 0) (find (lambda (n) (> (reach n) now)) ends) (find (lambda (n) (< 0 (reach n) now)) (reverse ends)))))
-      (when (and (not next) (or (< by 0) (not (ss-fork s)))) (user-error (if (< by 0) "Nothing before this" "This is all there is")))
-      (context--end-at! s (and next (< (reach next) (length way)) next)))))
-(define-command (context-end-later) "Take one more row in at the end (\")\")." (interactive) (context--move-end 1))
-(define-command (context-end-earlier) "Let the last row go (\"}\")." (interactive) (context--move-end -1))
-;; The start moves over the rows as they are shown, each with the entries that only it stands for.
-(define (context--rows-held s) (remove null? (map (lambda (i) (context--held-in s (cdr (context--cover s i)))) (ss-items s))))
-(define-command (context-start-later) "Let the first row that is kept go (\"{\")." (interactive)
-  (let* ((s (session-here)) (row (find (lambda (r) (not (context--all-out? s r))) (context--rows-held s))))
-    (context--change! s (lambda () (context--put! s (or row (user-error "Nothing is left")) #t)))))
-(define-command (context-start-earlier) "Take the row before the first that is kept back in (\"(\")." (interactive)
-  (let* ((s (session-here)) (rows (context--rows-held s)) (k (or (list-index (lambda (r) (not (context--all-out? s r))) rows) (length rows))))
-    (when (= k 0) (user-error "Nothing is left out before this"))
-    (context--change! s (lambda () (context--put! s (list-ref rows (- k 1)) #f)))))
 (define-command (context-by-size) "The biggest first, and back to the order of time (S)." (interactive)
   (let* ((s (session-here)) (n (ss-node-at s)))
     (ss-local! s 'target #f) (ss-local! s 'by-size (not (ss-local s 'by-size)))
@@ -330,9 +323,13 @@
           (else (when (and end (context--at-end? s)) (session--go (ss-shown s end)))
                 (session-fork))))
   #f)
-(define (context--send otherwise) (let ((s (session-here))) (cond ((not (context--at-end? s)) (otherwise)) ((or (ss-fork s) (pair? (context--taken s))) (context-fork)) (else (session-message)))))
-(define-command (context-visit) "Open what is at point; on the last line, write the next prompt (RET)." (interactive) (context--send session-visit))
-(define-command (context-message) "Write the next prompt, or to the helper at point (P)." (interactive) (context--send session-message))
+(define-command (context-visit) "Open what is at point; on the last line, write the next prompt (RET)." (interactive)
+  (let ((s (session-here))) (cond ((not (context--at-end? s)) (session-visit)) ((or (ss-fork s) (pair? (context--taken s))) (context-fork)) (else (session-message)))))
+(define-command (context-message) "Write the next prompt, or to the helper at point (P)." (interactive)
+  (let ((all (context--sum context--now)) (plan? (let ((s (session-here))) (or (ss-fork s) (pair? (context--taken s))))))
+    (session-message)
+    (when plan? (message "This prompt still goes with all ~a; what you take out here is only for a new session" (tokens (+ context--base all)))))
+  #f)
 
 ;; C in the other views comes here, with the end at the entry point was on; q goes back.
 (define context--from #f)
@@ -347,18 +344,20 @@
             (unless (= from 6) (message "What was sent ~a this. q goes back" (if (sn-is? n 'turn) "with" "after")))))))
   #f)
 (define-command (context-back) "Back to where C was pressed (q)." (interactive)
-  (let ((from (or context--from (user-error "1 to 6 show another view"))))
+  (let ((from context--from))
     (set! context--from #f)
-    (session-show (car from))
-    (when (> (car from) 1) (ss-reveal! (session-here) (cdr from) #t)))
+    (cond ((not from) (session-quit))
+          (else (session-show (car from)) (when (> (car from) 1) (ss-reveal! (session-here) (cdr from) #t)))))
   #f)
 
 (define-session-view! 6 'context "Context" "What your next prompt is sent together with: how big it is, what takes the room, and what you would rather not send again."
-  "x take out · X all like it · . end here · (){} start, end · u undo · S by size" context--layout
+  "x take out, V x several · X all like it · E end here · u undo · S by size" context--layout
   `((levels . ("Your prompts, with all that followed" "Every step" "Every call"))
     (status . ,(lambda (s) (string-append "about " (tokens (context--total s)) " of " (tokens context--window) " tokens")))))
 (for-each (lambda (k) (evil-define-key 'normal 'session-context-mode (car k) (cadr k)) (set-command-cooperative! (cadr k)) (put (cadr k) 'evil-repeat 'abort))
-          '(("x" context-take-out) ("X" context-take-out-like) ("." context-end) (")" context-end-later) ("}" context-end-earlier) ("(" context-start-earlier) ("{" context-start-later)
+          '(("x" context-take-out) ("X" context-take-out-like) ("E" context-end)
             ("u" context-undo) ("S" context-by-size) ("F" context-fork) ("P" context-message) ("RET" context-visit) ("q" context-back)))
+(evil-define-key 'visual 'session-context-mode "x" 'context-take-out-selection)
+(set-command-cooperative! 'context-take-out-selection) (put 'context-take-out-selection 'evil-repeat 'abort)
 (for-each (lambda (mode) (evil-define-key 'normal mode "C" 'context-here)) '(session-view-mode session-panes-reader-mode))
 (set-command-cooperative! 'context-here) (put 'context-here 'evil-repeat 'abort)

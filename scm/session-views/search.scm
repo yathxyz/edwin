@@ -77,23 +77,29 @@
           ((equal? name "file") (term 'file value))
           ((equal? name "in") (term 'in value))
           (else (term 'word word)))))
+(define (search-first--filter? token) (let ((t (search-first--term token))) (and t (or (cadr t) (not (eq? (car t) 'word))))))
 (define (search-first--tokens query) (filter (lambda (w) (not (string=? w ""))) (string-split query #\space)))
 (define (search-first--terms query) (filter-map search-first--term (search-first--tokens query)))
 (define (search-first--values terms . whats) (filter-map (lambda (t) (and (memq (car t) whats) (not (cadr t)) (cddr t))) terms))
+;; Whether a node is what TERMS ask for, as a procedure, or #f when they ask for nothing. SAYS gives the words of a node.
 ;; Every term must hold, but of several kinds one is enough.
-(define (search-first--match s query)
-  (let* ((terms (search-first--terms query)) (kinds (search-first--values terms 'kind)))
+(define (search-first--asked terms says)
+  (let ((kinds (search-first--values terms 'kind)))
     (define (holds? t n)
       (let ((yes? (case (car t)
-                    ((word) (string-search-forward (cddr t) (search-first--says s n) 0))
+                    ((word) (string-search-forward (cddr t) (says n) 0))
                     ((file) (and (sn-is? n 'call) (string-search-forward (cddr t) (string-downcase (sn-text n)) 0)))
                     ((in) ((search-first--in (cddr t)) n))
                     (else ((cddr t) n)))))
         (if (cadr t) (not yes?) yes?)))
-    (let ((terms (filter (lambda (t) (or (cadr t) (not (eq? (car t) 'kind)))) terms)))
-      (filter (lambda (n) (and (not (sn-is? n 'branch)) (or (null? kinds) (any (lambda (k) (k n)) kinds)) (every (lambda (t) (holds? t n)) terms)
-                               (or (search-first--counts? n) (search-first--prompt? n))))
-              (search-first--entries s)))))
+    (let ((all (filter (lambda (t) (or (cadr t) (not (eq? (car t) 'kind)))) terms)))
+      (and (pair? terms) (lambda (n) (and (or (null? kinds) (any (lambda (k) (k n)) kinds)) (every (lambda (t) (holds? t n)) all)))))))
+(define (search-first--countable s)
+  (or (ss-local s 'countable)
+      (let ((all (filter (lambda (n) (or (search-first--counts? n) (search-first--prompt? n))) (search-first--entries s)))) (ss-local! s 'countable all) all)))
+(define (search-first--match s query)
+  (let ((asked? (search-first--asked (search-first--terms query) (lambda (n) (search-first--says s n)))))
+    (if asked? (filter asked? (search-first--countable s)) (search-first--countable s))))
 (define (search-first--asks? s) (pair? (search-first--terms (ss-query s))))
 (define (search-first--words s) (search-first--values (search-first--terms (ss-query s)) 'word))
 ;; The engine may have changed the query too (ESC, going back).
@@ -191,7 +197,7 @@
     ((helper) (list (cons "Helper " 'session-helper)))
     ((note) (list (cons (string-append (sn-tool n) " ") 'session-kind)))
     ((error) (list (cons "Error " 'session-bad)))
-    ((branch) (list (cons "Left at a fork " 'session-fork)))
+    ((branch) (list (cons "Abandoned branch " 'session-fork)))
     (else '())))
 ;; TEXT wrapped after LEAD, and TAIL behind it or, where it does not fit, under it.
 (define (search-first--flow width lead text face plain? tail)
@@ -282,7 +288,7 @@
           (cons (session-item key depth #f (if open? 'open 'closed)
                               (append (if (= depth 0) '(()) '())
                                       (let ((bad (search-first--gap-failed (filter search-first--failed? gap))) (sum (if (pair? calls) (string-append " · " (calls-did calls)) "")))
-                                        (list (cons* (pad depth) (dim (if open? "▾ " "… ")) (dim (cut (string-append says sum) (- width (* 2 depth) 2 (pieces-width bad)))) bad)))))
+                                        (list (cons* (pad depth) (dim (if open? "▾ " "▸ ")) (dim (cut (string-append says sum) (- width (* 2 depth) 2 (pieces-width bad)))) bad)))))
                 (if open? (search-first--rows s width gap (+ depth 1)) '()))))))
 
 ;;;; The view
@@ -294,7 +300,7 @@
           ((and (pair? line) (> (+ (pieces-width line) (pieces-width (car cs))) width)) (loop cs '() (cons line out)))
           (else (loop (cdr cs) (append line (car cs)) out)))))
 (define (search-first--count s)
-  (let ((hits (ss-hits s)) (entries (length (filter search-first--counts? (search-first--entries s)))) (all (length (filter (lambda (n) (or (search-first--prompt? n) (search-first--counts? n))) (search-first--entries s)))))
+  (let* ((hits (ss-hits s)) (all (length (search-first--countable s))) (entries (- all (length (filter search-first--prompt? (vector->list session--order))))))
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
           ((null? hits) "nothing matches")
           (else (format #f "~a of ~a entries~a, under ~a" (length hits) all (if (search-first--many? s) ", a line each" "")
@@ -305,12 +311,11 @@
          (among (ss-local s 'among)) (ok? (if (string=? (caddr f) "in:helper") (search-first--in "helper") (cdr (assoc (substring (caddr f) 3 (string-length (caddr f))) search-first--kinds)))))
     (list (dim (car f)) " " (cons (cadr f) (if on? 'session-tag 'dired-dim)) (dim (format #f " ~a  " (length (filter ok? among)))))))
 (define (search-first--head s width)
-  (define (filter? token) (let ((t (search-first--term token))) (and t (or (cadr t) (not (eq? (car t) 'word))))))
-  (let* ((tokens (search-first--tokens (ss-query s))) (plain (string-join (remove filter? tokens) " ")))
+  (let* ((tokens (search-first--tokens (ss-query s))) (plain (string-join (remove search-first--filter? tokens) " ")))
     (unless (equal? plain (ss-local s 'plain))
-      (ss-local! s 'plain plain) (ss-local! s 'among (search-first--match s plain)))
+      (ss-local! s 'plain plain) (ss-local! s 'among (if (any search-first--filter? tokens) (search-first--match s plain) (if (null? tokens) (search-first--countable s) (ss-local s 'found)))))
     (list (session-item "query" 0 #f #f
-                        (append (search-first--wrap width (append (list (list (cons "/ " 'session-kind))) (map (lambda (t) (list (cons t (if (filter? t) 'session-tag 'session-you)) " ")) tokens)
+                        (append (search-first--wrap width (append (list (list (cons "/ " 'session-kind))) (map (lambda (t) (list (cons t (if (search-first--filter? t) 'session-tag 'session-you)) " ")) tokens)
                                                                   (map (lambda (w) (list (dim (string-append w " ")))) (string-split (string-append (if (null? tokens) "" "· ") (search-first--count s)) #\space))))
                                 (search-first--wrap width (map (lambda (f) (search-first--facet s f)) search-first--facets)))))))
 ;; What stands there: the hits and what they are in; without a query the prompts, the last answers and the forks.
@@ -344,7 +349,8 @@
             (else (loop (cdr ns) '() (cons (search-first--hit s width (car ns) (search-first--depth (car ns))) (append (reverse (gap-items gap)) out))))))))
 (define-session-view! 4 'search "Search first" "The query is the view: only what matches stands there, under your prompts, and the rest is one quiet line."
   "/ query · fe fd fr fa fu fh filters · ff this file · fw word · + - lines around · ESC all" search-first--layout
-  `((words . ,(lambda (query) (search-first--values (search-first--terms query) 'word 'file)))
+  `((ask . ,(lambda (s query) (search-first--ask! s query (search-first--from s))))
+    (status . ,(lambda (s) "everything is shown; / narrows it"))
     (levels . ("Prompts only, with how much matches" "Hits, and the steps between them" "Hits, and every call between them"))))
 
 ;;;; Commands
@@ -362,13 +368,15 @@
 ;; Where to look from; the last place while nothing matches.
 (define (search-first--from s) (let ((n (ss-node-at s))) (if n (sn-index n) (ss-local s 'from 0))))
 (define-command (search-first-query)
-  "Change the query (/): the view narrows with each letter, C-g goes back to the query before. Words in any order; -word for
+  "Search (/): the view narrows with each letter, C-g goes back to the query before, whose filters stay. Words in any order; -word for
 not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper."
   (interactive)
   (let* ((s (session-here)) (saved (session--saved s)) (from (search-first--from s)) (done? #f))
     (set! session--searching (lambda (by) (session--step s by)))
     (unwind-protect
-     (begin (read-minibuffer-string "Show: " (if (string=? (ss-query s) "") "" (string-append (string-trim (ss-query s)) " ")) (lambda (text) (search-first--ask! s text from)) "session-search") (set! done? #t))
+     (let ((text (read-minibuffer-string "Search: " (apply string-append (map (lambda (t) (string-append t " ")) (filter search-first--filter? (search-first--tokens (ss-query s))))) (lambda (text) (search-first--ask! s text from)) "session-search")))
+       (unless (string=? text (ss-query s)) (search-first--ask! s text from))
+       (session--left! (vector-ref saved 1)) (set! done? #t))
      (begin (set! session--searching #f) (unless done? (session--back! s saved)))))
   #f)
 ;; Put TOKEN in the query or take it out; a token that begins with INSTEAD gives way to it.
