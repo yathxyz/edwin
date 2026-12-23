@@ -626,11 +626,12 @@
                       old)
           new))
 (define (agent-tree--receipts t) (let ((m (agent-tree--mail t))) (if (vector? m) (vector-ref m 2) '())))
-;; Whether the row N is the message of receipt R in the agent's own record.
+;; Whether the row N is the message of receipt R in the agent's own record: it has all its words, or was cut within them.
 (define (agent-receipt--said? r n)
-  (let ((said (agent-tree--one-line (vector-ref r 1))))
+  (let ((sent (agent-tree--one-line (vector-ref r 1))) (said (agent-tree--one-line (agent-tree--says n))))
     (and (agent-entry-at n) (>= (agent-entry-at n) (- (vector-ref r 2) 5000))
-         (string-prefix? (substring said 0 (min 60 (string-length said))) (agent-tree--one-line (agent-tree--says n))))))
+         (or (string=? said sent)
+             (and (agent-entry-more? n) (string-suffix? "…" said) (string-prefix? (substring said 0 (- (string-length said) 1)) sent))))))
 ;; Each receipt, oldest first, as (RECEIPT . ROW), ROW the one held that shows its message, or #f. A row carries no id of
 ;; its receipt, only the words, so it stands for the oldest message it can be and for no other.
 (define (agent-tree--told t)

@@ -363,13 +363,16 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual(await shown(), ['You, directly: yes', 'You: yes'], 'the second is not in the record yet');
     row('yes', 11); assert.deepEqual(await shown(), ['You, directly: yes', 'You, directly: yes']);
     // The note is cut and on one line, so the words come from the receipt: each row's own.
-    const same = 'Look at the header of the page once more, please, and after that at';
+    const same = 'Look at the header of the page once more, please, and after that at the footer of the same page, then at the margins and the fonts, and at last at';
     given(`${same}\nthe left side`, 20); given(`${same}\nthe right side`, 21);
-    row(same, 20); row(same, 21); await shown();
-    assert.deepEqual(s.lines().filter(l => /^ +the (?:left|right) side$/.test(l)).map(l => l.trim()), ['the left side', 'the right side']);
+    row(`${same}\nthe left side`, 20); row(`${same}\nthe right side`, 21); await shown();
+    assert.deepEqual(s.lines().map(l => /^ +(the (?:left|right) side)/.exec(l)?.[1]).filter(l => l), ['the left side', 'the right side']);
     // One that never arrived has no row, whoever sends the same words later.
     given('stop', 30, 'missed'); given('stop', 40); row('stop', 41);
     assert.deepEqual((await shown()).filter(l => /stop/.test(l)), ['You, directly: stop', 'You: stop']); assert.match(s.text(), /You: stop\n +missed: the agent ended first/);
+    // Nor is a longer one the message that it begins with.
+    given('wait', 50, 'queued'); given('wait for the tests', 51); row('wait for the tests', 52);
+    assert.deepEqual((await shown()).filter(l => /wait/.test(l)), ['You, directly: wait for the tests', 'You: wait']);
   });
 
   test(`${mode}: rows of a replaced history are never mixed with the new ones`, async t => {
