@@ -88,7 +88,7 @@
                   (if (eq? n prompt) '() (list (combined--here t n (tr-start r) width strip))))))))
 ;; Where the entry at point stands on that scale, which began at FROM.
 (define (combined--here t n from width strip)
-  (let* ((left (if (> (- width strip) 40) (- width strip) 0)) (at (+ left (max 0 (min (- strip 1) (inexact->exact (floor (/ (- (sn-start n) from) (timeline--scale t strip))))))))
+  (let* ((at (+ (- width strip) (max 0 (min (- strip 1) (inexact->exact (floor (/ (- (sn-start n) from) (timeline--scale t strip))))))))
          (says (string-append (clock (sn-start n)) " " (cut (panes--title n) 40))) (room (- width at 2)))
     (if (<= (string-length says) room) (list (make-string at #\space) '("▲ " . session-you) says)
         (let ((says (cut says (max 1 (- at 1))))) (list (make-string (- at 1 (string-length says)) #\space) says '(" ▲" . session-you))))))
