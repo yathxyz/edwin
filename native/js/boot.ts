@@ -24,7 +24,7 @@ globalThis.SCHEME_MODE = 'gen';
 const AFTER_SNAPSHOT = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
   'file-tree', 'language-documents', 'scheme-dev', 'scheme-repl', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
   'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply', 'vc-write',
-  'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+  'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'agent-tree'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }

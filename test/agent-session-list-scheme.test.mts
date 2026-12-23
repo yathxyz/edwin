@@ -207,6 +207,6 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.ok(!s.E.buffers.includes(data), 'the host retires what it subscribed to');
     assert.equal(s.owner.listOpened, false);
     await s.open();
-    assert.ok(s.list().text.includes('one')); assert.equal(s.owner.listOpened, true);
+    assert.ok(s.list().text.includes('Work')); assert.equal(s.owner.listOpened, true);
   });
 }
