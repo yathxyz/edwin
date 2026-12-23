@@ -350,13 +350,17 @@
 ;;;; Commands
 ;; Ask QUERY, and go to the hit at entry FROM or the next one after it.
 (define (search-first--ask! s query from)
+  (unless (search-first--asks? s) (ss-local! s 'before (hash-table->alist (ss-folds s))))   ; the folds of the whole list, for when all is shown again
+  (ss-local! s 'from from)
   (ss-query! s query)
   (hash-table-clear! (ss-folds s))
   (search-first--sync! s)
   (let ((hits (ss-hits s)))
-    (if (pair? hits) (ss-reveal! s (or (find (lambda (n) (>= (sn-index n) from)) hits) (last hits)))
-        (begin (ss-forced! s '()) (ss-local! s 'target #f) (ss-render! s)))))
-(define (search-first--from s) (let ((n (ss-node-at s))) (if n (sn-index n) 0)))
+    (cond ((pair? hits) (ss-reveal! s (or (find (lambda (n) (>= (sn-index n) from)) hits) (last hits))))
+          ((search-first--asks? s) (ss-forced! s '()) (ss-local! s 'target #f) (ss-render! s))
+          (else (for-each (lambda (e) (ss-fold! s (car e) (cdr e))) (ss-local s 'before '())) (ss-reveal! s (vector-ref session--order from) #t)))))
+;; Where to look from; the last place while nothing matches.
+(define (search-first--from s) (let ((n (ss-node-at s))) (if n (sn-index n) (ss-local s 'from 0))))
 (define-command (search-first-query)
   "Change the query (/): the view narrows with each letter, C-g goes back to the query before. Words in any order; -word for
 not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper."
@@ -395,6 +399,10 @@ not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper.
     #f))
 (define-command (search-first-wider) "One line more around what matches (+)." (interactive) (search-first--around! 1))
 (define-command (search-first-narrower) "One line less around what matches (-)." (interactive) (search-first--around! -1))
-(for-each (lambda (e) (evil-define-key 'normal 'session-search-mode (car e) (cdr e)) (set-command-cooperative! (cdr e)) (put (cdr e) 'evil-repeat 'abort))
-          '(("/" . search-first-query) ("f e" . search-first-failures) ("f d" . search-first-edits) ("f r" . search-first-commands) ("f a" . search-first-said)
-            ("f u" . search-first-you) ("f h" . search-first-helpers) ("f f" . search-first-file) ("f w" . search-first-word) ("+" . search-first-wider) ("-" . search-first-narrower)))
+(define (search-first--keys! mode keys) (for-each (lambda (e) (evil-define-key 'normal mode (car e) (cdr e)) (set-command-cooperative! (cdr e)) (put (cdr e) 'evil-repeat 'abort)) keys))
+;; The query and its filters, for every view that narrows with them.
+(define (search-first-keys! mode)
+  (search-first--keys! mode '(("/" . search-first-query) ("f e" . search-first-failures) ("f d" . search-first-edits) ("f r" . search-first-commands) ("f a" . search-first-said)
+                              ("f u" . search-first-you) ("f h" . search-first-helpers) ("f f" . search-first-file) ("f w" . search-first-word))))
+(search-first-keys! 'session-search-mode)
+(search-first--keys! 'session-search-mode '(("+" . search-first-wider) ("-" . search-first-narrower)))
