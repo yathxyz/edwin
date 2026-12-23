@@ -80,8 +80,8 @@ pub fn no_daemon(tried: &[OsString]) -> String {
     }
 }
 
-pub fn run_daemon(_flag: &str) -> String {
-    "starting edwind with --daemon or --fg-daemon is not supported on Windows yet".into()
+pub fn run_daemon(flag: &str) -> String {
+    format!("{flag} is not supported on Windows yet")
 }
 
 pub fn start_daemon(

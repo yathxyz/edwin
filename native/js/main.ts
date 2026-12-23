@@ -74,7 +74,9 @@ Edit FILEs or browse DIRs in Edwin, in this terminal or in a window. ${windows ?
   --diff LEFT RIGHT  compare two files side by side in an editor tab
 ${windows ? `  --remote HOST:SOCKET  attach to edwind through SSH; FILEs are its notes
   --daemon           not supported on Windows` : `  --daemon           start your own edwind in the background (--fg-daemon: in the foreground), for
-                     edwinclient to attach to, as emacsclient does to emacs --daemon`}
+                     edwinclient to attach to, as emacsclient does to emacs --daemon
+  --web              attached Edwin in your browser: your own edwind, served on loopback only, with a
+                     link that signs the browser in once (edwin --web --help)`}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   +LINE:COL          start there on character COL of the line (from 1)
   -                  edit what arrives on standard input
@@ -149,7 +151,7 @@ function parseArgs(argv: string[]) {
       if (!v) throw new Error(`${a.replace(/=.*/, '')} needs ${a.startsWith('--socket') ? 'a path' : 'a host'}`);
       if (++named > 1) throw new Error('--socket and --remote name one edwind; give one of them once');
     }
-    else if (windows && /^(--daemon|--fg-daemon|-a|--start-daemon)$/.test(a)) {
+    else if (windows && /^(--daemon|--fg-daemon|--web|-a|--start-daemon)$/.test(a)) {
       throw new Error(`starting edwind with ${a} is not supported on Windows`);
     }
     else if (windows && !client && /^--socket(=|$)/.test(a)) {
