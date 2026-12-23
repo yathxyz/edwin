@@ -45,12 +45,16 @@ node. A branch left at a fork is one line where it left.
 | `y` / `Y` | copy the node's text / its stored JSON, byte for byte |
 | `J` | show its stored JSON |
 | `P` | write to the helper at point, or else to this agent |
+| `F` | start a new session after the entry |
 | `b` | back to where this history was opened from |
 
 New entries do not move point, the window or a selection; the mode line says how many there are. A search opens only
 what its hit is in, and going on to the next hit closes that again.
 
-`F` is kept for forking from an entry. Workbench has no such route yet, so it only says that.
+`F` writes the first prompt of a new session that keeps the history up to the entry at point, in a window titled
+`Fork after: ...`. On a prompt of your own the fork starts before it and the prompt is the draft. Sending it opens the
+new session. Workbench says which entries can be forked; one without `/v1/observed/{id}/fork` cannot fork at all, and
+`F` says so.
 
 ## Messages
 

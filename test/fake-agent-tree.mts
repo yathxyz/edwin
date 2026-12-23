@@ -7,13 +7,15 @@ type Answer = [status: number, body: unknown];
 const bad: Answer = [400, { error: 'invalid tree query' }], stale: Answer = [409, { error: 'transcript changed; request the page again' }];
 /** The harness's own record of a row, one line. */
 const record = (r: Row) => JSON.stringify({ type: r.kind === 'result' || r.kind === 'turn' ? 'user' : 'assistant', uuid: r.key, message: { content: [{ type: r.kind, name: r.label, text: r.full }] } }) + '\n';
-const FIELDS = ['agent', 'around', 'node', 'children', 'after', 'jump', 'from', 'direction', 'since', 'body', 'raw', 'revision', 'offset', 'limit', 'find', 'kind'];
+const FIELDS = ['agent', 'around', 'node', 'children', 'after', 'jump', 'from', 'direction', 'since', 'body', 'raw', 'revision', 'offset', 'limit', 'find', 'kind', 'context'];
 const DOES: Record<string, string> = { Read: 'read', Grep: 'search', Glob: 'search', Edit: 'edit', Write: 'edit', WebFetch: 'web', SendMessage: 'message', Agent: 'helper', Task: 'helper' };
 const does = (tool: string, says: string) => (tool !== 'Bash' ? DOES[tool] ?? 'other' : /^(?:sed -n|cat|head) /.test(says) ? 'read' : /^(?:grep|rg|ls) /.test(says) ? 'search' : 'run');
 
 /** One transcript's index. Rows are added in source order, as the reader appends them. */
 export class FakeTree {
   generation = 'g1';
+  /** This Workbench can start a session from an entry, or says why not. */
+  forks: boolean | string = false;
   rows: Row[] = [];
   workers: Row[] = [];
   tick = 0;
@@ -67,12 +69,18 @@ export class FakeTree {
   private top(r: Row): Row { while (r.parent !== null) r = this.node(r.parent); return r; }
   answer(query: URLSearchParams): Answer {
     const number = (k: string) => (query.has(k) ? Number(query.get(k)) : undefined), limit = number('limit') ?? PAGE;
-    if ([...query.keys()].some(k => !FIELDS.includes(k)) || ['around', 'node', 'children', 'jump', 'since', 'body', 'raw', 'find'].filter(k => query.has(k)).length > 1) return bad;
+    if ([...query.keys()].some(k => !FIELDS.includes(k)) || ['around', 'node', 'children', 'jump', 'since', 'body', 'raw', 'find', 'context'].filter(k => query.has(k)).length > 1) return bad;
     if (query.has('after') && !query.has('children') || (query.has('from') || query.has('direction')) && !query.has('jump') || query.has('kind') && !query.has('find') ||
       (query.has('body') || query.has('raw')) && !query.has('revision') || query.has('offset') && !query.has('body') && !query.has('raw') || !(limit >= 1 && limit <= PAGE_MAX)) return bad;
     const total = this.rows.length, revision = `${this.generation}:${total}.${this.tick}`;
     const cursor = (r: string | null) => { const m = /^(.*):(\d+)\.(\d+)$/.exec(r ?? ''); return m?.[1] === this.generation && +m[2] <= total && +m[3] <= this.tick ? [+m[2], +m[3]] : undefined; };
     if (query.has('revision') && !cursor(query.get('revision'))) return stale;
+    if (query.has('context')) {
+      const at = this.node(number('context')!), own = at?.kind === 'turn', reason = typeof this.forks === 'string' ? this.forks : undefined;
+      if (!this.forks || !at) return bad;
+      const last = own ? this.rows[at.id - 2] : at;
+      return [200, { revision, last: last ? this.wire(last) : null, total: at.id, nodes: [], next: null, attached: { items: [] }, ...(own ? { draft: { text: at.full, cut: false, files: 0 } } : {}), fork: { possible: !reason, ...(reason ? { reason } : {}) } }];
+    }
     if (query.has('find')) {
       const words = query.get('find')!.toLowerCase().split(/\s+/).filter(Boolean);
       const hits = [...this.rows, ...this.workers].filter(r => (words.length ? words.every(w => `${r.label} ${r.says}`.toLowerCase().includes(w)) : r.kind === 'turn')).reverse();

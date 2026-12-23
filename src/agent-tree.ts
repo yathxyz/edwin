@@ -88,9 +88,9 @@ L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: Scheme
 /* ---------- writing to an agent ---------- */
 /* A message is written in a buffer of its own below the window it was asked for in. The host keeps who it is for, so
    nothing can send its text elsewhere, and what was not sent, for the next time. */
-interface Letter { to: Agent; from: EdWindow | null }
+interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string } }
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
-const address = (a: Agent) => JSON.stringify([a.id, a.agent]);
+const address = ({ to, fork }: Pick<Letter, 'to' | 'fork'>) => JSON.stringify([to.id, to.agent, fork?.node]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
   const w = Ed.windowList().find(w => w.buffer === b);
@@ -100,17 +100,23 @@ function leave(b: EdBuffer, l: Letter) {
 }
 if (steer) {
   Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
-  L.D('agent-compose', 'AGENT', 'Write a message to AGENT in a window below, starting from what was not sent to it the last time.', ([x]: SchemeValue[]) => {
-    const a = agentOf(x), to = address(a);
+  Ed.blockingEditorPrimitive('agent-fork-point', 'AGENT REVISION ID', 'Where a new session from the entry ID of the page of AGENT that REVISION names would start: #(AFTER DRAFT LEFT-OUT), the last entry it keeps in words, the prompt it replaces and how many files of that a draft cannot carry.', async ([x, revision, id]: SchemeValue[]) => {
+    const a = agentOf(x), page = await api().call('agent-fork-point', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-fork-point') }]) as Wire;
+    const last = page.last as Wire | null, draft = page.draft as Wire | undefined;
+    return [last ? line(last.summary) || line(last.label) : 'the start', typeof draft?.text === 'string' ? draft.text : '', Number(draft?.files) || 0];
+  });
+  L.D('agent-compose', 'AGENT &optional FORK', 'Write a message to AGENT in a window below, starting from what was not sent to it the last time. With FORK, #(NODE REVISION AFTER DRAFT), write the first prompt of a new session after the entry whose key is NODE.', ([x, f]: SchemeValue[]) => {
+    const a = agentOf(x), given = f ? L.S.vec(f, 'agent-compose') : undefined;
+    const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) }, to = address({ to: a, fork });
     mailbox(a);
-    let b = [...letters].find(([b, l]) => Ed.bufferLive(b) && address(l.to) === to)?.[0];
+    let b = [...letters].find(([b, l]) => Ed.bufferLive(b) && address(l) === to)?.[0];
     if (!b) {
-      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [`*Message to ${a.name.slice(0, 60).trim()}*`])));
-      const kept = drafts.get(to) ?? '';
+      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${fork.after.slice(0, 60).trim()}*` : `*Message to ${a.name.slice(0, 60).trim()}*`])));
+      const kept = drafts.get(to) ?? (given ? L.S.str(given[3], 'agent-compose') : '');
       b.rope.reset(kept); b.pt = kept.length;
       Ed.registerBuffer(b); Ed.switchMajorMode(b, 'markdown-mode');
       Ed.makeLocal(b, 'agent-message-enabled'); b.locals!.set('agent-message-enabled', true);
-      letters.set(b, { to: a, from: E.sel });
+      letters.set(b, { to: a, from: E.sel, fork });
     }
     const shown = Ed.windowList().find(w => w.buffer === b);
     if (!shown) letters.get(b)!.from = E.sel;
@@ -121,24 +127,24 @@ if (steer) {
     Ed.scheduleRender();
     return false;
   });
-  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes. Returns #(AGENT RECEIPT), or #f when declined.', async () => {
+  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes. Returns #(AGENT RECEIPT), of a fork the id of the new session, or #f when declined.', async () => {
     const l = letter(), b = E.current, key = Ed.takeFreshKey(), frame = api().inFrame(), { ver, text: said } = b;
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
-    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(`Send this message to ${l.to.name}?`, same, true)) return false; same(); }
-    const sent = receipt(await api().call('agent-message', [mailbox(l.to), said.trim()]) as Wire);
-    letters.delete(b); drafts.delete(address(l.to));
+    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${l.fork.after.slice(0, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    const reply = await (l.fork ? api().call('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : api().call('agent-message', [mailbox(l.to), said.trim()])) as Wire;
+    letters.delete(b); drafts.delete(address(l));
     if (Ed.bufferLive(b)) leave(b, l);
-    return [l.to as unknown as SchemeValue, sent];
+    return l.fork ? String(reply.sid) : [l.to as unknown as SchemeValue, receipt(reply)];
   });
   L.D('agent-compose-drop', '', 'Drop the message written in the current buffer and close its window.', () => {
     const l = letter(), b = E.current;
-    letters.delete(b); drafts.delete(address(l.to)); leave(b, l); return false;
+    letters.delete(b); drafts.delete(address(l)); leave(b, l); return false;
   });
   const killed = Ed.hooks.bufferKilled;
   Ed.hooks.bufferKilled = b => {
     const l = letters.get(b);
-    if (l) { letters.delete(b); if (b.text.trim()) drafts.set(address(l.to), b.text); else drafts.delete(address(l.to)); }
+    if (l) { letters.delete(b); if (b.text.trim()) drafts.set(address(l), b.text); else drafts.delete(address(l)); }
     killed?.(b);
   };
 }
@@ -332,8 +338,9 @@ L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in age
 L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current agent buffer.', ([given]: SchemeValue[]) => {
   surface().status = line(given); Ed.scheduleRender(); return false;
 });
+const heading = (l: Letter) => (l.fork ? `Fork after: ${l.fork.after.slice(0, 60)}` : `to ${l.to.name}`);
 const said = Ed.hooks.modeStatus;
-Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), letters.has(b) ? `to ${letters.get(b)!.to.name} · C-c C-c sends, C-c C-k drops` : surfaces.get(b)?.status].filter(Boolean).join(' · ');
+Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), letters.has(b) ? `${heading(letters.get(b)!)} · C-c C-c sends, C-c C-k drops` : surfaces.get(b)?.status].filter(Boolean).join(' · ');
 Ed.modeParents.set('agent-tree-mode', 'special-mode');
 Ed.MODE_NAMES['agent-tree-mode'] = 'Agent';
 try { L.evalText("(require 'agent-tree)"); } catch (e) { Ed.message(`Error in agent-tree.scm: ${Ed.errorText(e)}`); }

@@ -174,7 +174,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('q'); assert.equal(s.E.current === lens, true);
   });
 
-  test(`${mode}: branches left at a fork nest under one line; forking says that it is not available yet`, async t => {
+  test(`${mode}: branches left at a fork nest under one line; F says that this Workbench cannot fork`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
       tree.you('First'); tree.says('Did the first'); tree.you('A wrong way'); tree.says('Went wrong'); tree.push('turn', 'You', 'A better way', { branch: 2 }); tree.says('Better');
@@ -185,6 +185,24 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.text(), /^▾ .*A better way/m);
     s.go('A better way'); await s.press('F'); assert.match(s.E.echo, /not available yet/);
     assert.equal(s.fake.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+
+  test(`${mode}: F writes the first prompt of a session that goes on from an entry`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.forks = true; return tree; });
+    const forks = () => s.fake.calls.filter(c => c.method === 'POST');
+    s.go('Turn 2 step 1'); await s.press('F');
+    assert.match(s.E.current.name, /^\*Fork after: .*2-1/); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
+    s.go('Prompt 2'); await s.press('F');
+    assert.match(s.E.current.name, /^\*Fork after: /); assert.equal(s.E.current.text, 'Prompt 2', 'the prompt it replaces is the draft');
+    await s.press(...'!', 'ESC'); s.fake.busy = true; await s.press('C-c', 'C-c');
+    assert.match(s.E.echo, /may have started .*still starting/); assert.match(s.E.current.text, /^Prompt 2!$/, 'it is kept');
+    await s.press('C-c', 'C-c');
+    assert.equal(forks().length, 2); assert.deepEqual(forks()[0].body, forks()[1].body, 'the same fork is asked for again');
+    assert.deepEqual([forks()[0].path, forks()[0].body!.text], ['/v1/observed/o_x/fork', 'Prompt 2!']); assert.equal(tree.rows.find(r => r.key === forks()[0].body!.node)!.full, 'Prompt 2');
+    assert.equal(s.E.current.name, `*Agent: ${[...s.fake.sessions.keys()].find(k => k.startsWith('fork_'))}*`);
+    s.Ed.setWindowBuffer(s.Ed.getBuffer('*Agent Page work*')); tree.forks = 'it is on a branch that the session has left'; await s.press('F');
+    assert.match(s.E.echo, /No fork from here: it is on a branch/);
   });
 
   test(`${mode}: a message is written in a window of its own, sent by a real key there and shown until the record has it`, async t => {

@@ -14,6 +14,8 @@ export class FakeAgentHub {
   /** Transcripts of reported sessions by id, and of a helper without a record by ID/AGENT. */
   trees = new Map<string, FakeTree>();
   messages = new Map<string, FakeMessages>();
+  /** Answer the next fork as one that is still starting. */
+  busy = false;
   journals = new Map<string, Json[]>();
   calls: { method: string; path: string; body: Json | undefined }[] = [];
   forwarded: { sid: string; epoch: number; action: string }[] = [];
@@ -83,6 +85,13 @@ export class FakeAgentHub {
       if (method === 'GET' && action === '/tree') {
         const params = new URLSearchParams(query), agent = params.get('agent'), tree = this.trees.get(agent ? `${sid}/${agent}` : sid);
         return tree ? reply(...tree.answer(params)) : missing();
+      }
+      if (method === 'POST' && action === '/fork' && !query && this.trees.get(sid)?.forks === true) {
+        if (!body || Object.keys(body).sort().join() !== 'key,node,revision,text') return badBody();
+        const fork = 'fork_' + body.key.replace(/-/g, '').slice(0, 24), made = !this.sessions.has(fork);
+        if (made) this.add(fork, [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: body.text }] }]);
+        if (this.busy) { this.busy = false; return reply(409, { error: 'the fork is still starting; send it again', code: 'busy' }); }
+        return reply(made ? 201 : 200, { sid: fork, observed: 'o_fork', session: this.sessions.get(fork), configErrors: [] });
       }
       const inbox = this.messages.get(sid);
       if (method === 'GET' && action === '/messages' && !query && inbox) return reply(200, { steerable: inbox.steerable, reason: inbox.reason, messages: inbox.messages });

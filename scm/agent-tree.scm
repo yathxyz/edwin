@@ -627,9 +627,10 @@
               (unless (equal? (agent-receipt-words r) (agent-receipt-words now)) (tell now))
               (when (and (agent-receipt-waiting? now) (> left 0)) (ask now (- left 1))))))))))
   (tell r) (ask r 300))
+(define agent-tree--read-only "This Edwin may only read agents: agentHub in edit.json does not set steer")
 ;; Write a message to AGENT in a window below, unless none can reach it now.
 (define (agent-tree-send agent)
-  (unless (bound? 'agent-compose) (user-error "This Edwin may only read agents: agentHub in edit.json does not set steer"))
+  (unless (bound? 'agent-compose) (user-error agent-tree--read-only))
   (let ((mail (agent-read agent 'messages)))
     (unless (vector-ref mail 0) (user-error "Messages cannot reach ~a: ~a" (agent-name agent) (or (vector-ref mail 1) "Workbench gives no reason")))
     (agent-compose agent))
@@ -639,7 +640,10 @@
     "Send the message written here and go back to where it was asked for (C-c C-c, ZZ)."
     (interactive)
     (let ((sent (agent-compose-send)))
-      (if (not sent) (message "Not sent; the message is kept")
+      (cond
+       ((not sent) (message "Not sent; the message is kept"))
+       ((string? sent) (agent-session-open sent) (message "This session goes on from the entry"))
+       (else
           (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
                  (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
             (define (others rs) (filter (lambda (o) (not (agent-receipt--same? o r))) rs))
@@ -650,7 +654,7 @@
              (lambda (now)
                (when (and here (not own) (agent-tree--live? here))
                  (agent-tree--sent! here (map (lambda (s) (if (agent-receipt--same? (cdr s) now) (cons (car s) now) s)) (agent-tree--sent here)))
-                 (agent-tree--render! here)))))))
+                 (agent-tree--render! here))))))))
     #f)
   (define-command (agent-message-drop)
     "Drop the message written here (C-c C-k, ZQ)."
@@ -934,10 +938,14 @@ entry in a buffer of its own. On the title, the agent that started this one."
     (agent-tree-send (or (and n (agent-entry-agent n)) (agent-tree--agent t))))
   #f)
 (define-command (agent-tree-fork)
-  "Continue in a new session from the node at point (F). Workbench cannot do that yet."
+  "Write the first prompt of a new session that keeps this history up to the node at point (F)."
   (interactive)
-  (agent-tree--rows-at (agent-tree--here))
-  (user-error "Forking is not available yet: this Workbench cannot start a session from an entry"))
+  (unless (bound? 'agent-compose) (user-error agent-tree--read-only))
+  (let* ((t (agent-tree--here)) (n (last (agent-tree--rows-at t))) (agent (agent-tree--agent t)) (revision (agent-tree--revision t))
+         (from (agent-fork-point agent revision (agent-entry-id n))))
+    (agent-compose agent (vector (agent-entry-key n) revision (vector-ref from 0) (vector-ref from 1)))
+    (when (> (vector-ref from 2) 0) (message "~a of this prompt's files are left out" (vector-ref from 2))))
+  #f)
 
 ;; The place in the transcript the node at point stands for, for a search that goes on from it.
 (define (agent-tree--from-here t forward?)
@@ -1041,7 +1049,7 @@ on to the next hits."
     (agent-tree-latest-message "latest message" "] m") (agent-tree-end "the end; point there follows what comes" "G" "f")
     (agent-tree-find "find any entry" "/") (agent-tree-find-next "next hit" "n") (agent-tree-find-previous "previous hit" "N")
     (agent-tree-copy "copy its text" "y") (agent-tree-copy-record "copy its JSON record" "Y") (agent-tree-record "show its JSON record" "J")
-    (agent-tree-message "write to the helper at point, or this agent" "P") (agent-tree-fork "fork after this entry (not available yet)" "F")
+    (agent-tree-message "write to the helper at point, or this agent" "P") (agent-tree-fork "start a new session after this entry" "F")
     (agent-tree-back "back to where this was opened from" "b") (agent-tree-refresh "read it again" "r" "g r") (agent-tree-help "these keys" "?")))
 (define-command (agent-tree-help)
   "Show the keys of an agent's history (?)."

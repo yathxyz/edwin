@@ -35,7 +35,7 @@ test('unconfigured served clients: loading the agent scripts adds only dormant E
   } finally { await stopEdwind(daemon); }
 });
 
-const mutations = ['agent-prompt-send', 'agent-message', ...['start', 'prompt', 'permission', 'elicitation', 'cancel', 'revive', 'mode', 'config', 'remove', 'answer', 'quick-prompt'].map(action => 'agent-session-' + action)];
+const mutations = ['agent-prompt-send', 'agent-message', 'agent-fork', ...['start', 'prompt', 'permission', 'elicitation', 'cancel', 'revive', 'mode', 'config', 'remove', 'answer', 'quick-prompt'].map(action => 'agent-session-' + action)];
 test('read-only hub: no steering commands for frames, host pages or terminals; drafts remain writable', async t => {
   const dir = makeDir(), hub = await new FakeAgentHub().start();
   const tokenFile = path.join(dir.root, 'token'); fs.writeFileSync(tokenFile, hub.token);

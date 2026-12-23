@@ -71,7 +71,7 @@ const label = (x: unknown) => line(x).slice(0, 256);
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
 const NUMBER = /^\d{1,15}$/, REVISION = /^[\x21-\x7e]{1,128}$/;
 const TREE_FIELDS: Record<string, RegExp> = {
-  agent: /^[A-Za-z0-9_-]{1,128}$/, around: NUMBER, node: /^[^\x00-\x1f\x7f]{1,600}$/, children: NUMBER, after: NUMBER,
+  agent: /^[A-Za-z0-9_-]{1,128}$/, around: NUMBER, node: /^[^\x00-\x1f\x7f]{1,600}$/, children: NUMBER, after: NUMBER, context: NUMBER,
   jump: /^(?:first|last|message|question|error|edit)$/, from: NUMBER, direction: /^(?:next|prev)$/,
   since: REVISION, body: NUMBER, raw: NUMBER, revision: REVISION, offset: NUMBER,
   limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/,
@@ -261,14 +261,14 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         return answer;
       }
       if (route.endsWith('/config') && [404, 405, 501].includes(status)) throw new Error('This hub does not support agent config options (POST /config is unavailable)');
-      if (status === 404 && /^observed\/[^/]+\/(?:tree|message)/.test(route) && !/observed/.test(text))
+      if (status === 404 && /^observed\/[^/]+\/(?:tree|message|fork)/.test(route) && !/observed/.test(text))
         throw new Error('This Workbench is too old to give the history of an agent or take a message for it');
       const error = answer && typeof answer === 'object' ? answer : {};
       if (method !== 'GET' && status === 409 && error.code === 'stale') throw Object.assign(replaced(), { status, stale: true });
       const needsGuard = status === 400 && (epochRoute.test(route) ||
         method === 'POST' && /^sessions\/[^/]+\/(?:prompt|mode|config)$/.test(route) && body && typeof body === 'object' && 'epoch' in body);
       const hint = needsGuard ? '; the agent hub must be updated to support guarded session actions' : '';
-      throw Object.assign(new Error(`Agent hub ${status}${error.code ? ' (' + line(error.code).slice(0, 128) + ')' : ''}: ${typeof error.error === 'string' ? error.error.slice(0, 1024) : 'request refused'}${hint}`), { status });
+      throw Object.assign(new Error(`Agent hub ${status}${error.code ? ' (' + line(error.code).slice(0, 128) + ')' : ''}: ${typeof error.error === 'string' ? error.error.slice(0, 1024) : 'request refused'}${hint}`), { status, code: error.code });
     } catch (e) {
       const message = String(e?.message || e), clean = this.cleanDiagnostic(message).replaceAll(token, '[redacted]');
       if (clean !== message) throw Object.assign(new Error(clean), { status: e?.status, retryable: e?.retryable });
@@ -689,16 +689,35 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   private unanswered = new Map<string, string>();
   async message(id: string, text: string): Promise<Json> {
     if (typeof text !== 'string' || !text.trim() || byteLength(text) > 8192) throw new Error('A message is 1 to 8192 bytes and not blank');
-    const what = JSON.stringify([sidOf(id), text]), key = this.unanswered.get(what) ?? crypto.randomUUID();
+    return this.once(`observed/${sidOf(id)}/message`, { text }, e => e.status >= 400 && e.status < 500,
+      'The message may have arrived', 'sending the same words again does not send them twice');
+  }
+  private async once(route: string, body: Json, refused: (e: Json) => boolean, unsure: string, again: string): Promise<Json> {
+    const what = JSON.stringify([route, body]), key = this.unanswered.get(what) ?? crypto.randomUUID();
     if (this.unanswered.size >= REGISTRY_LIMIT) this.unanswered.delete(this.unanswered.keys().next().value!);
     this.unanswered.set(what, key);
     try {
-      const receipt = await this.request('POST', `observed/${id}/message`, { text, key });
-      this.unanswered.delete(what); return receipt;
+      const reply = await this.request('POST', route, { ...body, key });
+      this.unanswered.delete(what); return reply;
     } catch (e) {
-      if (e?.status >= 400 && e.status < 500) { this.unanswered.delete(what); throw e; }
-      throw new Error(`The message may have arrived (${e?.message || e}); sending the same words again does not send them twice`);
+      if (refused(e)) { this.unanswered.delete(what); throw e; }
+      throw new Error(`${unsure} (${e?.message || e}); ${again}`);
     }
+  }
+  /** Where a new session from the row QUERY.context would start: Workbench's page for it, unless it says there can be none. */
+  async forkPoint(id: string, query: Json): Promise<Json> {
+    const page: Json = await this.request('GET', treeRoute(id, { ...query, limit: 1 })).catch(e => {
+      throw e?.status === 400 ? new Error('Forking is not available yet: this Workbench cannot start a session from an entry') : e;
+    });
+    if (page.fork?.possible !== true) throw new Error(`No fork from here: ${typeof page.fork?.reason === 'string' ? line(page.fork.reason).slice(0, 256) : 'Workbench gives no reason'}`);
+    return page;
+  }
+  /** Starts a new session after an entry, with TEXT as its prompt. Workbench answers busy while it is still starting. */
+  async fork(id: string, { node, revision, text }: Json): Promise<Json> {
+    if (typeof node !== 'string' || typeof revision !== 'string' || typeof text !== 'string' || !text.trim() || byteLength(text) > 65536) throw new Error('A fork takes an entry and a prompt of 1 to 65536 bytes');
+    const reply = await this.once(`observed/${sidOf(id)}/fork`, { node, revision, text }, e => e.status >= 400 && e.status < 500 && e.code !== 'busy',
+      'The fork may have started', 'sending the same words again does not start a second one');
+    sidOf(reply?.sid); return reply;
   }
   replay(sid: string, attempt = 0): Promise<void> {
     const existing = this.replaying.get(sid); if (existing) return existing;
@@ -802,6 +821,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-session-open', a => hub.open(a[0], a[1]));
   cmd('agent-tree', a => hub.tree(a[0], a[1]));
   cmd('agent-tree-text', a => hub.treeText(a[0], a[1]));
+  cmd('agent-fork-point', a => hub.forkPoint(a[0], a[1]));
   cmd('agent-messages', a => hub.request('GET', `observed/${sidOf(a[0])}/messages`));
   cmd('agent-session-info', () => hub.request('GET', 'info'));
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));
@@ -818,6 +838,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   });
   if (hub.config?.steer) {
     cmd('agent-message', a => hub.message(a[0], a[1]));
+    cmd('agent-fork', a => hub.fork(a[0], a[1]));
     cmd('agent-session-start', async a => { const r = await hub.request('POST', 'sessions', a[0]); return hub.open(r.sid); });
     const action = (name: string, send: (session: string, epoch: number, body: Json) => Promise<Json>, validate?: (body: Json) => void) =>
       cmd('agent-session-' + name, async ([id, body]) => {

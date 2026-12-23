@@ -44,7 +44,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
   owner.request = async (method, route, body) => {
     const r = await fetch(`${fake.url}/v1/${route}`, { method, headers: { authorization: `Bearer ${fake.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     const value = await r.json() as Record<string, any>; // any: hub wire JSON
-    if (!r.ok) throw Object.assign(new Error(value.error || 'hub error'), { status: r.status });
+    if (!r.ok) throw Object.assign(new Error(value.error || 'hub error'), { status: r.status, code: value.code });
     return value;
   };
   const commands = new Map<string, (args: unknown[]) => unknown>(), calls: unknown[][] = [];
