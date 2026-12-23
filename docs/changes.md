@@ -27,9 +27,11 @@
 - `M-x agent-sessions` (`C-c a l`) lists every coding agent reported to Workbench next to the hub's own sessions, with
   its helpers beneath it. RET opens an agent's or a helper's history as a tree of prompts, steps and calls; `P` writes
   to it and shows what became of the message; `M-x agent-find` (`C-c a f`) finds any of them by name, task, project,
-  host or state. The read-only page a reported session used to open is gone. Needs a Workbench with
-  `/v1/observed/{id}/tree` and `/v1/observed/{id}/message`. `C` shows what the model had in front of it at an entry and
-  `F` starts a new session from there, with a Workbench that offers it. See `docs/agents.md`.
+  host or state. The read-only page a reported session used to open is gone. Needs Workbench
+  0.2.25; writing to an agent needs a newer one with `/v1/observed/{id}/message`. `C` shows what the model had in
+  front of it at an entry and `F` starts a new session from there, with a Workbench that offers it. See
+  `docs/agents.md`.
+- `q` (`quit-window`) no longer comes back to a buffer that was just quit.
 
 ## 0.23.0
 
