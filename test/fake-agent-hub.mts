@@ -1,5 +1,6 @@
 // Reference stand-in for the authenticated mesh API; never contacts an agent or another host.
 import http from 'node:http';
+import { FakeMessages, FakeTree } from './fake-agent-tree.mts';
 type Json = Record<string, any>; // any: test wire fixtures mirror extensible ACP JSON
 const uint = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 function actionFields(body: Json, ...required: string[]) {
@@ -10,6 +11,18 @@ export class FakeAgentHub {
   url = '';
   sessions = new Map<string, Json>();
   observed = new Map<string, Json>();
+  /** Transcripts of reported sessions by id, and of a helper without a record by ID/AGENT. */
+  trees = new Map<string, FakeTree>();
+  messages = new Map<string, FakeMessages>();
+  /** What a fork could not keep of the original's settings. */
+  configErrors: Json[] = [];
+  /** The next fork does not start: no session is made. */
+  failing = false;
+  /** The next fork is made and still starting. */
+  busy = false;
+  /** The next fork starts, but its answer is lost. */
+  losing = false;
+  get forks() { return [...this.sessions.keys()].filter(sid => sid.startsWith('fork_')); }
   journals = new Map<string, Json[]>();
   calls: { method: string; path: string; body: Json | undefined }[] = [];
   forwarded: { sid: string; epoch: number; action: string }[] = [];
@@ -29,6 +42,11 @@ export class FakeAgentHub {
     this.url = `http://127.0.0.1:${address.port}`; return this;
   }
   async stop(): Promise<void> { for (const res of this.streams) res.destroy(); this.server.closeAllConnections(); await new Promise<void>(r => this.server.close(() => r())); }
+  /** A reported session with a transcript and a place for messages. */
+  report(id: string, record: Json = {}): FakeTree {
+    const o = { id, host: 'test', harness: 'claude', project: 'demo', state: 'running', title: id, parent: null, pending: null, lastAt: 1, ...record }, tree = new FakeTree();
+    this.observed.set(id, o); this.trees.set(id, tree); this.messages.set(id, new FakeMessages()); this.emit('observed', o); return tree;
+  }
   emit(name: string, data: Json) { const wire = `event: ${name}\r\ndata: ${JSON.stringify(data)}\r\n\r\n`; for (const res of this.streams) { res.write(wire.slice(0, 7)); res.write(wire.slice(7)); } }
   add(sid: string, events: Json[] = []): Json {
     const s = { sid, kind: 'acp', host: 'test', cwd: '/project', state: 'idle', alive: true, createdAt: Date.now(), updatedAt: Date.now(), acp: { agent: 'stub', title: 'Work', activity: 'none', pending: [], headSeq: events.at(-1)?.seq || 0, revivable: true } };
@@ -68,9 +86,31 @@ export class FakeAgentHub {
     if (!route) return notFound();
     const [, collection, sid, action = '', query = ''] = route;
     if (collection === 'observed') {
-      if (method !== 'GET' || action || query) return notFound();
-      if (!sid) return reply(200, { sessions: [...this.observed.values()] });
-      const o = this.observed.get(sid); return o ? reply(200, o) : notFound();
+      if (method === 'GET' && !sid && !query) return reply(200, { sessions: [...this.observed.values()] });
+      const missing = () => reply(404, { error: 'no such observed session' });
+      if (!sid || !this.observed.has(sid)) return missing();
+      if (method === 'GET' && action === '/tree') {
+        const params = new URLSearchParams(query), agent = params.get('agent'), tree = this.trees.get(agent ? `${sid}/${agent}` : sid);
+        return tree ? reply(...tree.answer(params)) : missing();
+      }
+      if (method === 'POST' && action === '/fork' && !query && this.trees.get(sid)?.forks === true) {
+        if (!body || Object.keys(body).sort().join() !== 'key,node,revision,text') return badBody();
+        if (this.failing) { this.failing = false; return reply(502, { error: 'the fork did not start: no such directory' }); }
+        const fork = 'fork_' + body.key.replace(/-/g, '').slice(0, 24), made = !this.sessions.has(fork);
+        if (made) this.add(fork, [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: body.text }] }]);
+        if (this.busy) { this.busy = false; return reply(409, { error: 'the fork is still starting; send it again', code: 'busy' }); }
+        if (!this.trees.has('o_fork')) { const tree = this.report('o_fork', { title: 'Went another way', wbSession: fork }); tree.head = { name: 'Went another way', state: 'running', trail: [] }; tree.you(body.text); tree.says('On it'); }
+        if (this.losing) { this.losing = false; res.destroy(); return; }
+        return reply(made ? 201 : 200, { sid: fork, observed: 'o_fork', session: { ...this.sessions.get(fork), title: 'Went another way' }, configErrors: this.configErrors });
+      }
+      const inbox = this.messages.get(sid);
+      if (method === 'GET' && action === '/messages' && !query && inbox) return reply(200, { steerable: inbox.steerable, reason: inbox.reason, messages: inbox.messages });
+      if (method === 'POST' && action === '/message' && !query && inbox) {
+        const answer = inbox.receive(body);
+        if (answer === 'lost') { res.destroy(); return; }
+        return reply(...answer);
+      }
+      return method === 'GET' && !action && !query ? reply(200, this.observed.get(sid)) : notFound();
     }
     if (!sid) {
       if (query) return badQuery();

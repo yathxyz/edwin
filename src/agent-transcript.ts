@@ -152,7 +152,7 @@ L.D('%agent-show-diff', 'VIEW SEQ TEXT', 'Show TEXT, the diffs of tool SEQ in VI
 function target(x: SchemeValue): { sid: string; epoch: number } {
   const { v } = viewOf(x);
   if (v.frame !== (E.frame ?? E.implicit)) return signal('user-error', 'This transcript view belongs to another frame') as never;
-  if (needMeta(v.buffer).observed === true) return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
+  if (needMeta(v.buffer).observed === true) return signal('user-error', 'This is a terminal session, which the hub cannot prompt') as never;
   return { sid: v.sid, epoch: v.epoch };
 }
 /* The prompt at or before point in VIEW, which the selected window shows: a redefined key cannot recall elsewhere. */

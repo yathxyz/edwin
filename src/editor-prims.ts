@@ -1325,7 +1325,10 @@ CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was
   const w = E.sel!;
   if (w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
   const prev = w.prev.find(x => E.buffers.includes(x) && x !== w.buffer) || Ed.otherBuffer();
-  Ed.setWindowBuffer(prev); return false;
+  const left = w.buffer;
+  Ed.setWindowBuffer(prev);
+  w.prev = w.prev.filter(x => x !== left); // quitting that one too does not bring this back
+  return false;
 });
 for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode'])
   CMD(mode, '', '', `Switch the current buffer to ${Ed.MODE_NAMES[mode]} mode.`, () => Ed.switchMajorMode(cur(), mode));

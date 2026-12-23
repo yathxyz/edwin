@@ -21,6 +21,15 @@
   minibuffer you are in is done. `call-interactively` in an evaluation runs its command as if you had typed it, and
   waits for it. Killing the evaluation's buffer while it asks cancels it.
 
+## 0.24.0
+
+- `M-x agent-sessions` (`C-c a l`) lists every coding agent reported to Workbench next to the hub's own sessions, with
+  its helpers beneath it. RET opens an agent's or a helper's history as a tree of prompts, steps and calls; `P` writes
+  to it and shows what became of the message; `M-x agent-find` (`C-c a f`) finds any of them by name, task, project,
+  host or state. The read-only page a reported session used to open is gone. Needs a Workbench with
+  `/v1/observed/{id}/tree` and `/v1/observed/{id}/message`. `C` shows what the model had in front of it at an entry and
+  `F` starts a new session from there, with a Workbench that offers it. See `docs/agents.md`.
+
 ## 0.23.0
 
 - `edwin --web`: attached Edwin in your own browser, with no proxy. It starts your edwind (or uses the one
