@@ -355,8 +355,8 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define (session--node-here) (or (ss-node-at (session-here)) (user-error "No entry here")))
 (define (session--rows-of n)                  ; all rows a node stands for, a step's calls too
   (append (sn-rows n) (if (sn-is? n 'step) (append-map sn-rows (filter (lambda (c) (sn-is? c 'call 'error)) (sn-children n))) '())))
-(define (session--last-row n)                 ; a branch and the session stand for all in them
-  (let ((rows (session--rows-of n))) (cond ((pair? rows) (last rows)) ((pair? (sn-children n)) (session--last-row (last (sn-children n)))) (else (user-error "No entry here")))))
+(define (session--last-row n)                 ; a branch and the session stand for all in them, a helper for the call that started it
+  (let ((rows (session--rows-of n))) (cond ((sn-is? n 'helper) (session--last-row (sn-parent n))) ((pair? rows) (last rows)) ((pair? (sn-children n)) (session--last-row (last (sn-children n)))) (else (user-error "No entry here")))))
 (define (session--revision agent) (vector-ref (agent-read agent '((limit . 1))) 0))
 (define (session-raw n) ; the stored records behind N, one JSON value to a line
   (let ((agent (sn-agent n))) (define revision (session--revision agent))
