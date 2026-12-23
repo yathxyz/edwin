@@ -279,6 +279,36 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /Prompt 4/); assert.match(s.text(), /After it was replaced/);
   });
 
+  test(`${mode}: an answer that comes late takes away only what was sent`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.forks = true; return tree; });
+    const sent = () => s.fake.calls.filter(c => c.method === 'POST').map(c => c.body!.text), request = s.owner.request, lens = s.E.current;
+    let answer: (() => void) | undefined; t.after(() => answer?.());
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[0] === 'POST') await new Promise<void>(r => { answer = r; }); return r; };
+    const type = async (...keys: string[]) => { for (const k of keys) s.Ed.feedKey(k, true, undefined, true); await s.Ed.whenIdle(); };
+    const send = async () => { answer = undefined; for (const k of ['C-c', 'C-c']) s.Ed.feedKey(k, true, undefined, true); for (let i = 0; i < 400 && !answer; i++) await new Promise(r => setTimeout(r, 5)); assert.ok(answer, 'it is on its way'); };
+    const answered = async () => { answer!(); await s.settle(); await s.settle(); };
+    s.go('Turn 2 step 1'); await s.press('P', ...'one', 'ESC');
+    const page = s.E.current;
+    // Written on after C-g: the words and their window stay, and nothing goes out before the first is answered.
+    await send(); await type('C-g'); await type('A', '!', 'ESC');
+    for (const k of ['C-c', 'C-c']) s.Ed.feedKey(k, true, undefined, true); for (let i = 0; i < 200 && !/nothing more/.test(s.E.echo); i++) await new Promise(r => setTimeout(r, 5));
+    assert.match(s.E.echo, /still on its way; nothing more was sent/); assert.deepEqual(sent(), ['one']);
+    await answered(); assert.ok(s.E.current === page); assert.equal(page.text, 'one!'); assert.match(s.E.echo, /Message to Page work sent; what is written now is kept, not sent/);
+    // Unchanged, it closes, but the reader has gone elsewhere and stays there.
+    await send(); await type('C-g'); s.L.evalText('(begin (select-window (split-window-below)) (switch-to-buffer "*scratch*"))');
+    const there = s.E.sel; await answered(); assert.deepEqual(sent(), ['one', 'one!']); assert.ok(!s.E.buffers.includes(page)); assert.ok(s.E.sel === there);
+    s.L.evalText('(delete-other-windows)'); s.Ed.setWindowBuffer(lens); s.E.current = lens;
+    // Closed meanwhile: what was sent is no draft, what was written since is one.
+    const closed = async (then: string[]) => { await s.press('P', ...'two', 'ESC'); await send(); await type('C-g'); if (then.length) await type(...then); s.Ed.retireOwnedBuffer(s.E.current, () => true); s.L.evalText('(delete-other-windows)'); };
+    await closed([]); await answered(); await s.press('P'); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
+    await closed(['A', '?', 'ESC']); await answered(); await s.press('P'); assert.equal(s.E.current.text, 'two?'); await s.press('ESC', 'Z', 'Q');
+    // A new session does not open over what is written since.
+    s.go('Turn 2 step 1'); await s.press('F', ...'go on', 'ESC'); const fork = s.E.current; await send(); s.L.evalText('(insert "more ")');
+    await answered(); assert.ok(s.E.current === fork, s.E.current.name); assert.match(fork.text, /more /); assert.match(s.E.echo, /The new session started; what is written now is kept/);
+    await s.press('Z', 'Q');
+  });
+
   test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
     const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');

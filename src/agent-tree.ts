@@ -101,12 +101,15 @@ L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: Scheme
    nothing can send its text elsewhere, and what was not sent, for the next time. */
 interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string } }
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
+/* The addresses a message is on its way to: C-g ends the wait for the answer, not the message. */
+const sending = new Set<string>();
 const address = ({ to, fork }: Pick<Letter, 'to' | 'fork'>) => JSON.stringify([to.id, to.agent, fork?.node]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
-  const w = Ed.windowList().find(w => w.buffer === b);
+  const w = Ed.windowList().find(w => w.buffer === b), here = w === E.sel;
   if (w && Ed.windowList().length > 1) Ed.deleteWindow(w);
-  if (l.from && Ed.windowList().includes(l.from)) Ed.selectWindow(l.from);
+  // An answer that came after C-g leaves the reader where they have gone since.
+  if (here && l.from && Ed.windowList().includes(l.from)) Ed.selectWindow(l.from);
   Ed.retireOwnedBuffer(b, () => true);
 }
 if (steer) {
@@ -133,14 +136,20 @@ if (steer) {
     Ed.scheduleRender();
     return false;
   });
-  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, or #f when declined.', async () => {
+  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes, unless what is written there is no longer what was sent. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, or #f when declined.', async () => {
     const l = letter(), b = E.current, key = Ed.takeFreshKey(), frame = api().inFrame(), { ver, text: said } = b;
+    const to = address(l), free = () => { if (sending.has(to)) signal('user-error', 'The message before this one is still on its way; nothing more was sent'); };
+    free();
     if (!said.trim()) return signal('user-error', 'Nothing to send');
-    const same = () => { frame(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
+    const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
     if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${l.fork.after.slice(0, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
-    const reply = await (l.fork ? api().call('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : api().call('agent-message', [mailbox(l.to), said.trim()])) as Wire;
-    letters.delete(b); drafts.delete(address(l));
-    if (Ed.bufferLive(b)) leave(b, l);
+    sending.add(to);
+    const reply = await (l.fork ? api().call('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : api().call('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
+    // Meanwhile the text may have been changed, or its window closed and opened again: only what was sent goes.
+    if (drafts.get(to) === said) drafts.delete(to);
+    const now = [...letters].find(([, l]) => address(l) === to);
+    if (now?.[0].text === said) { letters.delete(now[0]); leave(...now); }
+    Ed.message((l.fork ? 'The new session started' : `Message to ${l.to.name} sent`) + (now && letters.has(now[0]) || drafts.has(to) ? '; what is written now is kept, not sent' : ''));
     if (!l.fork) return [l.to as unknown as SchemeValue, receipt(reply)];
     const session = object(reply.session) ? reply.session : {};
     return new L.Pair(agent(String(reply.observed), undefined, line(session.title) || said.trim().split('\n')[0]), L.listOf(objects(reply.configErrors).map(e => `${line(e.id)}: ${line(e.error)}`)));

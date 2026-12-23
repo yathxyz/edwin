@@ -638,9 +638,11 @@
   (define-command (agent-message-send)
     "Send the message written here and go back to where it was asked for (C-c C-c, ZZ)."
     (interactive)
-    (let ((sent (agent-compose-send)))
+    (let* ((written (current-buffer)) (sent (agent-compose-send)))
       (cond
        ((not sent) (message "Not sent; the message is kept"))
+       ;; Its window shows words written since: the session is not opened over them.
+       ((and (pair? sent) (eq? written (current-buffer))) #f)
        ((pair? sent)
         (let ((problems (if (null? (cdr sent)) "" (string-append "; not as before: " (string-join (cdr sent) ", ")))) (from (current-buffer)))
           (guard (e (#t (message "The new session started and is in the list of agents, but its history did not open: ~a~a" (condition/report-string e) problems)))
