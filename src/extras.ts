@@ -174,7 +174,11 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
       w.onVisibleRows = watch; E.avy = null; hide();
     }
   });
-function pulse(b: EdBuffer) { E.pulse = { b, ls: Ed.lineStartB(b, Ed.lineNoB(b, b.pt)), t: Date.now() }; setTimeout(() => { if (E.pulse && Date.now() - E.pulse.t >= 350) { E.pulse = null; Ed.render(); } }, 400); }
+function pulse(b: EdBuffer) {
+  E.pulse = { b, ls: Ed.lineStartB(b, Ed.lineNoB(b, b.pt)), t: Date.now() };
+  clearTimeout(E.timers.get('pulse'));
+  E.timers.set('pulse', setTimeout(() => { E.timers.delete('pulse'); E.pulse = null; Ed.render(); }, 400));
+}
 D('pulse-line', '', 'Flash the line at point for a moment.', () => { pulse(cur()); return false; });
 for (const n of ['evil-goto-line', 'evil-goto-first-line', 'evil-jump-backward', 'evil-jump-forward', 'evil-search-next', 'evil-search-previous', 'evil-goto-mark', 'evil-goto-mark-line', 'consult-line', 'consult-imenu'])
   L.addHook('post-command-pulse', intern(n));
