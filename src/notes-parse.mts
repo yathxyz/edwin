@@ -15,7 +15,7 @@ export type Grammar = {
   anchor: RegExp; field: RegExp; headingId: RegExp;
   mdHeading: RegExp; setext: RegExp; listItem: RegExp;
   inlineTag: RegExp; frontMatter: RegExp; frontKeys: Set<string>;
-  fence: RegExp; cardField: string; cardKinds: Set<string>; cloze: RegExp;
+  fence: RegExp;
   journalPath: RegExp; url: RegExp;
 };
 
@@ -37,7 +37,7 @@ export function compileGrammar(g: RawGrammar): Grammar {
     anchor: re('anchor'), field: re('field'), headingId: re('heading-id'),
     mdHeading: re('md-heading'), setext: re('md-setext'), listItem: re('list-item'),
     inlineTag: re('inline-tag', 'g'), frontMatter: re('front-matter'), frontKeys: new Set(list('front-matter-keys')),
-    fence: re('fence'), cardField: String(g['card-field'] || 'card'), cardKinds: new Set(list('card-kinds')), cloze: re('cloze', 'g'),
+    fence: re('fence'),
     journalPath: re('journal-path'), url: re('url'),
   };
 }
@@ -88,15 +88,7 @@ export interface TaskRec {
   tags: string[]; prompt: string;
   path: string; line: number; endLine: number; fields: Record<string, string>;
 }
-interface CardCommon {
-  deck: string | null; title: string; props: Record<string, string>; body: string; status: string; src: string;
-  file: string; path: string; line: number;
-}
-/* A basic or reverse card, or one of another card kind of the grammar. */
-export interface FrontBackCard extends CardCommon { id: string; kind: string; front: string; back: string; extra: string }
-export interface ClozeCard extends CardCommon { id: string; kind: 'cloze'; text: string; cloze: number; extra: string }
-export type CardRec = FrontBackCard | ClozeCard;
-export interface ParseResult { file: FileRec; headings: HeadingRec[]; blocks: BlockRec[]; links: LinkRec[]; tasks: TaskRec[]; cards: CardRec[] }
+export interface ParseResult { file: FileRec; headings: HeadingRec[]; blocks: BlockRec[]; links: LinkRec[]; tasks: TaskRec[] }
 
 /* The Markdown scheme wraps the reference passed to Brain (including a node's own UUID). */
 const BRAIN_LINK = /^brain:\S+$/i;
@@ -111,15 +103,15 @@ function linkKind(target: string, G: Grammar): LinkKind {
 /* ---------- the parser ---------- */
 
 /* Parse TEXT of the note ID (its notesDir-relative path) under GRAMMAR (compiled or raw). The result is
-   {file, headings, blocks, links, tasks, cards}; every id is built from ID as R11.2 says. */
+   {file, headings, blocks, links, tasks}; every id is built from ID as R11.2 says. */
 export function parseFile(id: string, text: string, grammar: RawGrammar): ParseResult {
   const G = compileGrammar(grammar);
   const lines = text.split('\n');
   const n = lines.length;
   const base = id.slice(id.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '');
   const file: FileRec = { id, path: id, title: null, kind: 'file', tags: [], aliases: [], props: {}, body: trimBlank(lines.slice(0, 12)).join('\n'), mtime: null, noteId: null };
-  const headings: HeadingRec[] = [], blocks: BlockRec[] = [], links: LinkRec[] = [], tasks: TaskRec[] = [], cards: CardRec[] = [];
-  const ignored = new Set<number>();
+  const headings: HeadingRec[] = [], blocks: BlockRec[] = [], links: LinkRec[] = [], tasks: TaskRec[] = [];
+  const underlines = new Set<number>();   // of setext headings: not content
   const frontEnd = G.frontMatter.test(lines[0]) ? lines.findIndex((line, i) => i > 0 && G.frontMatter.test(line)) : -1;
   let frontList: string | null = null, fence: string | null = null;
   let cur: HeadingRec | null = null, firstHeadingTitle: string | null = null;
@@ -167,7 +159,6 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
     const line = lines[i], ln = i + 1;
     let m;
     if (i <= frontEnd) {
-      ignored.add(i);
       if (i === 0 || i === frontEnd) continue;
       if ((m = /^([A-Za-z_][\w-]*):\s*(.*?)\s*$/.exec(line))) {
         const key = m[1].toLowerCase(), val = m[2], scalar = frontScalar(val);
@@ -184,16 +175,14 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
       }
       continue;
     }
-    if (ignored.has(i)) continue;
+    if (underlines.has(i)) continue;
     const delimiter = G.fence.exec(line);
     if (fence) {
       if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !line.slice(delimiter[0].length).trim()) fence = null;
-      ignored.add(i);
       continue;
     }
     if (delimiter && (delimiter[1][0] === '~' || !line.slice(delimiter[0].length).includes('`'))) {
       fence = delimiter[1];
-      ignored.add(i);
       continue;
     }
     const am = G.anchor.exec(line);
@@ -208,7 +197,7 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
       headings.push(rec); cur = rec; srcId = rec.id;
       if (firstHeadingTitle === null) firstHeadingTitle = text.replace(new RegExp(`^(?:${G.kws.map(escapeRe).join('|')})\\s+`), '') || text;
       if (anchor) { srcId = `${id}#^${anchor}`; blocks.push({ id: srcId, title: text, kind: 'block', line: ln, path: id }); }
-      if (h.setext) ignored.add(i + 1);   // the underline is not content
+      if (h.setext) underlines.add(i + 1);
     } else if (anchor) {
       let text = line.trim();
       const lm = G.listItem.exec(line); if (lm) text = lm[3];
@@ -247,43 +236,7 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
     }
   }
   if (!file.title) file.title = firstHeadingTitle || base;
-
-  /* Flashcards: a block whose fields hold `card:: kind` (the deck syntax of web/app.ts). */
-  for (let i = 0; i < n; i++) {
-    if (ignored.has(i)) continue;
-    const fm = G.field.exec(lines[i]);
-    if (!fm || fm[1].toLowerCase() !== G.cardField) continue;
-    let j = i - 1;
-    while (j >= 0 && G.field.test(lines[j]) && lines[j].trim()) j--;
-    if (j < 0 || !lines[j].trim() || ignored.has(j)) continue;
-    const head = lines[j], hh = headingOf(head, j), lm = hh ? null : G.listItem.exec(head), headIndent = indentOf(head);
-    let end = j + 1;
-    while (end < n && lines[end].trim() && !ignored.has(end) && !isHeadingLine(lines[end], end) && (!lm || indentOf(lines[end]) > headIndent)) end++;
-    const props: Record<string, string> = {}, body: string[] = [];
-    for (let k = j + 1; k < end; k++) { const f = G.field.exec(lines[k]); if (f) props[f[1].toLowerCase()] = f[2]; else body.push(lines[k].trim()); }
-    let title = stripAnchor(hh ? hh.text : lm ? lm[3] : head.trim(), G);
-    if (hh) title = title.replace(G.headingId, '');
-    const am = G.anchor.exec(head);
-    title = title.trim();
-    const km = G.task.exec(head); if (km) title = title.replace(new RegExp(`^${escapeRe(km[3])}\\s+`), '');
-    const baseId = am ? `${id}#^${am[1]}` : `${id}#${j + 1}`;
-    const kind = G.cardKinds.has(String(props[G.cardField]).toLowerCase()) ? String(props[G.cardField]).toLowerCase() : 'basic';
-    const bodyText = body.join('\n');
-    const common = { deck: props.deck ?? null, title, props, body: bodyText, status: props.status ?? 'active', src: lines.slice(j, end).join('\n'), file: id, path: id, line: j + 1 };
-    if (kind === 'reverse') {
-      cards.push({ ...common, id: baseId + '#fwd', kind: 'basic', front: title, back: props.back ?? '', extra: bodyText });
-      cards.push({ ...common, id: baseId + '#rev', kind: 'reverse', front: props.back ?? '', back: title, extra: bodyText });
-    } else if (kind === 'cloze') {
-      const text = body.join(' ').replace(/\s+/g, ' ').trim();
-      const nums: number[] = []; G.cloze.lastIndex = 0; let cm;
-      while ((cm = G.cloze.exec(text))) pushUniq(nums, Number(cm[1]));
-      nums.sort((a, b) => a - b);
-      if (!nums.length) nums.push(1);
-      for (const c of nums) cards.push({ ...common, id: `${baseId}#c${c}`, kind: 'cloze', text, cloze: c, extra: '' });
-    } else cards.push({ ...common, id: baseId, kind, front: title, back: props.back ?? '', extra: bodyText });
-    i = Math.max(i, end - 1);
-  }
-  return { file, headings, blocks, links, tasks, cards };
+  return { file, headings, blocks, links, tasks };
 }
 
 /* An ignore pattern of notes-index-ignore as a test on a relative path: `dir/` names a directory anywhere,

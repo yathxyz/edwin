@@ -9,6 +9,11 @@
   ticket. Host and Origin must match exactly, and edwind's socket must be yours and writable by no one else. This is
   `edwin-front --local`; it refuses a non-loopback address and any proxy setting. The served mode
   (`services.edwind.front`) is unchanged. See `docs/standalone.md` and `docs/design/front-local.md`.
+- The old flashcards in Markdown notes are gone: `notes-cards`, `notes-reviews` and `notes-reviews-append` (the
+  board commands, in edwind and standalone), the Scheme `notes-cards`, the `card` kind of `notes-query`, and the
+  `.reviews/*.jsonl` log. Cards, decks and reviews are brain's, through `brain-cards`, `brain-decks`,
+  `brain-reviews` and `brain-reviews-add`. `card::` lines in a note are ordinary fields now, and the notes grammar
+  has no `card-field`, `card-kinds` or `cloze`.
 
 ## 0.22.0
 

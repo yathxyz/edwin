@@ -59,9 +59,8 @@ Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`;
 
 Standalone board requests use the same local notes index and mutation rules as
 attached frames. `(notes-board-request COMMAND JSON-ARGUMENTS)` accepts the
-board endpoint name and a JSON array, returning Scheme data. Task edits, note
-appends and card anchoring update live buffers; fill and journal creation also
-save. Review records live under the notes root in `.reviews/`. Workbench's
+board endpoint name and a JSON array, returning Scheme data. Task edits and note
+appends update live buffers; fill and journal creation also save. Workbench's
 `open-page` card callback is provided by its embedding host, not by edwind.
 
 On Linux and in the terminal-only macOS build, standalone Edwin owns its

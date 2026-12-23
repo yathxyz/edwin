@@ -2,12 +2,10 @@
 import { BOARD_READS, boardParams, boardRead } from '../../src/board-endpoints.mts';
 import type { BoardRead } from '../../src/board-endpoints.mts';
 import { BoardNoteWrites } from '../../src/board-note-writes.mts';
-import { appendReviews, readReviews } from '../../src/board-reviews.mts';
 import { loadNotesGrammar } from '../../src/notes-index.mts';
-import { standaloneReviewStorage, STANDALONE_REVIEW_HOST } from './board-review-storage.mts';
 import type { StandaloneNotes } from './notes-runtime.mts';
 
-const COMMANDS = new Set<string>([...BOARD_READS, 'notes-reviews', 'notes-reviews-append', 'notes-task', 'notes-task-set',
+const COMMANDS = new Set<string>([...BOARD_READS, 'notes-task', 'notes-task-set',
   'notes-journal', 'notes-append', 'notes-fill', 'notes-info', 'notes-rebuild', 'notes-grammar']);
 const failure = (code: string, message: string) => Object.assign(new Error(message), { code });
 interface LocalNote { id: string; path: string; root: string; buffer: EdBuffer }
@@ -61,7 +59,7 @@ export function installStandaloneBoard(notes: StandaloneNotes, protectedPath: (f
     },
     bad,
     log(fields: Record<string, unknown>) {
-      if (fields.error) console.warn('notes', fields); else console.info('notes', fields);
+      console.info('notes', fields);
     },
   };
   const writes = new BoardNoteWrites<LocalNote, string>(host);
@@ -79,12 +77,6 @@ export function installStandaloneBoard(notes: StandaloneNotes, protectedPath: (f
       case 'notes-journal': return writes.journal(p, by);
       case 'notes-append': return writes.append(p, by);
       case 'notes-fill': return writes.fill(p, by);
-      case 'notes-reviews': return { value: readReviews(standaloneReviewStorage(root)) };
-      case 'notes-reviews-append': {
-        const dir = notes.boardRoot(true);
-        if (!dir || protectedPath(dir)) throw failure('refused_path', 'No writable board reviews directory');
-        return { value: await appendReviews(host, standaloneReviewStorage(dir), STANDALONE_REVIEW_HOST, p.reviews, () => by) };
-      }
       case 'notes-grammar': return { value: loadNotesGrammar(L) };
       case 'notes-info': return { value: { root, exists: notes.boardHasDirectory(), gen: notes.gen, files: notes.files.size,
         ready: true, watch: 'sweep', worker: false } };
@@ -92,7 +84,7 @@ export function installStandaloneBoard(notes: StandaloneNotes, protectedPath: (f
         const at = Date.now(); notes.refresh(true);
         return { value: { files: notes.files.size, ms: Date.now() - at } };
       }
-      default: return { value: boardRead(notes, root, STANDALONE_REVIEW_HOST, () => notes.boardHasDirectory(), command as BoardRead, args) };
+      default: return { value: boardRead(notes, root, 'standalone', command as BoardRead, args) };
     }
   }
   let done = Promise.resolve<unknown>(undefined);

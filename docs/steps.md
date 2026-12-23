@@ -8941,7 +8941,7 @@ adding it again.
 
 Asked 2026-12-16: a review client reads brain's flashcards, decks and reviews and adds reviews through edwind
 (`brain/docs/API.md` §14), in place of the note cards and the review log in the notes directory. The
-`notes-cards` and `notes-reviews*` commands stay until the web client has switched.
+`notes-cards` and `notes-reviews*` commands are gone (docs/changes.md, Unreleased).
 
 - **The commands (`server/brain.mts`).** Each answers brain's JSON as brain gave it, except `brain-cards`:
   - `brain-decks` (no argument) is `GET /v1/decks`: `{decks: [{id, kind, title, tags, cards}]}`, `cards` the

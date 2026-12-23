@@ -10,13 +10,13 @@ fn board(t: &mut Pty, command: &str, args: Value, assertion: &str, tag: &str) {
 }
 
 #[test]
-fn standalone_board_reads_reviews_and_edits_live_notes() {
+fn standalone_board_reads_and_edits_live_notes() {
     let home = workdir("standalone-board");
     let notes = home.join("notes");
     fs::create_dir_all(&notes).unwrap();
     fs::create_dir_all(home.join("config/edwin")).unwrap();
     fs::write(home.join("config/edwin/init.scm"), r##"(define journal-template "# Journal <day>\n")"##).unwrap();
-    let text = "---\nid: a-id\ntitle: First note\n---\n\n## TODO Build ^feature\n\n## Prompt\ncard:: basic\ndeck:: inbox\nback:: Answer\n";
+    let text = "---\nid: a-id\ntitle: First note\n---\n\n## TODO Build ^feature\n";
     fs::write(notes.join("a.md"), text).unwrap();
     fs::write(notes.join("b.md"), "# Second\n\n[[First note]]\n").unwrap();
     let mut t = Pty::spawn(&home, &["-nw", "notes/a.md"], &[]);
@@ -30,19 +30,10 @@ fn standalone_board_reads_reviews_and_edits_live_notes() {
     board(&mut t, "notes-append", json!([{ "path": "a.md", "text": "Appended content" }]), r#"(equal? (hash-ref r "path") "a.md")"#, "append");
     assert_eq!(read(notes.join("a.md")), text, "board edits must not save the live note");
 
-    let line = text.lines().position(|row| row == "## Prompt").unwrap() + 1;
-    let card = format!("a.md#{line}");
-    board(&mut t, "notes-cards", json!([]), &format!(r#"(equal? (hash-ref (car (hash-ref r "cards")) "id") "{card}")"#), "card");
-    board(&mut t, "notes-reviews-append", json!([{ "reviews": [{ "card": card, "g": 3, "t": "2026-11-10" }] }]),
-        r#"(and (= (hash-ref r "appended") 1) (hash-table? (hash-ref r "anchored")))"#, "recorded review");
-    board(&mut t, "notes-reviews", json!([]), r#"(= (length (hash-ref r "reviews")) 1)"#, "read review");
     t.keys_until("\x18\x13", b"Wrote notes/a.md");
     let saved = read(notes.join("a.md"));
     assert!(saved.contains("## DONE Build ^feature"));
     assert!(saved.ends_with("Appended content\n"));
-    let label = saved.lines().find_map(|line| line.strip_prefix("## Prompt ^")).unwrap();
-    let review: Value = serde_json::from_str(&read(notes.join(".reviews/standalone.jsonl"))).unwrap();
-    assert_eq!(review["card"], format!("a.md#^{label}"));
 
     board(&mut t, "notes-journal", json!([{ "day": "2026-11-10" }]), r#"(hash-ref r "created")"#, "created journal");
     board(&mut t, "notes-journal", json!([{ "day": "2026-11-10" }]), r#"(not (hash-ref r "created"))"#, "existing journal");

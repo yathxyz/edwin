@@ -35,16 +35,6 @@
   "created"
  ],
  "fence": "^[ \\t]*(`{3,}|~{3,})",
- "card-field": "card",
- "card-kinds": [
-  "basic",
-  "reverse",
-  "cloze",
-  "type",
-  "pen",
-  "voice"
- ],
- "cloze": "\\{\\{c(\\d+)::(.*?)\\}\\}",
  "journal-path": "^(?:journal|daily|dailies)/(\\d{4})-(\\d{2})-(\\d{2})\\.md$",
  "url": "^(?:https?|mailto|ftp):"
 }

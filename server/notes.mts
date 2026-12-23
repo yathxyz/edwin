@@ -16,8 +16,6 @@ import type { RawGrammar, Grammar, GrepFile, GrepHit, GrepJob } from '../src/not
 import { NotesIndex, installNotesPrimitives, loadNotesGrammar } from '../src/notes-index.mts';
 import { BOARD_READS, boardParams, boardRead } from '../src/board-endpoints.mts';
 import { BoardNoteWrites } from '../src/board-note-writes.mts';
-import { appendReviews, readReviews } from '../src/board-reviews.mts';
-import type { ReviewStorage } from '../src/board-reviews.mts';
 import type { MessagePort } from 'node:worker_threads';
 import type { Authority, ParsedId } from './paths.mts';
 import type { By, CallResult } from './proto.mts';
@@ -454,31 +452,6 @@ export class Notes extends NotesIndex {
     this.indexBufferNow(sb);
     return entry;
   }
-  private reviewStorage(): ReviewStorage<string> {
-    const dir = path.join(this.root, '.reviews'), auth = this.server.auth;
-    return {
-      dir,
-      list() {
-        try { return fs.readdirSync(dir); } catch { return []; }
-      },
-      read(name) {
-        try { return fs.readFileSync(auth.checkRead(realPath(path.join(dir, name)).real), 'utf8'); }
-        catch { return null; }
-      },
-      prepareAppend(name) {
-        try {
-          const d = realPath(dir);
-          if (d.symlink && !d.exists) throw new PathError('refused_path', `${dir}: a dangling symlink`);
-          auth.checkWrite(d.real);
-          if (!d.exists) fs.mkdirSync(d.real, { recursive: true, mode: 0o700 });
-          const f = realPath(path.join(d.real, name));
-          if (f.symlink && !f.exists) throw new PathError('refused_path', `${f.real}: a dangling symlink`);
-          return auth.checkWrite(f.real);
-        } catch (e) { throw new ProtoError('refused_path', e.message); }
-      },
-      append(file, text) { fs.appendFileSync(file, text, { mode: 0o600 }); },
-    };
-  }
 
   /* ---------- the server commands (§11.3) ---------- */
   defineCommands() {
@@ -502,14 +475,11 @@ export class Notes extends NotesIndex {
         return typeof tpl === 'string' ? tpl.replace(/<day>/g, day) : `# ${day}\n\n`;
       },
       bad,
-      log: (fields: Record<string, unknown>) => this.log[fields.error ? 'warn' : 'info']('notes', fields),
+      log: (fields: Record<string, unknown>) => this.log.info('notes', fields),
     };
-    const writes = new BoardNoteWrites<SBuf, By>(host), reviews = this.reviewStorage();
+    const writes = new BoardNoteWrites<SBuf, By>(host);
     for (const cmd of BOARD_READS) def(cmd, (_c, _p, args) =>
-      ({ value: boardRead(this, this.root, server.cfg.host, () => this.exists(), cmd, args) }));
-    def('notes-reviews', () => ({ value: readReviews(reviews) }));
-    def('notes-reviews-append', async (c, p) =>
-      ({ value: await appendReviews(host, reviews, server.cfg.host, p.reviews, () => this.byOf(p.by, c)) }));
+      ({ value: boardRead(this, this.root, server.cfg.host, cmd, args) }));
     def('notes-task', (c, p, args) => {
       const id = typeof args[0] === 'string' ? args[0] : p.id;
       const t = writes.findTask(id);
