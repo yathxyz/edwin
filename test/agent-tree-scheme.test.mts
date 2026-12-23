@@ -398,6 +398,23 @@ for (const mode of ['direct', 'gen'] as const) {
     tree.says('After the fault'); await s.tick(); assert.match(s.text(), /After the fault/);
   });
 
+  test(`${mode}: while a replaced history is read again, no old line gives an entry of the new one`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.forks = true; return tree; });
+    const until = async (f: () => unknown) => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(f(), `${s.E.echo}\n${s.text()}`); };
+    let release: (() => void) | undefined; t.after(() => release?.());
+    const request = s.owner.request, lens = s.E.current;
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[1].includes('children=')) await new Promise<void>(r => { release = r; }); return r; };
+    tree.replace(); long(tree, 3, 3); for (const r of tree.rows) r.says = r.full = `New ${r.full}`;
+    s.L.evalText('(begin (kill-new "nothing copied") (agent-tree--tick))'); await until(() => release);
+    for (const key of ['J', 'Y', 'y', 'RET', 'C', 'F', 'TAB']) {
+      s.go('file-2-2'); s.E.echo = ''; s.Ed.feedKey(key, true, undefined, true);
+      await until(() => /is read again; try once more/.test(s.E.echo)); assert.ok(s.E.current === lens, key); assert.equal(s.L.evalText('(current-kill 0)'), 'nothing copied');
+    }
+    release!(); await s.settle(); await s.settle(); s.owner.request = request;
+    s.go('New Turn 3 step 1'); await s.press('J'); assert.match(s.text(), /"text": "New Turn 3 step 1"/);
+  });
+
   test(`${mode}: reading a history again ends while it grows by a page of turns with every answer`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); return tree; });

@@ -751,8 +751,14 @@
 (define (agent-tree--go t i)
   (goto-char (agent-tree--start (agent-item-key i)))
   (when (agent-tree--at-last? t) (agent-tree--new! t 0) (agent-tree--status! t)))
+;; The revision that the id of N, a row shown, counts in. While a history is read again the lines are still the old ones,
+;; and their ids name other entries in the new one.
+(define (agent-tree--revision-of t n)
+  (unless (eq? n (agent-tree--row t (agent-entry-id n))) (user-error "This history was replaced and is read again; try once more"))
+  (agent-tree--revision t))
 (define (agent-tree--whole t n)
-  (if (agent-entry-more? n) (agent-read-text (agent-tree--agent t) (agent-tree--revision t) (agent-entry-id n)) (agent-entry-text n)))
+  (let ((revision (agent-tree--revision-of t n)))
+    (if (agent-entry-more? n) (agent-read-text (agent-tree--agent t) revision (agent-entry-id n)) (agent-entry-text n))))
 
 (define (agent-tree--fold! t i open?)
   (hash-table-set! (agent-tree--folds t) (agent-item-key i) open?)
@@ -962,7 +968,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
   (let ((t (agent-tree--here))) (agent-tree--copied (agent-tree--entry t (agent-tree--rows-at t)))))
 ;; The stored records behind the node at point, each once: a harness may keep several rows in one.
 (define (agent-tree--records t)
-  (let ((text (apply string-append (delete-duplicates (map (lambda (n) (agent-read-records (agent-tree--agent t) (agent-tree--revision t) (agent-entry-id n))) (agent-tree--rows-at t))))))
+  (let ((text (apply string-append (delete-duplicates (map (lambda (n) (agent-read-records (agent-tree--agent t) (agent-tree--revision-of t n) (agent-entry-id n))) (agent-tree--rows-at t))))))
     (when (string=? text "") (user-error "Workbench has no record of this entry"))
     text))
 (define-command (agent-tree-copy-record)
@@ -1000,12 +1006,12 @@ entry in a buffer of its own. On the title, the agent that started this one."
   "Write the first prompt of a new session that keeps this history up to the node at point (F)."
   (interactive)
   (let* ((t (agent-tree--here)) (n (last (agent-tree--rows-at t))) (agent (agent-tree--agent t)))
-    (agent-tree--fork agent n (agent-read-context agent (agent-tree--revision t) (agent-entry-id n) #f 1))))
+    (agent-tree--fork agent n (agent-read-context agent (agent-tree--revision-of t n) (agent-entry-id n) #f 1))))
 (define-command (agent-tree-context)
   "Show what the model had in front of it at the node at point (C); F there starts a new session from it."
   (interactive)
   (let* ((t (agent-tree--here)) (n (last (agent-tree--rows-at t))) (agent (agent-tree--agent t))
-         (context (agent-read-context agent (agent-tree--revision t) (agent-entry-id n) #f 256)) (buffer (agent-context-buffer)))
+         (context (agent-read-context agent (agent-tree--revision-of t n) (agent-entry-id n) #f 256)) (buffer (agent-context-buffer)))
     (with-current-buffer buffer
       (setq-local agent-context--state (vector agent n context (vector->list (vector-ref context 3)) (vector-ref context 4))))
     (switch-to-buffer buffer)
