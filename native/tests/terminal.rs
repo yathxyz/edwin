@@ -2909,6 +2909,25 @@ fn the_cold_start_works_as_the_snapshot_does() {
     assert_eq!(read(d.join("c.txt")), "colder\n");
 }
 
+/// A source outside the startup snapshot is compiled and evaluated again at every start: with 90 of them left out, a
+/// start took more than twice the work. A new one belongs in native/js/boot.ts or CONFIG, not in main.ts.
+#[test]
+fn a_start_loads_almost_nothing_after_the_snapshot() {
+    let d = workdir("start-loads");
+    std::fs::write(d.join("plain.txt"), "Plain text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["plain.txt"], &[("EDWIN_TRACE", "1")]);
+    t.ready().wait_for(0, b"Plain text");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let log = read(d.join("state/edwin/edwin.log"));
+    let loaded: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(loaded, ["brain-status", "native/module-manager", "native/remote-files", "native/recovery"]);
+}
+
 #[test]
 fn file_first_loads_markdown_only_when_scratch_is_visited() {
     let d = workdir("file-first-scratch");
