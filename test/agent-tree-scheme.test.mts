@@ -329,6 +329,39 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual((await shown()).filter(l => /stop/.test(l)), ['You, directly: stop', 'You: stop']); assert.match(s.text(), /You: stop\n +missed: the agent ended first/);
   });
 
+  test(`${mode}: rows of a replaced history are never mixed with the new ones`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 3, 3); return tree; });
+    const old = /Prompt|Turn \d|file-/, request = s.owner.request;
+    // A jump.
+    tree.replace().you('New question'); tree.says('New answer');
+    await s.press('[', 'q'); assert.doesNotMatch(s.text(), old); assert.match(s.text(), /New answer/); assert.match(s.E.echo, /This history was replaced and is read again; try once more/);
+    await s.press('[', 'q'); assert.match(s.here(), /New question/);
+    // An answer from before it was read again.
+    let release: (() => void) | undefined; t.after(() => release?.());
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[1].includes('since=') && !release) await new Promise<void>(r => { release = r; }); return r; };
+    const until = async (f: () => unknown) => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(f(), s.text()); };
+    for (let i = 0; i < 5; i++) tree.says('Late for the old one'); s.L.evalText('(agent-tree--tick)'); await until(() => release);
+    tree.replace().you('Newer question'); tree.says('Newer answer');
+    s.Ed.feedKey('r', true, undefined, true); await until(() => /Newer answer/.test(s.text()));
+    release!(); await s.settle(); await s.settle(); assert.doesNotMatch(s.text(), /New question|Late for/);
+    tree.says('It goes on'); await s.tick(); assert.match(s.text(), /It goes on/); assert.doesNotMatch(s.text(), /New question|Late for/);
+    // Reading it again fails once: what comes later is still followed.
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('/tree')) { s.owner.request = request; throw new Error('a made-up fault'); } return request(...a); };
+    await s.press('r'); assert.match(s.E.echo, /a made-up fault/);
+    tree.says('After the fault'); await s.tick(); assert.match(s.text(), /After the fault/);
+  });
+
+  test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
+    const again = (...before: string[]) => { tree.replace(); for (const b of before) tree.you(b); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); for (let i = 0; i < 9; i++) tree.says('Something else'); };
+    await s.press('/', ...'needle'); again(); await s.tick(); await s.press('RET'); assert.match(s.here(), /The needle/, s.E.echo);
+    again('Put before'); await s.press('G'); await s.press('n'); assert.match(s.E.echo, /was replaced and is read again/); assert.match(s.text(), /Put before/);
+    await s.press('n'); assert.match(s.here(), /The needle/, s.E.echo);
+    await s.press('/', ...'needle'); tree.replace().you('Without it'); await s.tick(); await s.press('RET'); assert.match(s.E.echo, /That entry is no longer in this history/);
+  });
+
   test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
     const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');

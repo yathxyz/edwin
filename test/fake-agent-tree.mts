@@ -31,6 +31,8 @@ export class FakeTree {
   private step: number | null = null;
   /** What follows is the agent's next response; so is what it says after a prompt. */
   round() { this.step = null; return this; }
+  /** The transcript is written anew: other rows, counted from the first again. */
+  replace() { this.generation += "'"; this.rows = []; this.workers = []; this.turn = this.step = null; return this; }
   push(kind: string, label: string, says: string, more: Partial<Row> = {}): number {
     const id = this.rows.length + 1, heading = kind === 'turn' || label === 'Task from the parent agent';
     const row: Row = { id, key: `r${id}.0`, parent: heading ? null : this.turn, kind, label, full: says, says, error: kind === 'error', edit: false, open: 0, errors: 0, children: 0, at: this.at, ...more };
