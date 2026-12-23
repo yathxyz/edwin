@@ -196,12 +196,12 @@
     (string-append
      (agent-tree--capital
       (string-join (map (lambda (k)
-                         ;; One shell command can read several files, so only the file tools count them.
-                         (agent-tree--deed (car k) (length (cdr k))
-                                           (and (not (any (lambda (n) (string-ci=? (agent-entry-label n) "bash")) (cdr k)))
-                                                (length (delete-duplicates (map agent-entry-text (cdr k)))))))
-                       (sort (reverse kinds) (lambda (a b) (> (length a) (length b)))))
-                  ", "))
+                          ;; One shell command can read several files, so only the file tools count them.
+                          (agent-tree--deed (car k) (length (cdr k))
+                                            (and (not (any (lambda (n) (string-ci=? (agent-entry-label n) "bash")) (cdr k)))
+                                                 (length (delete-duplicates (map agent-entry-text (cdr k)))))))
+                        (sort (reverse kinds) (lambda (a b) (> (length a) (length b)))))
+                   ", "))
      (if (and (pair? starts) (pair? ends)) (string-append "  " (agent-tree--span (- (apply max ends) (apply min starts)))) ""))))
 ;; The words a message of the owner's is given to an agent in.
 (define agent-tree--direct (regexp "^Message from the owner, sent directly through Workbench:\\s*"))
@@ -689,17 +689,17 @@
             (agent-tree-open (car sent) from)
             (message "The new session started. It asks before it acts; answer it from the list of agents~a" problems))))
        (else
-          (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
-                 (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
-            (define (others rs) (filter (lambda (o) (not (agent-receipt--same? o r))) rs))
-            (cond (own (agent-tree--mail-take! own (vector #t #f (append (others (agent-tree--receipts own)) (list r)))))
-                  (here (agent-tree--sent! here (append (agent-tree--sent here) (list (cons (agent-name agent) r))))))
-            (agent-receipt--watch
-             agent r
-             (lambda (now)
-               (when (and here (not own) (agent-tree--live? here))
-                 (agent-tree--sent! here (map (lambda (s) (if (agent-receipt--same? (cdr s) now) (cons (car s) now) s)) (agent-tree--sent here)))
-                 (agent-tree--render! here))))))))
+        (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
+               (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
+          (define (others rs) (filter (lambda (o) (not (agent-receipt--same? o r))) rs))
+          (cond (own (agent-tree--mail-take! own (vector #t #f (append (others (agent-tree--receipts own)) (list r)))))
+                (here (agent-tree--sent! here (append (agent-tree--sent here) (list (cons (agent-name agent) r))))))
+          (agent-receipt--watch
+           agent r
+           (lambda (now)
+             (when (and here (not own) (agent-tree--live? here))
+               (agent-tree--sent! here (map (lambda (s) (if (agent-receipt--same? (cdr s) now) (cons (car s) now) s)) (agent-tree--sent here)))
+               (agent-tree--render! here))))))))
     #f)
   (define-command (agent-message-drop)
     "Drop the message written here (C-c C-k, ZQ)."
