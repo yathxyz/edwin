@@ -126,17 +126,17 @@
 
 ;;;; Views
 ;; LAYOUT is called with the state S and the width in columns, and gives items; START and STOP are called as the view
-;; comes and goes; MOVED with S and the node when point went to another node. KEYS is the line of keys shown for it.
-(define-record-type <session-view> (session--view number name title idea keys layout start stop moved) session-view?
+;; comes and goes; LEVELS are the words for the three levels; WORDS gives the words of a query to mark; MOVED with S and the node when point went to another node. KEYS is the line of keys shown for it.
+(define-record-type <session-view> (session--view number name title idea keys layout levels start stop moved words) session-view?
   (number session-view-number) (name session-view-name) (title session-view-title) (idea session-view-idea) (keys session-view-keys)
-  (layout session-view-layout) (start session-view-start) (stop session-view-stop) (moved session-view-moved))
+  (layout session-view-layout) (levels session-view-levels) (start session-view-start) (stop session-view-stop) (moved session-view-moved) (words session-view-words))
 (define session--views '())
 (define session-common-keys "TAB fold · S-TAB levels · / search, n N · s find · J raw · C context · F fork · ? keys")
 ;; (define-session-view! 2 'sections "Sections" "One sentence." "1-4 level · …" layout `((start . ,fn) (stop . ,fn) (moved . ,fn)))
 (define (define-session-view! number name title idea keys layout #!optional more)
   (define (given k) (let ((p (and more (not (default-object? more)) (assq k more)))) (and p (cdr p))))
   (%define-derived-mode (symbol-append 'session- name '-mode) 'session-view-mode title #f)   ; its own keys: evil-define-key 'normal 'session-NAME-mode
-  (set! session--views (sort (cons (session--view number name title idea keys layout (given 'start) (given 'stop) (given 'moved))
+  (set! session--views (sort (cons (session--view number name title idea keys layout (or (given 'levels) '("Prompts only" "Prompts and steps" "Everything down to the calls")) (given 'start) (given 'stop) (given 'moved) (or (given 'words) session--words))
                                    (remove (lambda (v) (= (session-view-number v) number)) session--views))
                              (lambda (a b) (< (session-view-number a) (session-view-number b))))))
 
@@ -158,9 +158,11 @@
 (define (si-key i) (vector-ref i 0)) (define (si-depth i) (vector-ref i 1)) (define (si-node i) (vector-ref i 2))
 (define (si-fold i) (vector-ref i 3)) (define (si-lines i) (vector-ref i 4))
 ;; Whether KEY (a node or a string) is open: the search has it open, or as the reader left it, or by the level, or DEFAULT.
-(define (ss-open? s key default)
+;; NODES are those a string stands for: the group is open while the search is at one of them or in it.
+(define (ss-open? s key default #!optional nodes)
   (let* ((n (and (sn? key) key)) (key (if n (sn-key n) key)))
     (cond ((member key (ss-forced s)) #t)
+          ((and (not (default-object? nodes)) (any (lambda (n) (or (eq? n (ss-local s 'target)) (member (sn-key n) (ss-forced s)))) nodes)) #t)
           ((hash-table-contains? (ss-folds s) key) (hash-table-ref/default (ss-folds s) key #f))
           ((and n (ss-level s)) (case (sn-kind n) ((session) #t) ((turn) (>= (ss-level s) 2)) ((step note branch) (>= (ss-level s) 3)) (else default)))
           (else default))))
@@ -212,13 +214,17 @@
 (define (session--start key)
   (let ((span (agent-tree-span key))) (and span (let skip ((p (car span))) (if (and (< p (- (cdr span) 1)) (eqv? (char-after p) #\newline)) (skip (+ p 1)) p)))))
 (define (ss-item-at s) (with-current-buffer (ss-buffer s) (let ((key (agent-tree-key))) (and key (find (lambda (i) (string=? (si-key i) key)) (ss-items s))))))
-;; The node the keys act on: that of the item at point, or of the nearest one above it.
+;; The node the keys act on: that of the item at point, or of what that is part of, or else of the nearest one above it.
 (define (ss-node-at s)
-  (let* ((i (ss-item-at s)) (before (and i (memq i (reverse (ss-items s)))))) (let ((i (and before (find si-node before)))) (and i (si-node i)))))
+  (let* ((i (ss-item-at s)) (above (if i (memq i (reverse (ss-items s))) '()))
+         (found (cond ((not i) #f) ((si-node i) i) ((find (lambda (x) (and (si-node x) (< (si-depth x) (si-depth i)))) above) => (lambda (x) x)) (else (find si-node above)))))
+    (and found (si-node found))))
 (define (ss-item-in items n) (find (lambda (i) (eq? (si-node i) n)) items))
 (define (ss-item-of s n) (ss-item-in (ss-items s) n))
-;; The item that shows N: its own or that of the innermost node around it that has one.
-(define (ss-shown s n) (let up ((n n)) (and n (or (ss-item-of s n) (up (sn-parent n))))))
+;; The item among ITEMS that shows N: its own, that of the first call of a step that has none, or that of the innermost node around it.
+(define (ss-shown-in items n)
+  (let up ((n n)) (and n (or (ss-item-in items n) (and (sn-is? n 'step) (any (lambda (c) (ss-item-in items c)) (sn-children n))) (up (sn-parent n))))))
+(define (ss-shown s n) (ss-shown-in (ss-items s) n))
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
   (with-current-buffer (ss-buffer s)
@@ -231,21 +237,22 @@
           (when i (goto-char (session--start (si-key i))) (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s)))))
       (session--paint s)
       (agent-tree-status! (if (null? (ss-hits s)) (if (string=? (ss-query s) "") "" (string-append "nothing has “" (ss-query s) "”"))
-                              (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s))))))))
+                              (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
+    (session--follow))
   #f)
 ;; What every view gets: under the hit the search is on, the words it was found by when its own lines do not have them;
 ;; and the place a fork would start.
 (define (session--marks s width items)
-  (let ((hit (ss-local s 'hit)) (words (session--words (ss-query s))) (fork (ss-fork s)))
+  (let ((hit (ss-local s 'hit)) (words ((session-view-words (ss-view s)) (ss-query s))) (fork (ss-fork s)))
     (define (fork-line)
       (let ((says "╰──▸ a new session would start here ")) (list (session-item "fork" 0 #f #f (list (list (cons (string-append says (make-string (max 0 (- (min width 100) (string-length says))) #\─)) 'session-fork)))))))
     (define (says? i) (let ((text (string-downcase (string-join (map (lambda (l) (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) l))) (si-lines i)) "\n")))) (every (lambda (w) (string-search-forward w text 0)) words)))
-    (let ((hit-item (and hit (pair? words) (let up ((n hit)) (and n (or (find (lambda (i) (eq? (si-node i) n)) items) (up (sn-parent n)))))))
-          (fork-item (and fork (not (sn-is? fork 'turn)) (let ((all (filter (lambda (i) (and (si-node i) (sn-within? (si-node i) fork))) items))) (if (pair? all) (last all) (let up ((n fork)) (and n (or (find (lambda (i) (eq? (si-node i) n)) items) (up (sn-parent n))))))))))
+    (let ((hit-item (and hit (pair? words) (ss-shown-in items hit)))
+          (fork-item (and fork (not (sn-is? fork 'turn)) (let ((all (filter (lambda (i) (and (si-node i) (sn-within? (si-node i) fork))) items))) (if (pair? all) (last all) (ss-shown-in items fork))))))
       (if (not (or hit-item fork)) items
           (append-map
            (lambda (i)
-             (append (if (and fork (sn-is? fork 'turn) (eq? i (ss-item-in items fork))) (fork-line) '())      ; the prompt written anew
+             (append (if (and fork (sn-is? fork 'turn) (eq? i (ss-shown-in items fork))) (fork-line) '())      ; the prompt written anew
                      (list i)
                      (if (and (eq? i hit-item) (not (says? i)))
                          (list (session-item (string-append (si-key i) ":found") (+ 1 (si-depth i)) #f #f
@@ -263,7 +270,7 @@
 ;; Mark the words searched for where they are seen.
 (define (session--paint s)
   (when (eq? (window-buffer (selected-window)) (ss-buffer s))
-    (let ((words (session--words (ss-query s))))
+    (let ((words ((session-view-words (ss-view s)) (ss-query s))))
       (search-highlights!
        (if (null? words) #f
            (let ((text (string-downcase (buffer-string))) (left 800))
@@ -277,13 +284,15 @@
 ;;; Going to a node: what it is folded into opens, for now or, with KEEP?, for good.
 (define (ss-reveal! s n #!optional keep?)
   (let ((path (map sn-key (let ((p (sn-path n))) (take p (- (length p) 1))))))
-    (if (and (not (default-object? keep?)) keep?) (for-each (lambda (k) (ss-fold! s k #t)) path) (ss-forced! s path))
-    (ss-render! s n)))
+    (ss-forced! s path) (ss-local! s 'target n)
+    (ss-render! s n)
+    (when (and (not (default-object? keep?)) keep?) (session--settle! s))))
 
 ;;;; Search: words in any order in everything a node says, outputs too
 (define (session-matches words) (if (null? words) '() (filter (lambda (n) (and (not (sn-is? n 'session 'branch)) (let ((t (sn-search-text n))) (every (lambda (w) (string-search-forward w t 0)) words)))) (vector->list session--order))))
 (define (session--saved s) (vector (hash-table->alist (ss-folds s)) (ss-node-at s) (ss-query s) (ss-hits s)))
 (define (session--back! s saved)
+  (ss-local! s 'target #f)
   (hash-table-clear! (ss-folds s)) (for-each (lambda (e) (hash-table-set! (ss-folds s) (car e) (cdr e))) (vector-ref saved 0))
   (ss-forced! s '()) (ss-local! s 'hit #f) (ss-query! s (vector-ref saved 2)) (ss-hits! s (vector-ref saved 3))
   (ss-render! s (vector-ref saved 1)))
@@ -377,9 +386,13 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 
 ;;;; Folds and motion
 (define (session--item) (or (ss-item-at (session-here)) (user-error "Nothing here")))
+;; What the search opened stays as it is seen.
+(define (session--settle! s)
+  (for-each (lambda (k) (ss-fold! s k #t)) (ss-forced s))
+  (for-each (lambda (i) (when (and (eq? (si-fold i) 'open) (not (and (si-node i) (string=? (si-key i) (sn-key (si-node i)))))) (ss-fold! s (si-key i) #t))) (ss-items s))
+  (ss-forced! s '()) (ss-local! s 'target #f))
 (define (session--fold-item! s i open?)
-  ;; What the search opened stays as it is seen, but for this one.
-  (for-each (lambda (k) (ss-fold! s k #t)) (ss-forced s)) (ss-forced! s '())
+  (session--settle! s)
   (ss-fold! s (si-key i) open?) (when (si-node i) (ss-fold! s (si-node i) open?))
   (ss-render! s))
 (define-command (session-toggle) "Open or close what is at point (TAB, za)." (interactive)
@@ -391,22 +404,23 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (let ((i (session--item))) (if (and (si-fold i) (not (and (si-node i) (sn-is? (si-node i) 'call)))) (session-toggle) (session-whole))))
 (define (session--items-after s i) (let ((m (memq i (ss-items s)))) (if m (cdr m) '())))
 (define (session--items-before s i) (let ((m (memq i (reverse (ss-items s))))) (if m (cdr m) '())))
-(define (session--parent s i) (find (lambda (x) (and (< (si-depth x) (si-depth i)) (si-node x))) (session--items-before s i)))
-(define (session--sibling i items) (let ((x (find (lambda (x) (and (si-node x) (<= (si-depth x) (si-depth i)))) items))) (and x (= (si-depth x) (si-depth i)) x)))
+(define (si-stop? i) (or (si-node i) (si-fold i)))     ; a group's heading is no node, but folds
+(define (session--parent s i) (find (lambda (x) (and (< (si-depth x) (si-depth i)) (si-stop? x))) (session--items-before s i)))
+(define (session--sibling i items) (let ((x (find (lambda (x) (and (si-stop? x) (<= (si-depth x) (si-depth i)))) items))) (and x (= (si-depth x) (si-depth i)) x)))
 (define (session--go i) (goto-char (session--start (si-key i))) #f)
 (define (session--walk pick none count)
   (let ((s (session-here)))
     (let loop ((i (session--item)) (left (if (number? count) (max 1 count) 1)) (moved? #f))
       (let ((next (and (> left 0) (pick s i)))) (cond (next (loop next (- left 1) #t)) (moved? (session--go i)) (else (user-error none)))))))
-(define-command (session-next #!optional n) "The next entry (C-j, ]])." (interactive "p") (session--walk (lambda (s i) (find si-node (session--items-after s i))) "The last entry" n))
-(define-command (session-previous #!optional n) "The previous entry (C-k, [[)." (interactive "p") (session--walk (lambda (s i) (find si-node (session--items-before s i))) "The first entry" n))
+(define-command (session-next #!optional n) "The next entry (C-j, ]])." (interactive "p") (session--walk (lambda (s i) (find si-stop? (session--items-after s i))) "The last entry" n))
+(define-command (session-previous #!optional n) "The previous entry (C-k, [[)." (interactive "p") (session--walk (lambda (s i) (find si-stop? (session--items-before s i))) "The first entry" n))
 (define-command (session-forward #!optional n) "The next entry of the same level (gj)." (interactive "p") (session--walk (lambda (s i) (session--sibling i (session--items-after s i))) "No next entry here" n))
 (define-command (session-backward #!optional n) "The previous entry of the same level (gk)." (interactive "p") (session--walk (lambda (s i) (session--sibling i (session--items-before s i))) "No previous entry here" n))
 (define-command (session-up #!optional n) "Up to what this is part of (gh)." (interactive "p") (session--walk session--parent "Nothing above this" n))
 (define-command (session-in) "Open what is at point, then go into it (l)." (interactive)
   (let* ((s (session-here)) (i (session--item)))
     (if (eq? (si-fold i) 'closed) (session--fold-item! s i #t)
-        (let ((next (find si-node (session--items-after s i)))) (when (and next (> (si-depth next) (si-depth i))) (session--go next)))))
+        (let ((next (find si-stop? (session--items-after s i)))) (when (and next (> (si-depth next) (si-depth i))) (session--go next)))))
   #f)
 (define-command (session-out) "Close what is at point, then go up (h)." (interactive)
   (let* ((s (session-here)) (i (session--item)))
@@ -414,8 +428,8 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   #f)
 (define (session-level! s level)
   (let ((n (ss-node-at s)))
-    (hash-table-clear! (ss-folds s)) (ss-forced! s '()) (ss-level! s level) (ss-render! s n)
-    (message (case level ((1) "Prompts only") ((2) "Prompts and steps") ((3) "Everything down to the calls") (else "Folded as at first")))))
+    (hash-table-clear! (ss-folds s)) (ss-forced! s '()) (ss-local! s 'target #f) (ss-level! s level) (ss-render! s n)
+    (message (if level (list-ref (session-view-levels (ss-view s)) (- level 1)) "Folded as at first"))))
 (define-command (session-cycle) "Only the prompts, then the steps, then the calls, then as at first (S-TAB)." (interactive)
   (let ((s (session-here))) (session-level! s (case (ss-level s) ((#f) 1) ((1) 2) ((2) 3) (else #f)))) #f)
 (define-command (session-close-all) "Only the prompts (zM)." (interactive) (session-level! (session-here) 1) #f)
@@ -437,7 +451,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-previous-error) "The previous failure ([e)." (interactive) (session--jump session--error? -1 "No earlier failure"))
 (define-command (session-next-edit) "The next edit (]d)." (interactive) (session--jump session--edit? 1 "No later edit"))
 (define-command (session-previous-edit) "The previous edit ([d)." (interactive) (session--jump session--edit? -1 "No earlier edit"))
-(define-command (session-last) "The end (G)." (interactive) (let ((s (session-here))) (session--go (last (filter si-node (ss-items s))))) #f)
+(define-command (session-last) "The end (G)." (interactive) (let ((s (session-here))) (session--go (last (filter si-stop? (ss-items s))))) #f)
 
 (define session--keys
   '((session-toggle "open or close" "TAB" "z a") (session-visit "open it; every word of a call" "RET") (session-in "open it, then go into it" "l") (session-out "close it, then go up" "h")
