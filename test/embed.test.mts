@@ -513,7 +513,7 @@ test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, as
     if (afterDd === undefined) continue;
     const before = await text();
     await press('Escape', 'd', 'd');
-    assert.equal((await text()).replace(/\n$/, ''), afterDd, `${mode}: dd`);
+    assert.equal(await text(), afterDd, `${mode}: dd`);
     await press('u');
     assert.equal(await text(), before, `${mode}: undo`);
   }

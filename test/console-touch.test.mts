@@ -108,7 +108,7 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   await key('Escape');
   await text('u');
   assert.equal(await evaluate(`${b}.text`), original);
-  assert.ok(requests.every(request => request.startsWith(url)), 'all page resources came from the static loopback server');
+  assert.deepEqual(requests.filter(request => !request.startsWith(url)), [], 'all page resources came from the static loopback server');
   await sample('editor');
   await tap(ctrl);
   assert.equal(await evaluate(`document.querySelector('${ctrl}').getAttribute('aria-pressed')`), 'true');
