@@ -1513,6 +1513,9 @@ const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Cal
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
+  // From a live evaluation, the command runs in the command loop's place: it may ask at any time.
+  const turn = Ed.keyTurn();
+  if (turn) { yield new L.S.Block(turn, 'the command loop'); Ed.keyTurn(); }
   const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
   if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
@@ -1634,7 +1637,7 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
 blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
-  const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked, owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
   owner.prompt = mine;
   let shown = true;
   const hide = () => { if (shown && owner.prompt === mine) owner.prompt = saved; shown = false; };
@@ -3371,7 +3374,7 @@ function prepareList(view: EdBuffer, single: boolean, ctx: EdLifecycleContext): 
         const rest = targets.slice(i + 1);
         const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? ` +
           `(y, n, !${rest.length ? ' also saves ' + labels(rest) : ''}, or q) `;
-        const as = Ed.startKeyRead();
+        const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
         for (;;) {
           const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true, as))?.toLowerCase();
           checkPending(target, true);
@@ -3838,7 +3841,7 @@ function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
           const choose: SchemeProcedure = async ([policy]) => {
             if (!active || asked) return signal('user-error', 'No active exit choice');
             asked = true;
-            const as = Ed.startKeyRead();
+            const keys = Ed.askKeys(), as = keys instanceof Promise ? await keys : keys;
             for (;;) {
               const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true, as))?.toLowerCase();
               check();
@@ -4179,7 +4182,7 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false, cancel?: EdPromptCancel) {
-  const as = Ed.startKeyRead();
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
     const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly, as));

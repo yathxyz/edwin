@@ -2060,6 +2060,12 @@ interface EdApi {
   nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* Begin a key read, before showing its prompt: refused if it may not read now; a guest it displaces goes first. */
   startKeyRead(as?: EdKeyReaderClass): EdKeyReaderClass;
+  /* The same for a new question. A live evaluation has to wait for the command loop first (keyTurn). */
+  askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass>;
+  keyTurn(thread?: SchemeThreadState | null): Promise<void> | null;
+  allowKeyTurns(thread: SchemeThreadState): void;
+  keyTurnSlice(thread: SchemeThreadState): () => void;
+  endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;

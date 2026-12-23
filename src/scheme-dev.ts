@@ -417,6 +417,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
   // they cannot stop at a breakpoint that needs another command to continue.
   ts.canSuspend = !environment;
   ts.liveEvaluation = !foreground;
+  if (ts.canSuspend && ts.liveEvaluation) Ed.allowKeyTurns(ts);
   if (ts.canSuspend && req.step) ts.stepper = S.createStepper('into');
   const job: Evaluation = {
     req, ts, parent, gen: dynamics ? S.withThreadDynamics(dynamics, evaluateForms) : evaluateForms(),
@@ -446,6 +447,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
 }
 function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown }) {
   Ed.finishLifecycleTask(job.ts);
+  Ed.endKeyTurn(job.ts);
   running = job.parent;
   if (!running) EdSchemeDev.highlight(null);
   let result: EdSchemeResult;
@@ -478,6 +480,7 @@ function schedule(job: Evaluation) {
 }
 function pump(job: Evaluation, input?: { value: unknown } | { error: unknown }) {
   if (running !== job || job.pause) return;
+  const settleTurn = Ed.keyTurnSlice(job.ts);
   const old = S.switchTo(job.ts), before = E.current, selected = E.sel, shown = selected?.buffer, mini = E.mini;
   E.current = job.current.minibuf || E.buffers.includes(job.current) ? job.current : before;
   let r: IteratorResult<unknown, SchemeValue> | undefined, failure: { cause: unknown } | undefined;
@@ -496,6 +499,7 @@ function pump(job: Evaluation, input?: { value: unknown } | { error: unknown }) 
     E.current = changedUI ? (E.mini ? E.minibuf : E.sel?.buffer ?? before) : before;
     S.switchTo(old);
   }
+  settleTurn();
   if (!r || r.done) { finish(job, r?.value as SchemeValue, failure); return; }
   const y = r.value;
   if (y instanceof S.StepPause) {
@@ -532,6 +536,7 @@ function cancel(job: Evaluation, close = true) {
   if (job.cancelled) return;
   job.cancelled = true;
   Ed.cancelLifecycleTask(job.ts);
+  Ed.endKeyTurn(job.ts);
   job.waiting = null;
   job.pause = null;
   const view = debugView?.job === job ? debugView : null;

@@ -5606,15 +5606,16 @@ function refuseKeyRead(): never {
    await it is not): the command loop and the command threads it runs own the keys. Any other reader is a guest: it
    gives way to an owner that arrives, and of two guests the one whose read started first reads (a minibuffer keeps
    the keys over a question asked while a command run from it worked). Threads started outside a command
-   (or for a background owner) never read, nor does a guest thread once it gave way. */
-type ThreadClass = 'owner' | 'guest' | 'refused';
+   (or for a background owner) never read, nor does a guest thread once it gave way. A live evaluation
+   (scheme-dev.ts) also runs outside the loop, but the user started it: its read waits for a turn (keyTurn). */
+type ThreadClass = 'owner' | 'guest' | 'refused' | 'live';
 const threadClass = new WeakMap<SchemeThreadState, ThreadClass>();
 const LOOP_READER: EdKeyReaderClass = { guest: false, thread: null, started: 0 };
 let readsStarted = 0;
 function keyReaderClass(): EdKeyReaderClass {
   const thread = L.S.threadState, cls = thread && threadClass.get(thread);
   if (cls === 'refused') refuseKeyRead();
-  return { guest: cls !== 'owner', thread, started: ++readsStarted };
+  return { guest: cls !== 'owner' && cls !== 'live', thread, started: ++readsStarted };
 }
 /* Take the keys for AS (from keyReaderClass, by default), refusing it if it may not, before it shows a prompt.
    A displaced guest's prompt goes at once, so the new reader's own prompt is the one it later puts back. */
@@ -5627,6 +5628,52 @@ function startKeyRead(as = keyReaderClass(), topLevel = false) {
     wakeUp();
   }
   return as;
+}
+/* The turn of a live evaluation to ask: the command loop grants it between two commands, as a deferred command that
+   lasts until endKeyTurn. So nobody else reads keys meanwhile, and the prompt never meets a command half done. */
+interface KeyTurn { granted: Promise<void>; held: boolean; asked: boolean; end(): void }
+const keyTurns = new WeakMap<SchemeThreadState, KeyTurn>();
+function allowKeyTurns(thread: SchemeThreadState) { threadClass.set(thread, 'live'); }
+/* What to wait for before THREAD may ask, or null if it may ask now or can get no turn. */
+function keyTurn(thread = L.S.threadState): Promise<void> | null {
+  if (!thread || threadClass.get(thread) !== 'live') return null;
+  let turn = keyTurns.get(thread);
+  if (!turn) {
+    const grant = Promise.withResolvers<void>(), over = Promise.withResolvers<void>();
+    const mine: KeyTurn = turn = { granted: grant.promise, held: false, asked: true, end() {
+      if (!mine.held) grant.reject(new SchemeError('quit', 'Quit', []));
+      over.resolve();
+    } };
+    keyTurns.set(thread, turn);
+    deferCommand(async () => {
+      if (keyTurns.get(thread) !== mine) return;
+      mine.held = true;
+      grant.resolve();
+      try { await waitForCommand(over.promise, thread); }
+      catch { hooks.interruptEvaluation?.(); }
+    });
+  }
+  turn.asked = true;
+  return turn.held ? null : turn.granted;
+}
+/* Call before a slice of THREAD, and the result after it: a turn the slice did not ask in again is over, so that
+   questions in a row keep the keys typed ahead for them. */
+function keyTurnSlice(thread: SchemeThreadState) {
+  const turn = keyTurns.get(thread);
+  if (turn) turn.asked = false;
+  return () => { if (turn && !turn.asked) endKeyTurn(thread); };
+}
+function endKeyTurn(thread: SchemeThreadState) {
+  const turn = keyTurns.get(thread);
+  if (!turn) return;
+  keyTurns.delete(thread);
+  turn.end();
+}
+/* startKeyRead for a new question, after the turn it may have to wait for. */
+function askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass> {
+  const as = keyReaderClass(), turn = keyTurn();
+  // Its evaluation may be cancelled between the grant and here.
+  return turn ? turn.then(() => keyTurns.has(as.thread!) ? startKeyRead(as) : quietQuit()) : startKeyRead(as);
 }
 let commandSlices = 0;
 interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
@@ -5825,7 +5872,8 @@ type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolea
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
-  const reader: KeyReader = { ...startKeyRead(opts?.topLevel ? LOOP_READER : opts?.as, opts?.topLevel), hide: opts?.hide };
+  const asked = opts?.topLevel ? startKeyRead(LOOP_READER, true) : opts?.as ? startKeyRead(opts.as) : askKeys();
+  const reader: KeyReader = { ...(asked instanceof Promise ? await asked : asked), hide: opts?.hide };
   if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
@@ -5938,7 +5986,7 @@ const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0,
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
   if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
-  const as = startKeyRead();
+  const asked = askKeys(), as = asked instanceof Promise ? await asked : asked;
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
   const input = commandInput;
@@ -6223,7 +6271,7 @@ function historyMove(d: number) {
   m.histIdx = k; const v = k < 0 ? '' : m.history[k]; E.minibuf.text = v; E.minibuf.pt = v.length;
 }
 async function readKeySeq(prompt: string) {
-  const as = startKeyRead(), owner = FS(), saved = owner.prompt;
+  const asked = askKeys(), as = asked instanceof Promise ? await asked : asked, owner = FS(), saved = owner.prompt;
   let shown: string | null = owner.prompt = prompt;
   // Put back the prompt it replaced unless another reader's is showing (or this one was already put back).
   const hide = () => { if (shown !== null && owner.prompt === shown) owner.prompt = saved; shown = null; };
@@ -6241,7 +6289,9 @@ const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>(
 async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void,
     freshInputOnly = false, reader?: EdKeyReaderClass) {
   if (cancel?.cancelled) quietQuit();
-  const as = startKeyRead(reader), owner = FS(), saved = owner.prompt, mine = prompt || '';
+  const asked = reader ? startKeyRead(reader) : askKeys(), as = asked instanceof Promise ? await asked : asked;
+  if (cancel?.cancelled) quietQuit();
+  const owner = FS(), saved = owner.prompt, mine = prompt || '';
   const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration,
     window: owner.sel, buffer: owner.sel?.buffer, validate } : undefined;
   owner.prompt = mine;
@@ -9343,7 +9393,7 @@ globalThis.Ed = {
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, schemeIndent: SCHEME_INDENT, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   appendMessages,
-  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,

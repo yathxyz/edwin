@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startEdwin } from './headless.mts';
+import type { Edwin } from './headless.mts';
 
 // The command loop owns the key reader. A task outside it that asks while the loop waits is refused, and the
 // loop keeps dispatching keys.
@@ -337,4 +338,118 @@ test('a TypeScript minibuffer keeps the keys over an outside question asked whil
   await press('RET');
   assert.equal(answer, 'a');
   assert.match(await task, refusal);
+});
+
+/* A live evaluation (M-:, C-x C-e, the REPL) runs outside the loop too, but the user started it: it may ask. */
+const dev = (globalThis as typeof globalThis & { EdSchemeDev: Edwin }).EdSchemeDev;
+function evaluate(text: string) {
+  const out: { result?: string } = {};
+  assert.ok(dev.evaluate({ text, onResult: (r: Edwin) => { out.result = r.quit ? 'quit' : r.error ?? r.printed; } }));
+  return out;
+}
+
+test('M-: shows the question of the expression, and the answer is not typed into the buffer', async () => {
+  await Ed.whenIdle();
+  const text = E.current.text;
+  await keys('M-:');
+  for (const c of '(list (y-or-n-p "Sure?"))') Ed.feedKey(c === ' ' ? 'SPC' : c, true, undefined, true);
+  await press('RET');
+  await turn(20);
+  assert.equal(E.prompt, 'Sure? (y or n) ');
+  await press('y');
+  await turn(20);
+  assert.equal(E.prompt, null);
+  assert.match(E.echo, /\(#t\)/);
+  assert.equal(E.current.text, text);
+  const before = hits();
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});
+
+test('the questions of an evaluation keep the keys typed ahead, and what follows goes to the loop', async () => {
+  await Ed.whenIdle();
+  const text = E.current.text, before = hits();
+  const out = evaluate('(let* ((a (y-or-n-p "One?")) (b (y-or-n-p "Two?")) (c (completing-read "Pick: " (list "alpha" "beta")))) (list a b c))');
+  await turn(20);
+  assert.equal(E.prompt, 'One? (y or n) ');
+  for (const k of ['y', 'n', 'b', 'e', 'RET', '<f17>']) Ed.feedKey(k, true, undefined, true);
+  await turn(50);
+  assert.equal(out.result, '(#t #f "beta")');
+  assert.equal(hits(), before + 1);
+  assert.equal(E.current.text, text);
+});
+
+test('an evaluation waits with its question until an open minibuffer is done', async () => {
+  await Ed.whenIdle();
+  await keys('M-x');
+  const mini = E.mini;
+  assert.ok(mini);
+  const out = evaluate('(y-or-n-p "Later?")');
+  await turn(20);
+  assert.equal(E.mini, mini);
+  assert.equal(E.prompt, null);
+  for (const c of 'key-reader-probe') Ed.feedKey(c, true, undefined, true);
+  await press('RET');
+  await turn(20);
+  assert.equal(E.prompt, 'Later? (y or n) ');
+  await press('n');
+  await turn(20);
+  assert.equal(out.result, '#f');
+});
+
+test('a command that an evaluation calls asks as if typed', async () => {
+  await Ed.whenIdle();
+  const out = evaluate("(call-interactively 'key-reader-ask)");
+  await turn(20);
+  assert.equal(E.prompt, 'In loop? (y or n) ');
+  await press('y');
+  await turn(20);
+  assert.ok(out.result);
+  assert.equal(ev('key-reader-answer'), true);
+  const named = evaluate("(call-interactively 'goto-line)");
+  await turn(20);
+  assert.match(E.mini!.prompt, /Goto line/);
+  await press('1'); await press('RET');
+  await turn(20);
+  assert.ok(named.result);
+});
+
+test('C-g at a question of an evaluation, or while it works between two, quits it and frees the keys', async () => {
+  await Ed.whenIdle();
+  const before = hits();
+  let out = evaluate('(y-or-n-p "Sure?")');
+  await turn(20);
+  await press('C-g');
+  await turn(20);
+  assert.equal(out.result, 'quit');
+  const parked = Promise.withResolvers<void>();
+  L.CMD('key-reader-never', '', '', '', () => { parked.resolve(); return new Promise(() => {}); });
+  out = evaluate("(call-interactively 'key-reader-never)");
+  await parked.promise;
+  Ed.feedKey('C-g', true, undefined, true);
+  await turn(30);
+  assert.equal(out.result, 'quit');
+  // Cancelled before the loop could give it a turn.
+  await keys('M-x');
+  out = evaluate('(y-or-n-p "Never shown?")');
+  await turn(20);
+  dev.interrupt();
+  await turn(20);
+  assert.equal(out.result, 'quit');
+  await press('C-g');
+  await turn(20);
+  assert.equal(E.prompt, null);
+  await press('<f17>');
+  assert.equal(hits(), before + 1);
+});
+
+test('a background task is refused while an evaluation asks', async () => {
+  await Ed.whenIdle();
+  const out = evaluate('(y-or-n-p "Mine?")');
+  await turn(20);
+  assert.match(await settle(Ed.callWithEditorIO(ev('(lambda () (y-or-n-p "Bg?"))'), [])), refusal);
+  assert.equal(E.prompt, 'Mine? (y or n) ');
+  await press('y');
+  await turn(20);
+  assert.equal(out.result, '#t');
 });

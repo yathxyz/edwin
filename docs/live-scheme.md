@@ -5,6 +5,9 @@ not buffer text: it is not saved, copied or added to undo. Editing the evaluated
 line showing the annotation removes it. The echo area also reports the value or error. Region
 and buffer evaluation return the last value. An Emacs prefix (`C-u`) inserts the printed result instead,
 including the bounded representation for long or circular values.
+In standalone Edwin an evaluation may ask, for example with `(y-or-n-p "Sure?")` or
+`(call-interactively 'goto-line)`. Its question waits until you are between two commands, and then
+has the keys until it is answered; `C-g` quits the evaluation.
 With multiple cursors, live Scheme commands run once at the primary cursor (using its region
 for region evaluation). REPL commands also run once; ordinary editing still uses all cursors.
 
