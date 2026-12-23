@@ -500,7 +500,11 @@ export async function main(argv: string[]): Promise<number | undefined> {
       process.stdout.write(`Open Edwin with this link (it works once):\n${f.link}\n`);
     } else front = await start(loadConfig(argv[1]), log);
   } catch (e) { process.stderr.write(`edwin-front: ${e.message}\n`); return 1; }
-  const quit = () => { front.stop().then(() => process.exit(0)); };
+  const quit = () => {
+    /* A request still being sent, or a tab that does not answer the close, does not hold up Ctrl-C. */
+    if (local) setTimeout(() => process.exit(0), 2000);
+    front.stop().then(() => process.exit(0));
+  };
   process.once('SIGTERM', quit);
   process.once('SIGINT', quit);
   return undefined;

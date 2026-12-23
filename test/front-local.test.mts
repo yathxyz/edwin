@@ -229,6 +229,9 @@ test('the served floor never takes the local cookie', async () => {
   assert.equal((await req(port, '/', { host: a.host, cookie })).status, 403, 'cookie and the local Host');
   await assert.rejects(upgrade(port, { host: 'edwin.example', cookie, origin: 'https://edwin.example' }).opened, /HTTP 403/);
   assert.equal((await req(port, `${LOGIN}?key=${a.key}`, { host: 'edwin.example' })).status, 403, 'no login route without the secret');
+  const login = await req(port, `${LOGIN}?key=${a.key}`, { host: 'edwin.example', 'x-edwin-proxy-secret': 'x'.repeat(48) });
+  assert.equal(login.status, 404, 'nor with it');
+  assert.equal(login.headers['set-cookie'], undefined);
 });
 
 test('nothing secret is logged', async () => {
@@ -264,6 +267,26 @@ test('edwin-front --local prints the link on stdout only, and refuses a proxy se
   assert.equal(wide.code, 1);
   assert.match(wide.err, /127\.0\.0\.1 or ::1 only/);
   assert.equal(wide.out, '');
+});
+
+test('a request still being sent does not hold up SIGTERM', async () => {
+  const front = fileURLToPath(new URL('../server/front.mts', import.meta.url));
+  const p = spawn(process.execPath, ['--no-warnings=ExperimentalWarning', front, '--local', '--web-root', web, '--edit-socket', sockPath], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const exited = new Promise<number | null>(r => p.on('exit', r));
+  try {
+    let out = '';
+    p.stdout.on('data', d => { out += d; });
+    await until(() => /key=[0-9a-f]{64}\n/.test(out), 15_000);
+    const s = net.connect(Number(new URL(out.match(/http:\/\/\S+/)![0]).port), '127.0.0.1');
+    s.on('error', () => {});
+    await new Promise<void>(r => s.once('connect', () => s.write('GET / HTTP/1.1\r\nHost: ', () => r())));
+    await new Promise(r => setTimeout(r, 100));
+    const t = Date.now();
+    p.kill('SIGTERM');
+    assert.equal(await exited, 0);
+    assert.ok(Date.now() - t < 8000, 'before the header timeout'); // headersTimeout is 10 s
+    s.destroy();
+  } finally { p.kill('SIGKILL'); }
 });
 
 test('the cookie alone fetches the static client but never opens /edit: the tab ticket is required', async () => {
