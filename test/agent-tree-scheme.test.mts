@@ -199,7 +199,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press(...'!', 'ESC'); s.fake.busy = true; await s.press('C-c', 'C-c');
     assert.match(s.E.echo, /may have started .*still starting/); assert.match(s.E.current.text, /^Prompt 2!$/, 'it is kept');
     await s.press('C-c', 'C-c');
-    assert.equal(forks().length, 2); assert.deepEqual(forks()[0].body, forks()[1].body, 'the same fork is asked for again');
+    assert.equal(s.fake.forks.length, 1, 'one session'); assert.equal(forks().length, 2); assert.deepEqual(forks()[0].body, forks()[1].body, 'the same fork is asked for again');
     assert.deepEqual([forks()[0].path, forks()[0].body!.text], ['/v1/observed/o_x/fork', 'Prompt 2!']); assert.equal(tree.rows.find(r => r.key === forks()[0].body!.node)!.full, 'Prompt 2');
     assert.equal(s.E.current.name, '*Agent Went another way*', s.E.echo); assert.match(s.text(), /Prompt 2!\n[^]*On it/); assert.match(s.E.echo, /asks before it acts.*list of agents$/);
     await s.press('b');
@@ -227,9 +227,9 @@ for (const mode of ['direct', 'gen'] as const) {
     s.go('Prompt 100'); await s.press('C'); assert.match(s.text(), /^What the model had before  Prompt 100\n396 entries/); assert.doesNotMatch(s.text(), /^.*  Prompt 100\n[^]*  Prompt 100\n/);
     await s.press('F'); assert.equal(s.E.current.text, 'Prompt 100'); assert.match(s.E.current.name, /^\*Fork after: contents 99 1/);
     assert.match(s.E.echo, /^Files are not put back, and the new session asks before it acts\. Left out of the draft: 2 files\.$/);
-    await s.press('ESC'); s.fake.failing = true; await s.press('C-c', 'C-c'); assert.match(s.E.echo, /did not start: no such directory/); assert.doesNotMatch(s.E.echo, /may have/); assert.equal(s.E.current.text, 'Prompt 100', 'it is kept');
+    await s.press('ESC'); s.fake.failing = true; await s.press('C-c', 'C-c'); assert.match(s.E.echo, /did not start: no such directory/); assert.doesNotMatch(s.E.echo, /may have/); assert.equal(s.E.current.text, 'Prompt 100', 'it is kept'); assert.equal(s.fake.forks.length, 0);
     s.fake.configErrors = [{ id: 'model', value: 'made-up', code: 'bad_option', error: 'the agent does not offer made-up' }];
-    await s.press('C-c', 'C-c'); assert.equal(posts().length, 2); assert.equal(posts()[1].body!.node, tree.rows.find(r => r.full === 'Prompt 100')!.key);
+    await s.press('C-c', 'C-c'); assert.equal(posts().length, 2); assert.equal(s.fake.forks.length, 1); assert.equal(posts()[1].body!.node, tree.rows.find(r => r.full === 'Prompt 100')!.key);
     assert.equal(s.E.current.name, '*Agent Went another way*'); assert.match(s.E.echo, /not as before: model: the agent does not offer made-up$/);
     // Where none can start the view still opens, and says why; a history replaced since is no context of this one.
     s.Ed.setWindowBuffer(lens); s.E.current = lens; tree.forks = 'a call of that round has no result yet'; await s.press('C');

@@ -16,10 +16,13 @@ export class FakeAgentHub {
   messages = new Map<string, FakeMessages>();
   /** What a fork could not keep of the original's settings. */
   configErrors: Json[] = [];
-  /** Answer the next fork as one that did not start. */
+  /** The next fork does not start: no session is made. */
   failing = false;
-  /** Answer the next fork as one that is still starting. */
+  /** The next fork is made and still starting. */
   busy = false;
+  /** The next fork starts, but its answer is lost. */
+  losing = false;
+  get forks() { return [...this.sessions.keys()].filter(sid => sid.startsWith('fork_')); }
   journals = new Map<string, Json[]>();
   calls: { method: string; path: string; body: Json | undefined }[] = [];
   forwarded: { sid: string; epoch: number; action: string }[] = [];
@@ -92,11 +95,12 @@ export class FakeAgentHub {
       }
       if (method === 'POST' && action === '/fork' && !query && this.trees.get(sid)?.forks === true) {
         if (!body || Object.keys(body).sort().join() !== 'key,node,revision,text') return badBody();
+        if (this.failing) { this.failing = false; return reply(502, { error: 'the fork did not start: no such directory' }); }
         const fork = 'fork_' + body.key.replace(/-/g, '').slice(0, 24), made = !this.sessions.has(fork);
         if (made) this.add(fork, [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: body.text }] }]);
         if (this.busy) { this.busy = false; return reply(409, { error: 'the fork is still starting; send it again', code: 'busy' }); }
         if (!this.trees.has('o_fork')) { const tree = this.report('o_fork', { title: 'Went another way', wbSession: fork }); tree.head = { name: 'Went another way', state: 'running', trail: [] }; tree.you(body.text); tree.says('On it'); }
-        if (this.failing) { this.failing = false; return reply(502, { error: 'the fork did not start: no such directory' }); }
+        if (this.losing) { this.losing = false; res.destroy(); return; }
         return reply(made ? 201 : 200, { sid: fork, observed: 'o_fork', session: { ...this.sessions.get(fork), title: 'Went another way' }, configErrors: this.configErrors });
       }
       const inbox = this.messages.get(sid);
