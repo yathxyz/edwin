@@ -398,6 +398,18 @@ for (const mode of ['direct', 'gen'] as const) {
     tree.says('After the fault'); await s.tick(); assert.match(s.text(), /After the fault/);
   });
 
+  test(`${mode}: reading a history again ends while it grows by a page of turns with every answer`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); return tree; });
+    const request = s.owner.request;
+    let asked = 0;
+    // It stops growing at last, so that a reading without an end fails here and does not hang.
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('children=') && ++asked < 9) for (let i = 1; i <= 256; i++) tree.you(`Grown ${asked}.${i}`); return request(...a); };
+    await s.press('r'); assert.equal(asked, 1, 'pages of turns'); assert.match(s.text(), /Prompt 2/);
+    s.owner.request = request; await s.tick();
+    assert.match(s.text(), /Grown 1\.1$/m); assert.match(s.text(), /Grown 1\.256$/m); assert.doesNotMatch(s.text(), /not loaded/);
+  });
+
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
