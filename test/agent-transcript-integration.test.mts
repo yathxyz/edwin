@@ -9,6 +9,7 @@ import { FakeAgentHub } from './fake-agent-hub.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import { transcriptFixture } from './agent-render-fixture.mts';
 import { AgentSessions } from '../server/agent-sessions.mts';
+import { FakeMessages } from './fake-agent-tree.mts';
 import { Transcript, type TranscriptReply } from '../server/agent-transcript.mts';
 import type { Server } from '../server/main.mts';
 const { createHost, loadEdwin } = createRequire(import.meta.url)('../src/host-node.cts');
@@ -198,6 +199,16 @@ test('resource bounds: only a few reads of histories run at a time, and one entr
   const refused = (await done).filter(r => r.status === 'rejected');
   assert.equal(refused.length, 7); assert.ok(refused.every(r => /history queue at its 64-waiter limit/.test(String(r.reason)))); assert.equal(most, 4); assert.equal(backend.histories.active, 0);
   assert.equal(await backend.treeText('o', { body: long, revision }), 'x'.repeat(4 * 1024 * 1024) + '\n[cut: the entry is longer]\n');
+});
+
+test('messages without an answer are never forgotten for a new one: at the limit that is refused', async t => {
+  const { backend, stub } = await boundsFixture(t); stub.report('o');
+  const inbox: FakeMessages = stub.messages.get('o')!, unsure = /may have arrived.*does not send them twice/;
+  for (let i = 0; i < 1024; i++) { inbox.lose = true; await assert.rejects(backend.message('o', `message ${i}`), unsure); }
+  await assert.rejects(backend.message('o', 'one more'), /Nothing was sent: 1024 messages have no answer yet/); assert.equal(inbox.messages.length, 1024);
+  for (const i of [0, 1023]) assert.equal((await backend.message('o', `message ${i}`)).id, 'm' + (i + 1));
+  assert.equal(inbox.messages.length, 1024, 'each arrived once');
+  await backend.message('o', 'one more'); assert.equal(inbox.messages.length, 1025);
 });
 
 for (const stream of [false, true]) test(`resource bounds: drip cannot prolong the absolute ${stream ? 'snapshot' : 'journal request'} deadline`, { timeout: 15000 }, async t => {

@@ -699,15 +699,17 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   private unanswered = new Map<string, string>();
   async message(id: string, text: string): Promise<Json> {
     if (typeof text !== 'string' || !text.trim() || byteLength(text) > 8192) throw new Error('A message is 1 to 8192 bytes and not blank');
-    return this.once(`observed/${sidOf(id)}/message`, { text }, e => e.status >= 400 && e.status < 500,
+    return this.once(`observed/${sidOf(id)}/message`, { text }, {}, e => e.status >= 400 && e.status < 500,
       'The message may have arrived', 'sending the same words again does not send them twice');
   }
-  private async once(route: string, body: Json, refused: (e: Json) => boolean, unsure: string, again: string): Promise<Json> {
-    const what = JSON.stringify([route, body]), key = this.unanswered.get(what) ?? crypto.randomUUID();
-    if (this.unanswered.size >= REGISTRY_LIMIT) this.unanswered.delete(this.unanswered.keys().next().value!);
+  /** SAID names the message; MORE goes with it and may differ when it is sent again. */
+  private async once(route: string, said: Json, more: Json, refused: (e: Json) => boolean, unsure: string, again: string): Promise<Json> {
+    const what = JSON.stringify([route, said]), key = this.unanswered.get(what) ?? crypto.randomUUID();
+    // Forgetting one of these could send its words twice, so a new one is refused instead.
+    if (this.unanswered.size >= REGISTRY_LIMIT && !this.unanswered.has(what)) throw new Error(`Nothing was sent: ${REGISTRY_LIMIT} messages have no answer yet`);
     this.unanswered.set(what, key);
     try {
-      const reply = await this.request('POST', route, { ...body, key });
+      const reply = await this.request('POST', route, { ...said, ...more, key });
       this.unanswered.delete(what); return reply;
     } catch (e) {
       if (refused(e)) { this.unanswered.delete(what); throw e; }
@@ -727,7 +729,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       and 502 when it did not start. */
   async fork(id: string, { node, revision, text }: Json): Promise<Json> {
     if (typeof node !== 'string' || typeof revision !== 'string' || typeof text !== 'string' || !text.trim() || byteLength(text) > 65536) throw new Error('A fork takes an entry and a prompt of 1 to 65536 bytes');
-    const reply = await this.once(`observed/${sidOf(id)}/fork`, { node, revision, text }, e => e.status >= 400 && e.status < 500 && e.code !== 'busy' || e.status === 502,
+    const reply = await this.once(`observed/${sidOf(id)}/fork`, { node, text }, { revision }, e => e.status >= 400 && e.status < 500 && e.code !== 'busy' || e.status === 502,
       'The fork may have started', 'sending the same words again does not start a second one');
     sidOf(reply?.sid); return reply;
   }

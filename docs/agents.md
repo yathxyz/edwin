@@ -58,7 +58,7 @@ it is what came before the prompt. `F` there, or straight from the tree, writes 
 keeps just that, in a window titled `Fork after: ...`; your own prompt is the draft. Files are not put back, and the new
 session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
 it asks is answered from its row in the list. When no session can start from an entry, both say why. After a lost answer
-send the same words again: that does not start a second session.
+send the same words again: until Edwin, or the daemon it is attached to, ends, that does not start a second session.
 
 ## Messages
 
