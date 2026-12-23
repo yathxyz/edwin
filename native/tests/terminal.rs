@@ -2928,7 +2928,7 @@ fn a_start_loads_almost_nothing_after_the_snapshot() {
     assert_eq!(loaded, [
         "brain-status", "native/module-manager", "native/remote-files",
         // Installed with the agent settings of edit.json.
-        "agent-transcript.scm", "agent-prompts.scm", "agent-sessions.scm",
+        "agent-transcript.scm", "agent-prompts.scm", "agent-tree.scm", "agent-sessions.scm",
         "native/recovery",
     ]);
 }
