@@ -6,7 +6,8 @@ helpers at any depth. It reads their history as a tree and writes to them. The w
 
 ## The list
 
-`M-x agent-sessions` (`C-c a l`) lists the agents: who, state, what it is doing, project, host, harness and model.
+`M-x agent-sessions` (`C-c a l`) lists the agents: who, state, project, what it is doing, host, harness and model.
+Lines do not wrap; a narrow window shows the first columns.
 Those waiting for an answer come first, ended ones last and mostly folded. Helpers stand under the agent that
 started them; TAB on their line shows all of them or only those at work.
 

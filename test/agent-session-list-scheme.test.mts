@@ -18,6 +18,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.open();
     const ids = () => s.lines().slice(2, -1).map(l => l.split(' ')[0]);
     assert.deepEqual(ids(), ['asking', 'busy', 'Reported', 'quiet', 'Ended', 'gone-7', 'gone-6', 'gone-5', 'gone-4', 'gone-3']);
+    assert.equal(s.L.evalText('truncate-lines'), true, 'an agent is one line however narrow the window');
     assert.match(s.lines()[0], /^Agents — /);
     assert.match(s.lines()[s.at('Ended —') - 1], /Ended — 5 of 7 shown \[e \/ TAB: show all/);
     assert.match(s.lines()[2], /^asking +waiting for permission /);

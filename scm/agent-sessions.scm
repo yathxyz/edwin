@@ -4,9 +4,10 @@
 ;;; the groups are replaced, and aligns the cells it returns, each cut to its column's width with controls blanked.
 ;;; Wherever a string is laid out here, (TEXT . FACE) gives it a face.
 
-;; (LABEL . WIDTH) for each column, at most 16 and each at most 256 columns wide.
+;; (LABEL . WIDTH) for each column, at most 16 and each at most 256 columns wide. Lines do not wrap: what matters less
+;; stands further right, where a narrow window ends.
 (define agent-sessions-columns
-  '(("AGENT" . 56) ("STATE" . 24) ("ACTIVITY" . 40) ("PROJECT" . 20) ("HOST" . 12) ("HARNESS" . 10) ("MODEL" . 18)))
+  '(("AGENT" . 56) ("STATE" . 24) ("PROJECT" . 20) ("ACTIVITY" . 40) ("HOST" . 12) ("HARNESS" . 10) ("MODEL" . 18)))
 ;; (GROUP . SHOWN) in display order: a number shows only that many rows of the group until the list is expanded.
 (define agent-sessions-groups '((waiting . #f) (active . #f) (exited . 5)))
 
@@ -35,8 +36,9 @@
                   (agent-state-words (cond ((and waiting? (not (string-prefix? "waiting" state))) "waiting_permission")
                                            ((and over? (not (assoc state agent-sessions-states))) "ended")
                                            (else state)))
+                  (vector-ref row 6)
                   (if waiting? (cons (vector-ref row 7) 'dired-mark) (quiet (vector-ref row 7)))
-                  (vector-ref row 6) (quiet (vector-ref row 5)) (quiet (vector-ref row 3)) (quiet (vector-ref row 4))))))
+                  (quiet (vector-ref row 5)) (quiet (vector-ref row 3)) (quiet (vector-ref row 4))))))
 ;; An agent's name, with the task it was given and, for a helper, what kind it is.
 (define (agent-sessions-name row)
   (let ((name (vector-ref row 11)) (kind (vector-ref row 12)) (task (vector-ref row 13)))

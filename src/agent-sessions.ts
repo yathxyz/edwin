@@ -269,6 +269,7 @@ async function openList(display: boolean): Promise<EdBuffer> {
   if (!list || !E.buffers.includes(list.buffer)) {
     const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
     b.id = LIST_ID; Ed.switchMajorMode(b, 'agent-sessions-mode'); b.readOnly = true; b.evilState = 'motion';
+    Ed.makeLocal(b, 'truncate-lines'); b.locals!.set('truncate-lines', true);
     list = { buffer: b, data: null, status: '', rows: [], forest: [], shown: [], groupLines: [], expanded: false, cache: new Map(), layout: false, shape: '' };
   }
   if (list.data !== data) {

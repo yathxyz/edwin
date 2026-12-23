@@ -199,7 +199,7 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   assert.equal(initial.rows.find(r => r.id === 'o_reported')!.exited, false, 'a reported completed turn is not an ended session');
   assert.match(lines[6], /Ended — 5 of 8 shown \[e \/ TAB: show all\]/);
   const header = lines[1], at = (label: string) => header.indexOf(label);
-  assert.match(header, /^AGENT +STATE +ACTIVITY +PROJECT +HOST +HARNESS +MODEL$/);
+  assert.match(header, /^AGENT +STATE +PROJECT +ACTIVITY +HOST +HARNESS +MODEL$/);
   for (const r of initial.rows) {
     for (const label of ['STATE', 'ACTIVITY', 'PROJECT', 'HOST', 'HARNESS', 'MODEL']) assert.equal(r.text.slice(at(label) - 2, at(label)), '  ', 'cells pad to one width per column');
     assert.equal(/^waiting for/.test(r.text.slice(at('STATE'))), r.waiting);
