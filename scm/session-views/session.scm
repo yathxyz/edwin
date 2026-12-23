@@ -518,12 +518,14 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
       (unless (agent-same? agent main) (agent-tree-open agent (current-buffer)))
       (let ((id (cond (row (agent-entry-id row)) ((sn-is? place 'helper) (agent-entry-parent (sn-row place))) (else #f))))
         (when id (agent-tree--reveal (agent-tree--here) #t id) (recenter-point 'center))))))
-;; Tell the view when point went to another node.
+;; Tell the view when point went to another node, or the words to mark are others.
 (define (session--follow)
   (let ((s session--state))
-    (when (and s (not (eq? (ss-node-at s) (ss-at s))))
-      (ss-at! s (ss-node-at s))
-      (when (session-view-moved (ss-view s)) ((session-view-moved (ss-view s)) s (ss-at s))))))
+    (when (and s (session-view-moved (ss-view s)))
+      (let ((n (ss-node-at s)) (at (ss-at s)))
+        (unless (and at (eq? (car at) n) (string=? (cdr at) (ss-query s)))
+          (ss-at! s (cons n (ss-query s)))
+          ((session-view-moved (ss-view s)) s n))))))
 (add-hook! 'post-command-hook session--follow)
 ;; The width changed: lay out again.
 (add-hook! 'window-configuration-change-hook
