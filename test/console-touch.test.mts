@@ -108,7 +108,8 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   await key('Escape');
   await text('u');
   assert.equal(await evaluate(`${b}.text`), original);
-  assert.deepEqual(requests.filter(request => !request.startsWith(url)), [], 'all page resources came from the static loopback server');
+  // The page builds its worker script (the word index of completion) itself, as a blob: of its own origin.
+  assert.deepEqual(requests.filter(request => !request.startsWith(url) && !request.startsWith('blob:' + url)), [], 'all page resources came from the static loopback server');
   await sample('editor');
   await tap(ctrl);
   assert.equal(await evaluate(`document.querySelector('${ctrl}').getAttribute('aria-pressed')`), 'true');
