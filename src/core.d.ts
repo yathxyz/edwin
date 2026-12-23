@@ -1855,7 +1855,8 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
-  installAgentTree(steer: boolean): void;
+  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
+  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -1864,7 +1865,7 @@ interface EdApi {
   };
   agentSessions: {
     rpc(cmd: string, args?: unknown[]): Promise<unknown>;
-    /* the owner's commands, in the daemon or in this process */
+    /* the owner's commands but those that send a message or a fork, in the daemon or in this process */
     call(cmd: string, args?: unknown[]): Promise<unknown>;
     show(id: string): Promise<EdBuffer>;
     open(sid: string, epoch?: number): Promise<EdBuffer>;

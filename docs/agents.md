@@ -63,8 +63,14 @@ send the same words again: until Edwin, or the daemon it is attached to, ends, t
 ## Messages
 
 `P` opens a window for the message. Its name says who it is for. `C-c C-c` or `ZZ` sends, `C-c C-k` or `ZQ` drops the
-message; leaving the window another way keeps it as that agent's draft until Edwin ends. Sending takes a key pressed in
-that window, or a fresh `y` when a command asks for it, so neither Scheme nor a page can send alone.
+message; leaving the window another way keeps it as that agent's draft until Edwin ends. In Edwin only that window
+sends, and it takes a key pressed there. When Scheme, a macro or a timer starts the command, it asks first, and only a
+`y` pressed after the question sends. `Ed.agentSessions.rpc`, which pages use, refuses messages and forks. A daemon
+asks nothing: where `agentHub.steer` is on, every program admitted to it may send.
+
+After `C-g` the message is still on its way. When it has arrived, its window closes; if you have written more there, that
+stays, not sent. After a lost answer send the same words again: they arrive once. That promise holds until Edwin, or the
+daemon it is attached to, ends. With 1024 messages unanswered, a new one is refused.
 
 The message then stands at the end of the agent's history with what Workbench knows of it: not asked for yet, handed
 over and when, missed because the agent ended, or unknown. It gives way to the agent's own record of it once there is

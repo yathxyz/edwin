@@ -1,6 +1,6 @@
 /* An agent's history and the messages sent to it, for scm/agent-tree.scm. Scheme names an agent only by an opaque
    handle: a session list ROW, or an AGENT that came with a page of history. It gets bounded plain data and lays it out. */
-globalThis.Ed.installAgentTree = function (steer: boolean) {
+globalThis.Ed.installAgentTree = function (steer, send) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 const { signal, intern } = L;
@@ -144,7 +144,7 @@ if (steer) {
     const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
     if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${l.fork.after.slice(0, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
     sending.add(to);
-    const reply = await (l.fork ? api().call('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : api().call('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
+    const reply = await (l.fork ? send('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : send('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
     // Meanwhile the text may have been changed, or its window closed and opened again: only what was sent goes.
     if (drafts.get(to) === said) drafts.delete(to);
     const now = [...letters].find(([, l]) => address(l) === to);

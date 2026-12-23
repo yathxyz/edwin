@@ -44,6 +44,12 @@ async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
     await L.call(cmd, pos === undefined ? [b] : [b, pos + 1]);
     return { bufferId: b.id, point: b.pt, folds: (b.folds || []).map(f => ({ s: f.s, e: f.e })) };
   }
+  return ask(cmd, args);
+}
+/* What pages and the other agent commands may ask of the owner. A message or a fork goes out only from the window it is
+   written in, so only that has CALL itself (agent-tree.ts). */
+async function ask(cmd: string, args: unknown[] = []): Promise<unknown> {
+  if (cmd === 'agent-message' || cmd === 'agent-fork') return signal('user-error', `${cmd} is sent only from the window the message is written in`);
   return call(cmd, args);
 }
 /* The daemon's commands, or the in-process owner's. */
@@ -379,7 +385,7 @@ function inFrame() {
   const frame = here();
   return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
 }
-Ed.agentSessions = { rpc, call, show, open, selected, isList, state, onChange, target, still, inFrame, reported, isRow: x => rows.has(x as object) };
+Ed.agentSessions = { rpc, call: ask, show, open, selected, isList, state, onChange, target, still, inFrame, reported, isRow: x => rows.has(x as object) };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
@@ -492,6 +498,6 @@ H.bufferMeta = (b, locals, ver) => {
   }
 };
 Ed.MODE_NAMES['agent-sessions-mode'] = 'Agent Sessions';
-Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer); Ed.installAgentTree(steer);
+Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer); Ed.installAgentTree(steer, call);
 try { L.evalText("(require 'agent-sessions)"); } catch (e) { Ed.message(`Error in agent-sessions.scm: ${Ed.errorText(e)}`); }
 };

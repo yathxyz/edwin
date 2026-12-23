@@ -266,6 +266,11 @@ for (const mode of ['direct', 'gen'] as const) {
     inbox.steerable = false; inbox.reason = 'its mod is not answering'; await s.press('P');
     assert.match(s.E.echo, /Messages cannot reach Page work: its mod is not answering/); assert.ok(s.E.current === lens);
     await refused(() => s.run('(agent-compose-send)'), /No message is being written here/);
+    // Nor do pages, by the entry they have.
+    inbox.steerable = true; tree.forks = true;
+    for (const entry of ['rpc', 'call']) for (const [cmd, ...args] of [['agent-message', 'o_x', 'hi'], ['agent-fork', 'o_x', { node: 'r1.0', revision: 'g1:1.0', text: 'hi' }]] as [string, ...unknown[]][])
+      await refused(() => s.Ed.agentSessions[entry](cmd, args), /is sent only from the window the message is written in/);
+    assert.equal(sent().length, 1);
   });
 
   test(`${mode}: a long history loads what is asked for; a replaced transcript is read again`, async t => {
