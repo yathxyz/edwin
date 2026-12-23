@@ -936,7 +936,7 @@ function displayRoot(f = FS()): EdWindowNode | null {
     const p: EdSplit = node.parent;
     let copy = tree.copies.get(p);
     if (!copy) tree.copies.set(p, copy = new Split(p.dir, []));
-    copy.children.length = p.children.length;
+    copy.children.length = p.children.length; copy.sizes = p.sizes;
     for (let i = 0; i < p.children.length; i++) copy.children[i] = p.children[i] === node ? view : p.children[i];
     view = copy; node = p;
   }
@@ -1048,7 +1048,7 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   const nw = new Window(w.buffer); nw.pt = w.buffer.pt; nw.start = w.start;
   const axis = dir === 'right' ? 'h' : 'v';
   const p = w.parent;
-  if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; }
+  if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; p.sizes = undefined; }
   else { const parent = w.parent; const sp = new Split(axis, [w, nw]); sp.parent = parent; if (!parent) E.root = sp; else parent.children[parent.children.indexOf(w)] = sp; }
   Ed.layouts?.changed();
   return nw;
@@ -1068,15 +1068,44 @@ function discardWindowState(w: EdWindow) {
   for (const entry of w.jumps) entry?.marker.release();
   w.jumps = []; w.jumpIdx = 0;
 }
+function detachWindow(w: EdWindow) {
+  const p = w.parent!;
+  p.children.splice(p.children.indexOf(w), 1); p.sizes = undefined;
+  if (p.children.length === 1) replaceNode(p, p.children[0]);
+}
+/* The checks and the winner entry of a command that moves W in the tree. */
+function rearrange(w: EdWindow) {
+  requireWindow(w);
+  if (E.root === w) signal('user-error', 'No other window');
+  if (Ed.tabs.isTransient(FS().tab)) signal('user-error', 'Cannot rearrange linked panes');
+  saveWinConfig();
+}
+function rearranged() { E.restoreScroll = true; Ed.layouts?.changed(); scheduleRender(); }
+function exchangeWindows(a: EdWindow, b: EdWindow) {
+  requireWindow(b); rearrange(a);
+  const p = a.parent!, q = b.parent!, i = p.children.indexOf(a), j = q.children.indexOf(b);
+  p.children[i] = b; q.children[j] = a;
+  a.parent = q; b.parent = p;
+  rearranged();
+}
+/* Give W the whole of one edge of the frame. */
+function moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean) {
+  rearrange(w);
+  detachWindow(w);
+  const root = E.root!;
+  if (root instanceof Split && root.dir === dir) {
+    root.children.splice(first ? 0 : root.children.length, 0, w); root.sizes = undefined;
+    w.parent = root;
+  } else E.root = new Split(dir, first ? [w, root] : [root, w]);
+  rearranged();
+}
 function deleteWindow(w: EdWindow | null, checkpoint = true) {
   w = w || E.sel!;
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
-  const p = w.parent!;
-  p.children.splice(p.children.indexOf(w), 1);
-  if (p.children.length === 1) replaceNode(p, p.children[0]);
+  detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
   if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
   Ed.layouts?.changed();
@@ -1112,7 +1141,7 @@ function winConfig(f: EdFrameState) {
   const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? {
     windowId: n.id, name: n.buffer.name, ref: bufferLive(n.buffer) ? bufferHandle(n.buffer) : { source: null },
     pt: n === f.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === f.sel, popup: n.popup,
-  } : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
+  } : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap), sizes: (n as EdSplit).sizes };
   return snap(f.wroot!);
 }
 function saveWinConfig() {
@@ -7612,7 +7641,7 @@ function notifyLayoutChange() {
    window-configuration-change-hook. */
 function windowLayout() {
   if (!E.root) return '';
-  const walk = (n: EdWindow | Split): string => (n instanceof Split ? n.dir + '(' + n.children.map(walk).join(',') + ')' : n.id + ':' + (n.buffer ? n.buffer.id : 0));
+  const walk = (n: EdWindow | Split): string => (n instanceof Split ? n.dir + (n.sizes ?? '') + '(' + n.children.map(walk).join(',') + ')' : n.id + ':' + (n.buffer ? n.buffer.id : 0));
   return walk(E.root);
 }
 /* Run FN as a callback outside any command (a thread result): its edits become one undo step,
@@ -8613,6 +8642,10 @@ function watchWindowDom(el: HTMLElement, visible: boolean) {
 /* Outside redisplay this lays out the real windows for geometry queries. */
 function ensureWindowDom(view = E.root!) {
   const root = $('windows')!, doc = root.ownerDocument;
+  const grow = (el: HTMLElement, size?: number) => {
+    const value = size === undefined ? '' : String(size);
+    if (el.style.flexGrow !== value) { el.style.flexGrow = value; sizeChanged(); }
+  };
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
       if (!node.el) {
@@ -8629,6 +8662,7 @@ function ensureWindowDom(view = E.root!) {
     if (!node.el) { node.el = doc.createElement('div'); }
     node.el.className = 'split ' + (node as EdSplit).dir;
     const kids = (node as EdSplit).children.map(build);
+    kids.forEach((kid, i) => grow(kid, (node as EdSplit).sizes?.[i]));
     // Keep children in order; move or append as needed without rebuilding their contents.
     for (let i = 0; i < kids.length; i++) if (node.el.children[i] !== kids[i]) {
       node.el.insertBefore(kids[i], node.el.children[i] || null);
@@ -9316,7 +9350,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

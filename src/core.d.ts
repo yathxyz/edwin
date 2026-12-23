@@ -1123,10 +1123,12 @@ interface EdWindow extends SchemeForeign {
 interface EdSplit {
   dir: 'h' | 'v';
   children: (EdWindow | EdSplit)[];
+  sizes?: number[]; // the children's shares after a resize; without it they are equal
   parent: EdSplit | null;
   el: HTMLElement | null;
 }
 type EdWindowNode = EdWindow | EdSplit;
+interface EdWindowRect { win: EdWindow; left: number; top: number; right: number; bottom: number }
 interface EdWindowConstructor {
   new(buffer: EdBuffer): EdWindow;
   prototype: EdWindow;
@@ -1395,7 +1397,7 @@ interface EdSearchPaint {
 /* Native entries in a tab's winner history. */
 type EdWinConfig =
   | { dir?: undefined; windowId: number; ref: EdBufferHandle; name: string; pt: number; start: number; sel: boolean; popup: boolean }
-  | { dir: 'h' | 'v'; children: EdWinConfig[] };
+  | { dir: 'h' | 'v'; children: EdWinConfig[]; sizes?: number[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
   o: number;
@@ -2152,6 +2154,8 @@ interface EdApi {
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
+  exchangeWindows(a: EdWindow, b: EdWindow): void;
+  moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean): void;
   deleteWindow(w: EdWindow, checkpoint?: boolean): void;
   discardWindowState(w: EdWindow): void;
   deleteOtherWindows(w: EdWindow): void;
@@ -3083,6 +3087,9 @@ interface EdDisplayApi {
   wrapBreak(first: number, overflow: number, lastSpace: number): number;
   textColumns(w: EdWindow): number;
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
+  windowRects(): EdWindowRect[];
+  resizeWindow(w: EdWindow, dir: 'h' | 'v', delta: number): void;
+  balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;

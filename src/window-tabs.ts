@@ -397,7 +397,12 @@ function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState
       !matches(r.entry, activeTabPlan[2])) return signal('invalid-layout', 'Plan does not restore the specified window history entry');
   const inverse = Ed.winConfig(f);
   const notice = skipped && `Skipped killed buffer(s): ${[...skipped].join(', ')}`;
-  return () => { into.push(inverse); from.pop(); if (notice) f.echo = notice; };
+  const resize = (n: EdWinConfig, node: EdWindowNode) => {
+    if (!n.dir || node instanceof Ed.Window) return;
+    node.sizes = n.sizes;
+    n.children.forEach((child, i) => resize(child, node.children[i]));
+  };
+  return () => { resize(r.entry, tab.wroot!); into.push(inverse); from.pop(); if (notice) f.echo = notice; };
 }
 
 Ed.tabs = { items, dom, click, switchProject, frameSelected, finishRemoval, requireIdle, newGenerated, updateGenerated, collectGenerated,

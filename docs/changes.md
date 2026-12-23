@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
+  state in every buffer: the agenda, lists, help, node views. Insert and Emacs state keep their keys, and so do the
+  buffers whose `C-j` and `C-k` step through sections or revisions (git status, a revision, a jj change, the time
+  machine); `C-w j` and `C-w k` move there. What the keys did in Normal state: help is `SPC h` (new: `SPC h c` names a
+  key's command, `SPC h w` finds a command's keys), recentring is `zz`, and `*scratch*` evaluates with `C-j` in
+  Insert state.
+- `C-w h j k l` and `windmove-*` work in the terminal and the desktop window. They always said "No window left".
+- New window keys, as in Vim: `C-w x` exchanges a window with the next, `C-w H J K L` moves it to an edge, `C-w + - > <`
+  resizes it by a count and `C-w =` makes the windows equal again. Opening or closing a window makes its row or
+  column equal too. `:h` lists them. For your own commands: `exchange-windows`, `move-window-to-edge`,
+  `resize-window`, `balance-windows`, and `window-geometry` now answers in every kind of frame.
+
 ## 0.23.0
 
 - `edwin --web`: attached Edwin in your own browser, with no proxy. It starts your edwind (or uses the one

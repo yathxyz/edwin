@@ -1387,18 +1387,24 @@ CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one 
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
+const windowArg = (w: SchemeValue): EdWindow => w instanceof Ed.Window ? w : signal('wrong-type-argument', 'expected a window, got', w);
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
-  const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
-  if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
-  if (preview) Ed.scheduleRender();
-  const rows: SchemeValue[] = [];
-  for (const w of windows) {
-    if (!w.el) continue;
-    const r = w.el.getBoundingClientRect();
-    rows.push([w, r.left, r.top, r.right, r.bottom]);
-  }
-  return listOf(rows);
+  return listOf(Ed.display.windowRects().map(r => [r.win, r.left, r.top, r.right, r.bottom] as SchemeValue));
 });
+D('exchange-windows', 'WINDOW OTHER', 'Let two windows of the selected tab change places.', ([a, b]) => { Ed.exchangeWindows(windowArg(a), windowArg(b)); return false; });
+D('move-window-to-edge', 'WINDOW EDGE', 'Give WINDOW the whole left, right, top or bottom edge of the frame.', ([w, edge]) => {
+  const at = ['left', 'right', 'top', 'bottom'].indexOf(edge instanceof Sym ? edge.name : '');
+  if (at < 0) signal('wrong-type-argument', 'expected left, right, top or bottom, got', edge);
+  Ed.moveWindowToEdge(windowArg(w), at < 2 ? 'h' : 'v', at % 2 === 0);
+  return false;
+});
+D('resize-window', 'WINDOW COLUMNS ROWS', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it.', ([w, cols, rows]) => {
+  const win = windowArg(w), across = num(cols), down = num(rows);
+  if (across) Ed.display.resizeWindow(win, 'h', across);
+  if (down) Ed.display.resizeWindow(win, 'v', down);
+  return false;
+});
+CMD('balance-windows', '', '', 'Share the room of the frame equally between its windows again (C-w =).', () => { Ed.display.balanceWindows(); return false; });
 alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
 
 /* ---------- keymaps ---------- */

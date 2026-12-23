@@ -38,6 +38,41 @@
 (alias! 'evil-window-up 'windmove-up)
 (alias! 'evil-window-down 'windmove-down)
 
+(define-command (evil-window-exchange)
+  "Exchange the window with the next one, or the last with the one before it (C-w x)."
+  (let* ((w (selected-window)) (rest (cdr (memq w (window-list))))
+         (other (if (pair? rest) (car rest) (window--before w))))
+    (unless other (user-error "No other window"))
+    (exchange-windows w other)
+    ;; As in Vim, the cursor stays where it is on the screen.
+    (select-window other))
+  #f)
+(define (window--before w)
+  (let loop ((windows (window-list)) (before #f))
+    (if (eq? (car windows) w) before (loop (cdr windows) (car windows)))))
+
+(define-command (evil-window-move-far-left) "Move the window to the left edge, at full height (C-w H)."
+  (move-window-to-edge (selected-window) 'left))
+(define-command (evil-window-move-far-right) "Move the window to the right edge, at full height (C-w L)."
+  (move-window-to-edge (selected-window) 'right))
+(define-command (evil-window-move-very-top) "Move the window to the top, at full width (C-w K)."
+  (move-window-to-edge (selected-window) 'top))
+(define-command (evil-window-move-very-bottom) "Move the window to the bottom, at full width (C-w J)."
+  (move-window-to-edge (selected-window) 'bottom))
+
+(define-command (evil-window-increase-height count) "Make the window COUNT rows taller (C-w +)."
+  (interactive "p")
+  (resize-window (selected-window) 0 count))
+(define-command (evil-window-decrease-height count) "Make the window COUNT rows shorter (C-w -)."
+  (interactive "p")
+  (resize-window (selected-window) 0 (- count)))
+(define-command (evil-window-increase-width count) "Make the window COUNT columns wider (C-w >)."
+  (interactive "p")
+  (resize-window (selected-window) count 0))
+(define-command (evil-window-decrease-width count) "Make the window COUNT columns narrower (C-w <)."
+  (interactive "p")
+  (resize-window (selected-window) (- count) 0))
+
 (define-command (evil-window-rotate-downwards)
   "Rotate the buffers through the windows (C-w r)."
   (let ((windows (window-list)))

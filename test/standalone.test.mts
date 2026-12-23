@@ -51,6 +51,7 @@ test('requiring notmuch in a standalone browser explains how to reach a mailbox 
 
 test('the standalone page honors saved Scheme scratch settings before showing the buffer', async t => {
   const result = await inStandalonePage(t, `
+    win.L.evalText('(evil-insert-state)');
     const b = Ed.E.current, evaluate = Ed.lookupKey(Ed.kbd('C-j'), b);
     return JSON.stringify([b.name, b.mode, b.text, b.modified, evaluate === win.L.intern('eval-print-last-sexp')]);
   `, false, {
@@ -443,4 +444,41 @@ test('page vertical motion keeps the visual column in right-to-left rows', async
     return JSON.stringify([b.pt, Math.abs(x() - before) < 1]);
   `);
   assert.deepEqual(JSON.parse(result), [5, true]);
+});
+
+test('window keys move, resize, exchange and equalize the windows of a page', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    const box = w => { const r = w.el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+    const a = E.sel, c = Ed.splitWindow(a, 'below'), b = Ed.splitWindow(a, 'right');
+    await press('ESC');
+    const visits = [];
+    for (const k of ['C-l', 'C-j', 'C-k', 'C-l', 'C-h']) { await press(k); visits.push([a, b, c].indexOf(E.sel)); }
+    const equal = [a, b, c].map(box), m = Ed.metrics(a);
+    await press('3 C-w > 2 C-w +');
+    const sized = [a, b, c].map(box);
+    await press('C-w =');
+    const again = [a, b, c].map(box);
+    await press('C-w L');
+    const edge = [a, b, c].map(box), selected = E.sel === a;
+    await press('C-w c');
+    const upper = Ed.windowList()[0], rows = () => { Ed.render(); return upper.el.offsetHeight; }, steps = [rows()];
+    win.L.evalText("(begin (resize-window (car (window-list)) 0 1) (resize-window (car (window-list)) 0 1))");
+    steps.push(rows());
+    E.frame.root.style.transform = 'scale(0.5)';
+    win.L.evalText("(resize-window (car (window-list)) 0 2)");
+    steps.push(rows());
+    return JSON.stringify({ visits, equal, sized, again, edge, selected, steps, ch: m.ch, lh: m.lh, left: Ed.windowList().length, shown: doc.querySelectorAll('#windows .win').length });
+  `));
+  const near = (x: number, y: number) => assert.ok(Math.abs(x - y) <= 1.5, `${x} is not near ${y}`);
+  assert.deepEqual(result.visits, [1, 2, 0, 1, 0]);
+  const [a, , c] = result.equal, [a2, b2, c2] = result.sized;
+  near(a2.w - a.w, 3 * result.ch); near(a2.h - a.h, 2 * result.lh); near(c.h - c2.h, 2 * result.lh); near(b2.h, a2.h);
+  assert.deepEqual(result.again, result.equal);
+  assert.ok(result.selected);
+  near(result.edge[0].h, a.h + c.h); near(result.edge[0].x, result.edge[1].w);
+  near(result.steps[1] - result.steps[0], 2 * result.lh); near(result.steps[2] - result.steps[1], 2 * result.lh);
+  assert.equal(result.left, 2);
+  assert.equal(result.shown, 2);
 });

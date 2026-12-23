@@ -32,7 +32,7 @@ and native primitive implementations may not be available to visit.
 ## REPL
 
 `RET` submits complete input and inserts a newline when the Scheme reader needs more input.
-`C-j` inserts a newline unconditionally. `M-p` and `M-n` browse input history, retained across
+`C-j` in Insert state inserts a newline unconditionally. `M-p` and `M-n` browse input history, retained across
 sessions; `TAB` completes a bound name and shows documentation beside the candidates.
 `C-c C-i` opens the inspector on the last successful REPL result, even after later source
 evaluations. `RET` enters the part on the current line and `l` goes back. In an attached
