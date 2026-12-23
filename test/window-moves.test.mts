@@ -240,3 +240,62 @@ for (const { name, layout, sizes, to } of MOVES) {
     }
   });
 }
+
+test('undoing the arrangement brings back windows that fit only as they are drawn', async t => {
+  const { size } = await grid(t);
+  await keys('C-w o');
+  size.rows = 13;
+  await keys('C-w s C-w j C-w v C-w s C-w s');
+  Ed.selectWindow(Ed.windowList()[0]);
+  await keys('4 C-w -');
+  size.rows = 9;
+  const heights = () => { const rects = Ed.display.windowRects() as Edwin[]; return rects.map(r => r.bottom - r.top); };
+  const before = heights();
+  assert.deepEqual(before, [2, 2, 2, 2, 6]);
+  await keys('C-w L');
+  await keys('C-w u');
+  assert.deepEqual(heights(), before, E.echo);
+  size.rows = 8; // One row fewer than they need.
+  await keys('C-w L');
+  await keys('C-w u');
+  assert.match(E.echo, /Not enough room/);
+});
+
+test('a resize and an equalizing are steps of their own to undo; the same key again is the same step', async t => {
+  const { at } = await grid(t), steps = [at()];
+  for (const change of ['5 C-w >', 'C-w + C-w + C-w +', 'C-w -', 'C-w =', 'C-w <', 'C-w v']) { await keys(change); steps.push(at()); }
+  const last = steps.pop()!;
+  for (const step of steps.reverse()) { await keys('C-w u'); assert.deepEqual(at(), step); }
+  for (let i = 0; i < 6; i++) await keys('C-w C-r');
+  assert.deepEqual(at(), last);
+});
+
+test('a resize or an equalizing that changes nothing leaves no step to undo', async t => {
+  const { at } = await grid(t), depth = () => E.winHistory.length, before = depth();
+  await keys('C-w =');
+  assert.equal(depth(), before);
+  await keys('9 9 9 C-w > 9 9 9 C-w +');
+  const sized = at();
+  assert.equal(depth(), before + 2);
+  await keys('C-w > C-w +');
+  assert.equal(depth(), before + 2);
+  await keys('C-w l C-w h');
+  ev('(resize-window (selected-window) -3 -3)');
+  assert.equal(depth(), before + 3, 'both directions are one step');
+  await keys('C-w u');
+  assert.deepEqual(at(), sized);
+});
+
+test('a temporary window configuration keeps the sizes', async t => {
+  const { at } = await grid(t);
+  const save = () => { L.resetOps(); return L.call('%window-configuration-save', []); };
+  const restore = (saved: unknown) => { L.resetOps(); L.call('%window-configuration-restore!', [saved]); };
+  const equal = at(), first = save();
+  await keys('5 C-w > 3 C-w +');
+  const sized = at(), second = save();
+  await keys('C-w o');
+  restore(second);
+  assert.deepEqual(at(), sized);
+  restore(first);
+  assert.deepEqual(at(), equal);
+});

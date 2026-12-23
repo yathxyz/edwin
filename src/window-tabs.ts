@@ -372,6 +372,26 @@ L.D('%layout-history-entry', 'TOKEN DIRECTION', 'Peek at the active tab’s undo
   if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-history-entry expects TOKEN and DIRECTION');
   return historyEntry(args[0], args[1]);
 });
+/* The sizes of a window tree, apart from its windows, and a tree of the same shape given them. */
+type Sizes = { dir?: undefined } | { dir: 'h' | 'v'; sizes?: number[]; children: Sizes[] };
+class SavedSizes {
+  readonly root: Sizes;
+  constructor(root: Sizes) { this.root = root; }
+  __print() { return '#<window-sizes>'; }
+}
+const sizesOf = (n: EdWindowNode): Sizes => n instanceof Ed.Window ? {} : { dir: n.dir, sizes: n.sizes, children: n.children.map(sizesOf) };
+function setSizes(n: Sizes, node: EdWindowNode) {
+  if (!n.dir || node instanceof Ed.Window) return;
+  node.sizes = n.sizes;
+  n.children.forEach((child, i) => setSizes(child, node.children[i]));
+}
+L.D('%window-sizes', '', 'The sizes of the windows of the active tab, for %set-window-sizes!.', () => new SavedSizes(sizesOf(frame().tab.wroot!)) as unknown as SchemeValue);
+L.D('%set-window-sizes!', 'SIZES', 'Give the active tab, arranged as it was then, the sizes from %window-sizes.', ([saved]: SchemeValue[]) => {
+  if (!((saved as unknown) instanceof SavedSizes)) return signal('wrong-type-argument', 'Expected window sizes, got', saved);
+  setSizes((saved as unknown as SavedSizes).root, frame().tab.wroot!);
+  Ed.scheduleRender();
+  return false;
+});
 function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState, activeTabPlan: SchemeValue) {
   const r = Array.isArray(receipt) && historyReceipts.get(receipt);
   if (!r || r.token !== token) return signal('invalid-layout', 'Invalid window history receipt');
@@ -397,12 +417,7 @@ function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState
       !matches(r.entry, activeTabPlan[2])) return signal('invalid-layout', 'Plan does not restore the specified window history entry');
   const inverse = Ed.winConfig(f);
   const notice = skipped && `Skipped killed buffer(s): ${[...skipped].join(', ')}`;
-  const resize = (n: EdWinConfig, node: EdWindowNode) => {
-    if (!n.dir || node instanceof Ed.Window) return;
-    node.sizes = n.sizes;
-    n.children.forEach((child, i) => resize(child, node.children[i]));
-  };
-  return () => { resize(r.entry, tab.wroot!); into.push(inverse); from.pop(); if (notice) f.echo = notice; };
+  return () => { setSizes(r.entry, tab.wroot!); into.push(inverse); from.pop(); if (notice) f.echo = notice; };
 }
 
 Ed.tabs = { items, dom, click, switchProject, frameSelected, finishRemoval, requireIdle, newGenerated, updateGenerated, collectGenerated,

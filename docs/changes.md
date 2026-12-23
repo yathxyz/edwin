@@ -13,7 +13,8 @@
   In the browser they could pass over a row or column.
 - New window keys, as in Vim: `C-w x` exchanges a window with the next, `C-w H J K L` moves it to an edge, `C-w + - > <`
   resizes it by a count and `C-w =` makes the windows equal again. Opening or closing a window makes its row or
-  column equal too. `:h` lists them. For your own commands: `exchange-windows`, `move-window-to-edge`,
+  column equal too. `C-w u` undoes each of them; the same resize key pressed again is one step. `:h` lists them.
+  For your own commands: `exchange-windows`, `move-window-to-edge`,
   `resize-window`, `balance-windows`, and `window-geometry` now answers in every kind of frame.
 - A Scheme evaluation can ask you: `(y-or-n-p "Sure?")` at `M-:`, `C-x C-e` or in the REPL shows its question and gets
   the answer; it was refused with "Background tasks cannot read keys". The question comes when the command or

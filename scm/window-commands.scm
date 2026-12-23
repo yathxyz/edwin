@@ -92,9 +92,8 @@
 (define (layout--fit node cols rows selected keep! skip!)
   (define (contains? k)
     (or (eq? k selected) (and (= (vector-length k) 2) (vector-index contains? (vector-ref k 1)))))
-  (cond ((not cols) (layout--leaves! node keep!) node)
+  (cond ((or (not cols) (%layout-fits? node cols rows)) (layout--leaves! node keep!) node)
         ((or (< cols 1) (< rows 2)) (skip! node "no room") #f)
-        ((not (= (vector-length node) 2)) (keep! node) node)
         (else
          (let* ((h? (string=? (vector-ref node 0) "h")) (kids (vector-ref node 1)) (len (vector-length kids))
                 (n (min len (if h? (quotient (+ cols 1) 2) (quotient rows 2))))
@@ -159,7 +158,7 @@
          (plan (vector-ref snap 1)) (i (vector-ref plan 1)) (tab (vector-ref (vector-ref plan 2) i))
          (root (window--config-map (lambda (leaf) (%layout-save-view token (vector-ref leaf 0))) (vector-ref tab 2)))
          (key (vector)))
-    (hash-table-set! window--configurations key (vector (%layout-tab-id token i) (vector-ref tab 1) root))
+    (hash-table-set! window--configurations key (vector (%layout-tab-id token i) (vector-ref tab 1) root (%window-sizes)))
     key))
 
 (define (%window-configuration-restore! key)
@@ -173,7 +172,9 @@
            (skipped (layout--fit-tab! token (vector-length tabs) tab)))
       (vector-set! tabs i tab)
       (frame-layout-apply! token plan)
-      (when (pair? skipped) (message "Skipped (no room): ~a" (string-join skipped "; ")))
+      (if (pair? skipped)
+          (message "Skipped (no room): ~a" (string-join skipped "; "))
+          (%set-window-sizes! (vector-ref saved 3)))
       #f)))
 
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))

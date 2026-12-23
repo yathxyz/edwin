@@ -1128,6 +1128,8 @@ interface EdSplit {
   el: HTMLElement | null;
 }
 type EdWindowNode = EdWindow | EdSplit;
+/* A window tree, or the vectors of a layout plan (frame-layout.ts): a split is #(DIR CHILDREN), a window longer. */
+type EdPaneTree = EdWindowNode | readonly unknown[];
 interface EdWindowRect { win: EdWindow; left: number; top: number; right: number; bottom: number }
 interface EdWindowConstructor {
   new(buffer: EdBuffer): EdWindow;
@@ -2067,9 +2069,9 @@ interface EdApi {
   keyTurn(): EdKeyTurn | null;
   allowKeyTurns(thread: SchemeThreadState): void;
   keyTurnSlice(thread: SchemeThreadState): () => void;
+  keyTurnAsks(thread: SchemeThreadState): boolean;
   endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
-  keyTurnAsks(thread: SchemeThreadState): boolean;
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
   abortMini(): void;
@@ -3097,7 +3099,8 @@ interface EdDisplayApi {
   textColumns(w: EdWindow): number;
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   windowRects(): EdWindowRect[];
-  resizeWindow(w: EdWindow, dir: 'h' | 'v', delta: number): void;
+  fits(tree: EdPaneTree, cols: number, rows: number): boolean;
+  resizeWindow(w: EdWindow, cols: number, rows: number): void;
   balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;

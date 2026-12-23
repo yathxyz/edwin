@@ -1399,9 +1399,7 @@ D('move-window-to-edge', 'WINDOW EDGE', 'Give WINDOW the whole left, right, top 
   return false;
 });
 D('resize-window', 'WINDOW COLUMNS ROWS', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it.', ([w, cols, rows]) => {
-  const win = windowArg(w), across = num(cols), down = num(rows);
-  if (across) Ed.display.resizeWindow(win, 'h', across);
-  if (down) Ed.display.resizeWindow(win, 'v', down);
+  Ed.display.resizeWindow(windowArg(w), num(cols), num(rows));
   return false;
 });
 CMD('balance-windows', '', '', 'Share the room of the frame equally between its windows again (C-w =).', () => { Ed.display.balanceWindows(); return false; });

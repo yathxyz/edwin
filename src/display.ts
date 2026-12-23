@@ -614,11 +614,14 @@ function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): 
     restrictionStart: b.restriction?.s, restrictionEnd: b.restriction?.e, map: [] };
 }
 /* The cells NODE needs in direction DIR: a column, or a text row and a modeline, for each window, and the dividers. */
-function least(node: EdWindowNode, dir: 'h' | 'v'): number {
-  if (node instanceof Ed.Window) return dir === 'h' ? 1 : 2;
-  const each = node.children.map(child => least(child, dir));
-  return node.dir === dir ? each.reduce((a, b) => a + b, dir === 'h' ? each.length - 1 : 0) : Math.max(...each);
+function least(node: EdPaneTree, dir: 'h' | 'v'): number {
+  const split = node instanceof Ed.Split ? node : Array.isArray(node) && node.length === 2 ? { dir: node[0], children: node[1] as EdPaneTree[] } : null;
+  if (!split) return dir === 'h' ? 1 : 2;
+  const each = split.children.map(child => least(child, dir));
+  return split.dir === dir ? each.reduce((a, b) => a + b, dir === 'h' ? each.length - 1 : 0) : Math.max(...each);
 }
+/* Whether layout can draw every window of TREE: shares gives each what it needs if there is enough for all. */
+const fits = (tree: EdPaneTree, cols: number, rows: number) => least(tree, 'h') <= cols && least(tree, 'v') <= rows;
 /* The cells each child of SPLIT gets of ROOM: equal shares, or in proportion to the sizes a resize left. Then a
    child that would get less than it needs takes the rest from the roomiest. */
 function shares(split: EdSplit, room: number): number[] {
@@ -691,10 +694,10 @@ function windowRects(): EdWindowRect[] {
   }
   return out;
 }
-/* Give W DELTA more columns (DIR h) or rows (v), or fewer: its nearest neighbours in that direction pay first,
-   the later ones before the earlier, down to what they need; what W gives up goes to one neighbour. */
-function resizeWindow(w: EdWindow, dir: 'h' | 'v', delta: number) {
-  Ed.requireWindow(w);
+/* The sizes that give W DELTA more columns (DIR h) or rows (v), or fewer, or null if there is nothing to give (on a
+   hidden page nothing has a size): its nearest neighbours in that direction pay first, the later ones before the
+   earlier, down to what they need; what W gives up goes to one neighbour. */
+function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
   let node: EdWindowNode = w;
   while (node.parent && node.parent.dir !== dir) node = node.parent;
   const split = node.parent;
@@ -708,6 +711,7 @@ function resizeWindow(w: EdWindow, dir: 'h' | 'v', delta: number) {
   });
   const spare = kids.map((kid, i) => Math.max(0, sizes[i] - least(kid, dir) * unit));
   const others = [...kids.keys()].filter(i => i > at).concat([...kids.keys()].filter(i => i < at).reverse());
+  const before = sizes[at];
   let want = delta * unit;
   if (want < 0) {
     want = Math.min(-want, spare[at]);
@@ -716,13 +720,30 @@ function resizeWindow(w: EdWindow, dir: 'h' | 'v', delta: number) {
     const take = Math.min(want, spare[i]);
     sizes[i] -= take; sizes[at] += take; want -= take;
   }
-  split.sizes = sizes;
+  return Math.abs(sizes[at] - before) >= 0.5 ? { split, sizes } : null; // half a pixel is rounding
+}
+let lastResize: { command: typeof E.thisCommand; step: EdWinConfig | undefined } | undefined;
+function resizeWindow(w: EdWindow, cols: number, rows: number) {
+  Ed.requireWindow(w);
+  const changes = [cols ? resized(w, 'h', cols) : null, rows ? resized(w, 'v', rows) : null].filter(change => change !== null);
+  if (!changes.length) return;
+  // The same resize command again is the same step to undo.
+  const command = E.thisCommand;
+  if (!lastResize || lastResize.command !== command || E.lastCommand !== command || E.winHistory.at(-1) !== lastResize.step) {
+    Ed.saveWinConfig();
+    lastResize = { command, step: E.winHistory.at(-1) };
+  }
+  for (const { split, sizes } of changes) split.sizes = sizes;
   Ed.scheduleRender();
 }
 /* Equal shares again in every split of the frame. */
 function balanceWindows() {
-  const walk = (node: EdWindowNode) => { if (node instanceof Ed.Split) { node.sizes = undefined; node.children.forEach(walk); } };
+  const sized: EdSplit[] = [];
+  const walk = (node: EdWindowNode) => { if (node instanceof Ed.Split) { if (node.sizes) sized.push(node); node.children.forEach(walk); } };
   walk(E.root!);
+  if (!sized.length) return;
+  Ed.saveWinConfig();
+  for (const split of sized) split.sizes = undefined;
   Ed.scheduleRender();
 }
 const SHAPES: Record<string, EdCursorShape> = { '': 'box', bar: 'bar', hbar: 'hbar', half: 'half' };
@@ -1642,5 +1663,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

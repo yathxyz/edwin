@@ -482,3 +482,34 @@ test('window keys move, resize, exchange and equalize the windows of a page', as
   assert.equal(result.left, 2);
   assert.equal(result.shown, 2);
 });
+
+test('window keys of a page stop at the next window, and a hidden page cannot resize one', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    await press('q');
+    const a = E.sel, b = Ed.splitWindow(a, 'below'), d = Ed.splitWindow(b, 'below'), c = Ed.splitWindow(b, 'right');
+    const names = new Map([[a, 'a'], [b, 'b'], [c, 'c'], [d, 'd']]), visits = [];
+    for (const from of [a, b, c, d]) {
+      let to = '';
+      for (const k of ['C-h', 'C-j', 'C-k', 'C-l']) { Ed.selectWindow(from); await press(k); to += names.get(E.sel); }
+      visits.push(to);
+    }
+    const heights = () => { Ed.render(); return [a, b, c, d].map(w => w.el.offsetHeight); };
+    const before = heights(), depth = E.winHistory.length, root = E.frame.root;
+    root.style.display = 'none';
+    win.L.evalText('(resize-window (selected-window) 0 1)');
+    root.style.display = '';
+    const after = heights(), hidden = E.winHistory.length - depth;
+    await press('3 C-w +');
+    const taller = heights();
+    await press('C-w u');
+    return JSON.stringify({ visits, before, after, hidden, taller, undone: heights() });
+  `));
+  assert.deepEqual(result.visits, ['abaa', 'bdac', 'bdac', 'ddbd']);
+  assert.ok(result.before.every((h: number) => h > 0));
+  assert.deepEqual(result.after, result.before);
+  assert.equal(result.hidden, 0);
+  assert.notDeepEqual(result.taller, result.before);
+  assert.deepEqual(result.undone, result.before);
+});
