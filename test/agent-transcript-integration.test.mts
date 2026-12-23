@@ -180,12 +180,24 @@ test('resource bounds: a saturated journal queue refuses excess readers before s
   stub.handle = async (req, res) => { await release.promise; await handle(req, res); };
   const reads = Array.from({ length: 75 }, () => backend.readEvents('slow', 0, () => true));
   const done = Promise.allSettled(reads);
-  const queued = backend.journalWaiters.length; release.resolve();
+  const queued = backend.journals.waiters.length; release.resolve();
   const results = await done;
   assert.ok(queued <= 64);
   const refused = results.filter(r => r.status === 'rejected');
   assert.ok(refused.length > 0 && refused.every(r => /queue.*limit/i.test(String(r.reason))));
-  assert.equal(stub.calls.length, results.length - refused.length); assert.equal(backend.journalActive, 0);
+  assert.equal(stub.calls.length, results.length - refused.length); assert.equal(backend.journals.active, 0);
+});
+
+test('resource bounds: only a few reads of histories run at a time, and one entry ends at its limit', async t => {
+  const { backend, stub } = await boundsFixture(t), tree = stub.report('o'), release = Promise.withResolvers<void>(), handle = stub.handle.bind(stub);
+  let now = 0, most = 0;
+  stub.handle = async (req, res) => { most = Math.max(most, ++now); await release.promise; await handle(req, res); now--; };
+  const small = tree.push('message', 'Assistant', 'x'.repeat(20_000)), long = tree.push('message', 'Assistant', 'x'.repeat(4 * 1024 * 1024 + 5)), revision = 'g1:2.0';
+  const done = Promise.allSettled(Array.from({ length: 75 }, (_, i) => i % 2 ? backend.tree('o', {}) : backend.treeText('o', { body: small, revision })));
+  await until(() => now >= 4); await sleep(50); assert.equal(now, 4); release.resolve();
+  const refused = (await done).filter(r => r.status === 'rejected');
+  assert.equal(refused.length, 7); assert.ok(refused.every(r => /history queue at its 64-waiter limit/.test(String(r.reason)))); assert.equal(most, 4); assert.equal(backend.histories.active, 0);
+  assert.equal(await backend.treeText('o', { body: long, revision }), 'x'.repeat(4 * 1024 * 1024) + '\n[cut: the entry is longer]\n');
 });
 
 for (const stream of [false, true]) test(`resource bounds: drip cannot prolong the absolute ${stream ? 'snapshot' : 'journal request'} deadline`, { timeout: 15000 }, async t => {
@@ -224,7 +236,7 @@ for (const stream of [false, true]) test(`resource bounds: drip cannot prolong t
   await result;
   await closed.promise;
   if (stream) assert.match(backend.status, /snapshot.*deadline/i);
-  else assert.equal(backend.journalActive, 0);
+  else assert.equal(backend.journals.active, 0);
 });
 
 for (const facts of [false, true]) test(`resource bounds: ${facts ? 'facts' : 'replay'} disagreement backs off, then recovers without a new summary`, async t => {

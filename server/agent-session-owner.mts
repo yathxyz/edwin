@@ -77,12 +77,26 @@ const TREE_FIELDS: Record<string, RegExp> = {
   limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/,
 };
 const TREE_BODY = 4 * 1024 * 1024;
-const RESPONSE_LIMIT = 32 * 1024 * 1024, SSE_LIMIT = 1024 * 1024, JOURNAL_READS = 4;
+const RESPONSE_LIMIT = 32 * 1024 * 1024, SSE_LIMIT = 1024 * 1024, READS = 4;
 const REQUEST_TIMEOUT = 45000, SNAPSHOT_TIMEOUT = 40000;
-const JOURNAL_WAITERS = 64, REGISTRY_LIMIT = 1024, EPOCH_READS = 3;
+const READ_WAITERS = 64, REGISTRY_LIMIT = 1024, EPOCH_READS = 3;
 const REGISTRY_FULL = 'Agent hub registry exceeds the 1024-record limit';
 const SSE_OVERSIZE = 'Agent hub SSE event exceeds the 1 MiB limit';
 const retryDelay = (attempt: number) => Math.min(5000, 250 * 2 ** Math.min(attempt, 5));
+interface Turns { active: number; waiters: (() => void)[] }
+/** Run READ as one of the few at a time that TURNS allows: each may hold a whole response. */
+async function inTurn<T>(turns: Turns, what: string, read: () => Promise<T>): Promise<T> {
+  if (turns.active >= READS) {
+    if (turns.waiters.length >= READ_WAITERS) throw new Error(`Agent ${what} queue at its ${READ_WAITERS}-waiter limit`);
+    await new Promise<void>(resolve => turns.waiters.push(resolve));
+  }
+  else turns.active++;
+  try { return await read(); }
+  finally {
+    const next = turns.waiters.shift();
+    if (next) next(); else turns.active--;
+  }
+}
 class EpochDisagreement extends Error {
   constructor() { super('Agent journal and registry epochs disagree; backing off'); }
 }
@@ -151,8 +165,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   retries: RetryQueue = new Map();
   factRetries: RetryQueue = new Map();
   replayErrors = new Map<string, string>();
-  journalActive = 0;
-  journalWaiters: (() => void)[] = [];
+  journals: Turns = { active: 0, waiters: [] };
+  histories: Turns = { active: 0, waiters: [] };
   offKill: () => void;
   transcripts = new Map<string, Transcript>();
   replaying = new Map<string, Promise<void>>();
@@ -284,21 +298,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   }
   async readEvents(sid: string, since: number, valid: () => boolean): Promise<TranscriptReply> {
     sidOf(sid); cursorOf(since);
-    if (this.journalActive >= JOURNAL_READS) {
-      if (this.journalWaiters.length >= JOURNAL_WAITERS) throw new Error('Agent journal queue at its 64-waiter limit');
-      await new Promise<void>(resolve => this.journalWaiters.push(resolve));
-    }
-    else this.journalActive++;
-    try {
+    return inTurn(this.journals, 'journal', async () => {
       if (this.stopped || !valid()) throw new Error('Agent view was closed; reopen it');
       const reply = await this.request('GET', `sessions/${sid}/events?since=${since}`) as TranscriptReply;
       cursorOf(reply.head); cursorOf(reply.from);
       for (const e of reply.events) cursorOf(e.seq);
       return reply;
-    } finally {
-      const next = this.journalWaiters.shift();
-      if (next) next(); else this.journalActive--;
-    }
+    });
   }
   start() { if (this.config && !this.stopped) void this.follow(++this.generation); }
   async follow(gen: number) {
@@ -666,10 +672,14 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       }
     }
   }
+  private treeRead(id: string, query: Json): Promise<Json> {
+    const route = treeRoute(id, query);
+    return inTurn(this.histories, 'history', () => this.request('GET', route));
+  }
   /** The history of a reported session or of a helper of it, one bounded page of rows or search hits at a time;
       {stale} when the transcript was replaced since the page QUERY's revision names. */
   async tree(id: string, query: Json): Promise<Json> {
-    const page: Json = await this.request('GET', treeRoute(id, query)).catch(e => { if (e?.status === 409) return { stale: true }; throw e; });
+    const page: Json = await this.treeRead(id, query).catch(e => { if (e?.status === 409) return { stale: true }; throw e; });
     if (!page.stale && !Array.isArray(page.nodes) && !Array.isArray(page.hits)) throw new Error('Agent hub answered no page of history');
     return page;
   }
@@ -678,10 +688,10 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const parts: string[] = [];
     let size = 0;
     for (let offset: number | null = 0; offset !== null;) {
-      const reply: Json = await this.request('GET', treeRoute(id, { ...query, offset }));
+      const reply: Json = await this.treeRead(id, { ...query, offset });
       if (typeof reply.text !== 'string' || reply.next !== null && !(Number.isSafeInteger(reply.next) && reply.next > offset)) throw new Error('Agent hub answered no text for that entry');
-      parts.push(reply.text); offset = reply.next;
       if ((size += reply.text.length) > TREE_BODY) { parts.push('\n[cut: the entry is longer]\n'); break; }
+      parts.push(reply.text); offset = reply.next;
     }
     return parts.join('');
   }
@@ -706,7 +716,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   }
   /** What the model had in front of it at the row QUERY.context, a page of it at a time, and whether a new session can start there. */
   async context(id: string, query: Json): Promise<Json> {
-    const page: Json = await this.request('GET', treeRoute(id, query)).catch(e => {
+    const page: Json = await this.treeRead(id, query).catch(e => {
       throw e?.status === 400 ? new Error('Context and forks are not available yet: this Workbench is too old to give them')
         : e?.status === 409 ? new Error('This history was replaced; read it again (r)') : e;
     });
