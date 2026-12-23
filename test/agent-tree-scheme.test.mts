@@ -342,6 +342,10 @@ for (const mode of ['direct', 'gen'] as const) {
     const closed = async (then: string[]) => { await s.press('P', ...'two', 'ESC'); await send(); await type('C-g'); if (then.length) await type(...then); s.Ed.retireOwnedBuffer(s.E.current, () => true); s.L.evalText('(delete-other-windows)'); };
     await closed([]); await answered(); await s.press('P'); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
     await closed(['A', '?', 'ESC']); await answered(); await s.press('P'); assert.equal(s.E.current.text, 'two?'); await s.press('ESC', 'Z', 'Q');
+    // A draft that was opened again, changed and sent is no draft any more.
+    await s.press('P', ...'three', 'ESC'); s.Ed.retireOwnedBuffer(s.E.current, () => true); s.L.evalText('(delete-other-windows)');
+    await s.press('P'); assert.equal(s.E.current.text, 'three'); await s.press('!', 'ESC'); await send(); await answered(); assert.equal(sent().at(-1), 'three!');
+    await s.press('P'); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
     // A new session does not open over what is written since.
     s.go('Turn 2 step 1'); await s.press('F', ...'go on', 'ESC'); const fork = s.E.current; await send(); s.L.evalText('(insert "more ")');
     await answered(); assert.ok(s.E.current === fork, s.E.current.name); assert.match(fork.text, /more /); assert.match(s.E.echo, /The new session started; what is written now is kept/);
