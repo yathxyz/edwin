@@ -564,7 +564,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
           (when (session-view-start v) ((session-view-start v) s))
           (ss-render! s)
           (if (and place (not (sn-is? place 'session))) (ss-reveal! s place #t) (session--go (or (find si-stop? (ss-items s)) (car (ss-items s)))))
-          (ss-see! s (point) (point) (and (pair? (cdr (window-list))) (< (agent-tree-columns) 80) (- (quotient (window-row-count) 2) 1)) #t)
+          (ss-see! s (point) (point) #f #t)
           (session--follow))))
   #f)
 (define (session--show-tree place)
