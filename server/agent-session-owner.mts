@@ -707,12 +707,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const what = JSON.stringify([route, said]), key = this.unanswered.get(what) ?? crypto.randomUUID();
     // Forgetting one of these could send its words twice, so a new one is refused instead.
     if (this.unanswered.size >= REGISTRY_LIMIT && !this.unanswered.has(what)) throw new Error(`Nothing was sent: ${REGISTRY_LIMIT} messages have no answer yet`);
-    this.unanswered.set(what, key);
     try {
-      const reply = await this.request('POST', route, { ...said, ...more, key });
+      const reply = await this.request('POST', route, { ...said, ...more, key }, () => { this.unanswered.set(what, key); });
       this.unanswered.delete(what); return reply;
     } catch (e) {
-      if (refused(e)) { this.unanswered.delete(what); throw e; }
+      if (refused(e)) this.unanswered.delete(what);
+      // Neither this time nor before was it dispatched without a definite answer.
+      if (!this.unanswered.has(what)) throw e;
       throw new Error(`${unsure} (${e?.message || e}); ${again}`);
     }
   }

@@ -1342,6 +1342,20 @@ test('review 12: rejected streaming responses close immediately and stop destroy
   assert.equal(active, 0); assert.equal(backend.stream, null);
 });
 
+test('a message that was never dispatched holds no place; one whose answer was lost keeps its key through such a failure', async t => {
+  const stub = await new FakeAgentHub().start(); stub.report('o_x'); const inbox = stub.messages.get('o_x')!;
+  let readable = true;
+  const backend = new AgentSessions({ cfg: { agentHub: { url: stub.url, tokenFile: '/unused', steer: true } }, buffers: { on: () => () => {} }, log: { debug() {} }, clients: [],
+    auth: { agent: { readCredential() { if (!readable) throw new Error('unreadable'); return stub.token; } } } } as unknown as Server);
+  t.after(async () => { backend.stop(); await stub.stop(); });
+  inbox.lose = true; await assert.rejects(backend.message('o_x', 'are you there?'), /may have arrived/);
+  readable = false; await assert.rejects(backend.message('o_x', 'are you there?'), /may have arrived/, 'the first time');
+  for (let i = 0; i < 1024; i++) await assert.rejects(backend.message('o_x', `unsent ${i}`), /not readable/);
+  await assert.rejects(backend.message('o_x', 'unsent'), { message: 'Agent hub token file is not readable' });
+  readable = true; await backend.message('o_x', 'hello');
+  assert.equal((await backend.message('o_x', 'are you there?')).id, 'm1'); assert.deepEqual(inbox.messages.map(m => m.text), ['are you there?', 'hello']);
+});
+
 test('a running turn is a daemon job: a second frame connection cancels it from its job list, once, at its incarnation', async t => {
   const hub = await new FakeAgentHub().start(), dir = makeDir();
   const tokenFile = path.join(dir.root, 'api-token'); fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });
