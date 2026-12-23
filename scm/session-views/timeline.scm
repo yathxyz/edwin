@@ -1,14 +1,13 @@
-;;; Candidate 5, Time line: what happened when, how long it took and what ran beside it. Time goes down. On the left a lane
-;;; for the main agent, for each helper and for what was left at a fork, as in git log --graph; beside them bars.
+;;; Candidate 5, Time line: what happened when, how long it took and what ran beside it, as in the network panel of a
+;;; browser. On the left when, how long and what, as a tree; on the right a bar for each line, all on one ruler.
 
 ;;;; Time: read from the nodes once for each buffer
-;; What fills the time, as parts (KIND START END) in milliseconds. A kind is a number: its colour is session-bar-KIND.
+;; What fills the time, as parts (KIND START END) in milliseconds. A kind is a number.
 (define timeline--reading 1)
 (define timeline--editing 2)
 (define timeline--running 3)
 (define timeline--thinking 4)
 (define timeline--waiting 5)
-(define (timeline--face kind) (symbol-append 'session-bar- (string->symbol (number->string kind))))
 (define (timeline--kind call)
   (let ((does (sn-does call)))
     (cond ((member does '("read" "search" "web")) timeline--reading)
@@ -16,349 +15,313 @@
           ((string=? does "helper") timeline--waiting)
           (else timeline--running))))
 
-;; A row: TYPE is turn, step, note, helper, back (its result came), branch or quiet; LANE the helper or branch it runs in, #f
-;; for the main agent; WITHIN what must be open for it to be seen; BEFORE the time from which it counts, END when it was over.
-(define-record-type <timeline-row> (timeline--row type key node lane within before start end parts) timeline-row?
-  (type tr-type) (key tr-key) (node tr-node) (lane tr-lane) (within tr-within) (before tr-before) (start tr-start) (end tr-end) (parts tr-parts))
-(define (tr-is? r . types) (and (memq (tr-type r) types) #t))
-(define (tr-took r) (- (tr-end r) (tr-before r)))
-(define (tr-prompt? r) (and (tr-is? r 'turn) (not (tr-lane r))))
-(define (timeline--lane n) (sn-up n 'helper 'branch))
-(define (timeline--within n)
-  (filter (lambda (x) (or (sn-is? x 'helper 'branch) (session--prompt? x))) (if (sn-parent n) (sn-path (sn-parent n)) '())))
+;; A row for each prompt, step, note, helper and abandoned branch. ZERO is where the ruler begins for it: the start of the
+;; prompt or branch it is in. A step starts when what was before it ended. WAITED is how long the agent had waited for a
+;; prompt, or #f.
+(define-record-type <timeline-row> (timeline--row node zero start end parts waited) timeline-row?
+  (node tr-node) (zero tr-zero) (start tr-start) (end tr-end) (parts tr-parts) (waited tr-waited))
+(define (tr-is? r . kinds) (and (memq (sn-kind (tr-node r)) kinds) #t))
+(define (tr-took r) (- (tr-end r) (tr-start r)))
+(define (timeline--agent n) (sn-up n 'helper 'branch))      ; the helper or branch N is in, #f for the main agent
 
-;; What the layout needs of the session: every row in order of time, those of the nodes by key, the slow steps, and until when.
+;; The rows of what the session itself holds, all rows by key, from how long on a step is slow, until when, and the length of the ruler.
 (define-record-type <timeline> (timeline--make rows by-node slow now longest) timeline?
   (rows timeline-rows) (by-node timeline-by-node) (slow timeline-slow) (now timeline-now) (longest timeline-longest))
 (define (timeline--of s) (or (ss-local s 'timeline) (let ((t (timeline--read))) (ss-local! s 'timeline t) t)))
+(define (timeline--row-of t n) (hash-table-ref/default (timeline-by-node t) (sn-key n) #f))
+(define (timeline--with-ruler t ms) (timeline--make (timeline-rows t) (timeline-by-node t) (timeline-slow t) (timeline-now t) (max 1000 ms)))
+(define (timeline--end-of now n) (if (sn-running? n) now (+ (sn-start n) (or (agent-entry-took (sn-row n)) 0))))      ; of a call or a helper
 
 (define (timeline--read)
-  (let ((now (* 1000 (current-time))) (rows '()) (by-node (make-string-hash-table)))
-    (define (add! type n before start end parts)
-      (let ((row (timeline--row type (if (eq? type 'back) (string-append "back:" (sn-key n)) (sn-key n)) (if (eq? type 'back) (sn-parent n) n)
-                                (timeline--lane n) (timeline--within n) before start end parts)))
-        (unless (eq? type 'back) (hash-table-set! by-node (sn-key n) row))
-        (set! rows (cons row rows))))
-    (define (end-of n) (if (sn-running? n) now (+ (sn-start n) (or (agent-entry-took (sn-row n)) 0))))
-    ;; The rows of NODES, one after the other in one lane from BEFORE on; gives when they end and the parts of that time.
-    (define (read-lane nodes before)
+  (let ((now (* 1000 (current-time))) (by-node (make-string-hash-table)) (steps '()) (latest #f))
+    (define (row! n zero start end parts waited)
+      (hash-table-set! by-node (sn-key n) (timeline--row n zero start end parts waited))
+      (set! latest (max end (or latest end))))
+    ;; The rows of NODES, one after the other from BEFORE on; gives when they end and the parts of that time.
+    (define (read nodes before zero)
       (let loop ((nodes nodes) (before before) (parts '()))
         (if (null? nodes) (cons before parts)
-            (let* ((n (car nodes)) (next (find (lambda (x) (not (sn-is? x 'branch))) (cdr nodes))) (start (sn-start n)))
+            (let* ((n (car nodes)) (start (or (sn-start n) before)))
               (case (sn-kind n)
                 ((turn branch)
-                 (let ((in (read-lane (sn-children n) start)))
-                   (add! (sn-kind n) n start start (car in) (cdr in))
-                   (if (sn-is? n 'branch) (loop (cdr nodes) before parts) (loop (cdr nodes) (car in) (append parts (cdr in))))))
+                 (let* ((yours? (not (sn-up n 'helper))) (waited (and yours? latest (- start latest))) (zero (if yours? start zero)))
+                   (when yours? (set! latest (max start (or latest start))))
+                   (let ((in (read (sn-children n) start zero)))
+                     (row! n zero start (if yours? (+ start (or (sn-lasted n) 0)) (car in)) (cdr in) waited)
+                     (loop (cdr nodes) (if (sn-is? n 'branch) before (car in)) (if (sn-is? n 'branch) parts (append (cdr in) parts))))))
                 ((step)
-                 (let* ((calls (sn-calls n)) (until (lambda (c) (if next (min (end-of c) (sn-start next)) (end-of c))))   ; what runs on in the background holds nobody up
+                 (let* ((next (find (lambda (x) (not (sn-is? x 'branch))) (cdr nodes))) (calls (sn-calls n))
+                        (until (lambda (c) (let ((end (timeline--end-of now c))) (if next (min end (sn-start next)) end))))   ; what runs on in the background holds nobody up
                         (end (apply max start (map until calls)))
-                        (own (cons (list timeline--thinking before (apply min (if (null? calls) (list start) (map sn-start calls))))
+                        (own (cons (list timeline--thinking before (apply min start (map sn-start calls)))
                                    (map (lambda (c) (list (timeline--kind c) (sn-start c) (until c))) calls))))
-                   (add! 'step n before start end own)
-                   (for-each read-helper (sn-helpers n))
-                   (loop (cdr nodes) end (append parts own))))
+                   (row! n zero before end own #f)
+                   (set! steps (cons (- end before) steps))
+                   (for-each (lambda (h) (let ((in (read (sn-children h) (sn-start h) zero))) (row! h zero (sn-start h) (max (car in) (timeline--end-of now h)) (if (null? (cdr in)) (list (list timeline--thinking (sn-start h) (timeline--end-of now h))) (cdr in)) #f)))
+                             (sn-helpers n))
+                   (loop (cdr nodes) end (append own parts))))
                 (else
-                 (let ((own (list (list timeline--waiting before start))))
-                   (add! 'note n before start start own)
-                   (loop (cdr nodes) start (append parts own)))))))))
-    (define (read-helper n)
-      (let ((in (read-lane (sn-children n) (sn-start n))) (end (end-of n)))
-        (add! 'helper n (sn-start n) (sn-start n) end (cdr in))
-        (add! 'back n (sn-start n) end end '())))
-    ;; Where nothing ran for a minute.
-    (define (quiet rows)
-      (let loop ((rows rows) (until #f) (out '()))
-        (cond ((null? rows) out)
-              ((tr-is? (car rows) 'turn 'helper)
-               (let ((start (tr-start (car rows))))
-                 (loop (cdr rows) (max (or until 0) (tr-end (car rows)))
-                       (if (and until (> (- start until) 60000))
-                           (cons (timeline--row 'quiet (string-append "quiet:" (tr-key (car rows))) #f #f '() until until start '()) out) out))))
-              (else (loop (cdr rows) until out)))))
-    (define (in-time rows) (sort rows (lambda (a b) (or (< (tr-start a) (tr-start b)) (and (= (tr-start a) (tr-start b)) (tr-node a) (or (not (tr-node b)) (< (sn-index (tr-node a)) (sn-index (tr-node b)))))))))
-    (read-lane (sn-children session--main) (sn-start session--main))
-    (let* ((rows (in-time rows)) (steps (filter (lambda (r) (tr-is? r 'step)) rows))
-           (by-length (sort (map tr-took steps) >)) (limit (list-ref by-length (quotient (length steps) 10))))
-      (timeline--make (in-time (append (quiet rows) rows)) by-node (filter (lambda (r) (>= (tr-took r) limit)) steps) now
-                      (apply max (map (lambda (r) (apply max (map (lambda (x) (- (tr-end x) (tr-start (if (tr-is? x 'branch) x r)))) (cons r (timeline--beside by-node r)))))
-                                      (filter tr-prompt? rows)))))))
-;; The rows of the helpers and forks in prompt R.
+                 (let ((own (if (< (- start before) 1000) '() (list (list timeline--waiting before start)))))
+                   (row! n zero (min before start) start own #f)
+                   (loop (cdr nodes) (max before start) (append own parts)))))))))
+    (read (sn-children session--main) (sn-start session--main) (sn-start session--main))
+    (let ((rows (map (lambda (n) (hash-table-ref/default by-node (sn-key n) #f)) (sn-children session--main))))
+      (timeline--make rows by-node (if (null? steps) 0 (list-ref (sort steps >) (quotient (length steps) 10))) now (timeline--ruler-length by-node rows)))))
+;; The rows of the helpers and branches in prompt R.
 (define (timeline--beside by-node r)
   (let ((out '())) (sn-walk (lambda (n) (when (sn-is? n 'helper 'branch) (set! out (cons (hash-table-ref/default by-node (sn-key n) #f) out)))) (tr-node r)) (reverse out)))
+;; How long prompt R goes on, its helpers too.
+(define (timeline--length by-node r)
+  (- (apply max (tr-end r) (map tr-end (remove (lambda (x) (tr-is? x 'branch)) (timeline--beside by-node r)))) (tr-zero r)))
+;; The ruler holds the longest prompt, but at most four times a usual one: a few very long ones would leave the others no room.
+(define (timeline--ruler-length by-node rows)
+  (let ((lengths (sort (map (lambda (r) (timeline--length by-node r)) (filter (lambda (r) (tr-is? r 'turn)) rows)) <)))
+    (if (null? lengths) 1000 (max 1000 (min (last lengths) (* 4 (list-ref lengths (quotient (length lengths) 2))))))))
 
-;;;; Bars
-;; A step's or call's: as long as the logarithm of its time, up to an hour, so that seconds and half hours are both seen.
-(define (timeline--log ms most) (min most (/ (* most (log (+ 1 (/ ms 1000)))) (log 3601))))
-(define (timeline--glyph kind) (cond ((= kind timeline--thinking) #\▁) ((= kind timeline--waiting) #\░) (else #\▆)))
-(define (timeline--cells kind n) (cons (make-string n (timeline--glyph kind)) (timeline--face kind)))
-(define (timeline--fill pieces width) (append pieces (list (make-string (max 0 (- width (pieces-width pieces))) #\space))))
-(define (timeline--bar parts took width running?)
-  (let* ((sums (filter-map (lambda (kind) (let ((sum (apply + (map (lambda (p) (if (= (car p) kind) (- (caddr p) (cadr p)) 0)) parts)))) (and (assv kind parts) (cons kind sum)))) (list 4 5 1 2 3)))
-         (all (max 1 (apply + (map cdr sums)))) (cells (timeline--log took (- width 1))))
-    (let loop ((sums sums) (left (- width 1)) (out '()))
-      (if (null? sums) (timeline--fill (reverse (if running? (cons (cons "▶" (timeline--face timeline--running)) out) out)) width)
-          (let ((n (min left (max 1 (inexact->exact (round (/ (* cells (cdar sums)) all))))))) (loop (cdr sums) (- left n) (cons (timeline--cells (caar sums) n) out)))))))
-;; The marks of that scale.
-(define (timeline--log-ruler width)
-  (timeline--ruler width (map (lambda (m) (cons (timeline--log (* 1000 (car m)) (- width 1)) (cdr m))) (if (< width 12) '((1 . "1s") (60 . "1m") (3600 . "1h")) '((1 . "1s") (10 . "10s") (60 . "1m") (600 . "10m") (3600 . "1h"))))))
-(define (timeline--ruler width marks)
-  (let loop ((marks marks) (line ""))
-    (if (null? marks) (dim (string-pad-right line width))
-        (let ((at (max (string-length line) (min (- width (string-length (cdar marks))) (inexact->exact (floor (caar marks)))))))
-          (loop (cdr marks) (string-append (string-pad-right line at) (cdar marks)))))))
+;;;; The chart, STRIP cells wide, at the right
+(define (timeline--narrow? width) (< width 70))
+(define (timeline--strip-width width) (if (timeline--narrow? width) (- width 16) (max (quotient width 3) (- (quotient width 2) 16))))
+(define (timeline--scale t strip) (exact->inexact (/ (timeline-longest t) strip)))      ; milliseconds in a cell
+(define (timeline--bar kind)
+  (cond ((= kind timeline--thinking) (dim "─")) ((= kind timeline--waiting) (dim "·")) (else (cons "▆" (list-ref '(session-bar-1 session-bar-2 session-bar-3) (- kind 1))))))
+;; PARTS as bars from ZERO on; whatever ran has at least one cell. FAILED are the calls that failed.
+(define (timeline--strip t strip zero parts failed)
+  (let ((scale (timeline--scale t strip)) (cells (make-vector strip #f)) (goes-on? #f))
+    (define (cell-of ms round) (inexact->exact (round (/ (- ms zero) scale))))
+    (define (add! kind start end)
+      (let* ((from (max 0 (cell-of start floor))) (to (max from (- (cell-of end ceiling) 1))))
+        (when (>= to strip) (set! goes-on? #t))
+        (do ((i from (+ i 1))) ((> i (min to (- strip 1))))
+          (unless (vector-ref cells i) (vector-set! cells i (make-vector 6 0)))
+          (let ((cell (vector-ref cells i)) (at (+ zero (* scale i))))
+            (vector-set! cell kind (+ (vector-ref cell kind) (max 1 (- (min end (+ at scale)) (max start at)))))))))
+    ;; What a tool did is seen though most of the time went by in thinking, and an edit, which takes no time, among short calls.
+    (define (kind-of cell)
+      (let* ((time (lambda (kind) (vector-ref cell kind))) (reads (time timeline--reading)) (runs (time timeline--running)))
+        (cond ((and (> (time timeline--editing) 0) (< (+ reads runs) (/ scale 2))) timeline--editing)
+              ((> (+ reads runs) 0) (if (> reads runs) timeline--reading timeline--running))
+              ((> (time timeline--waiting) (time timeline--thinking)) timeline--waiting) (else timeline--thinking))))
+    (for-each (lambda (p) (apply add! p)) parts)
+    (let ((failed (map (lambda (c) (cell-of (sn-start c) floor)) failed)))
+      (timeline--joined (map (lambda (cell i) (cond ((and goes-on? (= i (- strip 1))) (list "→")) ((memv i failed) (cons "✗" 'session-bad)) (cell (timeline--bar (kind-of cell))) (else (list " "))))
+                             (vector->list cells) (iota strip))))))
+;; Neighbours of one face as one piece, without the empty end.
+(define (timeline--joined bars)
+  (let loop ((bars bars) (out '()))
+    (cond ((null? bars) (reverse (map (lambda (p) (if (null? (cdr p)) (car p) p)) (if (and (pair? out) (string-prefix? " " (caar out))) (cdr out) out))))
+          ((and (pair? out) (eq? (cdar out) (cdar bars))) (loop (cdr bars) (cons (cons (string-append (caar out) (caar bars)) (cdar out)) (cdr out))))
+          (else (loop (cdr bars) (cons (car bars) out))))))
 
-;; A prompt's strip: its time from left to right, a cell for each SCALE milliseconds. What ran most in a cell colours it; how
-;; much of the cell it ran is the height; a low line is thinking. Edits take no time, so among short calls they come first.
-(define (timeline--strip parts from scale failures)
-  (let* ((end (apply max from (map caddr parts))) (n (max 1 (inexact->exact (ceiling (/ (- end from) scale))))) (cells (list->vector (map (lambda (i) (make-vector 6 0)) (iota n)))))
-    (define (cell-of ms) (min (- n 1) (max 0 (inexact->exact (floor (/ (- ms from) scale))))))
-    (define failed (map (lambda (c) (cell-of (sn-start c))) failures))
-    (define (piece i)
-      (let* ((cell (vector-ref cells i)) (tools (list 1 2 3)) (time (lambda (k) (vector-ref cell k))) (ran (apply + (map time tools))) (share (/ ran scale)))
-        (cond ((memv i failed) (cons "✗" 'session-bad))
-              ((> (time timeline--waiting) (/ scale 2)) (cons "░" (timeline--face timeline--waiting)))
-              ((= ran 0) (cons "▁" (timeline--face timeline--thinking)))
-              (else (cons (string (string-ref "▂▃▄▅▆▇" (min 5 (inexact->exact (floor (* 6 share)))))) (timeline--face (if (and (< share 0.25) (> (time timeline--editing) 0)) timeline--editing (car (sort tools (lambda (a b) (> (time a) (time b))))))))))))
-    (for-each (lambda (p)
-                (do ((i (cell-of (cadr p)) (+ i 1))) ((> i (cell-of (caddr p))))
-                  (let ((cell (vector-ref cells i)) (ran (- (min (caddr p) (+ from (* scale (+ i 1)))) (max (cadr p) (+ from (* scale i))))))
-                    (vector-set! cell (car p) (+ (vector-ref cell (car p)) (max 0 ran))))))
-              parts)
-    (map piece (iota n))))
+(define (timeline--span ms)
+  (let ((hours (quotient (inexact->exact (round ms)) 3600000))) (cond ((< hours 24) (span ms)) ((= 0 (remainder hours 24)) (format #f "~ad" (quotient hours 24))) (else (format #f "~ad ~ah" (quotient hours 24) (remainder hours 24))))))
+(define (timeline--ruler t strip)
+  (let* ((scale (timeline--scale t strip)) (cells (lambda (seconds) (/ (* 1000 seconds) scale)))
+         (step (or (find (lambda (m) (>= (cells m) 8)) '(1 2 5 10 20 30 60 120 300 600 1200 1800 3600 7200 14400 28800 86400)) (* 86400 (inexact->exact (ceiling (/ 8 (cells 86400))))))))
+    (let loop ((at 0) (line ""))
+      (let ((mark (if (= at 0) "0" (regexp-replace (regexp " 0m$") (timeline--span (* 1000 at)) ""))))
+        (if (> (+ (cells at) (string-length mark)) strip) (dim (string-pad-right line strip))
+            (loop (+ at step) (string-append (string-pad-right line (inexact->exact (floor (cells at)))) mark)))))))
+;; What the bars mean, and the ruler.
+(define (timeline--legend t width #!optional strip)
+  (let* ((strip (if (default-object? strip) (timeline--strip-width width) strip)) (left (- width strip)) (ruler (list (timeline--ruler t strip)))
+         (what (append (append-map (lambda (k) (list (timeline--bar (cdr k)) (string-append " " (car k) "  "))) '(("reading" . 1) ("editing" . 2) ("command" . 3) ("thinking" . 4) ("waiting" . 5))) (list (cons "✗" 'session-bad) " failed"))))
+    (if (< (+ (pieces-width what) 1) left) (list (append (timeline--fill what left) ruler))
+        (append (if (<= (pieces-width what) width) (list what) (list (take what 6) (drop what 6))) (list (append (timeline--fill '() left) ruler))))))
 
 ;;;; Words
 (define (timeline--label c)                ; a call in a few words
-  (cond ((string=? (sn-tool c) "Bash") (string-append "$ " (agent-tree--one-line (sn-text c)))) (else (string-append (sn-tool c) " " (agent-tree--one-line (sn-text c))))))
+  (string-append (if (string=? (sn-tool c) "Bash") "$" (sn-tool c)) " " (agent-tree--one-line (sn-text c))))
 (define (timeline--base c) (let ((text (agent-tree--one-line (sn-text c)))) (cond ((string-search-backward "/" text (string-length text)) => (lambda (i) (substring text i (string-length text)))) (else text))))
-;; "Read world.ts, boat.ts · $ git log", what failed first; helpers have lines of their own.
-(define (timeline--did calls)
-  (let loop ((calls (filter (lambda (c) (not (string=? (sn-does c) "helper"))) (append (filter sn-failed? calls) (remove sn-failed? calls)))) (tool #f) (last "") (out '()))
-    (if (null? calls) (reverse out)
-        (let* ((c (car calls)) (same? (and (equal? tool (sn-tool c)) (not (string=? tool "Bash")))) (file? (member (sn-does c) '("read" "edit")))
-               (text (cond (same? (timeline--base c)) ((and file? (not (string=? (sn-tool c) "Bash"))) (string-append (sn-tool c) " " (timeline--base c))) (else (timeline--label c)))))
-          (loop (cdr calls) (and (not (sn-failed? c)) (sn-tool c)) (timeline--base c)
-                (if (and same? (string=? last text)) out (cons (if (sn-failed? c) (cons (string-append "✗ " text) 'session-bad) (cons text 'session-out)) (if (null? out) out (cons (dim (if same? ", " " · ")) out)))))))))
-(define (timeline--clip pieces width)
-  (let loop ((ps pieces) (left width) (out '()))
-    (if (null? ps) (reverse out)
-        (let* ((p (car ps)) (text (if (pair? p) (car p) p)) (n (string-length text)) (as (lambda (t) (if (pair? p) (cons t (cdr p)) t))))
-          (cond ((and (<= n left) (or (< n left) (null? (cdr ps)))) (loop (cdr ps) (- left n) (cons p out)))
-                (else (reverse (cons (as (cut (string-append text (if (null? (cdr ps)) "" " ")) (max 1 left))) out))))))))
-;; TEXT in at most MOST lines of WIDTH.
-(define (timeline--clamp text width most face)
-  (let* ((lines (flow width '() text face #t)) (n (length lines)))
-    (if (<= n most) lines
-        (append (take lines (- most 1)) (list (list (let ((l (string-append (plain-line (list-ref lines (- most 1))) " …"))) (if face (cons (cut l width) face) (cut l width)))))))))
-(define (plain-line pieces) (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) pieces)))
-;; The lines of an entry stay as they are for the same KEY, SPACE, fold and hour shown; to make them anew at each key would be slow.
+(define (timeline--helpers n) (let ((k (length (sn-helpers n)))) (if (= k 0) '() (list (count-of k "helper" "helpers")))))
+;; "Read world.ts, boat.ts · $ git log · 2 helpers", without what failed.
+(define (timeline--did n)
+  (let loop ((calls (remove (lambda (c) (or (string=? (sn-does c) "helper") (sn-failed? c))) (sn-calls n))) (tool #f) (last "") (out '()))
+    (if (null? calls) (string-join (append (reverse out) (timeline--helpers n)) " · ")
+        (let* ((c (car calls)) (file? (and (member (sn-does c) '("read" "edit")) (not (string=? (sn-tool c) "Bash")))) (base (timeline--base c)))
+          (loop (cdr calls) (and file? (sn-tool c)) base
+                (cond ((not (and tool file? (string=? tool (sn-tool c)))) (cons (if file? (string-append (sn-tool c) " " base) (timeline--label c)) out))
+                      ((string=? last base) out) (else (cons (string-append (car out) ", " base) (cdr out)))))))))
+;; What failed in N itself, not in what ran beside it.
+(define (timeline--failures n)
+  (append-map (lambda (c) (cond ((session--error? c) (list c)) ((sn-is? c 'step 'turn) (timeline--failures c)) (else '()))) (sn-children n)))
+(define (timeline--state n)                ; what stands behind the title of a prompt, a helper or a branch
+  (let ((failed (length (timeline--failures n))) (end (and (pair? (sn-children n)) (last (sn-children n)))))
+    (append (if (or (sn-running? n) (and end (sn-is? end 'step) (any sn-running? (sn-calls end)))) (list (cons "  running" 'session-agent)) '())
+            (cond ((> failed 0) (list (cons (format #f "  ~a failed" failed) 'session-bad)))
+                  ((and (sn-is? n 'helper) (sn-failed? (sn-parent n))) (list (cons "  failed" 'session-bad))) (else '())))))
+;; All of TEXT in lines of ROOM, or its first paragraph in at most MOST of them, with STATE behind it.
+(define (timeline--say room text face most state)
+  (let* ((room (min 100 room)) (text (if (string=? text "") "(no words)" text)) (left (- room (pieces-width state))) (all (flow room '() (if most (first-line text) text) face (and most #t)))
+         (more? (and most (> (length all) most))) (lines (if more? (take all most) all)) (end (last lines)) (before (take lines (- (length lines) 1))))
+    (cond ((and (not more?) (or (null? state) (<= (pieces-width end) left))) (append before (list (append end state))))
+          ((eqv? (length lines) most) (append before (list (cons (cons (cut (apply string-append (append (map (lambda (p) (if (pair? p) (car p) p)) end) (if more? '(" …") '()))) left) face) state))))
+          (else (append lines (list (cons (cons (string-trim (caar state)) (cdar state)) (cdr state))))))))
+;; Lines stay as they are for the same KEY, SPACE, fold and hour shown; to make them anew at each key would be slow.
 (define (timeline--kept s key space open? when make)
   (let ((table (or (ss-local s 'lines) (let ((new (make-string-hash-table))) (ss-local! s 'lines new) new))) (id (format #f "~a ~a ~a ~a" key space open? when)))
     (or (hash-table-ref/default table id #f) (let ((lines (make))) (hash-table-set! table id lines) lines))))
 
+;; What a helper or a branch is called, in one line.
+(define (timeline--title n room open?)
+  (let* ((state (timeline--state n)) (room (- room (pieces-width state))))
+    (list (cons (if (sn-is? n 'helper) (cons (cut (agent-tree--one-line (sn-text n)) room) 'session-helper)
+                    (cons (cut (if open? "abandoned branch" (string-append "abandoned branch: " (first-line (sn-text n)))) room) 'session-fork))
+                state))))
+;; What the agent said in a step and what it did; what failed has a line of its own under what was said.
+(define (timeline--step n room open?)
+  (let* ((said (sn-text n)) (did (timeline--did n)) (bad (string-join (map (lambda (c) (string-append "✗ " (timeline--label c))) (timeline--failures n)) " · ")) (failed (if (string=? bad "") '() (list (list (cons (cut bad room) 'session-bad))))))
+    (cond ((string=? said "") (if open? (list (list (dim (count-of (length (sn-children n)) "call" "calls")))) (append (if (string=? did "") (if (null? failed) (list (list (dim "only thought"))) '()) (list (list (cut did room)))) failed)))
+          (open? (timeline--say room said #f #f '()))
+          (else (let* ((line (cut (first-line said) room)) (left (- room (string-length line) 3)))
+                  (cons (cons line (if (or (< left 12) (string=? did "")) '() (list "   " (dim (cut did left))))) failed))))))
+(define (timeline--call n room open?)
+  (let* ((sign (if (sn-failed? n) '(("✗ " . session-bad)) '())) (state (append (if (sn-running? n) (list (cons "  running" 'session-agent)) '()) (map (lambda (k) (dim (string-append "  " k))) (timeline--helpers n))))
+         (room (- room (pieces-width sign) (pieces-width state)))
+         (lines (if (and open? (string=? (sn-tool n) "Bash")) (call-input-lines n room 0 12) (list (list (let ((label (cut (timeline--label n) room))) (if (sn-failed? n) (cons label 'session-bad) label)))))))
+    (cons (append sign (car lines) state) (map (lambda (l) (cons (make-string (pieces-width sign) #\space) l)) (cdr lines)))))
+
+(define (timeline--day ms)
+  (let* ((seconds (/ ms 1000)) (at (decode-wall-time seconds 'local)) (days (inexact->exact (floor (/ (+ seconds (* 60 (vector-ref at 6))) 86400)))))
+    (format #f "~a ~a ~a ~a" (list-ref '("Thursday" "Friday" "Saturday" "Sunday" "Monday" "Tuesday" "Wednesday") (modulo days 7)) (vector-ref at 2)
+            (list-ref '("January" "February" "March" "April" "May" "June" "July" "August" "September" "October" "November" "December") (- (vector-ref at 1) 1)) (vector-ref at 0))))
+
+;;;; Lines: when and how long, the place in the tree and the words, then the bar. On a phone the words stand above the rest.
+(define timeline--times 15)      ; columns for when and how long
+(define (timeline--time when ms) (dim (string-append (string-pad-right when 5) (string-pad-left (if (< ms 1000) "" (timeline--span ms)) 8) "  ")))
+(define (timeline--fill pieces width) (append pieces (list (make-string (max 0 (- width (pieces-width pieces))) #\space))))
+(define (timeline--room width strip gutter) (- (if (timeline--narrow? width) width (- width strip timeline--times 2)) (pieces-width gutter) 2))      ; for words
+(define (timeline--sign open?) (case open? ((#t) (dim "▾ ")) ((#f) (dim "▸ ")) (else "  ")))
+;; GUTTER stands before SIGN and under it. WORDS are lines, BARS lines of the chart.
+(define (timeline--lines width strip time gutter sign words bars)
+  (let ((texts (cons (append gutter (cons sign (car words))) (map (lambda (l) (append gutter (cons "  " l))) (cdr words)))))
+    (define (side-by-side texts bars time)
+      (if (and (null? texts) (null? bars)) '()
+          (let ((left (cons time (if (null? texts) '() (car texts)))))
+            (cons (if (null? bars) left (append (timeline--fill left (- width strip)) (car bars)))
+                  (side-by-side (if (null? texts) '() (cdr texts)) (if (null? bars) '() (cdr bars)) (make-string timeline--times #\space))))))
+    (if (timeline--narrow? width) (append texts (side-by-side '() bars time)) (side-by-side texts bars time))))
+(define (timeline--own-strip t strip r) (timeline--strip t strip (tr-zero r) (tr-parts r) (timeline--failures (tr-node r))))
+;; A prompt that is closed, and under it what ran BESIDE it, of many the first five.
+(define (timeline--closed t width strip when gutter sign r beside)
+  (let* ((n (tr-node r)) (some (if (> (length beside) 6) (take beside 5) beside)) (indent (append gutter '("  "))))
+    (append (timeline--lines width strip (timeline--time when (tr-took r)) gutter sign (timeline--say (timeline--room width strip gutter) (sn-text n) 'session-you 2 (timeline--state n)) (list (timeline--own-strip t strip r)))
+            (let loop ((xs some) (before (clock (tr-start r))))
+              (if (null? xs) '()
+                  (let* ((x (car xs)) (when (clock (tr-start x))))
+                    (append (timeline--lines width strip (timeline--time (if (string=? when before) "" when) (tr-took x)) indent "  " (timeline--title (tr-node x) (timeline--room width strip indent) #f) (list (timeline--own-strip t strip x)))
+                            (loop (cdr xs) when)))))
+            (if (eq? some beside) '() (list (append (timeline--fill '() timeline--times) indent (list (dim (format #f "  and ~a more" (- (length beside) 5))))))))))
+(define (timeline--prompt-closed t width strip r) (timeline--closed t width strip (clock (tr-start r)) '() "  " r (timeline--beside (timeline-by-node t) r)))
+
 ;;;; Layout
-;; The columns to the right of the lanes: when, how long, the bar, then the words. On a phone the bar and the words.
-(define (timeline--narrow? width) (< width 70))
-(define (timeline--bar-width width) (cond ((timeline--narrow? width) 9) ((< width 120) 17) (else 23)))
-(define (timeline--strip-width width) (if (>= width 120) (quotient width 2) (- width 12)))
-(define (timeline--scale t strip-width) (/ (timeline-longest t) strip-width))
-
-;; LINES of words beside LEAD, and under it where there is more than one.
-(define (timeline--beside-lead lead lines)
-  (let ((under (list (make-string (pieces-width lead) #\space)))) (cons (append lead (car lines)) (map (lambda (l) (append under l)) (cdr lines)))))
-(define (timeline--lead t width when took slow? bar)
-  (if (timeline--narrow? width) (list bar " ")
-      (list (dim (string-pad-right when 6)) (let ((text (string-pad-left (if (< took 1000) "" (span took)) 6))) (if slow? text (dim text))) "  " bar " ")))
-(define (timeline--with-bar t width when r)
-  (let ((lead (timeline--lead t width when (tr-took r) (memq r (timeline-slow t)) #f)) (bar (timeline--bar (tr-parts r) (tr-took r) (timeline--bar-width width) (= (tr-end r) (timeline-now t)))))
-    (append-map (lambda (p) (if p (list p) bar)) lead)))
-
-(define (timeline--prompt-open t width r)
-  (let* ((n (tr-node r)) (took (tr-took r)) (failed (timeline--failed n)))
-    (if (timeline--narrow? width)
-        (cons (append (list (timeline--log-ruler 9) " " (dim (string-append (clock (tr-start r)) "  " (span took)))) failed) (flow width '() (sn-text n) 'session-you #f))
-        (let ((lead (timeline--lead t width (clock (tr-start r)) took #f (timeline--log-ruler (timeline--bar-width width)))))
-          (timeline--beside-lead lead (flow (min 100 (- width (pieces-width lead))) '() (sn-text n) 'session-you #f failed))))))
-(define (timeline--failed n) (if (> (sn-errors n) 0) (list (cons (format #f "  ✗ ~a" (sn-errors n)) 'session-bad)) '()))
-
-;; A prompt that is closed: its strip, and under it, on the same scale, those of its helpers and of what was left at a fork.
-;; Where there is room the strips have a column of their own beside the words. STRIP-WIDTH is that of the longest.
-(define (timeline--prompt-closed t width strip-width r)
-  (let* ((n (tr-node r)) (from (tr-start r)) (scale (timeline--scale t strip-width)) (two? (> (- width strip-width) 40))
-         (failed (timeline--failed n)) (took (span (tr-took r)))
-         (left (and two? (- width strip-width 2))) (lead (list (dim (if two? (string-append (clock from) (string-pad-left took 7) "  ") (string-append (clock from) " ")))))
-         (strip (timeline--strip (tr-parts r) from scale (filter sn-failed? (sn-calls n)))) (title (lambda (room) (timeline--clamp (first-line (sn-text n)) room 2 'session-you)))
-         (under (append-map (lambda (x) (timeline--strip-beside x from scale width left (pieces-width lead))) (timeline--beside (timeline-by-node t) r))))
-    (if two?
-        (let ((lines (timeline--beside-lead lead (title (- left (pieces-width lead) (pieces-width failed))))))
-          (append (list (append (timeline--fill (append (car lines) failed) (+ left 2)) strip)) (cdr lines) under))
-        (let ((lines (title (- width 6)))) (append (timeline--beside-lead lead lines) (list (append strip (list "  " (dim took)) failed)) under)))))
-;; The strip of X, a helper or a fork, in a prompt that began at FROM, with its name. A fork counts from its own start.
-(define (timeline--strip-beside x from scale width left indent)
-  (let* ((n (tr-node x)) (fork? (tr-is? x 'branch)) (offset (if fork? 0 (inexact->exact (floor (/ (- (tr-start x) from) scale)))))
-         (failed (filter sn-failed? (append-map (lambda (c) (if (sn-is? c 'turn) (sn-calls c) '())) (sn-children n))))
-         (strip (cons (make-string offset #\space) (timeline--strip (tr-parts x) (tr-start x) scale failed))) (took (string-append "  " (span (tr-took x)) (if (sn-running? n) " ▶" "")))
-         (says (lambda (room) (list (cons (cut (if fork? "left at the fork" (agent-tree--one-line (sn-text n))) (- room (string-length took))) (if fork? 'session-fork 'session-helper)) (dim took))))
-         (after (- width (pieces-width strip) 2)))
-    (cond (left (list (append (timeline--fill (cons (make-string indent #\space) (says (- left indent))) (+ left 2)) strip)))
-          ((>= after 24) (list (append strip (list "  ") (says after))))
-          (else (list (says width) strip)))))
-
-(define (timeline--step t width when r open?)
-  (let* ((n (tr-node r)) (calls (sn-calls n)) (did (timeline--did calls)) (text (sn-text n)) (says? (not (string=? text "")))
-         (shown (if (and open? (pair? calls)) (timeline--row 'step #f n #f '() (tr-before r) (tr-start r) (caddar (tr-parts r)) (list (car (tr-parts r)))) r))
-         (lead (timeline--with-bar t width when shown)) (room (- width (pieces-width lead))))
-    (timeline--beside-lead lead
-      (cond ((and open? says?) (flow (min 100 room) '() text #f #f))
-            (open? (list (list (dim (count-of (length calls) "call" "calls")))))
-            ((timeline--narrow? width)
-             (if says? (append (timeline--clamp (first-line text) room 2 #f) (let ((bad (filter sn-failed? calls))) (if (null? bad) '() (list (timeline--clip (timeline--did bad) room)))))
-                 (list (timeline--clip did room))))
-            (says? (let* ((said (cut (first-line text) (if (null? did) room (max 40 (- room 34))))) (left (- room (string-length said) 3)))
-                     (list (cons said (if (or (null? did) (< left 8)) '() (cons "   " (timeline--clip did left)))))))
-            ((null? did) (list (list (dim (string-append "starts " (count-of (length calls) "helper" "helpers"))))))
-            (else (list (timeline--clip did room)))))))
-(define (timeline--call t width n open?)
-  (let* ((row (timeline--row 'call #f n #f '() (sn-start n) (sn-start n) (timeline--call-end t n) (list (list (timeline--kind n) 0 1))))
-         (lead (append (timeline--with-bar t width "" row) '("  "))) (indent (pieces-width lead)) (room (- width indent))
-         (label (list (timeline--clip (list (if (sn-failed? n) (cons (string-append "✗ " (timeline--label n)) 'session-bad) (timeline--label n))) room))))
-    (timeline--beside-lead lead
-      (if open?
-          (append (cond ((string=? (sn-tool n) "Bash") (call-input-lines n room 0 12)) ((string=? (sn-does n) "edit") (append label (call-input-lines n room 0 12))) (else label))
-                  (excerpt room 0 (sn-output n) (if (sn-failed? n) 'session-bad 'session-out) 12))
-          label))))
-(define (timeline--call-end t n) (if (sn-running? n) (timeline-now t) (+ (sn-start n) (or (agent-entry-took (sn-row n)) 0))))
-
-;; Something said in a lane that is no step: a note, or the task of a helper, which takes as long as the lane. All of it when open.
-(define (timeline--words t width when r open? face)
-  (let* ((lead (if (tr-is? r 'turn) (timeline--lead t width when 0 #f (make-string (timeline--bar-width width) #\space)) (timeline--with-bar t width when r))) (room (- width (pieces-width lead))) (text (sn-text (tr-node r))))
-    (timeline--beside-lead lead (if open? (flow (min 100 room) '() text face #f) (timeline--clamp (first-line text) room 1 face)))))
-;; Where a lane begins or its result comes back.
-(define (timeline--turning t width when r open?)
-  (let* ((n (tr-node r)) (took (tr-took r)) (says (case (tr-type r) ((helper) (sn-text n)) ((branch) (if open? "left at the fork" (string-append "left at the fork: " (first-line (sn-text n))))) (else (string-append (sn-text (tr-lane r)) (if (sn-running? (tr-lane r)) ": still at work" ": came back"))))))
-    (let ((lead (if (tr-is? r 'back) (timeline--lead t width when 0 #f (make-string (timeline--bar-width width) #\space)) (timeline--with-bar t width when r)))
-          (tail (if (and (timeline--narrow? width) (not (tr-is? r 'back))) (string-append "  " (span took)) "")))
-      (append lead (list (cons (cut (agent-tree--one-line says) (- width (pieces-width lead) (string-length tail))) (if (tr-is? r 'branch) 'session-fork 'session-helper)) (dim tail))))))
-
-;; What the bars mean, and the ruler over the strips, which are STRIP wide.
-(define (timeline--legend t width #!optional strip)
-  (let* ((face timeline--face) (what (list (cons "▆ " (face 1)) "reading  " (cons "▆ " (face 2)) "editing  " (cons "▆ " (face 3)) "running  " (cons "▁ " (face 4)) "thinking  " (cons "░ " (face 5)) "helpers  " (cons "✗ " 'session-bad) "failed"))
-         (strip (if (default-object? strip) (timeline--strip-width width) strip)) (beside (- width strip)) (scale (timeline--scale t strip)) (step (find (lambda (m) (> (/ (* m 60000) scale) 7)) '(1 2 5 10 15 30 60 120 240)))
-         (marks (let loop ((m 0) (out '())) (if (> (+ 4 (/ (* m 60000) scale)) strip) (reverse out) (loop (+ m step) (cons (cons (/ (* m 60000) scale) (if (= m 0) "0" (span (* m 60000)))) out)))))
-         (ruler (timeline--ruler strip marks)) (over (list (make-string (if (> beside 40) beside 0) #\space) ruler)))      ; where the strips stand beside the words, else under them
-    (cond ((< (pieces-width what) (- beside 2)) (list (append (timeline--fill what beside) (list ruler))))
-          ((>= width (pieces-width what)) (list what over))
-          (else (list (take what 6) (drop what 6) over)))))
-
-;; The task of a helper, and the call that started it, fold only their own words: what is in the helper is seen without
-;; them. So a search for that does not open them.
-(define (timeline--words-key n) (string-append "words:" (sn-key n)))
-
-;;; The lanes: (NODE FIRST LAST COLUMN) for each that is seen, from which row to which.
-(define (timeline--lanes rows)
-  (let ((seen '()))
-    (for-each (lambda (r i) (when (tr-lane r) (let ((l (assq (tr-lane r) seen))) (if l (set-car! (cddr l) i) (set! seen (cons (list (tr-lane r) i i #f) seen)))))) rows (iota (length rows)))
-    (let loop ((ls (reverse seen)) (out '()))
-      (if (null? ls) out
-          (let* ((l (car ls)) (beside (filter-map (lambda (o) (and (>= (caddr o) (cadr l)) (cadddr o))) out)))
-            (set-car! (cdddr l) (let free ((c 1)) (if (memv c beside) (free (+ c 1)) c)))
-            (loop (cdr ls) (cons l out)))))))
-(define (timeline--column lanes lane) (let ((l (and lane (assq lane lanes)))) (if l (cadddr l) 0)))
-;; What stands left of a line of row I, which is in LANE; MARK is its sign there, #f under its first line.
-(define (timeline--gutter lanes i r mark columns step)
-  (let* ((own (timeline--column lanes (tr-lane r))) (turning? (and mark (tr-is? r 'helper 'branch 'back))) (from (if turning? (timeline--column lanes (timeline--lane (sn-parent (tr-lane r)))) own))
-         (here (filter-map (lambda (l) (and (<= (cadr l) i (caddr l)) (cadddr l))) lanes)))
-    (append-map
-     (lambda (c)
-       (let ((line? (or (= c 0) (memv c here))) (across? (and turning? (<= from c) (< c own))))
-         (list (cond ((and mark (= c own)) (cons mark (cond ((sn-is? (tr-lane r) 'helper) 'session-helper) ((tr-lane r) 'session-fork) (else 'session-agent))))
-                     ((and (tr-is? r 'back) (= c own)) " ")
-                     ((and turning? (= c from)) (dim "├"))
-                     (across? (dim (if line? "┼" "─")))
-                     ((and (= c 0) (tr-is? r 'quiet)) (dim "┊"))
-                     (line? (dim "│")) (else " "))
-               (cond ((= step 1) "") (across? (dim "─")) (else " ")))))
-     (iota columns))))
-
-(define (timeline--shown-rows s t)
-  (let* ((target (ss-local s 'target)) (known '()))
-    (define (open? n)
-      (let ((k (assq n known))) (if k (cdr k) (let ((o (ss-open? s n (not (sn-is? n 'turn))))) (set! known (cons (cons n o) known)) o))))
-    (when (and target (ss-local s 'only) (not (eq? (timeline--lane target) (car (ss-local s 'only))))) (ss-local! s 'only #f))
-    (let ((only (ss-local s 'only)))
-      (timeline--join-quiet (filter (lambda (r) (and (every open? (tr-within r)) (or (not only) (tr-prompt? r) (tr-is? r 'quiet) (eq? (tr-lane r) (car only))))) (timeline-rows t))))))
-;; What ran between two quiet times may be folded away; then they are one.
-(define (timeline--join-quiet rows)
-  (cond ((or (null? rows) (null? (cdr rows))) rows)
-        ((and (tr-is? (car rows) 'quiet) (tr-is? (cadr rows) 'quiet))
-         (timeline--join-quiet (cons (timeline--row 'quiet (tr-key (car rows)) #f #f '() (tr-before (car rows)) (tr-start (car rows)) (tr-end (cadr rows)) '()) (cddr rows))))
-        (else (cons (car rows) (timeline--join-quiet (cdr rows))))))
+(define timeline--pause 600000)      ; a shorter wait for you is not said
 (define (timeline--layout s width)
-  (let* ((t (timeline--of s)) (strip-width (timeline--strip-width (- width 2))) (rows (timeline--shown-rows s t)) (lanes (timeline--lanes rows)) (step (if (timeline--narrow? width) 1 2)) (when-last ""))
-    (define (columns-from rows i)                       ; how many lanes there are from this prompt to the next
-      (let ((end (let loop ((rs (cdr rows)) (j (+ i 1))) (if (or (null? rs) (tr-prompt? (car rs))) j (loop (cdr rs) (+ j 1))))))
-        (+ 1 (apply max 0 (filter-map (lambda (l) (and (< (cadr l) end) (>= (caddr l) i) (cadddr l))) lanes)))))
-    (define (items-of r i columns)
-      (let* ((n (tr-node r)) (space (cons width columns)) (width (- width (* step columns) (- 2 step))) (now (clock (tr-start r))) (when (if (string=? now when-last) "" now)))
-        (define (left mark) (append (timeline--gutter lanes i r mark columns step) (if (= step 1) '(" ") '())))
-        (define under (left #f))
-        (define (beside first lines) (cons (append first (car lines)) (map (lambda (l) (append under l)) (cdr lines))))
-        (define (item depth open? mark make #!optional key)
-          (session-item (if (default-object? key) (tr-key r) key) depth n (case open? ((#t) 'open) ((#f) 'closed) (else #f)) (beside (left mark) (timeline--kept s (tr-key r) space open? when make))))
-        (define (call c first)
-          (let* ((key (if (null? (sn-children c)) (sn-key c) (timeline--words-key c))) (open? (ss-open? s key #f)))
-            (session-item key 2 c (if open? 'open 'closed) (beside first (timeline--kept s key space open? "" (lambda () (timeline--call t width c open?)))))))
-        (set! when-last now)
-        (case (tr-type r)
-          ((quiet) (list (session-item (tr-key r) 1 #f #f (beside under (list (list (dim (string-append now (string-pad-left (span (tr-took r)) 7) "  nothing"))))))))
-          ((helper branch) (list (item 1 (ss-open? s n #t) "╮" (lambda () (list (timeline--turning t width when r (ss-open? s n #t)))))))
-          ((back) (list (item 1 'never (if (sn-running? (tr-lane r)) "▼" "╯") (lambda () (list (timeline--turning t width when r #f))))))
-          ((turn)
-           (let* ((yours? (not (sn-is? (tr-lane r) 'helper))) (key (if yours? (tr-key r) (timeline--words-key n))) (open? (ss-open? s (if yours? n key) (and yours? (tr-lane r) #t))))
-             (list (item (if (tr-lane r) 1 0) open? (if open? "▾" "▸")
-                         (lambda () (cond ((tr-lane r) (timeline--words t width when r open? (if yours? 'session-you 'session-out)))
-                                          (open? (timeline--prompt-open t width r))
-                                          (else (timeline--prompt-closed t width strip-width r))))
-                         key))))
-          ((step)
-           (let ((open? (ss-open? s n #f)) (first (left "·")))
-             (cons (item 1 open? (if open? "○" "●") (lambda () (timeline--step t width when r open?)))
-                   (if open? (map (lambda (c) (call c first)) (sn-children n)) '()))))
-          (else (let ((open? (ss-open? s n #f))) (list (item 1 open? "◦" (lambda () (timeline--words t width when r open? 'dired-dim)))))))))
-    (cons (session-item "legend" 0 #f #f (map (lambda (l) (cons "  " l)) (timeline--legend t (- width 2))))
-          (let loop ((rs rows) (i 0) (columns 1) (out '()))
-            (if (null? rs) (apply append (reverse out))
-                (let ((columns (if (tr-prompt? (car rs)) (columns-from rs i) columns))) (loop (cdr rs) (+ i 1) columns (cons (items-of (car rs) i columns) out))))))))
+  (let* ((all (timeline--of s)) (strip (timeline--strip-width width)) (target (ss-local s 'target)) (day-before "") (when-before "") (out '()))
+    (when (and target (ss-local s 'only) (not (eq? (timeline--agent target) (car (ss-local s 'only))))) (ss-local! s 'only #f))
+    (let* ((only (ss-local s 'only)) (space (list width (cond ((not only) "all") ((car only) => sn-key) (else "main")))))
+      (define (shown? n)
+        (or (not only) (session--prompt? n) (if (car only) (or (sn-within? n (car only)) (sn-within? (car only) n)) (not (timeline--agent n)))))
+      (define (item! key depth n open? lines) (set! out (cons (session-item key depth n (case open? ((#t) 'open) ((#f) 'closed) (else #f)) lines) out)))
+      ;; What is said of the hour: nothing where it is that of the line above.
+      (define (hour! ms) (let* ((now (clock ms)) (when (if (string=? now when-before) "" now))) (set! when-before now) when))
+      ;; MAKE gives the lines from that.
+      (define (entry! key depth n open? make)
+        (let ((day (timeline--day (sn-start n))))
+          (unless (string=? day day-before) (item! (string-append "day:" key) depth #f 'never (list (list (cons day 'session-kind)))) (set! day-before day) (set! when-before ""))
+          (let ((when (hour! (sn-start n)))) (item! key depth n open? (timeline--kept s key space open? when (lambda () (make when)))))))
+      (define (lines when r gutter open? words . more-bars)
+        (timeline--lines width strip (timeline--time when (tr-took r)) gutter (timeline--sign open?) words more-bars))
+      (define (room gutter) (timeline--room width strip gutter))
+      (define (under gutter) (append gutter '("  ")))
+      ;; Whether what folds under KEY is open, with THINGS in it and TEXT; 'never when a line shows all there is.
+      (define (open?-of key default things text gutter)
+        (if (or (pair? things) (> (string-length text) (min 100 (room gutter))) (string-search-forward "\n" text 0)) (ss-open? s key default) 'never))
+      (define (each! nodes depth gutter t) (for-each (lambda (n) (when (shown? n) (one! n depth gutter t))) nodes))
+      (define (one! n depth gutter t)
+        (case (sn-kind n)
+          ((turn) (if (sn-up n 'helper) (task! n depth gutter t) (prompt! n depth gutter)))
+          ((step) (step! n depth gutter t))
+          ((call) (call! n depth gutter t #f))
+          ((helper branch) (beside! n depth gutter t))
+          ((error) (item! (sn-key n) depth n 'never (lines "" (timeline--row n 0 0 0 '() #f) gutter 'never (timeline--say (room gutter) (string-append "✗ " (sn-text n)) 'session-bad 4 '()))))
+          (else (words! n (sn-text n) n depth gutter 'dired-dim (list (timeline--own-strip t strip (timeline--row-of t n)))))))
+      (define (waited! r depth gutter)
+        (when (and (tr-waited r) (>= (tr-waited r) timeline--pause))
+          (item! (string-append "wait:" (sn-key (tr-node r))) (+ depth 1) #f 'never
+                 (list (append (list (timeline--time (hour! (- (tr-start r) (tr-waited r))) (tr-waited r))) gutter (list "  " (dim "waiting for you")))))))
+      ;; An open prompt that goes on past the ruler has one of its own.
+      (define (prompt! n depth gutter)
+        (let* ((r (timeline--row-of all n)) (open? (open?-of n (> depth 0) (sn-children n) (sn-text n) gutter)) (length (timeline--kept s (sn-key n) "" "" "" (lambda () (timeline--length (timeline-by-node all) r))))
+               (long? (> length (timeline-longest all))) (t (if (and (eq? open? #t) long?) (timeline--with-ruler all length) all)))
+          (waited! r depth gutter)
+          (entry! (sn-key n) depth n open?
+                  (lambda (when)
+                    (if (eq? open? #t)
+                        (apply lines when r gutter #t (timeline--say (room gutter) (sn-text n) 'session-you #f (timeline--state n)) (timeline--own-strip t strip r) (if long? (list (list (timeline--ruler t strip))) '()))
+                        (timeline--closed t width strip when gutter (timeline--sign open?) r (filter (lambda (x) (shown? (tr-node x))) (timeline--beside (timeline-by-node t) r))))))
+          (when (eq? open? #t) (each! (sn-children n) (+ depth 1) (under gutter) t))))
+      ;; Words that are no more than that: a note, or the task of a helper. FOLD is what is open or closed.
+      (define (words! n text fold depth gutter face bars)
+        (let ((open? (open?-of fold #f '() text gutter)))
+          (entry! (if (sn? fold) (sn-key n) fold) depth n open?
+                  (lambda (when) (apply lines when (or (and (pair? bars) (timeline--row-of all n)) (timeline--row n 0 0 0 '() #f)) gutter open? (timeline--say (room gutter) text face (if (eq? open? #t) #f 1) '()) bars)))))
+      ;; What the helper did is seen without all words of its task, so a search for that does not open them.
+      (define (task! n depth gutter t)
+        (words! n (string-append "Task: " (sn-text n)) (string-append "words:" (sn-key n)) depth gutter 'session-out '())
+        (each! (sn-children n) depth gutter t))
+      ;; A step in which the agent only made one call is that call.
+      (define (step! n depth gutter t)
+        (let* ((r (timeline--row-of all n)) (kids (sn-children n)) (text (sn-text n)))
+          (if (and (string=? text "") (pair? kids) (null? (cdr kids))) (if (sn-is? (car kids) 'call) (call! (car kids) depth gutter t (tr-start r)) (each! kids depth gutter t))
+              (let ((open? (if (pair? (sn-helpers n)) (ss-open? s (sn-key n) #t) (open?-of n #f kids text gutter))))
+                (entry! (sn-key n) depth n open? (lambda (when) (lines when r gutter open? (timeline--step n (room gutter) (eq? open? #t)) (timeline--own-strip t strip r))))
+                (when (eq? open? #t) (each! kids (+ depth 1) (under gutter) t))))))
+      ;; SINCE is when the agent began to think about the call, when it said nothing. The call of a helper is that helper.
+      (define (call! n depth gutter t since)
+        (if (= 1 (length (sn-children n))) (each! (sn-children n) depth gutter t)
+            (let* ((zero (tr-zero (timeline--row-of all (sn-parent n)))) (start (sn-start n)) (end (timeline--end-of (timeline-now all) n)) (open? (ss-open? s n #f))
+                   (r (timeline--row n zero (or since start) end (append (if since (list (list timeline--thinking since start)) '()) (list (list (timeline--kind n) start end))) #f)))
+              (entry! (sn-key n) depth n open?
+                      (lambda (when)
+                        (append (lines when r gutter open? (timeline--call n (room gutter) open?) (timeline--strip t strip zero (tr-parts r) (if (sn-failed? n) (list n) '())))
+                                (if open? (let ((before (append (if (timeline--narrow? width) '() (list (timeline--fill '() timeline--times))) gutter '("    ")))) (map (lambda (l) (append before l)) (sections--details n (min 100 (- width (pieces-width before))) 0))) '()))))
+              (when open? (each! (sn-children n) (+ depth 1) (under gutter) t)))))
+      ;; A helper or an abandoned branch, with a line beside all that is in it.
+      (define (beside! n depth gutter t)
+        (let ((r (timeline--row-of all n)) (open? (ss-open? s n (eqv? (ss-level s) 3))))
+          (waited! r depth gutter)
+          (entry! (sn-key n) depth n open? (lambda (when) (lines when r gutter open? (timeline--title n (room gutter) open?) (timeline--own-strip t strip r))))
+          (when open? (each! (sn-children n) (+ depth 1) (append gutter (list (cons "│ " (if (sn-is? n 'helper) 'session-helper 'session-fork)))) t))))
+      (define (legend! key) (item! key 0 #f 'never (timeline--legend all width)))
+      (legend! "legend")
+      (for-each (lambda (n) (if (session--prompt? n) (prompt! n 0 '()) (one! n 1 '("  ") all))) (sn-children session--main))
+      (legend! "legend again")
+      (reverse out))))
 
-(define-session-view! 5 'timeline "Time line" "What happened when, how long it took, and what ran at the same time: a lane for each agent."
-  "]s [s slow ones · % other end of a lane · o this lane only" timeline--layout '((levels . ("Only the prompts" "What each agent did, by its time" "Every call"))))
+(define-session-view! 5 'timeline "Time line" "What happened when, how long it took, and what ran at the same time."
+  "]s [s slow steps · % first or last line of this agent · o only this agent" timeline--layout '((levels . ("Only the prompts" "Every step" "Every call, and what the helpers did"))))
 
 ;;;; Its own keys
-(define (timeline--next-slow by)
-  (let* ((s (session-here)) (t (timeline--of s)) (n (ss-node-at s)) (at (if n (sn-start (or (sn-up n 'step 'turn 'helper 'note 'branch) n)) 0))
-         (r (if (> by 0) (find (lambda (r) (> (tr-start r) at)) (timeline-slow t)) (find (lambda (r) (< (tr-start r) at)) (reverse (timeline-slow t))))))
-    (unless r (user-error (if (> by 0) "Nothing slow after this" "Nothing slow before this")))
-    (ss-reveal! s (tr-node r) #t)))
-(define-command (timeline-next-slow) "The next step that is among the slowest tenth (]s)." (interactive) (timeline--next-slow 1))
-(define-command (timeline-previous-slow) "The previous step that is among the slowest tenth ([s)." (interactive) (timeline--next-slow -1))
-;; The items of the lane that item I is in: of a helper or a fork, or the main agent's in this prompt.
-(define (timeline--same-lane s i)
-  (define (lane-of i) (if (string-prefix? "back:" (si-key i)) (car (sn-helpers (si-node i))) (timeline--lane (si-node i))))
-  (define (prompt-of i) (find session--prompt? (sn-path (si-node i))))
-  (filter (lambda (x) (and (si-node x) (eq? (lane-of x) (lane-of i)) (eq? (prompt-of x) (prompt-of i)))) (ss-items s)))
+(define (timeline--slow by none)
+  (let ((t (timeline--of (session-here))))
+    (session--jump (lambda (n) (and (sn-is? n 'step) (>= (tr-took (timeline--row-of t n)) (timeline-slow t)))) by none)))
+(define-command (timeline-next-slow) "The next step that is among the slowest tenth (]s)." (interactive) (timeline--slow 1 "Nothing slow after this"))
+(define-command (timeline-previous-slow) "The previous step that is among the slowest tenth ([s)." (interactive) (timeline--slow -1 "Nothing slow before this"))
 (define-command (timeline-other-end)
-  "From anywhere in a lane to its end, and from there to where it begins (%); in the main lane, of this prompt."
+  "To the last line that is shown of the agent at point, in this prompt, and from there to its first (%)."
   (interactive)
-  (let* ((s (session-here)) (i (session--item)) (all (if (si-node i) (timeline--same-lane s i) (user-error "No lane here"))))
+  (let* ((s (session-here)) (i (session--item)) (n (session--node-here)) (prompt-of (lambda (n) (find session--prompt? (sn-path n))))
+         (all (filter (lambda (x) (let ((x (si-node x))) (and x (eq? (timeline--agent x) (timeline--agent n)) (eq? (prompt-of x) (prompt-of n))))) (ss-items s))))
+    (session--leave!)
     (session--go (if (eq? i (last all)) (car all) (last all)))))
-(define-command (timeline-only-lane)
-  "Show only the lane at point, and with the same key all of them again (o)."
+(define-command (timeline-only-agent)
+  "Show only the agent at point, and with the same key all of them again (o)."
   (interactive)
-  (let* ((s (session-here)) (i (session--item)) (n (session--node-here)) (lane (timeline--lane (if (string-prefix? "back:" (si-key i)) (car (sn-helpers n)) n))))
-    (session--settle! s)
-    (ss-local! s 'only (if (ss-local s 'only) #f (list lane)))
-    (ss-render! s n)
-    (message (cond ((not (ss-local s 'only)) "All lanes") ((not lane) "Only the main agent; o shows all lanes") (else (string-append "Only “" (cut (agent-tree--one-line (sn-text lane)) 60) "”; o shows all lanes")))))
+  (let* ((s (session-here)) (n (session--node-here)) (agent (timeline--agent n)) (prompt (find session--prompt? (sn-path n))) (t (timeline--of s)))
+    (cond ((ss-local s 'only) (session--settle! s) (ss-local! s 'only #f) (ss-render! s n) (message "All agents"))
+          ((or (not prompt) (null? (timeline--beside (timeline-by-node t) (timeline--row-of t prompt)))) (message "Nothing else ran here"))
+          (else (session--settle! s) (ss-local! s 'only (list agent)) (when agent (ss-fold! s agent #t)) (ss-render! s n)
+                (message (if agent (string-append "Only “" (cut (agent-tree--one-line (sn-text agent)) 60) "”; o shows all agents") "Only the main agent; o shows all agents")))))
   #f)
 (for-each (lambda (k) (evil-define-key 'normal 'session-timeline-mode (car k) (cadr k)) (set-command-cooperative! (cadr k)) (put (cadr k) 'evil-repeat 'abort))
-          '(("] s" timeline-next-slow) ("[ s" timeline-previous-slow) ("%" timeline-other-end) ("o" timeline-only-lane)))
+          '(("] s" timeline-next-slow) ("[ s" timeline-previous-slow) ("%" timeline-other-end) ("o" timeline-only-agent)))
