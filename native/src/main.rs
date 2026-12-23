@@ -800,8 +800,11 @@ fn gui_loop(
 
 #[cfg(test)]
 mod tests {
-    /// Restoring the startup snapshot costs time and memory at every start.
-    const SNAPSHOT_MAX: usize = (12 << 20) + (64 << 10);
+    /// Restoring the startup snapshot costs time and memory at every start, but loading the same sources after it
+    /// costs far more: leaving 9 MiB of modules and Scheme out took 2.9 billion instructions and 138 MiB to the first
+    /// draw, against 1.1 billion and 112 MiB with them in (docs/performance.md). So raise this when features need it;
+    /// do not move sources out of the snapshot to stay under it.
+    const SNAPSHOT_MAX: usize = 24 << 20;
     // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
     // (terminal). Reserve more than that 162,614-byte gap for build variation.
     const WINDOWS_MARGIN: usize = 256 << 10;
