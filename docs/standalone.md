@@ -164,7 +164,8 @@ private network. The client does not follow redirects with the credential.
 hub's updates. With steering enabled, `agent-session-answer` handles pending
 requests, `agent-session-cancel` stops a turn, and `agent-session-remove` ends
 and forgets a session after confirmation. Use `agent-prompt-compose` or
-`agent-session-quick-prompt` to send. Reported sessions are read-only.
+`agent-session-quick-prompt` to send. Agents the hub does not run open as a
+tree, and `P` writes to them: see `docs/agents.md`.
 
 Pending deliveries live in a private, single-writer directory per hub URL under
 `stateDir` (default `$XDG_STATE_HOME/edwin`, or `~/.local/state/edwin`). Edwin

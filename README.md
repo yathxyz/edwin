@@ -732,6 +732,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `docs/hub-protocol.md` | the protocol edwind speaks to a hub, the process server that runs its PTYs (R4.45) |
 | `console/manifest.json` | what a page that hosts frames loads, in order: `files` (the scripts) and `scm` (the Scheme sources), with `api` 1; `edwin-web` ships it as `manifest.json` |
 | `server/agent-sessions.mts`, `src/agent-sessions.ts` | daemon-owned mesh agent sessions (`agentHub: {url, tokenFile}`); `M-x agent-sessions`, Step AS1 |
+| `scm/agent-tree.scm`, `src/agent-tree.ts` | the history of any running coding agent or helper as a tree, and messages to it (`docs/agents.md`) |
 
 These files came from the published Edwin artifact (version 1791768765, 2026-10-12). From now on this directory is
 the source.
@@ -752,7 +753,9 @@ edit.sock client.
   server, without the ACP messages it served for the session API.
 - **Agent sessions** (Step AS1): `agentHub: {"url":"https://host-a:PORT","tokenFile":"/private/api-token"}`
   in edit.json configures the session API. Never put token contents in init. `M-x agent-sessions` opens the
-  live shared list; RET opens a read-only, structurally folded journal. `p` composes an ordinary durable
+  live shared list of the hub's sessions and of every coding agent reported to it, with their helpers beneath.
+  RET on a hub session opens a read-only, structurally folded journal; on any other agent its history as a tree, from
+  which `P` writes to it (`docs/agents.md`). `p` composes an ordinary durable
   Markdown draft (`C-c C-p` preview, `C-c C-k` leave retaining it). By default clients can read sessions
   and write and keep drafts, but cannot send them. With `agentHub.steer: true`, **every client admitted to
   the daemon can steer**. This includes answering permission questions, so agents running as the daemon's
