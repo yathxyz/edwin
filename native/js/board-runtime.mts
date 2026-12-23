@@ -59,7 +59,7 @@ export function installStandaloneBoard(notes: StandaloneNotes, protectedPath: (f
     },
     bad,
     log(fields: Record<string, unknown>) {
-      if (fields.error) console.warn('notes', fields); else console.info('notes', fields);
+      console.info('notes', fields);
     },
   };
   const writes = new BoardNoteWrites<LocalNote, string>(host);

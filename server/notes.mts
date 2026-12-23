@@ -475,7 +475,7 @@ export class Notes extends NotesIndex {
         return typeof tpl === 'string' ? tpl.replace(/<day>/g, day) : `# ${day}\n\n`;
       },
       bad,
-      log: (fields: Record<string, unknown>) => this.log[fields.error ? 'warn' : 'info']('notes', fields),
+      log: (fields: Record<string, unknown>) => this.log.info('notes', fields),
     };
     const writes = new BoardNoteWrites<SBuf, By>(host);
     for (const cmd of BOARD_READS) def(cmd, (_c, _p, args) =>

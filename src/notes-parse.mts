@@ -111,7 +111,7 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
   const base = id.slice(id.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '');
   const file: FileRec = { id, path: id, title: null, kind: 'file', tags: [], aliases: [], props: {}, body: trimBlank(lines.slice(0, 12)).join('\n'), mtime: null, noteId: null };
   const headings: HeadingRec[] = [], blocks: BlockRec[] = [], links: LinkRec[] = [], tasks: TaskRec[] = [];
-  const ignored = new Set<number>();
+  const underlines = new Set<number>();   // of setext headings: not content
   const frontEnd = G.frontMatter.test(lines[0]) ? lines.findIndex((line, i) => i > 0 && G.frontMatter.test(line)) : -1;
   let frontList: string | null = null, fence: string | null = null;
   let cur: HeadingRec | null = null, firstHeadingTitle: string | null = null;
@@ -159,7 +159,6 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
     const line = lines[i], ln = i + 1;
     let m;
     if (i <= frontEnd) {
-      ignored.add(i);
       if (i === 0 || i === frontEnd) continue;
       if ((m = /^([A-Za-z_][\w-]*):\s*(.*?)\s*$/.exec(line))) {
         const key = m[1].toLowerCase(), val = m[2], scalar = frontScalar(val);
@@ -176,16 +175,14 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
       }
       continue;
     }
-    if (ignored.has(i)) continue;
+    if (underlines.has(i)) continue;
     const delimiter = G.fence.exec(line);
     if (fence) {
       if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !line.slice(delimiter[0].length).trim()) fence = null;
-      ignored.add(i);
       continue;
     }
     if (delimiter && (delimiter[1][0] === '~' || !line.slice(delimiter[0].length).includes('`'))) {
       fence = delimiter[1];
-      ignored.add(i);
       continue;
     }
     const am = G.anchor.exec(line);
@@ -200,7 +197,7 @@ export function parseFile(id: string, text: string, grammar: RawGrammar): ParseR
       headings.push(rec); cur = rec; srcId = rec.id;
       if (firstHeadingTitle === null) firstHeadingTitle = text.replace(new RegExp(`^(?:${G.kws.map(escapeRe).join('|')})\\s+`), '') || text;
       if (anchor) { srcId = `${id}#^${anchor}`; blocks.push({ id: srcId, title: text, kind: 'block', line: ln, path: id }); }
-      if (h.setext) ignored.add(i + 1);   // the underline is not content
+      if (h.setext) underlines.add(i + 1);
     } else if (anchor) {
       let text = line.trim();
       const lm = G.listItem.exec(line); if (lm) text = lm[3];

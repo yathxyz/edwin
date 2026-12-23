@@ -430,16 +430,16 @@ test('§11.3 notes-fill gives an empty note the text once: two callers at once f
   a.close(); b.close();
 });
 
-test('A Markdown heading with tags and a heading identifier keeps both in the index', async () => {
+test('A Markdown heading with tags, a heading identifier and a block anchor keeps all three in the index', async () => {
   const a = await client();
   const note = 'cards/minted-heading.md';
-  await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif}\nback:: a guard\n' }]);
+  await value(a, 'notes-append', [{ path: note, text: '## What is mkIf? #nixos {#mkif} ^mk1if\nback:: a guard\n' }]);
   const heading = (await value(a, 'notes-nodes', [{}])).nodes.find((n: Msg) => n.path === note && n.kind === 'heading');
   assert.deepEqual([heading.title, heading.tags], ['What is mkIf? #nixos', ['nixos']]);
   assert.deepEqual(await value(a, 'notes-file-by-id', ['mkif']), { path: note, line: 1 });
   // A heading that is also a task keeps its task title and tags too.
   const todo = 'cards/minted-todo.md';
-  await value(a, 'notes-append', [{ path: todo, text: '## TODO Learn mkMerge #nixos\nback:: merges\n' }]);
+  await value(a, 'notes-append', [{ path: todo, text: '## TODO Learn mkMerge #nixos ^mk2mg\nback:: merges\n' }]);
   const task = (await value(a, 'notes-tasks')).tasks.find((t: Msg) => t.path === todo);
   assert.deepEqual([task.title, task.tags], ['Learn mkMerge #nixos', ['nixos']]);
   a.close();
