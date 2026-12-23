@@ -367,6 +367,21 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('/', ...'needle'); tree.replace().you('Without it'); await s.tick(); await s.press('RET'); assert.match(s.E.echo, /That entry is no longer in this history/);
   });
 
+  test(`${mode}: C-c C-c sends the message wherever point is, and runs no block`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
+    const { E, Ed, L } = s, lens = E.current, sent = () => s.fake.calls.filter(c => c.method === 'POST').map(c => c.body!.text), ran = () => L.evalText('test-ran');
+    L.evalText(`(define test-ran 0) (define-command (markdown-ctrl-c-ctrl-c) (interactive) (set! test-ran (+ test-ran 1)))`);
+    const b = Ed.newFileBuffer('*test note*'); Ed.registerBuffer(b); Ed.switchMajorMode(b, 'markdown-mode'); Ed.setWindowBuffer(b); await s.press('C-c', 'C-c'); assert.equal(ran(), 1, 'as in any Markdown buffer');
+    const text = '- [ ] a box\n\n```sh\ntouch made-up\n```\n', want: string[] = [];
+    for (const state of ['insert', 'normal', 'emacs']) for (const place of ['touch', '- [ ]']) {
+      Ed.setWindowBuffer(lens); E.current = lens; await s.press('P');
+      L.evalText(`(insert ${JSON.stringify(text + state + place)})`); E.current.pt = text.indexOf(place) + 2;
+      if (state !== 'insert') await s.press('ESC'); if (state === 'emacs') L.evalText('(evil-emacs-state)');
+      assert.equal(String(L.evalText('evil-state')), state);
+      await s.press('C-c', 'C-c'); want.push(text + state + place); assert.deepEqual(sent(), want, s.E.echo); assert.equal(ran(), 1);
+    }
+  });
+
   test(`${mode}: prose is broken at any width: each line fits, and every word comes once and in order`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); return tree; });
     const width = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)), 0), bare = (l: string) => l.replace(/ /g, '');
