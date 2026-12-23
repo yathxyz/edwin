@@ -173,3 +173,70 @@ test('without a frame, and in one too small for its windows, the keys still find
   assert.equal(E.current.name, 'd');
   assert.throws(() => { L.resetOps(); ev(`(resize-window 'x 1 1)`); }, /expected a window/);
 });
+
+/* The windows of LAYOUT, by the buffer they show: '-' stacks and '|' sets side by side, as in ['-', 'a', ['|', 'b', 'c']].
+   SIZES are the shares of the outermost row or column. */
+type Layout = string | ['-' | '|', ...Layout[]];
+function build(layout: Layout, sizes?: number[]) {
+  const node = (l: Layout): Edwin => {
+    if (typeof l === 'string') return new Ed.Window(Ed.getBufferCreate(l));
+    const [dir, ...kids] = l;
+    return new Ed.Split(dir === '|' ? 'h' : 'v', kids.map(node));
+  };
+  E.root = node(layout); E.root.sizes = sizes;
+  E.sel = Ed.windowList()[0];
+}
+// Where C-h, C-j, C-k and C-l go from each window; '.' for nowhere.
+const MOVES: { name: string; layout: Layout; sizes?: number[]; to: Record<string, string> }[] = [
+  { name: 'three rows, the middle one in two', layout: ['-', 'a', ['|', 'b', 'c'], 'd'], to: { a: '.b..', b: '.dac', c: 'bda.', d: '..b.' } },
+  { name: 'three columns, the middle one in two', layout: ['|', 'a', ['-', 'b', 'c'], 'd'], to: { a: '...b', b: 'ac.d', c: 'a.bd', d: 'b...' } },
+  { name: 'four rows', layout: ['-', 'a', 'b', 'c', 'd'], to: { a: '.b..', b: '.ca.', c: '.db.', d: '..c.' } },
+  { name: 'four columns', layout: ['|', 'a', 'b', 'c', 'd'], to: { a: '...b', b: 'a..c', c: 'b..d', d: 'c...' } },
+  { name: 'a low row between two tall ones', layout: ['-', 'a', ['|', 'b', 'c'], 'd'], sizes: [9, 2, 9], to: { a: '.b..', b: '.dac', c: 'bda.', d: '..b.' } },
+  { name: 'a narrow column between two wide ones', layout: ['|', 'a', ['-', 'b', 'c'], 'd'], sizes: [49, 1, 49], to: { a: '...b', b: 'ac.d', c: 'a.bd', d: 'b...' } },
+  { name: 'a tall window beside a stack', layout: ['-', ['|', 'a', ['-', 'b', 'c']], 'd'], to: { a: '.d.b', b: 'ac..', c: 'adb.', d: '..a.' } },
+  { name: 'a stack beside a tall window', layout: ['-', ['|', ['-', 'a', 'b'], 'c'], 'd'], to: { a: '.b.c', b: '.dac', c: 'ad..', d: '..b.' } },
+  { name: 'three over two', layout: ['-', ['|', 'a', 'b', 'c'], ['|', 'd', 'e']], to: { a: '.d.b', b: 'ad.c', c: 'be..', d: '..ae', e: 'd.c.' } },
+  { name: 'three beside two', layout: ['|', ['-', 'a', 'b', 'c'], ['-', 'd', 'e']], to: { a: '.b.d', b: '.cad', c: '..be', d: 'ae..', e: 'c.d.' } },
+  { name: 'a stack over three', layout: ['-', ['|', 'a', ['-', 'b', 'c']], ['|', 'd', 'e', 'f']], sizes: [15, 5],
+    to: { a: '.d.b', b: 'ac..', c: 'afb.', d: '..ae', e: 'd.af', f: 'e.c.' } },
+];
+async function moves(to: Record<string, string>, note: string) {
+  for (const from of Object.keys(to)) for (const [i, key] of ['C-h', 'C-j', 'C-k', 'C-l'].entries()) {
+    Ed.selectWindow(Ed.windowList().find((w: Edwin) => w.buffer.name === from));
+    await keys(key);
+    assert.equal(E.sel.buffer.name, to[from][i] === '.' ? from : to[from][i], `${note}: ${key} from ${from}`);
+  }
+}
+
+for (const { name, layout, sizes, to } of MOVES) {
+  test(`the four keys stop at the window next to this one, in cells: ${name}`, async t => {
+    const { size } = await grid(t);
+    for (const [cols, rows] of [[101, 21], [100, 22], [80, 24], [211, 58], [79, 25]]) {
+      size.cols = cols; size.rows = rows;
+      build(layout, sizes);
+      await moves(to, `${cols} by ${rows}`);
+    }
+  });
+  test(`the four keys stop at the window next to this one, in pixels: ${name}`, async t => {
+    await grid(t);
+    const cells = L.get('window-geometry');
+    t.after(() => L.set('window-geometry', cells));
+    for (const scale of [1, 0.8, 1.5]) {
+      build(layout, sizes);
+      // As a page places them: at fractions of a pixel, and without a column between them.
+      const place = (node: Edwin, x: number, y: number, w: number, h: number): Edwin[] => {
+        if (node instanceof Ed.Window) return [[node, x, y, x + w, y + h]];
+        const across = node.dir === 'h', all = node.children.reduce((sum: number, _: Edwin, i: number) => sum + (node.sizes?.[i] ?? 1), 0);
+        return node.children.flatMap((kid: Edwin, i: number) => {
+          const part = (node.sizes?.[i] ?? 1) / all, [kw, kh] = across ? [w * part, h] : [w, h * part], placed = place(kid, x, y, kw, kh);
+          if (across) x += kw; else y += kh;
+          return placed;
+        });
+      };
+      const rows = place(E.root, 0.3, 31.6, 1349.7 * scale, 881.3 * scale);
+      L.set('window-geometry', () => L.list(...rows));
+      await moves(to, `scale ${scale}`);
+    }
+  });
+}
