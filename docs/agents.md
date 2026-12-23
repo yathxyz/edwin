@@ -45,16 +45,20 @@ node. A branch left at a fork is one line where it left.
 | `y` / `Y` | copy the node's text / its stored JSON, byte for byte |
 | `J` | show its stored JSON |
 | `P` | write to the helper at point, or else to this agent |
+| `C` | what the model had in front of it at the entry |
 | `F` | start a new session after the entry |
 | `b` | back to where this history was opened from |
 
 New entries do not move point, the window or a selection; the mode line says how many there are. A search opens only
 what its hit is in, and going on to the next hit closes that again.
 
-`F` writes the first prompt of a new session that keeps the history up to the entry at point, in a window titled
-`Fork after: ...`. On a prompt of your own the fork starts before it and the prompt is the draft. Sending it opens the
-new session. Workbench says which entries can be forked; one without `/v1/observed/{id}/fork` cannot fork at all, and
-`F` says so.
+`C` lists what the model had in front of it at the entry at point, to the end of that step: how many entries and tokens,
+the last compaction, what was attached, and the entries themselves, 256 at a time (`+` for more). On a prompt of your own
+it is what came before the prompt. `F` there, or straight from the tree, writes the first prompt of a new session that
+keeps just that, in a window titled `Fork after: ...`; your own prompt is the draft. Files are not put back, and the new
+session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
+it asks is answered from its row in the list. When no session can start from an entry, both say why. After a lost answer
+send the same words again: that does not start a second session.
 
 ## Messages
 
@@ -72,4 +76,5 @@ why.
 - `agentHub.url` and `agentHub.tokenFile`, as for `agent-sessions`. The token needs the scope `read`, and `control` to
   send. `agentHub.steer: true` allows sending; without it `P` says so.
 - A Workbench that serves `/v1/observed/{id}/tree`, and `/v1/observed/{id}/message` with `/messages`. Without
-  them the list still works, and opening an agent says that the route is missing.
+  them the list still works, and opening an agent says that the route is missing. `C` and `F` need `?context=` of the tree
+  route and `/v1/observed/{id}/fork`; without them they say that they are not available yet.

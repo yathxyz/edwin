@@ -16,6 +16,9 @@ export class FakeTree {
   generation = 'g1';
   /** This Workbench can start a session from an entry, or says why not. */
   forks: boolean | string = false;
+  /** What the records say of every context (tokens, attached, compacted), and of a draft. */
+  facts: Json = {};
+  draft: Json = {};
   rows: Row[] = [];
   workers: Row[] = [];
   tick = 0;
@@ -70,16 +73,19 @@ export class FakeTree {
   answer(query: URLSearchParams): Answer {
     const number = (k: string) => (query.has(k) ? Number(query.get(k)) : undefined), limit = number('limit') ?? PAGE;
     if ([...query.keys()].some(k => !FIELDS.includes(k)) || ['around', 'node', 'children', 'jump', 'since', 'body', 'raw', 'find', 'context'].filter(k => query.has(k)).length > 1) return bad;
-    if (query.has('after') && !query.has('children') || (query.has('from') || query.has('direction')) && !query.has('jump') || query.has('kind') && !query.has('find') ||
-      (query.has('body') || query.has('raw')) && !query.has('revision') || query.has('offset') && !query.has('body') && !query.has('raw') || !(limit >= 1 && limit <= PAGE_MAX)) return bad;
+    if (query.has('after') && !query.has('children') && !query.has('context') || (query.has('from') || query.has('direction')) && !query.has('jump') || query.has('kind') && !query.has('find') ||
+      (query.has('body') || query.has('raw') || query.has('context')) && !query.has('revision') || query.has('offset') && !query.has('body') && !query.has('raw') || !(limit >= 1 && limit <= PAGE_MAX)) return bad;
     const total = this.rows.length, revision = `${this.generation}:${total}.${this.tick}`;
     const cursor = (r: string | null) => { const m = /^(.*):(\d+)\.(\d+)$/.exec(r ?? ''); return m?.[1] === this.generation && +m[2] <= total && +m[3] <= this.tick ? [+m[2], +m[3]] : undefined; };
     if (query.has('revision') && !cursor(query.get('revision'))) return stale;
     if (query.has('context')) {
       const at = this.node(number('context')!), own = at?.kind === 'turn', reason = typeof this.forks === 'string' ? this.forks : undefined;
       if (!this.forks || !at) return bad;
-      const last = own ? this.rows[at.id - 2] : at;
-      return [200, { revision, last: last ? this.wire(last) : null, total: at.id, nodes: [], next: null, attached: { items: [] }, ...(own ? { draft: { text: at.full, cut: false, files: 0 } } : {}), fork: { possible: !reason, ...(reason ? { reason } : {}) } }];
+      // The round's other calls and their results count too.
+      const end = own ? at.id - 1 : this.rows.findLast(r => r.id === at.id || at.step !== undefined && (r.step === at.step || r.parent !== null && this.node(r.parent).step === at.step))!.id;
+      const held = this.rows.slice(0, end), after = number('after') ?? 0, nodes = held.filter(r => r.id > after).slice(0, limit), last = held.at(-1);
+      return [200, { revision, last: last ? this.wire(last) : null, total: held.length, nodes: nodes.map(r => this.wire(r)), next: nodes.length && nodes.at(-1) !== last ? nodes.at(-1)!.id : null, attached: { total: 0, items: [] },
+        ...this.facts, ...(own ? { draft: { text: at.full, cut: false, files: 0, ...this.draft } } : {}), fork: { possible: !reason, ...(reason ? { reason } : {}) } }];
     }
     if (query.has('find')) {
       const words = query.get('find')!.toLowerCase().split(/\s+/).filter(Boolean);

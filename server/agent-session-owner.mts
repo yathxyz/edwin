@@ -271,7 +271,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       throw Object.assign(new Error(`Agent hub ${status}${error.code ? ' (' + line(error.code).slice(0, 128) + ')' : ''}: ${typeof error.error === 'string' ? error.error.slice(0, 1024) : 'request refused'}${hint}`), { status, code: error.code });
     } catch (e) {
       const message = String(e?.message || e), clean = this.cleanDiagnostic(message).replaceAll(token, '[redacted]');
-      if (clean !== message) throw Object.assign(new Error(clean), { status: e?.status, retryable: e?.retryable });
+      if (clean !== message) throw Object.assign(new Error(clean), { status: e?.status, code: e?.code, retryable: e?.retryable });
       throw e;
     } finally {
       clearTimeout(deadline);
@@ -704,18 +704,20 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       throw new Error(`${unsure} (${e?.message || e}); ${again}`);
     }
   }
-  /** Where a new session from the row QUERY.context would start: Workbench's page for it, unless it says there can be none. */
-  async forkPoint(id: string, query: Json): Promise<Json> {
-    const page: Json = await this.request('GET', treeRoute(id, { ...query, limit: 1 })).catch(e => {
-      throw e?.status === 400 ? new Error('Forking is not available yet: this Workbench cannot start a session from an entry') : e;
+  /** What the model had in front of it at the row QUERY.context, a page of it at a time, and whether a new session can start there. */
+  async context(id: string, query: Json): Promise<Json> {
+    const page: Json = await this.request('GET', treeRoute(id, query)).catch(e => {
+      throw e?.status === 400 ? new Error('Context and forks are not available yet: this Workbench is too old to give them')
+        : e?.status === 409 ? new Error('This history was replaced; read it again (r)') : e;
     });
-    if (page.fork?.possible !== true) throw new Error(`No fork from here: ${typeof page.fork?.reason === 'string' ? line(page.fork.reason).slice(0, 256) : 'Workbench gives no reason'}`);
+    if (!Array.isArray(page.nodes) || typeof page.fork?.possible !== 'boolean') throw new Error('Agent hub answered no context');
     return page;
   }
-  /** Starts a new session after an entry, with TEXT as its prompt. Workbench answers busy while it is still starting. */
+  /** Starts a new session after an entry, with TEXT as its prompt. Workbench answers busy while it is still starting,
+      and 502 when it did not start. */
   async fork(id: string, { node, revision, text }: Json): Promise<Json> {
     if (typeof node !== 'string' || typeof revision !== 'string' || typeof text !== 'string' || !text.trim() || byteLength(text) > 65536) throw new Error('A fork takes an entry and a prompt of 1 to 65536 bytes');
-    const reply = await this.once(`observed/${sidOf(id)}/fork`, { node, revision, text }, e => e.status >= 400 && e.status < 500 && e.code !== 'busy',
+    const reply = await this.once(`observed/${sidOf(id)}/fork`, { node, revision, text }, e => e.status >= 400 && e.status < 500 && e.code !== 'busy' || e.status === 502,
       'The fork may have started', 'sending the same words again does not start a second one');
     sidOf(reply?.sid); return reply;
   }
@@ -821,7 +823,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-session-open', a => hub.open(a[0], a[1]));
   cmd('agent-tree', a => hub.tree(a[0], a[1]));
   cmd('agent-tree-text', a => hub.treeText(a[0], a[1]));
-  cmd('agent-fork-point', a => hub.forkPoint(a[0], a[1]));
+  cmd('agent-context', a => hub.context(a[0], a[1]));
   cmd('agent-messages', a => hub.request('GET', `observed/${sidOf(a[0])}/messages`));
   cmd('agent-session-info', () => hub.request('GET', 'info'));
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));

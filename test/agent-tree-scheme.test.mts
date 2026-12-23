@@ -99,7 +99,8 @@ for (const mode of ['direct', 'gen'] as const) {
     for (let i = 0; i < 20; i++) {
       for (let k = 0; k < 5; k++) { tree.says(`Late ${i} ${k}`); tree.tool('Read', `late-${i}-${k}`); }
       await s.tick();
-      assert.ok(Number(s.L.get('agent-tree-written')) <= 12, `10 records wrote ${s.L.get('agent-tree-written')} nodes`);
+      // Running calls whose shown time moves on meanwhile are drawn too.
+      assert.ok(Number(s.L.get('agent-tree-written')) <= 20, `10 records wrote ${s.L.get('agent-tree-written')} nodes`);
       assert.match(s.here(), /▸ Read: file-2-10/);
     }
     assert.equal(s.E.sel.start, start); assert.equal(s.lines()[4], topLine);
@@ -174,7 +175,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('q'); assert.equal(s.E.current === lens, true);
   });
 
-  test(`${mode}: branches left at a fork nest under one line; F says that this Workbench cannot fork`, async t => {
+  test(`${mode}: branches left at a fork nest under one line; C and F say that this Workbench cannot do that`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
       tree.you('First'); tree.says('Did the first'); tree.you('A wrong way'); tree.says('Went wrong'); tree.push('turn', 'You', 'A better way', { branch: 2 }); tree.says('Better');
@@ -183,7 +184,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.text(), /▸ └─ left at a fork: A wrong way  2 entries/); assert.doesNotMatch(s.text(), /Went wrong/);
     s.go('left at a fork'); await s.press('TAB'); assert.match(s.text(), /^ {2}▸ .*A wrong way/m);
     assert.match(s.text(), /^▾ .*A better way/m);
-    s.go('A better way'); await s.press('F'); assert.match(s.E.echo, /not available yet/);
+    s.go('A better way'); for (const key of ['F', 'C']) { s.E.echo = ''; await s.press(key); assert.match(s.E.echo, /not available yet/); assert.equal(s.E.current.name, '*Agent Page work*'); }
     assert.equal(s.fake.calls.filter(c => c.method !== 'GET').length, 0);
   });
 
@@ -192,7 +193,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.forks = true; return tree; });
     const forks = () => s.fake.calls.filter(c => c.method === 'POST');
     s.go('Turn 2 step 1'); await s.press('F');
-    assert.match(s.E.current.name, /^\*Fork after: .*2-1/); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
+    assert.match(s.E.current.name, /^\*Fork after: contents 2 1\*$/); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
     s.go('Prompt 2'); await s.press('F');
     assert.match(s.E.current.name, /^\*Fork after: /); assert.equal(s.E.current.text, 'Prompt 2', 'the prompt it replaces is the draft');
     await s.press(...'!', 'ESC'); s.fake.busy = true; await s.press('C-c', 'C-c');
@@ -200,9 +201,40 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('C-c', 'C-c');
     assert.equal(forks().length, 2); assert.deepEqual(forks()[0].body, forks()[1].body, 'the same fork is asked for again');
     assert.deepEqual([forks()[0].path, forks()[0].body!.text], ['/v1/observed/o_x/fork', 'Prompt 2!']); assert.equal(tree.rows.find(r => r.key === forks()[0].body!.node)!.full, 'Prompt 2');
-    assert.equal(s.E.current.name, `*Agent: ${[...s.fake.sessions.keys()].find(k => k.startsWith('fork_'))}*`);
+    assert.equal(s.E.current.name, '*Agent Went another way*', s.E.echo); assert.match(s.text(), /Prompt 2!\n[^]*On it/); assert.match(s.E.echo, /asks before it acts.*list of agents$/);
+    await s.press('b');
     s.Ed.setWindowBuffer(s.Ed.getBuffer('*Agent Page work*')); tree.forks = 'it is on a branch that the session has left'; await s.press('F');
     assert.match(s.E.echo, /No fork from here: it is on a branch/);
+  });
+
+  test(`${mode}: C shows what the model had at an entry, and a fork from there keeps just that`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => {
+      tree = hub.report('o_x', { title: 'Page work' }); long(tree, 100, 1); tree.forks = true;
+      tree.facts = { tokens: { input: 41000, output: 350, node: 2 }, attached: { total: 3, items: [{ kind: 'skill', path: 'charts' }, { kind: 'instructions', path: '/work/CLAUDE.md' }] },
+        compacted: { node: 1, at: tree.at, entries: 12, trigger: 'auto', tokensBefore: 160000, tokensAfter: 9000 } };
+      tree.draft = { files: 2 }; return tree;
+    });
+    const posts = () => s.fake.calls.filter(c => c.method === 'POST'), lens = s.E.current;
+    s.go('Turn 100 step 1'); await s.press('C');
+    assert.equal(s.E.current.name, '*Agent Context*'); assert.equal(s.E.current.readOnly, true);
+    assert.match(s.text(), /^What the model had after  contents 100 1\n400 entries, 41000 tokens in and 350 out by its last response\nCompacted .*\(auto\): 12 entries before that are only in its summary, 160000 tokens became 9000\n/, 'to the end of the round');
+    assert.match(s.text(), /F starts a new session from here\. Files are not put back, and the new session asks before it acts\./);
+    assert.match(s.text(), /Attached: 3\n {2}skill +charts\n {2}instructions +\/work\/CLAUDE\.md\n {2}and 1 more\n/);
+    assert.match(s.text(), /Prompt 64\n/); assert.doesNotMatch(s.text(), /Prompt 65\n/); assert.match(s.text(), /144 more entries \(\+\)\n$/);
+    await s.press('+'); assert.match(s.text(), /Read: file-100-1\.ts\n +contents 100 1\n$/); s.E.echo = ''; await s.press('+'); assert.match(s.E.echo, /Every entry is shown/);
+    await s.press('q'); assert.ok(s.E.current === lens);
+    s.go('Prompt 100'); await s.press('C'); assert.match(s.text(), /^What the model had before  Prompt 100\n396 entries/); assert.doesNotMatch(s.text(), /^.*  Prompt 100\n[^]*  Prompt 100\n/);
+    await s.press('F'); assert.equal(s.E.current.text, 'Prompt 100'); assert.match(s.E.current.name, /^\*Fork after: contents 99 1/);
+    assert.match(s.E.echo, /^Files are not put back, and the new session asks before it acts\. Left out of the draft: 2 files\.$/);
+    await s.press('ESC'); s.fake.failing = true; await s.press('C-c', 'C-c'); assert.match(s.E.echo, /did not start: no such directory/); assert.doesNotMatch(s.E.echo, /may have/); assert.equal(s.E.current.text, 'Prompt 100', 'it is kept');
+    s.fake.configErrors = [{ id: 'model', value: 'made-up', code: 'bad_option', error: 'the agent does not offer made-up' }];
+    await s.press('C-c', 'C-c'); assert.equal(posts().length, 2); assert.equal(posts()[1].body!.node, tree.rows.find(r => r.full === 'Prompt 100')!.key);
+    assert.equal(s.E.current.name, '*Agent Went another way*'); assert.match(s.E.echo, /not as before: model: the agent does not offer made-up$/);
+    // Where none can start the view still opens, and says why; a history replaced since is no context of this one.
+    s.Ed.setWindowBuffer(lens); s.E.current = lens; tree.forks = 'a call of that round has no result yet'; await s.press('C');
+    assert.match(s.text(), /No fork from here: a call of that round has no result yet/); await s.press('F'); assert.match(s.E.echo, /No fork from here: a call/); assert.equal(posts().length, 2);
+    s.Ed.setWindowBuffer(lens); s.E.current = lens; tree.generation = 'g2'; await s.press('C'); assert.match(s.E.echo, /history was replaced/); assert.ok(s.E.current === lens);
   });
 
   test(`${mode}: a message is written in a window of its own, sent by a real key there and shown until the record has it`, async t => {

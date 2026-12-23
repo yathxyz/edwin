@@ -6,7 +6,8 @@
   its helpers beneath it. RET opens an agent's or a helper's history as a tree of prompts, steps and calls; `P` writes
   to it and shows what became of the message; `M-x agent-find` (`C-c a f`) finds any of them by name, task, project,
   host or state. The read-only page a reported session used to open is gone. Needs a Workbench with
-  `/v1/observed/{id}/tree` and `/v1/observed/{id}/message`. See `docs/agents.md`.
+  `/v1/observed/{id}/tree` and `/v1/observed/{id}/message`. `C` shows what the model had in front of it at an entry and
+  `F` starts a new session from there, with a Workbench that offers it. See `docs/agents.md`.
 
 ## 0.23.0
 

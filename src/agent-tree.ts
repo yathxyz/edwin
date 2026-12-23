@@ -82,6 +82,17 @@ const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]
 };
 Ed.blockingEditorPrimitive('agent-read-text', 'AGENT REVISION ID', 'Every word of the entry ID of the page of AGENT that REVISION names.', words('body'));
 Ed.blockingEditorPrimitive('agent-read-records', 'AGENT REVISION ID', 'The stored records behind the entry ID of the page of AGENT that REVISION names: JSON, one record to a line, as the harness wrote them.', words('raw'));
+Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is the last entry of it in words or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
+  async ([x, revision, id, after, limit]: SchemeValue[]) => {
+    const a = agentOf(x), page = await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: number(after) || undefined, limit: number(limit) }]) as Wire;
+    const { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
+    return [text(page.revision), last ? line(last.summary) || line(last.label) : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
+      tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
+      new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
+      c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
+      d ? [typeof d.text === 'string' ? d.text : '', d.cut === true, number(d.files) || 0] : false,
+      fork!.possible === true || line(fork!.reason) || 'Workbench gives no reason'];
+  });
 L.D('agent-name', 'AGENT', 'What AGENT is called.', ([x]: SchemeValue[]) => agentOf(x).name);
 L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: SchemeValue[]) => { const p = agentOf(a), q = agentOf(b); return p.id === q.id && p.agent === q.agent; });
 
@@ -100,11 +111,6 @@ function leave(b: EdBuffer, l: Letter) {
 }
 if (steer) {
   Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message: C-c C-c sends, C-c C-k drops', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
-  Ed.blockingEditorPrimitive('agent-fork-point', 'AGENT REVISION ID', 'Where a new session from the entry ID of the page of AGENT that REVISION names would start: #(AFTER DRAFT LEFT-OUT), the last entry it keeps in words, the prompt it replaces and how many files of that a draft cannot carry.', async ([x, revision, id]: SchemeValue[]) => {
-    const a = agentOf(x), page = await api().call('agent-fork-point', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-fork-point') }]) as Wire;
-    const last = page.last as Wire | null, draft = page.draft as Wire | undefined;
-    return [last ? line(last.summary) || line(last.label) : 'the start', typeof draft?.text === 'string' ? draft.text : '', Number(draft?.files) || 0];
-  });
   L.D('agent-compose', 'AGENT &optional FORK', 'Write a message to AGENT in a window below, starting from what was not sent to it the last time. With FORK, #(NODE REVISION AFTER DRAFT), write the first prompt of a new session after the entry whose key is NODE.', ([x, f]: SchemeValue[]) => {
     const a = agentOf(x), given = f ? L.S.vec(f, 'agent-compose') : undefined;
     const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) }, to = address({ to: a, fork });
@@ -127,7 +133,7 @@ if (steer) {
     Ed.scheduleRender();
     return false;
   });
-  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes. Returns #(AGENT RECEIPT), of a fork the id of the new session, or #f when declined.', async () => {
+  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, or #f when declined.', async () => {
     const l = letter(), b = E.current, key = Ed.takeFreshKey(), frame = api().inFrame(), { ver, text: said } = b;
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
@@ -135,7 +141,9 @@ if (steer) {
     const reply = await (l.fork ? api().call('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : api().call('agent-message', [mailbox(l.to), said.trim()])) as Wire;
     letters.delete(b); drafts.delete(address(l));
     if (Ed.bufferLive(b)) leave(b, l);
-    return l.fork ? String(reply.sid) : [l.to as unknown as SchemeValue, receipt(reply)];
+    if (!l.fork) return [l.to as unknown as SchemeValue, receipt(reply)];
+    const session = object(reply.session) ? reply.session : {};
+    return new L.Pair(agent(String(reply.observed), undefined, line(session.title) || said.trim().split('\n')[0]), L.listOf(objects(reply.configErrors).map(e => `${line(e.id)}: ${line(e.error)}`)));
   });
   L.D('agent-compose-drop', '', 'Drop the message written in the current buffer and close its window.', () => {
     const l = letter(), b = E.current;
@@ -333,6 +341,11 @@ L.D('json-lines-pretty', 'TEXT', 'TEXT, one JSON value to a line, with line brea
 L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in agent-tree-mode.', ([x]: SchemeValue[]) => {
   const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [`*Agent ${agentOf(x).name.slice(0, 60).trim()}*`])));
   Ed.switchMajorMode(b, 'agent-tree-mode'); b.readOnly = true; b.evilState = 'normal';
+  surfaces.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+});
+L.D('agent-context-buffer', '', 'The buffer *Agent Context*, emptied, in agent-context-mode.', () => {
+  const b = Ed.getBufferCreate('*Agent Context*');
+  b.rope.reset(''); b.pt = 0; Ed.switchMajorMode(b, 'agent-context-mode'); b.readOnly = true; b.evilState = 'normal';
   surfaces.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
 });
 L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current agent buffer.', ([given]: SchemeValue[]) => {

@@ -14,6 +14,10 @@ export class FakeAgentHub {
   /** Transcripts of reported sessions by id, and of a helper without a record by ID/AGENT. */
   trees = new Map<string, FakeTree>();
   messages = new Map<string, FakeMessages>();
+  /** What a fork could not keep of the original's settings. */
+  configErrors: Json[] = [];
+  /** Answer the next fork as one that did not start. */
+  failing = false;
   /** Answer the next fork as one that is still starting. */
   busy = false;
   journals = new Map<string, Json[]>();
@@ -91,7 +95,9 @@ export class FakeAgentHub {
         const fork = 'fork_' + body.key.replace(/-/g, '').slice(0, 24), made = !this.sessions.has(fork);
         if (made) this.add(fork, [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: body.text }] }]);
         if (this.busy) { this.busy = false; return reply(409, { error: 'the fork is still starting; send it again', code: 'busy' }); }
-        return reply(made ? 201 : 200, { sid: fork, observed: 'o_fork', session: this.sessions.get(fork), configErrors: [] });
+        if (!this.trees.has('o_fork')) { const tree = this.report('o_fork', { title: 'Went another way', wbSession: fork }); tree.head = { name: 'Went another way', state: 'running', trail: [] }; tree.you(body.text); tree.says('On it'); }
+        if (this.failing) { this.failing = false; return reply(502, { error: 'the fork did not start: no such directory' }); }
+        return reply(made ? 201 : 200, { sid: fork, observed: 'o_fork', session: { ...this.sessions.get(fork), title: 'Went another way' }, configErrors: this.configErrors });
       }
       const inbox = this.messages.get(sid);
       if (method === 'GET' && action === '/messages' && !query && inbox) return reply(200, { steerable: inbox.steerable, reason: inbox.reason, messages: inbox.messages });
