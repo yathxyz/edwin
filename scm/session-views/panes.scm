@@ -71,6 +71,10 @@
           (else (loop (cdr ls) (cons (car ls) out))))))
 (define (panes--prose text width face) (let ((width (min width 92))) (flow width '() (panes--tables (string-trim-right text) width) face #f)))
 (define (panes--as-is text width face) (flow width '() (string-trim-right text) face #t))
+;; What a failed call said: red only where it says so, not all that went well before.
+(define panes--trouble (regexp "error|fail|cannot|not found|denied|refused|exit code|×|✗"))
+(define (panes--failure text width)
+  (append-map (lambda (l) (if (string=? l "") '(()) (panes--as-is l width (and (regexp-match panes--trouble (string-downcase l)) 'git-removed)))) (string-split-lines (string-trim-right text))))
 (define (panes--part label text width face) (append (list '() (list (cons label 'session-kind)) '()) (panes--prose text width face)))
 (define (panes--about n . more)
   (dim (string-join (filter (lambda (x) (and x (not (string=? x "")))) (append (list (clock (sn-start n)) (and (sn-is? n 'call 'helper) (not (sn-running? n)) (>= (or (sn-took n) 0) 500) (span (sn-took n)))) more)) " · ")))
@@ -110,7 +114,7 @@
   (let* ((input (panes--input n)) (failed? (sn-failed? n)) (word (panes--word n)) (output (sn-output n)) (command (panes--get input "command")) (path (panes--get input "file_path")))
     (define (get name) (panes--get input name))
     (define (answer lines) (if (null? (cdr (sn-rows n))) '() (cons '() (panes--some lines (and (not failed?) most)))))
-    (define (as-is) (answer (panes--as-is output width (and failed? 'git-removed))))
+    (define (as-is) (answer (if failed? (panes--failure output width) (panes--as-is output width #f))))
     (append
      (panes--head (cons (sn-tool n) (cdr word)) (or path (get "description") (get "url") "") (panes--about n (cond (failed? "failed") ((sn-running? n) "still running") ((get "content") => (lambda (text) (count-of (length (string-split-lines (string-trim-right text))) "line" "lines"))) (else #f))) width)
      (cond (command (append (flow width '(("$ " . session-tool)) command 'session-tool #t) (as-is)))
@@ -195,8 +199,12 @@
         (let* ((columns (agent-tree-columns)) (width (max 30 (- columns 1))) (raw (and (ss-local s 'raw) (panes--raw-or-later s n width))))
           (ss-local! s 'reader-columns columns)
           (agent-tree-draw! (list (cons (if raw (string-append "raw " (sn-key n)) (sn-key n)) (panes--mark (or raw (panes--entry n width)) words))))
-          (let* ((text (string-downcase (buffer-string))) (hits (filter-map (lambda (w) (string-search-forward w text 0)) words)))
-            (goto-char (if (null? hits) 1 (+ 1 (apply min hits))))
+          (let* ((text (string-downcase (buffer-string))) (hits (filter-map (lambda (w) (string-search-forward w text 0)) words))
+                 (all (and (pair? words) (let find ((start 0) (lines (string-split text #\newline)))      ; the line with all of them, if there is one
+                                           (cond ((null? lines) #f)
+                                                 ((every (lambda (w) (string-search-forward w (car lines) 0)) words) (+ start (string-search-forward (car words) (car lines) 0)))
+                                                 (else (find (+ start 1 (string-length (car lines))) (cdr lines))))))))
+            (goto-char (cond (all (+ 1 all)) ((null? hits) 1) (else (+ 1 (apply min hits)))))
             (set-window-point! window (point))))))))
 ;; A window that is alone again has the frame to itself, and is measured so.
 (define (panes--whole!) (delete-other-windows) (session-window-share! (selected-window) 1))

@@ -330,7 +330,8 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   "End the search: its marks go and what it opened closes, except around point (ESC)."
   (interactive)
   (let* ((s (session-here)) (n (ss-node-at s)))
-    (ss-query! s "") (ss-hits! s '()) (ss-local! s 'hit #f) (ss-fork! s #f)
+    (when (string=? (ss-query s) "") (ss-fork! s #f))      ; a search ends first, then the mark of a fork goes
+    (ss-query! s "") (ss-hits! s '()) (ss-local! s 'hit #f)
     (if n (begin (ss-forced! s '()) (ss-reveal! s n #t)) (ss-render! s)))
   #f)
 
