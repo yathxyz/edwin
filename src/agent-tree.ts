@@ -99,7 +99,7 @@ function leave(b: EdBuffer, l: Letter) {
   Ed.retireOwnedBuffer(b, () => true);
 }
 if (steer) {
-  Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
+  Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message: C-c C-c sends, C-c C-k drops', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
   Ed.blockingEditorPrimitive('agent-fork-point', 'AGENT REVISION ID', 'Where a new session from the entry ID of the page of AGENT that REVISION names would start: #(AFTER DRAFT LEFT-OUT), the last entry it keeps in words, the prompt it replaces and how many files of that a draft cannot carry.', async ([x, revision, id]: SchemeValue[]) => {
     const a = agentOf(x), page = await api().call('agent-fork-point', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-fork-point') }]) as Wire;
     const last = page.last as Wire | null, draft = page.draft as Wire | undefined;
@@ -339,7 +339,7 @@ L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current age
   surface().status = line(given); Ed.scheduleRender(); return false;
 });
 const said = Ed.hooks.modeStatus;
-Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), letters.has(b) ? 'C-c C-c sends, C-c C-k drops' : surfaces.get(b)?.status].filter(Boolean).join(' · ');
+Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), surfaces.get(b)?.status].filter(Boolean).join(' · ');
 Ed.modeParents.set('agent-tree-mode', 'special-mode');
 Ed.MODE_NAMES['agent-tree-mode'] = 'Agent';
 try { L.evalText("(require 'agent-tree)"); } catch (e) { Ed.message(`Error in agent-tree.scm: ${Ed.errorText(e)}`); }

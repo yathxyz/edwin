@@ -507,8 +507,7 @@
     (agent-tree-status!
      (string-join
       (filter (lambda (s) s)
-              (list (car (agent-state-words (vector-ref (agent-tree--head t) 2)))
-                    (and (> (agent-tree--new t) 0) (format #f "~a new" (agent-tree--new t)))
+              (list (and (> (agent-tree--new t) 0) (format #f "~a new" (agent-tree--new t)))
                     (and (agent-tree--fault t) (string-append "not up to date: " (agent-tree--fault t)))))
       " · "))))
 ;; Go to row ID, opening just what it is folded into.
