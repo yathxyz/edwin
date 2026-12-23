@@ -93,12 +93,19 @@
     (if (<= (string-length says) room) (list (make-string at #\space) '("▲ " . session-you) says)
         (let ((says (cut says (max 1 (- at 1))))) (list (make-string (- at 1 (string-length says)) #\space) says '(" ▲" . session-you))))))
 
+;; A new query is seen itself, with how to get everything back, where there is room for it above the hit.
+(define (combined--moved s n)
+  (panes--draw! s n)
+  (unless (equal? (ss-query s) (ss-local s 'seen))
+    (ss-local! s 'seen (ss-query s))
+    (when (search-first--asks? s) (ss-see! s 1 (with-current-buffer (ss-buffer s) (point))))))
+
 (define-derived-mode session-combined-reader-mode session-panes-reader-mode "Entry")
 (define-session-view! 7 'combined "Combined" "Your prompts and what came of each, the whole entry beside them, and / to keep only what matches."
   "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON" combined--layout
   `((start . ,(lambda (s) (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks) (panes--split! s)))
     (stop . ,(lambda (s) (panes--whole!)))
-    (moved . ,panes--draw!)
+    (moved . ,combined--moved)
     (ask . ,(lambda (s query) (search-first--ask! s query (search-first--from s))))))
 
 ;;;; Keys
