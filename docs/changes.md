@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.23.0
+
 - `edwin --web`: attached Edwin in your own browser, with no proxy. It starts your edwind (or uses the one
   running) and serves edwin-web on loopback only, under a host name drawn at each start; it is meant for a
   single-user machine. It prints a link whose one-time key is exchanged for an HttpOnly, SameSite=Strict session
