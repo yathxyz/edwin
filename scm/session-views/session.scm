@@ -329,7 +329,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (interactive)
   (let* ((s (session-here)) (n (ss-node-at s)))
     (ss-query! s "") (ss-hits! s '()) (ss-local! s 'hit #f) (ss-fork! s #f)
-    (if (and n (pair? (ss-forced s))) (begin (ss-forced! s '()) (ss-reveal! s n #t)) (ss-render! s)))
+    (if n (begin (ss-forced! s '()) (ss-reveal! s n #t)) (ss-render! s)))
   #f)
 
 ;;;; Fuzzy finding over every node
