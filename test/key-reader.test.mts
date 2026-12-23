@@ -612,3 +612,112 @@ test('an evaluation waits for a command it calls before its next expression', as
   assert.equal(out.result, '(1 2)');
   await loopFree();
 });
+
+test('an evaluation keeps its own current buffer over its questions, whatever the window shows', async () => {
+  await Ed.whenIdle();
+  const work = Ed.getBufferCreate('key-reader-work');
+  L.CMD('key-reader-ex', '', '', '', () => ev('(%scheme-evaluate-frame-text key-reader-text list)'));
+  for (const asks of ['(y-or-n-p "One?") (completing-read "Two: " (list "y"))', '(completing-read "One: " (list "y")) (y-or-n-p "Two?")',
+    '(completing-read "One: " (list "y")) (completing-read "Two: " (list "y"))', '(y-or-n-p "One?") (yield-editor-input) (completing-read "Two: " (list "y"))'])
+    for (const run of ['live', 'Ex']) {
+      const text = `(with-current-buffer "key-reader-work" ${asks} (insert "marker"))`;
+      const shown = show('key-reader-shown');
+      work.text = '';
+      if (run === 'live') evaluate(text);
+      else { L.set('key-reader-text', text); Ed.deferCommand(() => Ed.callInteractively(L.intern('key-reader-ex'))); }
+      await turn(30);
+      for (let i = 0; i < 2; i++) {
+        assert.ok(E.mini || E.prompt, `${run} ${asks}`);
+        await feed(...E.mini ? ['y', 'RET'] : ['y']);
+      }
+      assert.deepEqual([shown.text, work.text], ['', 'marker'], `${run} ${asks}`);
+      assert.equal(E.current, shown);
+      await loopFree();
+    }
+});
+
+test('an evaluation whose buffer is killed while it waits goes on nowhere, also after the answer', async () => {
+  await Ed.whenIdle();
+  const other = show('key-reader-other');
+  Ed.blockingEditorPrimitive('key-reader-sleep', '', '', () => turn(40));
+  for (const form of [
+    `(completing-read "Pick: " (list "y") #f #t "" (list (cons 'on-exit (lambda (choice) (kill-buffer "key-reader-doomed")))))`,
+    '(key-reader-sleep)', '(unwind-protect (key-reader-sleep) (insert "cleanup"))']) {
+    show('key-reader-doomed');
+    const out = evaluate(`(begin ${form} (insert "marker"))`);
+    await turn(10);
+    if (E.mini) await feed('y', 'RET'); else ev('(kill-buffer "key-reader-doomed")');
+    await turn(60);
+    assert.equal(Ed.getBuffer('key-reader-doomed') ?? null, null);
+    assert.equal(out.result, 'quit', form);
+    assert.deepEqual([E.current, other.text], [other, ''], form);
+    await loopFree();
+  }
+  // Killed while another one is current: coming back to it must not mean the buffer on the screen.
+  show('key-reader-doomed');
+  Ed.getBufferCreate('key-reader-work');
+  const out = evaluate('(begin (with-current-buffer "key-reader-work" (y-or-n-p "Sure?")) (yield-editor-input) (insert "marker"))');
+  await turn(20);
+  ev('(kill-buffer "key-reader-doomed")');
+  await feed('y');
+  assert.ok(out.result);
+  assert.deepEqual([E.current, other.text], [other, '']);
+  await loopFree();
+});
+
+test('a question that still waits when its frame closes is not asked in another', async t => {
+  await Ed.whenIdle();
+  const model = () => Ed.makeFrame(null, { buffer: show('key-reader-frames'), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const stays = model();
+  t.after(() => stays.destroy());
+  for (const form of ['(y-or-n-p "Proceed?")', "(begin (call-interactively 'key-reader-ask) (y-or-n-p \"Proceed?\"))"]) {
+    const closes = model();
+    Ed.selectFrame(closes);
+    await feed('M-x');
+    assert.ok(E.mini);
+    const out = evaluate(form);
+    await turn(20);
+    closes.destroy();
+    await turn(30);
+    assert.equal(E.frame, stays);
+    assert.equal(out.result, 'quit', form);
+    await loopFree();
+  }
+});
+
+test('keys typed ahead wait for the next question over a pause for input or for other work, not over a wait', async () => {
+  await Ed.whenIdle();
+  const b = show('key-reader-ahead');
+  for (const between of ['(yield-editor-input)', '(let loop ((i 0)) (if (< i 400000) (loop (+ i 1))))', '(begin (yield-editor-input) (yield-editor-input))']) {
+    const out = evaluate(`(let* ((one (y-or-n-p "One?")) (pause ${between}) (two (y-or-n-p "Two?"))) (list one two))`);
+    await turn(20);
+    await feed('y', 'n');
+    for (let i = 0; i < 40 && !out.result; i++) await turn(50);
+    assert.equal(out.result, '(#t #f)', between);
+    assert.equal(b.text, '', between);
+    await loopFree();
+  }
+  Ed.blockingEditorPrimitive('key-reader-sleep', '', '', () => turn(200));
+  const before = hits(), out = evaluate('(begin (y-or-n-p "Go?") (key-reader-sleep) 7)');
+  await turn(20);
+  await feed('y', '<f17>');
+  assert.deepEqual([hits(), out.result], [before + 1, undefined], 'a wait gives the keys back');
+  await turn(250);
+  assert.equal(out.result, '7');
+  // Nor does a loop without a question keep them from C-g.
+  const endless = evaluate('(begin (y-or-n-p "Go?") (let loop () (yield-editor-input) (loop)))');
+  await turn(20);
+  await feed('y', '<f17>', 'C-g');
+  await turn(30);
+  assert.equal(endless.result, 'quit');
+  await loopFree();
+});
+
+test('C-g is an ordinary key to read-editor-key in an evaluation', async () => {
+  await Ed.whenIdle();
+  const out = evaluate('(vector-ref (read-editor-key "Key: ") 0)');
+  await turn(20);
+  await feed('C-g');
+  assert.equal(out.result, '"C-g"');
+  await loopFree();
+});

@@ -1516,7 +1516,7 @@ interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
   // From a live evaluation, the command runs in the command loop's place: it may ask at any time, and is waited for.
   const turn = L.S.canSuspendHere() ? Ed.keyTurn() : null;
-  if (turn && !turn.frame) { yield new L.S.Block(turn.granted, 'the command loop'); Ed.keyTurn(); }
+  if (turn) { yield new L.S.Block(turn.granted, 'the command loop'); turn.asked = true; }
   const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
   if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
@@ -1643,7 +1643,7 @@ blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard ev
   let shown = true;
   const hide = () => { if (shown && owner.prompt === mine) owner.prompt = saved; shown = false; };
   try {
-    const key = await Ed.nextKey({ as, hide }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
+    const key = await Ed.nextKey({ as, hide, raw: true }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
     return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
   } finally { hide(); }
 });

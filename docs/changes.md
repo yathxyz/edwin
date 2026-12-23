@@ -19,7 +19,8 @@
 - A Scheme evaluation can ask you: `(y-or-n-p "Sure?")` at `M-:`, `C-x C-e` or in the REPL shows its question and gets
   the answer; it was refused with "Background tasks cannot read keys". The question comes when the command or
   minibuffer you are in is done. `call-interactively` in an evaluation runs its command as if you had typed it, and
-  waits for it. Killing the evaluation's buffer while it asks cancels it.
+  waits for it. An evaluation keeps its current buffer whatever the windows show; if that buffer is killed while it
+  waits, it is cancelled.
 
 ## 0.24.0
 

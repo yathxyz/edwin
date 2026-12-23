@@ -72,7 +72,7 @@ let checkedTransaction: LocalTextTransaction | undefined;
 let wake: (() => void) | null = null;
 /* The reader parked on wake, from parking until it runs again. Only one reader may hold it: a second reader would
    overwrite wake and strand the first, which for the command loop stops the editor. */
-interface KeyReader extends EdKeyReaderClass { hide?: () => void; refused?: boolean }
+interface KeyReader extends EdKeyReaderClass { hide?: () => void; raw?: boolean; refused?: boolean }
 let keyReader: KeyReader | null = null;
 interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
@@ -5643,10 +5643,11 @@ function keyTurn(): EdKeyTurn | null {
   if (keyTurnNow?.thread !== thread) {
     endKeyTurn();
     const grant = Promise.withResolvers<void>(), over = Promise.withResolvers<void>();
-    const turn: EdKeyTurn = keyTurnNow = { thread, granted: grant.promise, frame: null, asked: true, over: false, end() {
+    const turn: EdKeyTurn = keyTurnNow = { thread, granted: grant.promise, frame: FS(), asked: true, over: false, end() {
       turn.over = true;
       wakeUp(); // its reader, to quit
-      grant.resolve(); over.resolve();
+      grant.reject(new SchemeError('quit', 'Quit', [])); // if it still waits
+      over.resolve();
     } };
     deferCommand(async () => {
       if (turn.over) return;
@@ -5659,12 +5660,12 @@ function keyTurn(): EdKeyTurn | null {
   keyTurnNow!.asked = true;
   return keyTurnNow;
 }
-/* Call before a slice of THREAD, and the result after it: a turn the slice did not ask in again is over, so that
-   questions in a row keep the keys typed ahead for them. */
+/* Call before a slice of THREAD, and the result after it: a turn the slice did not ask in again is over, once the
+   evaluation WAITS for something else or no key typed ahead is left for its next question. */
 function keyTurnSlice(thread: SchemeThreadState) {
   const turn = keyTurnNow?.thread === thread ? keyTurnNow : null;
   if (turn) turn.asked = false;
-  return () => { if (turn && !turn.asked) endKeyTurn(thread); };
+  return (waits: boolean) => { if (turn && !turn.asked && (waits || !queue.length)) endKeyTurn(thread); };
 }
 function endKeyTurn(thread = keyTurnNow?.thread) {
   const turn = keyTurnNow;
@@ -5672,15 +5673,12 @@ function endKeyTurn(thread = keyTurnNow?.thread) {
   keyTurnNow = null;
   turn.end();
 }
-/* Whether THREAD has a question that is shown, or waits to be. */
-function keyTurnAsks(thread: SchemeThreadState) {
-  const turn = keyTurnNow, frame = turn?.frame;
-  return turn?.thread === thread && (!frame || !!frame.mini || frame.prompt !== null);
-}
-/* startKeyRead for a new question, after the turn it may have to wait for. */
+/* startKeyRead for a new question, after the turn it may have to wait for. An evaluation's prompt never opens within
+   the slice that asks, where the buffer of the evaluation is current and not the one on the screen. */
 function askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass> {
   const turn = keyTurn(), as = { ...keyReaderClass(), turn };
-  return turn && !turn.frame ? turn.granted.then(() => startKeyRead(as)) : startKeyRead(as);
+  const turnOrSlice = turn ? turn.granted : as.thread && as.guest ? Promise.resolve() : null;
+  return turnOrSlice ? turnOrSlice.then(() => startKeyRead(as)) : startKeyRead(as);
 }
 let commandSlices = 0;
 interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
@@ -5805,7 +5803,7 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
     if (discard) discardKeys.set(queued, discard);
   }
   enqueueKey(queued);
-  if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
+  if (k === 'C-g' && !commandSlices && !keyReader?.raw) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit(owner = FS()) {
   const at = queue.findIndex(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === owner);
@@ -5816,6 +5814,7 @@ function takeQueuedQuit(owner = FS()) {
 /* Give the input backend a turn, not the command dispatcher: other keys still belong
    to later commands. An active foreground I/O wait gets first refusal in jobs.ts. */
 async function yieldCommand() {
+  if (keyTurnNow && keyTurnNow.thread === L.S.threadState && queue.length) keyTurnNow.asked = true;
   commandSlices++;
   try {
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -5875,12 +5874,12 @@ function replayMacro(keys: string[], count: number) {
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
+type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
   const asked = opts?.topLevel ? startKeyRead(LOOP_READER, true) : opts?.as ? startKeyRead(opts.as) : askKeys();
-  const reader: KeyReader = { ...(asked instanceof Promise ? await asked : asked), hide: opts?.hide };
+  const reader: KeyReader = { ...(asked instanceof Promise ? await asked : asked), hide: opts?.hide, raw: opts?.raw };
   if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
@@ -9400,7 +9399,7 @@ globalThis.Ed = {
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, schemeIndent: SCHEME_INDENT, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   appendMessages,
-  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, keyTurnAsks, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
