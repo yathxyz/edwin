@@ -7,7 +7,7 @@ const json = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c'
 
 function makeBundle(js: (name: string) => string, scm: (name: string) => string) {
   const files = (names: string[]) => names.map(js).join('\n;\n');
-  const sources = Object.fromEntries(['emacs', 'kill-ring', 'search', 'evil', 'evil-edit', 'evil-registers', 'evil-ex-local', 'ex-editing', 'window-commands', 'notes-syntax', 'notes-civil', 'address', 'markdown'].map(name => {
+  const sources = Object.fromEntries(['emacs', 'kill-ring', 'search', 'evil', 'evil-edit', 'evil-registers', 'evil-ex-local', 'ex-editing', 'window-commands', 'notes-syntax', 'notes-civil', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'markdown', 'markdown-edit', 'syntax-motion'].map(name => {
     const file = name + '.scm';
     return [file, scm(file)];
   }));
@@ -43,12 +43,15 @@ ${js('widgets-parser')}
 }
 function loadEmbedCore(globalThis, modal) {
   const document = undefined; // Do not install Markdown's page-wide pointer handler.
-${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core'])}
+  const module = undefined; // Do not export OT into a page's CommonJS module.
+  // Brain links name this; never reach the surrounding page's.
+  const Brain = { noteTitled: () => null, open() { globalThis.L.signal('user-error', 'Brain links do not open in Edwin embeds'); } };
+${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'ot', 'editor-core', 'multiple-cursors'])}
   // A few older core call sites use bare names rather than globalThis properties.
   const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
   if (modal) {
     globalThis.EdBabelCore = embedBabel;
-${files(['buffer-lifecycle', 'editor-prims', 'evil-core', 'evil-ex', 'search-matches', 'markdown', 'window-tabs', 'frame-layout'])}
+${files(['buffer-lifecycle', 'editor-prims', 'evil-core', 'extras', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'window-tabs', 'frame-layout'])}
   }
   var EvilCore = globalThis.EvilCore;
 }
