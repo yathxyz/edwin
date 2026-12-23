@@ -575,8 +575,8 @@ const priorBufferKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const view = debugView;
   priorBufferKilled?.(b);
-  // An evaluation goes on in its own buffer or, unless it killed that itself, not at all.
-  if (running?.current === b && S.threadState !== running.ts) cancel(running);
+  // An evaluation goes on in its own buffer or, unless it killed that itself, not at all. In the debugger its stack stays.
+  if (running?.current === b && !running.pause && S.threadState !== running.ts) cancel(running);
   if (b === inspectorBuffer) { inspection = undefined; inspectorBuffer = undefined; }
   if (debugView !== view || view?.display?.buf !== b) return;
   if (inspection?.check) inspection = undefined;

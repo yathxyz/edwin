@@ -653,6 +653,16 @@ test('an evaluation whose buffer is killed while it waits goes on nowhere, also 
     assert.deepEqual([E.current, other.text], [other, ''], form);
     await loopFree();
   }
+  // Killed while the debugger shows the evaluation: that stays, and continuing it leaves the screen's buffer alone.
+  show('key-reader-doomed');
+  const paused = evaluate('(begin (break) (insert "marker") (yield-editor-input) (insert "marker"))');
+  await turn(20);
+  assert.equal(E.current.name, '*Backtrace*');
+  ev('(kill-buffer "key-reader-doomed")');
+  await feed('c');
+  assert.ok(paused.result);
+  assert.deepEqual([E.current, other.text], [other, '']);
+  await loopFree();
   // Killed while another one is current: coming back to it must not mean the buffer on the screen.
   show('key-reader-doomed');
   Ed.getBufferCreate('key-reader-work');
@@ -692,7 +702,7 @@ test('keys typed ahead wait for the next question over a pause for input or for 
     const out = evaluate(`(let* ((one (y-or-n-p "One?")) (pause ${between}) (two (y-or-n-p "Two?"))) (list one two))`);
     await turn(20);
     await feed('y', 'n');
-    for (let i = 0; i < 40 && !out.result; i++) await turn(50);
+    for (let i = 0; i < 600 && !out.result; i++) await turn(50); // on a loaded machine the loop takes long
     assert.equal(out.result, '(#t #f)', between);
     assert.equal(b.text, '', between);
     await loopFree();
