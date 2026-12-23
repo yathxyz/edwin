@@ -703,11 +703,13 @@ function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
   const split = node.parent;
   if (!split) return L.signal('user-error', dir === 'h' ? 'No window beside this one' : 'No window above or below this one');
   const rects = new Map(windowRects().map(r => [r.win, r])), kids = split.children, at = kids.indexOf(node);
+  const page = E.frame?.root && split.el?.getBoundingClientRect(), weights = split.sizes ?? kids.map(() => 1), all = weights.reduce((a, b) => a + b, 0);
   const m = w.view && Ed.metrics(w), unit = m ? (dir === 'h' ? m.ch : m.lh) * Ed.frameScale(E.frame!) : 1;
-  const sizes = kids.map(kid => {
-    const all = Ed.leaves(kid).map(win => rects.get(win)!);
-    return dir === 'h' ? Math.max(...all.map(r => r.right)) - Math.min(...all.map(r => r.left))
-      : Math.max(...all.map(r => r.bottom)) - Math.min(...all.map(r => r.top));
+  const sizes = kids.map((kid, i) => {
+    if (page) return (dir === 'h' ? page.width : page.height) * weights[i] / all; // measured parts would count the dividers
+    const panes = Ed.leaves(kid).map(win => rects.get(win)!);
+    return dir === 'h' ? Math.max(...panes.map(r => r.right)) - Math.min(...panes.map(r => r.left))
+      : Math.max(...panes.map(r => r.bottom)) - Math.min(...panes.map(r => r.top));
   });
   const spare = kids.map((kid, i) => Math.max(0, sizes[i] - least(kid, dir) * unit));
   const others = [...kids.keys()].filter(i => i > at).concat([...kids.keys()].filter(i => i < at).reverse());
@@ -723,13 +725,12 @@ function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
   return Math.abs(sizes[at] - before) >= 0.5 ? { split, sizes } : null; // half a pixel is rounding
 }
 let lastResize: { command: typeof E.thisCommand; step: EdWinConfig | undefined } | undefined;
-function resizeWindow(w: EdWindow, cols: number, rows: number) {
+function resizeWindow(w: EdWindow, cols: number, rows: number, repeat = false) {
   Ed.requireWindow(w);
   const changes = [cols ? resized(w, 'h', cols) : null, rows ? resized(w, 'v', rows) : null].filter(change => change !== null);
   if (!changes.length) return;
-  // The same resize command again is the same step to undo.
   const command = E.thisCommand;
-  if (!lastResize || lastResize.command !== command || E.lastCommand !== command || E.winHistory.at(-1) !== lastResize.step) {
+  if (!repeat || !lastResize || lastResize.command !== command || E.lastCommand !== command || E.winHistory.at(-1) !== lastResize.step) {
     Ed.saveWinConfig();
     lastResize = { command, step: E.winHistory.at(-1) };
   }

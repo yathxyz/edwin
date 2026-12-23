@@ -3107,7 +3107,7 @@ interface EdDisplayApi {
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   windowRects(): EdWindowRect[];
   fits(tree: EdPaneTree, cols: number, rows: number): boolean;
-  resizeWindow(w: EdWindow, cols: number, rows: number): void;
+  resizeWindow(w: EdWindow, cols: number, rows: number, repeat?: boolean): void;
   balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;

@@ -60,16 +60,16 @@
 
 (define-command (evil-window-increase-height count) "Make the window COUNT rows taller (C-w +)."
   (interactive "p")
-  (resize-window (selected-window) 0 count))
+  (resize-window (selected-window) 0 count #t))
 (define-command (evil-window-decrease-height count) "Make the window COUNT rows shorter (C-w -)."
   (interactive "p")
-  (resize-window (selected-window) 0 (- count)))
+  (resize-window (selected-window) 0 (- count) #t))
 (define-command (evil-window-increase-width count) "Make the window COUNT columns wider (C-w >)."
   (interactive "p")
-  (resize-window (selected-window) count 0))
+  (resize-window (selected-window) count 0 #t))
 (define-command (evil-window-decrease-width count) "Make the window COUNT columns narrower (C-w <)."
   (interactive "p")
-  (resize-window (selected-window) (- count) 0))
+  (resize-window (selected-window) (- count) 0 #t))
 
 (define-command (evil-window-rotate-downwards)
   "Rotate the buffers through the windows (C-w r)."
@@ -171,10 +171,9 @@
            (tab (vector i (vector-ref saved 1) root))
            (skipped (layout--fit-tab! token (vector-length tabs) tab)))
       (vector-set! tabs i tab)
+      (unless (pair? skipped) (vector-set! plan 3 (vector-ref saved 3)))
       (frame-layout-apply! token plan)
-      (if (pair? skipped)
-          (message "Skipped (no room): ~a" (string-join skipped "; "))
-          (%set-window-sizes! (vector-ref saved 3)))
+      (when (pair? skipped) (message "Skipped (no room): ~a" (string-join skipped "; ")))
       #f)))
 
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))

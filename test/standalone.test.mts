@@ -513,3 +513,24 @@ test('window keys of a page stop at the next window, and a hidden page cannot re
   assert.notDeepEqual(result.taller, result.before);
   assert.deepEqual(result.undone, result.before);
 });
+
+test('widening and narrowing a window of a page by turns leaves the divider where it was', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    await press('q');
+    const a = E.sel, b = Ed.splitWindow(a, 'right');
+    Ed.splitWindow(b, 'right'); Ed.splitWindow(b, 'below');
+    Ed.selectWindow(a);
+    const right = () => { Ed.render(); return a.el.getBoundingClientRect().right; };
+    const start = right();
+    await press('3 C-w >');
+    const wide = right();
+    for (let i = 0; i < 10; i++) await press('C-w > C-w <');
+    const end = right();
+    await press('3 C-w <');
+    return JSON.stringify({ start, wide, end, last: right() });
+  `));
+  assert.ok(result.wide - result.start > 10, JSON.stringify(result));
+  assert.ok(Math.abs(result.end - result.wide) < 0.1 && Math.abs(result.last - result.start) < 0.1, JSON.stringify(result));
+});

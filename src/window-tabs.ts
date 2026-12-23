@@ -372,7 +372,7 @@ L.D('%layout-history-entry', 'TOKEN DIRECTION', 'Peek at the active tab’s undo
   if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-history-entry expects TOKEN and DIRECTION');
   return historyEntry(args[0], args[1]);
 });
-/* The sizes of a window tree, apart from its windows, and a tree of the same shape given them. */
+/* The sizes of a window tree, apart from its windows: as the receipt of a layout plan, for an active tab of that shape. */
 type Sizes = { dir?: undefined } | { dir: 'h' | 'v'; sizes?: number[]; children: Sizes[] };
 class SavedSizes {
   readonly root: Sizes;
@@ -385,14 +385,9 @@ function setSizes(n: Sizes, node: EdWindowNode) {
   node.sizes = n.sizes;
   n.children.forEach((child, i) => setSizes(child, node.children[i]));
 }
-L.D('%window-sizes', '', 'The sizes of the windows of the active tab, for %set-window-sizes!.', () => new SavedSizes(sizesOf(frame().tab.wroot!)) as unknown as SchemeValue);
-L.D('%set-window-sizes!', 'SIZES', 'Give the active tab, arranged as it was then, the sizes from %window-sizes.', ([saved]: SchemeValue[]) => {
-  if (!((saved as unknown) instanceof SavedSizes)) return signal('wrong-type-argument', 'Expected window sizes, got', saved);
-  setSizes((saved as unknown as SavedSizes).root, frame().tab.wroot!);
-  Ed.scheduleRender();
-  return false;
-});
+L.D('%window-sizes', '', 'The sizes of the windows of the active tab, as the receipt of a plan that arranges them so again.', () => new SavedSizes(sizesOf(frame().tab.wroot!)) as unknown as SchemeValue);
 function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState, activeTabPlan: SchemeValue) {
+  if ((receipt as unknown) instanceof SavedSizes) return () => setSizes((receipt as unknown as SavedSizes).root, f.tab.wroot!);
   const r = Array.isArray(receipt) && historyReceipts.get(receipt);
   if (!r || r.token !== token) return signal('invalid-layout', 'Invalid window history receipt');
   const { survivors } = r;

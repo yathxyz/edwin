@@ -1401,8 +1401,8 @@ D('move-window-to-edge', 'WINDOW EDGE', 'Give WINDOW the whole left, right, top 
   Ed.moveWindowToEdge(windowArg(w), at < 2 ? 'h' : 'v', at % 2 === 0);
   return false;
 });
-D('resize-window', 'WINDOW COLUMNS ROWS', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it.', ([w, cols, rows]) => {
-  Ed.display.resizeWindow(windowArg(w), num(cols), num(rows));
+D('resize-window', 'WINDOW COLUMNS ROWS [REPEAT]', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it. With REPEAT, for a command bound to a key, the same command again is the same step to undo.', ([w, cols, rows, repeat]) => {
+  Ed.display.resizeWindow(windowArg(w), num(cols), num(rows), truthy(repeat));
   return false;
 });
 CMD('balance-windows', '', '', 'Share the room of the frame equally between its windows again (C-w =).', () => { Ed.display.balanceWindows(); return false; });

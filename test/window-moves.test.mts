@@ -299,3 +299,32 @@ test('a temporary window configuration keeps the sizes', async t => {
   restore(first);
   assert.deepEqual(at(), equal);
 });
+
+test('a temporary window configuration is restored whole before a hook changes the windows again', async t => {
+  const { draw } = await grid(t);
+  await keys('C-w o C-w s 4 C-w +');
+  L.resetOps();
+  const sized = draw().map(w => w.h), saved = L.call('%window-configuration-save', []);
+  await keys('C-w o');
+  let seen: number[] | undefined;
+  const once = () => { L.removeHook('window-configuration-change-hook', once); seen = draw().map(w => w.h); Ed.splitWindow(null, 'below'); };
+  L.addHook('window-configuration-change-hook', once);
+  L.resetOps();
+  L.call('%window-configuration-restore!', [saved]);
+  await keys('ESC');
+  assert.deepEqual(seen, sized);
+  const heights = draw().map(w => w.h);
+  assert.equal(heights.length, 3);
+  assert.ok(heights.every(h => Number.isInteger(h) && h >= 2), JSON.stringify(heights));
+  const split = E.root as Edwin;
+  assert.ok(!split.sizes || split.sizes.length === split.children.length);
+});
+
+test('resizes that no key repeats are steps of their own to undo', async t => {
+  const { at } = await grid(t), steps = [at()];
+  // As two evaluations at M-:, both within the command eval-expression.
+  E.thisCommand = E.lastCommand = L.intern('eval-expression');
+  for (const by of ['1 0', '0 1', '0 1']) { ev(`(resize-window (selected-window) ${by})`); steps.push(at()); }
+  steps.pop();
+  for (const step of steps.reverse()) { await keys('C-w u'); assert.deepEqual(at(), step); }
+});
