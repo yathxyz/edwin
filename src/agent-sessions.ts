@@ -80,15 +80,18 @@ const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*',
 // The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
 // it bounds what any rows buffer can hand the layout.
 type Wire = Record<string, unknown>;
-interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string }
-interface Laid { data: string; group: number; order: number; id: string; cells: string[]; widths: number[]; line: string; at: string }
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; parent?: string; record: SchemeValue[]; data: string }
+interface Styled { text: string; face: string }
+interface Laid { data: string; depth: number; group: number; order: number; id: string; cells: Styled[]; widths: number[] }
+interface Entry { row: Row; laid: Laid; below: Entry[] }
 interface Shown { row: Row; line: number }
 interface List {
-  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; shown: Shown[]; groupLines: SchemeValue[];
+  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; forest: Entry[]; shown: Shown[]; groupLines: SchemeValue[];
   expanded: boolean; cache: Map<string, Laid>; layout: SchemeValue; shape: string;
 }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
 let list: List | null = null;
+const HUB_ONLY = 'The hub does not run this session; P sends it a message';
 const lists = new WeakSet<object>(), rows = new WeakSet<object>();
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
@@ -111,9 +114,32 @@ function rowsOf(value: Wire): Row[] {
   return (Array.isArray(value.rows) ? value.rows.slice(0, MAX_ROWS) : []).filter(r => object(r) && (typeof r.sid === 'string' || typeof r.observedId === 'string')).map((r: Wire) => {
     const sid = typeof r.sid === 'string' ? r.sid : undefined, observedId = sid === undefined ? r.observedId as string : undefined;
     const record = [label(sid ?? observedId), sid === undefined, label(r.state), label(r.harness), label(r.model), label(r.host),
-      label(r.project), label(r.activity), r.waiting === true, r.exited === true, Number.isSafeInteger(r.updated) ? r.updated as number : 0];
-    return { key: sid === undefined ? 'o:' + observedId : 's:' + sid, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
+      label(r.project), label(r.activity), r.waiting === true, r.exited === true, Number.isSafeInteger(r.updated) ? r.updated as number : 0,
+      label(r.name), label(r.type), label(r.task)];
+    return { parent: typeof r.parent === 'string' ? r.parent : undefined, key: sid === undefined ? 'o:' + observedId : 's:' + sid, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
   });
+}
+/* Text from Scheme, plain or as (TEXT . FACE), FACE a symbol naming a face. */
+function styled(x: SchemeValue, who: string): Styled {
+  if (!(x instanceof L.Pair)) return { text: L.S.str(x, who), face: '' };
+  const face = x.cdr instanceof L.Sym ? x.cdr.name : '';
+  return Ed.validTextFace(face) ? { text: L.S.str(x.car, who), face } : signal('wrong-type-argument', `${who} must give (TEXT . FACE), FACE an existing face`, x) as never;
+}
+/* Write LINES, each a list of styled pieces, into the frame's own buffer B; an edit by line keeps points and markers. */
+function draw(b: EdBuffer, lines: Styled[][]) {
+  const faces: { s: number; e: number; value: string }[] = [];
+  let pos = 0, text = '';
+  for (const line of lines) {
+    for (const p of line) {
+      if (p.face && p.text) faces.push({ s: pos, e: pos + p.text.length, value: p.face });
+      text += p.text; pos += p.text.length;
+    }
+    text += '\n'; pos++;
+  }
+  if (b.text !== text) Ed.applyLineDiff(b, text, 'server');
+  if (faces.length) (b.textProperties ??= new Map()).set('face', faces); else b.textProperties?.delete('face');
+  b.textFaceTick = (b.textFaceTick ?? 0) + 1;
+  b.modified = false; Ed.clearUndo(b); Ed.scheduleRender();
 }
 function columnsOf(x: SchemeValue) {
   const columns = L.arr(x);
@@ -129,15 +155,39 @@ function groupsOf(x: SchemeValue) {
     ? { name: g.car, shown: g.cdr === false ? Infinity : g.cdr as number }
     : signal('wrong-type-argument', 'A group is (SYMBOL . SHOWN), SHOWN #f or a count', g));
 }
-function lay(row: Row, layout: SchemeValue, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>): Laid {
+function lay(row: Row, depth: number, layout: SchemeValue, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>): Laid {
   const v = L.apply(layout, [[...row.record]]);
   if (!Array.isArray(v) || v.length !== 3) return signal('wrong-type-argument', 'agent-sessions-row-layout must return #(GROUP ORDER CELLS)', v) as never;
   const group = groups.findIndex(g => g.name === v[0]), order = v[1], given = Array.isArray(v[2]) ? v[2] : L.arr(v[2]);
   if (group < 0) return signal('user-error', 'agent-sessions-row-layout gave a group that agent-sessions-groups does not list', v[0]) as never;
   if (typeof order !== 'number' || !Number.isFinite(order)) return signal('wrong-type-argument', 'A row layout ORDER must be a finite real number', order) as never;
   if (given.length !== columns.length) return signal('user-error', `A row layout must give ${columns.length} cells, one per column`, v[2]) as never;
-  const cells = given.map((c, k) => cell(L.S.str(c, 'agent-sessions-row-layout'), columns[k].cap));
-  return { data: row.data, group, order, id: row.record[0] as string, cells, widths: cells.map(c => Ed.display.strWidth(c)), line: '', at: '' };
+  const cells = given.map((c, k) => {
+    const { text, face } = styled(c, 'agent-sessions-row-layout'), indent = k ? '' : '  '.repeat(Math.min(depth, 8));
+    return { text: indent + cell(text, columns[k].cap - indent.length), face };
+  });
+  return { data: row.data, depth, group, order, id: row.record[0] as string, cells, widths: cells.map(c => Ed.display.strWidth(c.text)) };
+}
+/* The agents with those they started beneath them. A group and an order follow the most urgent agent below. */
+function forestOf(l: List, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>, layout: SchemeValue): Entry[] {
+  const byKey = new Map(l.rows.map(row => [row.key, row])), below = new Map<string, Row[]>(), roots: Row[] = [];
+  for (const row of l.rows) {
+    let up: Row | undefined = row, hops = 0;
+    while (up?.parent !== undefined && byKey.has(up.parent) && hops++ < 32) up = byKey.get(up.parent);
+    // Parents that lead back to the agent itself are no order to show.
+    const parent = hops > 32 ? undefined : row.parent;
+    if (parent === undefined || !byKey.has(parent)) roots.push(row);
+    else { const list = below.get(parent); if (list) list.push(row); else below.set(parent, [row]); }
+  }
+  const cache = new Map<string, Laid>();
+  const build = (list: Row[], depth: number): Entry[] => list.map((row): Entry & { group: number; order: number } => {
+    const old = l.cache.get(row.key), laid = old?.data === row.data && old.depth === depth ? old : lay(row, depth, layout, columns, groups);
+    cache.set(row.key, laid);
+    const under = build(below.get(row.key) ?? [], depth + 1) as (Entry & { group: number; order: number })[];
+    const group = Math.min(laid.group, ...under.map(e => e.group));
+    return { row, laid, below: under, group, order: Math.min(...[laid, ...under].filter(e => e.group === group).map(e => e.order)) };
+  }).sort((a, b) => a.group - b.group || a.order - b.order || a.laid.id.localeCompare(b.laid.id));
+  const forest = build(roots, 0); l.cache = cache; return forest;
 }
 function shownAt(l: List, line: number): Shown | undefined {
   let lo = 0, hi = l.shown.length;
@@ -150,35 +200,38 @@ function redraw(l: List) {
   const columns = columnsOf(L.get('agent-sessions-columns')), groups = groupsOf(L.get('agent-sessions-groups'));
   const shape = JSON.stringify([columns, groups.map(g => [g.name.name, g.shown])]);
   if (layout !== l.layout || shape !== l.shape) { l.cache = new Map(); l.layout = layout; l.shape = shape; }
-  const cache = new Map<string, Laid>(), laid = l.rows.map(row => {
-    const old = l.cache.get(row.key), c = old?.data === row.data ? old : lay(row, layout, columns, groups);
-    cache.set(row.key, c); return { row, c };
-  });
-  l.cache = cache;
-  laid.sort((a, b) => a.c.group - b.c.group || a.c.order - b.c.order || a.c.id.localeCompare(b.c.id));
-  const visible: typeof laid = [], heads: { at: number; text: string; group: SchemeValue }[] = [];
-  for (let i = 0; i < laid.length;) {
-    const group = laid[i].c.group; let j = i;
-    while (j < laid.length && laid[j].c.group === group) j++;
-    const shown = l.expanded ? j - i : Math.min(j - i, groups[group].shown);
-    const head = L.call('agent-sessions-group-line', [groups[group].name, shown, j - i, l.expanded]);
-    if (head !== false) heads.push({ at: visible.length, text: label(L.S.str(head, 'agent-sessions-group-line')), group: groups[group].name });
-    visible.push(...laid.slice(i, i + shown)); i = j;
+  const forest = l.forest = forestOf(l, columns, groups, layout) as (Entry & { group: number })[];
+  // A line is an agent, or what Scheme says about those not shown.
+  const visible: (Entry | { note: Styled; group: SchemeValue })[] = [];
+  const say = (name: string, args: SchemeValue[]) => {
+    const said = L.call(name, args);
+    if (said === false) return null;
+    const { text, face } = styled(said, name); return { text: label(text), face };
+  };
+  const add = (group: SchemeValue, note: Styled | null) => { if (note) visible.push({ note, group }); };
+  const live = (e: Entry): boolean => e.row.record[9] !== true || e.below.some(live);
+  const show = (e: Entry) => {
+    visible.push(e);
+    const kept = l.expanded ? e.below : e.below.filter(live);
+    kept.forEach(show);
+    if (kept.length < e.below.length) add(intern('exited'), say('agent-sessions-helpers-line', [e.below.length - kept.length, e.laid.depth + 1]));
+  };
+  for (let i = 0; i < forest.length;) {
+    const group = forest[i].group; let j = i;
+    while (j < forest.length && forest[j].group === group) j++;
+    const some = l.expanded ? j - i : Math.min(j - i, groups[group].shown);
+    add(groups[group].name, say('agent-sessions-group-line', [groups[group].name, some, j - i, l.expanded]));
+    forest.slice(i, i + some).forEach(show); i = j;
   }
-  const widths = columns.map(c => Ed.display.strWidth(c.label)), at = () => widths.join(' ');
-  for (const { c } of visible) c.widths.forEach((w, k) => { if (w > widths[k]) widths[k] = w; });
-  const pad = (cells: string[], ws: number[]) => cells.map((t, k) => t + ' '.repeat(widths[k] - ws[k])).join('  ');
-  const key = at(), lines = [label(L.S.str(L.call('agent-sessions-heading', [l.status]), 'agent-sessions-heading')),
-    pad(columns.map(c => c.label), columns.map(c => Ed.display.strWidth(c.label)))];
+  const names = columns.map(c => ({ text: c.label, face: 'dired-dim' })), widths = names.map(c => Ed.display.strWidth(c.text)), own = widths.slice();
+  for (const v of visible) if ('laid' in v) v.laid.widths.forEach((w, k) => { if (w > widths[k]) widths[k] = w; });
+  const pad = (cells: Styled[], ws: number[]): Styled[] => cells.flatMap((c, k) => (k < cells.length - 1 ? [c, { text: ' '.repeat(widths[k] - ws[k] + 2), face: '' }] : [c]));
+  const lines = [[say('agent-sessions-heading', [l.status]) ?? { text: '', face: '' }], pad(names, own)];
   const shown: Shown[] = [], groupLines: SchemeValue[] = [];
-  let h = 0;
-  const heading = (k: number) => { for (; h < heads.length && heads[h].at === k; h++) { groupLines.push(new L.Pair(lines.length + 1, heads[h].group)); lines.push(heads[h].text); } };
-  visible.forEach(({ row, c }, k) => {
-    heading(k);
-    if (c.at !== key) { c.line = pad(c.cells, c.widths); c.at = key; }
-    shown.push({ row, line: lines.length + 1 }); lines.push(c.line);
-  });
-  heading(visible.length);
+  for (const v of visible) {
+    if ('laid' in v) { shown.push({ row: v.row, line: lines.length + 1 }); lines.push(pad(v.laid.cells, v.laid.widths)); }
+    else { groupLines.push(new L.Pair(lines.length + 1, v.group)); lines.push([v.note]); }
+  }
   // Scheme places point from the line its session is now on, or #f, and the line it was on. Every target is
   // found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
   const b = l.buffer, last = lines.length, windows = Ed.allWindows().filter(w => w.buffer === b);
@@ -194,10 +247,9 @@ function redraw(l: List) {
   };
   const point = target(b.pt), points = windows.map(w => target(w.pt));
   if (failed) Ed.reportError(failed);
-  Ed.applyLineDiff(b, lines.join('\n') + '\n', 'server'); b.modified = false; Ed.clearUndo(b);
+  draw(b, lines);
   l.shown = shown; l.groupLines = groupLines;
   b.pt = Ed.lineStartB(b, point); windows.forEach((w, i) => { w.pt = Ed.lineStartB(b, points[i]); });
-  Ed.scheduleRender();
 }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
@@ -211,7 +263,7 @@ async function openList(display: boolean): Promise<EdBuffer> {
   if (!list || !E.buffers.includes(list.buffer)) {
     const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
     b.id = LIST_ID; Ed.switchMajorMode(b, 'agent-sessions-mode'); b.readOnly = true; b.evilState = 'motion';
-    list = { buffer: b, data: null, status: '', rows: [], shown: [], groupLines: [], expanded: false, cache: new Map(), layout: false, shape: '' };
+    list = { buffer: b, data: null, status: '', rows: [], forest: [], shown: [], groupLines: [], expanded: false, cache: new Map(), layout: false, shape: '' };
   }
   if (list.data !== data) {
     if (list.data) retire(list.data);
@@ -231,6 +283,10 @@ function listOf(h: Handle): List {
 }
 const handle = (set: WeakSet<object>, x: SchemeValue, what: string) =>
   (set.has(x as object) ? x as unknown as Handle : signal('wrong-type-argument', `Expected ${what}`, x) as never);
+function rowHandle(frame: object, l: List, row: Row): SchemeValue {
+  const h: Handle = { frame, buffer: l.buffer, key: row.key, epoch: row.epoch, __print: () => '#<agent-session-row>' };
+  rows.add(h); return h as unknown as SchemeValue;
+}
 L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINES EXPANDED?), or #f. LIST is bound to this frame and BUFFER, ROWS counts the rows shown and GROUP-LINES are (LINE . GROUP) for each group heading, LINE one-based.', ([x]: SchemeValue[]) => {
   const b = Ed.toBuffer(L.absent(x) ? false : x);
   if (!list || list.buffer !== b) return false;
@@ -240,8 +296,7 @@ L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINE
 L.D('agent-rows', 'LIST FROM COUNT', 'Up to 64 rows shown in LIST from index FROM, in order, as #(ROW LINE ID OBSERVED? WAITING? EXITED?). ROW is bound to the frame and list of LIST and the incarnation shown; ID is a label only.', ([x, from, n]: SchemeValue[]) => {
   const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), start = count(from), records: SchemeValue[] = [];
   for (const { row, line } of l.shown.slice(start, start + Math.min(count(n), PAGE))) {
-    const h: Handle = { frame: owner.frame, buffer: l.buffer, key: row.key, epoch: row.epoch, __print: () => '#<agent-session-row>' };
-    rows.add(h); records.push([h as unknown as SchemeValue, line, row.record[0], row.record[1], row.record[8], row.record[9]]);
+    records.push([rowHandle(owner.frame, l, row), line, row.record[0], row.record[1], row.record[8], row.record[9]]);
   }
   return records;
 });
@@ -249,32 +304,45 @@ L.D('agent-list-expand!', 'LIST EXPANDED?', 'Show every row of each group of LIS
   const l = listOf(handle(lists, x, 'an agent session list'));
   l.expanded = L.truthy(on); redraw(l); return true;
 });
-/* The row, its list and point come from the host, before the hub is asked and again after each answer. */
-function opening(x: SchemeValue): Row {
-  const h = handle(rows, x, 'an agent session row'), l = listOf(h);
-  if (h.frame !== here() || E.current !== l.buffer) return signal('user-error', 'This row is not in the selected session list') as never;
-  const s = shownAt(l, Ed.lineNoB(l.buffer, l.buffer.pt));
-  if (!s || s.row.key !== h.key || s.row.epoch !== h.epoch) return signal('user-error', 'Point is no longer on that row') as never;
-  return s.row;
+L.D('agent-list-all', 'LIST', 'Every agent of LIST, shown or not, each before the agents it started, as #(ROW DEPTH RECORD), RECORD the vector agent-sessions-row-layout takes.', ([x]: SchemeValue[]) => {
+  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), all: SchemeValue[] = [];
+  const walk = (entries: Entry[]) => { for (const { row, laid, below } of entries) { all.push([rowHandle(owner.frame, l, row), laid.depth, row.record.slice()]); walk(below); } };
+  walk(l.forest); return all;
+});
+/* What a row of this frame's list stands for: the incarnation the list still has. */
+function rowOf(x: SchemeValue): Row {
+  const h = handle(rows, x, 'an agent session row'), l = listOf(h), row = l.rows.find(r => r.key === h.key);
+  if (h.frame !== here()) return signal('user-error', 'This row belongs to another frame') as never;
+  if (!row) return signal('user-error', 'That session is no longer listed') as never;
+  if (row.epoch !== h.epoch) return signal('user-error', 'The session on that row was replaced; refresh the list and choose it again') as never;
+  return row;
 }
-Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open ROW, the row at point in the selected session list, at the incarnation it shows; a reported session opens read-only. Returns #f.', async ([x]) => {
-  const row = opening(x), id = row.sid ?? row.observedId!;
-  const opened = await call('agent-session-open', row.epoch === undefined ? [id] : [id, row.epoch]);
+const shownHere = () => row()?.row.key;
+Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open the transcript of ROW, a session the hub runs, at the incarnation it shows, unless another buffer or place is selected before it arrives. Returns #f.', async ([x]) => {
+  const row = rowOf(x), from = E.current, at = shownHere();
+  if (!row.sid) return signal('user-error', 'The hub does not run this session; agent-tree-open shows its history');
+  const check = () => {
+    rowOf(x);
+    if (E.current !== from || shownHere() !== at) signal('user-error', 'Point is no longer on that row');
+  };
+  const opened = await call('agent-session-open', row.epoch === undefined ? [row.sid] : [row.sid, row.epoch]);
   if (typeof opened !== 'string') return signal('user-error', 'No session buffer returned');
-  opening(x);
+  check();
   const b = H.localAgentSessions ? await H.localAgentSessions.open(opened) : (await Ed.sync.open(opened))!;
-  opening(x);
+  check();
   Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return false;
 });
-/* A draft's target from a row of this frame's list: the incarnation the row still shows, never a reported session. */
+/* The reported session a row stands for, or #f for a session the hub runs. */
+function reported(x: SchemeValue): { id: string; name: string } | false {
+  const row = rowOf(x);
+  return row.observedId ? { id: row.observedId, name: row.record[11] as string } : false;
+}
+/* A draft's target from a row of this frame's list. */
 function target(x: SchemeValue): { sid: string; epoch: number } {
   if (!rows.has(x as object)) return Ed.agentTranscript.target(x);
-  const h = x as unknown as Handle, l = listOf(h), s = l.shown.find(s => s.row.key === h.key);
-  if (h.frame !== here()) return signal('user-error', 'This row belongs to another frame') as never;
-  if (!s) return signal('user-error', 'That row is no longer shown') as never;
-  if (s.row.epoch !== h.epoch) return signal('user-error', 'The session on that row was replaced; refresh the list and choose it again') as never;
-  if (!s.row.sid || typeof h.epoch !== 'number') return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
-  return { sid: s.row.sid, epoch: h.epoch };
+  const row = rowOf(x);
+  if (!row.sid || typeof row.epoch !== 'number') return signal('user-error', HUB_ONLY) as never;
+  return { sid: row.sid, epoch: row.epoch };
 }
 /* Signals, distinctly from a handle already stale when the command began, that what was shown changed since WHEN. */
 function still(x: SchemeValue, when: string) {
@@ -300,7 +368,8 @@ function row(): Shown | undefined {
 }
 function selected(): string {
   const r = row()?.row, s = E.current.meta?.locals?.agentSession as { sid: string; observed?: boolean } | undefined;
-  if (r?.observedId || s?.observed) return signal('user-error', 'Reported session is read-only and cannot be steered') as never;
+  if (r?.observedId) return signal('user-error', HUB_ONLY) as never;
+  if (s?.observed) return signal('user-error', 'This is a terminal session, which the hub cannot prompt') as never;
   const sid = r?.sid || s?.sid;
   return sid || signal('user-error', 'No agent session here') as never;
 }
@@ -310,12 +379,12 @@ function inFrame() {
   const frame = here();
   return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
 }
-Ed.agentSessions = { rpc, show, open, selected, isList, state, onChange, target, still, inFrame };
+Ed.agentSessions = { rpc, call, show, open, selected, isList, state, onChange, target, still, inFrame, reported, isRow: x => rows.has(x as object) };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
 }, 'SID', 'Show the session journal in its transcript buffer.', async ([sid]: SchemeValue[]) => {
-  const r = row()?.row; await open(typeof sid === 'string' && sid ? sid : r?.sid || r?.observedId || selected()); return false;
+  await open(typeof sid === 'string' && sid ? sid : selected()); return false;
 });
 if (steer) {
 CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a directory.', async () => {
@@ -423,6 +492,6 @@ H.bufferMeta = (b, locals, ver) => {
   }
 };
 Ed.MODE_NAMES['agent-sessions-mode'] = 'Agent Sessions';
-Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer);
+Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer); Ed.installAgentTree(steer);
 try { L.evalText("(require 'agent-sessions)"); } catch (e) { Ed.message(`Error in agent-sessions.scm: ${Ed.errorText(e)}`); }
 };

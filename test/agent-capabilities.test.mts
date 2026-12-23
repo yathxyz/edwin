@@ -8,10 +8,10 @@ import { makeDir, startEdwind, stopEdwind, EditClient, transport } from './edit-
 import { validateAgentHub } from '../server/agent-sessions.mts';
 import { clientSurface } from './agent-client-surface.mts';
 
-test('unconfigured served clients: loading the three scripts adds only dormant Ed installers', async t => {
+test('unconfigured served clients: loading the agent scripts adds only dormant Ed installers', async t => {
   // Explicit control inventory, not an agent-name filter applied to the subject under test.
   const ordinary = 'scheme runtime text file-codec fuzzy undo-tree editor-core excerpt-list multiple-cursors buffer-lifecycle editor-prims evil-core pool jobs job-activity complete extras project-grep stack ai evil-ex search-matches markdown markdown-outline notes inline-images babel-core widgets-parser widgets drawing file-tree buffer-table brain palette start-screen proc vc vc-diff worktree-repo worktree-history vc-git vc-jj grep-publication compile lsp-rpc syntax editorconfig format lsp language-documents ot sync scheme-dev scheme-repl history-view window-tabs frame-layout view-stream worktree worktree-apply vc-write window-layouts display side-diff-algorithm side-diff-alignment side-diff side-diff-vc'.split(' ');
-  const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts'];
+  const installers = ['installAgentSessions', 'installAgentTranscript', 'installAgentPrompts', 'installAgentTree'];
   // Native boot's FILES is checked against host-node's in native.test.mts. Check the pages' load order too.
   const shared = new Set(['host-browser', ...FILES]);
   for (const page of ['index.html', 'console/index.html']) {
@@ -35,7 +35,7 @@ test('unconfigured served clients: loading the three scripts adds only dormant E
   } finally { await stopEdwind(daemon); }
 });
 
-const mutations = ['agent-prompt-send', ...['start', 'prompt', 'permission', 'elicitation', 'cancel', 'revive', 'mode', 'config', 'remove', 'answer', 'quick-prompt'].map(action => 'agent-session-' + action)];
+const mutations = ['agent-prompt-send', 'agent-message', ...['start', 'prompt', 'permission', 'elicitation', 'cancel', 'revive', 'mode', 'config', 'remove', 'answer', 'quick-prompt'].map(action => 'agent-session-' + action)];
 test('read-only hub: no steering commands for frames, host pages or terminals; drafts remain writable', async t => {
   const dir = makeDir(), hub = await new FakeAgentHub().start();
   const tokenFile = path.join(dir.root, 'token'); fs.writeFileSync(tokenFile, hub.token);

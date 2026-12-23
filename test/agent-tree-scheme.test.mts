@@ -1,0 +1,231 @@
+// An agent's history and the messages sent to it (scm/agent-tree.scm on src/agent-tree.ts), in both evaluators, over
+// the repository's mock of Workbench's tree and message routes. Made-up transcripts only.
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { refused, setup } from './agent-list-frame.mts';
+import type { FakeAgentHub } from './fake-agent-hub.mts';
+import type { FakeTree } from './fake-agent-tree.mts';
+
+type Runtime = any; // any: Edwin's core (src) is outside this program's types
+
+async function open(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => FakeTree, name = 'Page work') {
+  const s = await setup(t, mode, hub => { const tree = fill(hub); tree.head = { name, state: 'running', trail: [], ...tree.head, ...(tree.head.name === 'Made up' ? { name } : {}) }; });
+  const { Ed, E, L } = s;
+  // Its timer would keep the test's process running.
+  t.after(() => { for (const b of [...E.buffers]) if (/^\*(?:Agent|Message) /.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
+  const text = () => E.current.text as string, lines = () => text().split('\n').map(l => l.trimEnd());
+  const press = async (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); await s.settle(); await s.settle(); };
+  const here = () => { const b = E.current; return lines()[Ed.lineNoB(b, b.pt) - 1]; };
+  const find = async (words: string) => { await press('/', ...words); await press('RET'); };
+  /** The nodes under the last turn heading, without its text. */
+  const steps = () => lines().filter(l => /^ +[▸▾✗●◆◇?]/.test(l)).map(l => l.trim());
+  const go = (needle: string) => { const i = lines().findIndex(l => l.includes(needle)); assert.ok(i >= 0, `${needle} in\n${text()}`); E.current.pt = Ed.lineStartB(E.current, i + 1); };
+  const tick = async () => { L.evalText('(agent-tree--tick)'); for (let i = 0; i < 5; i++) await s.settle(); };
+  await s.open(); s.point(s.at(name)); await press('RET');
+  assert.match(E.current.name, /^\*Agent /, E.echo);
+  return { ...s, text, lines, press, find, here, steps, go, tick, tree: () => L.evalText('(agent-tree--here)') as Runtime };
+}
+const long = (tree: FakeTree, turns: number, steps: number) => {
+  for (let i = 1; i <= turns; i++) { tree.you(`Prompt ${i}`); for (let k = 1; k <= steps; k++) { tree.says(`Turn ${i} step ${k}`); tree.tool('Read', `file-${i}-${k}.ts`, `contents ${i} ${k}`); } }
+};
+
+for (const mode of ['direct', 'gen'] as const) {
+  test(`${mode}: a flat run of calls comes out as folded steps, and each opens to its calls, their input and output`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you('Make the header smaller');
+      // As harnesses report it: three calls at once, then their three results.
+      const together = (...calls: [string, string][]) => { tree.round(); const ids = calls.map(c => tree.tool(...c)); for (const id of ids) tree.result(id, `output of ${tree.node(id).says}`); };
+      together(['Bash', 'sed -n 690,830p style.css'], ['Bash', 'sed -n 1,80p page.html'], ['Bash', 'sed -n 200,260p app.js']);
+      together(['Read', 'a.ts'], ['Read', 'b.ts'], ['Read', 'a.ts'], ['Grep', 'header'], ['Grep', 'title']);
+      together(['Bash', 'make page'], ['SendMessage', 'To checker: {"kind":"note"}']);
+      tree.says('The header is smaller now.');
+      return tree;
+    });
+    assert.deepEqual(s.steps(), ['▸ Read 3 times  5s', '▸ Read 2 files, searched 2 times  9s', '▸ Ran 1 command, messaged 1 agent  3s']);
+    assert.doesNotMatch(s.text(), /tool_start|tool_end|\d{4}-\d\d-\d\dT|[{}]/);
+    assert.equal(s.here().trim(), 'The header is smaller now.', 'opened at the newest entry');
+    s.go('Read 3 times'); await s.press('TAB');
+    assert.deepEqual(s.steps().slice(0, 5), ['▾ Read 3 times  5s', '▸ Bash: sed -n 690,830p style.css  3s', '▸ Bash: sed -n 1,80p page.html  3s', '▸ Bash: sed -n 200,260p app.js  3s', '▸ Read 2 files, searched 2 times  9s']);
+    s.go('page.html'); await s.press('TAB');
+    const at = s.lines().findIndex(l => l.includes('▾ Bash: sed -n 1,80p'));
+    assert.deepEqual(s.lines().slice(at + 1, at + 3).map(l => l.trim()), ['Bash input: sed -n 1,80p page.html', 'output of sed -n 1,80p page.html']);
+    await s.press('g', 'h'); assert.match(s.here(), /▾ Read 3 times/);
+    await s.press('z', 'c'); assert.equal(s.steps().length, 3);
+  });
+
+  test(`${mode}: failures, questions and running calls are seen without opening anything`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you('Look around'); tree.says('Trying both.'); tree.tool('Bash', 'ls /one', 'fine'); tree.tool('Bash', 'ls /two', 'no such directory', true);
+      tree.says('Which one?'); tree.tool('AskUserQuestion', 'Keep the old page?');
+      tree.says('Meanwhile.'); tree.tool('Bash', 'make all');
+      return tree;
+    });
+    assert.deepEqual(s.steps(), ['▸ Trying both.  Searched 2 times  3s  1 failed', '✗ Bash: ls /two  1s', '▾ Which one?', '? Keep the old page?', '▾ Meanwhile.', s.steps().at(-1)]);
+    assert.match(s.steps().at(-1)!, /^● Bash: make all/);
+    assert.match(s.text(), /^ +no such directory$/m);
+  });
+
+  test(`${mode}: structural keys move between nodes, open and close levels; a node is a text object`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 3, 3); return tree; });
+    assert.match(s.here(), /Read: file-3-3/); await s.press('g', 'h'); assert.match(s.here(), /Turn 3 step 3/);
+    await s.press('g', 'k'); assert.match(s.here(), /Turn 3 step 2/);
+    await s.press('g', 'h'); assert.match(s.here(), /Prompt 3/);
+    await s.press('g', 'k'); assert.match(s.here(), /▸ .*Prompt 2  6 entries|▸ .*Prompt 2  9 entries/);
+    await s.press('g', 'l'); assert.match(s.here(), /Turn 2 step 1/);
+    await s.press('2', 'g', 'j'); assert.match(s.here(), /Turn 2 step 3/);
+    assert.match(s.here(), /▾/, 'its last step is open'); await s.press('l'); assert.match(s.here(), /▸ Read: file-2-3/);
+    await s.press('h'); assert.match(s.here(), /Turn 2 step 3/); await s.press('h'); assert.match(s.here(), /▸ Turn 2 step 3/);
+    await s.press('g', 'h', '<'); assert.match(s.here(), /▸ .*Prompt 2/);
+    await s.press('>'); assert.match(s.here(), /▾ .*Prompt 2/); assert.match(s.text(), /▸ Turn 2 step 1/);
+    await s.press('>'); assert.match(s.text(), /▾ Turn 2 step 1/);
+    s.go('Turn 2 step 2'); await s.press('v', 'i', 'n', 'y');
+    assert.match(String(s.L.evalText('(current-kill 0)')), /^ *▾ Turn 2 step 2\n$/);
+    s.go('Turn 2 step 2'); await s.press('v', 'a', 'n', 'y');
+    assert.match(String(s.L.evalText('(current-kill 0)')), /Turn 2 step 2\n +▸ Read: file-2-2.*\n$/);
+    await s.press('S-TAB'); assert.equal(s.lines().filter(l => /Prompt/.test(l)).length, 3); assert.equal(s.steps().length, 0);
+    await s.press('S-TAB'); assert.match(s.text(), /▾ Turn 3 step 3/);
+    s.go('Turn 3 step 1'); await s.press('y'); assert.equal(s.L.evalText('(current-kill 0)'), 'Turn 3 step 1\n\nRead input: file-3-1.ts\n\ncontents 3 1');
+    await s.press('?'); assert.match(s.text(), /^gh {2}C-M-u +up to the parent$/m); assert.match(s.text(), /^J +show its JSON record$/m);
+  });
+
+  test(`${mode}: 200 records arriving redraw only what changed, and the reader's place stays`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 30); return tree; });
+    s.go('Turn 2 step 10'); await s.press('l'); await s.press('l');
+    assert.match(s.here(), /Read: file-2-10/);
+    const start = s.E.sel.start = s.Ed.lineStartB(s.E.current, 5), topLine = s.lines()[4];
+    for (let i = 0; i < 20; i++) {
+      for (let k = 0; k < 5; k++) { tree.says(`Late ${i} ${k}`); tree.tool('Read', `late-${i}-${k}`); }
+      await s.tick();
+      assert.ok(Number(s.L.get('agent-tree-written')) <= 12, `10 records wrote ${s.L.get('agent-tree-written')} nodes`);
+      assert.match(s.here(), /▸ Read: file-2-10/);
+    }
+    assert.equal(s.E.sel.start, start); assert.equal(s.lines()[4], topLine);
+    assert.match(s.Ed.modeLineText?.(s.E.sel) ?? s.L.evalText('(number->string (agent-tree--new (agent-tree--here)))'), /200/);
+    // Nothing new: nothing is asked for again or drawn.
+    await s.tick(); assert.equal(s.L.get('agent-tree-written'), 0);
+    await s.press('G'); assert.match(s.here(), /late-19-4/);
+    tree.says('The very last'); await s.tick();
+    assert.match(s.here(), /The very last/, 'point on the last node follows');
+  });
+
+  test(`${mode}: a new prompt keeps the turn being read open`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 6); return tree; });
+    s.go('Turn 1 step 2'); tree.you('Another prompt'); tree.says('On it'); await s.tick();
+    assert.match(s.here(), /Turn 1 step 2/); assert.match(s.text(), /▾ .*Prompt 1/); assert.match(s.text(), /On it/);
+  });
+
+  test(`${mode}: a helper inside a helper opens at RET and b returns to the same node`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }), inner = hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' });
+      tree.you('Start'); tree.says('I start a helper.'); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_in', agent: undefined, doing: { label: 'Bash', summary: 'fc-list', done: false } });
+      tree.says('Waiting for it.');
+      inner.head = { name: 'Look at fonts', type: 'Explore', state: 'running', trail: [{ name: 'Page work', observed: 'o_x' }] };
+      inner.push('note', 'Task from the parent agent', 'List the fonts'); inner.says('Asking another.'); inner.helper(inner.tool('Agent', 'Count them'), 'a77', { says: 'Count them', state: 'done' });
+      const deep = hub.trees.get('o_x')!.constructor as new () => FakeTree, leaf = new deep();
+      leaf.head = { name: 'Count them', state: 'done', trail: [{ name: 'Page work', observed: 'o_x' }, { name: 'Look at fonts', observed: 'o_in' }] };
+      leaf.push('note', 'Task from the parent agent', 'Count the fonts'); leaf.says('There are 12.'); hub.trees.set('o_in/a77', leaf);
+      return tree;
+    });
+    s.go('◆ Look at fonts'); assert.match(s.here(), /Look at fonts  Explore  running/); assert.match(s.text(), /Bash: fc-list/);
+    const first = s.E.current;
+    await s.press('RET'); assert.match(s.lines()[0], /^Look at fonts  Explore  running/); assert.match(s.lines()[1], /started by Page work/);
+    s.go('◇ Count them'); await s.press('l');
+    assert.match(s.lines()[1], /started by Page work › Look at fonts/); assert.match(s.text(), /There are 12\./);
+    await s.press('P'); assert.match(s.E.echo, /cannot be reached: Workbench knows it only from its files/);
+    await s.press('b'); assert.match(s.here(), /◇ Count them/); await s.press('b');
+    assert.ok(s.E.current === first); assert.match(s.here(), /◆ Look at fonts/);
+  });
+
+  test(`${mode}: search reaches folded entries; n and N close again what they opened, unless the reader stays`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      for (const i of [1, 2, 3]) { tree.you(`Prompt ${i}`); tree.says(`Working ${i}`); tree.tool('Read', `needle-${i}.ts`, 'x'); tree.tool('Read', 'other.ts', 'y'); tree.says(`Answer ${i}`); }
+      return tree;
+    });
+    const opened = () => s.lines().filter(l => l.includes('▾')).map(l => /(Prompt|Working) \d/.exec(l)?.[0]), before = s.text(), start = s.here();
+    await s.find('needle-2');
+    assert.match(s.here(), /needle-2\.ts/); assert.deepEqual(opened(), ['Prompt 2', 'Working 2', 'Prompt 3']);
+    await s.press('/', ...'needle-1', 'C-g'); assert.match(s.here(), /needle-2\.ts/, 'C-g goes back'); assert.deepEqual(opened(), ['Prompt 2', 'Working 2', 'Prompt 3']);
+    s.L.evalText('(agent-tree--search! (agent-tree--here) #f)'); await s.press('n'); assert.match(s.E.echo, /Nothing searched for yet/);
+    // From where nothing was open.
+    s.L.evalText('(hash-table-clear! (agent-tree--folds (agent-tree--here))) (agent-tree--render! (agent-tree--here))'); await s.press('G'); assert.equal(s.here(), start); assert.equal(s.text(), before);
+    await s.find('needle'); await s.press('n');
+    const seen = [s.here()]; await s.press('n'); seen.push(s.here()); await s.press('n'); seen.push(s.here());
+    assert.equal(new Set(seen.map(l => /needle-\d/.exec(l)?.[0])).size, 3, seen.join('\n'));
+    assert.ok(opened().length <= 3, 'each hit closed what the last one opened: ' + opened());
+    for (let i = 0; i < 3 && !/needle-1/.test(s.here()); i++) await s.press('N');
+    assert.deepEqual(opened(), ['Prompt 1', 'Working 1', 'Prompt 3']);
+    await s.press('g', 'j'); await s.press('n');
+    assert.match(s.here(), /needle-2/); assert.deepEqual(opened(), ['Prompt 1', 'Working 1', 'Prompt 2', 'Working 2', 'Prompt 3'], 'staying there kept it open');
+  });
+
+  test(`${mode}: J shows the stored records as they are, Y copies them byte for byte`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); tree.says('Reading.'); tree.tool('Read', 'a.ts', 'hi\nyo'); return tree; });
+    s.go('Reading.'); await s.press('Y');
+    const raw = String(s.L.evalText('(current-kill 0)')), records = raw.trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(records.map(r => r.uuid), ['r2.0', 'r3.0', 'r4.0']);
+    const lens = s.E.current; await s.press('J');
+    assert.equal(s.E.current.name, '*Agent Record*'); assert.equal(s.E.current.mode, 'agent-record-mode'); assert.equal(s.E.current.readOnly, true);
+    assert.match(s.text(), /^ {2}"uuid": "r2\.0",$/m); assert.deepEqual(s.text().trim().split('\n\n').map((x: string) => JSON.parse(x)), records);
+    await s.press('q'); assert.equal(s.E.current === lens, true);
+  });
+
+  test(`${mode}: branches left at a fork nest under one line; forking says that it is not available yet`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you('First'); tree.says('Did the first'); tree.you('A wrong way'); tree.says('Went wrong'); tree.push('turn', 'You', 'A better way', { branch: 2 }); tree.says('Better');
+      return tree;
+    });
+    assert.match(s.text(), /▸ └─ left at a fork: A wrong way  2 entries/); assert.doesNotMatch(s.text(), /Went wrong/);
+    s.go('left at a fork'); await s.press('TAB'); assert.match(s.text(), /^ {2}▸ .*A wrong way/m);
+    assert.match(s.text(), /^▾ .*A better way/m);
+    s.go('A better way'); await s.press('F'); assert.match(s.E.echo, /not available yet/);
+    assert.equal(s.fake.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+
+  test(`${mode}: a message is written in a window of its own, sent by a real key there and shown until the record has it`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); return tree; });
+    const inbox = s.fake.messages.get('o_x')!, sent = () => s.fake.calls.filter(c => c.method === 'POST'), lens = s.E.current;
+    const asked = () => /Send this message to Page work\? .*y or n/.test((s.E.frame ?? s.E.implicit).prompt ?? '');
+    s.go('Turn 2 step 1'); await s.press('P');
+    assert.equal(s.E.current.name, '*Message to Page work*'); assert.equal(s.Ed.windowList().length, 2);
+    await s.press(...'hi', 'RET', ...'yo', 'ESC');
+    // Closing it keeps the draft; opening it again brings it back.
+    s.Ed.retireOwnedBuffer(s.E.current, () => true); s.L.evalText('(delete-other-windows)'); assert.ok(s.E.current === lens);
+    await s.press('P'); assert.equal(s.E.current.text, 'hi\nyo'); await s.press('ESC');
+    // No script sends it by itself.
+    s.Ed.feedKey('<cmd:agent-message-send>', true); for (let i = 0; i < 200 && !asked(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(asked(), 'it asks'); s.Ed.feedKey('n', true, undefined, true); await s.settle();
+    assert.equal(sent().length, 0); assert.match(s.E.echo, /Not sent/);
+    await s.press('C-c', 'C-c');
+    assert.deepEqual(sent().map(c => [c.path, c.body!.text]), [['/v1/observed/o_x/message', 'hi\nyo']]);
+    assert.ok(s.E.current === lens); assert.match(s.here(), /Turn 2 step 1/, 'back at the same node');
+    assert.match(s.text(), /You: hi\n +yo\n +sent; the agent has not asked for it yet\n$/);
+    const m = inbox.messages[0]; m.takenAt = Date.now(); await s.tick(); assert.match(s.text(), /waits for the agent's next step/);
+    m.agent = { state: 'handed', at: Date.now() }; await s.tick(); await s.tick(); assert.match(s.text(), /handed to the agent \d\d:\d\d/);
+    tree.at = Date.now(); tree.push('note', 'Notice', 'Message from the owner, sent directly through Workbench:\n\nhi\nyo'); await s.tick();
+    assert.doesNotMatch(s.text(), /handed to/); assert.match(s.text(), /You, directly: hi\n +yo/); assert.equal(s.lines().filter(l => /\bhi\b/.test(l)).length, 1);
+    // Dropped, it is gone.
+    await s.press('P', 'x', 'ESC', 'Z', 'Q'); assert.ok(s.E.current === lens); await s.press('P'); assert.equal(s.E.current.text, ''); await s.press('ESC', 'Z', 'Q');
+    assert.equal(sent().length, 1);
+    inbox.steerable = false; inbox.reason = 'its mod is not answering'; await s.press('P');
+    assert.match(s.E.echo, /Messages cannot reach Page work: its mod is not answering/); assert.ok(s.E.current === lens);
+    await refused(() => s.run('(agent-compose-send)'), /No message is being written here/);
+  });
+
+  test(`${mode}: a long history loads what is asked for; a replaced transcript is read again`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 5, 120); return tree; });
+    assert.ok(s.fake.calls.filter(c => c.path.includes('/tree')).length <= 5);
+    s.go('Prompt 1'); await s.press('TAB'); assert.match(s.text(), /entries not loaded \(RET\)/); assert.match(s.text(), /Turn 1 step 120/);
+    await s.press('g', 'g'); await s.find('file-3-7.ts'); assert.match(s.here(), /file-3-7\.ts/);
+    await s.press('[', 'q'); assert.match(s.here(), /Prompt 3/); await s.press(']', 'q'); assert.match(s.here(), /Prompt 4/);
+    tree.generation = 'g2'; tree.says('After it was replaced'); await s.tick();
+    assert.match(s.here(), /Prompt 4/); assert.match(s.text(), /After it was replaced/);
+  });
+}

@@ -1,82 +1,11 @@
 // The session list in Scheme (scm/agent-sessions.scm), in both evaluators: an in-process owner publishes into the
 // frame as native Edwin's does and reads the repository's mock hub over loopback. Synthetic sessions only.
-import { test, type TestContext } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
-import { freshFrame } from './frame-runtime.mts';
-import { FakeAgentHub } from './fake-agent-hub.mts';
-import { AgentSessionOwner, installAgentSessionCommands } from '../server/agent-session-owner.mts';
+import { LIST, ROWS, refused, setup } from './agent-list-frame.mts';
 
-type Runtime = any; // any: Edwin's core (src) is outside this program's types
-const LIST = 'name:*Agent Sessions*', ROWS = 'name: *Agent Session Rows*';
-const refused = async (f: () => unknown, re: RegExp) => assert.rejects(async () => { await f(); }, re);
-let probes = 0;
-
-async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void) {
-  const fake = await new FakeAgentHub().start(); fill(fake);
-  const ctx = freshFrame(mode), { Ed, L } = ctx as Runtime, E = Ed.E;
-  Ed.boot({ host: (ctx as Runtime).EdHost });
-  Ed.makeFrame(null, { backend: { size: () => ({ cols: 200, rows: 40 }), draw() {} } });
-  Ed.installAgentSessions(true);
-  const FrameError = vm.runInContext('Error', ctx), buffers = new Map<string, Runtime>(), kills = new Set<(id: string) => void>();
-  const updateLocals = (id: string, locals: Record<string, unknown>) => {
-    const b = buffers.get(id); if (!b) return;
-    b.meta = { ...b.meta, locals }; Ed.hooks.bufferMeta?.(b, locals, b.ver);
-  };
-  const owner = new AgentSessionOwner({
-    config: { url: fake.url, tokenFile: '/unused', allowCleartext: false, steer: true },
-    http: { open() { throw new Error('requests go through the fixture'); } },
-    readCredential: () => fake.token, hash: (s: string) => s,
-    onKill(fn) { kills.add(fn); return () => { kills.delete(fn); }; },
-    locals: id => buffers.get(id)?.meta?.locals, updateLocals, notify() {},
-    yieldTurn: () => new Promise(resolve => setTimeout(resolve, 0)),
-    publish(view) {
-      if (!view.valid()) throw new Error('Agent view was closed; reopen it');
-      const id = 'name:' + view.name;
-      let b = buffers.get(id);
-      if (!b) { b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [view.name]))); b.id = id; buffers.set(id, b); }
-      if (b.mode !== view.mode) Ed.switchMajorMode(b, view.mode);
-      Ed.applyLineDiff(b, view.text, 'server'); b.modified = false; b.readOnly = true;
-      updateLocals(id, view.locals);
-    },
-  });
-  owner.token = () => fake.token;
-  owner.request = async (method, route, body) => {
-    const r = await fetch(`${fake.url}/v1/${route}`, { method, headers: { authorization: `Bearer ${fake.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-    const value = await r.json() as Record<string, any>; // any: hub wire JSON
-    if (!r.ok) throw Object.assign(new Error(value.error || 'hub error'), { status: r.status });
-    return value;
-  };
-  const commands = new Map<string, (args: unknown[]) => unknown>(), calls: unknown[][] = [];
-  installAgentSessionCommands(owner, (name, fn) => { commands.set(name, fn); }, () => { throw new Error('no files'); });
-  Ed.hooks.localAgentSessions = {
-    // As native Edwin's adapter does, the hub's refusals reach the frame as its own errors.
-    async call(cmd: string, args: unknown[]) {
-      calls.push([cmd, ...args]);
-      try { return await commands.get(cmd)!(args); } catch (e) { throw new FrameError((e as Error).message); }
-    },
-    open: (id: string) => buffers.get(id) ?? E.buffers.find((b: Runtime) => String(b.id) === id),
-    origin: () => null,
-  };
-  const killed = Ed.hooks.bufferKilled;
-  Ed.hooks.bufferKilled = (b: Runtime) => { if (buffers.get(String(b.id)) === b) { buffers.delete(String(b.id)); for (const fn of kills) fn(String(b.id)); } killed?.(b); };
-  t.after(async () => { owner.stop(); await fake.stop(); });
-  const settle = async () => { for (let i = 0; i < 3; i++) { await Ed.whenIdle(); await owner.listJob; await new Promise(r => setTimeout(r, 0)); } };
-  const list = () => E.buffers.find((b: Runtime) => Ed.agentSessions.isList(b));
-  const lines = () => list().text.split('\n') as string[];
-  const at = (needle: string) => lines().findIndex(l => l.includes(needle)) + 1;
-  const point = (line: number) => { const b = list(); b.pt = Ed.lineStartB(b, line); };
-  const opens = () => calls.filter(c => c[0] === 'agent-session-open');
-  // Run CODE as a cooperative command, as a key would; host refusals reject.
-  const run = (code: string) => {
-    const name = `probe-${++probes}`;
-    L.evalText(`(define-command (${name}) (interactive) ${code}) (set-command-cooperative! '${name})`);
-    return Ed.callInteractively(L.intern(name));
-  };
-  const open = async () => { Ed.feedKey('<cmd:agent-sessions>', true); await settle(); assert.equal(E.current, list()); };
-  return { fake, owner, Ed, L, E, buffers, calls, settle, list, lines, at, point, opens, open, run };
-}
-const at = (s: Record<string, any>, updatedAt: number) => Object.assign(s, { updatedAt }); // any: wire fixtures
+/** A session named after its id, last changed at UPDATEDAT. */
+const at = (s: Record<string, any>, updatedAt: number) => { s.acp.title = s.sid; return Object.assign(s, { updatedAt }); }; // any: wire fixtures
 
 for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: waiting rows first, then live by recency, then the latest five exited; e, TAB and the page route toggle`, async t => {
@@ -88,22 +17,22 @@ for (const mode of ['direct', 'gen'] as const) {
     });
     await s.open();
     const ids = () => s.lines().slice(2, -1).map(l => l.split(' ')[0]);
-    assert.deepEqual(ids(), ['asking', 'busy', 'o_seen', 'quiet', 'Exited', 'gone-7', 'gone-6', 'gone-5', 'gone-4', 'gone-3']);
-    assert.match(s.lines()[0], /^Agent Sessions — /);
-    assert.match(s.lines()[s.at('Exited') - 1], /Exited sessions — 5 of 7 shown \[e \/ TAB: show all/);
-    assert.match(s.lines()[2], /^asking +WAIT /);
-    await refused(() => s.L.call('agent-sessions-toggle-exited-row', []), /No exited-session group on this line/);
+    assert.deepEqual(ids(), ['asking', 'busy', 'Reported', 'quiet', 'Ended', 'gone-7', 'gone-6', 'gone-5', 'gone-4', 'gone-3']);
+    assert.match(s.lines()[0], /^Agents — /);
+    assert.match(s.lines()[s.at('Ended —') - 1], /Ended — 5 of 7 shown \[e \/ TAB: show all/);
+    assert.match(s.lines()[2], /^asking +waiting for permission /);
+    await refused(() => s.L.call('agent-sessions-toggle-exited-row', []), /This line counts no ended agents/);
     s.Ed.feedKey('e'); await s.settle();
-    assert.match(s.lines()[s.at('Exited') - 1], /7 of 7 shown \[e \/ TAB: show latest 5/);
-    s.point(s.at('Exited')); s.Ed.feedKey('TAB'); await s.settle();
-    assert.match(s.lines()[s.at('Exited') - 1], /5 of 7/);
+    assert.match(s.lines()[s.at('Ended —') - 1], /7 of 7 shown \[e \/ TAB: show the latest 5/);
+    s.point(s.at('Ended —')); s.Ed.feedKey('TAB'); await s.settle();
+    assert.match(s.lines()[s.at('Ended —') - 1], /5 of 7/);
     assert.equal(s.E.current, s.list(), 'TAB on the group line opens nothing');
     // The page route: no keys, the same buffer id, the list not shown by the call.
     const other = s.Ed.getBufferCreate('elsewhere'); s.Ed.setWindowBuffer(other); s.E.current = other;
     await refused(() => s.L.call('agent-sessions-toggle-exited', []), /No agent session list here/);
     assert.equal(await s.Ed.agentSessions.rpc('agent-sessions'), LIST); assert.equal(s.E.current, other);
     assert.equal(await s.Ed.agentSessions.rpc('agent-sessions-toggle-exited'), LIST);
-    assert.match(s.lines()[s.at('Exited') - 1], /7 of 7/);
+    assert.match(s.lines()[s.at('Ended —') - 1], /7 of 7/);
     assert.equal(await s.Ed.agentSessions.show(LIST), s.list()); assert.equal(s.E.current, s.list());
     assert.equal(s.L.call('agent-sessions-toggle-exited', [s.list()]), false, 'commands keep their #f result');
     assert.equal(s.calls.filter(c => c[0] === 'agent-sessions-toggle-exited').length, 0, 'the toggle is the frame’s, never the hub’s');
@@ -113,27 +42,24 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.lines()[s.at('exited:') - 1], /exited: 7 of 7/);
     for (const other of ['waiting:', 'active:']) {
       s.point(s.at(other));
-      await refused(() => s.L.call('agent-sessions-toggle-exited-row', []), /No exited-session group on this line/);
+      await refused(() => s.L.call('agent-sessions-toggle-exited-row', []), /This line counts no ended agents/);
     }
     assert.match(s.lines()[s.at('exited:') - 1], /exited: 7 of 7/);
     s.point(s.at('exited:')); assert.equal(s.L.call('agent-sessions-toggle-exited-row', []), false);
     assert.match(s.lines()[s.at('exited:') - 1], /exited: 5 of 7/);
   });
 
-  test(`${mode}: RET opens the displayed incarnation; an observed row opens read-only; a replaced one only after r`, async t => {
+  test(`${mode}: RET opens the displayed incarnation; a replaced one only after r`, async t => {
     const s = await setup(t, mode, hub => {
       at(hub.add('alpha'), 2);
-      hub.observed.set('o_seen', { id: 'o_seen', host: 'remote', harness: 'codex', project: 'demo', state: 'running', title: 'Reported work', lastAt: 1 });
+      hub.report('o_seen', { title: 'Reported work' });
     });
     await s.open();
-    s.point(s.at('o_seen')); s.Ed.feedKey('RET'); await s.settle();
-    assert.deepEqual(s.opens().at(-1), ['agent-session-open', 'o_seen']);
-    assert.equal(s.E.current.id, 'name:*Agent Observed: o_seen*');
-    assert.match(s.E.current.text, /read-only/); assert.equal(s.E.current.readOnly, true);
-    assert.throws(() => s.Ed.agentSessions.selected(), /read-only and cannot be steered/);
+    s.point(s.at('Reported work'));
+    assert.throws(() => s.Ed.agentSessions.selected(), /The hub does not run this session/);
+    await refused(() => s.run('(agent-row-open (vector-ref (agent-sessions--row-at (agent-list) (line-number-at-pos)) 0))'), /The hub does not run this session; agent-tree-open/);
     s.Ed.feedKey('c'); await s.settle();
-    assert.equal(s.fake.calls.filter(c => c.method !== 'GET').length, 0, 'nothing acts on a reported session');
-    await s.Ed.agentSessions.show(LIST);
+    assert.equal(s.fake.calls.filter(c => c.method !== 'GET').length, 0, 'no hub action on a session it does not run');
     const old = s.fake.sessions.get('alpha')!, epoch = old.createdAt;
     s.point(s.at('alpha')); s.Ed.feedKey('RET'); await s.settle();
     assert.deepEqual(s.opens().at(-1), ['agent-session-open', 'alpha', epoch]);
@@ -146,35 +72,29 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.E.current, s.list()); assert.ok(!s.list().text.includes('Second life'));
     s.Ed.feedKey('r'); await s.settle();
     assert.ok(s.list().text.includes('Second life'));
-    s.point(s.at('alpha')); s.Ed.feedKey('RET'); await s.settle();
+    s.point(s.at('Second life')); s.Ed.feedKey('RET'); await s.settle();
     assert.deepEqual(s.opens().at(-1), ['agent-session-open', 'alpha', epoch + 1]);
     assert.equal(s.E.current.meta.locals.agentSession.epoch, epoch + 1);
   });
 
-  test(`${mode}: a redefined RET cannot open another row, a stale handle or a sid string`, async t => {
+  test(`${mode}: a row handle opens only the session it was given for; a stale one or a sid string opens nothing`, async t => {
     const s = await setup(t, mode, hub => { at(hub.add('first'), 2); at(hub.add('second'), 1); });
     await s.open();
     s.L.evalText(`(define (row-handle k) (let ((v (agent-list))) (vector-ref (vector-ref (agent-rows (vector-ref v 0) k 1) 0) 0)))
       (define kept (row-handle 0))`);
     s.point(s.at('second'));
     const before = s.opens().length;
-    await refused(() => s.run('(agent-row-open (row-handle 0))'), /Point is no longer on that row/);
     await refused(() => s.run('(agent-row-open "second")'), /Expected an agent session row/);
     await refused(() => s.run('(agent-row-open (vector-ref (agent-list) 0))'), /Expected an agent session row/);
-    s.L.evalText(`(define-command (agent-session-open-row) (interactive) (agent-row-open (row-handle 0)))
-      (set-command-cooperative! 'agent-session-open-row)`);
-    s.Ed.feedKey('RET'); await s.settle();
-    assert.equal(s.E.current, s.list()); assert.equal(s.opens().length, before, 'the hub was never asked');
     // A handle names the incarnation it showed: after a replacement and a refresh it is stale even on its row.
     const first = s.fake.sessions.get('first')!; Object.assign(s.fake.add('first'), { createdAt: first.createdAt + 1, updatedAt: 2 });
     s.Ed.feedKey('r'); await s.settle(); s.point(s.at('first'));
-    await refused(() => s.run('(agent-row-open kept)'), /Point is no longer on that row/);
-    // From another buffer, and from a killed list.
-    const other = s.Ed.getBufferCreate('elsewhere'); s.Ed.setWindowBuffer(other); s.E.current = other;
-    await refused(() => s.run('(agent-row-open kept)'), /not in the selected session list/);
+    await refused(() => s.run('(agent-row-open kept)'), /was replaced; refresh the list/);
     s.L.call('kill-buffer', [s.list()]);
     await refused(() => s.run('(agent-row-open kept)'), /session list was killed/);
-    assert.equal(s.opens().length, before);
+    assert.equal(s.opens().length, before, 'the hub was never asked');
+    await s.open(); s.point(s.at('second')); await s.run('(agent-row-open (row-handle 0))');
+    assert.equal(s.E.current.meta.locals.agentSession.sid, 'first');
   });
 
   test(`${mode}: Scheme lays out only changed rows, and a redefinition shows on the next redraw`, async t => {
@@ -189,17 +109,17 @@ for (const mode of ['direct', 'gen'] as const) {
     s.point(s.at('s3 ')); s.owner.event('session', changed); await s.settle();
     assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), 3, 'point stays on its session when a live update moves it');
     assert.equal(s.L.get('laid'), 31, 'one changed session, one call');
-    assert.match(s.lines()[2], /^s3 .*Changed title/);
+    assert.match(s.lines()[2], /^Changed title/);
     s.Ed.feedKey('r'); await s.settle();
     assert.equal(s.L.get('laid'), 31, 'a refresh with nothing changed calls Scheme for no row');
     s.L.evalText(`(define (agent-sessions-row-layout row)
-      (vector 'active (vector-ref row 10) (list (string-append "#" (vector-ref row 0)) "" "" "" "" "" "" "")))`);
+      (vector 'active (vector-ref row 10) (list (string-append "#" (vector-ref row 0)) "" "" "" "" "" "")))`);
     s.Ed.feedKey('e'); await s.settle();
     assert.match(s.lines()[2], /^#s0 /, 'the redefinition took effect on the next redraw, oldest first');
     s.L.evalText(`(set! agent-sessions-columns '(("WHO" . 6)))
       (define (agent-sessions-row-layout row) (vector 'active 0 (list (vector-ref row 0))))`);
     s.Ed.feedKey('e'); await s.settle();
-    assert.equal(s.lines()[1], 'WHO'); assert.equal(s.lines()[2], 's0 ');
+    assert.equal(s.lines()[1], 'WHO'); assert.equal(s.lines()[2], 's0');
     // Which line point lands on after a refresh is Scheme's, bounded to the buffer.
     s.point(s.at('s9')); s.L.evalText(`(define (agent-sessions-point-line new-line old-line) (if new-line 5 old-line))`);
     s.Ed.feedKey('r'); await s.settle();
@@ -211,9 +131,9 @@ for (const mode of ['direct', 'gen'] as const) {
       (define (agent-sessions-point-line new-line old-line) "s3")`);
     assert.equal(s.L.call('agent-sessions-toggle-exited', []), false);
     assert.match(s.E.echo, /must return a line number/);
-    s.point(s.at('s7 ')); s.E.echo = '';
+    s.point(s.at('s7')); s.E.echo = '';
     const moved = s.fake.sessions.get('s7')!; moved.updatedAt = 500; s.owner.event('session', moved); await s.settle();
-    assert.equal(s.lines()[2], 's7 ');
+    assert.equal(s.lines()[2], 's7');
     assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), 3, 'point stays on its session when the hook fails');
     assert.match(s.E.echo, /must return a line number/);
     s.L.evalText(`(define (agent-sessions-point-line new-line old-line) (error "point hook broke"))`);
@@ -238,19 +158,19 @@ for (const mode of ['direct', 'gen'] as const) {
     const given = s.L.arr(s.L.get('seen')) as unknown[][];
     assert.equal(given.length, 101);
     const loud = given.find(r => r[0] === 'loud')!;
-    assert.equal((loud[7] as string).length, 256, 'labels reach Scheme cut to 256 units');
+    assert.equal((loud[11] as string).length, 256, 'labels reach Scheme cut to 256 units');
     assert.ok(given.every(r => r.every(x => typeof x !== 'string' || !/[\u0000-\u001f]/.test(x))), 'and with controls blanked');
     const set = (code: string) => { s.L.evalText(code); return s.L.call('agent-sessions-toggle-exited', []); };
-    s.L.evalText(`(define (agent-sessions-row-layout row) (vector 'active 0 (list (make-string 900 #\\a) (string #\\b #\\newline #\\c) "" "" "" "" "" "")))`);
+    s.L.evalText(`(define (agent-sessions-row-layout row) (vector 'active 0 (list (make-string 900 #\\a) (string #\\b #\\newline #\\c) "" "" "" "" "")))`);
     set('#t');
     const row = s.lines()[2];
-    assert.equal(row.split('  ')[0], 'a'.repeat(17) + '…', 'a cell is cut to its column');
+    assert.equal(row.split('  ')[0], 'a'.repeat(55) + '…', 'a cell is cut to its column');
     assert.ok(row.includes('b c'), 'a cell is one line'); assert.equal(s.lines().length, 104);
     await refused(() => set(`(define (agent-sessions-row-layout row) (list 'active 0 '()))`), /must return #\(GROUP ORDER CELLS\)/);
-    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'elsewhere 0 '("" "" "" "" "" "" "" "")))`), /group that agent-sessions-groups does not list/);
-    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active "soon" '("" "" "" "" "" "" "" "")))`), /ORDER must be a finite real/);
-    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active 0 '("only")))`), /must give 8 cells/);
-    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active 0 '(1 "" "" "" "" "" "" "")))`), /string/);
+    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'elsewhere 0 '("" "" "" "" "" "" "")))`), /group that agent-sessions-groups does not list/);
+    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active "soon" '("" "" "" "" "" "" "")))`), /ORDER must be a finite real/);
+    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active 0 '("only")))`), /must give 7 cells/);
+    await refused(() => set(`(define (agent-sessions-row-layout row) (vector 'active 0 '(1 "" "" "" "" "" "")))`), /string/);
     await refused(() => set(`(set! agent-sessions-columns (make-list 17 '("X" . 1)))`), /1 to 16 columns/);
     await refused(() => set(`(set! agent-sessions-columns '(("X" . 257)))`), /WIDTH from 1 to 256/);
     s.L.evalText(`(set! agent-sessions-columns '(("X" . 4)))`);
@@ -259,6 +179,22 @@ for (const mode of ['direct', 'gen'] as const) {
       (define (agent-sessions-group-line group shown total expanded?) (string-append "group" (string #\\return) (make-string 900 #\\g)))`);
     assert.equal(s.lines()[0], ('top ' + 'h'.repeat(900)).slice(0, 256), 'the heading is one line of at most 256 units');
     assert.equal(s.lines()[2], ('group ' + 'g'.repeat(900)).slice(0, 256), 'and so is a group line');
+  });
+
+  test(`${mode}: helpers stand beneath the agent that started them at any depth, with their state in words; / finds any of them`, async t => {
+    const s = await setup(t, mode, hub => {
+      hub.report('o_top', { title: 'Page work', lastAt: 1 }); hub.report('o_mid', { title: 'Look at fonts', parent: 'o_top', state: 'background', lastAt: 9 });
+      hub.report('o_low', { title: 'Count glyphs', parent: 'o_mid', state: 'waiting_permission', pending: { title: 'Bash: rm -r build' }, lastAt: 2 });
+      hub.report('o_old', { title: 'Old helper', parent: 'o_top', state: 'exited', lastAt: 3 }); hub.report('o_calm', { title: 'Other work', lastAt: 20 });
+    });
+    await s.open();
+    const rows = () => s.lines().slice(2, -1).map(l => l.trimEnd());
+    assert.match(rows()[0], /^Page work +running/, 'first, since a helper below waits'); assert.match(rows()[1], /^  Look at fonts +waiting on a process/);
+    assert.match(rows()[2], /^    Count glyphs +waiting for permission/); assert.match(rows()[3], /^  1 ended helper \[e \/ TAB: show\]/); assert.match(rows()[4], /^Other work/);
+    s.point(6); s.Ed.feedKey('TAB'); await s.settle(); assert.match(rows()[3], /^  Old helper +ended/);
+    for (const k of ['/', ...'glyph', 'RET']) s.Ed.feedKey(k, true, undefined, true);
+    await s.settle(); await s.settle();
+    assert.equal(s.E.current.name, '*Agent Count glyphs*'); s.Ed.retireOwnedBuffer(s.E.current, () => true);
   });
 
   test(`${mode}: killing the list ends its subscription; the next open starts a new one`, async t => {

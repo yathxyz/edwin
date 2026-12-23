@@ -161,17 +161,12 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
   await until(() => b.text.includes('hub-model-B'));
   const draws: unknown[] = [];
   const frame = Ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 120, rows: 20 }), draw: (m: unknown) => draws.push(m) } });
-  Ed.display.redraw(frame); Ed.render(); assert.ok(JSON.stringify(draws).includes('Agent Sessions'));
+  Ed.display.redraw(frame); Ed.render(); assert.ok(JSON.stringify(draws).includes('Agents — '));
   // Exercise actual command/key dispatch, rather than calling the UI helper only.
   b.pt = Ed.lineStartB(b, 3); Ed.feedKey('RET'); await Ed.whenIdle();
   await until(() => Ed.E.current.id === 'name:*Agent: waiting*');
   assert.equal(hub.calls.filter(c => c.method === 'POST').length, 0, 'viewing never starts an agent');
-  const reported = await c.call('agent-session-open', ['o_report']); const report = await c.open(reported.value);
-  assert.match(report.text!, /cannot steer/);
-  const reportedState = (await c.call('agent-session-state', ['o_report'])).value;
-  assert.equal(reportedState.bufferId, reported.value); assert.equal(reportedState.state, 'running'); assert.equal(reportedState.steerable, false);
-  assert.deepEqual(report.meta!.locals.agentState, reportedState);
-  assert.match((await c.call('agent-session-cancel', ['o_report', { epoch: reportedState.epoch }])).error.report, /read-only|cannot be steered/);
+  assert.match((await c.call('agent-session-open', ['o_report'])).error.report, /only reported to the hub; open its history from/, 'the hub has no transcript of a session it does not run');
   const start = await c.call('agent-session-start', [{ agent: 'stub', host: 'remote', cwd: '/work/demo' }]);
   assert.match(start.value, /^name:\*Agent: api_/);
   assert.deepEqual(hub.calls.find(c => c.path === '/v1/sessions' && c.method === 'POST')!.body, { agent: 'stub', host: 'remote', cwd: '/work/demo' });
@@ -202,17 +197,17 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
     ['needs-answer', 'o_reported', 'ready', 'api_14e7_live', 'finished-1', 'finished-2', 'finished-3', 'finished-4', 'finished-5']);
   assert.deepEqual(initial.groupLines, [7]); assert.equal(initial.expanded, false);
   assert.equal(initial.rows.find(r => r.id === 'o_reported')!.exited, false, 'a reported completed turn is not an ended session');
-  assert.match(lines[6], /Exited sessions.*5 of 8.*agent-sessions-toggle-exited/);
+  assert.match(lines[6], /Ended — 5 of 8 shown \[e \/ TAB: show all\]/);
   const header = lines[1], at = (label: string) => header.indexOf(label);
-  assert.match(header, /^SESSION +WAIT  STATE +HARNESS +MODEL  HOST +PROJECT +ACTIVITY +$/);
+  assert.match(header, /^AGENT +STATE +ACTIVITY +PROJECT +HOST +HARNESS +MODEL$/);
   for (const r of initial.rows) {
-    assert.equal(r.text.length, header.length, 'cells pad to one width per column');
-    assert.equal(r.text.slice(at('WAIT'), at('WAIT') + 4), r.waiting ? 'WAIT' : '    ');
+    for (const label of ['STATE', 'ACTIVITY', 'PROJECT', 'HOST', 'HARNESS', 'MODEL']) assert.equal(r.text.slice(at(label) - 2, at(label)), '  ', 'cells pad to one width per column');
+    assert.equal(/^waiting for/.test(r.text.slice(at('STATE'))), r.waiting);
     assert.ok(!/[\r\t]/.test(r.text));
-    assert.equal(r.text.slice(at('MODEL'), at('HOST') - 2).trim(), '', 'absent and reported literal unknown model names are blank');
+    assert.equal(r.text.slice(at('MODEL')).trim(), '', 'absent and reported literal unknown model names are blank');
   }
-  const activity = initial.rows.find(r => r.id === 'api_14e7_live')!.text.slice(at('ACTIVITY')).trimEnd();
-  assert.equal(activity.length, 48); assert.ok(activity.startsWith('A long activity summary') && activity.endsWith('…'));
+  const name = initial.rows.find(r => r.id === 'api_14e7_live')!.text.slice(0, at('STATE') - 2).trimEnd();
+  assert.equal(name.length, 56); assert.ok(name.startsWith('A long activity summary') && name.endsWith('…'));
   assert.ok(!b.text.includes('unknown') && !b.text.includes('More detail.'));
   assert.equal(lines.length, initial.rows.length + 4, 'multiline activity cannot create physical session rows');
   b.pt = Ed.lineStartB(b, 7);
@@ -243,10 +238,10 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   await until(() => frameList(Ed)!.rows.some(r => r.id === longSid) && b.text.includes('/work/项目😀/'));
   const redrawn = frameList(Ed)!, liveRow = redrawn.rows.find(r => r.id === longSid)!;
   assert.equal(liveRow.exited, false, 'a finished turn is not an exited process');
-  assert.ok(liveRow.line < redrawn.groupLines[0]); assert.ok(liveRow.text.startsWith('alive_done_xxxxxx…'));
-  const headerWidth = Ed.display.strWidth(redrawn.lines[1]);
-  for (const row of redrawn.rows)
-    assert.equal(Ed.display.strWidth(row.text), headerWidth, 'wide and combining glyphs retain the same rendered column boundaries');
+  assert.ok(liveRow.line < redrawn.groupLines[0]); assert.ok(liveRow.text.startsWith('运行校验'));
+  const widthTo = (text: string, column: string) => Ed.display.strWidth(text.slice(0, text.indexOf(column)));
+  for (const row of redrawn.rows.filter(r => r.text.includes('host-a')))
+    assert.equal(widthTo(row.text, 'host-a'), widthTo(redrawn.lines[1], 'HOST'), 'wide and combining glyphs retain the same rendered column boundaries');
   b.pt = Ed.lineStartB(b, liveRow.line);
   assert.deepEqual({ ...atPoint() }, { sid: longSid, epoch: live.createdAt }, 'display truncation preserves the full action identity');
   b.pt = Ed.lineStartB(b, redrawn.groupLines[0]);
@@ -1268,7 +1263,6 @@ test('review 11: killed transcript/list/reported views stay killed after in-flig
   t.after(() => release.resolve());
   const { hub, c } = await reviewFixture(t, hub => {
     hub.add('closed', [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: 'first' }] }]);
-    hub.observed.set('reported_closed', { id: 'reported_closed', host: 'remote', state: 'running', title: 'reported', lastAt: 1 });
     const handle = hub.handle.bind(hub);
     hub.handle = async (req, res) => {
       if (hold && req.url?.includes('/closed/events?')) { entered++; await release.promise; }
@@ -1284,7 +1278,7 @@ test('review 11: killed transcript/list/reported views stay killed after in-flig
       return work;
     };
     AgentSessions.prototype.request = function (method, route, ...args) {
-      if (route.startsWith('sessions/closed/events?') || route === 'observed/reported_closed') reads++;
+      if (route.startsWith('sessions/closed/events?')) reads++;
       return request.call(this, method, route, ...args);
     };
     const start = AgentSessions.prototype.start;
@@ -1298,11 +1292,10 @@ test('review 11: killed transcript/list/reported views stay killed after in-flig
     };
   `);
   const list = (await c.call('agent-sessions')).value, id = (await c.call('agent-session-open', ['closed'])).value;
-  const reported = (await c.call('agent-session-open', ['reported_closed'])).value;
-  for (const buffer of [list, id, reported]) await c.open(buffer);
+  for (const buffer of [list, id]) await c.open(buffer);
   hold = true; hub.append('closed', { e: 'prompt', prompt: [{ type: 'text', text: 'held event' }] });
   await until(() => entered > 0);
-  for (const buffer of [list, id, reported]) await c.call('kill-buffer', [buffer]);
+  for (const buffer of [list, id]) await c.call('kill-buffer', [buffer]);
   const sync = async () => {
     const result = await c.call('test-agent-review-sync');
     assert.equal(result.error, undefined); assert.equal(typeof result.value, 'number');
@@ -1311,14 +1304,13 @@ test('review 11: killed transcript/list/reported views stay killed after in-flig
   release.resolve();
   const reads = await sync(); // the held journal read has run its continuation
   hub.append('closed', { e: 'prompt', prompt: [{ type: 'text', text: 'latest event' }] });
-  const observed = hub.observed.get('reported_closed')!; observed.lastAt++; hub.emit('observed', observed);
   // An announcement later on the same SSE stream acknowledges both prior summaries.
   hub.add('stream_marker');
   hub.append('stream_marker', { e: 'permission', toolCall: { title: 'End of batch' } });
   await c.next(m => m.t === 'msg' && m.text?.includes('Agent stream_marker awaits permission'));
   assert.equal(await sync(), reads, 'later summaries did not initiate reads for killed views');
   const buffers = (await c.call('buffer-list')).value;
-  for (const buffer of [list, id, reported]) assert.ok(!buffers.some((v: { id: string }) => v.id === buffer));
+  for (const buffer of [list, id]) assert.ok(!buffers.some((v: { id: string }) => v.id === buffer));
   assert.equal(hub.calls.filter(v => v.method !== 'GET').length, 0, 'view teardown never cancels the underlying agent');
   const reopened = await c.call('agent-session-open', ['closed']); assert.equal(reopened.error, undefined);
   assert.match((await c.open(reopened.value)).text!, /latest event/);

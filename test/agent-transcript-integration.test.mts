@@ -77,10 +77,10 @@ test('view reservation: missing sessions and rejected detail replies leave no re
   const hub = viewFixture(t), routes: string[] = [];
   hub.request = async (_method, route) => { routes.push(route); throw absent(); };
   for (let i = 0; i < 100; i++) await assert.rejects(hub.open(`missing_${i}`), /absent/);
-  assert.equal(routes.length, 200, 'both registries were queried for each missing session');
+  assert.equal(routes.length, 100, 'each missing session was asked for once');
   assert.equal(hub.views.size, 0);
   hub.observed.set('reported', { id: 'reported' });
-  await assert.rejects(hub.open('reported'), /absent/);
+  await assert.rejects(hub.open('reported'), /only reported/);
   hub.request = async () => { throw new Error('unavailable'); };
   await assert.rejects(hub.open('unavailable'), /unavailable/);
   hub.request = async () => ({ kind: 'pty', createdAt: 2 });
@@ -88,7 +88,7 @@ test('view reservation: missing sessions and rejected detail replies leave no re
   assert.equal(hub.views.size, 0);
 });
 
-test('view reservation: a failed fallback cannot release an existing or concurrent view', async t => {
+test('view reservation: a failed read cannot release an existing or concurrent view', async t => {
   const hub = viewFixture(t), record = { sid: 'same', kind: 'pty', createdAt: 1 };
   const first = Promise.withResolvers<typeof record>(), second = Promise.withResolvers<typeof record>();
   const detail = [first, second];
@@ -113,7 +113,7 @@ test('view reservation: a failed fallback cannot release an existing or concurre
   hub.request = async () => record;
   assert.equal(await hub.open('same'), id);
   const replacement = hub.views.get(id); assert.notEqual(replacement, original);
-  late.reject(absent()); await assert.rejects(stale, /closed/);
+  late.reject(absent()); await assert.rejects(stale, /absent/);
   assert.equal(hub.views.get(id), replacement);
 });
 
