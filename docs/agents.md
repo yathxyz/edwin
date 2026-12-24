@@ -100,6 +100,7 @@ These keys work in the prompt, also in Insert state, and in the pane. The bar `�
 | `C-↓` `C-↑` | next, previous paragraph; in the overview the next, previous prompt |
 | `M-PageDown` `M-PageUp` | a page on, back (`C-M-v` too) |
 | `M-q` | quote in the prompt what has the bar, or what is selected in the pane |
+| `M-?` | go to the next question the agent asks there and quote it; again: the one after |
 | `M-p` `M-n` | the answer before, after; `M-n` on the last one also looks for a newer one |
 | `M-i` | the overview: every prompt and what came of it; again: the answer to the prompt with the bar |
 | `M-/` | show only the prompts with some words in them or in what came of them; `M-/ RET` shows all again |

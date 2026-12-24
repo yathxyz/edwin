@@ -165,6 +165,7 @@
           (prompt-window--title! prompt-window--answer
                                  (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1)))
                                  (append (if (prompt-window--in-pane?) '("q back") (if (null? writing--marks) '() '("M-s put right")))
+                                         (if (null? (prompt-window--open-questions)) '() '("M-? answer a question"))
                                          (if (= after 0) '("C-↑↓ read" "M-q quote" "M-i prompts" "M-p older" "M-r hide" "M-n newer") '("M-n newer" "M-i prompts" "M-q quote" "M-p older" "C-↑↓ read" "M-r hide"))))))))
 (define (prompt-window--answer! key)
   (set! prompt-window--at key)
@@ -433,20 +434,59 @@
                   (cond ((not (and ids (car ids))) #f)
                         ((pair? (cdr ids)) (vector-ref (find (lambda (s) (= (vector-ref s 0) (cadr ids))) (vector->list (prompt-session-steps prompt-window--session (car ids)))) 2))
                         (else (vector-ref (find (lambda (t) (= (vector-ref t 0) (car ids))) (vector->list (prompt-session-turns prompt-window--session))) 2))))))))
+;; Put TEXT in the prompt as a quotation, point below it.
+(define (prompt-window--quote! text)
+  (prompt-window--to-prompt!)
+  (define (blank? from to) (string=? (string-trim (buffer-substring from to)) ""))
+  (define full? (not (blank? (line-beginning-position) (line-end-position))))
+  (when full? (goto-char (line-end-position)))
+  ;; Below the last line break is no line for Normal state to stand on.
+  (when (eobp) (save-excursion (insert "\n")))
+  (cond (full? (insert "\n\n"))
+        ((and (> (line-beginning-position) (point-min)) (not (blank? (line-beginning-position 0) (- (line-beginning-position) 1)))) (insert "\n")))
+  (insert (string-join (map (lambda (l) (if (string=? l "") ">" (string-append "> " l))) (prompt-window--lines (string-trim-right text))) "\n") "\n\n"))
 (define-command (prompt-window-quote)
   "Quote in the prompt what the bar is on, or in the pane what is selected there (M-q). Point goes below it."
   (interactive)
   (let ((text (prompt-window--source)))
     (unless (and text (not (string=? (string-trim text) ""))) (user-error "Nothing to quote here"))
-    (prompt-window--to-prompt!)
-    (define (blank? from to) (string=? (string-trim (buffer-substring from to)) ""))
-    (define full? (not (blank? (line-beginning-position) (line-end-position))))
-    (when full? (goto-char (line-end-position)))
-    ;; Below the last line break is no line for Normal state to stand on.
-    (when (eobp) (save-excursion (insert "\n")))
-    (cond (full? (insert "\n\n"))
-          ((and (> (line-beginning-position) (point-min)) (not (blank? (line-beginning-position 0) (- (line-beginning-position) 1)))) (insert "\n")))
-    (insert (string-join (map (lambda (l) (if (string=? l "") ">" (string-append "> " l))) (prompt-window--lines (string-trim-right text))) "\n") "\n\n"))
+    (prompt-window--quote! text))
+  #f)
+
+;;;; The questions in an answer
+(define prompt-window--sentence (regexp "(?<!^[0-9]+[.])(?<=[.!?][\"”’)*_]*)\\s+(?=[^\\p{Ll}\\s])" "u"))
+(define prompt-window--question (regexp "\\?[\"”’)*_]*$"))
+;; The questions in the Markdown of one paragraph, each on one line and without its emphasis; those that follow each other are one.
+(define (prompt-window--questions text)
+  (define (of-item lines)
+    (let loop ((ss (regexp-split prompt-window--sentence (string-join (map string-trim lines) " "))) (now '()) (out '()))
+      (define (done) (if (null? now) out (cons (regexp-replace (regexp "\\*\\*|__") (string-join (reverse now) " ") "") out)))
+      (cond ((null? ss) (reverse (done)))
+            ((regexp-match prompt-window--question (car ss)) (loop (cdr ss) (cons (regexp-replace (regexp "^(?:[-*+]|#{1,6})\\s+") (car ss) "") now) out))
+            (else (loop (cdr ss) '() (done))))))
+  (if (regexp-match (regexp "^\\s*(?:```|~~~|[|>])") text) '()
+      (let loop ((ls (prompt-window--lines text)) (now '()) (out '()))
+        (cond ((null? ls) (append-map of-item (reverse (cons (reverse now) out))))
+              ((and (pair? now) (regexp-match prompt-window--item (string-trim (car ls)))) (loop (cdr ls) (list (car ls)) (cons (reverse now) out)))
+              (else (loop (cdr ls) (cons (car ls) now) out))))))
+;; The questions of the answer shown that are not quoted in the prompt, as (KEY . QUESTION).
+(define (prompt-window--open-questions)
+  (let ((prompt (with-current-buffer prompt-window--prompt (buffer-string))))
+    (append-map (lambda (p)
+                  (map (lambda (q) (cons (car p) q))
+                       (remove (lambda (q) (regexp-match (regexp (string-append "(?:^|\n)> " (regexp-quote q) "(?:\n|$)")) prompt)) (prompt-window--questions (cdr p)))))
+                prompt-window--sources)))
+(define-command (prompt-window-question)
+  "Go to the next question in the answer that the prompt does not quote yet, and quote it there (M-?). Point goes below it."
+  (interactive)
+  (prompt-window--here)
+  (unless (prompt-window--on? prompt-window--answer) (prompt-window-overview))
+  (let* ((open (prompt-window--open-questions)) (rest (or (member (prompt-face-bar prompt-window--answer) (map car prompt-window--sources)) '()))
+         (q (or (find (lambda (q) (member (car q) rest)) open) (and (pair? open) (car open)))))
+    (unless q (user-error "No question is left in this answer"))
+    (prompt-window--go! prompt-window--answer (car q))
+    (prompt-window--quote! (cdr q))
+    (prompt-window--draw-answer!))
   #f)
 
 ;;;; Leaving
@@ -459,7 +499,7 @@
 
 (define prompt-window--keys
   '((prompt-window-next "C-<down>") (prompt-window-previous "C-<up>") (prompt-window-scroll-down "M-<next>" "C-M-v") (prompt-window-scroll-up "M-<prior>")
-    (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q")
+    (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q") (prompt-window-question "M-?")
     (prompt-window-hide "M-r") (writing-mode "M-S") (prompt-window-finish "C-x C-c")))
 (define prompt-window-mode-map (make-sparse-keymap "prompt-window-mode-map"))
 (define-minor-mode prompt-window-mode

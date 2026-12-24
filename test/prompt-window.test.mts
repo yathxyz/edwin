@@ -110,6 +110,19 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('q'); assert.equal(s.E.current.name, 'Prompt');
   });
 
+  test(`${mode}: M-? quotes the agent’s questions one after the other, and only the questions`, async () => {
+    const c = new Claude();
+    c.you('Plan it'); c.says('Is it done? It is, see `who?` and http://a.b/?q=1.\n\n```\nwhat?\n```\n\n> Your words?\n\n## Open\n\n- **Shall it run while you are away?** It needs someone, e.g. a friend. And who\n  would that be?\n  1. A neighbour?\n- Nothing else.\n\n2. Beans or peas? Both? There is room for one.');
+    const s = await prompt(mode, claude(c)), text = () => s.E.current.text as string;
+    await s.press('M-?'); assert.equal(text(), '> Is it done?\n\n\n');
+    await s.press('u'); assert.equal(text(), '');
+    await s.press('i M-? y e s M-? n o'); assert.equal(text(), '> Is it done?\n\nyes\n\n> Shall it run while you are away?\n\nno\n');
+    assert.equal(s.bar()[0], '• Shall it run while you are away? It needs someone, e.g. a friend. And who');
+    await s.press('M-? M-?'); assert.match(text(), /> And who would that be\?\n\n> 1\. A neighbour\?\n\n\n?$/);
+    await s.press('ESC M-i M-?'); assert.match(text(), /> 2\. Beans or peas\? Both\?\n\n\n?$/); assert.deepEqual(s.bar(), ['2. Beans or peas? Both? There is room for one.']);
+    const all = text(); await s.press('M-?'); assert.equal(text(), all); assert.match(s.E.echo, /No question is left/); assert.equal(s.E.current.name, 'Prompt');
+  });
+
   test(`${mode}: the prompts are narrowed as one types; C-g leaves them as they were`, async () => {
     const c = new Claude();
     for (const [a, b] of [['Plant beans', 'Done.'], ['Plant peas', 'They stand by the wall.'], ['Rest', 'Good.']]) { c.you(a); c.says(b); }

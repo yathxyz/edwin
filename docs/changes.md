@@ -6,8 +6,9 @@
 
 - The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing
   there with the agent's last answer beside it, or above it in a narrow terminal. From the prompt, also while you type,
-  `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-p` `M-n` show older and newer answers
-  and `M-i` every prompt before this one with what came of it. [More](agents.md#the-prompt-window)
+  `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-?` the next question the
+  agent asks, `M-p` `M-n` show older and newer answers and `M-i` every prompt before this one with what came of it.
+  [More](agents.md#the-prompt-window)
 - The prompt window marks faults of grammar and spelling with a quiet line, when `harper-ls` is installed; `M-s` goes to one
   and offers what to put. Nothing leaves the machine. `M-x writing-mode` does the same in any Markdown file. harper now
   takes British spelling as right, not American; `harper-dialect` sets it.
