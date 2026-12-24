@@ -1092,6 +1092,18 @@ for (const focused of [false, true]) {
     });
   }
 
+  test(`${surface}: a completed function goes in with empty parentheses and asks for no parameter`, async () => {
+    const { note, place } = await noteCase(`${surface}-call`, focused, ['pri!']);
+    const exact = note.text;
+    place('pri!', 3);
+    answer({ [COMPLETE]: [{ label: 'print', kind: 3, insertTextFormat: 2, insertText: 'print(${1:value})$0' }] });
+    await command('completion-at-point');
+    await key('RET');
+    assert.equal(E.mini, null);
+    assert.equal(note.text, exact.replace('pri!', 'print()!'));
+    assert.equal(E.current.text.slice(E.current.pt - 6, E.current.pt + 2), 'print()!');
+  });
+
   for (const cause of ['window change', 'fence retirement'] as const) {
     test(`snippet 15: ${surface} field closes without input on ${cause}`, async () => {
       const { note, place } = await noteCase(`${surface}-snippet-${cause.replaceAll(' ', '-')}`, focused, ['pri!']);
