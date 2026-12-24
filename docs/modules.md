@@ -61,22 +61,21 @@ against the exact downloaded bytes before extraction. **The hash proves that the
 agree, not that the module is safe.**
 
 The index maps lowercase module names to objects with `description`, `source`, `version` and lowercase
-`sha256` fields. The source URL path ends in `.scm`, `.so`, `.dll` or `.tar`. Single files install as
+`sha256` fields. The source URL path ends in `.scm`, `.so` or `.tar`. Single files install as
 `NAME.EXT`. An archive must be an uncompressed POSIX USTAR (for example `tar --format=ustar -cf module.tar
-NAME.scm support`); place `NAME.scm` or the platform's `NAME.so` / `NAME.dll` at the top level. Archive
+NAME.scm support`); place `NAME.scm` or `NAME.so` at the top level. Archive
 members use portable relative ASCII paths, without dot components, links, special files or aliases. The
 limits are 256 KiB and 1,024 entries per index, 64 MiB per module download, and 4,096 archive paths and
 64 MiB of regular file data when unpacking. The installer stages and validates the whole version before
 publishing it.
 
 Managed versions live under `$XDG_DATA_HOME/edwin/managed-modules` (default
-`~/.local/share/edwin/managed-modules`, or `%LOCALAPPDATA%\edwin\managed-modules` on Windows).
+`~/.local/share/edwin/managed-modules`).
 `require` searches the usual hand-placed `load-path` first, then the active managed version. Updates keep
 previous managed versions on disk; `module-remove` removes all managed versions of that name, not anything
 on `load-path`. Restart Edwin to use a new version if the feature has already been loaded.
-On Unix, Edwin flushes staged files and directories before publication and makes the version durable
-before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
-cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
+Edwin flushes staged files and directories before publication and makes the version durable
+before changing the active pointer.
 
 ## Folding lines in a view
 
@@ -232,14 +231,7 @@ cc -std=c11 -shared -fPIC -I native/include native/examples/modules/example-c.c 
 rustc --edition=2021 --crate-type cdylib -C panic=unwind native/examples/modules/example-rust.rs -o example-rust.so
 ```
 
-From an x64 MSVC developer prompt on Windows:
-
-```bat
-cl /nologo /std:c11 /LD /utf-8 /I native\include native\examples\modules\example-c.c /link /OUT:example-c.dll
-rustc --edition=2021 --crate-type cdylib -C panic=unwind native\examples\modules\example-rust.rs -o example-rust.dll
-```
-
-In Scheme (use `.dll` on Windows):
+In Scheme:
 
 ```scheme
 (load-module "./example-c.so")            ; #t
@@ -254,7 +246,7 @@ In Scheme (use `.dll` on Windows):
 (example-rust-counter-next counter)
 ```
 
-`load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. Module paths preserve their filesystem spelling, including non-UTF-8 bytes on Unix. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` (Linux) or `FEATURE.dll` (Windows) in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so`, `.dll` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded. A frame of an edwind reached over SSH loads none: its Scheme comes from the other machine.
+`load-module` uses the named path, relative to Edwin's working directory or absolute; `~/` expands to home. Module paths preserve their filesystem spelling, including non-UTF-8 bytes. `require` searches directories in order, trying `FEATURE.scm` before `FEATURE.so` in each. A Scheme file must call `provide`; a successful native load through `require` provides the requested feature automatically. An explicit filename ending in `.so` or `.dylib` selects native loading, not the Scheme reader. `.dylib` is the macOS suffix; Edwin has no macOS module host. Successfully resolved paths are initialized once per Scheme runtime; symlink aliases share that path. A failed load at a resolved path is not retried until restart. Libraries are not unloaded or hot-reloaded. A frame of an edwind reached over SSH loads none: its Scheme comes from the other machine.
 
 A registered primitive is a regular Scheme procedure: function-name completion, `describe-function` and `procedure-documentation` see it. It is not an interactive command by itself; wrap it in `define-command` for `M-x` or a key binding.
 
