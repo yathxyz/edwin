@@ -58,7 +58,10 @@
   (s cx-s) (width cx-width) (held cx-held) (kept cx-kept) (also cx-also) (scale cx-scale) (bar cx-bar))
 (define (context--out s) (or (ss-local s 'out) (let ((t (make-string-hash-table))) (ss-local! s 'out t) t)))
 (define (context--out? s n) (hash-table-contains? (context--out s) (sn-key n)))
-(define (context--held s) (context--since-compaction (context--way (context--end s))))
+(define (context--held s)                ; the last answer is kept: one layout asks several times
+  (let ((end (context--end s)) (kept (ss-local s 'held)))
+    (if (and kept (eq? (car kept) end)) (cdr kept)
+        (let ((held (context--since-compaction (context--way end)))) (ss-local! s 'held (cons end held)) held))))
 (define (context--kept s) (remove (lambda (n) (context--out? s n)) (context--held s)))
 (define (context--taken s) (filter (lambda (n) (context--out? s n)) (context--held s)))
 (define (context--total s) (+ context--base (context--sum (context--kept s))))
@@ -121,10 +124,10 @@
 (define (context--failed nodes) (let ((k (apply + (map sn-errors (remove (lambda (n) (sn-is? n 'branch)) nodes))))) (if (> k 0) (list (cons (format #f "✗ ~a failed" k) 'session-bad)) '())))
 (define (context--each c nodes depth) (append-map (lambda (n) (context--node c n depth)) nodes))
 
-(define (context--words text) (agent-tree--one-line (plain text)))
+(define (context--words text) (agent-tree--one-line (plain (if (> (string-length text) 2000) (substring text 0 2000) text))))
 ;; A prompt on two lines at most.
 (define (context--title c depth text) (cut (context--words text) (- (* 2 (- (cx-width c) (context--lead-width c) (* 2 depth) 5)) 18)))
-(define (context--call-text n) (string-append (if (sn-failed? n) "✗ " "") (if (string=? (sn-tool n) "Bash") "$" (sn-tool n)) " " (sn-text n)))
+(define (context--call-text n) (string-append (if (sn-failed? n) "✗ " "") (sn-tool-sign n) " " (sn-text n)))
 (define (context--biggest nodes) (car (sort nodes (lambda (a b) (> (sn-tokens a) (sn-tokens b))))))
 ;; What takes much room in ENTRIES, seen though they are folded away.
 (define (context--big c entries depth)
@@ -179,13 +182,15 @@
 ;; Rounds that take little room stand together in one row, so that the big ones are seen.
 (define (context--parts c nodes depth)
   (define (small? n) (and (not (ss-level (cx-s c))) (sn-is? n 'step) (< (context--sum (context--entries n)) context--small)))
-  (let* ((k (or (list-index (lambda (n) (not (small? n))) nodes) (length nodes))) (few (take nodes k)))
-    (cond ((null? nodes) '())
-          ((< k 2) (append (context--node c (car nodes) depth) (context--parts c (cdr nodes) depth)))
-          (else (append (context--group c (string-append "few " (sn-key (car few))) depth few (append-map context--entries few)
-                                        (format #f "~a steps: ~a" k (calls-did (append-map sn-calls few))) 'dired-dim (context--failed few)
-                                        (lambda () (context--each c few (+ depth 1))))
-                        (context--parts c (list-tail nodes k) depth))))))
+  (let loop ((nodes nodes) (out '()))        ; OUT is the last first
+    (if (null? nodes) (reverse out)
+        (let* ((few (take-while small? nodes)) (k (length few)))
+          (if (< k 2) (loop (cdr nodes) (append (reverse (context--node c (car nodes) depth)) out))
+              (loop (list-tail nodes k)
+                    (append (reverse (context--group c (string-append "few " (sn-key (car few))) depth few (append-map context--entries few)
+                                                     (format #f "~a steps: ~a" k (calls-did (append-map sn-calls few))) 'dired-dim (context--failed few)
+                                                     (lambda () (context--each c few (+ depth 1)))))
+                            out)))))))
 
 ;;;; The layout
 (define (context--in-time c)

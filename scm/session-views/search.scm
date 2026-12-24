@@ -111,6 +111,30 @@
   (ss-hits! s (ss-local s 'found))
   (ss-local! s 'hit #f))                 ; the lines found are shown here, so the engine adds none
 
+;; The hits that are laid out: when there are very many, those about the one gone to, which stay while it is among them.
+;; #(HITS FIRST END), of the vector HITS those from FIRST up to END.
+(define search-first--room 300)
+(define (search-first--near s)
+  (let* ((hits (ss-hits s)) (held (ss-local s 'near)) (all (if (and held (eq? (car held) hits)) (vector-ref (cdr held) 0) (list->vector hits))) (count (vector-length all)))
+    (if (or (<= count search-first--room) (eqv? (ss-level s) 1)) (vector all 0 count)
+        (let* ((to (search-first--target s)) (index (if to (sn-index to) (ss-local s 'from 0)))
+               (at (let half ((a 0) (z (- count 1))) (if (>= a z) a (let ((m (quotient (+ a z) 2))) (if (< (sn-index (vector-ref all m)) index) (half (+ m 1) z) (half a m))))))
+               (first (if (and held (eq? (vector-ref (cdr held) 0) all) (<= (vector-ref (cdr held) 1) at) (< at (vector-ref (cdr held) 2))) (vector-ref (cdr held) 1)
+                          (max 0 (min (- at (quotient search-first--room 2)) (- count search-first--room)))))
+               (near (vector all first (+ first search-first--room))))
+          (ss-local! s 'near (cons hits near)) near))))
+(define (search-first--all s) (let ((all (list->vector (ss-hits s)))) (vector all 0 (vector-length all))))
+(define (search-first--near-hits near) (vector->list (vector-ref near 0) (vector-ref near 1) (vector-ref near 2)))
+;; ENTRIES without those that stand before or after the hits laid out, and are not what these are in.
+(define (search-first--about near entries shown?)
+  (let* ((all (vector-ref near 0)) (first (vector-ref near 1)) (end (vector-ref near 2)) (count (vector-length all)))
+    (if (= (- end first) count) entries
+        (let ((from (if (= first 0) 0 (sn-index (vector-ref all first)))) (to (if (= end count) (vector-length session--order) (sn-index (vector-ref all (- end 1))))))
+          (filter (lambda (n) (or (<= from (sn-index n) to) (shown? n))) entries)))))
+(define (search-first--more key count says) (if (= count 0) '() (list (session-item key 0 #f #f (list '() (list (dim (string-append "… " (count-of count "more hit" "more hits") says))))))))
+(define (search-first--before near) (search-first--more "more:before" (vector-ref near 1) " before these; N goes to them"))
+(define (search-first--after near) (search-first--more "more:after" (- (vector-length (vector-ref near 0)) (vector-ref near 2)) " after these; n goes to them"))
+
 ;;;; The lines of a hit
 (define (search-first--around s) (or (ss-local s 'around) 1))
 (define search-first--trouble (regexp "error|fail|cannot|not found|denied|refused|×|✗"))
@@ -194,7 +218,7 @@
     (else '())))
 (define (search-first--name n)           ; the word in front, and its face
   (case (sn-kind n)
-    ((call) (list (cons (string-append (sn-tool n) " ") (if (sn-failed? n) 'session-bad 'session-tool))))
+    ((call) (list (cons (string-append (cut (sn-tool n) 24) " ") (if (sn-failed? n) 'session-bad 'session-tool))))
     ((helper) (list (cons "Helper " 'session-helper)))
     ((note) (list (cons (string-append (sn-tool n) " ") 'session-kind)))
     ((error) (list (cons "Error " 'session-bad)))
@@ -258,7 +282,7 @@
          (fold (and (or container? long? (and (sn-is? n 'call) (pair? (search-first--told s n)))) (if (ss-open? s n #f) 'open 'closed)))
          (lead (append (search-first--lead width depth fold n) (search-first--name n))) (text (search-first--text n)) (face (and (search-first--prompt? n) 'session-you)))
     (session-item (sn-key n) depth n fold
-                  (cond ((and (sn-is? n 'step) (string=? text "")) (list (append lead (list (dim (calls-sum (filter (lambda (c) (sn-is? c 'call)) in)))) (search-first--bad (length (filter search-first--failed? in))))))
+                  (cond ((and (sn-is? n 'step) (string=? text "")) (let ((bad (search-first--bad (length (filter search-first--failed? in))))) (list (append lead (list (dim (cut (calls-sum (filter (lambda (c) (sn-is? c 'call)) in)) (- width (pieces-width lead) (pieces-width bad))))) bad))))
                         ((not (eq? fold 'open)) (list (one-line width lead (if (sn-is? n 'call) text (first-line text)) face (search-first--tail n))))
                         ((sn-is? n 'call) (search-first--whole s n width (search-first--lead width depth fold n)))
                         ((sn-is? n 'branch) (list lead))
@@ -268,7 +292,7 @@
     (cond ((null? ns) (reverse out))
           ((and (pair? over) (not (sn-within? (car ns) (car over)))) (loop ns (cdr over) out))
           (else
-           (let* ((n (car ns)) (in? (lambda (x) (sn-within? x n))) (in (filter in? (cdr ns))))
+           (let* ((n (car ns)) (in (take-while (lambda (x) (sn-within? x n)) (cdr ns))))
              (if (and (sn-is? n 'step) (string=? (sn-text n) "") (< (length in) 2)) (loop (cdr ns) over out)
                  (let ((row (search-first--row s width n (+ depth (length over)) in)))
                    (if (eq? (si-fold row) 'closed) (loop (list-tail (cdr ns) (length in)) over (cons row out))
@@ -305,7 +329,7 @@
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
           ((null? hits) "nothing matches")
           (else (format #f "~a of ~a entries~a, under ~a" (length hits) all (if (search-first--many? s) ", a line each" "")
-                        (count-of (length (delete-duplicates (filter-map (lambda (n) (if (search-first--prompt? n) n (sn-up n 'turn))) hits))) "prompt" "prompts"))))))
+                        (count-of (length (sn-distinct (filter-map (lambda (n) (if (search-first--prompt? n) n (sn-up n 'turn))) hits))) "prompt" "prompts"))))))
 (define (search-first--facet s f)
   (let* ((tokens (search-first--tokens (ss-query s))) (on? (member (caddr f) tokens))
          ;; How many there would be: of the words alone, so that the number stays while filters come and go.
@@ -320,11 +344,15 @@
                                                                   (map (lambda (w) (list (dim (string-append w " ")))) (string-split (string-append (if (null? tokens) "" "· ") (search-first--count s)) #\space))))
                                 (search-first--wrap width (map (lambda (f) (search-first--facet s f)) search-first--facets)))))))
 ;; What stands there: the hits and what they are in; without a query the prompts, the last answers and the forks.
-(define (search-first--shown s)
+(define (search-first--shown s near)
   (let ((shown (make-string-hash-table)))
     (define (add! n) (hash-table-set! shown (sn-key n) #t))
     (if (search-first--asks? s)
-        (for-each (lambda (h) (add! h) (for-each (lambda (n) (when (or (search-first--prompt? n) (sn-is? n 'branch 'helper)) (add! n))) (sn-path h))) (ss-hits s))
+        (for-each (lambda (h)
+                    (add! h)
+                    (let up ((n (sn-parent h)))       ; what is above one that stands there already was seen to with it
+                      (when (and n (not (hash-table-contains? shown (sn-key n)))) (when (or (sn-is? n 'branch 'helper) (search-first--prompt? n)) (add! n)) (up (sn-parent n)))))
+                  (search-first--near-hits near))
         (for-each (lambda (n)
                     (when (sn-is? n 'branch) (add! n))
                     (when (search-first--prompt? n)
@@ -334,13 +362,13 @@
     shown))
 (define (search-first--layout s width)
   (search-first--sync! s)
-  (let ((shown (search-first--shown s)) (asks? (search-first--asks? s)))
+  (let* ((near (search-first--near s)) (shown (search-first--shown s near)) (asks? (search-first--asks? s)))
     (define (shown? n) (hash-table-contains? shown (sn-key n)))
     ;; What is left of a helper or a fork is not told together with what comes after it.
     (define (holder n) (let up ((n (sn-parent n))) (and n (if (and (sn-is? n 'helper 'branch) (shown? n)) n (up (sn-parent n))))))
     (define (gap-items gap) (if (null? gap) '() (search-first--gap s width (reverse gap))))
-    (let loop ((ns (search-first--entries s)) (gap '()) (out (search-first--head s width)))   ; OUT is the last first
-      (cond ((null? ns) (reverse (append (reverse (gap-items gap)) out)))
+    (let loop ((ns (search-first--about near (search-first--entries s) shown?)) (gap '()) (out (append (search-first--before near) (search-first--head s width))))   ; OUT is the last first
+      (cond ((null? ns) (reverse (append (search-first--after near) (reverse (gap-items gap)) out)))
             ((and (pair? gap) (not (eq? (holder (car ns)) (holder (car gap))))) (loop ns '() (append (reverse (gap-items gap)) out)))
             ((not (shown? (car ns))) (loop (cdr ns) (cons (car ns) gap) out))
             ((sn-is? (car ns) 'turn 'branch 'helper)
@@ -375,7 +403,7 @@ not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper.
   (let* ((s (session-here)) (saved (session--saved s)) (from (search-first--from s)) (done? #f))
     (set! session--searching (lambda (by) (session--step s by)))
     (unwind-protect
-     (let ((text (read-minibuffer-string "Search: " (apply string-append (map (lambda (t) (string-append t " ")) (filter search-first--filter? (search-first--tokens (ss-query s))))) (lambda (text) (search-first--ask! s text from)) (list->vector session--queries))))
+     (let ((text (read-minibuffer-string "Search: " (apply string-append (map (lambda (t) (string-append t " ")) (filter search-first--filter? (search-first--tokens (ss-query s))))) (lambda (text) (session--in-time (lambda () (search-first--ask! s text from)))) (list->vector session--queries))))
        (unless (string=? text (ss-query s)) (search-first--ask! s text from))
        (session--keep-query! text) (session--left! (vector-ref saved 1)) (set! done? #t))
      (begin (set! session--searching #f) (unless done? (session--back! s saved)))))

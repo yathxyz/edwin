@@ -159,10 +159,14 @@
            (append (if open? (flow width lead text face #t) (list (one-line width lead text face '()))) (below tail) purpose))
           ((fits? (append tail why)) (beside (append tail why)))
           (else (append (beside tail) purpose)))))
-;; COLUMN is #f for one of several calls of a thing, which is told by its time.
+;; COLUMN is #f for one of several calls of a thing, which is told by its time and, a command, by how long it took and the last line it gave.
 (define (sections--call s width depth n column default)
   (let ((open? (ss-open? s n default)))
-    (define (timed) (append (list (pad depth) (sections--sign open?)) (sections--mark (list n)) (list (dim (clock (sn-start n)))) (if (eq? (sections--kind n) 'changed) (append-map (lambda (p) (list "  " p)) (sections--change (list n))) '())))
+    (define (timed) (append (list (pad depth) (sections--sign open?)) (sections--mark (list n)) (list (dim (clock (sn-start n)))) (cond ((eq? (sections--kind n) 'changed) (append-map (lambda (p) (list "  " p)) (sections--change (list n))))
+                                  ((sn-running? n) (list (dim "  running")))
+                                  ((not (eq? (sections--kind n) 'ran)) '())
+                                  (else (let ((lines (string-split-lines (string-trim-right (sn-output n)))))
+                                          (list (dim (string-append "  " (if (>= (or (sn-took n) 0) 1000) (string-append (span (sn-took n)) "  ") "") (cut (agent-tree--one-line (last lines)) (max 12 (- width (* 2 depth) 22))))))))))) 
     (sections--item width depth n open? column
       (lambda () (append (if column (sections--title width depth (list n) open? column) (list (timed)))
                          (cond (open? (sections--details n width (+ depth 1))) ((sn-failed? n) (list (sections--complaint-line n width (+ depth 1)))) (else '())))))))

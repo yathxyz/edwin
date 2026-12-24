@@ -130,7 +130,7 @@
 
 ;;;; Words
 (define (timeline--label c)                ; a call in a few words
-  (string-append (if (string=? (sn-tool c) "Bash") "$" (sn-tool c)) " " (agent-tree--one-line (sn-text c))))
+  (string-append (sn-tool-sign c) " " (agent-tree--one-line (sn-text c))))
 (define (timeline--base c) (let ((text (agent-tree--one-line (sn-text c)))) (cond ((string-search-backward "/" text (string-length text)) => (lambda (i) (substring text i (string-length text)))) (else text))))
 (define (timeline--helpers n) (let ((k (length (sn-helpers n)))) (if (= k 0) '() (list (count-of k "helper" "helpers")))))
 ;; "Read world.ts, boat.ts · $ git log · 2 helpers", without what failed.
@@ -180,10 +180,6 @@
          (lines (if (and open? (string=? (sn-tool n) "Bash")) (call-input-lines n room 0 12) (list (list (let ((label (cut (timeline--label n) room))) (if (sn-failed? n) (cons label 'session-bad) label)))))))
     (cons (append sign (car lines) state) (map (lambda (l) (cons (make-string (pieces-width sign) #\space) l)) (cdr lines)))))
 
-(define (timeline--day ms)
-  (let* ((seconds (/ ms 1000)) (at (decode-wall-time seconds 'local)) (days (inexact->exact (floor (/ (+ seconds (* 60 (vector-ref at 6))) 86400)))))
-    (format #f "~a ~a ~a ~a" (list-ref '("Thursday" "Friday" "Saturday" "Sunday" "Monday" "Tuesday" "Wednesday") (modulo days 7)) (vector-ref at 2)
-            (list-ref '("January" "February" "March" "April" "May" "June" "July" "August" "September" "October" "November" "December") (- (vector-ref at 1) 1)) (vector-ref at 0))))
 
 ;;;; Lines: when and how long, the place in the tree and the words, then the bar. On a phone the words stand above the rest.
 (define timeline--times 15)      ; columns for when and how long
@@ -226,7 +222,7 @@
       (define (hour! ms) (let* ((now (clock ms)) (when (if (string=? now when-before) "" now))) (set! when-before now) when))
       ;; MAKE gives the lines from that.
       (define (entry! key depth n open? make)
-        (let ((day (timeline--day (sn-start n))))
+        (let ((day (day (sn-start n))))
           (unless (string=? day day-before) (item! (string-append "day:" key) depth #f 'never (list (list (cons day 'session-kind)))) (set! day-before day) (set! when-before ""))
           (let ((when (hour! (sn-start n)))) (item! key depth n open? (timeline--kept s key space open? when (lambda () (make when)))))))
       (define (lines when r gutter open? words . more-bars)
@@ -299,7 +295,7 @@
       (reverse out))))
 
 (define-session-view! 5 'timeline "Time line" "What happened when, how long it took, and what ran at the same time."
-  "]s [s slow steps · % first or last line of this agent · o only this agent" timeline--layout '((levels . ("Only the prompts" "Every step" "Every call, and what the helpers did"))))
+  "]s [s slow steps · % first or last line of this agent · o only this agent" timeline--layout '((days? . #t) (levels . ("Only the prompts" "Every step" "Every call, and what the helpers did"))))
 
 ;;;; Its own keys
 (define (timeline--slow by none)
