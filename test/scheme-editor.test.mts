@@ -217,13 +217,15 @@ test('a change hook that kills the selected buffer from another one leaves a liv
   assert.equal(ed.E.current, ed.E.win);
 });
 
-test('no scope and no batch of edits goes on in a buffer that its change hook killed', async () => {
+test('nothing goes on in another buffer, and no batch of edits, once a change hook killed the buffer', async () => {
   const kill = (hook: string, when = '#t') => ev(`(define (kill-it . _) (when ${when} (remove-hook! '${hook} kill-it) (set-buffer-modified-p #f) (kill-buffer (current-buffer)))) (add-hook! '${hook} kill-it)`);
   const doomed = async (text = '') => { await fresh(); ev('(switch-to-buffer (get-buffer-create "short-lived"))'); if (text) ev(`(insert "${text}")`); return ed.E.current; };
   const left = (b: object) => { assert.ok(!ed.E.buffers.includes(b)); assert.ok(ed.E.buffers.includes(ed.E.current)); assert.equal(ed.E.current.text, ''); };
+  // A scope brings the dead buffer back, as for an evaluation that waited: what runs on writes into no other.
   for (const form of ['(save-excursion (insert "X"))', '(with-current-buffer (current-buffer) (insert "X"))']) {
     const b = await doomed(); kill('before-change-functions');
-    assert.throws(() => ev(form), /change hook killed/); left(b);
+    assert.throws(() => ev(`(unwind-protect ${form} (insert "elsewhere"))`), /change hook killed/);
+    assert.ok(!ed.E.buffers.includes(b)); assert.equal(ed.E.sel.buffer.text, ''); ed.E.current = ed.E.sel.buffer;
   }
   let b = await doomed('abc'); kill('after-change-functions');
   assert.throws(() => ev('(begin (apply-buffer-edits! (vector (vector 1 4 ""))) (insert "elsewhere"))'), /change hook killed/); left(b);

@@ -18,8 +18,7 @@
 - An Edwin that shows an agent at rest, or only keeps its connection to Workbench, uses less processor time.
 - Undo takes your newest text first, also when another writer had deleted it and brought it back.
 - A window in narrowed text keeps the wrapped row it starts on, instead of jumping back to the top of the line.
-- A change hook that kills its buffer ends the command with an error; the dead buffer no longer becomes
-  current.
+- A change hook that kills its buffer ends the command with an error, and nothing more of the edit is made.
 
 ## 0.26.1
 
