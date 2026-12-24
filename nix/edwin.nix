@@ -276,6 +276,8 @@ rustPlatform.buildRustPackage {
       ]
     );
   };
+  # The terminal and window tests have limits in seconds (nix/checks.nix).
+  requiredSystemFeatures = [ "benchmark" ];
   buildAndTestSubdir = "native";
   cargoRoot = "native";
   cargoLock.lockFile = ../native/Cargo.lock;

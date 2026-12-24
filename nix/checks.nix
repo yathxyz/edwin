@@ -121,8 +121,14 @@ let
         node --test --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts
         touch $out
       '';
+  # These wait for nothing that has a limit in seconds.
+  untimed = [ "edwin-typecheck" "edwin-grammars" "edwin-web-fixed-mount" "edwin-web-local" "edwin-module" "edwind-module" ];
 in
-{
+# A suite fails on its limits when the machine is slow, so a builder that offers no "benchmark" is not given one. Nix
+# offers it by default on Linux.
+lib.mapAttrs (name: check:
+  if builtins.elem name untimed then check else check.overrideAttrs { requiredSystemFeatures = [ "benchmark" ]; }
+) {
   edwin-excerpt-lists-direct = excerptLists "direct";
   edwin-excerpt-lists-gen = excerptLists "gen";
 
