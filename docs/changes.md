@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-## 0.27.0
-
 - The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing
   there with the agent's last answer beside it, or above it in a narrow terminal. From the prompt, also while you type,
   `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-p` `M-n` show older and newer answers
