@@ -111,7 +111,11 @@ fn write_settings(path: &Path, expected: Option<&str>, text: &[u8]) -> Result<(O
     let stamp = sys::file_stamp(path);
     if stamp.as_deref() != expected {
         return match open_file_for_read(path).and_then(|file| read_regular_bytes(&file, MAX_FILE_BYTES)) {
-            Ok(bytes) => Ok((stamp, Data::Newer(Some(String::from_utf8_lossy(&bytes).into_owned())))),
+            // A lossy reading would go back over the file.
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Ok((stamp, Data::Newer(Some(text)))),
+                Err(_) => Err(format!("repair or remove {}, which cannot be read: not UTF-8 text", path.display())),
+            },
             Err(e) if e.kind() == ErrorKind::NotFound => Ok((None, Data::Newer(None))),
             Err(e) => Err(at(path, e)),
         };
@@ -327,6 +331,9 @@ mod tests {
             const [, second] = await write(first, 'two');
             const [, now, newer] = await write(first, 'three');
             assert(now === second && newer === 'two' && __n.readFile(file) === 'two', 'wrote over another editor');
+            __n.writeFile(file, Uint8Array.of(123, 255, 125));
+            const [broken] = await write(second, 'four');
+            assert(/cannot be read: not UTF-8/.test(broken) && __n.readFileBytes(file).join() === '123,255,125', String(broken));
             __n.remove(file);
             const [, gone, missing] = await write(second, 'four');
             assert(gone === null && missing === null && __n.pathAbsent(file), 'a missing file is not known');
