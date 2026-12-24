@@ -80,11 +80,12 @@ function openHttp(S: typeof L.S, replaceMalformed = false, allowCleartext = fals
     };
     signal.addEventListener('abort', cancel, { once: true });
     async function event(): Promise<HttpEvent> {
-      while (!closed) {
+      // A stream that says nothing for some two seconds, as the hub's does for hours, is asked less often.
+      for (let asked = 0; !closed; asked++) {
         signal.throwIfAborted();
         const item = N.aiHttpPoll(id);
         if (item) { if (item.error) throw fail(); return item; }
-        await delay(8);
+        await delay(asked < 250 ? 8 : 64);
       }
       signal.throwIfAborted();
       throw fail();

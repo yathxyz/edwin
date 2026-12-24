@@ -519,12 +519,13 @@
 ;; Where the text of the node KEY begins: after the empty line above it.
 (define (agent-tree--start key)
   (let ((span (agent-tree-span key))) (and span (if (eqv? (char-after (car span)) #\newline) (+ 1 (car span)) (car span)))))
+(define (agent-tree--width t) (with-current-buffer (agent-tree--buffer t) (max 30 (min 100 (- (agent-tree-columns) 1)))))
 (define agent-tree-written 0) ; how many blocks the last drawing wrote
 ;; Draw what changed. A window's point stays where it is on its node; TO moves the selected one to the node that shows
 ;; that row, and with FOLLOW? those on the last node go on to the new last one.
 (define (agent-tree--render! t #!optional to follow?)
   (with-current-buffer (agent-tree--buffer t)
-    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (max 30 (min 100 (- (agent-tree-columns) 1))))
+    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (agent-tree--width t))
            (last (and (pair? (agent-tree--items t)) (agent-tree--last-key t)))
            (points (map (lambda (w) (cons w (agent-tree-key (window-point w)))) windows))
            (following (if (and follow? (not (mark-active?))) (filter (lambda (p) (equal? (cdr p) last)) points) '()))
@@ -621,6 +622,10 @@
    t #f `((since . ,(agent-tree--seen t)))
    (lambda (page)
      (let* ((seen (regexp-match agent-tree--revision-parts (agent-tree--seen t))) (newest (agent-tree--newest t))
+            ;; Nothing to draw: the same history and head, no call whose time runs, and all of it drawn at this width and read.
+            (still? (and (string=? (vector-ref page 0) (agent-tree--seen t)) (string=? (vector-ref page 0) (agent-tree--revision t))
+                         (equal? (vector-ref page 5) (agent-tree--head t)) (equal? (vector-ref page 7) (agent-tree--notice t))
+                         (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))))
             (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
        (define (done revision)
          (agent-tree--busy! t #f) (agent-tree--seen! t revision)
@@ -636,7 +641,8 @@
                               (lambda (page)
                                 (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1))) (cons page between)))))
              (begin (apply take! (reverse (cons page between))) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
-       (cond ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
+       (cond (still? (agent-tree--busy! t #f) (agent-tree--status! t))
+             ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
              ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen)) '()))
              (else (agent-tree--reload t #f page)))))))
 
@@ -689,9 +695,11 @@
   (let ((r (car told)))
     (and (not (cdr told)) (or (agent-receipt-waiting? r) (> (vector-ref r 2) (* 1000 (- (current-time) 3600)))))))
 (define (agent-tree--mail-take! t answer)
-  (agent-tree--mail! t (if (string? answer) answer
-                           (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
-  (agent-tree--render! t #f #t))
+  (let ((before (agent-tree--mail t)))
+    (agent-tree--mail! t (if (string? answer) answer
+                             (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
+    ;; A receipt stops being shown with time.
+    (unless (and (null? (agent-tree--receipts t)) (equal? before (agent-tree--mail t))) (agent-tree--render! t #f #t))))
 (define (agent-tree--mail-later t)
   (agent-read-later (agent-tree--agent t) 'messages (lambda (answer) (when (agent-tree--live? t) (agent-tree--mail-take! t answer)))))
 ;; Say in the echo area what becomes of receipt R for AGENT, and give each change to TOLD, until it is settled or
