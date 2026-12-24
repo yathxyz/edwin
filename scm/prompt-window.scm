@@ -479,6 +479,7 @@
           (set! prompt-window--overview (prompt-face--make (prompt-window--buffer "*Prompts*") '() #f))
           (set! prompt-window--face prompt-window--answer)
           (rename-buffer (generate-new-buffer-name "Prompt"))        ; not the long name of a temporary file
+          (setq-local corfu-auto #f)                                 ; this is no code; TAB still completes a word
           (prompt-window-mode 1)
           (prompt-window--place!)
           (add-hook! 'post-command-hook prompt-window--follow)
