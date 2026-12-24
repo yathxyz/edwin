@@ -401,7 +401,8 @@
                     (read-clipboard 'clipboard #t))))
     (unless (and (= p (point)) (buffer-edit-target-live? target))
       (user-error "The scroll target changed"))
-    (if text (emacs--yank-clipboard-text text target)
+    ;; Dispatched anew, the yank goes into a code block as any edit there does; the scroll stays with the whole buffer.
+    (if text (%dispatch-selected-command 'system-clipboard-yank (lambda () #f))
         (window--evil-scroll (- (motion--count count)) 'line))))
 (set-command-cooperative! 'evil-scroll-line-up)
 
