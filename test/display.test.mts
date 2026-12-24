@@ -205,6 +205,27 @@ test('a long line with spaces breaks where a short one does and makes glyphs onl
   }
 });
 
+test('a picture below a long line does not repeat its line number', async () => {
+  const text = 'word '.repeat(900);
+  const b = await show('long-picture.txt', 'fundamental-mode', text, 0);
+  const { inlineImages } = Ed, usual = size;
+  size = { cols: 200, rows: 40 };
+  let shown: Model | null = null;
+  const win = Ed.makeFrame(null, { backend: { gui: true, size: () => size, draw: (m: Model) => { shown = m; } } });
+  Ed.inlineImages = { active: () => true, at: () => [{ replace: false, note: '[picture]' }] };
+  ev('(set! display-line-numbers #t)');
+  try {
+    Ed.selectFrame(win); Ed.setWindowBuffer(b); draw();
+    const all = rows(shown!), at = all.findIndex(r => r.includes('[picture]'));
+    assert.ok(at > 20, 'the picture is below the text');
+    assert.match(all[0], /^ *1 word/);
+    assert.match(all[at], /^ +\[picture\]/);
+  } finally {
+    ev('(set! display-line-numbers #f)'); Ed.inlineImages = inlineImages; size = usual;
+    Ed.selectFrame(frame); Ed.deleteFrame(win);
+  }
+});
+
 test('gj and gk step through wrapped text around a fold without exposing the selected hidden rows', async () => {
   const head = 'h'.repeat(70), hidden = 'private'.repeat(11), tail = 'z'.repeat(70);
   const b = await show('*wrapped selection*', 'fundamental-mode', [head, hidden, tail].join('\n'), head.length + 1 + 62);

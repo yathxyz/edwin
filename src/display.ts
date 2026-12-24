@@ -1108,7 +1108,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         if (skip > 0) { skip = Math.max(0, skip - h); i += h; continue; }
         if (value.id !== undefined) images.push({ id: value.id, x: x0, y, w: iw, h });
         else g.text(x0, y, value.note, 'default inline-image-note', x0 + cols);
-        if (gw && !x.rows.length && i === 0 && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
+        if (gw && !rowCount && i === 0 && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
         for (let j = 0; j < h && y < r.y + textRows; j++, y++) {
           keys?.push([l.o, 2 ** 32 + i++]);
           r.map.push({ y, pos: imageHit!, end: l.o, endX: x0 - r.x });
