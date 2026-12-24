@@ -319,10 +319,11 @@ if (gui) globalThis.EdGui.installSettings();
    Its Scheme writes the clipboard only while a key or a click of the person is handled, and the program says so on the
    last row, over whatever the frame draws there, until the next key or click. Its Scheme never reads the clipboard: the
    window's paste key and middle button hand the text over as a terminal's paste arrives. */
+let notice = '';
 const ACT_MS = 5000;                                     // how long one key or click may take to write it
 function guardClipboard(screen: EdDisplayBackend) {
   const { clipboard, loadImage, ...rest } = screen;
-  let last: EdDisplayModel | null = null, notice = '', act = 0, until = 0;
+  let last: EdDisplayModel | null = null, act = 0, until = 0;
   const draw = () => {
     if (!last) return;
     if (!notice) { screen.draw(last); return; }
@@ -376,6 +377,7 @@ function finish(code: number, why?: string, restart = false) {
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (why && windows) N.eprint(why + '\n');
+  if (notice) N.eprint(notice + '\n');   // a copy by the key that ended the program
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
   N.exit(code, restart);

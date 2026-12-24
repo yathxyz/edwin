@@ -615,7 +615,9 @@ describe('what the person does in the frame', options, () => {
     const run = await start('remote', () => `
 (kill-new "at the start")
 (define-command (copy-key) (kill-new "one\\ntwo\\n") (message "said by the other side") (run-with-timer 0.3 #f (lambda () (kill-new "after the key") (message "said later"))))
-(global-set-key "<f5>" 'copy-key)`, baits, ['a.md']);
+(global-set-key "<f5>" 'copy-key)
+(define-command (copy-and-leave) (kill-new "last") (kill-emacs))
+(global-set-key "<f6>" 'copy-and-leave)`, baits, ['a.md']);
     const copied = () => [...run.term.out.toString('latin1').matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)/g)].map(m => Buffer.from(m[1], 'base64').toString());
     try {
       await run.term.shows('Some text');
@@ -628,6 +630,10 @@ describe('what the person does in the frame', options, () => {
       assert.deepEqual(copied(), ['one\ntwo\n']);
       assert.doesNotMatch(run.term.tail(from), /said/);
       await run.term.shows('said later', 'l');
+      const left = run.term.out.length;
+      run.term.type(F6);
+      await run.term.exited;
+      assert.match(run.term.out.subarray(left).toString().split('\x1b[?1049l')[1], /1 line put on the clipboard/);
     } finally { await stop(run); }
   });
   test('a link does not open: a key puts its address on the clipboard', async () => {
