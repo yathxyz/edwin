@@ -5651,7 +5651,7 @@ function keyTurn(): EdKeyTurn | null {
     } };
     deferCommand(async () => {
       if (turn.over) return;
-      turn.frame = FS();
+      if (turn.frame !== FS()) return endKeyTurn(thread); // as an open prompt quits when another frame is selected
       grant.resolve();
       try { await waitForCommand(over.promise, thread); }
       catch { hooks.interruptEvaluation?.(); }
@@ -5803,7 +5803,8 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
     if (discard) discardKeys.set(queued, discard);
   }
   enqueueKey(queued);
-  if (k === 'C-g' && !commandSlices && !keyReader?.raw) hooks.interruptEvaluation?.();
+  // A raw read takes C-g as a key, unless it takes an earlier one.
+  if (k === 'C-g' && !commandSlices && !(keyReader?.raw && queue[0] === queued)) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit(owner = FS()) {
   const at = queue.findIndex(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === owner);
@@ -6018,6 +6019,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
+    opts.onOpen?.();
     while (!m.done) {
       const k = await nextKey(keyOpts);
       if (m.done) break;

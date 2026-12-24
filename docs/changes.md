@@ -18,9 +18,9 @@
   `resize-window`, `balance-windows`, and `window-geometry` now answers in every kind of frame.
 - A Scheme evaluation can ask you: `(y-or-n-p "Sure?")` at `M-:`, `C-x C-e` or in the REPL shows its question and gets
   the answer; it was refused with "Background tasks cannot read keys". The question comes when the command or
-  minibuffer you are in is done. `call-interactively` in an evaluation runs its command as if you had typed it, and
-  waits for it. An evaluation keeps its current buffer whatever the windows show; if that buffer is killed while it
-  waits, it is cancelled.
+  minibuffer you are in is done; select another frame first and the evaluation quits. `call-interactively` in an
+  evaluation runs its command as if you had typed it, and waits for it. An evaluation keeps its current buffer
+  whatever the windows show; if that buffer is killed while it waits, it is cancelled.
 
 ## 0.24.0
 

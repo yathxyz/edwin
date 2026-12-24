@@ -1822,9 +1822,8 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (exact) return exact.exact ??= [input];
       return groups[source(input)]?.keys ?? (all ??= groups.length === 1 ? groups[0].keys : groups.flatMap(g => g.keys));
     };
-    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
     let cleanup: SchemeProcedure | undefined, normalize: SchemeProcedure | undefined, selected: string | null = null;
-    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true, cancel,
+    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true,
       label: key => rows.get(key)!.row[1],
       group: groups.length > 1 ? key => rows.get(key)!.group : undefined,
       onExit: () => { if (cleanup) L.apply(cleanup, []); },
@@ -1869,18 +1868,11 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (m) { m.status = text === false ? undefined : ` [${str(text)}]`; Ed.scheduleRender(); }
       return false;
     };
-    const answer = Ed.readMini(str(prompt), '', complete, opts);
-    try {
-      if (active() && !L.absent(setup)) {
-        const stop = L.apply(L.toFn(setup), [publish, status]);
-        if (!L.absent(stop)) cleanup = L.toFn(stop);
-      }
-    } catch (error) {
-      cancel.onCancel?.();
-      await answer.catch(() => {});
-      throw error;
-    }
-    return rows.get(await answer)?.row[2] ?? false;
+    if (!L.absent(setup)) opts.onOpen = () => {
+      const stop = L.apply(L.toFn(setup), [publish, status]);
+      if (!L.absent(stop)) cleanup = L.toFn(stop);
+    };
+    return rows.get(await Ed.readMini(str(prompt), '', complete, opts))?.row[2] ?? false;
   });
 
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',

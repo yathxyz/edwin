@@ -731,3 +731,94 @@ test('C-g is an ordinary key to read-editor-key in an evaluation', async () => {
   assert.equal(out.result, '"C-g"');
   await loopFree();
 });
+
+test('C-g typed after the key a read-editor-key takes stops the evaluation', async () => {
+  await Ed.whenIdle();
+  const out = evaluate('(begin (read-editor-key "Key: ") (let loop () (loop)))');
+  await turn(20);
+  try {
+    await feed('x', 'C-g');
+    await turn(50);
+    assert.equal(out.result, 'quit');
+  } finally { dev.interrupt(); await turn(30); }
+  await loopFree();
+});
+
+ev(`(define key-reader-log '())
+    (define (key-reader-pick)
+      (%read-live-candidates "Live: " "key-reader" '#(#("" #()))
+        (lambda (publish status)
+          (publish '#(#(0 #(#("alpha" "alpha" "alpha")))))
+          (status "ready")
+          (set! key-reader-log (cons 'setup key-reader-log))
+          (lambda () (set! key-reader-log (cons 'cleanup key-reader-log))))
+        '()))`);
+
+test('a live picker starts its producer once its minibuffer is open, for an evaluation and for a guest', async () => {
+  await Ed.whenIdle();
+  const picks = async (what: string) => {
+    assert.equal(E.mini?.prompt, 'Live: ', what);
+    assert.deepEqual([Ed.miniCandidates(), E.mini.status, ev('(format #f "~a" key-reader-log)')], [['alpha'], ' [ready]', '(setup)'], what);
+    await feed('RET');
+    assert.equal(ev('(format #f "~a" key-reader-log)'), '(cleanup setup)', what);
+  };
+  for (const form of ['(key-reader-pick)', '(begin (y-or-n-p "Go?") (key-reader-pick))']) {
+    ev("(set! key-reader-log '())");
+    const out = evaluate(form);
+    await turn(20);
+    if (E.prompt) await feed('y');
+    await picks(form);
+    assert.equal(out.result, '"alpha"');
+    await loopFree();
+  }
+  ev("(set! key-reader-log '())");
+  const cmd = waitingCommand('key-reader-wait', '<f20>', '#t');
+  await cmd.parked;
+  const task = settle(Ed.callWithEditorIO(ev('key-reader-pick'), []));
+  await turn(20);
+  await picks('guest');
+  assert.equal(await task, 'returned alpha');
+  cmd.resume();
+  await turn(30);
+  await loopFree();
+});
+
+test('the project file picker lists files after another question of the same evaluation', async () => {
+  await Ed.whenIdle();
+  Ed.Store.set('key-reader-project.txt', 'text');
+  const out = evaluate('(begin (y-or-n-p "Go?") (picker--project-file-arguments))');
+  await turn(20);
+  await feed('y');
+  assert.ok(E.mini);
+  await turn(50);
+  assert.ok(Ed.miniCandidates().includes('key-reader-project.txt'), String(Ed.miniCandidates()));
+  await feed('C-g');
+  assert.equal(out.result, 'quit');
+  await loopFree();
+});
+
+test('an error from the producer of a live picker closes the picker and is the error of the evaluation', async () => {
+  await Ed.whenIdle();
+  const out = evaluate(`(%read-live-candidates "Live: " "key-reader" '#(#("" #())) (lambda (publish status) (error "No producer")) '())`);
+  await turn(30);
+  assert.match(String(out.result), /No producer/);
+  await loopFree();
+});
+
+test('a question that still waits when another frame is selected is not asked there', async t => {
+  await Ed.whenIdle();
+  const model = () => Ed.makeFrame(null, { buffer: show('key-reader-frames'), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const asks = model(), other = model();
+  t.after(() => { asks.destroy(); other.destroy(); });
+  for (const form of ['(y-or-n-p "Proceed?")', '(key-reader-pick)', '(read-file-name "File: ")',
+    `(%brain-read-node "Node: " "" '#() '#() (lambda (text publish flash) #f) (lambda (row) "") (lambda () #f))`]) {
+    Ed.selectFrame(asks);
+    await feed('M-x');
+    assert.ok(E.mini);
+    const out = evaluate(form);
+    await turn(20);
+    Ed.selectFrame(other);
+    await loopFree();
+    assert.equal(out.result, 'quit', form);
+  }
+});

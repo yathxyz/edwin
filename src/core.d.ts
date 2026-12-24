@@ -1315,8 +1315,7 @@ interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
 /* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, its thread, and
    when its read started (of two guests the earlier reads). */
 interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number; turn?: EdKeyTurn | null }
-/* The turn of a live evaluation to ask (keyTurn), for the frame it was asked in, then that where it was granted; ASKED in
-   this slice. */
+/* The turn of a live evaluation to ask (keyTurn), for the frame it was asked in; ASKED in this slice. */
 interface EdKeyTurn { thread: SchemeThreadState; granted: Promise<void>; frame: EdFrameState; asked: boolean; over: boolean; end(): void }
 interface EdMiniOpts {
   cancel?: EdPromptCancel;
@@ -1326,6 +1325,8 @@ interface EdMiniOpts {
   deferHistory?: boolean;
   /* no candidate selected at first */
   noIndex?: boolean;
+  /* The minibuffer is open. The call of readMini can return before that: an evaluation waits for its turn. */
+  onOpen?: () => void;
   onChange?: (text: string) => void;
   onKeyboardLine?: (text: string) => void; // A literal line entered and submitted by raw keys.
   onFreshSubmit?: () => void; // Submitted by a device RET in this frame and input generation.
