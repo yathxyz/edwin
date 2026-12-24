@@ -1156,7 +1156,7 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
 /* edwind journals a batch, but its answer is lost with the connection; the keys typed after it wait in the queue. */
 async function loseAnswer(t: TestContext, id: string, b: EdwinCore) {
   const sock: FakeSocket = sync.sock, receive = sock.onmessage!;
-  sock.onmessage = event => { if (JSON.parse(event.data).buf !== id) receive(event); };
+  sock.onmessage = event => { const m = JSON.parse(event.data); if (m.buf !== id || m.t === 'moved') receive(event); };
   t.after(() => { sock.onmessage = receive; });
   const ver = b.sver;
   await type('A one'); await keys('ESC');
@@ -1241,22 +1241,26 @@ test('two texts of one page set aside in the same second are two buffers', { tim
   assert.notEqual(kept[0].copy, kept[1].copy);
 });
 
-for (const [how, why] of [['killed', 'gone'], ['refused', 'gone'], ['unseen', 'snapshot']])
+for (const [how, why] of [['killed', 'gone'], ['refused', 'gone'], ['unseen', 'snapshot'], ['recreated', 'snapshot']])
   test(`typed text edwind never confirmed is kept aside: ${how}`, { timeout: 20000 }, async t => {
     const id = note(`aside-${how}.md`, 'keep\n'), b = await sync.open(id); show(b);
     const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m)); t.after(off);
     const sock: FakeSocket = sync.sock, send = t.mock.method(sock, 'send', () => {}); // edwind never gets the edit
     const receive = (m: Msg) => sock.onmessage!({ data: JSON.stringify({ buf: id, ...m }) });
     await type('A one'); await keys('ESC');
-    if (how === 'killed') receive({ t: 'killed' });
-    else {
+    if (how === 'killed') {
+      receive({ t: 'edits', ver: b.sver + 2, ops: [[0, '', 'x']], by: { kind: 'frame' } });
+      const opening = assert.rejects(sync.open(id), { code: 'no_buffer' }); // An open on its way when the buffer goes.
+      receive({ t: 'killed' }); await opening;
+    } else {
       receive({ t: 'edits', ver: b.sver + 2, ops: [[0, '', 'x']], by: { kind: 'frame' } }); // One is missing: the frame opens the buffer again.
       const rid = b.sync.opening; assert.ok(rid);
       if (how === 'refused') receive({ t: 'error', rid, code: 'no_buffer', msg: 'no buffer' });
       else {
-        // The text of the last acknowledged version, two versions on: the edit may have been made and undone there.
-        const ver = b.sver + 2, meta = { incarnation: 'other' };
-        receive({ t: 'snap', rid, ver, text: 'keep\n', meta }); receive({ t: 'opened', rid, ver, incarnation: 'other' });
+        /* The text of the last acknowledged version: two versions on, where the edit may have been made and undone,
+           or in the journal of another buffer. */
+        const ver = how === 'unseen' ? b.sver + 2 : b.sver, incarnation = how === 'unseen' ? b.sync.incarnation : 'other.1';
+        receive({ t: 'snap', rid, ver, text: 'keep\n', meta: { incarnation } }); receive({ t: 'opened', rid, ver, incarnation });
         assert.equal(b.text, 'keep\n'); assert.equal(b.inflight, null);
       }
     }
@@ -1265,6 +1269,26 @@ for (const [how, why] of [['killed', 'gone'], ['refused', 'gone'], ['unseen', 's
     assert.ok(Ed.bufferLive(kept[0].copy));
     sync.close(id);
   });
+
+test('a file that moves while its last keys are unconfirmed keeps them and their undo steps', { timeout: 20000 }, async t => {
+  const id = note('moving.md', 'keep\n'), b = await sync.open(id); show(b);
+  const c = await loseAnswer(t, id, b); await c.open(id);
+  const to = id.replace('moving', 'moved'), aside = E.buffers.length;
+  const r = await c.call('rename-file', [{ src: id, dst: to }]); assert.ok(!r.error, JSON.stringify(r));
+  await until(() => b.id === to, 'moved'); await settled(b);
+  assert.equal(b.text, 'keep one\n'); assert.equal(await serverText(to), 'keep one\n');
+  assert.equal(E.buffers.length, aside, 'nothing set aside');
+  await keys('u'); await settled(b); assert.equal(await serverText(to), 'keep\n');
+});
+
+test('a late refusal of a batch that is no longer in flight changes nothing', { timeout: 20000 }, async () => {
+  const id = note('late-refusal.md', 'keep\n'), b = await sync.open(id); show(b);
+  await type('A one'); await keys('ESC'); await settled(b);
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'error', buf: id, seq: 0, code: 'read_only', msg: 'journal write failed' }) });
+  assert.equal(b.readOnly, false);
+  await type('A two'); await keys('ESC'); await settled(b);
+  assert.equal(await serverText(id), 'keep one two\n');
+});
 
 test('text that edwind had not yet saved when it ended reaches the file after the restart, without another key', { timeout: 60000 }, async () => {
   const id = note('restart-save.md', 'keep\n'), b = await sync.open(id), file = path.join(dir.dirs.notes, id); show(b);
@@ -1782,10 +1806,14 @@ test('an attached REPL keeps its last value across source evaluations and releas
   assert.match(afterClose.error?.report, /no longer retained/);
 });
 
-test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async () => {
+test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async t => {
   const id = note('e.md', 'safe\n');
   const b = await sync.open(id); show(b);
-  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: 1, ops: [[999, '', 'x']], undo: { g: 1 } }));
+  /* The edit reaches edwind damaged. */
+  const sock: FakeSocket = sync.sock, send = sock.send.bind(sock);
+  const damaged = t.mock.method(sock, 'send', (raw: string) => { const m = JSON.parse(raw); send(m.t === 'edit' ? JSON.stringify({ ...m, ops: [[999, '', 'x']] }) : raw); });
+  Ed.applyOps(b, [[0, '', 'x']], 'local');
+  damaged.mock.restore();
   await until(() => /refused an edit/.test(messages()), 'bad_edit reported');
   await settled(b);
   assert.equal(b.text, 'safe\n'); assert.equal(b.shared, true);

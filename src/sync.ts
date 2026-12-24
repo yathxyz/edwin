@@ -548,8 +548,10 @@ function onChunk(msg: SyncChunkMsg) {
   b.sync.snap.text += msg.text;
   if (!msg.more) finishSnap(b);
 }
+/* An incarnation is JOURNAL.OBJECT: a restarted edwind changes only the second part. */
+const journalOf = (incarnation?: string) => incarnation?.split('.')[0];
 function finishSnap(b: SyncBuffer) {
-  const s = b.sync, snap = s.snap!; s.snap = null;
+  const s = b.sync, snap = s.snap!, sameJournal = journalOf(s.incarnation) === journalOf(snap.meta?.incarnation); s.snap = null;
   Ed.releaseExcerpt(b); // Equal bytes still cannot identify an occurrence across missing history.
   s.incarnation = snap.meta?.incarnation;
   // A full snapshot can replace the source but cannot prove who edited it.
@@ -557,12 +559,11 @@ function finishSnap(b: SyncBuffer) {
   s.faces = undefined; s.futureFaces = undefined; s.facesVer = undefined;
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   s.pendingGroups.clear();
-  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && snap.ver <= b.sver && snap.text === String(s.sverText)) {
-    /* The server has no history for us (its state was lost) but the same text: our pending batches still apply and
-       are resent after opened (R7.16). With versions we have not seen, the batch in flight may be one of them, and
-       undone since. */
+  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && sameJournal && snap.ver === b.sver && snap.text === String(s.sverText)) {
+    /* The version we have: our pending batches still apply and are resent after opened (R7.16). In another journal, or
+       with versions we have not seen, equal text does not prove that the batch in flight was never applied. */
     s.awaitingSnap = false;
-    b.sver = snap.ver; b.hist = []; if (b.inflight) b.inflight.base = snap.ver;
+    b.hist = [];
     restorePendingGroups(b);
     s.anchorsServer = []; applyMeta(b, snap.meta || {}, snap.ver);
     statusChanged();
@@ -1480,6 +1481,7 @@ function onMoved(msg: SyncMovedMsg) {
      would detach the replica that stays. Its opens settle with the one that stays. */
   const have = sync.buffers.get(msg.to);
   if (have && have !== b) {
+    offlineCopy(b, 'gone', `the file moved to ${msg.to}`);
     finishQueuedEdits(b, false);
     b.shared = false; b.sync.opening = null;
     const ws = b.sync.waiters.splice(0);
@@ -1494,7 +1496,7 @@ function onMoved(msg: SyncMovedMsg) {
   b.id = msg.to; b.file = msg.to; b.name = basename(msg.to);
   sync.buffers.set(b.id, b);
   Ed.message(`${b.name}: the file moved to ${msg.to}`);
-  sendOpen(b, { snap: true });
+  sendOpen(b);
   sync.emit('moved', { buf: msg.buf, to: msg.to });   // the page that names the buffer by id follows (app.js)
 }
 function onKilled(msg: SyncKilledMsg) {
@@ -1503,6 +1505,8 @@ function onKilled(msg: SyncKilledMsg) {
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source was killed');
+  b.sync.opening = null;
+  settleOpen(b, Object.assign(new Error(`${b.name} was killed on the server`), { code: 'no_buffer' }));
   retireReplica(b);
   Ed.message(`${b.name} was killed on the server`);
   Ed.scheduleRender();
@@ -1757,6 +1761,7 @@ function onError(msg: SyncErrorMsg) {
   // Guard requests use decimal rids; ordinary edits are correlated by seq.
   // An expired/cancelled guard's late refusal must not reset newer ordinary OT.
   if (msg.rid && /^[1-9]\d*$/.test(msg.rid) && Number(msg.rid) <= guardHigh) return;
+  if (b && typeof msg.seq === 'number' && msg.seq !== b.inflight?.seq) return; // Of a batch set aside since, or of a killed namesake.
   switch (code) {
     case 'bad_edit':
       if (b) divergence(b, `the server refused an edit (${msg.msg})`);
