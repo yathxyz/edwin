@@ -221,6 +221,39 @@ The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 
 instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
 times are not compared here; builds take turns within each round.
 
+### Typing in a big file
+
+Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
+work. 52% went to the word list for completion, which a worker made again from the whole text after
+every pause, and 32% to crash recovery, which copied and wrote the whole text five times a second
+while typing, on the thread that handles the keys (80–245 ms each time).
+
+- Recovery now appends the edits since the last checkpoint to the record when the text is longer than
+  64 Ki characters. The interval, the fsync and the atomic first copy are as before. The text is copied
+  again when the edits grow to half its length, when the file on disk changed, or when an append failed.
+- The word list of a big buffer is made again at most once in 5 s per million characters (10 s at most)
+  while it is edited; the first edit after a rest still shows after 150 ms. Words near point do not come
+  from this list.
+
+Keys at a person's pace (250 ms of quiet after each), four rounds of 31 keys, the builds taking turns; mean of
+all threads per key:
+
+|File|0.24.0, M instr / CPU ms|recovery|recovery and word list|
+|---|---:|---:|---:|
+|13 MB log|831 / 219|479 / 105|34 / 11|
+|code.ts (`src/editor-core.ts`)|172 / 45|148 / 39|55 / 18|
+|1 MB JSON, one value per line|131 / 43|109 / 34|59 / 24|
+|Markdown, 14,000 lines|141 / 36|134 / 36|108 / 31|
+
+A small file (2 KB) did not change (median 5 M). Tests count the work: 1,000 keys in a 300 KB text write one copy
+and less than 100 bytes per key after it (`test/native-save-recovery.test.mts`), and five edits in a
+1.7 MB text start no new word list (`test/pool.test.mts`).
+
+Seen and left alone: in that Markdown file about a third of a key is the search for runnable blocks,
+which reads the whole text (`scan` in `src/widgets.ts`): some 8 ms there, under 1 ms in a note of ordinary length.
+One JSON line of 0.8 MB still costs about 1,000 M instructions (200 ms of CPU) per key,
+half of it drawing the line again and nearly half in V8's helper threads.
+
 ### Rejected: marking Scheme vectors with a private field
 
 Vectors made by Scheme are remembered in a `WeakSet`. Marking them with a private class field instead

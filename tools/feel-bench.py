@@ -301,7 +301,7 @@ def scenario_type(binary, data):
             for ch in text[:10]:
                 r.quietly(ch)
             for ch in text[10:40]:
-                r.do(f'type in {name}', ch)
+                r.do(f'type in {name}', ch, quiet=.25)  # A person's pace: work put off until a pause counts too.
             for _ in range(3):
                 r.do(f'newline in {name}', '\r')
             r.quietly('\x1b', quiet=.3)
