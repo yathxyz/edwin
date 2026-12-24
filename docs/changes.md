@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Attaching to another machine over ssh is safer.** Up to 0.28.0 a frame started with `edwinclient --remote` trusts the other
+  machine fully: what runs there can use your own files and programs. If that machine is not as trusted as your own, do not
+  attach to it with an older version. Now such a frame reaches only the files you name on the command line or drop on its
+  window. It starts no program here and never reads your clipboard. It writes the clipboard only while a key or click of yours
+  is handled, and says so on the last row. A plain `edwin` opens every other file.
+- In a frame attached over ssh a link is copied instead of opened, and recent files, histories and the text size last for the
+  session. Your own `~/.config/edwin` is not read there.
+- The dark theme is easier to read. Text in a selection, a search match or a matched parenthesis has the main colour, as in the
+  Modus themes; the letter under the cursor is dark on the bright cursor; and messages in the mode line stand out.
 - A slow or busy disk holds up keys less often: the undo history and the settings are written beside the editor. Quitting
   still waits for the last write, and crash recovery still writes before the next key.
 - A settings file that cannot be read is no longer overwritten. Edwin says once that settings are not saved until you
