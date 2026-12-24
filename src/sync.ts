@@ -502,6 +502,7 @@ function openPromise(b: SyncBuffer, register?: EdRegisterCancel) {
 }
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
 function failOpen(b: SyncBuffer, error: Error) {
+  offlineCopy(b, 'gone', error.message);
   b.sync.opening = null;
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id);
@@ -556,9 +557,10 @@ function finishSnap(b: SyncBuffer) {
   s.faces = undefined; s.futureFaces = undefined; s.facesVer = undefined;
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   s.pendingGroups.clear();
-  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && snap.text === String(s.sverText)) {
-    /* The server has no history for us (a restart) but the same text: our pending batches still apply and
-       are resent after opened (R7.16). */
+  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && snap.ver <= b.sver && snap.text === String(s.sverText)) {
+    /* The server has no history for us (its state was lost) but the same text: our pending batches still apply and
+       are resent after opened (R7.16). With versions we have not seen, the batch in flight may be one of them, and
+       undone since. */
     s.awaitingSnap = false;
     b.sver = snap.ver; b.hist = []; if (b.inflight) b.inflight.base = snap.ver;
     restorePendingGroups(b);
@@ -618,6 +620,7 @@ function onOpened(msg: SyncOpenedMsg) {
     sendOpen(b, { snap: true });
     return;
   }
+  const known = msg.continues ?? msg.incarnation;
   s.incarnation = msg.incarnation;
   s.openedOn = sync.sock ?? undefined;
   s.owner = sync.sock?.owner;
@@ -629,7 +632,7 @@ function onOpened(msg: SyncOpenedMsg) {
   else sendNextQueued(b);
   if (s.guarded?.reconcile) {
     const guard = s.guarded;
-    if (guard.installed && s.incarnation === guard.incarnation && b.sver > guard.base) finishGuard(guard);
+    if (guard.installed && known === guard.incarnation && b.sver > guard.base) finishGuard(guard);
     else unknownGuard(guard, 'reopening the source did not confirm the edit');
   }
   settleOpen(b);
@@ -880,7 +883,7 @@ function discardPending(b: SyncBuffer) {
   finishQueuedEdits(b, false);
 }
 /* CODE says for a page why B's text is set aside, REASON says it to the reader. */
-function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' | 'no-writer', reason: string) {
+function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' | 'no-writer' | 'gone', reason: string) {
   if (!b.inflight && !b.queue.length && !b.sync.untrackedLocal) return null;
   b.sync.untrackedLocal = false;
   const name = String(L.call('generate-new-buffer-name', [`${b.name}~offline-${timeTag()}`])); // Two in one second are two buffers.
@@ -1496,6 +1499,7 @@ function onMoved(msg: SyncMovedMsg) {
 }
 function onKilled(msg: SyncKilledMsg) {
   const b = bufOf(msg); if (!b) return;
+  offlineCopy(b, 'gone', 'it was killed on the server');
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source was killed');

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { before, test, type TestContext } from 'node:test';
 import { readFileSync, rmSync } from 'node:fs';
 import { Socket } from 'node:net';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { startEdwin, type Edwin } from './headless.mts';
@@ -13,6 +14,7 @@ import { Client } from '../server/session.mts';
 import { CLIENT_QUEUE_CAP, encode, type GuardedEditMsg, type Op } from '../server/proto.mts';
 import { RetainedHistory, type HistoryBatch } from '../src/retained-history.mts';
 
+const OT = createRequire(import.meta.url)('../src/ot.ts');
 let Ed: Edwin;
 before(async () => { ({ Ed } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false })); });
 
@@ -59,6 +61,41 @@ for (const kind of ['ordinary', 'guarded'] as const) test(`12: ${kind} held edit
   assert.equal(outcome(), 'no_buffer');
   sb.hold = null; buffers.seq.drainHeld(sb); await turn();
   assert.equal(sb.ver, 0); assert.equal(sb.text, '');
+});
+
+test('a frame of an older incarnation: what the same journal proves is replayed, all else is a snapshot', async t => {
+  const { sb, buffers, client } = local(t), got: Msg[] = [], writer = client();
+  await buffers.open(writer, { buf: sb.id }, {});
+  for (const [i, s] of ['a', 'b', 'c'].entries()) await buffers.seq.edit(writer, sb, { ops: [[i, '', s]], base: i, seq: i + 1, undo: { g: i + 1 } });
+  const text = sb.history.text;
+  const reopen = async (h = OT.hash('a'), incarnation = 'wire.before') => {
+    got.length = 0;
+    const c = client(m => got.push(m)); got.length = 0;
+    await buffers.open(c, { buf: sb.id }, { rid: 'r', since: 1, incarnation, h });
+    return got.map(m => m.t).join(' ');
+  };
+  assert.equal(await reopen(), 'edits edits meta opened', 'with the metadata, which a restart may have changed');
+  assert.equal(got.at(-1)!.continues, 'wire.before'); assert.equal(got.at(-1)!.incarnation, sb.incarnation);
+  assert.equal(await reopen(OT.hash('x')), 'snap opened', 'another text at that version');
+  assert.equal(await reopen(OT.hash('a'), 'recreated.before'), 'snap opened', 'the same text in the journal of another buffer');
+  assert.equal(got.at(-1)!.continues, undefined);
+
+  let walks = 0;
+  const during = (what: () => void) => t.mock.method(sb.history, 'text', async (...args: Parameters<typeof text>) => {
+    if (!walks++) { what(); throw new Error('lost'); }
+    return text.apply(sb.history, args);
+  });
+  let walk = during(() => sb.history.drop(sb.history.entries.get(1)!));
+  assert.equal(await reopen(), 'edits edits meta opened', 'trimmed under the walk, but not what is replayed'); assert.equal(walks, 2);
+  walk.mock.restore(); walks = 0; walk = during(() => {});
+  assert.equal(await reopen(), 'snap opened', 'a walk that fails by itself is not repeated'); assert.equal(walks, 1);
+  walk.mock.restore();
+
+  walk = t.mock.method(sb.history, 'text', async (...args: Parameters<typeof text>) => {
+    buffers.byId.delete(sb.id); sb.id = 'name:renamed'; buffers.byId.set(sb.id, sb);
+    return text.apply(sb.history, args);
+  });
+  assert.equal(await reopen(), 'moved'); assert.deepEqual([got[0].buf, got[0].to], ['name:wire', 'name:renamed']);
 });
 
 test('cancelling while reconstructing one large journal batch discards the preview', async t => {
@@ -250,6 +287,16 @@ test('guard submission and receipt deadlines', async t => {
     const p = Ed.hooks.commitGuarded(b, Ed.hooks.guardShared(b), [[1, '', '\u0002'.repeat(Math.ceil(CLIENT_QUEUE_CAP / 6))]]);
     const outcome = watch(p); await turn();
     assert.equal(count(), n); assert.equal(outcome(), 'too_large'); assert.equal(b.text, 'a');
+  });
+  await t.test('a guarded edit that a restarted edwind replays is confirmed', async () => {
+    const buf = 'name:wire-restart', b = await source(buf);
+    const outcome = watch(Ed.hooks.commitGuarded(b, Ed.hooks.guardShared(b), [[1, '', 'draft']])), { undo } = sent.at(-1)!;
+    const edits = (ver: number) => receive({ t: 'edits', buf, ver, ops: [[1, '', 'draft']], by: { cid: writer, kind: 'frame' }, undo, guarded: true });
+    edits(2); // One is missing: the frame opens the buffer again.
+    const { rid, since, incarnation } = sent.at(-1)!; assert.deepEqual([since, incarnation], [0, 'test']);
+    edits(1); receive({ t: 'opened', buf, rid, ver: 1, incarnation: 'restarted', continues: 'test' });
+    await turn();
+    assert.equal(outcome(), 'success'); assert.equal(b.text, 'adraft'); assert.equal(b.sync.incarnation, 'restarted');
   });
   for (const action of ['silent', 'cancel', 'result-only', 'disconnect']) await t.test(`12: ${action} guard wait ends explicitly without retry`, async ctx => {
     const b = await source(`name:wire-${action}`), n = count();

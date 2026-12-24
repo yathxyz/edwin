@@ -1241,6 +1241,31 @@ test('two texts of one page set aside in the same second are two buffers', { tim
   assert.notEqual(kept[0].copy, kept[1].copy);
 });
 
+for (const [how, why] of [['killed', 'gone'], ['refused', 'gone'], ['unseen', 'snapshot']])
+  test(`typed text edwind never confirmed is kept aside: ${how}`, { timeout: 20000 }, async t => {
+    const id = note(`aside-${how}.md`, 'keep\n'), b = await sync.open(id); show(b);
+    const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m)); t.after(off);
+    const sock: FakeSocket = sync.sock, send = t.mock.method(sock, 'send', () => {}); // edwind never gets the edit
+    const receive = (m: Msg) => sock.onmessage!({ data: JSON.stringify({ buf: id, ...m }) });
+    await type('A one'); await keys('ESC');
+    if (how === 'killed') receive({ t: 'killed' });
+    else {
+      receive({ t: 'edits', ver: b.sver + 2, ops: [[0, '', 'x']], by: { kind: 'frame' } }); // One is missing: the frame opens the buffer again.
+      const rid = b.sync.opening; assert.ok(rid);
+      if (how === 'refused') receive({ t: 'error', rid, code: 'no_buffer', msg: 'no buffer' });
+      else {
+        // The text of the last acknowledged version, two versions on: the edit may have been made and undone there.
+        const ver = b.sver + 2, meta = { incarnation: 'other' };
+        receive({ t: 'snap', rid, ver, text: 'keep\n', meta }); receive({ t: 'opened', rid, ver, incarnation: 'other' });
+        assert.equal(b.text, 'keep\n'); assert.equal(b.inflight, null);
+      }
+    }
+    send.mock.restore();
+    assert.deepEqual(kept.map(m => [m.buf, m.copy.text, m.why, m.base]), [[id, 'keep one\n', why, 'keep\n']]);
+    assert.ok(Ed.bufferLive(kept[0].copy));
+    sync.close(id);
+  });
+
 test('text that edwind had not yet saved when it ended reaches the file after the restart, without another key', { timeout: 60000 }, async () => {
   const id = note('restart-save.md', 'keep\n'), b = await sync.open(id), file = path.join(dir.dirs.notes, id); show(b);
   await type('A last'); await keys('ESC'); await settled(b);

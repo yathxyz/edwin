@@ -6,6 +6,8 @@
   page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
   journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
 - Text that edwind had not yet saved when it ended is saved after the restart, without another key.
+- Typed text that edwind had not confirmed is also kept in such a buffer when the shared buffer was killed or could not
+  be opened again. Two texts kept in the same second no longer share one buffer.
 
 ## Unreleased
 

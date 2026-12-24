@@ -159,7 +159,8 @@ function sameText(a: CapturedText, b: CapturedText): boolean {
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
-  readonly incarnation = randomId();
+  /* The journal's id, which a restart keeps and a recreated buffer does not, and one of this object. */
+  readonly incarnation: string;
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   private saved: CapturedText = '';
   private savedLength = 0;
@@ -214,6 +215,7 @@ export class SBuf {
   declare hold?: Hold | null;
   constructor(owner: Buffers, { id, jid, name, file, ed }: SBufInit) {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
+    this.incarnation = `${jid}.${randomId()}`;
     this.ver = 0; this.history = new BufferHistory(); this.seqIndex = new Map();
     this.savedText = ''; this.savedHash = sha256(''); this.savedVer = 0;
     this.readOnly = false; this.diskChanged = null; this.disk = null;
@@ -876,33 +878,36 @@ export class Buffers {
     if (!r || msg.expectedOpen !== undefined && (!('incarnation' in r) || r.incarnation !== msg.expectedOpen))
       throw new ProtoError('refused_path', 'Listed buffer changed before opening');
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
-    const sb = r as SBuf;
+    const sb = r as SBuf, { id } = sb;
     let grant = sb.grants.get(client);
     if (!grant) sb.grants.set(client, grant = { client, generation: randomId() });
     /* A dirty hold already changed the rope but has no version yet. Its eventual journal
        commit (or rollback) must settle before we subscribe or choose a snapshot/replay head. */
-    let continues = incarnation === undefined || incarnation === sb.incarnation, compared = false;
+    const restarted = !!incarnation && incarnation !== sb.incarnation && incarnation.startsWith(`${sb.jid}.`);
+    let continues = incarnation === undefined || incarnation === sb.incarnation, compared = !restarted;
     for (;;) {
       const pending = sb.history.entries.get(sb.ver)?.pending;
       if (sb.hold?.ops.length) await this.seq.waitHeld(sb, client);
       else if (pending) try { await pending; } catch { /* rolled back */ }
       else if (!continues && !compared && since !== undefined && h !== undefined && this.seq.inHistory(sb, since)) {
-        // Edwind restarted. The journal kept the versions, so the same text at SINCE means the same history from there.
-        compared = true;
-        try { continues = OT.hash(await sb.history.text(since, sb.ver, sb.ed.rope)) === h; } catch { /* trimmed meanwhile */ }
+        // The same journal, and only what is in it is sent out: the same text at SINCE means the same history from there.
+        const { oldest } = sb.history;
+        try { continues = OT.hash(await sb.history.text(since, sb.ver, sb.ed.rope)) === h; compared = true; }
+        catch { compared = sb.history.oldest === oldest; } // Trimming under the walk may still have left SINCE.
       } else break;
       if (client.closed) return;
       if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
     }
     if (client.closed || sb.grants.get(client) !== grant || this.byId.get(sb.id) !== sb)
       throw new ProtoError('no_buffer', `open canceled for ${JSON.stringify(msg.buf)}`);
+    if (sb.id !== id) { client.send({ t: 'moved', buf: msg.buf, to: sb.id }); return; } // It was not subscribed when the others were told.
     client.server.debugger?.checkViewAccess(client, sb.id);
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
     if (since !== undefined && continues && this.seq.inHistory(sb, since) &&
         this.mayReplay(sb, since) && client.sendReplay(this.seq.replayMessages(client, sb, since))) {
-      if (sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
+      if (restarted || sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
       continues = false;
       this.snapshot(client, sb, rid);
