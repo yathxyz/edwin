@@ -636,6 +636,12 @@ D('grapheme-offset-position', 'POSITION COUNT LIMIT [EXACT?]', 'Walk COUNT graph
   }
   return p + 1;
 });
+D('evil--overwrite-characters', 'STRING CHAR', 'STRING with every grapheme but the line breaks replaced by CHAR.', ([text, c]: SchemeValue[]) => {
+  let out = '';
+  for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(str(text)))
+    out += segment.endsWith('\n') ? segment : chr(c);
+  return out;
+});
 function scanCells(t: EdText, p: number, end: number, col: number, goal: number, stop = end, roundUp = false): [number, number] {
   let segments: Iterator<Intl.SegmentData> | undefined;
   while (p < end && p < stop && col < goal) {
@@ -856,8 +862,9 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     const ch = chr(L.get('last-command-event'));
     if (ch === null || ch === undefined) return false;
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
-      if (b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' && ch !== '\n') { E.ins && E.ins.replaced.push(b.rope.at(b.pt)!); Ed.deleteText(b, b.pt, b.pt + 1); }
-      else E.ins && E.ins.replaced.push(null);
+      const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
+      if (E.ins) E.ins.replaced.push(over > b.pt ? b.rope.slice(b.pt, over) : null);
+      if (over > b.pt) Ed.deleteText(b, b.pt, over);
       Ed.insertText(b, ch);
     }
     return false;
@@ -867,9 +874,11 @@ CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore t
   const b = cur();
   if (b.pt <= 0) return false;
   const old = E.ins && E.ins.replaced.length ? E.ins.replaced.pop() : undefined;
-  if (old === undefined) { b.pt--; return false; }
-  Ed.deleteText(b, b.pt - 1, b.pt);
-  if (old !== null) { Ed.insertText(b, old); b.pt--; }
+  if (old === undefined) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
+  // The typed character, which may be a surrogate pair.
+  const from = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
+  Ed.deleteText(b, from, b.pt);
+  if (old !== null) { Ed.insertText(b, old); b.pt = from; }
   return false;
 });
 

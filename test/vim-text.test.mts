@@ -77,3 +77,22 @@ test('\\v takes {-} and {,2}, and \\v} is a brace', async () => {
   await check('aaab\n', [1, 0], ':s/\\va{,2}/-/', { text: '-ab\n' });
   await check('{a}\n', [1, 0], ':s/\\v\\{a}/-/', { text: '-\n' });
 });
+
+test('x X r R p take a whole character: an emoji, or a letter with its combining accents', async () => {
+  await check('a😀b\n', [1, 1], 'x', { text: 'ab\n', reg: '😀' });
+  await check('a😀b\n', [1, 0], '2 x', { text: 'b\n', reg: 'a😀' });
+  await check('a😀b\n', [1, 3], 'X', { text: 'ab\n', reg: '😀' });
+  await check('éé\n', [1, 2], 'x', { text: 'é\n', reg: 'é' });
+  await check('a😀b\n', [1, 1], 'x p', { text: 'ab😀\n' });
+  await check('a😀b\n', [1, 0], 'x p', { text: '😀ab\n' });
+  await check('a😀b\n', [1, 1], 'r Z', { text: 'aZb\n', at: [1, 1] });
+  await check('a😀b\n', [1, 1], '2 r Z', { text: 'aZZ\n' });
+  await check('a😀\nb\n', [1, 1], '2 r Z', { text: 'a😀\nb\n' });
+  await check('é!\n', [1, 0], 'r Z', { text: 'Z!\n' });
+  await check('a😀b\n', [1, 1], 'R Z Y ESC', { text: 'aZY\n' });
+  await check('a😀b\n', [1, 1], 'R Z Y DEL DEL ESC', { text: 'a😀b\n', at: [1, 0] });
+  await check('ab\n', [1, 0], 'R 😀 DEL ESC', { text: 'ab\n' });
+  await check('e\u0301e\u0301\n', [1, 0], 'v l r Z', { text: 'ZZ\n' });
+  await check('e\u0301e\u0301\nab\n', [1, 0], 'C-v j r Z', { text: 'Ze\u0301\nZb\n' });
+  await check('ab\r\nc\r\n', [1, 0], 'V j r Z', { text: 'ZZ\r\nZ\r\n' });
+});

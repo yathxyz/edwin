@@ -153,7 +153,9 @@
         ((line) (evil--paste-line text n after? target))
         ((block) (evil--paste-block text n after? target))
         (else
-         (let ((start (if (and after? (< (point) (evil--accessible-eol))) (+ (point) 1) (point)))
+         (let ((start (if (and after? (< (point) (evil--accessible-eol)))
+                          (grapheme-offset-position (point) 1 (evil--accessible-eol))
+                          (point)))
                (body (evil--repeat-text text n)))
            (apply-buffer-edits! (vector (vector start start body)) target)
            (evil--publish-range-markers! start (+ start (string-length body) -1))

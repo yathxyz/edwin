@@ -331,7 +331,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
   (interactive "<R><edit-char>")
-  (let ((replace (lambda (s) (string-map (lambda (c) (if (eqv? c #\newline) c char)) s))))
+  (let ((replace (lambda (s) (evil--overwrite-characters s char))))
     (if (eq? type 'block) (evil--transform-block beg end replace target)
         (begin (apply-buffer-edits! (vector (vector beg end (replace (buffer-substring beg end))))
                                     (or target (capture-buffer-edit-target)))
@@ -361,22 +361,26 @@ On whole lines the first line and its indentation stay."
 
 ;;;; Commands that act on a fixed range
 
+(define (evil--characters-end count #!optional exact?)
+  "The position COUNT characters after point on this line, or its end; with EXACT?, #f when they run out."
+  (grapheme-offset-position (point) (or count 1) (min (point-max) (text--content-end (line-end-position))) exact?))
+
 (evil-define-command (evil-delete-char count register)
   "Delete COUNT characters under and after point (x)."
   (interactive "<c><x>")
-  (let ((end (min (+ (point) (or count 1)) (line-end-position))))
+  (let ((end (evil--characters-end count)))
     (if (= end (point)) (ding) (evil-delete (point) end 'exclusive register))))
 
 (evil-define-command (evil-delete-backward-char count register)
   "Delete COUNT characters before point (X)."
   (interactive "<c><x>")
-  (let ((beg (max (- (point) (or count 1)) (line-beginning-position))))
+  (let ((beg (grapheme-offset-position (point) (- (or count 1)) (max (point-min) (line-beginning-position)))))
     (if (= beg (point)) (ding) (evil-delete beg (point) 'exclusive register))))
 
 (evil-define-command (evil-substitute count register)
   "Delete COUNT characters and enter Insert state (s)."
   (interactive "<c><x>")
-  (evil-change (point) (min (+ (point) (or count 1)) (line-end-position)) 'exclusive register))
+  (evil-change (point) (evil--characters-end count) 'exclusive register))
 
 (evil-define-command (evil-change-whole-line count register)
   "Change COUNT whole lines, keeping the indentation (S and cc)."
@@ -404,9 +408,8 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-replace-char count char)
   "Replace COUNT characters with CHAR (r).  r RET splits the line."
   (interactive "<c><C>")
-  (let* ((n (or count 1)) (end (+ (point) n)))
-    (when (> end (line-end-position)) (user-error "Not enough characters to replace"))
-    (delete-region (point) end)
+  (let ((n (or count 1)))
+    (delete-region (point) (or (evil--characters-end n #t) (user-error "Not enough characters to replace")))
     (if (eqv? char #\newline)
         (evil-newline-and-indent)
         (begin (insert (make-string n char)) (backward-char 1)))))
@@ -414,8 +417,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
-  (let* ((beg (point))
-         (end (grapheme-offset-position beg (or count 1) (min (point-max) (text--content-end (line-end-position))))))
+  (let ((beg (point)) (end (evil--characters-end count)))
     (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
 
 (provide 'evil-edit)
