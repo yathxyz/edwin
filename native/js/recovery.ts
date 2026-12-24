@@ -1,4 +1,4 @@
-/* Each dirty local file has one record per running editor: a line with the whole text, replaced
+/* Each buffer with unsaved edits to a local file has one record: a line with the whole text, replaced
    atomically, and for a big text a line for each later checkpoint with the edits since the one
    before. A session's lock prevents another Edwin from offering a live buffer as a crash recovery. */
 interface NativeRecovery {
@@ -88,7 +88,8 @@ function snapshot(b: EdBuffer, base: FileBase) {
   // A failed append can leave half a line, and a failed copy the new text: nothing may follow either.
   if (prev) prev.appended = Infinity;
   const session = initOwner();
-  const key = b.file ? base.file : `${base.file}\0${b.id}`;
+  // Two buffers can have one file, by a link's name and its own.
+  const key = `${base.file}\0${b.id}`;
   const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(JSON.stringify(key))}.json`);
   const data: Journal = { ...base, v: 1, text: b.text };
   N.writePrivateState(path, JSON.stringify(data) + '\n');
@@ -145,7 +146,7 @@ function queue(b: EdBuffer) {
 }
 
 function decode(path: string): Journal {
-  const bytes = Ed.host.files!.readRegularBytes!(path, MAX_RECORD_BYTES * 1.25);
+  const bytes = Ed.host.files!.readRegularBytes!(path, MAX_RECORD_BYTES * 1.3); // The text, half as many characters of edits, the name.
   // A crash can cut the last line short; the lines before it were on disk already.
   const end = bytes ? bytes.lastIndexOf(10) : -1, content = bytes && EdFileCodec.decode(end < 0 ? bytes : bytes.subarray(0, end));
   if (!content || content.binary) throw new Error('unreadable edit recovery record');

@@ -3051,6 +3051,7 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
+  if (pos + n > b.rope.length) signal('args-out-of-range', 'A change hook removed the text to change');
   checkWritableText(b, pos, pos + n);
   let removed: string;
   if (n || ins) beginTimerEdit(b);

@@ -184,6 +184,19 @@ test('a whole new text keeps the edit a before-change hook made first, as the lo
   assert.equal(replayed, b.text);
 });
 
+test('an edit whose place a before-change hook removed does not happen', async () => {
+  await fresh('abc');
+  const b = ed.E.current;
+  ev(`(define (clear-first b e)
+        (remove-hook! 'before-change-functions clear-first)
+        (delete-region 1 4))
+      (goto-char 4)
+      (add-hook! 'before-change-functions clear-first)`);
+  assert.throws(() => ev('(insert "X")'), /change hook removed/);
+  assert.equal(b.text, '');
+  assert.deepEqual([b.log.at(-1)!.del, b.log.at(-1)!.ins], ['abc', '']);
+});
+
 test('change hooks run for undo, see edit-origin, and a failing one is removed (R4.22, R4.23)', async () => {
   await fresh('abc');
   ev(`(define seen '())

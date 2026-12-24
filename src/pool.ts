@@ -1737,7 +1737,7 @@ function refreshWords(buf: EdBuffer, src: string) {
     if (buf.ver !== ver) { st.busy = false; refreshWords(buf, src); return; }
     st.next = performance.now() + Math.min(10_000, buf.rope.length / 200);
     if (isOk()) run('words', { id: buf.id, src, cap: CAP }, { buffers: [buf], affinity: buf.id }).then(done, () => { st.busy = false; });
-    else idle(() => done(wordIndex(buf.text, src, CAP)));
+    else idle(() => { if (buf._wix === st) done(wordIndex(buf.text, src, CAP)); });
   }, Math.max(isOk() ? 150 : 700, st.next - performance.now()));
 }
 /* The words of index IX whose lowercase form starts with LOWER, in index order. */

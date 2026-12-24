@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -187,6 +187,19 @@ test('files whose names differ in an invalid byte have a record each', async t =
   }
   const dir = path.join(root, 'recovery'), records = readdirSync(dir).filter(n => n.endsWith('.json'));
   assert.deepEqual(records.map(n => JSON.parse(readFileSync(path.join(dir, n), 'utf8')).text).sort(), ['one', 'two']);
+});
+
+test('two buffers of one file, by its name and a link, have a record each', async t => {
+  const { root } = fixture(t), { Ed, L, files, recovery } = await localEditor('direct', root);
+  t.after(() => recovery.close());
+  const text = 'x'.repeat(70_000), file = files.resolve('big.txt'), link = files.resolve('link.txt');
+  writeFileSync(file, text); symlinkSync(file, link);
+  const a = L.call('find-file', [file]), b = await Ed.openLocalFile(link, true, () => files.readWithRevision(link), false, undefined, true);
+  assert.notEqual(a, b);
+  for (const [at, ins] of [[a, 'A'], [b, 'B'], [a, 'a']] as const) { Ed.replaceText(at, 0, 1, ins); recovery.flush(); }
+  const dir = path.join(root, 'recovery'), records = readdirSync(dir).filter(n => n.endsWith('.json'));
+  assert.deepEqual(records.map(n => readFileSync(path.join(dir, n), 'utf8').split('\n').slice(0, -1)).map(([first, ...rest]) =>
+    [JSON.parse(first).text[0], ...rest.flatMap(l => JSON.parse(l).edits.map((e: [number, number, string]) => e[2]))].join('')).sort(), ['Aa', 'B']);
 });
 
 for (const mode of ['direct', 'gen'] as const) test(`undo during a native save follows the submitted revision (${mode})`, async t => {
