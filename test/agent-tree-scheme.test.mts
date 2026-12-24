@@ -553,6 +553,18 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(asked, 0); await s.tick(); await s.press('n'); assert.match(s.here(), /file-2/);
   });
 
+  test(`${mode}: r leaves open what every word was asked for, unless the entry changed`, async t => {
+    let tree!: FakeTree, call = 0;
+    const s = await open(t, mode, hub => {
+      tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); tree.says('Look here. ' + 'word '.repeat(300) + 'END'); tree.tool('Read', 'a.ts', 'contents of a'); call = tree.tool('Bash', 'make all'); return tree;
+    });
+    s.go('Look here.'); await s.press('TAB'); assert.match(s.text(), /END/);
+    s.go('Bash: make all'); await s.press('TAB'); assert.match(s.text(), /Bash input: make all/);
+    s.go('Read: a.ts'); await s.press('TAB'); assert.match(s.text(), /▾ Read: a\.ts[^]*Read input: a\.ts\n +contents of a\n/);
+    const shown = () => s.text().replace(/\d+h \d+m$/m, ''), before = shown(); await s.press('r'); assert.equal(shown(), before); assert.match(s.here(), /▾ Read: a\.ts/);
+    tree.result(call, 'made it'); await s.press('r'); assert.match(s.text(), /contents of a\n/); assert.match(s.text(), /END/); assert.match(s.text(), /▸ Bash: make all/);
+    s.go('Bash: make all'); await s.press('TAB'); assert.match(s.text(), /Bash input: make all\n +made it\n/);
+  });
 
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;

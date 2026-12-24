@@ -131,6 +131,13 @@
 ;; A revision is GENERATION:ROWS.TICK, and ids count within one GENERATION.
 (define agent-tree--revision-parts (regexp "^(.*):([0-9]+)[.]([0-9]+)$"))
 (define (agent-tree--generation revision) (cadr (regexp-match agent-tree--revision-parts revision)))
+;; The rows held of which every word was asked for, as (KEY GENERATION RESULT...): within one generation a row keeps its
+;; words, and a call only gets results.
+(define (agent-tree--worded t)
+  (filter-map (lambda (n)
+                (and (hash-table-contains? (agent-tree--texts t) (agent-entry-key n))
+                     (cons* (agent-entry-key n) (agent-tree--generation (agent-tree--revision t)) (map agent-entry-id (agent-tree--results t n)))))
+              (agent-tree--all-rows t)))
 ;; Start over from PAGE, the end of the transcript, keeping the folds and where the reader is. The rows held, their
 ;; revision and the lines that show them change together once all is read: until then, and when that fails, they are those
 ;; of the old reading, and polls begin again where that one ended.
@@ -154,11 +161,13 @@
           (more `((node . ,key)) #t (lambda (page) (show)))
           (show))))
   (define (show)
-    (let ((before (agent-tree--total t)))
+    (let ((before (agent-tree--total t)) (worded (agent-tree--worded t)))
       (agent-tree--drop! t) (agent-tree--total! t 0) (agent-tree--replaced! t #f)
-      (for-each hash-table-clear! (list (agent-tree--rows t) (agent-tree--under t) (agent-tree--texts t)))
+      (hash-table-clear! (agent-tree--rows t)) (hash-table-clear! (agent-tree--under t))
       (agent-tree--tops! t '()) (agent-tree--ranges! t '())
       (for-each (lambda (p) (agent-tree--absorb! t (car p) (cdr p))) (reverse pages)) (agent-tree--seen! t revision)
+      (let ((same (filter (lambda (w) (member w worded)) (agent-tree--worded t))) (texts (agent-tree--texts t)))
+        (for-each (lambda (key) (unless (assoc key same) (hash-table-delete! texts key))) (hash-table-keys texts)))
       (unless wait? (agent-tree--came! t before))
       (agent-tree--render! t)))
   (turns 0))
