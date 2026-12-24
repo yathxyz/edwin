@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.0
+
 - **Attaching to another machine over ssh is safer.** Up to 0.28.0 a frame started with `edwinclient --remote` trusts the other
   machine fully: what runs there can use your own files and programs. If that machine is not as trusted as your own, do not
   attach to it with an older version. Now such a frame reaches only the files you name on the command line or drop on its
