@@ -28,6 +28,7 @@ const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rp
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !LATE.includes(f)) N.load(f);
 }
+N.load('native/prompt-session');
 const Ed = globalThis.Ed, L = globalThis.L;
 
 /* A terminal's settings, after the shipped Scheme and before the user's init.scm, which may change them:

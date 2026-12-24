@@ -154,7 +154,7 @@ test('SSH directory views request metadata only for the selected names and direc
 
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
-  const N = { env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
+  const N = { edwind: () => null, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
   const ctx = vm.createContext({ __n: N });
   vm.runInContext(src, ctx);
   const H = ctx.EdNativeHost;

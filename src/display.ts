@@ -1538,7 +1538,10 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
       else { gestures.delete(f); f._mouse = undefined; }
       hook(f.focused ? 'focus-in-hook' : 'focus-out-hook'); Ed.frameEvent(f.focused ? 'focus' : 'blur', f); redraw(f); return;
     }
-    case 'resize': gestures.delete(f); f._mouse = undefined; f._layout = undefined; redraw(f); return;
+    case 'resize':
+      gestures.delete(f); f._mouse = undefined; f._layout = undefined;
+      if (E.frame === f) hook('window-configuration-change-hook');
+      redraw(f); return;
     case 'mouse': mouse(f, ev, take); return;
   }
 }

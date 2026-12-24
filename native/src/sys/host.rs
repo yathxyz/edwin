@@ -15,7 +15,7 @@ pub(crate) use checked::{rename_destination, rename_visited};
 #[path = "checked.rs"]
 mod checked;
 pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, PublishedError, digest_file, disk_digest, entry_identity, preflight_export_metadata, read_checked_disk, write_checked_disk};
-pub(crate) use checked::{DiagnosticIdentity, EditorExpected, IncompleteWrite, PublishedImage, check_visit_access, diagnostic_identity, editor_disk_state, read_regular_snapshot};
+pub(crate) use checked::{DiagnosticIdentity, EditorExpected, FilePart, IncompleteWrite, PublishedImage, check_visit_access, diagnostic_identity, editor_disk_state, read_regular_part, read_regular_snapshot};
 pub(crate) use checked::digest_copy;
 pub(crate) use checked::ProjectRoot;
 #[cfg(test)]
