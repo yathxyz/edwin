@@ -698,7 +698,7 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
 test('native state ignores corrupt entries before restoring the window font', () => {
   const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
     env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
-    workerCount: () => 0, edwind: () => null,
+    workerCount: () => 0, edwind: () => null, fileStamp: () => 'stamp',
     readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
     guiSize: () => ({ fontPx: 14 }),
     guiAction: () => assert.fail('malformed storage must not request a font change'),
