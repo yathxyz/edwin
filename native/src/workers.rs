@@ -213,7 +213,6 @@ struct Replies {
 impl Replies {
     fn enqueue(&mut self, reply: Reply) {
         self.queue.push_back(reply);
-        #[cfg(unix)]
         if self.queue.len() == 1 {
             crate::sys::wake_loop();
         }

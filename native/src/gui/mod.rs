@@ -314,7 +314,7 @@ impl App {
             PhysicalKey::Code(c) => format!("{c:?}"),
             PhysicalKey::Unidentified(_) => String::new(),
         };
-        // AltGr on Windows-style layouts reports Control and Alt with the character they make (AltGr+Q is @ on a
+        // AltGr on some layouts reports Control and Alt with the character they make (AltGr+Q is @ on a
         // German layout): a character other than the key's own is typed, as the page's AltGraph does. With Shift
         // held the key's own character cannot be told from the shifted one, so it stays a C-M- key.
         let alt_graph = m.control_key()
@@ -746,20 +746,6 @@ fn latency(d: Duration) {
     }
 }
 
-fn prefers_reduced_motion() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
-        let mut enabled = 1i32;
-        // SAFETY: this query writes one Win32 BOOL to the supplied pointer.
-        return unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) != 0
-        } && enabled == 0;
-    }
-    #[cfg(not(target_os = "windows"))]
-    false
-}
-
 #[cfg(target_os = "linux")]
 fn start_gnome_motion_probe(event_loop: &EventLoop<Wake>) -> Option<mpsc::Receiver<bool>> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
@@ -884,7 +870,7 @@ impl Gui {
             cursor: None,
             scroll: Scroll::default(),
             fades: Fades::default(),
-            reduced_motion: prefers_reduced_motion(),
+            reduced_motion: false,
             #[cfg(target_os = "linux")]
             reduced_motion_probe: start_gnome_motion_probe(&event_loop),
             frame_period: Duration::from_nanos(16_666_667),
@@ -910,9 +896,6 @@ impl Gui {
             b.font_px = app.font_px;
             b.font_override = font_override.is_some();
         });
-        if app.reduced_motion {
-            app.push(json!({"type": "reduced-motion", "reduced": true}));
-        }
         match Clipboard::start(event_loop.create_proxy()) {
             Ok(clipboard) => app.clipboard = Some(clipboard),
             Err(e) => trace(&format!("no clipboard worker: {e}")),

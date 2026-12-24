@@ -19,13 +19,7 @@ type Finalizer = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut Env) -> c_int;
 
 const ABI_VERSION: u32 = 1;
-const SUFFIX: Option<&str> = if cfg!(target_os = "linux") {
-    Some(".so")
-} else if cfg!(windows) {
-    Some(".dll")
-} else {
-    None
-};
+const SUFFIX: Option<&str> = if cfg!(target_os = "linux") { Some(".so") } else { None };
 
 /// Must match native/include/edwin-module.h in size, order, and calling convention.
 #[repr(C)]
@@ -159,49 +153,7 @@ impl Library {
     }
 }
 
-#[cfg(windows)]
-impl Library {
-    fn open(path: &Path) -> Result<Self, String> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::System::LibraryLoader::{
-            LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        };
-        let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        // Search dependent DLLs only beside the requested DLL and in System32.
-        let handle = unsafe {
-            LoadLibraryExW(
-                path.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if handle.is_null() {
-            Err(io::Error::last_os_error().to_string())
-        } else {
-            Ok(Self(handle))
-        }
-    }
-
-    fn symbol(&self, _path: &Path, name: &CStr) -> Option<*mut c_void> {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        };
-        unsafe {
-            let symbol = GetProcAddress(self.0, name.as_ptr().cast())? as *mut c_void;
-            let mut owner = ptr::null_mut();
-            // Exclude forwarded exports, without acquiring another reference.
-            let found = GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                symbol.cast(),
-                &mut owner,
-            );
-            (found != 0 && owner == self.0).then_some(symbol)
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(target_os = "linux"))]
 impl Library {
     fn open(_path: &Path) -> Result<Self, String> {
         Err("native modules are not supported on this platform".into())
@@ -219,10 +171,6 @@ impl Drop for Library {
         unsafe {
             libc::dlclose(self.0);
         }
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::Foundation::FreeLibrary(self.0);
-        }
     }
 }
 
@@ -230,31 +178,6 @@ fn invalid_path(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-#[cfg(windows)]
-fn check_local_path(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Component, Prefix};
-    use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_REMOTE};
-
-    let mut parts = path.components();
-    let drive = match parts.next() {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) if path.is_absolute() => drive,
-            _ => return Err(invalid_path("expected an absolute local module path")),
-        },
-        _ => return Err(invalid_path("expected an absolute local module path")),
-    };
-    if parts.as_path().as_os_str().encode_wide().any(|c| c == 0 || c == b':' as u16) {
-        return Err(invalid_path("invalid module path"));
-    }
-    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
-    if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
-        return Err(invalid_path("network module paths are not supported"));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
 fn check_local_path(path: &Path) -> io::Result<()> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if !path.is_absolute() || bytes.starts_with(b"//") {

@@ -143,13 +143,9 @@ struct StagedOutput { tmp: PathBuf, dst: PathBuf }
 impl StagedOutput {
     fn write(dst: PathBuf, bytes: &[u8]) -> io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::os::unix::fs::OpenOptionsExt;
         let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.create_new(true).write(true).mode(0o600);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = dst.with_file_name(format!(".edwin-pipe-{}-{id}", std::process::id()));
         if tmp == dst { return Err(io::Error::other("Output path is the staging path")); }
@@ -160,28 +156,14 @@ impl StagedOutput {
         result.map(|()| stage)
     }
 
-    #[cfg(unix)]
     fn publish(self) -> io::Result<()> {
         // Unlike rename, a hard link cannot replace an existing destination (even a symlink).
         std::fs::hard_link(&self.tmp, &self.dst)
     }
-
-    #[cfg(windows)]
-    fn publish(mut self) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let src: Vec<_> = self.tmp.as_os_str().encode_wide().chain([0]).collect();
-        let dst: Vec<_> = self.dst.as_os_str().encode_wide().chain([0]).collect();
-        if dst[..dst.len() - 1].contains(&0) { return Err(io::Error::other("Output path contains NUL")); }
-        // SAFETY: NUL-terminated paths. No REPLACE_EXISTING or cross-volume copying, including on FAT.
-        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 { return Err(io::Error::last_os_error()); }
-        self.tmp.clear(); // the name is no longer ours to remove
-        Ok(())
-    }
 }
 
 impl Drop for StagedOutput {
-    fn drop(&mut self) { if !self.tmp.as_os_str().is_empty() { let _ = std::fs::remove_file(&self.tmp); } }
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.tmp); }
 }
 
 #[derive(Default)]
@@ -420,11 +402,9 @@ fn run(
     } else if let Err(status) = remaining() {
         status
     } else {
-        let command = platform::command(&program).map(|mut command| {
-            command.args(args);
-            command
-        });
-        run_command(command, input, Stdin::CloseAfterInput, &remaining, state)
+        let mut command = platform::command(&program);
+        command.args(args);
+        run_command(Ok(command), input, Stdin::CloseAfterInput, &remaining, state)
     }
 }
 
@@ -448,11 +428,11 @@ fn run_command(
         let pipe_stdin = !input.chunks.is_empty() || !matches!(stdin, Stdin::CloseAfterInput);
         let pipes = Pipes::new(&mut command, pipe_stdin, false).map_err(Status::Error)?;
         remaining()?;
-        let (child, group) = platform::spawn(&mut command).map_err(spawn_error)?;
+        let child = command.spawn().map_err(spawn_error)?;
         // `command` drops here, including its copies of the child's pipe ends.
-        Ok((child, group, pipes))
+        Ok((child, pipes))
     };
-    let (mut child, group, mut pipes) = match spawn() {
+    let (mut child, mut pipes) = match spawn() {
         Ok(process) => process,
         Err(status) => return remaining().err().unwrap_or(status),
     };
@@ -476,7 +456,7 @@ fn run_command(
                 false
             };
             if !closed {
-                platform::terminate(&mut child, &group);
+                platform::terminate(&mut child);
             }
             match child.wait() {
                 Ok(_) => status,
@@ -497,7 +477,7 @@ fn run_command(
 }
 
 /// Blocking pipes for the child, nonblocking ends for Edwin. The interactive
-/// supervisor polls the same Unix pipe setup as the one-shot worker.
+/// supervisor polls the same pipe setup as the one-shot worker.
 pub(crate) struct Pipes {
     pub stdin: Option<PipeWriter>,
     pub output: [Option<PipeReader>; 2],
@@ -507,7 +487,7 @@ impl Pipes {
     pub(crate) fn new(command: &mut Command, pipe_stdin: bool, merge: bool) -> io::Result<Self> {
         let stdin = if pipe_stdin {
             let (rx, tx) = io::pipe()?;
-            platform::prepare_writer(&tx)?;
+            platform::nonblocking(&tx)?;
             command.stdin(Stdio::from(rx));
             Some(tx)
         } else {
@@ -520,11 +500,11 @@ impl Pipes {
             None
         } else {
             let (stderr, err) = io::pipe()?;
-            platform::prepare_reader(&stderr)?;
+            platform::nonblocking(&stderr)?;
             command.stderr(Stdio::from(err));
             Some(stderr)
         };
-        platform::prepare_reader(&stdout)?;
+        platform::nonblocking(&stdout)?;
         command.stdout(Stdio::from(out));
         Ok(Self { stdin, output: [Some(stdout), stderr] })
     }
@@ -533,7 +513,7 @@ impl Pipes {
         let mut progress = false;
         for (stream, reader) in self.output.iter_mut().enumerate() {
             let Some(pipe) = reader else { continue };
-            match platform::read_available(pipe, buf) {
+            match pipe.read(buf) {
                 Ok(0) => *reader = None,
                 Ok(n) => {
                     pending.lock().unwrap().append(stream, &buf[..n]);
@@ -622,19 +602,18 @@ fn would_wait(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
 
-#[cfg(unix)]
 mod platform {
     use super::*;
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    pub fn command(program: &OsStr) -> io::Result<Command> {
+    pub fn command(program: &OsStr) -> Command {
         let mut command = Command::new(program);
         command.process_group(0); // the editor handles terminal signals itself
-        Ok(command)
+        command
     }
 
-    pub fn ssh_command(program: &str) -> io::Result<Command> {
+    pub fn ssh_command(program: &str) -> Command {
         let mut command = Command::new(program);
         // Unlike process_group(0), setsid also detaches the controlling tty, including for
         // OpenSSH's ProxyJump subprocess. The new session still has a killable process group.
@@ -648,20 +627,17 @@ mod platform {
                 }
             });
         }
-        Ok(command)
+        command
     }
 
-    pub fn spawn(command: &mut Command) -> io::Result<(Child, ())> {
-        Ok((command.spawn()?, ()))
-    }
-
-    pub fn terminate(child: &mut Child, _: &()) {
+    pub fn terminate(child: &mut Child) {
         if !crate::sys::signal_process_group(child.id(), libc::SIGKILL) {
             let _ = child.kill();
         }
     }
 
-    fn nonblocking(fd: RawFd) -> io::Result<()> {
+    pub fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+        let fd = pipe.as_raw_fd();
         // SAFETY: these fcntl operations only read and update the live fd's status flags.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -671,163 +647,12 @@ mod platform {
         }
         Ok(())
     }
-
-    pub fn prepare_writer(pipe: &PipeWriter) -> io::Result<()> {
-        nonblocking(pipe.as_raw_fd())
-    }
-
-    pub fn prepare_reader(pipe: &PipeReader) -> io::Result<()> {
-        nonblocking(pipe.as_raw_fd())
-    }
-
-    pub fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize> {
-        pipe.read(buf)
-    }
-}
-
-#[cfg(windows)]
-mod platform {
-    use super::*;
-    use std::ffi::OsString;
-    use std::os::windows::io::{AsRawHandle, OwnedHandle};
-    use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-    use windows_sys::Win32::System::Pipes::{PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT};
-
-    pub fn command(program: &OsStr) -> io::Result<Command> {
-        Ok(Command::new(resolve(program, || std::env::var_os("PATH"))?))
-    }
-
-    // spawn_in_job also launches this command with CREATE_NO_WINDOW.
-    pub fn ssh_command(program: &str) -> io::Result<Command> {
-        command(OsStr::new(program))
-    }
-
-    fn resolve(program: &OsStr, search: impl FnOnce() -> Option<OsString>) -> io::Result<PathBuf> {
-        // Rust normally launches .bat/.cmd via cmd.exe. Always use an absolute
-        // .exe path, so CreateProcess cannot look in implicit search locations.
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "program must name a Windows .exe, not a batch file or other script",
-            )
-        };
-        let path = Path::new(program);
-        let Some(name) = path.file_name() else {
-            return Err(invalid());
-        };
-        if program.as_encoded_bytes().last().is_some_and(|&b| matches!(b, b' ' | b'.' | b'/' | b'\\'))
-            || name.eq_ignore_ascii_case(".bat")
-            || name.eq_ignore_ascii_case(".cmd")
-        {
-            return Err(invalid());
-        }
-        let suffixed;
-        let executable = match path.extension() {
-            Some(ext) if ext.eq_ignore_ascii_case("exe") => path,
-            None if name.eq_ignore_ascii_case(".exe") => path,
-            None => {
-                suffixed = {
-                    let mut name = program.to_owned();
-                    name.push(".exe");
-                    name
-                };
-                Path::new(&suffixed)
-            }
-            _ => return Err(invalid()),
-        };
-        if path.parent() != Some(Path::new("")) {
-            return std::path::absolute(executable);
-        }
-        let search = search();
-        search
-            .as_deref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .filter_map(|dir| std::path::absolute(dir.join(executable)).ok())
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("{} not found in PATH", program.to_string_lossy()))
-            })
-    }
-
-    pub fn spawn(command: &mut Command) -> io::Result<(Child, OwnedHandle)> {
-        // No kill-on-close: normal exit can leave browser/helpers running.
-        // On forced exit we explicitly terminate this job before waiting.
-        crate::sys::spawn_in_job(command, false)
-    }
-
-    pub fn terminate(child: &mut Child, job: &OwnedHandle) {
-        // SAFETY: the unnamed job handle is owned by this worker.
-        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-            let _ = child.kill();
-        }
-    }
-
-    pub fn prepare_writer(pipe: &PipeWriter) -> io::Result<()> {
-        // SAFETY: the live write handle is ours and the mode is only changed on this end.
-        if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &PIPE_NOWAIT, null(), null()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn prepare_reader(_pipe: &PipeReader) -> io::Result<()> {
-        Ok(()) // the read handles are probed before any ReadFile
-    }
-
-    pub fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize> {
-        let mut available = 0;
-        // SAFETY: the handle is live and only the available byte count is requested.
-        if unsafe {
-            PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
-        } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if available == 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        // There is no other reader, so these bytes cannot disappear before the read.
-        let n = (available as usize).min(buf.len());
-        pipe.read(&mut buf[..n])
-    }
-
-    #[test]
-    fn bare_names_use_only_directories_in_path() {
-        let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap();
-        let stem = exe.file_stem().unwrap();
-        for search in [None, Some(OsString::from(";;"))] {
-            assert_eq!(
-                resolve(name, || search).unwrap_err().kind(),
-                io::ErrorKind::NotFound
-            );
-        }
-
-        let search = || Some(std::env::join_paths([exe.parent().unwrap()]).unwrap());
-        let absolute = std::path::absolute(&exe).unwrap();
-        assert_eq!(resolve(name, search).unwrap(), absolute);
-        assert_eq!(resolve(stem, search).unwrap(), absolute);
-
-        let explicit = Path::new(".").join(name);
-        assert_eq!(
-            resolve(explicit.as_os_str(), || None).unwrap(),
-            std::path::absolute(&explicit).unwrap()
-        );
-        assert_eq!(
-            resolve(OsStr::new("script.cmd"), search).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn raw_file_publishes_only_at_successful_poll_and_never_replaces() {
         let dir = std::env::temp_dir().join(format!("edwin-pipe-test-{}", std::process::id()));
@@ -951,7 +776,6 @@ mod tests {
         assert_eq!(pending.take(0, true, false).len(), 2 * SSH_POLL_LIMIT);
     }
 
-    #[cfg(unix)]
     #[test]
     fn query_stdin_probe() {
         use std::os::fd::AsRawFd;
@@ -970,7 +794,6 @@ mod tests {
         assert_eq!(stdin.read_line(&mut String::new()).unwrap(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn query_stdin_stays_open_until_cancellation() {
         use std::os::unix::net::UnixListener;
@@ -995,14 +818,10 @@ mod tests {
                 }
                 deadline.checked_duration_since(Instant::now()).ok_or(Status::Timeout)
             };
-            let command = platform::ssh_command(std::env::current_exe().unwrap().to_str().unwrap())
-                .map(|mut command| {
-                    command.args(["--exact", &probe, "--nocapture"])
-                        .env("EDWIN_TEST_PROGRAM_STDIN_GATE", &gate);
-                    command
-                });
+            let mut command = platform::ssh_command(std::env::current_exe().unwrap().to_str().unwrap());
+            command.args(["--exact", &probe, "--nocapture"]).env("EDWIN_TEST_PROGRAM_STDIN_GATE", &gate);
             let mode = if keep_stdin { Stdin::KeepOpen } else { Stdin::CloseAfterInput };
-            let status = run_command(command, Upload::default(), mode, &remaining, &state);
+            let status = run_command(Ok(command), Upload::default(), mode, &remaining, &state);
             let stdout = &state.pending.get_mut().unwrap().output[0];
             let stdout = String::from_utf8_lossy(stdout);
             if keep_stdin {

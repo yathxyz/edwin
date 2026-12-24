@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-pub(crate) use platform::{ensure_dir, publish, require_supported, sync_dir, sync_tree};
+pub(crate) use platform::{ensure_dir, publish, sync_dir, sync_tree};
 
 /// Do not switch the active pointer until the version and its directory entry are durable.
 pub(crate) fn publish_current(
@@ -10,19 +10,15 @@ pub(crate) fn publish_current(
     to: &Path,
     version_barrier: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    require_supported()?;
     version_barrier()?;
     publish(from, to)
 }
 
-#[cfg(unix)]
 mod platform {
     use std::fs::{self, DirBuilder, File, OpenOptions};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::Path;
-
-    pub(crate) fn require_supported() -> Result<(), String> { Ok(()) }
 
     fn parent_dir(path: &Path) -> Option<&Path> {
         path.parent()
@@ -246,28 +242,6 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
-mod platform {
-    use std::path::Path;
-
-    pub(crate) fn require_supported() -> Result<(), String> {
-        // MoveFileExW's WRITE_THROUGH explicitly guarantees flushing copy/delete moves, not
-        // the parent directories of an atomic same-volume rename. A volume flush requires admin.
-        Err("Durable managed-module changes are not supported on this platform: no supported directory flush".into())
-    }
-
-    pub(crate) fn sync_tree(_: &Path, check: &impl Fn() -> Result<(), String>) -> Result<(), String> {
-        check()?;
-        require_supported()
-    }
-
-    pub(crate) fn sync_dir(_: &Path) -> Result<(), String> { require_supported() }
-
-    pub(crate) fn ensure_dir(_: &Path) -> Result<(), String> { require_supported() }
-
-    pub(crate) fn publish(_: &Path, _: &Path) -> Result<(), String> { require_supported() }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -296,23 +270,4 @@ mod tests {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
 
-    #[cfg(not(unix))]
-    #[test]
-    fn unsupported_platform_rejects_persistent_mutation() {
-        use super::*;
-        let temp = TempDir::new();
-        let from = temp.0.join("from");
-        let to = temp.0.join("to");
-        fs::write(&from, b"contents").unwrap();
-        for e in [
-            sync_tree(&from, &|| Ok(())).unwrap_err(),
-            ensure_dir(&to).unwrap_err(),
-            publish(&from, &to).unwrap_err(),
-            publish_current(&from, &to, || panic!("unsupported platform must not run the version barrier")).unwrap_err(),
-        ] {
-            assert!(e.contains("not supported"));
-        }
-        assert_eq!(fs::read(&from).unwrap(), b"contents");
-        assert!(!to.exists());
-    }
 }

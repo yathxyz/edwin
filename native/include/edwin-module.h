@@ -4,11 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-# define EDWIN_MODULE_EXPORT __declspec(dllexport)
-#else
-# define EDWIN_MODULE_EXPORT __attribute__((visibility("default")))
-#endif
+#define EDWIN_MODULE_EXPORT __attribute__((visibility("default")))
 
 #ifdef __cplusplus
 extern "C" {

@@ -4,7 +4,7 @@
 //!
 //! Each test starts its own Xvfb. Without Xvfb, xdotool or xprop, or without a GPU adapter (lavapipe will do), the
 //! tests say so and pass, unless EDWIN_TEST_REQUIRE_GUI is set (the package's check sets it): then they fail.
-#![cfg(all(unix, feature = "gui"))]
+#![cfg(feature = "gui")]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

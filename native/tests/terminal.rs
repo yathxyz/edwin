@@ -5,8 +5,6 @@
 //! Each test runs the binary on a pty in its own directory, answers the terminal queries as a terminal
 //! would (DA1, background colour), types keys and waits for the exit status.
 
-#![cfg(unix)]
-
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -1410,7 +1408,6 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
     #[track_caller]
@@ -1847,7 +1844,6 @@ fn side_diff_takes_crlf_from_mixed_input_without_doubling_cr() {
     assert_eq!(t.exit(), 0);
 }
 
-#[cfg(unix)]
 #[test]
 fn side_diff_preserves_symlink_target_format_on_save() {
     let d = workdir("side-diff-link-format");

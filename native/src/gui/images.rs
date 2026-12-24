@@ -1,9 +1,7 @@
 //! The GUI's one local image worker. No filesystem access or pixel decoding on the editor thread.
 
 use crate::natives::read_regular_bytes;
-#[cfg(not(windows))]
-use crate::sys;
-use crate::sys::Wake;
+use crate::sys::{self, Wake};
 use png::{ColorType, Transformations};
 use std::ffi::OsString;
 use std::fs;
@@ -13,9 +11,6 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use winit::event_loop::EventLoopProxy;
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
-
-#[cfg(windows)]
-mod windows;
 
 pub(super) const MAX_TEXTURE_DIMENSION: u32 = 1024;
 
@@ -71,7 +66,6 @@ impl Worker {
     }
 }
 
-#[cfg(not(windows))]
 fn local_path(path: &Path) -> Result<(), &'static str> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if !path.is_absolute() || bytes.starts_with(b"/ssh:") || bytes.starts_with(b"//") {
@@ -84,7 +78,6 @@ fn io_error(e: io::Error) -> String {
     format!("Cannot read inline image: {e}")
 }
 
-#[cfg(not(windows))]
 fn open_image(path: &Path) -> Result<fs::File, String> {
     local_path(path)?;
     // Refuse special names before opening; the shared opener and reader also check the handle.
@@ -92,15 +85,6 @@ fn open_image(path: &Path) -> Result<fs::File, String> {
         return Err(NOT_REGULAR.into());
     }
     sys::open_for_read(path, true).map_err(io_error)
-}
-
-#[cfg(windows)]
-fn open_image(path: &Path) -> Result<fs::File, String> {
-    windows::open(path).map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidInput => NOT_LOCAL.into(),
-        io::ErrorKind::IsADirectory => NOT_REGULAR.into(),
-        _ => io_error(e),
-    })
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
