@@ -1,5 +1,5 @@
 //! Indexes and transactions for the desktop's managed module store. No downloaded code is evaluated here.
-use crate::module_durability::{ensure_dir, publish, publish_current, require_supported, sync_dir, sync_tree};
+use crate::module_durability::{ensure_dir, publish, publish_current, sync_dir, sync_tree};
 use crate::module_payload::{fetch_https, unpack_tar, validate_url};
 use semver::Version;
 use serde::de::{self, MapAccess, Visitor};
@@ -82,7 +82,7 @@ enum Request {
     IndexUpdate,
 }
 
-// Windows recognizes these basenames even when followed by an extension.
+// Module names stay portable: Windows recognizes these basenames even when followed by an extension.
 fn reserved(s: &str) -> bool {
     let base = s.split('.').next().unwrap_or(s);
     matches!(base, "con" | "prn" | "aux" | "nul")
@@ -104,15 +104,15 @@ fn name_ok(name: &str) -> Result<()> {
 }
 
 fn native_suffix() -> Option<&'static str> {
-    if cfg!(windows) { Some(".dll") } else if cfg!(target_os = "linux") { Some(".so") } else { None }
+    if cfg!(target_os = "linux") { Some(".so") } else { None }
 }
 
 fn format_of(source: &str) -> Result<&'static str> {
     let path = source.get(8..).and_then(|rest| rest.split(['?', '#']).next())
         .and_then(|url| url.split_once('/')).map_or("", |(_, path)| path);
-    [".scm", ".tar", ".so", ".dll"]
+    [".scm", ".tar", ".so"]
         .into_iter().find(|ext| path.ends_with(ext))
-        .ok_or_else(|| "Module source must end in .scm, .so, .dll or .tar".into())
+        .ok_or_else(|| "Module source must end in .scm, .so or .tar".into())
 }
 
 impl Entry {
@@ -222,19 +222,10 @@ impl Job {
 }
 
 fn io_at(path: &Path, e: io::Error) -> String { format!("{}: {e}", path.display()) }
-fn reparse(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
-    }
-    #[cfg(not(windows))]
-    meta.file_type().is_symlink()
-}
 
 fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if reparse(&m) => Err(format!("Managed module path is a link: {}", path.display())),
+        Ok(m) if m.file_type().is_symlink() => Err(format!("Managed module path is a link: {}", path.display())),
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_at(path, e)),
@@ -265,14 +256,9 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 fn mkdir(path: &Path) -> Result<()> { fs::create_dir(path).map_err(|e| io_at(path, e)) }
 
 fn private_dir() -> DirBuilder {
-    let builder = DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
-    };
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
     builder
 }
 
@@ -480,7 +466,6 @@ impl Manager {
     }
 
     fn apply(&self, plan: Plan, fetch: &Fetcher<'_>, job: &Job) -> Result<String> {
-        require_supported()?;
         let Plan { name, entry, index, provenance, requested_version, old } = plan;
         let requested = requested_version.as_deref();
         let approved_retained = matches!(provenance, Provenance::Retained);
@@ -554,7 +539,6 @@ impl Manager {
     }
 
     fn remove(&self, name: &str, job: &Job) -> Result<Vec<String>> {
-        require_supported()?;
         name_ok(name)?;
         if self.current(name)?.is_none() { return Err(format!("Module {name} is not installed")); }
         let stage = self.stage()?;
@@ -584,7 +568,6 @@ impl Manager {
     }
 
     fn refresh(&self, fetch: &Fetcher<'_>, job: &Job) -> Result<usize> {
-        require_supported()?;
         job.check()?;
         let bytes = fetch(INDEX_URL, INDEX_BYTES, &job.cancelled)?;
         let index = parse_index(&bytes)?;
@@ -649,11 +632,8 @@ fn json<T: Serialize>(v: &T) -> Result<String> { serde_json::to_string(v).map_er
 
 fn manager() -> Result<Manager> {
     let env_path = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = env_path("XDG_DATA_HOME").or_else(|| {
-        if cfg!(windows) {
-            env_path("LOCALAPPDATA").or_else(|| env_path("USERPROFILE").map(|p| p.join("AppData/Local")))
-        } else { env_path("HOME").map(|p| p.join(".local/share")) }
-    }).ok_or("Cannot locate the user data directory for managed modules")?;
+    let base = env_path("XDG_DATA_HOME").or_else(|| env_path("HOME").map(|p| p.join(".local/share")))
+        .ok_or("Cannot locate the user data directory for managed modules")?;
     Ok(Manager::new(base.join("edwin")))
 }
 
@@ -669,10 +649,8 @@ pub(crate) fn run(request: &str, job: &Job) -> Result<String> {
     job.check()?;
     match request {
         Request::List => json(&m.list()?),
-        Request::Plan { name, update, version, indexes } => {
-            require_supported()?;
-            json(&m.plan(name, update, version, &indexes, &fetch_https, job)?)
-        }
+        Request::Plan { name, update, version, indexes } =>
+            json(&m.plan(name, update, version, &indexes, &fetch_https, job)?),
         Request::Apply { plan } => json(&m.apply(plan, &fetch_https, job)?),
         Request::Remove { name } => json(&m.remove(&name, job)?),
         Request::IndexUpdate => json(&m.refresh(&fetch_https, job)?),

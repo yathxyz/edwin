@@ -75,8 +75,6 @@ impl Dir {
         let flags = libc::O_PATH | libc::O_NOFOLLOW;
         #[cfg(target_os = "macos")]
         let flags = libc::O_EVTONLY | libc::O_SYMLINK;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
         let name = c_name(name)?;
         // The metadata descriptor names the link itself, not its target.
         from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) })
@@ -105,10 +103,7 @@ impl Dir {
             target.file.as_raw_fd(), dst.as_ptr(), libc::RENAME_NOREPLACE) };
         #[cfg(target_os = "macos")]
         let result = unsafe { libc::renameatx_np(self.file.as_raw_fd(), src.as_ptr(), target.file.as_raw_fd(), dst.as_ptr(), libc::RENAME_EXCL) };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if result == 0 { Ok(()) } else { Err(Error::last_os_error()) }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Err(ErrorKind::Unsupported.into())
     }
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
@@ -127,8 +122,6 @@ impl Dir {
         let search = libc::O_PATH;
         #[cfg(target_os = "macos")]
         let search = libc::O_SEARCH;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let search = libc::O_RDONLY;
         // SAFETY: name is NUL terminated, and no create flag is set.
         let file = from_fd(unsafe { libc::open(name.as_ptr(), search | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
         let m = file.metadata()?;
@@ -195,8 +188,6 @@ impl Dir {
             Access::Metadata => (libc::O_PATH, 0),
             #[cfg(target_os = "macos")]
             Access::Metadata => (libc::O_EVTONLY, 0),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Access::Metadata => (libc::O_RDONLY, 0),
             Access::Read => (libc::O_RDONLY, 0),
             Access::Write => (libc::O_RDWR, 0),
             Access::Stage { mode } => (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode),
@@ -234,8 +225,6 @@ impl Dir {
         let access = OFlags::PATH;
         #[cfg(target_os = "macos")]
         let access = OFlags::from_bits_retain(libc::O_EVTONLY as _);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let access = OFlags::RDONLY;
         let file = match openat(&self.file, &*name, access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(e) => { self.remove_created_dir(&name, &created)?; return Err(e.into()) }
@@ -321,7 +310,6 @@ impl Stage {
         let src = self.dir.file.as_raw_fd();
         let dir = parent.file.as_raw_fd();
         if !replacing {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if use_exclusive_rename() {
                 // Try a native no-replace rename first (works on filesystems without hard links).
                 // SAFETY: relative NUL-terminated names and a live directory descriptor.
@@ -369,7 +357,6 @@ impl Stage {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn use_exclusive_rename() -> bool {
     #[cfg(test)]
     return !super::tests::LINK_FALLBACK.replace(false);

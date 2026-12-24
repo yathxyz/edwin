@@ -108,7 +108,6 @@ are controlled by the terminal.
   In a daemon client, run these commands with `M-x`, or evaluate the Scheme forms with
   `M-x eval-in-frame`; `M-:` evaluates on the daemon, not in the window.
 - Native image paths are local to the client and relative to the document when it has a file name.
-  Windows previews reject network drives, `SUBST` aliases, and paths through junctions or symlinks.
   In the browser, use `M-x inline-image-grant-file` and refer to that file by its bare name, or use
   `M-x inline-image-grant-directory` and refer to files by paths relative to the picked directory.
   Browser grants last until the page closes; the page neither maps absolute paths nor fetches links.
@@ -337,19 +336,16 @@ it refuses the save. Linux also pins the parent directory. On other hosts edwind
 the canonical parent by name; this is **not** a pinned rename. No host locks out external
 writers between the last check and replacement.
 
-An explicit Unix save can still fill a previously visited **empty** file whose mode was
+An explicit save can still fill a previously visited **empty** file whose mode was
 narrowed to owner-write-only (`0200`). The daemon verifies the original empty-byte receipt,
 inode, single link, owner, group, size and modification time, and keeps `0200`. The same
 parent may have lost access bits but not gained any or changed its sticky/set-ID bits.
 It must still allow writing and searching. If edwind cannot get a handle to sync that
 directory, it refuses before changing the file. Autosave and export do not use this exception.
 
-On Unix, edwind keeps staged bytes owner-only and syncs the containing directory. If
+edwind keeps staged bytes owner-only and syncs the containing directory. If
 the file was written but its final state or durability cannot be confirmed, inspect the
-file and revert before saving again. On Windows, ordinary edwind saves inherit the target
-directory's ACL: use a private directory for sensitive files. Node cannot promise a private
-stage in a shared Windows directory, verify ACL changes, or sync directory entries there.
-These limits concern the Node daemon, not the native Windows editor's checked writer.
+file and revert before saving again.
 Guarded excerpt saves and checked Babel exports through edwind still require Linux directory handles.
 
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
@@ -401,17 +397,15 @@ and honor Git exclusions when Git is available on the remote host. `C-g` cancels
 project-file listing and stops its SSH request.
 Compile, shell commands, formatters, local version control and language servers do not run against SSH paths.
 
-Edwin uses the system OpenSSH client (`ssh.exe` on Windows) and the user's SSH config and agent.
+Edwin uses the system OpenSSH client and the user's SSH config and agent.
 The remote system needs a POSIX login shell and `python3` (3.8 or later). Edwin sends a helper with
 each operation. Linux provides the ACL checks and atomic no-clobber renames; a host without the
 needed filesystem primitives refuses the affected operation. Accept the host key and arrange
 noninteractive authentication before opening files. OpenSSH runs with `BatchMode=yes`, no local
-controlling terminal on Unix, and `SSH_ASKPASS_REQUIRE=never` inherited by `ProxyJump`. Custom
+controlling terminal, and `SSH_ASKPASS_REQUIRE=never` inherited by `ProxyJump`. Custom
 `ProxyCommand` launchers remain responsible for not prompting.
-On Unix, SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
-timeout. Edwin asks masters to exit when it retires their connections or shuts down. Windows uses
-the same `EDWIN_SSH`/`ssh.exe` route without multiplexing because Microsoft OpenSSH does not
-provide it. The file client is not available to browser frames or a client attached to a remote edwind.
+SSH reuses a private `ControlMaster` socket per destination and port, with a 60-second idle
+timeout. Edwin asks masters to exit when it retires their connections or shuts down. The file client is not available to browser frames or a client attached to a remote edwind.
 
 Reads show progress. `C-g` abandons a foreground wait; cancel the transfer in `*Jobs*` to
 stop it. Remote project search stops on channel close and has a 30-second server-side
@@ -466,85 +460,39 @@ hard links. For the same capability in a source checkout, run `npm run --prefix 
 with node-gyp's Python and C/C++ toolchain installed. Without the binding, first saves require hard links.
 
 The strip step also prepares the shared AI modules for native V8. Direct Cargo
-builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
+builds need the libcurl linker library.
 
 On macOS, use `cargo build --locked --no-default-features` from `native/` for
 the terminal editor. This build supports local pipes and PTYs; the Unix GUI
 host uses Linux window-system interfaces.
 
-## Rust desktop on Windows
+## Rust desktop
 
-The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
-Windows CI checks and links both the terminal-only and GUI-enabled builds, then requires `edwin.exe --version`
-to load the V8 snapshot and print the Edwin release version. To build locally, strip the JavaScript as above and run
-`cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use Rust 1.100 or newer
-with the native MSVC toolchain and omit `--target` so `native/.cargo/config.toml` selects V8's static release
-CRT for the snapshot builder as well as the executable.
-
-Run `edwind` separately. `edwinclient.exe` can target a running local daemon at
-`\\.\pipe\edwin-USERNAME-edit`, or at a named pipe selected with `EDWIN_SOCKET` or `--socket`.
+The desktop program is released for Linux only. Windows is not supported.
+The snapshot builder and the desktop binary share the platform host in `native/src/sys/`. To build locally,
+strip the JavaScript as above and run `cargo build --locked` from `native/` (`--no-default-features` for
+terminal-only). Use Rust 1.100 or newer.
 
 The streaming child-process backend is available on Linux and in the terminal-only macOS build.
-LSP, Git/Jujutsu buffers, compile, grep, shell commands, and formatters require that backend;
-the interactive Git editor bridge also uses POSIX shell and file-descriptor conventions.
-Tree-sitter's grammar bundle currently uses Unix `.so` libraries,
-and the external opener requires `xdg-open`. Those paths are disabled on Windows; Brain still uses the
-cross-platform argv runner.
+LSP, Git/Jujutsu buffers, compile, grep, shell commands, and formatters require that backend.
 
-For a Linux edwind, run `edwin.exe --remote user@host:/run/user/1000/edwin/edit.sock journal.md`.
-To make it the default in PowerShell, set `$env:EDWIN_SOCKET = 'ssh://user@host/run/user/1000/edwin/edit.sock'`.
-Edwin runs `ssh.exe` from `PATH` in batch mode; set up keys and accept the host key first. To use WSL SSH,
-set `$env:EDWIN_SSH = 'wsl.exe ssh'`. Edwin splits the override on spaces without shell quoting, so a program
-path containing spaces cannot be given this way. Put the executable on `PATH` and use its name instead.
-
-Native file saves sync a temporary sibling and rename it over the old file. The replacement inherits the
-directory's ACL and replaces the named entry rather than updating other hard links or following symlinks.
-New directories inherit Windows ACLs rather than Unix modes.
-`edwin.exe` uses the attached Windows console: raw VT input, Unicode VT output, and the visible viewport
-size. It polls the viewport every 100 ms for resize notifications because changes to the visible window
-need not change the console buffer size. CI requires console logic unit tests and attempts experimental
-ConPTY smoke tests separately, including SSH attach, reconnect, and startup failure. Terminal suspend/resume,
-general process signal handling, and starting a local edwind with `--daemon`, `--fg-daemon`, or `-a` are not
-supported on Windows.
-
-### Releasing for Windows
-
-The Windows release version is `[package].version` in `native/Cargo.toml`. Update it and refresh
-`native/Cargo.lock` before pushing `vVERSION`. The tag must match. The **Windows release** workflow also
-accepts `VERSION` (without `v`) on manual dispatch, which builds the artifacts but never publishes a release.
-The archive's `VERSION` file and `edwin.exe --version` carry that version.
-
-To build and package locally on Windows x64, use PowerShell 7.4+, Node 24, stable MSVC Rust and the Visual
-Studio x64 C++ build tools (including their redistributable files). From the repository root:
-
-```powershell
-npm ci --prefix server --omit=dev --ignore-scripts --no-bin-links
-npm run --prefix server build:rename
-node tools/strip.mts --in-place src native/js
-cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
-./tools/package-windows.ps1 -OutputDirectory ../edwin-windows
-```
-
-Scoop downloads `edwin-VERSION-windows-x64.zip` from `vVERSION`; its `.sha256` companion contains only the
-lowercase digest. The editor embeds its V8 snapshot, ICU data and shipped sources. The native host
-reads shipped Scheme text on demand from the binary rather than preloading it into the snapshot.
-The archive includes the app-local MSVC runtime. `edwind.cmd` uses the packaged `server/` (with production `node_modules`),
-`src/` (with stripped JavaScript) and `scm/`. It needs Node 22.19.0 or newer on `PATH` (Node 24 is used
-in CI), and takes the usual `--config` argument. Node is not included.
+For an edwind on another machine, run `edwinclient --remote user@host:/run/user/1000/edwin/edit.sock journal.md`,
+or make it the default with `EDWIN_SOCKET=ssh://user@host/run/user/1000/edwin/edit.sock`.
+Edwin runs `ssh` from `PATH` in batch mode; set up keys and accept the host key first. `EDWIN_SSH` names
+another launcher, split on spaces without shell quoting, so a program path containing spaces cannot be
+given this way. Put the executable on `PATH` and use its name instead.
 
 ## Brain: notes and tasks
 
 Desktop Edwin uses the **`brain` command-line client** for Brain commands. Install it on the
-desktop's `PATH`; the pinned nixpkgs does not package it, and the Windows archive does not
-include it. Both standalone and attached desktop frames launch it on the desktop.
-Plain `edwin.exe` works without starting Node or edwind. Windows needs a real `.exe`
-(not a `.cmd` or `.bat` file); a Python installation can use `python.exe` as the executable:
+desktop's `PATH`; the pinned nixpkgs does not package it. Both standalone and attached desktop frames launch it on the desktop.
+Plain `edwin` works without starting Node or edwind. A Python installation can use `python3` as the executable:
 
 ```scheme
 (require 'brain)
-(set! brain-program '("C:/Program Files/Python/python.exe" "-X" "utf8" "C:/Brain/brain_cli.py"))
+(set! brain-program '("python3" "-X" "utf8" "/opt/brain/brain_cli.py"))
 ;; Or a single executable, with no quoting around spaces inside the string:
-;; (set! brain-program "C:/Program Files/Brain/brain.exe")
+;; (set! brain-program "/opt/Brain client/brain")
 (set! brain-timeout 15)                 ; seconds; login gets at least five minutes
 (set! brain-note-tags '("private"))     ; use a hiding tag your Brain identity can write
 ```

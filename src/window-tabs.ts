@@ -117,7 +117,7 @@ function cancelClosedProject(project: string | null | undefined) {
 
 function label(tab: EdTab, project?: string | null) {
   const root = tab.project === undefined ? project : tab.project;
-  return (tab.name || root?.replace(/[/\\]+$/, '').split(/[/\\]/).pop() || tab.sel?.buffer.name || 'Tab')
+  return (tab.name || root?.replace(/\/+$/, '').split('/').pop() || tab.sel?.buffer.name || 'Tab')
     .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
 }
 function items(f: EdFrameState): EdTabItem[] {

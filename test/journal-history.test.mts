@@ -174,7 +174,7 @@ test('disk history outside writable roots cannot be read or restored before or a
   } finally { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); }
 });
 
-test('history reauthorizes a loaded file whose path now resolves outside writable roots', { skip: process.platform === 'win32' }, async () => {
+test('history reauthorizes a loaded file whose path now resolves outside writable roots', async () => {
   const dir = makeDir({ writablePaths: [] }), id = 'redirected.txt';
   const file = path.join(dir.dirs.notes, id), outside = path.join(dir.dirs.home, id);
   fs.writeFileSync(file, firstText);

@@ -4062,9 +4062,9 @@ D('require', 'feature [filename]', 'Load FEATURE unless provided. Search load-pa
   if (featureList.includes(f)) return f;
   const explicit = file !== undefined && file !== false;
   const name = explicit ? str(file, 'require') : feature.name + '.scm';
-  const nativeFile = explicit && /\.(?:so|dll|dylib)$/i.test(name);
+  const nativeFile = explicit && /\.(?:so|dylib)$/i.test(name);
   const modules = nativeFile ? moduleHost() : hooks.modules;
-  const absolute = name.startsWith('/') || (nativeFile && /^(?:~[/\\]|[a-z]:[/\\]|\\\\|[a-z][a-z\d+.-]*:\/\/)/i.test(name));
+  const absolute = name.startsWith('/') || (nativeFile && /^(?:~\/|[a-z][a-z\d+.-]*:\/\/)/i.test(name));
   const moduleName = modules && !explicit && !/[/\\:\0]/.test(feature.name) ? feature.name + modules.suffix : null;
   const dirs = absolute ? [''] : arr(gbox('load-path').value || NIL).map(d => str(d, 'require'));
   // Hand-placed modules keep load-path precedence. Consult the managed store only as a fallback.

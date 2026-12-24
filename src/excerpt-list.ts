@@ -288,8 +288,7 @@ type TangleFence = { open: number; width: number; close: number | null; closeWid
 type TanglePlan = { runs: BabelTangleRun[]; pieces: EdExcerptPiece[]; fences: Map<number, TangleFence>; destinations?: EdBuffer[] };
 const newTargetFormat: EdFileFormat = { encoding: 'utf-8', eol: 'lf', bom: false, binary: false };
 function tangleFile(b: EdBuffer) {
-  const file = b.shared ? b.meta?.file : b.file;
-  return file && /^[a-z]:\\/i.test(file) ? file.replace(/\\/g, '/') : file;
+  return b.shared ? b.meta?.file : b.file;
 }
 function visitedIdentity(b: EdBuffer) {
   if (b.shared) return Ed.sync.state === 'online' && !b.meta?.diskChanged && b.sver !== undefined && b.sver >= 0 ? b.meta?.fileIdentity : null;

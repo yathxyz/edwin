@@ -20,14 +20,13 @@ const hadToolTraffic = (raw: unknown) => {
 
 export function standalonePiStorage(owner: AiOwner, state: string, denied: (file: string) => boolean) {
   const { __n: N, EdNativeHost: H } = globalThis;
-  const same = (a: string, b: string) => N.windows() ? a.toLowerCase() === b.toLowerCase() : a === b;
   const lexical = H.join(state, PI_SESSION_DIR), dir = H.join(H.truename(state), PI_SESSION_DIR);
   const config = owner.files.config && H.truename(owner.files.config);
   function directory(create: boolean): boolean {
-    if (denied(lexical) || denied(dir) || !same(H.truename(dir), dir)) throw new Error('Pi state directory is unavailable');
+    if (denied(lexical) || denied(dir) || H.truename(dir) !== dir) throw new Error('Pi state directory is unavailable');
     if (create && N.pathAbsent(dir)) N.mkdirs(dir, 0o700);
     if (N.pathAbsent(dir)) return false;
-    if (N.lstat(dir)?.kind !== 'dir' || !same(H.truename(dir), dir)) throw new Error('Pi state directory is not a local directory');
+    if (N.lstat(dir)?.kind !== 'dir' || H.truename(dir) !== dir) throw new Error('Pi state directory is not a local directory');
     return true;
   }
   function fileOf(name: string) {
@@ -37,7 +36,7 @@ export function standalonePiStorage(owner: AiOwner, state: string, denied: (file
     return H.join(dir, leaf);
   }
   function stamp(file: string): string | null {
-    if (denied(file) || (config && same(file, config)) || !same(H.truename(file), file)) throw new Error('Pi state path is refused');
+    if (denied(file) || (config && file === config) || H.truename(file) !== file) throw new Error('Pi state path is refused');
     if (N.pathAbsent(file)) return null;
     if (N.lstat(file)?.kind !== 'file') throw new Error('Pi state is not a regular file');
     owner.files.checkNamed(file);

@@ -27,7 +27,6 @@ mod natives;
 #[allow(dead_code)]
 #[path = "src/open.rs"]
 mod open;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 #[path = "src/proc.rs"]
 mod proc;
@@ -40,7 +39,6 @@ mod snapshot;
 #[allow(dead_code)]
 #[path = "src/sources.rs"]
 mod sources;
-#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "src/syntax.rs"]
 mod syntax;
@@ -124,7 +122,7 @@ fn main() {
     );
     // The snapshot takes no library, and keeps no path, from whoever builds it.
     std::env::set_var("HOME", "/nonexistent");
-    for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "USERPROFILE"] {
+    for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
         std::env::remove_var(name);
     }
     let blobs = std::thread::Builder::new()

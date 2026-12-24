@@ -1,13 +1,10 @@
 use super::*;
-#[cfg(unix)]
 use std::cell::RefCell;
 
 const EXAMPLE: &[u8] = include_bytes!("../../modules/example/1.0.0/edwin-example.scm");
 const NAME: &str = "edwin-example";
-#[cfg(unix)]
 const EXTRA_INDEX: &str = "https://modules.example.test/index.json";
 
-#[cfg(unix)]
 fn install_plan(manager: &Manager) -> Plan {
     manager.plan(NAME.into(), false, None, &[], &|_, _, _| panic!("built-in lookup fetched"), &Job::default()).unwrap()
 }
@@ -44,7 +41,6 @@ fn index_parses_shipped_bytes_and_rejects_ambiguous_or_unsafe_fields() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn install_update_remove_the_managed_versions_only() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -98,7 +94,6 @@ fn install_update_remove_the_managed_versions_only() {
     assert_eq!(fs::read(hand_placed).unwrap(), b"hand-placed");
 }
 
-#[cfg(unix)]
 #[test]
 fn writer_can_reacquire_store_lock_while_inherited_descriptor_is_open() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -113,7 +108,6 @@ fn writer_can_reacquire_store_lock_while_inherited_descriptor_is_open() {
     drop(inherited);
 }
 
-#[cfg(unix)]
 #[test]
 fn additional_index_is_used_only_on_lookup_and_pinned_for_update() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -137,7 +131,6 @@ fn additional_index_is_used_only_on_lookup_and_pinned_for_update() {
     assert!(rows.iter().any(|r| r.name == "extra" && r.available.is_none() && r.installed.is_some()));
 }
 
-#[cfg(unix)]
 #[test]
 fn failed_or_cancelled_install_leaves_no_stage_or_managed_store() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -176,7 +169,6 @@ fn malformed_remote_fields_are_literal_in_diagnostics() {
     assert!(!shown.chars().any(|c| c.is_control() || c == '\u{202e}'), "{shown:?}");
 }
 
-#[cfg(unix)]
 #[test]
 fn refreshed_index_preserves_official_ownership_of_dropped_names() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -204,7 +196,6 @@ fn refreshed_index_preserves_official_ownership_of_dropped_names() {
     assert!(restarted.list().unwrap().is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn implicit_rollback_fails_and_explicit_retained_version_needs_no_network() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();
@@ -232,7 +223,6 @@ fn implicit_rollback_fails_and_explicit_retained_version_needs_no_network() {
     assert_eq!(m.current(NAME).unwrap().unwrap().entry.version, "1.0.0");
 }
 
-#[cfg(unix)]
 #[test]
 fn publication_rechecks_update_after_another_writer_advances_current() {
     let tmp = Stage::new(&std::env::temp_dir()).unwrap();

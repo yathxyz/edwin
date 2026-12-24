@@ -2,13 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { canonicalFilePath, decodePathName, directoryNames, PathError } from './paths.mts';
+import { canonicalFilePath, decodePathName, PathError } from './paths.mts';
 import { tryExclusiveRename } from './exclusive-rename.mts';
 import { textBlocks } from './save-blocks.mts';
 import { runSaveAsync, runSaveSync, type SaveSteps } from './save-io.mts';
 import '../src/file-codec.ts';
-
-const windows = process.platform === 'win32';
 
 export const BIG = 32 * 1024 * 1024;
 
@@ -70,8 +68,8 @@ export function withRegularRead<T>(real: string, use: (fd: number, stat: fs.Stat
     return stat;
   };
   check(followSymlink ? fs.statSync(real) : fs.lstatSync(real));
-  const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) |
-    (followSymlink ? 0 : (fs.constants.O_NOFOLLOW ?? 0)));
+  const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK |
+    (followSymlink ? 0 : fs.constants.O_NOFOLLOW));
   try { return use(fd, check(fs.fstatSync(fd))); } finally { fs.closeSync(fd); }
 }
 
@@ -130,11 +128,11 @@ export class SaveDirectoryHandles {
   // may still be unwinding when shutdown releases the registry.
   private readonly dirs = new Map<string, { fd: number; refs: number }>();
   remember(real: string, revision: SaveRevision | undefined): void {
-    if (windows || revision?.content !== emptyDigest) return;
+    if (revision?.content !== emptyDigest) return;
     const key = parentKey(revision.parent);
     if (this.dirs.has(key)) return;
     let fd: number;
-    try { fd = fs.openSync(path.dirname(real), dirFlags | (fs.constants.O_NOFOLLOW ?? 0)); }
+    try { fd = fs.openSync(path.dirname(real), dirFlags | fs.constants.O_NOFOLLOW); }
     catch { return; } // Optional at visit; a save still has to obtain a verified fsync handle.
     try {
       if (permissions(fs.fstatSync(fd, { bigint: true })) !== revision.parent) return;
@@ -217,7 +215,7 @@ function* saveDirectory<T>(real: string, use: DirectoryUse<SaveSteps<T>>, writab
   const visit = function*(anchor: string, stat: fs.BigIntStats): SaveSteps<T> {
     if (!stat.isDirectory() || !stat.ino) throw new FileError('refused_path', `${real}: cannot verify save directory identity`);
     const parent = permissions(stat);
-    if (writable && !windows && !(stat.mode & 0o222n)) throw new FileError('refused_path', `${real}: save directory is read-only`);
+    if (writable && !(stat.mode & 0o222n)) throw new FileError('refused_path', `${real}: save directory is read-only`);
     const check = (cleanup = false) => {
       const current = fs.statSync(dir, { bigint: true });
       if (canonicalFilePath(anchor) !== dir ||
@@ -226,7 +224,7 @@ function* saveDirectory<T>(real: string, use: DirectoryUse<SaveSteps<T>>, writab
       if (writable && !cleanup) fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
     };
     check();
-    if (!sync || windows) return yield* use(anchor, parent, check);
+    if (!sync) return yield* use(anchor, parent, check);
     const cached = sync === true ? undefined : sync.acquire(parent);
     let fd: number;
     try { fd = cached?.fd ?? fs.openSync(anchor, dirFlags); }
@@ -289,7 +287,7 @@ function exactExportLeaf(real: string, anchor: string, exists: boolean): void {
   const leaf = path.basename(real), fold = globalThis.EdBabelCore.missingTangleKey;
   const wanted = fold(leaf);
   let exact = false;
-  for (const raw of directoryNames(anchor)) {
+  for (const raw of fs.readdirSync(anchor, { encoding: 'buffer' })) {
     const name = decodePathName(raw);
     if (name === leaf) exact = true;
     else if (name !== null && fold(name) === wanted)
@@ -324,13 +322,13 @@ export function readExportTarget(real: string, options: TextReadOptions): TextFi
 
 type SaveKind = 'ordinary' | 'automatic' | 'guarded' | 'export' | 'save-as' | 'guarded-save-as';
 const portableSave = (kind: SaveKind) => !checkedSaves && (kind === 'ordinary' || kind === 'automatic' || kind === 'save-as');
-const ownerWriteOnlyEmpty = (st: fs.BigIntStats) => !windows && st.isFile() && st.size === 0n && st.nlink === 1n &&
+const ownerWriteOnlyEmpty = (st: fs.BigIntStats) => st.isFile() && st.size === 0n && st.nlink === 1n &&
   (st.mode & 0o7777n) === 0o200n && st.uid === BigInt(process.geteuid!());
 // Explicit ordinary save only: the sole possible bytes of this unchanged empty
 // inode are known without opening it for read. Only a narrowing to owner-write
 // (and possibly a narrowing on the same parent) can change the accepted metadata.
 function writeOnlyEmpty(target: string, parent: string, before: SaveRevision | undefined): SaveRevision | undefined {
-  if (windows || !before?.entry || before.content !== emptyDigest) return before;
+  if (!before?.entry || before.content !== emptyDigest) return before;
   const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
   if (!st || !ownerWriteOnlyEmpty(st)) return before;
   const entry = entryRevision(st);
@@ -364,10 +362,10 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   if (!(st.mode & 0o222n)) return fail('file is read-only on disk');
   if (kind === 'export') exportPermissions(real, st);
   if (entryRevision(st) !== expected.entry) return changed();
-  // A non-truncating writable open checks the actual file's access (including
-  // Windows ACL enforcement), not merely permission to rename its directory entry.
+  // A non-truncating writable open checks the actual file's access,
+  // not merely permission to rename its directory entry.
   const flags = checkedSaves ? pathHandle | fs.constants.O_NOFOLLOW : fs.constants.O_WRONLY |
-    (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOCTTY ?? 0);
+    fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY;
   const handle = fs.openSync(target, flags);
   try {
     if (entryRevision(fs.fstatSync(handle, { bigint: true })) !== expected.entry) return changed();
@@ -391,7 +389,7 @@ function* matchesBytes(fd: number, size: number, expected: string): SaveSteps<bo
 function* verifyContent(real: string, target: string, st: fs.BigIntStats | undefined, expected: SaveRevision | undefined, kind: SaveKind): SaveSteps<void> {
   if (!st || (kind === 'ordinary' && expected?.content === emptyDigest && ownerWriteOnlyEmpty(st))) return;
   if (!expected?.content) throw new FileError('refused_path', `${real}: cannot verify disk content; disk contents kept`);
-  const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const current = () => entryRevision(fs.fstatSync(fd, { bigint: true }));
     if (current() !== expected.entry || !(yield* matchesBytes(fd, Number(st.size), expected.content)) ||
@@ -419,14 +417,13 @@ export function checkSaveRevisionAsync(real: string, revision: SaveRevision | un
 }
 
 /* Write TEXT to REAL atomically (R8.7): fsync a temp file in the same directory, then rename.
-   Preserve Unix mode bits (new files 0600) and fsync the directory on Unix; on Windows the
-   temp file inherits the directory's ACL. Returns bytes written and a hash of the buffer text.
+   Preserve mode bits (new files 0600) and fsync the directory. Returns bytes written and a hash of the buffer text.
    Throws the fs error (ENOSPC among them) with nothing half-written. */
 export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean; revision: SaveRevision & { entry: string; content: string } }
 export class SaveCommittedError extends Error {}
 
-/* Use a private Unix directory whenever restoring the final mode or uid would
-   expose the staged bytes. Windows sibling files inherit the containing directory's ACL. */
+/* Use a private directory whenever restoring the final mode or uid would
+   expose the staged bytes. */
 function* withSaveStage<T>(real: string, anchor: string, checkParent: DirectoryCheck, direct: boolean, use: (stage: string, check: DirectoryCheck, group: bigint | undefined, fd: number, syncFd?: number) => SaveSteps<T>): SaveSteps<T> {
   let name: string;
   const destinationLeaf = path.basename(real).toLowerCase();
@@ -534,15 +531,15 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
     const last = typeof text === 'string' ? text : text.at(-1) ?? '';
     const append = (existing?.size ? before.trailing : true) && !!last.length && !last.endsWith('\n');
     // Without O_PATH an owner-restricting umask can prevent opening a new directory.
-    // A portable Unix stage can remain a private sibling if even its final uid/mode are private.
-    const direct = windows || (!checkedSaves && !(mode & 0o077) && (!existing || existing.uid === BigInt(process.geteuid!())));
+    // A portable stage can remain a private sibling if even its final uid/mode are private.
+    const direct = !checkedSaves && !(mode & 0o077) && (!existing || existing.uid === BigInt(process.geteuid!()));
     const saved = yield* withSaveStage(real, anchor, checkDir, direct, function*(stage, checkStageDir, group, fd, stageSyncFd) {
       try {
         const owner = fs.fstatSync(fd, { bigint: true });
-        const uid = existing?.uid ?? (windows ? owner.uid : BigInt(process.geteuid!())), gid = existing?.gid ?? group ?? owner.gid;
+        const uid = existing?.uid ?? BigInt(process.geteuid!()), gid = existing?.gid ?? group ?? owner.gid;
         try {
           if (!checkedSaves) {
-            if (direct && !windows && (owner.uid !== uid || (owner.mode & 0o077n)))
+            if (direct && (owner.uid !== uid || (owner.mode & 0o077n)))
               throw new FileError('refused_path', `${real}: staging file is not private`);
             checkStageDir();
             if (!existing) check(); // the stage must not itself occupy a filesystem alias of the new name
@@ -551,26 +548,11 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
           }
           const encoded = yield* stageText(fd, text, format, append);
           checkStageDir();
-          if (!windows) {
-            if (owner.uid !== uid || owner.gid !== gid) fs.fchownSync(fd, Number(uid), Number(gid));
-            fs.fchmodSync(fd, mode);
-          }
+          if (owner.uid !== uid || owner.gid !== gid) fs.fchownSync(fd, Number(uid), Number(gid));
+          fs.fchmodSync(fd, mode);
           yield { op: 'sync', fd };
-          if (windows) {
-            // Windows can finalize the write timestamp when its writable handle
-            // closes. Keep a verified read handle to the same inode through rename.
-            checkStageDir();
-            const reader = fs.openSync(stage, 'r');
-            const writer = fd; fd = reader;
-            try {
-              const s = fs.fstatSync(reader, { bigint: true });
-              if (!s.isFile() || s.dev !== owner.dev || s.ino !== owner.ino)
-                throw new FileError('refused_path', `${real}: staging file changed`);
-            } finally { fs.closeSync(writer); }
-          }
           const staged = fs.fstatSync(fd, { bigint: true });
-          const intendedMode = windows && !existing ? Number(owner.mode & 0o7777n) : mode;
-          if (staged.uid !== uid || staged.gid !== gid || Number(staged.mode & 0o7777n) !== intendedMode)
+          if (staged.uid !== uid || staged.gid !== gid || Number(staged.mode & 0o7777n) !== mode)
             throw new FileError('refused_path', `${real}: could not establish staging permissions`);
           const verify = function*(s: fs.BigIntStats): SaveSteps<void> {
             if (s.nlink !== 1n || s.size !== BigInt(encoded.bytes) || !(yield* matchesBytes(fd, encoded.bytes, encoded.content)))
@@ -591,18 +573,6 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
           if (existing) fs.renameSync(stage, target);
           else if (!tryExclusiveRename(stage, target)) { fs.linkSync(stage, target); linked = true; }
           committed = true;
-          if (windows && linked) {
-            // NTFS can finish updating link metadata when the handle opened by
-            // the removed name closes. Pin the published name before retiring
-            // the stage handle, so nlink/ctime below describe the surviving link.
-            const stageFd = fd;
-            fd = fs.openSync(target, 'r');
-            try {
-              const s = fs.fstatSync(fd, { bigint: true });
-              if (!s.isFile() || s.dev !== owner.dev || s.ino !== owner.ino)
-                throw new Error('published hard link is not the staging file');
-            } finally { fs.closeSync(stageFd); }
-          }
           if (linked) {
             if (!checkedSaves) checkStageDir();
             const link = fs.lstatSync(stage, { bigint: true });
@@ -632,10 +602,8 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
       } finally { fs.closeSync(fd); }
     });
     checkDir();
-    if (!windows) {
-      if (saveAs) fs.fsyncSync(syncFd!);
-      else yield { op: 'sync', fd: syncFd! };
-    }
+    if (saveAs) fs.fsyncSync(syncFd!);
+    else yield { op: 'sync', fd: syncFd! };
     checkDir();
     const named = entryRevision(fs.lstatSync(target, { bigint: true }));
     if (named !== saved.revision.entry)
@@ -682,13 +650,12 @@ export async function writeNewFile(real: string, chunks: Buffer[], beforePublish
 }
 
 export function fsyncDir(dir: string): void {
-  if (windows) return; // Node cannot open a Windows directory for fsync.
   let fd: number;
   try { fd = fs.openSync(dir, 'r'); } catch (e) { return; }
   try { fs.fsyncSync(fd); } catch (e) { /* some filesystems refuse; the rename is still durable enough */ } finally { fs.closeSync(fd); }
 }
 
-/* Write a whole state file atomically (Unix mode 0600; inherited access rules on Windows). */
+/* Write a whole state file atomically (mode 0600). */
 export function writeAtomic(real: string, data: string | Buffer, durableDir = false): void {
   const dir = path.dirname(real);
   const tmp = path.join(dir, `.${path.basename(real)}.${process.pid}-${randomBytes(4).toString('hex')}~`);

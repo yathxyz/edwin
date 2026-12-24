@@ -62,26 +62,15 @@ fn exercise(dir: Option<&Path>) {
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
     crate::workers::exercise_retirement(scope);
-    #[cfg(any(unix, windows))]
-    {
-        // JSON strings cannot represent this path in Rust. The GUI callback must use the OS bridge.
-        let code = v8::String::new(scope, r#"__n.guiLoadImage(7, "path-\udcff.png")"#).unwrap();
-        v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap();
-        let actions = crate::bridge::with(|b| std::mem::take(&mut b.actions));
-        let [crate::bridge::Action::LoadImage { request: 7, path }] = actions.as_slice() else {
-            panic!("the byte-preserving image request did not reach the window");
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            assert_eq!(path.as_bytes(), b"path-\xff.png");
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            assert!(path.encode_wide().eq("path-".encode_utf16().chain([0xdcff]).chain(".png".encode_utf16())));
-        }
-    }
+    // JSON strings cannot represent this path in Rust. The GUI callback must use the OS bridge.
+    let code = v8::String::new(scope, r#"__n.guiLoadImage(7, "path-\udcff.png")"#).unwrap();
+    v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap();
+    let actions = crate::bridge::with(|b| std::mem::take(&mut b.actions));
+    let [crate::bridge::Action::LoadImage { request: 7, path }] = actions.as_slice() else {
+        panic!("the byte-preserving image request did not reach the window");
+    };
+    use std::os::unix::ffi::OsStrExt;
+    assert_eq!(path.as_bytes(), b"path-\xff.png");
     let Some(dir) = dir else {
         eprintln!("skipping native module fixtures (set EDWIN_TEST_MODULE_DIR)");
         return;
@@ -131,20 +120,6 @@ fn exercise(dir: Option<&Path>) {
         ),
         "(#t #t)",
     );
-    #[cfg(windows)]
-    {
-        let verbatim = dir.join(&c_file).canonicalize().unwrap();
-        assert!(verbatim.to_str().unwrap().starts_with(r"\\?\"));
-        expect(
-            scope,
-            evaluator,
-            &format!(
-                "(list (load-module {}) (eq? add-before-reload example-c-add))",
-                scheme_path(&verbatim),
-            ),
-            "(#t #t)",
-        );
-    }
     expect(
         scope,
         evaluator,

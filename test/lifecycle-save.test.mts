@@ -23,7 +23,7 @@ test('a save confirmation does not cover new buffer bytes, including hook edits 
   }
 });
 
-test('ordinary headless saves compare permissions even when both modes are writable', { skip: process.platform === 'win32' }, () => {
+test('ordinary headless saves compare permissions even when both modes are writable', () => {
   const file = files.resolve('permission-change');
   writeFileSync(file, 'original', { mode: 0o600 });
   const b = visit(file), plan = ev("(buffer-lifecycle-prepare (current-buffer) 'save #f)");
@@ -33,7 +33,7 @@ test('ordinary headless saves compare permissions even when both modes are writa
   assert.equal(b.modified, true);
 });
 
-test('retargeting a symlink after the save question writes neither referent', { skip: process.platform === 'win32' }, async () => {
+test('retargeting a symlink after the save question writes neither referent', async () => {
   const link = files.resolve('review-link'), a = files.resolve('first'), b = files.resolve('second');
   writeFileSync(a, 'original'); writeFileSync(b, 'conflicting bytes'); symlinkSync(a, link);
   const source = visit(link); writeFileSync(a, 'conflicting bytes');
@@ -116,7 +116,7 @@ test('named whole-buffer writes save the visited hard link and keep its UTF-16 c
   assert.equal(b.file, original); assert.equal(b.modified, false);
 });
 
-test('a symlink retargeted by before-save-hook authorizes neither a write to its old owner nor to its new one', { skip: process.platform === 'win32' }, () => {
+test('a symlink retargeted by before-save-hook authorizes neither a write to its old owner nor to its new one', () => {
   const original = files.resolve('alias-owner'), other = files.resolve('alias-replacement'), alias = files.resolve('alias-input');
   writeFileSync(original, 'original'); writeFileSync(other, 'replacement'); symlinkSync(original, alias);
   const b = visit(original);

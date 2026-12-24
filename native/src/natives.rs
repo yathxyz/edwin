@@ -9,18 +9,13 @@ use directory_io::{tree_mtime, tree_probe, tree_rows, tree_scan};
 #[path = "save_io.rs"]
 mod save_io;
 use save_io::{state as disk_state_async, write as write_checked_disk_async};
-#[cfg(unix)]
 #[path = "worktree_index.rs"]
 mod worktree_index;
-#[cfg(unix)]
 use worktree_index::git_index;
-#[cfg(unix)]
 #[path = "vc_policy.rs"]
 mod vc_policy;
-#[cfg(unix)]
 #[path = "jj_registry.rs"]
 mod jj_registry;
-#[cfg(unix)]
 use vc_policy::{open as git_view_open, close as git_view_close, jj_open as jj_view_open, jj_close as jj_view_close, program as vc_program, toml_copy as jj_toml_copy};
 
 use crate::ai_http::{http_cancel, http_poll, http_start, http_url};
@@ -35,9 +30,7 @@ use crate::workers::{
 };
 #[cfg(target_os = "linux")]
 use crate::open;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::proc;
-#[cfg(unix)]
 use crate::syntax;
 use crate::{bridge, program, sources, sys};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -68,7 +61,6 @@ pub fn exit_code() -> Option<i32> {
 }
 /// Nothing left that could wake the loop: no terminal, no socket and no child (timers are JS's to report).
 pub fn idle_without_work() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if proc::count() != 0 {
         return false;
     }
@@ -245,12 +237,7 @@ fn installed_data_dir(
     mut rv: v8::ReturnValue,
 ) {
     let exe = std::env::current_exe().ok();
-    let dir = exe.as_deref().and_then(Path::parent);
-    #[cfg(not(windows))]
-    let root = dir.and_then(Path::parent).map(|p| p.join("share/edwin"));
-    #[cfg(not(windows))]
-    let dir = root.as_deref();
-    // On Windows the portable distribution keeps its data beside edwin.exe.
+    let dir = exe.as_deref().and_then(Path::parent).and_then(Path::parent).map(|p| p.join("share/edwin"));
     match dir {
         Some(dir) => ret_os(scope, &mut rv, dir.as_os_str()),
         None => rv.set_null(),
@@ -264,9 +251,6 @@ fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: 
 }
 fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
-    #[cfg(windows)]
-    sys::write_stderr(&s);
-    #[cfg(not(windows))]
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -402,7 +386,6 @@ pub(crate) fn decode_utf8<'s>(
     });
 }
 
-#[cfg(unix)]
 fn path_from_bytes<'s>(
     scope: &mut v8::HandleScope<'s>,
     args: v8::FunctionCallbackArguments<'s>,
@@ -466,7 +449,6 @@ fn read_regular_file_bytes(
     let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let path = Path::new(&path);
-    #[cfg(unix)]
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return throw(scope, "not a regular file"),
@@ -645,10 +627,6 @@ impl Default for InventoryIgnores {
     }
 }
 
-fn project_separator(byte: u8) -> bool {
-    byte == b'/' || (cfg!(windows) && byte == b'\\')
-}
-
 fn ignore_class(pattern: &[u8], byte: u8) -> Option<(usize, bool)> {
     let negated = matches!(pattern.first(), Some(b'!' | b'^'));
     let first = usize::from(negated);
@@ -689,7 +667,7 @@ fn inventory_glob(mut pattern: &[u8], mut name: &[u8], work: &mut usize) -> Opti
                 }
                 for (i, &b) in name.iter().enumerate() {
                     *work = work.checked_sub(1)?;
-                    if project_separator(b) && inventory_glob(next, &name[i + 1..], work)? {
+                    if b == b'/' && inventory_glob(next, &name[i + 1..], work)? {
                         return Some(true);
                     }
                 }
@@ -700,7 +678,7 @@ fn inventory_glob(mut pattern: &[u8], mut name: &[u8], work: &mut usize) -> Opti
                 if inventory_glob(next, &name[i..], work)? {
                     return Some(true);
                 }
-                if name.get(i).is_some_and(|&b| project_separator(b)) {
+                if name.get(i) == Some(&b'/') {
                     break;
                 }
             }
@@ -709,9 +687,9 @@ fn inventory_glob(mut pattern: &[u8], mut name: &[u8], work: &mut usize) -> Opti
         let Some((&b, tail)) = name.split_first() else { return Some(false) };
         pattern = rest;
         let matched = match p {
-            b'/' => project_separator(b),
-            b'?' => !project_separator(b),
-            b'[' if !project_separator(b) => {
+            b'/' => b == b'/',
+            b'?' => b != b'/',
+            b'[' if b != b'/' => {
                 if let Some((consumed, matched)) = ignore_class(rest, b) {
                     *work = work.checked_sub(consumed)?;
                     pattern = &rest[consumed..];
@@ -815,7 +793,7 @@ impl InventoryIgnores {
             }
             let name = if rule.relative {
                 let name = &path.as_os_str().as_encoded_bytes()[rule.base_len..];
-                if name.first().is_some_and(|&b| project_separator(b)) { &name[1..] } else { name }
+                name.strip_prefix(b"/").unwrap_or(name)
             } else {
                 leaf.as_encoded_bytes()
             };
@@ -991,7 +969,6 @@ enum FileWork {
     Regular(PathBuf, u64, Option<PathBuf>),
     Save(save_io::Work),
     Directory(directory_io::Work),
-    #[cfg(unix)]
     Index(worktree_index::Work),
     Inventory { start: PathBuf, home: PathBuf, discover: bool, checked: bool, excluded: Option<PathBuf> },
 }
@@ -1005,7 +982,6 @@ impl FileWork {
             Self::Regular(..) => FileReply::Regular(Err(error)),
             Self::Save(_) => FileReply::Save(Err(std::io::Error::other(error))),
             Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
-            #[cfg(unix)]
             Self::Index(_) => FileReply::Index(Err(error)),
             Self::Inventory { .. } => FileReply::InventoryDone(Err(error)),
         }
@@ -1021,7 +997,6 @@ enum FileReply {
     Names(Vec<(PathBuf, Option<String>)>, usize),
     DirectoryBatch(directory_io::Batch),
     DirectoryDone(Result<directory_io::Status, String>),
-    #[cfg(unix)]
     Index(Result<worktree_index::Reply, String>),
     InventoryDone(Result<ProjectInventory, String>),
 }
@@ -1040,7 +1015,6 @@ enum FileMessage {
 #[derive(Clone)]
 struct FileReplies {
     tx: mpsc::Sender<(u32, FileReply)>,
-    #[cfg(unix)]
     wake: Option<sys::FileReplyWaker>,
 }
 
@@ -1049,16 +1023,12 @@ impl FileReplies {
         let (tx, rx) = mpsc::channel();
         (Self {
             tx,
-            #[cfg(unix)]
             wake: sys::file_reply_waker(),
         }, rx)
     }
 
     fn can_wake(&self) -> bool {
-        #[cfg(unix)]
-        { self.wake.is_some() }
-        #[cfg(not(unix))]
-        { false }
+        self.wake.is_some()
     }
 
     fn send(&self, id: u32, reply: FileReply) -> bool {
@@ -1066,7 +1036,6 @@ impl FileReplies {
         if self.tx.send((id, reply)).is_err() {
             return false;
         }
-        #[cfg(unix)]
         if let Some(wake) = &self.wake {
             wake.notify();
         }
@@ -1099,7 +1068,6 @@ fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOn
                     FileWork::Regular(..) => Some(FileReply::Regular(Ok(None))),
                     FileWork::Save(_) => Some(FileReply::Save(Err(std::io::ErrorKind::ConnectionAborted.into()))),
                     FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
-                    #[cfg(unix)]
                     FileWork::Index(_) => Some(FileReply::Index(Err("cancelled".into()))),
                     FileWork::Inventory { .. } => Some(FileReply::InventoryDone(Ok(ProjectInventory::default()))),
                     FileWork::Preview(_) => None,
@@ -1139,7 +1107,6 @@ fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOn
                     let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
                     reply.send(id, FileReply::DirectoryDone(result.map_err(|e| sys_msg(&e))));
                 }
-                #[cfg(unix)]
                 FileWork::Index(work) => {
                     reply.send(id, FileReply::Index(work.run().map_err(|e| sys_msg(&e))));
                 }
@@ -1302,7 +1269,6 @@ impl FileIo {
                 self.directories.queued.push_back(request);
                 self.directories.dispatch(&self.reply);
             }
-            #[cfg(unix)]
             FileWork::Index(_) => {
                 if self.directories.queued.len() >= INVENTORY_QUEUE_LIMIT {
                     return Err(std::io::Error::other("directory I/O queue is full"));
@@ -1350,9 +1316,7 @@ pub struct FileIoRuntime;
 impl Drop for FileIoRuntime {
     fn drop(&mut self) {
         FILE_IO.with(|io| drop(io.borrow_mut().take()));
-        #[cfg(unix)]
         worktree_index::clear();
-        #[cfg(unix)]
         vc_policy::clear();
     }
 }
@@ -1453,9 +1417,7 @@ pub fn limit_file_io_wait(ms: f64) -> f64 {
         if io.pending.is_empty() || io.reply.can_wake() {
             return ms;
         }
-        let saving = cfg!(windows) && io.saves.workers.iter().flatten().any(|w| w.active.is_some());
-        let poll_ms = if saving { 1.0 } else { 4.0 };
-        if ms < 0.0 { poll_ms } else { ms.min(poll_ms) }
+        if ms < 0.0 { 4.0 } else { ms.min(4.0) }
     })
 }
 
@@ -1483,7 +1445,6 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     FileReply::Save(_) => Some(&mut io.saves),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
                     FileReply::DirectoryDone(_) | FileReply::Diagnostic(_) => Some(&mut io.directories),
-                    #[cfg(unix)]
                     FileReply::Index(_) => Some(&mut io.directories),
                     _ => None,
                 };
@@ -1573,7 +1534,6 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                 }
                 3
             }
-            #[cfg(unix)]
             FileReply::Index(result) => {
                 match result {
                     Ok(value) => args[0] = value.into_js(tc),
@@ -1632,7 +1592,6 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
 mod file_io_tests {
     use super::*;
 
-    #[cfg(unix)]
     pub(super) fn wait_for_file_wake(fd: std::os::fd::RawFd, ms: i32) -> bool {
         let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         loop {
@@ -1644,7 +1603,6 @@ mod file_io_tests {
         }
     }
 
-    #[cfg(unix)]
     pub(super) fn file_wake_channel() -> (FileReplies, mpsc::Receiver<(u32, FileReply)>, std::os::fd::RawFd) {
         let prior = sys::poll_fds();
         let (reply, result) = FileReplies::channel();
@@ -1654,7 +1612,6 @@ mod file_io_tests {
         (reply, result, fd)
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_wake_inventory_batch_and_completion_each_notify() {
         let path = std::env::temp_dir().join(format!("edwin-wake-inventory-{}", std::process::id()));
@@ -1679,7 +1636,6 @@ mod file_io_tests {
         assert!(!wait_for_file_wake(fd, 0));
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_wake_disconnected_lane_reports_its_error() {
         let (reply, result, fd) = file_wake_channel();
@@ -1698,7 +1654,6 @@ mod file_io_tests {
             if message == "file I/O worker stopped"));
     }
 
-    #[cfg(unix)]
     fn with_file_io(f: impl FnOnce(&mut v8::HandleScope) + Send + 'static) {
         crate::snapshot::on_v8(move || {
             let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
@@ -1711,13 +1666,11 @@ mod file_io_tests {
         });
     }
 
-    #[cfg(unix)]
     fn file_io_script<'s>(scope: &mut v8::HandleScope<'s>, source: &str) -> v8::Local<'s, v8::Value> {
         let js = v8::String::new(scope, source).unwrap();
         v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_wake_outstanding_read_preserves_editor_timeout() {
         with_file_io(|scope| {
@@ -1732,7 +1685,7 @@ mod file_io_tests {
             pump_file_io(scope);
             assert_eq!(limit_file_io_wait(-1.0), -1.0, "an outstanding read must not set a polling timeout");
             assert_eq!(limit_file_io_wait(75.0), 75.0);
-            // A missing wake socket (also the non-Unix path) still needs a timer.
+            // A missing wake socket still needs a timer.
             FILE_IO.with_borrow_mut(|io| io.as_mut().unwrap().reply.wake = None);
             assert_eq!(limit_file_io_wait(-1.0), 4.0);
             assert_eq!(limit_file_io_wait(75.0), 4.0);
@@ -1740,7 +1693,6 @@ mod file_io_tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_wake_budgeted_pump_services_backlog_after_wait_drains_socket() {
         with_file_io(|scope| {
@@ -1803,27 +1755,20 @@ mod file_io_tests {
     fn diagnostic_worker_observes_metadata_even_when_the_file_is_too_large_to_visit() {
         let path = std::env::temp_dir().join(format!("edwin-diagnostic-metadata-{}", std::process::id()));
         std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
-        #[cfg(unix)]
         let (reply, completion, fd) = file_wake_channel();
-        #[cfg(not(unix))]
-        let (reply, completion) = FileReplies::channel();
         let worker = file_worker("edwin-test-diagnostic", reply).unwrap();
         worker.send(FileMessage::Queued(FileRequest { id: 1, work: FileWork::Diagnostic(path.clone(), None),
             cancelled: Arc::new(AtomicBool::new(false)) })).unwrap();
-        #[cfg(unix)]
         assert!(wait_for_file_wake(fd, 5000), "diagnostic reply did not wake the idle frame");
         let (1, FileReply::Diagnostic(Some(id))) = completion.recv_timeout(Duration::from_secs(5)).unwrap()
             else { panic!("no diagnostic receipt") };
         assert_eq!(id.real.canonicalize().unwrap(), path.canonicalize().unwrap());
-        #[cfg(windows)]
-        assert!(!id.real.as_os_str().as_encoded_bytes().contains(&b'\\'), "expected editor path spelling");
         assert_eq!(Some(id.stamp), sys::file_stamp(&path));
         assert_eq!(id.entry, sys::dired_entry(&path).unwrap().revision);
         assert_eq!(id.referent, sys::file_revision(&std::fs::File::open(&path).unwrap()).unwrap());
         std::fs::remove_file(path).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn preview_rejects_a_fifo_even_after_open() {
         use std::ffi::CString;
@@ -1843,7 +1788,6 @@ mod file_io_tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn completed_file_read_wakes_an_idle_native_frame() {
         let (reply, result, fd) = file_wake_channel();
@@ -1910,7 +1854,6 @@ mod file_io_tests {
         std::fs::remove_dir(path).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn inventory_preserves_raw_paths_and_applies_ignore_rules() {
         use std::fs::{create_dir_all, remove_dir_all, write};
@@ -2180,16 +2123,12 @@ fn write_file<'s>(
     let path = Path::new(&p);
     let exclusive = args.get(2).is_true();
     let write = |bytes: &[u8]| {
+        use std::os::unix::fs::OpenOptionsExt;
         if !exclusive {
             return sys::write_file(path, bytes);
         }
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.write(true).create_new(true).mode(0o600);
         opts.open(path)?.write_all(bytes)
     };
     let result = if let Ok(bytes) = value.try_cast::<v8::Uint8Array>() {
@@ -2310,87 +2249,26 @@ struct StateLocks {
 fn lock_state_file(path: &Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
     use std::fs::{OpenOptions, TryLockError};
     use std::io::{Error, ErrorKind};
-    #[cfg(windows)]
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileType, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_TYPE_DISK,
-    };
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let invalid_path = || Error::other("invalid state lock path");
     // Require an actual final filename: a trailing slash or `/.` would move it out of
     // the scope of the final-component no-follow flag.
     if !path.file_name().is_some_and(|name| {
         path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes())
     }) {
-        return Err(invalid_path());
+        return Err(Error::other("invalid state lock path"));
     }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(create).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    #[cfg(windows)]
-    let path = {
-        use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::OpenOptionsExt};
-        use std::path::{Component, Prefix};
-
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let path = if path.as_os_str().as_encoded_bytes().starts_with(b"//?/") {
-            // The JS host spells canonical Windows paths with forward slashes.
-            let wide: Vec<_> = path.as_os_str().encode_wide()
-                .map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c })
-                .collect();
-            PathBuf::from(OsString::from_wide(&wide))
-        } else {
-            // Resolve DOS device aliases before restricting the namespace.
-            std::path::absolute(path)?
-        };
-        match path.components().next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
-                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
-                    let share = share.to_str().unwrap_or("").trim_end_matches([' ', '.']);
-                    if share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot") {
-                        return Err(invalid_path());
-                    }
-                }
-                _ => return Err(invalid_path()),
-            },
-            _ => return Err(invalid_path()),
-        }
-        // Do not lock an alternate data stream instead of the file.
-        if !path.file_name().is_some_and(|name| !name.as_encoded_bytes().contains(&b':')) {
-            return Err(invalid_path());
-        }
-        path
-    };
+    options.read(true).write(true).create(create).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
 
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let nonregular = || Error::other("not a regular file");
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        // SAFETY: the File owns the open handle.
-        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-            return Err(nonregular());
-        }
-    }
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(nonregular());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(nonregular());
-        }
+    if !file.metadata()?.is_file() {
+        return Err(Error::other("not a regular file"));
     }
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -2483,7 +2361,6 @@ fn proc_pins_available(
     rv.set(v8::Boolean::new(scope, true).into());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_start_gate_available(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
@@ -2575,7 +2452,7 @@ fn remove(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv:
         }
     }
 }
-/// Make a directory and the parents it lacks. On Unix the default mode is 0700, narrowed by the umask.
+/// Make a directory and the parents it lacks. The default mode is 0700, narrowed by the umask.
 fn mkdirs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let Some(p) = arg_os(scope, &args, 0) else { return };
     let mode = if args.length() > 1 {
@@ -2846,7 +2723,6 @@ fn sock_close(
 }
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_open_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let (Some(path), Some(canonical)) = (arg_os(scope, &args, 0), arg_os(scope, &args, 1)) else {
         return throw(scope, "invalid compile directory");
@@ -2857,13 +2733,11 @@ fn proc_open_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgument
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_cwd_valid(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     rv.set(v8::Boolean::new(scope, proc::cwd_valid(id)).into());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_cwd_revision(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     match proc::cwd_revision(id) {
@@ -2872,12 +2746,10 @@ fn proc_cwd_revision(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgu
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_close_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     proc::close_cwd(args.get(0).uint32_value(scope).unwrap_or(0));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procSpawn(argv, options): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
@@ -2899,7 +2771,6 @@ fn proc_spawn(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Option K of O, unless it is undefined or null.
 fn opt<'s>(
     scope: &mut v8::HandleScope<'s>,
@@ -2911,7 +2782,6 @@ fn opt<'s>(
     Ok((!value.is_null_or_undefined()).then_some(value))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A count of milliseconds or bytes: a number, finite and not negative.
 fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Result<f64, String> {
     v.number_value(scope)
@@ -2920,7 +2790,6 @@ fn amount(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, k: &str) -> Resu
             "procSpawn: {k} is not a number of milliseconds or bytes"
         ))
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_spec<'s>(
     scope: &mut v8::HandleScope<'s>,
     args: &v8::FunctionCallbackArguments,
@@ -3017,13 +2886,11 @@ fn proc_spec<'s>(
     Ok(spec)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_arg<'s>(scope: &mut v8::HandleScope<'s>, value: v8::Local<'s, v8::Value>) -> Option<OsString> {
     let text = value.to_string(scope)?;
     os_string::from_js(scope, text)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procWrite(id, text): queued for the child's standard input; false once that is closed.
 fn proc_write(
     scope: &mut v8::HandleScope,
@@ -3037,7 +2904,6 @@ fn proc_write(
         Err(e) => throw(scope, &e),
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_close_stdin(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -3047,7 +2913,6 @@ fn proc_close_stdin(
     proc::close_stdin(id);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procKill(id, signal = 'TERM'): to the child and what it started; false when it is not running.
 fn proc_kill(
     scope: &mut v8::HandleScope,
@@ -3066,7 +2931,6 @@ fn proc_kill(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procPid(id): the OS child PID, or null once the process no longer exists.
 fn proc_pid(
     scope: &mut v8::HandleScope,
@@ -3080,7 +2944,6 @@ fn proc_pid(
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procList(): [{id, pid, argv}] of the children not yet reported ended.
 fn proc_list(
     scope: &mut v8::HandleScope,
@@ -3127,7 +2990,6 @@ fn open_external(
 }
 
 /* ---------- tree-sitter (syntax.rs): the bundle's grammars by name, trees by number ---------- */
-#[cfg(unix)]
 fn str_array<'s>(scope: &mut v8::HandleScope<'s>, items: &[String]) -> v8::Local<'s, v8::Array> {
     let a = v8::Array::new(scope, items.len() as i32);
     for (i, s) in items.iter().enumerate() {
@@ -3137,7 +2999,6 @@ fn str_array<'s>(scope: &mut v8::HandleScope<'s>, items: &[String]) -> v8::Local
     a
 }
 
-#[cfg(unix)]
 /// synLoad(name): the query kinds of NAME's grammar, which is loaded on first use; throws when it cannot be.
 fn syn_load(
     scope: &mut v8::HandleScope,
@@ -3151,7 +3012,6 @@ fn syn_load(
     }
 }
 
-#[cfg(unix)]
 /// synParse(name, text): TEXT parsed with NAME's grammar; the tree's number, for synQuery and synFree.
 fn syn_parse(
     scope: &mut v8::HandleScope,
@@ -3170,7 +3030,6 @@ fn syn_parse(
     }
 }
 
-#[cfg(unix)]
 /// A string index: a number, finite and not negative (undefined: none); WHO is the native, for the error.
 fn index(
     scope: &mut v8::HandleScope,
@@ -3186,7 +3045,6 @@ fn index(
         .ok_or_else(|| format!("{who}: start and end are string indices"))
 }
 
-#[cfg(unix)]
 /// synQuery(tree, kind, start = 0, end = its length, matches = false): the captures of the grammar's KIND query
 /// that overlap [start, end), in the order of the text, as {names, captures}: captures holds four numbers per
 /// capture (its index in names, its start and end as indices of the parsed string, the pattern that matched).
@@ -3237,7 +3095,6 @@ fn syn_query(
     rv.set(o.into());
 }
 
-#[cfg(unix)]
 /// synNodes(tree, start, end = start): the extents of the tree's named nodes that hold [start, end), innermost
 /// first, out to the root, each once (syntax::nodes), as two numbers each, indices of the parsed string: the
 /// steps expreg grows a selection by.
@@ -3266,7 +3123,6 @@ fn syn_nodes(
     rv.set(flat.into());
 }
 
-#[cfg(unix)]
 /// synEdit(tree, pos, del, ins): the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed
 /// again from itself (syntax::edit). Returns false if it timed out and freed the tree; ordinary errors throw.
 fn syn_edit(
@@ -3299,7 +3155,6 @@ fn syn_edit(
     }
 }
 
-#[cfg(unix)]
 /// synFree(tree): the tree forgotten; false when there was none.
 fn syn_free(
     scope: &mut v8::HandleScope,
@@ -3310,7 +3165,6 @@ fn syn_free(
     rv.set(v8::Boolean::new(scope, syntax::free(id)).into());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A child's event as the arguments of __native.proc: (id, 'out' | 'err', text) or (id, 'exit', {code, signal,
 /// signalNumber?, timedOut, truncated, stdoutComplete, error?}).
 pub fn proc_event<'s>(
@@ -3379,13 +3233,6 @@ fn client(
     mut rv: v8::ReturnValue,
 ) {
     rv.set(v8::Boolean::new(scope, CLIENT.with(|c| c.get())).into());
-}
-fn windows(
-    scope: &mut v8::HandleScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    rv.set(v8::Boolean::new(scope, cfg!(windows)).into());
 }
 /// [address, connection] of edwinclient's edwind, or null.
 fn edwind(
@@ -3709,12 +3556,12 @@ macro_rules! natives {
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procStartGateAvailable" proc_start_gate_available,
-            #[cfg(unix)] "gitIndex" git_index,
-            #[cfg(unix)] "gitViewOpen" git_view_open, #[cfg(unix)] "gitViewClose" git_view_close,
-            #[cfg(unix)] "jjTomlCopy" jj_toml_copy,
-            #[cfg(unix)] "jjViewOpen" jj_view_open, #[cfg(unix)] "jjViewClose" jj_view_close,
-            #[cfg(unix)] "vcProgram" vc_program,
+            "procStartGateAvailable" proc_start_gate_available,
+            "gitIndex" git_index,
+            "gitViewOpen" git_view_open, "gitViewClose" git_view_close,
+            "jjTomlCopy" jj_toml_copy,
+            "jjViewOpen" jj_view_open, "jjViewClose" jj_view_close,
+            "vcProgram" vc_program,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "diagnosticIdentity" diagnostic_identity,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
@@ -3723,7 +3570,7 @@ macro_rules! natives {
             "diskStateAsync" disk_state_async, "writeCheckedDiskAsync" write_checked_disk_async,
             "entryIdentity" entry_identity,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
-            #[cfg(unix)] "pathFromBytes" path_from_bytes,
+            "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
             "pathAbsent" path_absent, "treePreflight" tree_preflight,
             "renameVisitedDisk" rename_visited_disk,
@@ -3732,7 +3579,7 @@ macro_rules! natives {
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiLoadImage" gui_load_image, "client" client, "edwind" edwind,
-            "windows" windows, "workerCount" worker_count, "workerCreate" worker_create,
+            "workerCount" worker_count, "workerCreate" worker_create,
             "workerPost" worker_post, "workerTerminate" worker_terminate,
             "moduleSuffix" module_suffix, "modulePath" module_path, "moduleLoad" module_load,
             "moduleInstalledDir" module_installed_dir, "moduleManageStart" module_manage_start,
@@ -3742,23 +3589,23 @@ macro_rules! natives {
             "withStorageLock" with_storage_lock,
             "tryStateLock" try_state_lock, "releaseStateLock" release_state_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procSpawn" proc_spawn,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procOpenCwd" proc_open_cwd,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCwdValid" proc_cwd_valid,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCwdRevision" proc_cwd_revision,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseCwd" proc_close_cwd,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procWrite" proc_write,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseStdin" proc_close_stdin,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procKill" proc_kill,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procList" proc_list,
-            #[cfg(any(target_os = "linux", target_os = "macos"))] "procPid" proc_pid,
+            "procSpawn" proc_spawn,
+            "procOpenCwd" proc_open_cwd,
+            "procCwdValid" proc_cwd_valid,
+            "procCwdRevision" proc_cwd_revision,
+            "procCloseCwd" proc_close_cwd,
+            "procWrite" proc_write,
+            "procCloseStdin" proc_close_stdin,
+            "procKill" proc_kill,
+            "procList" proc_list,
+            "procPid" proc_pid,
             #[cfg(target_os = "linux")] "openExternal" open_external,
-            #[cfg(unix)] "synLoad" syn_load,
-            #[cfg(unix)] "synParse" syn_parse,
-            #[cfg(unix)] "synQuery" syn_query,
-            #[cfg(unix)] "synFree" syn_free,
-            #[cfg(unix)] "synEdit" syn_edit,
-            #[cfg(unix)] "synNodes" syn_nodes
+            "synLoad" syn_load,
+            "synParse" syn_parse,
+            "synQuery" syn_query,
+            "synFree" syn_free,
+            "synEdit" syn_edit,
+            "synNodes" syn_nodes
         )
     };
 }
@@ -3853,7 +3700,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn bounded_queued_reads_check_the_opened_file() {
         let dir = std::env::temp_dir().join(format!("edwin-bounded-queued-{}", std::process::id()));
@@ -3907,7 +3753,6 @@ mod tests {
         assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused|true|Private file: access refused|true");
     }
 
-    #[cfg(unix)]
     #[test]
     fn raw_paths_round_trip_through_file_natives() {
         use std::os::unix::ffi::OsStrExt;
@@ -4040,7 +3885,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod syntax_tests {
     use crate::snapshot::on_v8;
 

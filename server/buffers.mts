@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
-import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
+import { PathError, canonicalFilePath, checkPathName, expandHome, under } from './paths.mts';
 import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, listedStamp, pinListed, withRegularRead } from './files.mts';
 import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
@@ -31,7 +31,6 @@ import type { Anchor } from '../src/anchors-core.mts';
 const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts');
 
-const windows = process.platform === 'win32';
 export const AUTOSAVE_MS = 2000;
 export const MOVED_TTL_MS = 24 * 3600 * 1000;
 export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
@@ -100,9 +99,6 @@ export const osMessage = (e: NodeJS.ErrnoException): string => (e && e.code ? St
 export function lexicalPath(auth: Authority, p: unknown): string {
   if (typeof p !== 'string' || !p || p.includes('\0')) throw new ProtoError('bad_request', 'a path must be a non-empty string');
   try { checkPathName(p); } catch (e) { throw new ProtoError(e.code, e.message); }
-  if (windows) {
-    try { return windowsOperand(p, auth.notesDir).path; } catch (e) { throw new ProtoError('bad_request', e.message); }
-  }
   if (p === '~' || p.startsWith('~/') || p.startsWith('/')) return path.resolve(expandHome(p));
   if (p.startsWith('name:') || p.split('/').some(x => x === '' || x === '.' || x === '..')) throw new ProtoError('bad_request', `bad path ${JSON.stringify(p)}`);
   return path.join(auth.notesDir, p);
@@ -110,9 +106,6 @@ export function lexicalPath(auth: Authority, p: unknown): string {
 /* The parent resolved by the kernel and the last component left alone: what a rename or a delete acts on (a
    symlink itself, never its target). */
 export function realEntry(p: string): string {
-  if (windows) {
-    try { return windowsEntry(p); } catch (e) { throw new ProtoError(e.code === 'refused_path' ? 'refused_path' : 'bad_request', e.message); }
-  }
   try { return path.join(canonicalFilePath(path.dirname(p)), path.basename(p)); } catch (e) { throw new ProtoError(e instanceof PathError ? e.code : 'bad_request', osMessage(e)); }
 }
 
@@ -425,7 +418,7 @@ export class Buffers {
   autosaves(sb: SBuf): boolean {
     if (!sb.file || sb.special) return false;
     const root = this.auth.realNotesDir();
-    return windows ? sb.file !== root && under(sb.file, root) : sb.file.startsWith(root + '/');
+    return sb.file.startsWith(root + '/');
   }
 
   /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
@@ -720,12 +713,7 @@ export class Buffers {
     }
     /* A new note under a directory that does not exist yet (R6.1 relative ids only): the directories are made
        inside notesDir with the walk notes-append uses; elsewhere a missing directory stays no_buffer. */
-    const makeParents = create && forExport !== 'review';
-    if (makeParents && windows && typeof id === 'string' && !id.startsWith('name:')) {
-      let fileId: ReturnType<typeof windowsPathId>;
-      try { fileId = windowsPathId(id); } catch (e) { throw new ProtoError('bad_id', e.message); }
-      if (fileId.kind === 'relative' && fileId.id.includes('/')) ensureNoteDir(fileId.id, this.auth.realNotesDir(), this.auth);
-    } else if (makeParents && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
+    if (create && forExport !== 'review' && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
       ensureNoteDir(id, this.auth.realNotesDir(), this.auth);
     let p: ParsedId;
     try {
@@ -959,7 +947,7 @@ export class Buffers {
      that directory changes its ctime, not its identity or permissions. */
   private saveAsName(name: string, file: string) {
     const lexical = lexicalPath(this.auth, name), entry = realEntry(lexical), resolved = this.auth.parseId(lexical);
-    const relative = windows ? windowsPathId(name).kind === 'relative' : !/^(?:\/|~(?:\/|$))/.test(name);
+    const relative = !/^(?:\/|~(?:\/|$))/.test(name);
     const root = relative ? this.auth.realNotesDir() : null;
     if (this.auth.inRefused(entry) || resolved.kind !== 'file' || resolved.real !== file ||
         root !== null && (!under(entry, root) || !under(file, root)))
@@ -1169,10 +1157,8 @@ export class Buffers {
       // Never replace the previous .saved before its successor's exact disk
       // receipt and text digest are journaled. Startup can finish either side.
       fs.renameSync(stage, saved); cp.staged = false;
-      if (!windows) {
-        const dir = await fs.promises.open(path.dirname(saved), 'r');
-        try { await dir.sync(); } finally { await dir.close(); }
-      }
+      const dir = await fs.promises.open(path.dirname(saved), 'r');
+      try { await dir.sync(); } finally { await dir.close(); }
       checkLive();
       retry?.();
     } catch (e) {
@@ -1269,7 +1255,7 @@ export class Buffers {
           throw new ProtoError('refused_path', `${e.message}. ${REVIEW_SAVE}`);
         }
         this.log.error('save', { buf: sb.id, error: e.code || e.message });
-        const reason = windows && e.code && !(e instanceof FileError || e instanceof ProtoError) ? e.code : osMessage(e);
+        const reason = osMessage(e);
         throw new ProtoError('refused_path', `save failed: ${e.code && e.code !== 'refused_path' && !reason.includes(e.code) ? `${e.code}: ` : ''}${reason}`,
           e instanceof SaveCommittedError ? { written: true } : undefined);
       }
@@ -1480,7 +1466,7 @@ export class Buffers {
        both spellings of each are compared, so neither the link nor its target moves. */
     for (const root of [auth.notesDir, auth.stateDir, auth.configDir]) {
       let r = root; try { r = canonicalFilePath(root); } catch (e) { /* not made yet */ }
-      if ([root, r].some(x => underConfigured(x, srcReal) || underConfigured(x, srcAbs))) throw new ProtoError('refused_path', `${srcReal}: holds edwind's directory ${root}`);
+      if ([root, r].some(x => under(x, srcReal) || under(x, srcAbs))) throw new ProtoError('refused_path', `${srcReal}: holds edwind's directory ${root}`);
     }
     /* edwind's journals, snapshots and image log are its own: nothing moves out of, into or inside stateDir. */
     if (auth.inState(srcReal) || auth.inState(dstReal)) throw new ProtoError('refused_path', `${auth.inState(srcReal) ? srcReal : dstReal}: inside edwind's state directory`);
@@ -1489,9 +1475,8 @@ export class Buffers {
       sb.checkJournal();
       if (sb.saveCheckpoint) throw new ProtoError('refused_path', `${sb.file}: reconcile the written file before renaming`);
     }
-    if (windows && dir) throw new ProtoError('bad_request', 'Node cannot rename a directory over its reserved destination on Windows');
     if (dir && under(dstReal, srcReal)) throw new ProtoError('bad_request', 'cannot move a directory into itself');
-    if (this.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
+    if (this.all().some(sb => sb.file && under(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
     return { srcAbs, dstAbs, srcReal, dstReal, st, dir };
   }
   /* Rename the file or directory SRC to DST, or into DST when that is an existing directory, never replacing

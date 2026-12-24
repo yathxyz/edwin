@@ -346,7 +346,7 @@ test('only the originating connection and frame may commit the exact reviewed, s
   assert.equal(await textOf(c, rel + '/plan.md'), fs.readFileSync(dst('plan.md'), 'utf8'), 'export never edits its note');
 });
 
-test('tangle protects the target across journal and file waits; linked operands do not confer write authority', { skip: process.platform === 'win32' }, async t => {
+test('tangle protects the target across journal and file waits; linked operands do not confer write authority', async t => {
   const d = makeDir({ writablePaths: [] }), output = path.join(d.dirs.config, 'target.scm'), alias = path.join(d.dirs.config, 'alias.scm');
   t.after(() => fs.rmSync(d.root, { recursive: true, force: true }));
   fs.writeFileSync(output, 'original\n');

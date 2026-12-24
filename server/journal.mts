@@ -60,16 +60,14 @@ function readIntent(file: string): { offset: number; interrupted: boolean } | un
 }
 function clearIntent(file: string): void {
   fs.unlinkSync(intentFile(file));
-  if (process.platform !== 'win32') {
-    const dir = fs.openSync(path.dirname(file), 'r');
-    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
-  }
+  const dir = fs.openSync(path.dirname(file), 'r');
+  try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 }
 // The append marker is durable before the first journal byte. A normal crash
 // there can discard the unacknowledged tail. Record an actual disk failure
 // separately so a healthy restart doesn't mistake it for an interrupted write.
 function quarantine(file: string, start: number, detail: string): JournalRecovery {
-  try { writeAtomic(intentFile(file), String(start), process.platform !== 'win32'); }
+  try { writeAtomic(intentFile(file), String(start), true); }
   catch (e) { detail += `; quarantine marker: ${e.code || e.message}`; }
   return new JournalRecovery(start, detail);
 }
@@ -117,17 +115,9 @@ export class Journal {
   installCompaction(staged: string, bytes: number, lines: number): void {
     if (this.failed instanceof JournalRecovery) throw this.failed;
     const fd = fs.openSync(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
-    const old = this.fd;
-    try {
-      if (process.platform === 'win32' && old !== null) {
-        // Windows may refuse to replace an open destination.
-        fs.closeSync(old);
-        this.fd = null;
-      }
-      fs.renameSync(staged, this.file);
-    } catch (e) {
+    try { fs.renameSync(staged, this.file); }
+    catch (e) {
       try { fs.closeSync(fd); } catch { /* already closed */ }
-      if (old !== null && this.fd === null) this.open();
       throw e;
     }
     if (this.fd !== null) try { fs.closeSync(this.fd); } catch { /* already closed */ }
@@ -181,7 +171,7 @@ export class Journal {
       const fault = process.env.EDWIND_FAULT;
       if (fault === 'enospc-journal') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
       const file = this.file;
-      writeAtomic(intentFile(file), `append:${start}`, process.platform !== 'win32');
+      writeAtomic(intentFile(file), `append:${start}`, true);
       try {
         let off = 0;
         while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);

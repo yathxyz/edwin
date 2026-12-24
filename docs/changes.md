@@ -10,6 +10,7 @@
   characters; lines with tabs or other characters are as before.
 - Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
   20 MB larger for it.
+- Windows is no longer supported. 0.26.1 was the last version whose source had support for it.
 
 ## 0.26.1
 

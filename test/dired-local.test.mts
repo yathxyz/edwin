@@ -7,8 +7,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import vm from 'node:vm';
-import { coreSource } from './headless.mts';
 import { checkedLocalFiles } from './checked-local-files.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
@@ -461,70 +459,6 @@ test(`${mode}: a failed refresh leaves the previous page, marks, and point usabl
   finally { files.tree.list = list; }
   assert.equal(cur(), b); assert.equal(b.text, text); assert.equal(b.pt, pt);
   await keys('Y'); assert.equal(ev('(current-kill 0)'), at('refresh-failure/a.txt'));
-});
-
-test('Windows native true names and Dired preserve drive and share roots; Unix backslashes stay raw', async () => {
-  const source = coreSource('host-native', new URL('../native/js', import.meta.url).pathname).text;
-  const mock = (windows: boolean, cwd: string, realpath: (p: string) => string) => {
-    const folders = new Map([['C:/', ['work']], ['C:/work', []], ['//box/share/', ['room']], ['//box/share/room', []]]);
-    type Reply = (batch: unknown[] | null, status?: unknown) => void;
-    const treeScan = (d: string, namesOnly: boolean, receive: Reply,
-      spelling?: string, parent?: string, entry?: string, referent?: string) => {
-      const names = folders.get(d);
-      assert.ok(names, `expected normalized directory, got ${d}`);
-      if (spelling !== undefined) {
-        const [p, children] = [...folders].find(([p, names]) => names.some(n => p.replace(/\/$/, '') + '/' + n === spelling)) ?? [];
-        assert.ok(children && parent === p && entry === spelling && referent === d, 'checked directory identity');
-      }
-      receive(namesOnly ? names : names.map(name => ({ name, kind: 'dir' })));
-      receive(null, { dir: realpath(d), identity: d, truncated: false });
-      return 1;
-    };
-    const ctx = vm.createContext({ __n: {
-      windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
-      realpath, treeScan,
-      treeRows(d: string, id: string, names: string[], receive: Reply) {
-        assert.equal(d, id);
-        receive(names.map(name => ({ name, kind: 'dir', revision: d.replace(/\/$/, '') + '/' + name, size: 0, mode: 0o755, mtime: 0 })));
-        receive(null, null); return 2;
-      },
-      treeMtime: (_d: string, receive: Reply) => { receive(null, 0); return 3; },
-      treeProbe(d: string, name: string, receive: Reply) {
-        const path = d.replace(/\/$/, '') + '/' + name;
-        receive(null, { dir: realpath(d), identity: d, entry: folders.has(path) ?
-          { kind: 'dir', revision: path, size: 0, mode: 0o755, mtime: 0 } : null });
-        return 4;
-      },
-      cancelFileIo() {}, lstat: (p: string) => folders.has(p) ? { kind: 'dir', revision: p, mode: 0o755, size: 0, mtime: 0 } : null,
-      moduleSuffix: () => null, edwind: () => null,
-    } });
-    vm.runInContext(source, ctx);
-    return ctx.EdNativeHost;
-  };
-  const win = mock(true, String.raw`C:\work`, p => (p.startsWith('//') ? '\\\\?\\UNC\\' + p.slice(2) : '\\\\?\\' + p).replace(/\//g, '\\'));
-  const unix = mock(false, '/work', p => p);
-  assert.equal(unix.truename(String.raw`data\file`), String.raw`/work/data\file`);
-  assert.equal(win.truename(String.raw`C:\work`), 'C:/work');
-  assert.equal(win.truename(String.raw`\\box\share`), '//box/share/');
-  const nativeHost = win.createHost({ storage: memoryStorage() });
-  const originalFiles = Ed.host.files, originalDirs = Ed.host.dirs;
-  Ed.host.files = nativeHost.files; Ed.host.dirs = nativeHost.dirs;
-  try {
-    E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
-    await Ed.callWithEditorIO(L.intern('dired'), ['C:/work/']);
-    await keys('^'); assert.equal(listedDir(), 'C:/');
-    await keys('SPC f f'); assert.equal(E.minibuf.text, 'C:/'); assert.deepEqual(Ed.miniCandidates(), ['work/']);
-    await keys('RET'); assert.equal(listedDir(), 'C:/');
-    goTo('work'); await keys('RET'); assert.equal(listedDir(), 'C:/work');
-    await Ed.callWithEditorIO(L.intern('dired'), ['//box/share/room/']);
-    await keys('^'); assert.equal(listedDir(), '//box/share/');
-    await keys('SPC f f'); assert.equal(E.minibuf.text, '//box/share/'); assert.deepEqual(Ed.miniCandidates(), ['room/']);
-    await keys('RET'); assert.equal(listedDir(), '//box/share/');
-    await keys('^'); assert.match(messages(), /Already at \/\/box\/share\//);
-  } finally {
-    Ed.host.files = originalFiles; Ed.host.dirs = originalDirs;
-    E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
-  }
 });
 
 test('rename takes the open buffer along and never overwrites; copy, mkdir', async () => {

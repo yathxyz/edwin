@@ -879,7 +879,7 @@ test('note capture backend: local checked creation binds the disk receipt and re
   fs.writeFileSync(path.join(root, 'empty.md'), '');
   assert.equal(await createAt(local, l, 'empty.md', 'Must not replace'), false);
   assert.equal(fs.readFileSync(path.join(root, 'empty.md'), 'utf8'), '');
-  fs.symlinkSync(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  fs.symlinkSync(outside, path.join(root, 'escape'), 'dir');
   for (const [file, refusal] of [['escape/no.md', /left the notes root/], ['../no.md', /relative Markdown file/]] as const)
     await assert.rejects(createAt(local, l, file, 'Must not escape'), refusal);
   assert.deepEqual(fs.readdirSync(outside), []);

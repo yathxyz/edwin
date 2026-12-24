@@ -9,7 +9,6 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { windowsPipe } from '../server/platform.mts';
 import type { ChildProcess, ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import type { EditOp, UndoTag } from './ot-sim.mts';
@@ -48,16 +47,15 @@ export interface OpenResult {
 export const EDWIN: string = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MAIN: string = path.join(EDWIN, 'server/main.mts');
 export const LAUNCH: string = path.join(EDWIN, 'server/launch.mts');
-const windows = process.platform === 'win32';
 
-/* A temp directory with notes, state, config and edit.json, plus a 0700 socket dir on Unix. */
+/* A temp directory with notes, state, config and edit.json, plus a 0700 socket dir. */
 export function makeDir(extra: Record<string, unknown> = {}): TestDir {
-  // Protocol metadata uses native realpaths; TEMP can contain an 8.3 alias on Windows.
+  // Protocol metadata uses native realpaths.
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'edwind-')));
-  if (!windows) fs.chmodSync(root, 0o700);
+  fs.chmodSync(root, 0o700);
   const dirs = { sock: path.join(root, 'run'), notes: path.join(root, 'notes'), state: path.join(root, 'state'), config: path.join(root, 'config'), home: path.join(root, 'home') };
-  for (const d of Object.values(dirs)) if (!windows || d !== dirs.sock) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-  const socket = windows ? windowsPipe(`edwind-test-${process.pid}-${randomBytes(8).toString('hex')}`) : path.join(dirs.sock, 'edit.sock');
+  for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  const socket = path.join(dirs.sock, 'edit.sock');
   const cfg: EdwindConfig = { socket, stateDir: dirs.state, notesDir: dirs.notes, configDir: dirs.config, writablePaths: [root], refusePaths: [path.join(dirs.home, '.ssh'), path.join(dirs.home, '.config/systemd'), path.join(dirs.home, '.local/share/systemd')], host: 'test', logLevel: 'info', ...extra };
   const file = path.join(root, 'edit.json');
   fs.writeFileSync(file, JSON.stringify(cfg));
@@ -65,7 +63,7 @@ export function makeDir(extra: Record<string, unknown> = {}): TestDir {
 }
 
 export function edwindEnv(dir: TestDir, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return { ...process.env, [windows ? 'USERPROFILE' : 'HOME']: dir.dirs.home, ...extra };
+  return { ...process.env, HOME: dir.dirs.home, ...extra };
 }
 
 /* Start edwind on DIR; resolves to the child once the socket accepts. */
@@ -100,7 +98,7 @@ if (process.env.NODE_TEST_CONTEXT) after(killChildren);
 
 export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH, env = {} }: StartOptions = {}): Promise<EdwindChild> {
   const child = spawn(process.execPath, [...nodeArgs, main, '--config', dir.file], {
-    stdio: windows ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: edwindEnv(dir, env),
   }) as EdwindChild;
   child.logs = '';
@@ -124,9 +122,7 @@ export function stopEdwind(child: ChildProcess, sig: NodeJS.Signals = 'SIGTERM')
   return new Promise(resolve => {
     if (child.exitCode !== null || child.signalCode) return resolve();
     child.once('exit', () => resolve());
-    if (windows && sig === 'SIGTERM') {
-      if (child.connected) child.disconnect();
-    } else child.kill(sig);
+    child.kill(sig);
   });
 }
 

@@ -399,7 +399,7 @@ type ProjectScanContext = Pick<EdJobContext, 'throwIfCancelled' | 'onCancel'>;
 const trimDir = (p: string) => p.replace(/\/+$/, '') || '/';
 const dirOf = (p: string) => {
   const k = p.lastIndexOf('/');
-  return k < 0 ? null : p.slice(0, k) + (k === 0 || /^[a-z]:$/i.test(p.slice(0, k)) ? '/' : '');
+  return k < 0 ? null : p.slice(0, k) + (k === 0 ? '/' : '');
 };
 function tick() {
   const { promise, resolve } = Promise.withResolvers<void>();

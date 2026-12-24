@@ -2548,7 +2548,6 @@ type EdTreeReply<T, S> = (batch: T[] | null, status?: S, error?: string | null, 
 /* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
    refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
 interface EdHostTree {
-  windows?: boolean;
   entry(path: string): EdFileEntry | null;
   scan?(dir: string, listed?: EdListedFile, spelling?: string, register?: EdRegisterCancel): Promise<EdTreeScan>;
   probe?(dir: string, name: string, register?: EdRegisterCancel): Promise<EdTreeProbe>;
@@ -3647,9 +3646,8 @@ interface EdNatives extends EdNativeFileDecoder {
   /* why remote socket id closed (ssh's last line), or null */
   sockError(id: number): string | null;
   sockClose(id: number): void;
-  /* The executable is named edwinclient; the platform is Windows; an initial edwind connection, if attached. */
+  /* The executable is named edwinclient; an initial edwind connection, if attached. */
   client(): boolean;
-  windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, and actions */
   guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
@@ -3667,7 +3665,7 @@ interface EdNatives extends EdNativeFileDecoder {
      error it is killed; output that is not UTF-8 ends it with an error unless lossy; merge sends its error
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      still-owned process group (false when no longer owned). Linux/macOS clean the group on leader exit
-     even if descendants closed all pipes. Windows has no procSpawn/openCwd compilation backend. */
+     even if descendants closed all pipes. */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
   procOpenCwd?(path: string, canonical: string): number;
   procCwdValid?(id: number): boolean;
