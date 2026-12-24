@@ -164,7 +164,7 @@
           (when new? (with-current-buffer (prompt-face-buffer prompt-window--answer) (agent-surface-show! (prompt-face-bar prompt-window--answer))))
           (prompt-window--title! prompt-window--answer
                                  (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1)))
-                                 (append (if (prompt-window--in-pane?) '("q back") (if (null? writing--marks) '() '("M-s put right")))
+                                 (append (if (prompt-window--in-pane?) '("q back") (if (null? (buffer-local-value 'writing--marks prompt-window--prompt)) '() '("M-s put right")))
                                          (if (null? (prompt-window--open-questions)) '() '("M-? answer a question"))
                                          (if (= after 0) '("C-↑↓ read" "M-q quote" "M-i prompts" "M-p older" "M-r hide" "M-n newer") '("M-n newer" "M-i prompts" "M-q quote" "M-p older" "C-↑↓ read" "M-r hide"))))))))
 (define (prompt-window--answer! key)
@@ -420,6 +420,8 @@
     (agent-tree-open agent (prompt-face-buffer prompt-window--face))
     (prompt-window-mode 1))
   #f)
+(define-command (prompt-window-marks) "Take the marks of faults in the prompt away, or show them again, from the pane too (M-S)." (interactive)
+  (with-current-buffer prompt-window--prompt (writing-toggle)) #f)
 (define-command (prompt-window-back) "Go back to the prompt (q)." (interactive) (prompt-window--to-prompt!) #f)
 
 ;;;; A quotation
@@ -454,7 +456,7 @@
   #f)
 
 ;;;; The questions in an answer
-(define prompt-window--sentence (regexp "(?<!^[0-9]+[.])(?<=[.!?][\"”’)*_]*)\\s+(?=[^\\p{Ll}\\s])" "u"))
+(define prompt-window--sentence (regexp "(?<=\\?)\\s+|(?<!^[0-9]+[.])(?<=[.!?][\"”’)*_]*)\\s+(?=[^\\p{Ll}\\s])" "u"))
 (define prompt-window--question (regexp "\\?[\"”’)*_]*$"))
 ;; The questions in the Markdown of one paragraph, each on one line and without its emphasis; those that follow each other are one.
 (define (prompt-window--questions text)
@@ -469,12 +471,17 @@
         (cond ((null? ls) (append-map of-item (reverse (cons (reverse now) out))))
               ((and (pair? now) (regexp-match prompt-window--item (string-trim (car ls)))) (loop (cdr ls) (list (car ls)) (cons (reverse now) out)))
               (else (loop (cdr ls) (cons (car ls) now) out))))))
+;; The questions in what the prompt quotes.
+(define (prompt-window--quoted)
+  (let* ((lines (prompt-window--lines (with-current-buffer prompt-window--prompt (buffer-string))))
+         (text (string-join (map (lambda (l) (if (string-prefix? ">" l) (regexp-replace (regexp "^> ?") l "") "")) lines) "\n")))
+    (append-map (lambda (p) (prompt-window--questions (car p))) (prompt-window--paragraphs text))))
 ;; The questions of the answer shown that are not quoted in the prompt, as (KEY . QUESTION).
 (define (prompt-window--open-questions)
-  (let ((prompt (with-current-buffer prompt-window--prompt (buffer-string))))
+  (let ((quoted (prompt-window--quoted)))
     (append-map (lambda (p)
                   (map (lambda (q) (cons (car p) q))
-                       (remove (lambda (q) (regexp-match (regexp (string-append "(?:^|\n)> " (regexp-quote q) "(?:\n|$)")) prompt)) (prompt-window--questions (cdr p)))))
+                       (remove (lambda (q) (member q quoted)) (prompt-window--questions (cdr p)))))
                 prompt-window--sources)))
 (define-command (prompt-window-question)
   "Go to the next question in the answer that the prompt does not quote yet, and quote it there (M-?). Point goes below it."
@@ -500,7 +507,7 @@
 (define prompt-window--keys
   '((prompt-window-next "C-<down>") (prompt-window-previous "C-<up>") (prompt-window-scroll-down "M-<next>" "C-M-v") (prompt-window-scroll-up "M-<prior>")
     (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q") (prompt-window-question "M-?")
-    (prompt-window-hide "M-r") (writing-mode "M-S") (prompt-window-finish "C-x C-c")))
+    (prompt-window-hide "M-r") (prompt-window-marks "M-S") (prompt-window-finish "C-x C-c")))
 (define prompt-window-mode-map (make-sparse-keymap "prompt-window-mode-map"))
 (define-minor-mode prompt-window-mode
   "The keys of a prompt written for an agent, with what the agent answered beside it."

@@ -112,14 +112,15 @@ for (const mode of ['direct', 'gen'] as const) {
 
   test(`${mode}: M-? quotes the agent’s questions one after the other, and only the questions`, async () => {
     const c = new Claude();
-    c.you('Plan it'); c.says('Is it done? It is, see `who?` and http://a.b/?q=1.\n\n```\nwhat?\n```\n\n> Your words?\n\n## Open\n\n- **Shall it run while you are away?** It needs someone, e.g. a friend. And who\n  would that be?\n  1. A neighbour?\n- Nothing else.\n\n2. Beans or peas? Both? There is room for one.');
+    c.you('Plan it'); c.says('Is it done? It is, see `who?` and http://a.b/?q=1.\n\n```\nwhat?\n```\n\n> Your words?\n\n## Open\n\n- **Shall it run while you are away?** It needs someone, e.g. a friend. And who\n  would that be?\n  1. A neighbour?\n- Nothing else.\n\n2. Beans or peas? Both? pytest can tell.\n\nDo you mind?');
     const s = await prompt(mode, claude(c)), text = () => s.E.current.text as string;
     await s.press('M-?'); assert.equal(text(), '> Is it done?\n\n\n');
     await s.press('u'); assert.equal(text(), '');
     await s.press('i M-? y e s M-? n o'); assert.equal(text(), '> Is it done?\n\nyes\n\n> Shall it run while you are away?\n\nno\n');
     assert.equal(s.bar()[0], '• Shall it run while you are away? It needs someone, e.g. a friend. And who');
     await s.press('M-? M-?'); assert.match(text(), /> And who would that be\?\n\n> 1\. A neighbour\?\n\n\n?$/);
-    await s.press('ESC M-i M-?'); assert.match(text(), /> 2\. Beans or peas\? Both\?\n\n\n?$/); assert.deepEqual(s.bar(), ['2. Beans or peas? Both? There is room for one.']);
+    await s.press('ESC M-i M-?'); assert.match(text(), /> 2\. Beans or peas\? Both\?\n\n\n?$/); assert.deepEqual(s.bar(), ['2. Beans or peas? Both? pytest can tell.']);
+    await s.press('C-<down> M-q');   // quoted whole, it is answered too
     const all = text(); await s.press('M-?'); assert.equal(text(), all); assert.match(s.E.echo, /No question is left/); assert.equal(s.E.current.name, 'Prompt');
   });
 
@@ -188,8 +189,9 @@ test('faults of spelling are marked with and without a session, but not the agen
     if (session) assert.match(t.ev('keys-named') as string, /^M-s put right/);
     await t.press('M-S'); assert.equal(marks(), 0); assert.equal(t.E.current.textProperties?.get('face')?.length ?? 0, 0);
     assert.equal(t.ev('eglot-quiet'), true);
-    if (session) { assert.doesNotMatch(t.ev('keys-named') as string, /M-s/); await t.press('i M-S'); assert.equal(marks(), 1); }
-    else t.ev('(writing-mode 1)');
+    if (session) { assert.doesNotMatch(t.ev('keys-named') as string, /M-s/); t.ev('(select-window prompt-window--pane)'); await t.press('M-S q'); }
+    else await t.press('i M-S');
+    assert.equal(marks(), session ? 1 : 2, 'shown again, from the pane too');
     found(''); assert.equal(marks(), 0);
     if (session) assert.doesNotMatch(t.ev('keys-named') as string, /M-s/);
   }

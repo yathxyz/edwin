@@ -10,9 +10,11 @@
 (defvar writing-changed-hook '() "Run after the first mark came or the last one went.")
 
 (define writing--left '())                      ; (CODE . TEXT) of what was left as it is, until Edwin ends
-(define writing--marks '())                     ; #(START END) of what is drawn, in the buffer it was drawn in last
+;; Each buffer has its own of these.
+(define writing--marks '())                     ; the faults that are drawn
 (define writing--held #f)                       ; whether the word being typed waits for its mark
 (define writing--from #f)                       ; where the cursor was when putting right began
+(define writing--off? #f)                       ; whether the marks are taken away for now
 
 (define (writing--text d) (buffer-substring (vector-ref d 0) (vector-ref d 1)))
 (define writing--space (regexp "[\\s()\"“”,;]"))
@@ -50,31 +52,36 @@
                              (not (string=? before "")) (not (regexp-match (regexp "[.!?:*#-]$") before))))))))))
 ;; What deserves a mark in the current buffer, as #(START END CODE MESSAGE).
 (define (writing--faults)
-  (save-excursion
+  (if writing--off? '() (save-excursion
    (let* ((all (vector->list (%eglot-diagnostics))) (foreign (writing--foreign (filter writing--spelling? all))))
-     (filter (lambda (d) (writing--worth? d foreign)) all))))
+     (filter (lambda (d) (writing--worth? d foreign)) all)))))
 
 (define (writing--typing? d) (and (not (evil-normal-state?)) (<= (vector-ref d 0) (point) (vector-ref d 1))))
 (define (writing--draw!)
   (let* ((faults (writing--faults)) (shown (remove writing--typing? faults)) (some? (pair? writing--marks)))
-    (set! writing--held (not (= (length shown) (length faults))))
+    (setq-local writing--held (not (= (length shown) (length faults))))
     (remove-text-property (point-min) (point-max) 'face)
     (for-each (lambda (d) (put-text-property (vector-ref d 0) (vector-ref d 1) 'face 'writing-mark)) shown)
-    (set! writing--marks shown)
+    (setq-local writing--marks shown)
     (unless (eq? some? (pair? shown)) (run-hooks 'writing-changed-hook))))
 (define (writing--changed b) (with-current-buffer b (when writing-enabled (writing--draw!))))
 ;; The word being typed gets its mark once the cursor is past it.
 (define (writing--after-command) (when (and writing--held writing-enabled (not (any writing--typing? (writing--faults)))) (writing--draw!)))
 
+(define-command (writing-toggle) "Take the marks of faults away, or show them again (M-S)." (interactive)
+  (setq-local writing--off? (not writing--off?))
+  (writing--draw!)
+  (message (if writing--off? "Faults are not marked" "Faults are marked"))
+  #f)
 (define-minor-mode writing-mode
   "Mark faults of grammar and spelling in the buffer with a quiet line under them. M-s goes to one and offers what
-to put there, M-S turns the marks off; in Normal state ]s and [s go to the next and the one before, z= offers, zg keeps a word."
+to put there, M-S takes the marks away and back; in Normal state ]s and [s go to the next and the one before, z= offers, zg keeps a word."
   :pretty "Writing"
   (setq-local eglot-quiet #t)                    ; and when turned off: then there is nothing to see at all
   (setq-local eglot-diagnostics-function (and writing-enabled writing--changed))
   (if writing-enabled
       (begin (add-hook! 'post-command-hook writing--after-command) (writing--draw!))
-      (begin (remove-text-property (point-min) (point-max) 'face) (set! writing--marks '()) (run-hooks 'writing-changed-hook))))
+      (begin (remove-text-property (point-min) (point-max) 'face) (setq-local writing--marks '()) (run-hooks 'writing-changed-hook))))
 
 ;;;; Going to one and putting it right
 (define (writing--need)
@@ -88,9 +95,9 @@ to put there, M-S turns the marks off; in Normal state ]s and [s go to the next 
     (goto-char (vector-ref d 0)) (message "~a" (vector-ref d 3))) #f)
 
 ;; TEXT for START to END; when nothing else is marked, back to where it began.
-(define (writing--put! d start end text)
-  (let ((more (remove (lambda (x) (equal? x d)) (writing--faults))))
-    (remove-text-property (vector-ref d 0) (vector-ref d 1) 'face)
+(define (writing--put! start end text)
+  (let ((more (remove (lambda (x) (<= (vector-ref x 0) start end (vector-ref x 1))) (writing--faults))))
+    (remove-text-property start end 'face)
     (goto-char start) (delete-region start end) (insert text)
     (%eglot-send-changes)
     (writing--done! more)))
@@ -111,7 +118,11 @@ to put there, M-S turns the marks off; in Normal state ]s and [s go to the next 
     (vector-for-each (lambda (r)
                        (let* ((s (vector-ref r 0)) (e (vector-ref r 1))
                               (now (string-append (if (< start s) (buffer-substring start s) "") (vector-ref r 2) (if (< e end) (buffer-substring e end) ""))))
-                         (offer! (if (string=? (string-trim now) "") "(nothing)" now) (lambda () (writing--put! d s e (vector-ref r 2))))))
+                         (offer! (if (string=? (string-trim now) "") "(nothing)" now)
+                                 (let ((from (copy-marker s)) (to (copy-marker e)) (was (buffer-substring s e)))
+                                   (lambda ()
+                                     (unless (string=? (buffer-substring from to) was) (user-error "The text here has changed"))
+                                     (writing--put! (marker-position from) (marker-position to) (vector-ref r 2)))))))
                      (%eglot-replacements start end))
     (when (writing--spelling? d) (offer! (format #f "keep “~a” as a word" (writing--text d)) (lambda () (call-interactively 'writing-keep-word))))
     (offer! "leave it" (lambda () (writing--leave! d)))
@@ -120,9 +131,9 @@ to put there, M-S turns the marks off; in Normal state ]s and [s go to the next 
 (define-command (writing-fix)
   "Offer what to put for the marked fault at point, else for the next one; again goes on to the one after (M-s, z=)."
   (interactive)
-  (let ((again? (memq last-command '(writing-fix corfu-insert))) (faults (writing--need)))
-    (unless (and again? writing--from) (set! writing--from (copy-marker (point) #t)))
-    (writing--offer! (or (and (not (eq? last-command 'writing-fix)) (writing--here faults)) (writing--after faults (point)))))
+  (let ((passed? (memq last-command '(writing-fix corfu-next corfu-previous))) (faults (writing--need)))
+    (unless (and writing--from (or passed? (eq? last-command 'corfu-insert))) (setq-local writing--from (copy-marker (point) #t)))
+    (writing--offer! (or (and (not passed?) (writing--here faults)) (writing--after faults (point)))))
   #f)
 (define-command (writing-keep-word)
   "Keep the marked word at point: harper adds it to its list of your words (zg)."
@@ -131,6 +142,6 @@ to put there, M-S turns the marks off; in Normal state ]s and [s go to the next 
   #f)
 (for-each set-command-cooperative! '(writing-fix writing-keep-word))
 (define-key writing-mode-map "M-s" 'writing-fix)
-(define-key writing-mode-map "M-S" 'writing-mode)
+(define-key writing-mode-map "M-S" 'writing-toggle)
 (evil-define-key 'normal 'writing-mode "] s" 'writing-next "[ s" 'writing-previous "z =" 'writing-fix "z g" 'writing-keep-word)
 (provide 'writing)

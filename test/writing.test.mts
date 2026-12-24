@@ -82,4 +82,12 @@ test('marks come by themselves and quietly, a fault is put right, and a word is 
   await type(' werks'); await until(() => Ed.lsp.diagnostics(b).length === 1, 'harper to see it'); await sleep(50);
   assert.deepEqual(marked(), [], 'not the word being typed'); await type('.'); await type(' '); assert.deepEqual(marked(), ['werks']);
   await keys('ESC');
+
+  // Looking at another offer does not keep one at the fault; what is put goes where the fault is by then.
+  await keys('G A'); await type('Teh end. '); await until(() => marked().length === 2, 'both marks');
+  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'works'); await keys('C-n M-s'); assert.equal(E.corfu.cands[0].text, 'The');
+  Ed.replaceText(b, 0, 0, 'Hello. '); await keys('RET'); assert.match(b.text, /^Hello\. Please[^]*It werks\. The end\. /); assert.equal(marked()[0], 'werks');
+  await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'works'); await keys('RET'); assert.match(b.text, /It works\. The end/); assert.equal(b.pt, back + 7);
+  await type('Teh '); await until(() => marked().length === 1, 'the last mark');
+  await Ed.lsp.shutdownAll(); await until(() => marked().length === 0, 'the marks to go with the server'); await keys('ESC');
 });

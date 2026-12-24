@@ -462,7 +462,7 @@ function notified(s: Session, method: string, params: unknown) {
   if (method === 'textDocument/publishDiagnostics') { published(s, params); return; }
   if (method === 'window/showMessage' && params && typeof params === 'object') {
     const { type, message } = params as { type?: unknown; message?: unknown };
-    if (typeof message === 'string' && (type === 1 || type === 2)) Ed.message(`${s.name}: ${MESSAGE_TYPES[type as number]}: ${message.slice(0, 500)}`);
+    if (typeof message === 'string' && (type === 1 || type === 2)) say(s, `${s.name}: ${MESSAGE_TYPES[type as number]}: ${message.slice(0, 500)}`);
   }
 }
 function stderr(s: Session, text: string) {
@@ -657,7 +657,7 @@ function attach(s: Session, b: EdBuffer) {
 function detach(b: EdBuffer) {
   const s = ofBuffer.get(b);
   if (!s) return;
-  closeDoc(b); forgetEldoc(b); forgetCompletion(b); unplace(b);
+  closeDoc(b); forgetEldoc(b); forgetCompletion(b); unplace(b); diagsChanged(s);
   ofBuffer.delete(b); s.buffers.delete(b);
   attachmentIds.delete(b);
   setFlag(b, false);
@@ -2276,6 +2276,7 @@ function unplace(b: EdBuffer) {
   if (!p) return;
   for (const it of p.items) { b.temps.delete(it.start); b.temps.delete(it.end); }
   placed.delete(b);
+  diagDirtyOwners.add(b);
 }
 function liveBodyDiags(body: BodyDiags) {
   const { h, doc } = body;
@@ -2411,7 +2412,7 @@ Ed.blockingEditorPrimitive('%eglot-replacements', 'START END', "Vector of #(STAR
     const changes = a?.edit?.changes, own = changes && Object.keys(changes).length === 1 ? changes[d.uri] : undefined;
     if (!Array.isArray(own) || own.length !== 1 || typeof own[0]?.newText !== 'string') return [];
     const { start, end } = own[0].range, s = index.at(start.line, start.character), e = index.at(end.line, end.character);
-    return s <= e ? [[s + 1, e + 1, own[0].newText]] : [];
+    return lo <= s && s <= e && e <= hi ? [[s + 1, e + 1, own[0].newText]] : [];
   });
 });
 Ed.blockingEditorPrimitive('%eglot-execute-command', 'COMMAND ARGUMENTS', "Have the current buffer's language server run its COMMAND with a vector of string ARGUMENTS, where DOCUMENT (a symbol) stands for the buffer's address.", async ([command, args]) => {
