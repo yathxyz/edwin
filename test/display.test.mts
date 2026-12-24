@@ -1306,3 +1306,13 @@ test('a segment ends after a character terminals draw at different widths', asyn
   const m = draw();
   assert.deepEqual(m.lines[0].map(s => [s.x, s.text.trimEnd()]).slice(0, 3), [[0, 'ab 👩‍💻'], [7, ' cd 日本 éf 🇩🇪'], [23, 'x']]);
 });
+
+test('a tab in a candidate or a message shows as a blank', async () => {
+  await show('tabbed-list.txt', 'text-mode', 'all:\n\tcc one\n\tcc two\n');
+  await keys('M-x'); await type('consult-line\n'); await type('cc');
+  const m = draw();
+  assert.match(rows(m).join('\n'), /\n 3  cc two +$/);
+  await keys('C-g');
+  Ed.message('a\tb');
+  assert.match(row(draw(), 15), /^a b +$/);
+});

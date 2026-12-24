@@ -357,7 +357,8 @@ class Grid {
     while (z < this.cols && row[z] === '') z++;
     row.fill(' ', a, z);
   }
-  text(x: number, y: number, s: string, k: string, lim = this.cols) { for (const ch of s) { if (x >= lim) break; x = this.put(x, y, ch, charWidth(ch.codePointAt(0)!), k, lim); } return x; }
+  /* Write S from X, Y on. A tab is one blank here: only buffer text has tab stops. */
+  text(x: number, y: number, s: string, k: string, lim = this.cols) { for (const ch of s) { if (x >= lim) break; x = this.put(x, y, ch === '\t' ? ' ' : ch, charWidth(ch.codePointAt(0)!), k, lim); } return x; }
   fill(x: number, y: number, n: number, k: string) {
     const a = Math.max(0, x), z = Math.min(this.cols, x + n);
     if (y < 0 || y >= this.rows || a >= z) return;
