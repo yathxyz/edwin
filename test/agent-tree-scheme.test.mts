@@ -63,6 +63,22 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('z', 'c'); assert.equal(s.steps().length, 3);
   });
 
+  test(`${mode}: a long title takes more lines, and what stands behind it is not cut off`, async t => {
+    const words = (n: number, w: string) => Array.from({ length: n }, (_, i) => `${w}${i + 1}`).join(' ');
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: words(30, 'name') });
+      tree.head = { ...tree.head, name: words(30, 'name') };
+      tree.you(words(30, 'word')); tree.says('Done.'); tree.you(words(400, 'much')); tree.says('Done too.'); tree.you('Short'); tree.says('Last.');
+      return tree;
+    }, 'name1');
+    const flat = s.text().replace(/\s+/g, ' ');
+    assert.ok(flat.includes(words(30, 'name')), 'the name is whole');
+    assert.ok(flat.includes(words(30, 'word') + ' 1 entry'), 'the prompt is whole, and its count is seen');
+    const at = s.lines().findIndex(l => l.includes('much1 ')), end = s.lines().findIndex(l => l.includes('…'));
+    assert.equal(end - at, 3, 'a very long prompt takes four lines');
+    assert.ok(flat.slice(flat.indexOf('…')).startsWith('… 1 entry'), flat);
+  });
+
   test(`${mode}: failures, questions and running calls are seen without opening anything`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
