@@ -864,6 +864,19 @@ test('a jump pulses its line in the terminal\'s and the window\'s frames, then t
   }
 });
 
+test('a window that starts on a later row stays there in text narrowed from the middle of a line', async () => {
+  const words = Array.from({ length: 80 }, (_, i) => `w${100 + i}`).join(' ');
+  await show('narrowed-wrap.txt', 'fundamental-mode', words + '\nnext\n', 200);
+  ev('(narrow-to-region 3 390)');
+  const top = () => row(draw(), 0).trim();
+  assert.match(top(), /^00 w101 /);
+  Ed.restoreViewStart(E.sel, 120);
+  const later = top();
+  assert.match(later, /^w124 /);
+  assert.equal(top(), later, 'the next drawing starts on the same row');
+  ev('(widen)');
+});
+
 test('a wrapped line taller than the window keeps the cursor row in view', async () => {
   const long = 'x'.repeat(1500);
   const b = await show('d13.txt', 'fundamental-mode', long + '\nend', 1490);

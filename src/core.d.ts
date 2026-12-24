@@ -883,7 +883,6 @@ interface EdBufferSync {
   guardedPending?: boolean;
   /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
   sverText: EdText;
-  gCount: number;
   create?: boolean;
   /* the rid of the open on its way */
   opening?: string | null;
@@ -1954,6 +1953,7 @@ interface EdApi {
   syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   bufferLive(b: EdBuffer): boolean;
+  checkHookLeft(b: EdBuffer): void;
   registerBuffer(b: EdBuffer): void;
   unregisterBuffer(b: EdBuffer): void;
   resetBuffers(next: EdBuffer[]): void;

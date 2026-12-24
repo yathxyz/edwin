@@ -391,8 +391,9 @@ export class Sequencer {
 
   private editsMessage(sb: SBuf, entry: HistEntry, h: number | undefined): EditsMsg {
     const msg: EditsMsg = { t: 'edits', buf: sb.id, ver: entry.ver, ops: entry.ops, by: entry.by };
-    // A frame does not know the group for work performed on its behalf by the daemon.
-    if (entry.seq === null && entry.undo) msg.undo = entry.undo;
+    // The group of work the daemon did for this frame, and which edit of another writer undoes which: an undo that
+    // brings a frame's text back must not count as text it never wrote.
+    if (entry.undo) msg.undo = entry.undo;
     if (entry.guarded) msg.guarded = true;
     if (h !== undefined) msg.h = h;
     return msg;

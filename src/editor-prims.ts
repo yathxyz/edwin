@@ -3613,7 +3613,9 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoi
     delta += text.length - (z - a);
   }
   const finish = L.absent(place) ? undefined : L.toFn(place);
+  const live = Ed.bufferLive(b);
   Ed.applyBufferEdits(b, patches, pin, finish && (() => { L.callProc(finish, []); }));
+  if (live) Ed.checkHookLeft(b);
   return false;
 });
 

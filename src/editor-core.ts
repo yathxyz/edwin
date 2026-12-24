@@ -2946,20 +2946,24 @@ function changeHooks() {
   return (bf && bf !== NIL) || (af && af !== NIL) ? true : false;
 }
 function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked = false) {
-  const save = E.current;
+  const save = E.current, saved = bufferLive(save), live = bufferLive(b);
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
       for (const fn of L.hookFns(name)) if (L.hooking.invoke(fn, args) instanceof Promise)
         signal('user-error', 'A checked change hook must be synchronous');
-    } else runHookSafely(name, args);
+    } else runHookSafely(name, args, () => live && !bufferLive(b));
   }
-  finally { inChangeHook = false; E.current = save; }
+  finally { inChangeHook = false; E.current = saved && !bufferLive(save) ? E.mini ? E.minibuf : E.win! : save; }
+  if (live && name === 'before-change-functions') checkHookLeft(b);
 }
+function checkHookLeft(b: EdBuffer) { if (!bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`); }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
-   buffer-local and its default value, so one broken function cannot break every later edit. */
-function runHookSafely(name: string, args?: SchemeValue[]) {
+   buffer-local and its default value, so one broken function cannot break every later edit. The rest do not run
+   once ENDED says so. */
+function runHookSafely(name: string, args?: SchemeValue[], ended?: () => boolean) {
   for (const f of L.hookFns(name)) {
+    if (ended?.()) return;
     try { L.hooking.invoke(f, args); }
     catch (e) {
       if (L.isQuit(e)) throw e;
@@ -3046,7 +3050,7 @@ function beginTimerEdit(b: EdBuffer) {
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
    the buffer first: WHOLE lacks that edit, which is in the log. */
-function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
+function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdAppliedOp[], whole?: string) {
   const ver = b.ver;
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
@@ -3060,9 +3064,9 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   if (removed || ins) {
     const entry = b.log[b.log.length - 1];
     shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+    out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
-  return removed;
 }
 /* The one way text changes (R6.8): OPS, an array of [pos, del, ins] applied in order, change the rope,
    shift every marker, append to the log, run the change hooks with (edit-origin) = ORIGIN (local when
@@ -3094,20 +3098,23 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // Off-current formatters and background edits can record undo immediately
   // after this call, without an enclosing command pin. Soft trimming must
   // not discard the head of the very batch we are still applying.
-  const before = b.ver, pin = b.pin;
+  const before = b.ver, pin = b.pin, live = bufferLive(b);
   b.pin = Math.min(before, pin);
   try {
     withOrigin(eff, () => {
       for (const op of ops) {
         const pos = op[0], n = typeof op[1] === 'string' ? op[1].length : op[1], ins = op[2];
-        const removed = editOne(b, pos, n, ins, whole);
-        if (removed || ins) out.push([pos, removed, ins]);
+        editOne(b, pos, n, ins, out, whole);
+        if (live && !bufferLive(b)) break;
       }
     });
-  } finally { b.pin = pin; }
+  }
+  catch (e) { publishEdits(b, out, eff); throw e; }   // what was applied before a hook ended the batch
+  finally { b.pin = pin; }
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
+  if (live) checkHookLeft(b);   // after the edit is handed on: what the command writes next would go to another buffer
   return out;
 }
 
@@ -9379,6 +9386,7 @@ globalThis.Ed = {
   applyCheckedExcerptOps, checkDocumentRange, joinDocumentOps,
   applyCursorEdits,
   applyBufferEdits,
+  checkHookLeft,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,

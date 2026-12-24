@@ -30,7 +30,7 @@
 
 (define-record-type <agent-tree>
   (agent-tree--make agent buffer from rows under folds texts drawn tops ranges head revision total notice items new
-                    mail sent search fault busy? columns era seen replaced?)
+                    mail sent search fault busy? columns era seen replaced? day)
   agent-tree--tree?
   (agent agent-tree--agent)
   (buffer agent-tree--buffer)
@@ -56,7 +56,8 @@
   (columns agent-tree--columns agent-tree--columns!)
   (era agent-tree--era agent-tree--era!)                ; counts the times that what was asked for was dropped
   (seen agent-tree--seen agent-tree--seen!)             ; the revision up to which every new row was taken in: polls go on from it
-  (replaced? agent-tree--replaced? agent-tree--replaced!)) ; the lines are of a history that was replaced since
+  (replaced? agent-tree--replaced? agent-tree--replaced!) ; the lines are of a history that was replaced since
+  (day agent-tree--day agent-tree--day!))               ; the day it was drawn on: a time of today is shown without its date
 
 (defvar-local agent-tree--state #f "The agent whose history this buffer shows.")
 (define agent-tree--page 256)
@@ -186,6 +187,7 @@
          (if (every (lambda (k) (= (vector-ref at k) (vector-ref now k))) '(0 1 2)) ""
              (format #f "~a ~a " (vector-ref at 2) (vector-ref agent-tree--months (vector-ref at 1))))
          (two (vector-ref at 3)) ":" (two (vector-ref at 4))))))
+(define (agent-tree--today) (let ((now (decode-wall-time (current-time) 'local))) (map (lambda (k) (vector-ref now k)) '(0 1 2))))
 (define (agent-tree--span ms)
   (let ((s (max 0 (inexact->exact (round (/ ms 1000))))))
     (cond ((< s 60) (format #f "~as" s))
@@ -430,7 +432,7 @@
       (let* ((key (agent-entry-key n))
              (long? (or (agent-entry-more? n) (> (string-length (words n)) (- width (* 2 depth) 2 (string-length from))) (string-index (words n) #\newline)))
              (fold (and long? (if (agent-tree--open? t key (agent-tree--kept t key (list n)) keep open?) 'open 'closed))))
-        (emit! key depth 'row fold (list n) (list (words n))
+        (emit! key depth 'row fold (list n) (list (words n) from)
                (lambda ()
                  (let ((lead (append (list (pad depth) (sign fold)) (if (string=? from "") '() (list (dim from))))))
                    (if (eq? fold 'closed) (title lead (plain (agent-tree--says n)) face 4 '())
@@ -496,7 +498,7 @@
                          (if (null? (agent-tree--tops t)) (list '() (list (dim "Nothing said yet"))) '()))))))
     ;; What the owner sent and the agent's own record does not show yet.
     (define (mail to r)
-      (emit! (string-append "mail:" (vector-ref r 0)) 0 'mail #f (list r) (list r)
+      (emit! (string-append "mail:" (vector-ref r 0)) 0 'mail #f (list r) (list r (agent-tree--clock (vector-ref r 2)) (agent-receipt-words r))
              (lambda ()
                (append (list '())
                        (flow (list "  " (dim (string-append (agent-tree--clock (vector-ref r 2)) "  You" (if to (string-append " to " to) "") ": "))) (vector-ref r 1) 'ba-head #f '())
@@ -519,12 +521,13 @@
 ;; Where the text of the node KEY begins: after the empty line above it.
 (define (agent-tree--start key)
   (let ((span (agent-tree-span key))) (and span (if (eqv? (char-after (car span)) #\newline) (+ 1 (car span)) (car span)))))
+(define (agent-tree--width t) (with-current-buffer (agent-tree--buffer t) (max 30 (min 100 (- (agent-tree-columns) 1)))))
 (define agent-tree-written 0) ; how many blocks the last drawing wrote
 ;; Draw what changed. A window's point stays where it is on its node; TO moves the selected one to the node that shows
 ;; that row, and with FOLLOW? those on the last node go on to the new last one.
 (define (agent-tree--render! t #!optional to follow?)
   (with-current-buffer (agent-tree--buffer t)
-    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (max 30 (min 100 (- (agent-tree-columns) 1))))
+    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (agent-tree--width t)) (today (agent-tree--today))
            (last (and (pair? (agent-tree--items t)) (agent-tree--last-key t)))
            (points (map (lambda (w) (cons w (agent-tree-key (window-point w)))) windows))
            (following (if (and follow? (not (mark-active?))) (filter (lambda (p) (equal? (cdr p) last)) points) '()))
@@ -545,6 +548,7 @@
       (for-each (lambda (key) (unless (hash-table-contains? keys key) (hash-table-delete! drawn key))) (hash-table-keys drawn))
       (agent-tree--items! t (map car laid))
       (agent-tree--columns! t width)
+      (agent-tree--day! t today)
       (for-each (lambda (p) (set-window-point! (car p) (agent-tree--start (agent-tree--last-key t)))) following)
       (when to (goto-char (agent-tree--start (agent-tree--shown t to))))
       (when (agent-tree--at-last? t) (agent-tree--new! t 0))
@@ -621,6 +625,11 @@
    t #f `((since . ,(agent-tree--seen t)))
    (lambda (page)
      (let* ((seen (regexp-match agent-tree--revision-parts (agent-tree--seen t))) (newest (agent-tree--newest t))
+            ;; Nothing to draw: the same history and head, no call whose time runs, and all of it drawn at this width and read.
+            (still? (and (string=? (vector-ref page 0) (agent-tree--seen t)) (string=? (vector-ref page 0) (agent-tree--revision t))
+                         (equal? (vector-ref page 5) (agent-tree--head t)) (equal? (vector-ref page 7) (agent-tree--notice t))
+                         (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))
+                         (equal? (agent-tree--day t) (agent-tree--today))))
             (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
        (define (done revision)
          (agent-tree--busy! t #f) (agent-tree--seen! t revision)
@@ -636,7 +645,8 @@
                               (lambda (page)
                                 (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1))) (cons page between)))))
              (begin (apply take! (reverse (cons page between))) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
-       (cond ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
+       (cond (still? (agent-tree--busy! t #f) (agent-tree--status! t))
+             ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
              ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen)) '()))
              (else (agent-tree--reload t #f page)))))))
 
@@ -689,9 +699,11 @@
   (let ((r (car told)))
     (and (not (cdr told)) (or (agent-receipt-waiting? r) (> (vector-ref r 2) (* 1000 (- (current-time) 3600)))))))
 (define (agent-tree--mail-take! t answer)
-  (agent-tree--mail! t (if (string? answer) answer
-                           (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
-  (agent-tree--render! t #f #t))
+  (let ((before (agent-tree--mail t)))
+    (agent-tree--mail! t (if (string? answer) answer
+                             (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
+    ;; A receipt stops being shown with time.
+    (unless (and (null? (agent-tree--receipts t)) (equal? before (agent-tree--mail t))) (agent-tree--render! t #f #t))))
 (define (agent-tree--mail-later t)
   (agent-read-later (agent-tree--agent t) 'messages (lambda (answer) (when (agent-tree--live? t) (agent-tree--mail-take! t answer)))))
 ;; Say in the echo area what becomes of receipt R for AGENT, and give each change to TOLD, until it is settled or
@@ -764,7 +776,7 @@
         (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (unless (agent-tree--busy? shown) (agent-tree--poll shown)))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
-                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f)))
+                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f #f)))
           (with-current-buffer buffer (setq-local agent-tree--state t))
           (switch-to-buffer buffer)
           (let ((read? #f))
