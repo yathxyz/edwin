@@ -87,6 +87,9 @@ test('typing in a big buffer does not read all of it again after every pause', a
   b._wix.next = 0; // The wait is over.
   await until(() => { P.wordsIn(b, SRC); return b._wix.ver === b.ver; }, 15_000);
   assert.ok(b._wix.ix.words.includes('xxxxx'));
+  ed.Ed.insertText(b, 'x'); P.wordsIn(b, SRC);
+  ed.Ed.markSaved(b); ed.L.call('kill-buffer', [b]);
+  assert.equal(b._wix, null, 'a killed buffer is not indexed again');
 });
 
 test('run(words): a thread and the main-thread fallback agree, and so does pool.js\'s own wordIndex', async () => {

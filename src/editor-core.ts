@@ -752,6 +752,7 @@ function releaseExcerpt(b: EdBuffer) {
 }
 function releaseBufferReferences(b: EdBuffer) {
   Ed.viewStreams?.retire(b);
+  b._wix = null; // A refresh of its word index still waiting then reads nothing.
   forgetBufferJumps(b);
   b.excerptList?.dispose();
   releaseExcerpt(b);
