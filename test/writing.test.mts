@@ -48,10 +48,10 @@ test('what is worth a mark: not code, names, quotations, other languages, or wha
     ['> teh agent wrote this', 'teh']]) assert.equal(worth(text, found), '', text);
   assert.equal(worth('Wich one? Teh second.', 'Wich | Teh'), 'Wich | Teh', 'a capital at a beginning is no name');
   assert.equal(worth('Bitte schau dir die Datei an', 'Bitte | schau | Datei'), '');
-  assert.equal(worth('I should of done this and it werks', 'should of', 'ModalOf'), 'should of');
+  assert.equal(worth('I should of done this and it recieves', 'should of', 'ModalOf'), 'should of');
   for (const code of ['SentenceCapitalization', 'Dashes', 'ExpandDirectory']) assert.equal(worth('the dir', 'the', code), '', code);
   L.evalText("(setq-local writing-known? (lambda (w) (string=? w \"nushell\")))");
-  assert.equal(worth('Try nushell and teh rest', 'nushell | teh'), 'teh');
+  assert.equal(worth('Try nushell and teh rest', 'nushell | teh'), 'teh'); assert.equal(worth('Try nushell and noone', 'nushell | noone', 'SplitWords'), 'noone');
   L.evalText('(define real #f)'); L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
 });
 
@@ -79,15 +79,15 @@ test('marks come by themselves and quietly, a fault is put right, and a word is 
   await until(() => marked().length === 0, 'the word to be known');
   assert.match(fs.readFileSync(path.join(tmp, 'config/harper-ls/dictionary.txt'), 'utf8'), /nushell/);
   assert.equal(b.evilState, 'insert'); assert.equal(b.pt, end - 'the '.length, 'back where writing went on');
-  await type(' werks'); await until(() => Ed.lsp.diagnostics(b).length === 1, 'harper to see it'); await sleep(50);
-  assert.deepEqual(marked(), [], 'not the word being typed'); await type('.'); await type(' '); assert.deepEqual(marked(), ['werks']);
+  await type(' recieves'); await until(() => Ed.lsp.diagnostics(b).length === 1, 'harper to see it'); await sleep(50);
+  assert.deepEqual(marked(), [], 'not the word being typed'); await type('.'); await type(' '); assert.deepEqual(marked(), ['recieves']);
   await keys('ESC');
 
   // Looking at another offer does not keep one at the fault; what is put goes where the fault is by then.
   await keys('G A'); await type('Teh end. '); await until(() => marked().length === 2, 'both marks');
-  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'works'); await keys('C-n M-s'); assert.equal(E.corfu.cands[0].text, 'The');
-  Ed.replaceText(b, 0, 0, 'Hello. '); await keys('RET'); assert.match(b.text, /^Hello\. Please[^]*It werks\. The end\. /); assert.equal(marked()[0], 'werks');
-  await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'works'); await keys('RET'); assert.match(b.text, /It works\. The end/); assert.equal(b.pt, back + 7);
+  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); await keys('C-n M-s'); assert.equal(E.corfu.cands[0].text, 'The');
+  Ed.replaceText(b, 0, 0, 'Hello. '); await keys('RET'); assert.match(b.text, /^Hello\. Please[^]*It recieves\. The end\. /); assert.equal(marked()[0], 'recieves');
+  await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); await keys('RET'); assert.match(b.text, /It receives\. The end/); assert.equal(b.pt, back + 7);
   await type('Teh '); await until(() => marked().length === 1, 'the last mark');
   await Ed.lsp.shutdownAll(); await until(() => marked().length === 0, 'the marks to go with the server'); await keys('ESC');
 });

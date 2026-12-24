@@ -27,7 +27,8 @@
     (let ((s (let loop ((s start)) (if (or (<= s lo) (space? (- s 1))) s (loop (- s 1)))))
           (e (let loop ((e end)) (if (or (>= e hi) (space? e)) e (loop (+ e 1))))))
       (buffer-substring s e))))
-(define (writing--spelling? d) (string=? (vector-ref d 2) "SpellCheck"))
+;; A word harper does not know; one that could be two words it does know has a rule of its own.
+(define (writing--spelling? d) (member (vector-ref d 2) '("SpellCheck" "SplitWords")))
 ;; A line where harper does not know a third of the words, and three at least, is not in English.
 (define (writing--foreign unknown)
   (define lines (make-equal-hash-table))
