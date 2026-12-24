@@ -92,7 +92,7 @@ test('marks come by themselves and quietly, a fault is put right, and a word is 
 
   // Looking at another offer does not keep one at the fault; what is put goes where the fault is by then.
   await keys('G A'); await type('Teh end. '); await until(() => marked().length === 2, 'both marks');
-  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); const why = E.echo; await keys('C-n'); assert.equal(E.echo, why, 'the reason stays'); await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'The');
+  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); const why = E.echo; assert.equal(why, 'harper does not know “recieves”'); await keys('C-n'); assert.equal(E.echo, why, 'the reason stays'); await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'The');
   Ed.replaceText(b, 0, 0, 'Hello. '); await keys('RET'); assert.match(b.text, /^Hello\. Please[^]*It recieves\. The end\. /); assert.equal(marked()[0], 'recieves');
   await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); await keys('RET'); assert.match(b.text, /It receives\. The end/); assert.equal(b.pt, back + 7);
   await type('Teh '); await until(() => marked().length === 1, 'the last mark');

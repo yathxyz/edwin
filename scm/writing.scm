@@ -30,6 +30,7 @@
       (buffer-substring s e))))
 ;; A word harper does not know; one that could be two words it does know, or begins with un, has a rule of its own.
 (define (writing--spelling? d) (member (vector-ref d 2) '("SpellCheck" "SplitWords" "WrongNegative")))
+(define (writing--reason d) (if (writing--spelling? d) (format #f "harper does not know “~a”" (writing--text d)) (vector-ref d 3)))
 ;; A line where harper does not know a third of the words, and three at least, is not in English.
 (define (writing--foreign unknown)
   (define lines (make-equal-hash-table))
@@ -96,10 +97,10 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
 (define (writing--here faults) (find (lambda (d) (<= (vector-ref d 0) (point) (vector-ref d 1))) faults))
 (define (writing--after faults from) (or (find (lambda (d) (> (vector-ref d 0) from)) faults) (car faults)))
 (define-command (writing-next) "Go to the next marked fault, from the last one to the first (]s)." (interactive)
-  (let ((d (writing--after (writing--need) (point)))) (goto-char (vector-ref d 0)) (message "~a" (vector-ref d 3))) #f)
+  (let ((d (writing--after (writing--need) (point)))) (goto-char (vector-ref d 0)) (message "~a" (writing--reason d))) #f)
 (define-command (writing-previous) "Go to the marked fault before, from the first one to the last ([s)." (interactive)
   (let* ((faults (reverse (writing--need))) (d (or (find (lambda (d) (< (vector-ref d 1) (point))) faults) (car faults))))
-    (goto-char (vector-ref d 0)) (message "~a" (vector-ref d 3))) #f)
+    (goto-char (vector-ref d 0)) (message "~a" (writing--reason d))) #f)
 
 ;; TEXT for START to END; when nothing else is marked, back to where it began.
 (define (writing--put! start end text)
@@ -154,7 +155,7 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
     (when (writing--spelling? d) (offer! (format #f "keep “~a” as a word" (writing--text d)) (lambda () (call-interactively 'writing-keep-word))))
     (offer! "leave it" (lambda () (writing--leave! d)))
     (show-completion-candidates start (reverse names) (lambda (name) ((hash-table-ref offers name))))
-    (setq-local writing--why (vector-ref d 3))
+    (setq-local writing--why (writing--reason d))
     (message "~a" writing--why)))
 (define-command (writing-fix)
   "Offer what to put for the marked fault at point, else for the next one; again goes on to the one after (M-s, z=)."
