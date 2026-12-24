@@ -338,6 +338,26 @@ paints. Lines with tabs or other characters are laid out as before.
 Typing and moving in code.ts did not change (157 and 8 M). The test compares the rows with the ordinary layout and
 allows 2,000 characters laid out one by one for a line of 90,000; before the change it was all of them.
 
+### Memory over an hour
+
+One terminal per row, side by side for an hour at a person's pace: four files (TypeScript, Scheme, Markdown, Rust), a
+jump, half pages, a search, a picker, and in the editing rows a typed line in each file on every lap. One run on a busy
+machine. Private memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is `cb43ef06`, 0.26.0 with faster typing.
+
+| | Start | 5 min | 20 min | 40 min | 60 min | Keys typed |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.24.0, editing | 138 | 263 | 294 | 321 | 331 | 6,164 |
+| new, editing | 113 | 258 | 305 | 335 | 341 | 6,348 |
+| new, only reading | 112 | 208 | 223 | 229 | 239 | 0 |
+
+- The new build starts about 25 MiB lower, but that lead is gone once files are open. One run cannot tell 341 from 331.
+- Most of the growth comes in the first five minutes; the last 40 minutes added 36 MiB editing and 16 MiB reading.
+  Nothing was given back in five minutes of rest.
+- A line down cost about 5 M instructions after five minutes and after an hour: no slowing down.
+- The editor core and its display keep almost nothing. Under Node, with a forced collection, 51.4 MiB was alive after
+  30 laps of editing and 52.9 after 120 (8,280 keys later); reading, 53.0 and 53.7. That run has no file access, picker,
+  worker or native code, so the rest of the growth is not explained: uncollected garbage, compiled code or native memory.
+
 ### Looked at and left alone
 
 - **Command palette, file and buffer pickers, opened again.** About half of the work is V8's helper threads compiling
