@@ -2787,9 +2787,11 @@ function finishBootstrap(msg: SyncBootstrapReadyMsg) {
 }
 /* The part of Ed.bootServed that needs neither a connection nor anything of this process: the desktop's attached frames
    have it in a startup snapshot. */
+let frameBooted = false;
 function bootFrame() {
   const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
   Ed.boot({ served: true, deferScratchMode: true });
+  frameBooted = true;
   /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
      cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
   if (host.config('gptel.scm') !== null) {
@@ -2799,11 +2801,12 @@ function bootFrame() {
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
+  if (frameBooted && sources) throw new Error('Ed.bootServed: the frame has already booted from other sources');
   sync.booted = true;
   if (sources) { host.sources = sources; host.config = name => (Object.prototype.hasOwnProperty.call(sources, name) ? sources[name] : null); }
   /* R4.12: the browser's lmacs:file:* and edwin:* stores are not read in served mode. */
   if (host.kind === 'browser') { host.pageStorage = host.storage; host.storage = memoryStorage(); }
-  if (!E.booted) bootFrame();
+  if (!frameBooted) bootFrame();
   Ed.hooks.serverCommand = serverCommand;
   if (globalThis.EdSchemeDev) {
     globalThis.EdSchemeDev.remoteEvaluate = remoteEvaluate;
