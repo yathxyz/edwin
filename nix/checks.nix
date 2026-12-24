@@ -77,8 +77,6 @@ let
       cp -r node_modules $out/
     '';
   };
-  # Every suite runs with --test-force-exit: a test that runs out of time can leave a socket or a child behind, and
-  # without the flag its process, and so the check, then never ends.
   # A suite run in the stripped tree: `node --test` over FILES, with a writable HOME for the edwind ones.
   suite = suiteWith [ ];
   # The same, with TOOLS on PATH as well.
@@ -86,7 +84,7 @@ let
     tools: name: files:
     pkgs.runCommand "edwin-${name}" { nativeBuildInputs = [ pkgs.nodejs ] ++ tools; } ''
       export HOME=$TMPDIR
-      node --test --test-force-exit ${lib.concatMapStringsSep " " (f: "${edwin}/edwin/test/${f}") files}
+      node --test ${lib.concatMapStringsSep " " (f: "${edwin}/edwin/test/${f}") files}
       touch $out
     '';
   excerptLists = mode: pkgs.runCommand "edwin-excerpt-lists-${mode}" {
@@ -95,7 +93,7 @@ let
     export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test --test-force-exit ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts \
+    node --test ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts \
       ${edwin}/edwin/test/tangle-selected-org.test.mts
     touch $out
   '';
@@ -114,13 +112,13 @@ let
         export NODE_PATH=${devDeps}/node_modules
         export EDWIN_LSP_BODY_PYRIGHT=${lib.getExe' pkgs.pyright "pyright-langserver"}
         export EDWIN_LSP_BODY_TYPESCRIPT=${lib.getExe pkgs.typescript-language-server}
-        node --test --test-force-exit ${edwin}/edwin/test/lsp-body*.test.mts ${edwin}/edwin/test/lsp-xref.test.mts
-        node --test --test-force-exit ${edwin}/edwin/test/document-range-transaction.test.mts ${edwin}/edwin/test/lsp-write-*.test.mts \
+        node --test ${edwin}/edwin/test/lsp-body*.test.mts ${edwin}/edwin/test/lsp-xref.test.mts
+        node --test ${edwin}/edwin/test/document-range-transaction.test.mts ${edwin}/edwin/test/lsp-write-*.test.mts \
           ${edwin}/edwin/test/lsp-{action-consent,file-authority}.test.mts
-        node --test --test-force-exit --test-concurrency=1 ${edwin}/edwin/test/lsp-{eldoc,symbols,diagnostics}.test.mts
-        node --test --test-force-exit --test-name-pattern='fenced' ${edwin}/edwin/test/lsp-docs.test.mts
-        node --test --test-force-exit --test-name-pattern='dynamic registration refuses' ${edwin}/edwin/test/lsp-watched-files.test.mts
-        node --test --test-force-exit --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts
+        node --test --test-concurrency=1 ${edwin}/edwin/test/lsp-{eldoc,symbols,diagnostics}.test.mts
+        node --test --test-name-pattern='fenced' ${edwin}/edwin/test/lsp-docs.test.mts
+        node --test --test-name-pattern='dynamic registration refuses' ${edwin}/edwin/test/lsp-watched-files.test.mts
+        node --test --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts
         touch $out
       '';
 in
@@ -160,29 +158,29 @@ in
     nativeBuildInputs = [ pkgs.nodejs pkgs.gitMinimal pkgs.jujutsu ];
   } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/side-diff*.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/side-diff.test.mts
+    node --test ${edwin}/edwin/test/side-diff*.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/side-diff.test.mts
     touch $out
   '';
   # The key reader: a background task cannot take the command loop's keys, in both evaluators.
   edwin-key-reader = pkgs.runCommand "edwin-key-reader" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/key-reader.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/key-reader.test.mts
+    node --test ${edwin}/edwin/test/key-reader.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/key-reader.test.mts
     touch $out
   '';
   # Windows by key in every kind of buffer: moving between them, exchanging, moving to an edge, sizes; both evaluators.
   edwin-window-moves = pkgs.runCommand "edwin-window-moves" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/window-moves.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/window-moves.test.mts
+    node --test ${edwin}/edwin/test/window-moves.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/window-moves.test.mts
     touch $out
   '';
   # save-place and recentf: what is recorded and restored, limits, the stores, the visit order; both evaluators.
   edwin-save-place = pkgs.runCommand "edwin-save-place" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/save-place.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/save-place.test.mts
+    node --test ${edwin}/edwin/test/save-place.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/save-place.test.mts
     touch $out
   '';
 
@@ -196,7 +194,7 @@ in
     export HOME=$TMPDIR
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test --test-force-exit ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
+    node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
       ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts \
       ${edwin}/edwin/test/job-activity-browser.test.mts
     touch $out
@@ -218,11 +216,11 @@ in
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
-    node --test --test-force-exit ${edwin}/edwin/test/console-touch.test.mts
+    node --test ${edwin}/edwin/test/console-touch.test.mts
     export EDWIN_WEB_RED=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/red/"; })}
     export EDWIN_WEB_BLUE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/blue/"; })}
     export EDWIN_WEB_RELATIVE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount.pageDir = "edwin/"; })}
-    node --test --test-force-exit ${edwin}/edwin/test/console-mount.test.mts
+    node --test ${edwin}/edwin/test/console-mount.test.mts
     touch $out
   '';
 
@@ -231,7 +229,7 @@ in
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB_ROOT=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
-    node --test --test-force-exit ${edwin}/edwin/test/browser-files.test.mts ${edwin}/edwin/test/lifecycle-browser.test.mts
+    node --test ${edwin}/edwin/test/browser-files.test.mts ${edwin}/edwin/test/lifecycle-browser.test.mts
     touch $out
   '';
 
@@ -240,7 +238,7 @@ in
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_EXPORT_SHARED_HTML=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-embed}/bin/export-shared-html
-    node --test --test-force-exit ${edwin}/edwin/test/embed.test.mts
+    node --test ${edwin}/edwin/test/embed.test.mts
     touch $out
   '';
 
@@ -285,7 +283,7 @@ in
   # wire checks (R7.7, R7.8, R7.14, R6.16, R6.17). OT_RUNS raises the run count; the check uses the default.
   edwin-ot = pkgs.runCommand "edwin-ot" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export NODE_PATH=${devDeps}/node_modules
-    node --test --test-force-exit ${edwin}/edwin/test/ot.test.mts
+    node --test ${edwin}/edwin/test/ot.test.mts
     touch $out
   '';
 
@@ -293,7 +291,7 @@ in
   # gives B and the markers on unchanged lines stay on them. LINEDIFF_RUNS raises the run count.
   edwin-linediff = pkgs.runCommand "edwin-linediff" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
-    node --test --test-force-exit ${edwin}/edwin/test/linediff.test.mts
+    node --test ${edwin}/edwin/test/linediff.test.mts
     touch $out
   '';
 
@@ -309,7 +307,7 @@ in
   ];
   edwin-buffer-lifecycle-save-gen = pkgs.runCommand "edwin-buffer-lifecycle-save-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test --test-force-exit ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
+    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
     touch $out
   '';
 
@@ -361,7 +359,7 @@ in
   edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
   edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test --test-force-exit ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts \
+    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts \
       ${edwin}/edwin/test/markdown-table-commands.test.mts ${edwin}/edwin/test/cursor-commands.test.mts
     touch $out
   '';
@@ -383,7 +381,7 @@ in
   # indent-region output, re-indenting to themselves, whole and from their lines unindented.
   edwin-prog = pkgs.runCommand "edwin-prog" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDITORCONFIG_CORE_TESTS=${pkgs.editorconfig-core-c.src}/tests
-    node --test --test-force-exit ${edwin}/edwin/test/prog.test.mts ${edwin}/edwin/test/editorconfig.test.mts
+    node --test ${edwin}/edwin/test/prog.test.mts ${edwin}/edwin/test/editorconfig.test.mts
     touch $out
   '';
 
@@ -416,8 +414,8 @@ in
   # hostile values refused, in both evaluators.
   edwin-lisp-indent-table = pkgs.runCommand "edwin-lisp-indent-table" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/lisp-indent-table.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/lisp-indent-table.test.mts
+    node --test ${edwin}/edwin/test/lisp-indent-table.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/lisp-indent-table.test.mts
     touch $out
   '';
 
@@ -429,7 +427,7 @@ in
   edwin-lispy = suite "lispy" [ "lispy.test.mts" "lispy-policy.test.mts" ];
   edwin-lispy-gen = pkgs.runCommand "edwin-lispy-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test --test-force-exit ${edwin}/edwin/test/lispy.test.mts ${edwin}/edwin/test/lispy-policy.test.mts
+    node --test ${edwin}/edwin/test/lispy.test.mts ${edwin}/edwin/test/lispy-policy.test.mts
     touch $out
   '';
 
@@ -502,8 +500,8 @@ in
   # Checked result rows, native/SSH background visits and linked, unsaved buffer edits.
   edit-grep = pkgs.runCommand "edwin-grep-edit" { nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep pkgs.python3 ]; } ''
     export HOME=$TMPDIR
-    node --test --test-force-exit ${edwin}/edwin/test/{grep-edit,grep-publication,grep-edit-local,grep-edit-ssh}.test.mts
-    EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/grep-edit.test.mts
+    node --test ${edwin}/edwin/test/{grep-edit,grep-publication,grep-edit-local,grep-edit-ssh}.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/grep-edit.test.mts
     touch $out
   '';
 
@@ -604,8 +602,8 @@ in
       }
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules EDWIN_LSP_REAL=${lib.getExe pkgs.nil} EDWIN_LSP_SERVERS=1
-        node --test --test-force-exit ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/lsp-{rename,code-actions}.test.mts
+        node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
+        EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/lsp-{rename,code-actions}.test.mts
         touch $out
       '';
 
@@ -648,7 +646,7 @@ in
   edwin-syntax = pkgs.runCommand "edwin-syntax" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
     export EDWIN_GRAMMARS=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-grammars}
-    node --test --test-force-exit ${edwin}/edwin/test/syntax.test.mts
+    node --test ${edwin}/edwin/test/syntax.test.mts
     touch $out
   '';
 
@@ -858,14 +856,14 @@ in
       }
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
-        node --test --test-force-exit ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
-        node --test --test-force-exit ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-git-remotes.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-force-exit --test-concurrency=2 \
+        node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply,-compare}.test.mts
+        node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-git-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-git-reset.test.mts ${edwin}/edwin/test/vc-git-refs.test.mts ${edwin}/edwin/test/vc-git-remotes.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-git-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts ${edwin}/edwin/test/vc-moves-scheme.test.mts ${edwin}/edwin/test/vc-write.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
           ${edwin}/edwin/test/{vc,vc-git,vc-git-refs,vc-git-reset,vc-git-commit,vc-git-remotes,vc-git-sequencer,vc-conflict,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc,vc-rebase,vc-timemachine,vc-moves-scheme,vc-write}.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-force-exit ${edwin}/edwin/test/worktree-affiliation.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-force-exit --test-name-pattern='fresh input:|sequencer metadata is read off' \
+        EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-name-pattern='fresh input:|sequencer metadata is read off' \
           ${edwin}/edwin/test/vc-rebase.test.mts
-        EDWIN_TEST_MODE=gen node --test --test-force-exit --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-concurrency=2 ${edwin}/edwin/test/vc-jj-{ops,rewrite,remote}.test.mts
         touch $out
       '';
 
@@ -931,7 +929,7 @@ in
   # The node picker's stale-reply cases and held-note saves on edwind and the CLI, in the other evaluator.
   edit-brain-gen = pkgs.runCommand "edit-brain-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test --test-force-exit ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts ${edwin}/edwin/test/brain-status.test.mts
+    node --test ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts ${edwin}/edwin/test/brain-status.test.mts
     touch $out
   '';
 
@@ -957,7 +955,7 @@ in
       }
       ''
         export HOME=$TMPDIR EDWIN_BIN=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin}/bin
-        node --test --test-force-exit ${edwin}/edwin/test/daemon.test.mts
+        node --test ${edwin}/edwin/test/daemon.test.mts
         touch $out
       '';
 
@@ -1231,7 +1229,7 @@ in
       same ${hubHome.environment.EDWIND_CONFIG_EXTRA} '{"hubSocket":"~/hub.sock"}'
       same ${hubCreds.environment.EDWIND_CONFIG_EXTRA} '{"hubSocket":"/run/hub/hub.sock","refusePaths":["/run/k"]}'
       export HOME=$TMPDIR EDWIN_DAEMON=${daemon} EDWIND_CONFIG_EXTRA=${fragment}
-      node --test --test-force-exit ${edwin}/edwin/test/daemon-models.test.mts
+      node --test ${edwin}/edwin/test/daemon-models.test.mts
       touch $out
     '';
 
