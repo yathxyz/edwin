@@ -74,7 +74,6 @@ function append(b: EdBuffer, prev: Draft) {
   const data: Edits = { edits: log.slice(from).map(e => [e.pos, e.del.length, e.ins]), length: b.rope.length };
   const line = JSON.stringify(data) + '\n', appended = prev.appended + line.length;
   if (appended > b.rope.length / 2) return false;
-  prev.appended = Infinity; // Nothing may follow a line that was cut short.
   try { N.appendPrivateState(prev.path, line); } catch { return false; }
   prev.appended = appended; prev.ver = b.ver;
   return true;
@@ -86,9 +85,11 @@ function snapshot(b: EdBuffer, base: FileBase) {
   if (same && prev.ver === b.ver) return;
   if (b.rope.length > MAX_RECORD_BYTES / 6 - 1024) throw new Error(`${H.label(base.file)} is too large for recovery`);
   if (same && append(b, prev)) return;
+  // A failed append can leave half a line, and a failed copy the new text: nothing may follow either.
+  if (prev) prev.appended = Infinity;
   const session = initOwner();
   const key = b.file ? base.file : `${base.file}\0${b.id}`;
-  const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(key)}.json`);
+  const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(JSON.stringify(key))}.json`);
   const data: Journal = { ...base, v: 1, text: b.text };
   N.writePrivateState(path, JSON.stringify(data) + '\n');
   drafts.set(b, { ...base, path, ver: b.ver, appended: 0 });

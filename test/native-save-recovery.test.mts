@@ -161,6 +161,34 @@ test('a checkpoint of a big text writes the edits, not the text', async t => {
   assert.equal(await recovered(), b.text);
 });
 
+test('a copy that fails after it was published is not appended to', async t => {
+  const { root } = fixture(t), local = await localEditor('direct', root, () => t.mock.timers.enable({ apis: ['setTimeout'] }));
+  const { Ed, L, files, native, recovery } = local, file = files.resolve('grows.txt'), dir = path.join(root, 'recovery');
+  t.after(() => recovery.close());
+  writeFileSync(file, 'x'.repeat(64 * 1024 - 3)); // Edits are appended from 64 Ki characters on.
+  const b = L.call('find-file', [file]), { writePrivateState: write } = native;
+  const type = () => { Ed.insertText(b, 'a'); t.mock.timers.tick(200); };
+  type();
+  native.writePrivateState = (p: string, s: string) => { write(p, s); throw new Error('directory sync failed'); };
+  type();
+  native.writePrivateState = write;
+  type();
+  const [name] = readdirSync(dir).filter(n => n.endsWith('.json')), lines = readFileSync(path.join(dir, name), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).text, b.text);
+});
+
+test('files whose names differ in an invalid byte have a record each', async t => {
+  const { root } = fixture(t), local = await localEditor('direct', root), { Ed, L, files, recovery } = local;
+  t.after(() => recovery.close());
+  for (const byte of ['\udc80', '\udc81']) { // How an Edwin path holds the bytes 80 and 81.
+    Ed.insertText(L.call('find-file', [files.resolve(`note-${byte}.txt`)]), byte === '\udc80' ? 'one' : 'two');
+    recovery.flush();
+  }
+  const dir = path.join(root, 'recovery'), records = readdirSync(dir).filter(n => n.endsWith('.json'));
+  assert.deepEqual(records.map(n => JSON.parse(readFileSync(path.join(dir, n), 'utf8')).text).sort(), ['one', 'two']);
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`undo during a native save follows the submitted revision (${mode})`, async t => {
   const { root, journal } = fixture(t), local = await localEditor(mode, root), { Ed, L, files, recovery } = local;
   const write = gatedSave(local), file = files.resolve('note.txt');
