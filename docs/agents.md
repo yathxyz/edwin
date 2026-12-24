@@ -106,8 +106,9 @@ These keys work in the prompt, also in Insert state, and in the pane. The bar `â
 | `M-r` | hide the pane, show it again |
 | `M-o` | go to the pane, where `RET` opens an entry into its steps and calls, `/` narrows, `T` shows the session in Workbench's tree (see above) and `q` goes back |
 
-`:wq`, `ZZ` and `C-x C-c` give the prompt back to the agent, from the pane too; `:cq` gives back nothing changed. To leave
-the names of the keys out of the pane's mode line, put `(define prompt-window-keys? #f)` in `init.scm`.
+`:wq`, `ZZ` and `C-x C-c` give the prompt back to the agent, from the pane too; `:cq` gives back nothing changed. No
+completions come up by themselves; TAB completes a word, also from the answer. To leave the names of the keys out of the
+pane's mode line, put `(define prompt-window-keys? #f)` in `init.scm`.
 
 The conversation is read from the session's own file on this machine, its end first, so a long one opens as fast as a short
 one. Nothing is written to it, and no Workbench is needed but for `T`. Which session it is, Edwin sees from the program that

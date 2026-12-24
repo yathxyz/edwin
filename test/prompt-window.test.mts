@@ -144,6 +144,13 @@ test('below a quotation is an empty line to stand on, in Normal state too', asyn
   await begun.press('i H i ESC 0 M-q i Y e s'); assert.equal(begun.E.current.text, 'Hi\n\n> First.\n\nYes\n');
 });
 
+test('no completions come up by themselves in a prompt; TAB asks for them', async () => {
+  const c = new Claude(); c.you('One'); c.says('Rhododendron.');
+  const s = await prompt('direct', claude(c));
+  await s.press('i R h o d'); assert.ok(!s.E.corfu);
+  await s.press('TAB'); assert.equal(s.E.current.text, 'Rhododendron');
+});
+
 test('asked for again, also from the pane, it is the same prompt that is given back', async () => {
   const c = new Claude(); c.you('One'); c.says('First.');
   const s = await prompt('direct', claude(c));
