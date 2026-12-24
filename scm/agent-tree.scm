@@ -744,7 +744,7 @@
   "Show the history of AGENT at its newest entry; b goes back to FROM."
   (let ((shown (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
     (if shown
-        (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (agent-tree--poll shown))
+        (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (unless (agent-tree--busy? shown) (agent-tree--poll shown)))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
                                     '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f)))

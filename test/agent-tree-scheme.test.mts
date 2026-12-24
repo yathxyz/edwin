@@ -532,6 +532,17 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('g', 'l'); assert.match(s.E.echo, /is read again; try once more/); await s.tick(); assert.match(s.text(), /New question/); assert.doesNotMatch(s.text(), /Prompt/);
   });
 
+  test(`${mode}: a history opened again while it is polled is not polled a second time`, async t => {
+    let tree!: FakeTree, call = 0;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
+    let release: (() => void) | undefined, asked = 0; t.after(() => release?.());
+    const request = s.owner.request;
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[1].includes('since=') && ++asked === 1) await new Promise<void>(r => { release = r; }); return r; };
+    tree.says('Running it'); call = tree.tool('Bash', 'make all'); s.L.evalText('(agent-tree--tick)');
+    for (let i = 0; i < 400 && !release; i++) await new Promise(r => setTimeout(r, 5));
+    tree.result(call, 'made'); s.L.evalText('(agent-tree-open (agent-tree--agent (agent-tree--here)))'); await new Promise(r => setTimeout(r, 100));
+    assert.equal(asked, 1); release!(); await s.settle(); await s.tick(); assert.match(s.text(), /Running it/); assert.doesNotMatch(s.text(), /● Bash/);
+  });
 
 
 
