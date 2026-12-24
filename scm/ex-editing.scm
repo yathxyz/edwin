@@ -105,7 +105,7 @@
        ((eqv? c #\%)
         (vector (vector (line-number-at-pos (point-min)) (ex--last-line (point-min) (point-max))) (+ i 1)))
        (else
-        (let ((first (ex--address text i current)))
+        (let ((first (if (memv c '(#\, #\;)) (vector current i) (ex--address text i current))))
           (if (not first) (vector #f i)
               (let* ((line (vector-ref first 0)) (end (vector-ref first 1)) (sep (ex--char text end)))
                 (if (memv sep '(#\, #\;))

@@ -176,6 +176,11 @@ test('a count after :d :y :> :j takes that many lines from the last line of the 
   await check('a\nb\nc\nd\ne\n', [1, 0], ':d a 2', { text: 'c\nd\ne\n', reg: 'a\nb\n' });
 });
 
+test('an Ex range without a first line starts at the current line', async () => {
+  await check('a\nb\nc\nd\n', [2, 0], ':,3d', { text: 'a\nd\n' });
+  await check('a\nb\n\nc\nd\n\n', [1, 0], ':g/./,/^$/-1j', { text: 'a b\n\nc d\n\n' });
+});
+
 test('J leaves no carriage return inside the joined line', async () => {
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], 'J', { text: 'a b\r\n\r\n  c\r\nd\r\n', at: [1, 1] });
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], '4 J', { text: 'a b c\r\nd\r\n' });
