@@ -127,16 +127,18 @@ fn main() {
     for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "USERPROFILE"] {
         std::env::remove_var(name);
     }
-    let blob = std::thread::Builder::new()
+    let blobs = std::thread::Builder::new()
         .stack_size(96 << 20)
         .spawn(move || {
             snapshot::init_v8(data);
             natives::start_clock(std::time::Instant::now());
-            snapshot::create()
+            [false, true].map(snapshot::create)
         })
         .unwrap()
         .join()
-        .expect("the snapshot thread panicked")
-        .unwrap_or_else(|e| panic!("startup snapshot: {e}"));
-    std::fs::write(out.join("snapshot.bin"), blob).expect("write snapshot.bin");
+        .expect("the snapshot thread panicked");
+    for (name, blob) in ["snapshot.bin", "snapshot-attached.bin"].into_iter().zip(blobs) {
+        let blob = blob.unwrap_or_else(|e| panic!("startup snapshot {name}: {e}"));
+        std::fs::write(out.join(name), blob).expect("write the snapshot");
+    }
 }

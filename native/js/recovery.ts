@@ -1,5 +1,6 @@
-/* Each dirty local file has one atomic snapshot per running editor. A session's lock
-   prevents another Edwin from offering a live buffer as a crash recovery. */
+/* Each buffer with unsaved edits to a local file has one record: a line with the whole text, replaced
+   atomically, and for a big text a line for each later checkpoint with the edits since the one
+   before. A session's lock prevents another Edwin from offering a live buffer as a crash recovery. */
 interface NativeRecovery {
   offer(quiet?: boolean): Promise<number>;
   flush(): void;
@@ -13,12 +14,15 @@ const { Ed, L, EdNativeHost: H, __n: N } = globalThis;
 const root = H.join(H.STATE_DIR, 'recovery');
 const INTERVAL = 200;
 const MAX_RECORD_BYTES = 128 * 1024 * 1024;
+// From this length on a checkpoint appends the edits: copying the text would hold up the keys.
+const APPEND_FROM = 64 * 1024;
 const SESSION = '[a-f0-9-]{36}';
 const lockName = new RegExp(`^(${SESSION})\\.lock$`);
 const journalName = new RegExp(`^(${SESSION})-[a-f0-9]{64}\\.json$`);
 type FileBase = { file: string; stamp: string | null };
 type Journal = FileBase & { v: 1; text: string };
-type Draft = FileBase & { path: string; ver: number };
+type Edits = { edits: [pos: number, del: number, ins: string][]; length: number };
+type Draft = FileBase & { path: string; ver: number; appended: number };
 const bases = new WeakMap<EdBuffer, FileBase>();
 const drafts = new Map<EdBuffer, Draft>();
 // A pending burst gets at most one extra interval, and only for the exact revision being saved.
@@ -63,16 +67,33 @@ function initOwner() {
   return owner = { id, lock };
 }
 
+/* Append the edits since checkpoint PREV to its record. False when only a new copy of the text will do. */
+function append(b: EdBuffer, prev: Draft) {
+  const log = b.log, from = log.length - (b.ver - prev.ver);
+  if (b.rope.length < APPEND_FROM || log[from]?.v !== prev.ver + 1 || log.at(-1)!.v !== b.ver) return false;
+  const data: Edits = { edits: log.slice(from).map(e => [e.pos, e.del.length, e.ins]), length: b.rope.length };
+  const line = JSON.stringify(data) + '\n', appended = prev.appended + line.length;
+  if (appended > b.rope.length / 2) return false;
+  try { N.appendPrivateState(prev.path, line); } catch { return false; }
+  prev.appended = appended; prev.ver = b.ver;
+  return true;
+}
+
 function snapshot(b: EdBuffer, base: FileBase) {
   const prev = drafts.get(b);
-  if (prev && prev.ver === b.ver && prev.file === base.file && prev.stamp === base.stamp) return;
+  const same = prev?.file === base.file && prev.stamp === base.stamp;
+  if (same && prev.ver === b.ver) return;
   if (b.rope.length > MAX_RECORD_BYTES / 6 - 1024) throw new Error(`${H.label(base.file)} is too large for recovery`);
+  if (same && append(b, prev)) return;
+  // A failed append can leave half a line, and a failed copy the new text: nothing may follow either.
+  if (prev) prev.appended = Infinity;
   const session = initOwner();
-  const key = b.file ? base.file : `${base.file}\0${b.id}`;
-  const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(key)}.json`);
+  // Two buffers can have one file, by a link's name and its own.
+  const key = `${base.file}\0${b.id}`;
+  const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(JSON.stringify(key))}.json`);
   const data: Journal = { ...base, v: 1, text: b.text };
-  N.writePrivateState(path, JSON.stringify(data));
-  drafts.set(b, { ...base, path, ver: b.ver });
+  N.writePrivateState(path, JSON.stringify(data) + '\n');
+  drafts.set(b, { ...base, path, ver: b.ver, appended: 0 });
   if (prev && prev.path !== path) N.remove(prev.path);
 }
 
@@ -125,13 +146,25 @@ function queue(b: EdBuffer) {
 }
 
 function decode(path: string): Journal {
-  const content = Ed.host.files!.readRegularDisk!(path, MAX_RECORD_BYTES);
+  // The text, half as many characters of edits, and the name.
+  const bytes = Ed.host.files!.readRegularBytes!(path, MAX_RECORD_BYTES * 1.25 + (1 << 20));
+  // A crash can cut the last line short; the lines before it were on disk already.
+  const end = bytes ? bytes.lastIndexOf(10) : -1, content = bytes && EdFileCodec.decode(end < 0 ? bytes : bytes.subarray(0, end));
   if (!content || content.binary) throw new Error('unreadable edit recovery record');
-  const value = JSON.parse(content.text);
+  const [first, ...rest] = content.text.split('\n'), value = JSON.parse(first);
   if (!value || value.v !== 1 || typeof value.file !== 'string' || !value.file || value.file.includes('\0') ||
       H.resolve(value.file) !== value.file || Ed.hooks.remoteFiles?.isPath(value.file) ||
       (value.stamp !== null && typeof value.stamp !== 'string') || typeof value.text !== 'string')
     throw new Error('invalid edit recovery record');
+  if (rest.length) {
+    const rope = new Rope(value.text);
+    for (const line of rest) {
+      const { edits, length }: Edits = JSON.parse(line);
+      for (const [pos, del, ins] of edits) rope.splice(pos, del, ins);
+      if (rope.length !== length) throw new Error('invalid edit recovery record');
+    }
+    value.text = rope.toString();
+  }
   return value;
 }
 
@@ -210,7 +243,7 @@ async function offer(quiet = false) {
 L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved local file edits for crash recovery.');
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
-const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled;
+const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled, logFloor = hooks.logFloor;
 hooks.localSavePending = (b, exact, result) => {
   let active = writing.get(b);
   if (!active) writing.set(b, active = new Set());
@@ -261,6 +294,8 @@ hooks.bufferKilled = b => {
   killed?.(b);
   try { forget(b); } catch (e) { report(e); }
 };
+// The edits since a checkpoint must stay in the log until the next one has appended them.
+hooks.logFloor = b => Math.min(logFloor?.(b) ?? Infinity, drafts.get(b)?.ver ?? Infinity);
 // Suspend and catchable termination need not wait for the debounce timer.
 Ed.host.onSuspend?.(checkpoint);
 globalThis.EdNativeRecovery = {

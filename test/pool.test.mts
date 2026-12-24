@@ -68,6 +68,30 @@ test('every job of jobs.mts is registered without a define call; the core\'s own
   for (const k of jobs.LOCAL_ONLY) assert.ok(defs.has(k), k + ' (main thread only)');
 });
 
+test('typing in a big buffer does not read all of it again after every pause', async () => {
+  const rebuilds = async (chars: number) => {
+    const b = await fresh('some plain words\n'.repeat(chars / 17));
+    P.wordsIn(b, SRC); await until(() => b._wix.ver === b.ver);
+    b._wix.next = 0; // After a rest the first edit shows up at once.
+    ed.Ed.insertText(b, 'one'); P.wordsIn(b, SRC); await until(() => b._wix.ver === b.ver);
+    const seen = new Set([b._wix.ix]);
+    for (let k = 0; k < 5; k++) {
+      ed.Ed.insertText(b, 'x');
+      for (let t = 0; t < 20; t++) { seen.add(P.wordsIn(b, SRC)); await sleep(20); }
+    }
+    return { b, n: seen.size - 1 };
+  };
+  assert.ok((await rebuilds(17_000)).n >= 3, 'a small buffer is indexed again after each edit');
+  const { b, n } = await rebuilds(1_700_000);
+  assert.equal(n, 0);
+  b._wix.next = 0; // The wait is over.
+  await until(() => { P.wordsIn(b, SRC); return b._wix.ver === b.ver; }, 15_000);
+  assert.ok(b._wix.ix.words.includes('xxxxx'));
+  ed.Ed.insertText(b, 'x'); P.wordsIn(b, SRC);
+  ed.Ed.markSaved(b); ed.L.call('kill-buffer', [b]);
+  assert.equal(b._wix, null, 'a killed buffer is not indexed again');
+});
+
 test('run(words): a thread and the main-thread fallback agree, and so does pool.js\'s own wordIndex', async () => {
   const text = 'hello world hello there worldly\nHello again, worldly words and more words';
   const b = await fresh(text);
