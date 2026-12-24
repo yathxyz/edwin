@@ -224,11 +224,11 @@ function claudeSession(p: Process, home: string): Session | null {
 const OMP = /\/sessions\/[^/]+\/[^/]+_[\w-]+\.jsonl$/;
 const ompId = (path: string) => path.slice(path.lastIndexOf('_') + 1, -'.jsonl'.length);
 function ompSession(p: Process, home: string): Session | null {
+  if (p.name !== 'omp') return null;
   const fds = `/proc/${p.pid}/fd`;
   // omp keeps its session open while it writes to it; what it opened for a helper lies a directory deeper.
   const open = names(fds).map(fd => attempt(() => H.files!.truename(`${fds}/${fd}`)) ?? '').find(f => OMP.test(f));
   if (open) return session('omp', ompId(open), '', open);
-  if (p.name !== 'omp') return null;
   // Before it has written anything it is known from the note it keeps for its terminal, /dev/pts/N.
   const pts = p.tty & 0xff | p.tty >>> 12 & 0xfff00, note = attempt(() => H.files!.readRegular(`${home}/.omp/agent/terminal-sessions/pts-${pts}`, 65536));
   const [cwd, path] = note?.split('\n') ?? [];

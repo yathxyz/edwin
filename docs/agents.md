@@ -112,5 +112,5 @@ pane's mode line, put `(define prompt-window-keys? #f)` in `init.scm`.
 
 The conversation is read from the session's own file on this machine, its end first, so a long one opens as fast as a short
 one. Nothing is written to it, and no Workbench is needed but for `T`. Which session it is, Edwin sees from the program that
-started it; where that is no such agent, the prompt opens alone. A part of a conversation that you left by going back
+started it; where that is no such agent, or outside Linux, the prompt opens alone. A part of a conversation that you left by going back
 is not shown. The files are `native/js/prompt-session.ts` (finds and reads the session) and `scm/prompt-window.scm`.

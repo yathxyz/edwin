@@ -589,6 +589,7 @@ fn cq_exits_nonzero_and_saves_nothing() {
 
 /// D as the home of a Claude Code session of this process, which so stands where Claude Code does: made up, its last
 /// answer ANSWER.
+#[cfg(target_os = "linux")]
 fn claude_session(d: &Path, answer: &str) {
     let (sessions, project) = (d.join(".claude/sessions"), d.join(".claude/projects/-made-up"));
     std::fs::create_dir_all(&sessions).unwrap();
@@ -603,6 +604,7 @@ fn claude_session(d: &Path, answer: &str) {
 }
 
 /// However the prompt is left, the agent gets the prompt and nothing of the pane.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_prompt_window_gives_back_the_prompt_alone() {
     for (n, (keys, code, text)) in [
@@ -627,6 +629,7 @@ fn the_prompt_window_gives_back_the_prompt_alone() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn two_prompts_in_one_edwind_keep_their_conversations() {
     if !have_node() {

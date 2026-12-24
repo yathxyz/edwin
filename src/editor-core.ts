@@ -903,8 +903,12 @@ Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; },
 } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
-/* Whether quitting W leaves another window to go on in. A window ASIDE only shows something for the others. */
-function quitLeavesWindow(w: EdWindow) { return windowList().some(x => x !== w && (w.aside || !x.aside)); }
+/* Whether quitting W leaves another window to go on in. A window ASIDE only shows something for the others, unless a
+   text that can be edited was put in it. */
+function quitLeavesWindow(w: EdWindow) {
+  const aside = (x: EdWindow) => x.aside && x.buffer.readOnly && !x.buffer.file;
+  return windowList().some(x => x !== w && (aside(w) || !aside(x)));
+}
 /* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
 function allWindows() {
   const out: EdWindow[] = [];

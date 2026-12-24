@@ -241,6 +241,17 @@ test('omp: the session it holds open, not that of its helper', async () => {
   const s = await prompt('direct', files, { links });
   assert.deepEqual(s.prompts(), ['Water the beds']); assert.deepEqual(s.bar(), ['The tap is shut.']);
   assert.equal(s.ev('(vector-ref (vector-ref (prompt-session-turns prompt-window--session) 0) 5)'), 1);
+  // Another program that has such a file open did not ask for this prompt.
+  const shell = new Map(files); shell.set('/proc/10/stat', stat(10, 'bash', 1));
+  assert.equal((await prompt('direct', shell, { links })).ev('prompt-window--session'), false);
+});
+
+test('a pane that another text was put in is a window to go on in', async () => {
+  const c = new Claude(); c.you('One'); c.says('First.');
+  const s = await prompt('direct', claude(c));
+  assert.equal(s.ev('(quit-leaves-window?)'), false);
+  s.ev('(set-window-buffer prompt-window--pane (get-buffer-create "other"))');
+  assert.equal(s.ev('(quit-leaves-window?)'), true);
 });
 
 test('a session just begun has no answer yet; without a session the prompt stands alone', async () => {
