@@ -235,6 +235,11 @@ Main 92325209 against the same main with the start fix (3e71051a), six rounds, m
 
 Memory after an empty start 139 → 119 MiB (lower in five of six). The binary grows from 80.2 to 90.4 MB.
 
+Part of this comes back at the first use of a feature: the first command palette rose from 1,458 to 1,922 M
+(four rounds), and the first project file picker in a folder of 200,000 files, with one key and `C-g`, from about
+830 to 1,190 M (six rounds). The start and two openings of that picker together fell from 4,440 to 3,160 M, less in all
+six rounds. The likely reason, not traced: the long start had already made V8 optimize the code that both share.
+
 ### Typing in a big file
 
 Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
@@ -294,6 +299,13 @@ allows 2,000 characters laid out one by one for a line of 90,000; before the cha
   text, 155 M or some 50 ms (61 M at the last measured commit). A second way to search is not worth that.
 - **The daemon at rest.** It works for the first 20 s (527 M instructions in each 10 s), then 4–5 M per 10 s.
 - **Agenda.** Under Node with 1,000 synthetic tasks: 250–280 ms to open, 2–3 ms (median) to the next line.
+
+### Rejected: keeping compiled functions in the startup snapshot
+
+`create_blob` drops the functions' code (`FunctionCodeHandling::Clear`), so `Keep` looked like the way to a cheaper
+first use. Against the start fix, four rounds, medians: an empty start 1,445 → 1,392 M, the first command palette
+1,922 → 1,893 M, the first project files 444 → 427 M and the second 484 → 597 M; memory after a start 119 → 122 MiB.
+A start gains 4% and first use nothing clear.
 
 ### Rejected: marking Scheme vectors with a private field
 
