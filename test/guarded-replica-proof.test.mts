@@ -99,10 +99,24 @@ test('a full snapshot retires unreplayable raw occurrences even when optimistic 
   t.after(() => Ed.sync.close(id));
   const view = Ed.makeExcerptList('raw range', [{ source: b, start: 0, end: 2 }]);
   Ed.applyOps(b, [[3, '', 'X']], 'local');
-  reconnect(t); snapshot(id, 'raw', 2); // the missing history can delete and recreate the raw hit
-  receive({ t: 'ack', buf: id, seq: last('edit', id).seq, ver: 3 });
+  reconnect(t); snapshot(id, 'raw', 0);
+  receive({ t: 'ack', buf: id, seq: last('edit', id).seq, ver: 1 });
   assert.equal(b.text, 'rawX'); assert.equal(view.text, '[unavailable]');
   assert.equal(view.excerptList.location(0), null);
+});
+
+test('equal text at a later version sets the unacknowledged edit aside and retires raw occurrences', async t => {
+  const id = 'identical-later.txt', b = await open(id, 'raw', 0), kept: { buf: string; copy: Edwin; why: string; base: string }[] = [];
+  const off = Ed.sync.on('kept-aside', (e: typeof kept[number]) => { kept.push(e); });
+  t.after(() => { if (typeof off === 'function') off(); Ed.sync.close(id); });
+  const view = Ed.makeExcerptList('later raw range', [{ source: b, start: 0, end: 2 }]);
+  Ed.applyOps(b, [[3, '', 'X']], 'local');
+  const edits = sent.filter(m => m.t === 'edit' && m.buf === id).length;
+  reconnect(t); snapshot(id, 'raw', 2); // the missing history can hold our edit and its deletion
+  assert.equal(b.text, 'raw'); assert.equal(sent.filter(m => m.t === 'edit' && m.buf === id).length, edits, 'the edit is not sent again');
+  assert.deepEqual(kept.map(k => [k.buf, k.why, k.base]), [[id, 'snapshot', 'raw']]);
+  assert.equal(kept[0].copy.text, 'rawX');
+  assert.equal(view.text, '[unavailable]'); assert.equal(view.excerptList.location(0), null);
 });
 
 test('a fresh open cannot certify the old bytes with opened alone', async t => {

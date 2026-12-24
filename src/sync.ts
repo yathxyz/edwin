@@ -25,11 +25,11 @@ type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; 
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
 type SyncErrorMsg = { t: 'error'; code: string; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown };
 type SyncResultMsg = { t: 'result'; rid?: string; value?: unknown; error?: SyncCondition; msg?: string; out?: string };
-type SyncOpenedMsg = { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string };
+type SyncOpenedMsg = { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string; continues?: string };
 type SyncSnapMsg = { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: SyncMeta; more?: true };
 type SyncChunkMsg = { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean };
 type SyncMetaMsg = { t: 'meta'; buf: string } & SyncMeta;
-type SyncMovedMsg = { t: 'moved'; buf: string; to: string };
+type SyncMovedMsg = { t: 'moved'; rid?: string; buf: string; to: string };
 type SyncKilledMsg = { t: 'killed'; buf: string };
 type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number };
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
@@ -445,12 +445,12 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
     failOpen(b, new Error('edwind does not support bounded layout opens'));
     return;
   }
-  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; create?: boolean; boundedBytes?: number; expectedOpen?: string } =
+  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number; expectedOpen?: string } =
     { t: 'open', rid, buf: b.id, expectedOpen: s.expectedOpen };
   const guarded = sync.welcome?.caps.guardedEdit === true;
   if (!opts.snap && !s.awaitingSnap && s.replicaVer === b.ver && b.sver >= 0 && (!guarded || s.incarnation)) {
     m.since = b.sver;
-    if (guarded) m.incarnation = s.incarnation;
+    if (guarded) { m.incarnation = s.incarnation; m.h = OT.hash(s.sverText); }
   }
   if (s.create) m.create = true;
   if (s.boundedBytes !== undefined) m.boundedBytes = s.boundedBytes;
@@ -502,6 +502,7 @@ function openPromise(b: SyncBuffer, register?: EdRegisterCancel) {
 }
 function settleOpen(b: SyncBuffer, err?: Error) { const ws = b.sync.waiters.splice(0); for (const w of ws) (err ? w.reject(err) : w.resolve(b)); }
 function failOpen(b: SyncBuffer, error: Error) {
+  offlineCopy(b, 'gone', error.message);
   b.sync.opening = null;
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id);
@@ -547,8 +548,10 @@ function onChunk(msg: SyncChunkMsg) {
   b.sync.snap.text += msg.text;
   if (!msg.more) finishSnap(b);
 }
+/* An incarnation is JOURNAL.OBJECT: a restarted edwind changes only the second part. */
+const journalOf = (incarnation?: string) => incarnation?.split('.')[0];
 function finishSnap(b: SyncBuffer) {
-  const s = b.sync, snap = s.snap!; s.snap = null;
+  const s = b.sync, snap = s.snap!, sameJournal = journalOf(s.incarnation) === journalOf(snap.meta?.incarnation); s.snap = null;
   Ed.releaseExcerpt(b); // Equal bytes still cannot identify an occurrence across missing history.
   s.incarnation = snap.meta?.incarnation;
   // A full snapshot can replace the source but cannot prove who edited it.
@@ -556,18 +559,18 @@ function finishSnap(b: SyncBuffer) {
   s.faces = undefined; s.futureFaces = undefined; s.facesVer = undefined;
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   s.pendingGroups.clear();
-  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && snap.text === String(s.sverText)) {
-    /* The server has no history for us (a restart) but the same text: our pending batches still apply and
-       are resent after opened (R7.16). */
+  if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && sameJournal && snap.ver === b.sver && snap.text === String(s.sverText)) {
+    /* The version we have: our pending batches still apply and are resent after opened (R7.16). In another journal, or
+       with versions we have not seen, equal text does not prove that the batch in flight was never applied. */
     s.awaitingSnap = false;
-    b.sver = snap.ver; b.hist = []; if (b.inflight) b.inflight.base = snap.ver;
+    b.hist = [];
     restorePendingGroups(b);
     s.anchorsServer = []; applyMeta(b, snap.meta || {}, snap.ver);
     statusChanged();
     return;
   }
   /* A snapshot replaces the replica: edits the server never acknowledged are kept aside (R7.14, R7.18). */
-  offlineCopy(b, 'the server sent a fresh copy');
+  offlineCopy(b, 'snapshot', 'the server sent a fresh copy');
   discardPending(b); b.hist = [];
   const first = b.sver < 0;
   s.replicaVer = undefined;
@@ -614,10 +617,11 @@ function onOpened(msg: SyncOpenedMsg) {
   if (!s.opening || s.opening !== msg.rid) return;
   if (s.abandonedOpen) { closeBuffer(b); return; }
   if (s.awaitingSnap || s.replicaVer !== b.ver || b.sver !== msg.ver ||
-      (sync.welcome?.caps.guardedEdit === true && (!msg.incarnation || s.incarnation !== msg.incarnation))) {
+      (sync.welcome?.caps.guardedEdit === true && (!msg.incarnation || s.incarnation !== (msg.continues ?? msg.incarnation)))) {
     sendOpen(b, { snap: true });
     return;
   }
+  const known = msg.continues ?? msg.incarnation;
   s.incarnation = msg.incarnation;
   s.openedOn = sync.sock ?? undefined;
   s.owner = sync.sock?.owner;
@@ -629,7 +633,7 @@ function onOpened(msg: SyncOpenedMsg) {
   else sendNextQueued(b);
   if (s.guarded?.reconcile) {
     const guard = s.guarded;
-    if (guard.installed && s.incarnation === guard.incarnation && b.sver > guard.base) finishGuard(guard);
+    if (guard.installed && known === guard.incarnation && b.sver > guard.base) finishGuard(guard);
     else unknownGuard(guard, 'reopening the source did not confirm the edit');
   }
   settleOpen(b);
@@ -871,7 +875,7 @@ function divergence(b: SyncBuffer, why: string) {
   b.sync.replicaVer = undefined;
   console.warn('edwin sync: divergence on', b.id, why);
   Ed.message(`${b.name}: ${why}; reloading it from edwind`);
-  offlineCopy(b, why);
+  offlineCopy(b, 'diverged', why);
   discardPending(b);
   reopen(b, why, { snap: true });
 }
@@ -879,13 +883,16 @@ function discardPending(b: SyncBuffer) {
   b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
   finishQueuedEdits(b, false);
 }
-function offlineCopy(b: SyncBuffer, why: string) {
+/* CODE says for a page why B's text is set aside, REASON says it to the reader. */
+function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' | 'no-writer' | 'gone', reason: string) {
   if (!b.inflight && !b.queue.length && !b.sync.untrackedLocal) return null;
   b.sync.untrackedLocal = false;
-  const name = `${b.name}~offline-${timeTag()}`;
+  const name = String(L.call('generate-new-buffer-name', [`${b.name}~offline-${timeTag()}`])); // Two in one second are two buffers.
   const nb = Ed.getBufferCreate(name);
   nb.text = b.rope.toString(); nb.modified = true; nb.mode = b.mode;
-  Ed.message(`${b.name}: your unsent edits are kept in ${name} (${why})`);
+  Ed.message(`${b.name}: your unsent edits are kept in ${name} (${reason})`);
+  /* For a page that shows neither the echo area nor the buffer list. BASE: the last text edwind acknowledged. */
+  sync.emit('kept-aside', { buf: b.id, copy: nb, why: code, base: String(b.sync.sverText) });
   return nb;
 }
 function reopen(b: SyncBuffer, why: string, opts: { snap?: boolean } = {}) {
@@ -1467,6 +1474,7 @@ function rangeRects(w: EdWindow, from: number, to: number) {
 /* ---------- moved, killed, display ---------- */
 function onMoved(msg: SyncMovedMsg) {
   const b = bufOf(msg); if (!b) return;
+  if (msg.rid && msg.rid !== b.sync.opening) return; // The answer to an open of a replica closed since, not of its namesake.
   sync.buffers.delete(b.id);
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source moved');
   /* This tab already holds a replica of the new id (an open of an old id edwind sent on): that one stays, and the
@@ -1474,6 +1482,7 @@ function onMoved(msg: SyncMovedMsg) {
      would detach the replica that stays. Its opens settle with the one that stays. */
   const have = sync.buffers.get(msg.to);
   if (have && have !== b) {
+    offlineCopy(b, 'gone', `the file moved to ${msg.to}`);
     finishQueuedEdits(b, false);
     b.shared = false; b.sync.opening = null;
     const ws = b.sync.waiters.splice(0);
@@ -1488,14 +1497,17 @@ function onMoved(msg: SyncMovedMsg) {
   b.id = msg.to; b.file = msg.to; b.name = basename(msg.to);
   sync.buffers.set(b.id, b);
   Ed.message(`${b.name}: the file moved to ${msg.to}`);
-  sendOpen(b, { snap: true });
+  sendOpen(b);
   sync.emit('moved', { buf: msg.buf, to: msg.to });   // the page that names the buffer by id follows (app.js)
 }
 function onKilled(msg: SyncKilledMsg) {
   const b = bufOf(msg); if (!b) return;
+  offlineCopy(b, 'gone', 'it was killed on the server');
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source was killed');
+  b.sync.opening = null;
+  settleOpen(b, Object.assign(new Error(`${b.name} was killed on the server`), { code: 'no_buffer' }));
   retireReplica(b);
   Ed.message(`${b.name} was killed on the server`);
   Ed.scheduleRender();
@@ -1718,7 +1730,7 @@ function imageQuery(from: number) {
   });
 }
 function refuseWriter(reason: string) {
-  for (const b of sync.buffers.values()) offlineCopy(b, reason);
+  for (const b of sync.buffers.values()) offlineCopy(b, 'no-writer', reason);
   Ed.message(reason);
   failBootstrap(reason);
 }
@@ -1750,6 +1762,7 @@ function onError(msg: SyncErrorMsg) {
   // Guard requests use decimal rids; ordinary edits are correlated by seq.
   // An expired/cancelled guard's late refusal must not reset newer ordinary OT.
   if (msg.rid && /^[1-9]\d*$/.test(msg.rid) && Number(msg.rid) <= guardHigh) return;
+  if (b && typeof msg.seq === 'number' && msg.seq !== b.inflight?.seq) return; // Of a batch set aside since, or of a killed namesake.
   switch (code) {
     case 'bad_edit':
       if (b) divergence(b, `the server refused an edit (${msg.msg})`);
@@ -1759,7 +1772,7 @@ function onError(msg: SyncErrorMsg) {
       break;
     case 'recovery_required':
     case 'read_only':
-      if (b) { Ed.message(`${b.name} is read-only: ${(b.meta && b.meta.readOnly) || msg.msg}`); b.readOnly = true; if (b.inflight || b.queue.length) { offlineCopy(b, 'read-only'); reopen(b, 'read_only', { snap: true }); } }
+      if (b) { Ed.message(`${b.name} is read-only: ${(b.meta && b.meta.readOnly) || msg.msg}`); b.readOnly = true; if (b.inflight || b.queue.length) { offlineCopy(b, 'read-only', 'read-only'); reopen(b, 'read_only', { snap: true }); } }
       else Ed.message(msg.msg || 'read-only');
       break;
     case 'shutting_down': sync.backoff = Math.max(sync.backoff, BACKOFF_MIN); Ed.message('edwind is stopping; reconnecting'); break;
@@ -2845,7 +2858,7 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
     const transfer = pending as SyncTransfer;
     if (Array.isArray(pending)) {
       importPending(pending);
-      for (const b of sync.buffers.values()) { offlineCopy(b, 'no writer credential'); discardPending(b); b.sver = -1; }
+      for (const b of sync.buffers.values()) { offlineCopy(b, 'no-writer', 'no writer credential'); discardPending(b); b.sver = -1; }
     } else if (transfer.writer && transfer.resume && Number.isSafeInteger(transfer.guardHigh) && transfer.guardHigh >= 0) {
       sync.cid = transfer.writer; resumeCredential = transfer.resume; guardHigh = transfer.guardHigh;
       importPending(transfer.buffers);
