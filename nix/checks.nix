@@ -484,6 +484,7 @@ lib.mapAttrs (name: check:
     "term.test.mts"
     "native.test.mts"
     "native-save-recovery.test.mts"
+    "native-history-order.test.mts"
     "native-history-record.test.mts"
   ];
 

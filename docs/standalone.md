@@ -104,6 +104,7 @@ Browse by version, time or writer, and use `undo-writer` to undo a writer's last
 retained work without undoing other writers' changes. Retention is bounded; large
 or protected files and buffers without a journal still have `undo-tree-visualize`
 for session undo. Set `local-history-enabled` to `#f` to opt out.
+Saving does not wait for the history: a kill right after it can lose the last history step, never the file.
 
 With `global-auto-revert-mode` enabled, a dirty local text buffer merges
 non-overlapping external changes against the last accepted disk text. A merge

@@ -698,7 +698,7 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
 test('native state ignores corrupt entries before restoring the window font', () => {
   const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
     env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
-    workerCount: () => 0, edwind: () => null,
+    workerCount: () => 0, edwind: () => null, fileStamp: () => 'stamp',
     readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
     guiSize: () => ({ fontPx: 14 }),
     guiAction: () => assert.fail('malformed storage must not request a font change'),
@@ -712,6 +712,33 @@ test('native state ignores corrupt entries before restoring the window font', ()
   assert.equal(h.storage.get('edwin:gui-font-size'), null);
   assert.equal(h.storage.get('invalid'), null);
   assert.equal(h.storage.get('retained'), 'yes');
+});
+
+test('native settings: an update that throws keeps back no other change', () => {
+  const written: Record<string, string>[] = [], replies = new Map<number, () => void>();
+  let text = '{}', id = 0;
+  const ctx = vm.createContext({ EdPool: { setSize() {} }, setTimeout: () => 1, clearTimeout() {}, console: { error() {} }, __n: {
+    env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
+    workerCount: () => 0, edwind: () => null, fileStamp: () => String(written.length), readFile: () => text,
+    writeSettingsFile(_path: string, _stamp: string, next: string, reply: (error: null, stamp: string) => void) {
+      const n = ++id;
+      replies.set(n, () => { replies.delete(n); text = next; written.push(JSON.parse(next)); reply(null, String(written.length)); });
+      return n;
+    },
+    waitStateWrite: (n: number) => replies.get(n)!(),
+  } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const h = ctx.EdNativeHost.createHost();
+  h.init();
+  h.storage.update('count', () => '1'); // Its write is under way.
+  h.storage.set('kept', 'yes');
+  let runs = 0;
+  h.storage.update('bad', () => { if (runs++) throw new Error('no'); return 'first'; });
+  replies.get(1)!();
+  assert.equal(h.storage.get('kept'), 'yes');
+  assert.equal(replies.size, 1, 'the set goes to the disk without another change');
+  h.storage.flush();
+  assert.deepEqual(written, [{ count: '1' }, { count: '1', kept: 'yes' }]);
 });
 
 test('native font commands clamp, remember the launch size and reset only the selected frame', async () => {

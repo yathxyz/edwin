@@ -541,6 +541,121 @@ fn prescient_choices_merge_across_native_processes() {
     assert!(saved.contains(r#"\"tick\":4,"#), "{saved}");
 }
 
+/// A held settings lock stands for a disk that takes its time.
+#[test]
+fn a_settings_write_under_way_holds_up_no_key_but_does_hold_up_quitting() {
+    let d = workdir("slow-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    // JSON.stringify writes a lone surrogate, which a file name that is not UTF-8 brings, as an escape.
+    std::fs::write(&storage, r#"{"kept \ud800":"value \udfff"}"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The choice is saved after half a second; its write now waits for the lock.
+    t.keys_until("\x1b:(message \"still %d\" (+ 40 2))\r", b"still 42");
+    t.send_raw(b"\x18\x03");
+    t.pump(1500);
+    t.reap(false);
+    assert!(t.status.is_none(), "quit before the settings were written");
+    assert!(!read(&storage).contains("end-of-buffer"));
+    drop(lock);
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains(r#"\"end-of-buffer\":[1,"#), "{saved}");
+    assert!(saved.contains(r#""kept \ud800":"value \udfff""#), "{saved}");
+}
+
+#[test]
+fn git_status_reads_no_directory_while_edwin_writes_its_state_there() {
+    let d = workdir("status-and-state");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(d.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(d.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "tracked.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    let from = t.out.len();
+    t.keys(" gg");
+    t.pump(1500);
+    assert!(!contains(&t.out[from..], b"Unstaged changes"), "the status was read during the write");
+    drop(lock);
+    t.wait_for(from, b"Unstaged changes");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn git_status_does_not_wait_for_state_written_outside_the_repository() {
+    let d = workdir("status-beside-state");
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&repo)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(repo.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(repo.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&repo, &["-nw", "tracked.txt"],
+        &[("HOME", d.to_str().unwrap()), ("XDG_STATE_HOME", d.join("state").to_str().unwrap())]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    t.keys_until(" gg", b"Unstaged changes");
+    drop(lock);
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn unreadable_settings_are_never_replaced() {
+    let d = workdir("unreadable-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, r#"{"edwin:one":"1","edwin:tw"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&storage), r#"{"edwin:one":"1","edwin:tw"#);
+}
+
+#[test]
+fn settings_are_saved_again_when_the_unreadable_file_is_gone() {
+    let d = workdir("removed-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, "[]").unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready().keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    std::fs::remove_file(&storage).unwrap();
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains("end-of-buffer"), "{saved}");
+}
+
 #[test]
 fn c_x_c_c_leaves_terminal_silent() {
     quit_leaves_terminal("leave-c-x-c-c", "\x18\x03");

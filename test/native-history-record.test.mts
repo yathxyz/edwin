@@ -33,7 +33,7 @@ test('native history emits the original journal bytes across cached flushes, fil
   for (const [i, str] of ['Á', '👩‍🔬', '"\\', 'γ'].entries()) {
     if (i === 2) {
       const other = visit('other notes', path.join(root, 'other'), 'Other file');
-      append(other, 'local', '!'); Ed.hooks.wrote(other, other.file); Ed.setWindowBuffer(b);
+      append(other, 'local', '!'); Ed.hooks.wrote(other, other.file); host.suspend(); Ed.setWindowBuffer(b);
     }
     batches.push({ at: now, by: 'alice', ops: [[b.rope.length, '', str]] });
     append(b, 'alice', str);
@@ -41,7 +41,7 @@ test('native history emits the original journal bytes across cached flushes, fil
       const dropped = batches.shift()!;
       base = { ver: base.ver + 1, at: dropped.at, by: dropped.by, text: base.text + 'x' };
     }
-    Ed.hooks.wrote(b, file);
+    Ed.hooks.wrote(b, file); host.suspend();
     assert.ok(fs.readFileSync(sidecar).equals(legacy()), `flush ${i + 1}: journal bytes differ from the original format`);
   }
   const saved = b.text;

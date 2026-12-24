@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A slow or busy disk holds up keys less often: the undo history and the settings are written beside the editor. Quitting
+  still waits for the last write, and crash recovery still writes before the next key.
+- A settings file that cannot be read is no longer overwritten. Edwin says once that settings are not saved until you
+  repair or remove it.
+
 ## 0.28.0
 
 - In a note, scrolling and the line motions of the Emacs state (`C-d`, `C-u`, `C-f`, `C-e`, `C-v`, `C-n`, arrows and the like)

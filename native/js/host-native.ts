@@ -329,6 +329,11 @@ const files: EdHostFiles = {
   renameDestination: name => N.renameVisitedDisk(resolve(name), agentCredential ?? null), renameChecked,
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
+  stateWriting(root) {
+    if (!N.stateWriting()) return false;
+    const state = N.realpath(STATE_DIR), dir = N.realpath(root);
+    return state === null || dir === null || state === dir || state.startsWith(dir === '/' ? dir : dir + '/');
+  },
   diskState: (name, forExport, reviewed) => N.diskState(checkedPath(resolve(name), forExport), forExport, reviewed?.parent, reviewed?.identity),
   diskStateAsync, writeCheckedAsync,
   entryIdentity: name => directIdentity(resolve(name)),
@@ -404,54 +409,88 @@ const files: EdHostFiles = {
 
 /* ---------- storage ---------- */
 type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null; update: NonNullable<EdHostStorage['update']>; flush(): void };
+type Update = { key: string; apply: (value: string | null) => string; done: () => void };
+/* The disk may take seconds, so another thread writes, one write at a time. What is set meanwhile goes with the next. */
 function jsonStorage(file: string): NativeJsonStorage {
-  const read = (): Map<string, string> => {
-    const text = N.readFile(file);
-    if (text) {
-      try {
-        const raw: unknown = JSON.parse(text);
-        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          return new Map(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
-        }
-      }
-      catch (e) { console.error('storage: ' + e.message); }
-    }
-    return new Map();
+  const parse = (text: string | null): Map<string, string> => {
+    if (!text) return new Map();
+    const raw: unknown = JSON.parse(text);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a table of settings`);
+    return new Map(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
   };
-  let map: Map<string, string>, timer: number | null = null;
-  try { map = read(); } catch (e) { console.error('storage: ' + e.message); map = new Map(); }
-  const dirty = new Map<string, string | null>();
-  const commit = (update?: (latest: Map<string, string>) => void) => {
+  const failed = (e: unknown) => console.error('storage: ' + (e instanceof Error ? e.message : e));
+  /* The file as last seen, its stamp taken before its text: a write in between is then noticed by the next commit.
+     An unreadable file has a stamp no file has, so it is read again then, and never replaced. */
+  let disk = new Map<string, string>(), stamp: string | null = '', unreadable = false, told = false;
+  const read = (text: string | null) => {
+    unreadable = true;
+    disk = parse(text);
+    unreadable = told = false;
+  };
+  try { const seen = N.fileStamp(file); read(N.readFile(file)); stamp = seen; } catch (e) { unreadable = true; failed(e); }
+  /* What this editor sees: the file and its own changes. */
+  let map = new Map(disk), timer: number | null = null, writing: number | null = null, again = false;
+  let dirty = new Map<string, string | null>(), updates: Update[] = [];
+  const merge = (into: Map<string, string>, changes: Map<string, string | null>, due: Update[]) => {
+    for (const [k, v] of changes) { if (v === null) into.delete(k); else into.set(k, v); }
+    for (const u of due) { try { into.set(u.key, u.apply(into.get(u.key) ?? null)); } catch (e) { failed(e); } }
+    return into;
+  };
+  const commit = () => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
-    if (!dirty.size && !update) return;
-    try {
-      N.mkdirs(dirname(file));
-      N.withStorageLock(file + '.lock', () => {
-        /* Other editors may have committed since this editor opened. Only apply this editor's writes. */
-        const latest = read();
-        for (const [k, v] of dirty) { if (v === null) latest.delete(k); else latest.set(k, v); }
-        update?.(latest);
-        N.writeFile(file, JSON.stringify(Object.fromEntries(latest)));
-        map = latest;
-        dirty.clear();
+    if (writing !== null) { again = true; return; }
+    if (!dirty.size && !updates.length) return;
+    const changes = dirty, due = updates;
+    dirty = new Map(); updates = [];
+    const finish = () => {
+      writing = null;
+      map = merge(new Map(disk), dirty, updates);
+      for (const u of due) u.done();
+      if (again) { again = false; commit(); }
+    };
+    const fail = (e: unknown) => {
+      failed(e);
+      if (unreadable && !told) {
+        told = true;
+        globalThis.Ed.message(`Settings are not saved: repair or remove ${file}, which cannot be read`);
+        globalThis.Ed.scheduleRender();
+      }
+      dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller looks for it in the file.
+      finish();
+    };
+    const write = () => {
+      const latest = merge(new Map(disk), changes, due);
+      writing = N.writeSettingsFile(file, stamp, JSON.stringify(Object.fromEntries(latest)), (error, now, newer) => {
+        try {
+          if (error !== null) throw new Error(error);
+          /* Another editor has written since. Apply only this editor's changes to its text. */
+          if (newer !== undefined) { read(newer); stamp = now; write(); return; }
+        } catch (e) { fail(e); return; }
+        disk = latest; stamp = now;
+        finish();
       });
-    } catch (e) { console.error('storage: ' + e.message); }
+    };
+    try { write(); } catch (e) { fail(e); }
   };
-  const flush = () => commit();
-  const later = () => { if (timer === null) timer = setTimeout(flush, 2000); };
+  const later = () => { if (timer === null) timer = setTimeout(commit, 2000); };
   return {
     get: k => map.get(k) ?? null,
     getFresh(k) {
-      try {
-        const value = read().get(k);
-        return typeof value === 'string' ? value : null;
-      } catch { return null; }
+      try { return parse(N.readFile(file)).get(k) ?? null; } catch { return null; }
     },
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
-    update(k, update) { commit(latest => latest.set(k, update(latest.get(k) ?? null))); },
-    flush,
+    /* Resolves when the write is over. Until then APPLY may run again, on what another editor wrote. APPLY must not
+       flush, and a key that is updated must never be set: updates are applied after what was set. */
+    update(key, apply) {
+      map.set(key, apply(map.get(key) ?? null));
+      return new Promise<void>(done => { updates.push({ key, apply, done }); commit(); });
+    },
+    flush() {
+      commit();
+      while (writing !== null) N.waitStateWrite(writing);
+    },
   };
 }
 
