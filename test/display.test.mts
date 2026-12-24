@@ -1287,3 +1287,16 @@ test('the completion popup never covers the line it completes', async () => {
     E.corfu = null;
   }
 });
+
+test('the completion popup keeps its place over tabs and wide characters', async () => {
+  const popup = async (name: string, below: string) => {
+    await show(name, 'text-mode', 'xxxx al\n' + below, 7);
+    E.corfu = { start: 5, prefix: 'al', cands: [{ text: 'alpha', ann: '' }], index: 0, scroll: 0 };
+    const m = draw(); E.corfu = null;
+    return row(m, 1);
+  };
+  const box = ' alpha' + ' '.repeat(14);
+  assert.equal(await popup('popup-tabs.txt', '\t\t\t\tcode'), ' '.repeat(5) + box + ' '.repeat(7) + 'code' + ' '.repeat(24));
+  // A cluster of four cells cut on either side leaves blanks; the ones beside it stay.
+  assert.equal(await popup('popup-wide.txt', 'ab' + '👩‍💻'.repeat(8) + 'z'), 'ab   ' + box + ' ' + '👩‍💻'.repeat(2) + 'z' + ' '.repeat(25));
+});

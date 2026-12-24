@@ -339,19 +339,27 @@ class Grid {
       }
       return x;
     }
-    if (x < 0 || x + w > lim) { for (let i = 0; i < w; i++) if (x + i >= 0 && x + i < lim) this.cell(x + i, y, ' ', k); return x + w; }
-    this.cell(x, y, t, k);
-    for (let i = 1; i < w; i++) this.cell(x + i, y, '', k);
+    if (x < 0 || x + w > lim) { this.fill(x, y, Math.min(w, lim - x), k); return x + w; }
+    this.fill(x, y, w, k);
+    this.ch[y][x] = t; this.ch[y].fill('', x + 1, x + w);
     return x + w;
   }
-  cell(x: number, y: number, t: string, k: string) {
+  /* A tab or a wide character which starts before X and goes on past it becomes spaces. */
+  split(x: number, y: number) {
     const row = this.ch[y];
-    if (row[x] === '' && x > 0 && t !== '') row[x - 1] = ' ';        // over the right half of a wide character
-    if (x + 1 < this.cols && row[x + 1] === '' && t !== '' && strWidth(row[x]) === 2) row[x + 1] = ' ';  // over its left half
-    row[x] = t; this.fc[y][x] = k;
+    if (row[x] !== '') return;
+    let a = x, z = x;
+    while (a > 0 && row[a] === '') a--;
+    while (z < this.cols && row[z] === '') z++;
+    row.fill(' ', a, z);
   }
   text(x: number, y: number, s: string, k: string, lim = this.cols) { for (const ch of s) { if (x >= lim) break; x = this.put(x, y, ch, charWidth(ch.codePointAt(0)!), k, lim); } return x; }
-  fill(x: number, y: number, n: number, k: string) { for (let i = 0; i < n; i++) if (x + i >= 0 && x + i < this.cols && y >= 0 && y < this.rows) this.cell(x + i, y, ' ', k); }
+  fill(x: number, y: number, n: number, k: string) {
+    const a = Math.max(0, x), z = Math.min(this.cols, x + n);
+    if (y < 0 || y >= this.rows || a >= z) return;
+    this.split(a, y); this.split(z, y);
+    this.ch[y].fill(' ', a, z); this.fc[y].fill(k, a, z);
+  }
   addClass(x: number, y: number, c: string) { if (y >= 0 && y < this.rows && x >= 0 && x < this.cols) this.fc[y][x] += ' ' + c; }
   /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). */
   segments(y: number, face: (k: string) => number, cuts?: ReadonlySet<number>) {
