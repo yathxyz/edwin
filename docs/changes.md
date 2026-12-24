@@ -21,6 +21,7 @@
   minibuffer you are in is done; select another frame first and the evaluation quits. `call-interactively` in an
   evaluation runs its command as if you had typed it, and waits for it. An evaluation keeps its current buffer
   whatever the windows show; if that buffer is killed while it waits, it is cancelled.
+- A frame of an edwind reached over SSH loads no native modules, as it already started no local programs.
 
 ## 0.24.0
 
