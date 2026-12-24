@@ -52,9 +52,10 @@
                              (not (string=? before "")) (not (regexp-match (regexp "[.!?:*#-]$") before))))))))))
 ;; What deserves a mark in the current buffer, as #(START END CODE MESSAGE).
 (define (writing--faults)
-  (if writing--off? '() (save-excursion
-   (let* ((all (vector->list (%eglot-diagnostics))) (foreign (writing--foreign (filter writing--spelling? all))))
-     (filter (lambda (d) (writing--worth? d foreign)) all)))))
+  (if writing--off? '()
+      (save-excursion
+        (let* ((all (vector->list (%eglot-diagnostics))) (foreign (writing--foreign (filter writing--spelling? all))))
+          (filter (lambda (d) (writing--worth? d foreign)) all)))))
 
 (define (writing--typing? d) (and (not (evil-normal-state?)) (<= (vector-ref d 0) (point) (vector-ref d 1))))
 (define (writing--draw!)
