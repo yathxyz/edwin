@@ -2463,6 +2463,41 @@ fn sigkill_recovers_unsaved_edits_on_standalone_startup() {
     assert_eq!(t.keys(":q\r").exit(), 0);
 }
 
+#[test]
+fn sigkill_recovers_the_edits_appended_to_the_record_of_a_big_file() {
+    use std::os::unix::fs::MetadataExt;
+    let d = workdir("big-recovery");
+    let file = d.join("big.txt");
+    let line = "größe der zeile\n";
+    std::fs::write(&file, line.repeat(20_000)).unwrap();
+
+    let mut t = Pty::spawn(&d, &["big.txt"], &[]);
+    t.ready().keys("Aeins");
+    let copied = t.wait_until("a copy of the whole text", |_| {
+        let records = recovery_records(&d);
+        let [path] = records.as_slice() else { return None; };
+        read(path).contains("zeileeins").then(|| std::fs::metadata(path).unwrap())
+    });
+    t.keys("zwei");
+    t.wait_until("the later edits appended to the same file", |_| {
+        let path = &recovery_records(&d)[0];
+        let appended: String = read(path).lines().skip(1).flat_map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).ok()?;
+            Some(line["edits"].as_array()?.iter().map(|e| e[2].as_str().unwrap().to_owned()).collect::<String>())
+        }).collect();
+        (appended.ends_with("zwei")).then(|| assert_eq!(std::fs::metadata(path).unwrap().ino(), copied.ino()))
+    });
+    t.signal(libc::SIGKILL);
+    assert_eq!(t.exit(), 128 + libc::SIGKILL);
+
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.wait_for(0, b"Recover unsaved edits for");
+    t.keys_until("y", b"Recovered unsaved edits for big.txt");
+    t.keys_until(":w\r", b"Wrote big.txt");
+    assert_eq!(read(&file), format!("größe der zeileeinszwei\n{}", line.repeat(19_999)));
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();

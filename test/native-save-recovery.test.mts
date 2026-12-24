@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -15,9 +15,10 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
   const image = freshFrame(mode), { Ed, EdHost, L, EdFileCodec } = image;
   Ed.boot({ host: EdHost }); await Ed.whenIdle(); L.call('global-auto-revert-mode', [0]);
   const files = checkedLocalFiles(root, EdFileCodec);
-  Ed.host.files = { ...files, readRegularDisk(name: string, limit: number) {
-    const text = files.readRegular(name, limit);
-    return text === null ? null : { text, bytes: Buffer.byteLength(text) };
+  Ed.host.files = { ...files, readRegularBytes(name: string, limit: number) {
+    const bytes = readFileSync(name);
+    assert.ok(bytes.length <= limit);
+    return new Uint8Array(bytes);
   } };
   const native = {
     mkdirs: (p: string, mode: number) => mkdirSync(p, { recursive: true, mode }),
@@ -29,11 +30,11 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
     tryStateLock: (p: string, fresh: boolean) => openSync(p, fresh ? 'wx' : 'a', 0o600),
     releaseStateLock: closeSync,
     aiSha256: (s: string) => createHash('sha256').update(s).digest('hex'),
-    writePrivateState: writeFileSync,
+    writePrivateState: (p: string, s: string) => writeFileSync(p, s), appendPrivateState: (p: string, s: string) => appendFileSync(p, s),
     remove: (p: string) => rmSync(p, { force: true }), fileStamp: files.stamp,
   };
   beforeRecovery?.();
-  const recovery = vm.createContext({ Ed, L, setTimeout, clearTimeout, crypto: { randomUUID },
+  const recovery = vm.createContext({ Ed, L, EdFileCodec, Rope: image.Rope, setTimeout, clearTimeout, crypto: { randomUUID },
     EdNativeHost: { STATE_DIR: root, join: path.join, truename: files.truename, label: path.basename, resolve: files.resolve },
     __n: native,
   });
@@ -107,6 +108,57 @@ for (const mode of ['direct', 'gen'] as const) test(`native edit journal follows
   assert.equal(journal().text, 'shutting down', 'forced flush does not wait for a save');
   recovery.close(); assert.equal(journal().text, 'shutting down');
   stalled.reject(new Error('interrupted')); await assert.rejects(stopped, /interrupted/);
+});
+
+test('a checkpoint of a big text writes the edits, not the text', async t => {
+  const { root } = fixture(t), local = await localEditor('direct', root, () => t.mock.timers.enable({ apis: ['setTimeout'] }));
+  const { Ed, L, files, native, recovery } = local, file = files.resolve('big.txt');
+  t.after(() => recovery.close());
+  writeFileSync(file, 'zeile für zeile\n'.repeat(20_000));
+  const b = L.call('find-file', [file]), dir = path.join(root, 'recovery');
+  const record = () => path.join(dir, readdirSync(dir).find(n => n.endsWith('.json'))!);
+  const written: [string, number][] = [];
+  const { writePrivateState: write, appendPrivateState: append } = native;
+  native.writePrivateState = (p: string, s: string) => { written.push(['copy', s.length]); write(p, s); };
+  native.appendPrivateState = (p: string, s: string) => { written.push(['edits', s.length]); append(p, s); };
+  const type = (pos: number, del: number, ins: string) => { Ed.replaceText(b, pos, pos + del, ins); t.mock.timers.tick(200); };
+  const kinds = () => written.splice(0).map(w => w[0]);
+  /* What an Edwin started after a crash at this point offers. */
+  const recovered = async () => {
+    const lost = mkdtempSync(path.join(root, 'crash-'));
+    mkdirSync(path.join(lost, 'recovery'));
+    writeFileSync(path.join(lost, 'recovery', path.basename(record())), readFileSync(record()));
+    writeFileSync(path.join(lost, 'recovery', path.basename(record()).slice(0, 36) + '.lock'), '');
+    const next = await localEditor('direct', lost), frame = next.Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    next.Ed.yesOrNo = async () => true;
+    const n = await next.recovery.offer(), text = frame.sel.buffer.text;
+    next.recovery.close(); frame.destroy();
+    return n ? text : null;
+  };
+
+  type(0, 0, 'x');
+  assert.deepEqual(kinds(), ['copy']);
+  for (let k = 0; k < 1000; k++) type(150_000 + k, 0, 'äb'[k % 2]);
+  type(5, 10, '\n😀\n'); type(6, 1, ''); type(b.rope.length - 3, 3, 'end');
+  assert.ok(written.every(([kind, n]) => kind === 'edits' && n < 100), 'a key must not cost a copy of the text');
+  written.length = 0;
+  assert.equal(await recovered(), b.text);
+
+  const before = b.text;
+  type(20, 0, 'über'); // Cut in the middle of a character, as a crash can leave it.
+  const whole = readFileSync(record());
+  writeFileSync(record(), whole.subarray(0, whole.lastIndexOf('ü') + 1));
+  assert.equal(await recovered(), before, 'a line cut short does not hide the ones before it');
+  writeFileSync(record(), whole);
+
+  native.appendPrivateState = (p: string, s: string) => { append(p, s.slice(0, 5)); throw new Error('disk full'); };
+  type(0, 0, 'after a failure ');
+  assert.equal(await recovered(), b.text, 'an append that failed is followed by a new copy');
+  native.appendPrivateState = (p: string, s: string) => { written.push(['edits', s.length]); append(p, s); };
+  kinds();
+  for (const part of [4, 12, 8]) type(0, 0, 'long '.repeat(b.rope.length / part));
+  assert.deepEqual(kinds(), ['copy', 'edits', 'copy'], 'edits as long as the text are not kept beside it');
+  assert.equal(await recovered(), b.text);
 });
 
 for (const mode of ['direct', 'gen'] as const) test(`undo during a native save follows the submitted revision (${mode})`, async t => {

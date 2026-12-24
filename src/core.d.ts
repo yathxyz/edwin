@@ -3594,6 +3594,7 @@ interface EdNatives extends EdNativeFileDecoder {
   writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, forExport: boolean,
     ...proof: [] | [location: string, identity: string, content: string, permissions: string, links: number, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
+  appendPrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;
   /* mtime in milliseconds */

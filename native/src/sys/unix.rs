@@ -318,6 +318,17 @@ pub fn write_private_state(path: &Path, text: &[u8]) -> std::io::Result<()> {
     write_file_inner(path, text, &[], true)
 }
 
+/// Add to a file that write_private_state made. Never creates one.
+pub fn append_private_state(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)?;
+    require_single_link_file(&file)?;
+    file.write_all(text)?;
+    file.sync_all()
+}
+
 pub(crate) fn write_history_record(path: &Path, prefix: &[u8], tail: &[u8]) -> std::io::Result<()> {
     write_file_inner(path, prefix, tail, false)
 }
