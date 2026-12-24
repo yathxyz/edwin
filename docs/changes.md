@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.25.0
+
 - `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
   state in every buffer: the agenda, lists, help, node views. Insert and Emacs state keep their keys, and so do the
   buffers whose `C-j` and `C-k` step through sections or revisions (git status, a revision, a jj change, the time
