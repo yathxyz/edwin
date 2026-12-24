@@ -1291,11 +1291,13 @@ test('a file that moves while its last keys are unconfirmed keeps them and their
   await keys('u'); await settled(b); assert.equal(await serverText(to), 'keep\n');
 });
 
-test('a late refusal of a batch that is no longer in flight changes nothing', { timeout: 20000 }, async () => {
+test('a late refusal of a batch no longer in flight and a late answer to another open change nothing', { timeout: 20000 }, async () => {
   const id = note('late-refusal.md', 'keep\n'), b = await sync.open(id); show(b);
   await type('A one'); await keys('ESC'); await settled(b);
   sync.sock.onmessage({ data: JSON.stringify({ t: 'error', buf: id, seq: 0, code: 'read_only', msg: 'journal write failed' }) });
   assert.equal(b.readOnly, false);
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'moved', rid: 'of-another-open', buf: id, to: 'elsewhere.md' }) });
+  assert.equal(b.id, id);
   await type('A two'); await keys('ESC'); await settled(b);
   assert.equal(await serverText(id), 'keep one two\n');
 });

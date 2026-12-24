@@ -877,7 +877,7 @@ export class Buffers {
     const r = msg.expectedOpen === undefined ? this.resolve(msg.buf, create, boundedBytes) : this.byId.get(msg.buf);
     if (!r || msg.expectedOpen !== undefined && (!('incarnation' in r) || r.incarnation !== msg.expectedOpen))
       throw new ProtoError('refused_path', 'Listed buffer changed before opening');
-    if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
+    if ((r as Moved).moved) { client.send({ t: 'moved', rid, buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf, { id } = sb;
     let grant = sb.grants.get(client);
     if (!grant) sb.grants.set(client, grant = { client, generation: randomId() });
@@ -900,7 +900,7 @@ export class Buffers {
     }
     if (client.closed || sb.grants.get(client) !== grant || this.byId.get(sb.id) !== sb)
       throw new ProtoError('no_buffer', `open canceled for ${JSON.stringify(msg.buf)}`);
-    if (sb.id !== id) { client.send({ t: 'moved', buf: msg.buf, to: sb.id }); return; } // It was not subscribed when the others were told.
+    if (sb.id !== id) { client.send({ t: 'moved', rid, buf: msg.buf, to: sb.id }); return; } // It was not subscribed when the others were told.
     client.server.debugger?.checkViewAccess(client, sb.id);
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);

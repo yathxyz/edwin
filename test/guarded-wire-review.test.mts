@@ -95,7 +95,7 @@ test('a frame of an older incarnation: what the same journal proves is replayed,
     buffers.byId.delete(sb.id); sb.id = 'name:renamed'; buffers.byId.set(sb.id, sb);
     return text.apply(sb.history, args);
   });
-  assert.equal(await reopen(), 'moved'); assert.deepEqual([got[0].buf, got[0].to], ['name:wire', 'name:renamed']);
+  assert.equal(await reopen(), 'moved'); assert.deepEqual([got[0].rid, got[0].buf, got[0].to], ['r', 'name:wire', 'name:renamed']);
 });
 
 test('cancelling while reconstructing one large journal batch discards the preview', async t => {
