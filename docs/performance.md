@@ -360,7 +360,8 @@ threads are left out of the CPU time but not out of the instructions, so CPU tim
 |project files, first / again|151 / 109|153 / 67|
 
 The first picture of an empty start came after 649 and 430 ms, memory after it was 264 and 216 MiB. Moving by line and by half page
-did not clearly change, nor did keys in an open picker. At this pace the time until a key shows did not either (10–14 ms).
+did not clearly change, nor did keys in an open picker. (In the Markdown file many half-page keys did nothing: in these builds `C-d` stops at the end of a code
+block. That is a fault, not a speed.) At this pace the time until a key shows did not either (10–14 ms).
 A window at rest does almost nothing (0.3 M instructions in 5 s). Times on a real graphics card were not measured.
 
 ### The browser version
@@ -403,25 +404,33 @@ rounds, medians:
 - **A configured hub keeps Edwin awake.** `event()` in `native/js/ai-runtime.mts` asks for the next piece of the hub's stream every 8 ms:
   about 1% of a core at rest, against almost nothing without a hub. Both were so in 0.25.0; neither is changed here.
 
-### Memory over an hour
+### Memory over three hours
 
-One terminal per row, side by side for an hour at a person's pace: four files (TypeScript, Scheme, Markdown, Rust), a
+One terminal per row, side by side for three hours at a person's pace: four files (TypeScript, Scheme, Markdown, Rust), a
 jump, half pages, a search, a picker, and in the editing rows a typed line in each file on every lap. One run on a busy
-machine. Anonymous resident memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is `cb43ef06`, 0.26.0 with faster typing.
+machine. Anonymous resident memory in MiB; "new" is 5341cf28.
 
-| | Start | 5 min | 20 min | 40 min | 60 min | Keys typed |
+| | Start | 10 min | 1 h | 2 h | End | of it: JavaScript, compiled code, native at the end |
 |---|---:|---:|---:|---:|---:|---:|
-| 0.24.0, editing | 138 | 263 | 294 | 321 | 331 | 6,164 |
-| new, editing | 113 | 258 | 305 | 335 | 341 | 6,348 |
-| new, only reading | 112 | 208 | 223 | 229 | 239 | 0 |
+| 0.24.0, editing | 135 | 292 | 365 | 395 | 397 | 252, 9, 136 |
+| new, editing | 112 | 269 | 354 | 364 | 364 (2 h 50) | 221, 9, 134 |
+| new, only reading | 111 | 216 | 236 | 243 | 244 | 121, 7, 116 |
 
-- The new build starts about 25 MiB lower, but that lead is gone once files are open. One run cannot tell 341 from 331.
-- Most of the growth comes in the first five minutes; the last 40 minutes added 36 MiB editing and 16 MiB reading.
-  Nothing was given back in five minutes of rest.
-- A line down cost about 5 M instructions after five minutes and after an hour. Other actions were not compared.
-- The editor core and its display kept almost nothing in a run of their own. Under Node, with a forced collection, 51.4 MiB was alive after
-  30 laps of editing and 52.9 after 120 (8,280 keys later); reading, 53.0 and 53.7. That run has no file access, picker,
-  worker or native code, so the rest of the growth is not explained: uncollected garbage, compiled code or native memory.
+- It levels off: the second hour added 10 MiB in the new build editing and 7 reading, and what was left of the third 0 and 1. None of the parts keeps growing at a
+  rate that matters.
+- What it has taken it keeps: five minutes of rest gave nothing back, and forced collections of the whole heap 4 MiB in 0.24.0 and
+  nothing in the reading row. The editing row of the new build ended before that, at a wait for the disk (next section).
+- A line down cost about 5 M instructions after ten minutes and at the end. Other actions were not compared.
+- An earlier run of one hour with cb43ef06 gave the same picture (0.24.0 331, new 341 editing, 239 reading after an hour).
+
+### Waiting for the disk
+
+Some state is written on the thread that handles the keys, and each write waits until the disk has it (`fsync` of the file and of
+its folder). Typing one word of nine letters into a file of 2,000 lines made 17 such waits: the recovery record, the file's undo history
+(`file-history`) and the settings store (`.storage.json`, also after a search). On a quiet disk a wait takes about 1 ms and nobody feels it. On a
+busy one keys wait as long as the disk does. In the three-hour run one editor left five commands unanswered for more than two seconds
+while a full check ran on the machine. Delaying only the two waits after a search by two seconds each gives the same screens, in
+5341cf28 and in 0.24.0, and the editor goes on afterwards. So this is the likely cause; the moment itself was not recorded.
 
 ### Looked at and left alone
 
