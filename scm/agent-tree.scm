@@ -54,7 +54,7 @@
   (fault agent-tree--fault agent-tree--fault!)
   (busy? agent-tree--busy? agent-tree--busy!)
   (columns agent-tree--columns agent-tree--columns!)
-  (era agent-tree--era agent-tree--era!)                ; counts the times the rows were dropped and read again
+  (era agent-tree--era agent-tree--era!)                ; counts the times that what was asked for was dropped
   (seen agent-tree--seen agent-tree--seen!)             ; the revision up to which every new row was taken in: polls go on from it
   (replaced? agent-tree--replaced? agent-tree--replaced!)) ; the lines are of a history that was replaced since
 
@@ -105,17 +105,20 @@
 
 ;; Ask for QUERY and give THEN the page. WAIT? blocks the command; otherwise THEN runs later, and a failure is kept
 ;; for the mode line. Ids count within one history only: Workbench answers stale when it was replaced since the rows held
-;; were read, which reads it again and ends the command, unless WAIT? is quiet; an answer from before such a reading is
-;; dropped.
+;; were read. That ends what asked, and the next poll reads it again: nothing else does. Until then the lines are of a
+;; replaced history, as they are after a page of another generation, and no longer after one of theirs.
 (define (agent-tree--ask t wait? query then)
   (define era (agent-tree--era t))
   (define (take page)
     (cond ((not (= era (agent-tree--era t))) #f)
-          ((string? page) (agent-tree--busy! t #f) (agent-tree--fault! t page) (agent-tree--status! t))
+          ((string? page) (agent-tree--drop! t) (agent-tree--fault! t page) (agent-tree--status! t))
           ((eq? page 'stale)
-           (agent-tree--reload t wait? #f)
-           (when (eq? wait? #t) (user-error "This history was replaced and is read again; try once more")))
-          (else (agent-tree--fault! t #f) (then page))))
+           (agent-tree--drop! t) (agent-tree--replaced! t #t)
+           (when wait? (user-error "This history was replaced and is read again; try once more")))
+          (else
+           (let ((shown (agent-tree--revision t)))
+             (agent-tree--replaced! t (and shown (not (string=? (agent-tree--generation shown) (agent-tree--generation (vector-ref page 0)))))))
+           (agent-tree--fault! t #f) (then page))))
   (let ((query (append (list (cons 'limit agent-tree--page))
                        (if (or (null? query) (assq 'since query) (assq 'revision query)) '() (list (cons 'revision (agent-tree--revision t))))
                        query)))
@@ -123,47 +126,42 @@
         (take (agent-read (agent-tree--agent t) query))
         (agent-read-later (agent-tree--agent t) query (lambda (page) (when (agent-tree--live? t) (take page))))))
   #f)
+;; Drop what was asked for and is not answered yet.
+(define (agent-tree--drop! t) (agent-tree--era! t (+ 1 (agent-tree--era t))) (agent-tree--busy! t #f))
 ;; A revision is GENERATION:ROWS.TICK, and ids count within one GENERATION.
 (define agent-tree--revision-parts (regexp "^(.*):([0-9]+)[.]([0-9]+)$"))
 (define (agent-tree--generation revision) (cadr (regexp-match agent-tree--revision-parts revision)))
-;; Start over from the end of the transcript, keeping the folds and where the reader is. PAGE is the end, if known. The
-;; rows held, their revision and the lines that show them change together once all is read: until then, and when that
-;; fails, they are those of the old reading, and polls begin again where that one ended.
-(define (agent-tree--reload t waits? page)
-  (define wait? (and waits? 'quiet))
-  (define (fill page)
-    (define revision (vector-ref page 0))
-    (define end (vector-ref page 1)) ; the last row to read here: polls bring what comes after it
-    (define pages (list (cons page #t))) ; (PAGE . WHOLE?), the latest first
-    (define (more query whole? then)
-      (agent-tree--ask t wait? (cons (cons 'revision revision) query) (lambda (page) (set! pages (cons (cons page whole?) pages)) (then page))))
-    (define (turns after)
-      (more `((children . 0) (after . ,after)) #f
-            (lambda (page)
-              (let* ((rows (vector-ref page 3)) (n (vector-length rows)) (last (if (= n agent-tree--page) (agent-entry-id (vector-ref rows (- n 1))) end)))
-                (if (< last end) (turns last) (find-place))))))
-    ;; Hold the entry point is on too.
-    (define (find-place)
-      (let* ((i (and (pair? (agent-tree--items t)) (not (agent-tree--at-last? t)) (agent-tree--item-at t)))
-             (key (and i (memq (agent-item-kind i) '(turn row step run)) (agent-entry-key (car (agent-item-rows i)))))
-             (key? (lambda (n) (string=? (agent-entry-key n) key))))
-        (if (and key (not (any (lambda (p) (any key? (vector->list (vector-ref (car p) 3)))) pages)))
-            (more `((node . ,key)) #t (lambda (page) (show)))
-            (show))))
-    (define (show)
-      (let ((before (agent-tree--total t)))
-        (agent-tree--era! t (+ 1 (agent-tree--era t))) (agent-tree--total! t 0) (agent-tree--replaced! t #f)
-        (agent-tree--busy! t #f) ; what else was asked for is dropped
-        (for-each hash-table-clear! (list (agent-tree--rows t) (agent-tree--under t) (agent-tree--texts t)))
-        (agent-tree--tops! t '()) (agent-tree--ranges! t '())
-        (for-each (lambda (p) (agent-tree--absorb! t (car p) (cdr p))) (reverse pages)) (agent-tree--seen! t revision)
-        (unless wait? (agent-tree--came! t before))
-        (agent-tree--render! t)))
-    (let ((shown (agent-tree--revision t)))
-      (agent-tree--replaced! t (and shown (not (string=? (agent-tree--generation shown) (agent-tree--generation revision))))))
-    (turns 0))
-  (unless wait? (agent-tree--busy! t #t)) ; a command's own can fail
-  (if page (fill page) (agent-tree--ask t wait? '() fill)))
+;; Start over from PAGE, the end of the transcript, keeping the folds and where the reader is. The rows held, their
+;; revision and the lines that show them change together once all is read: until then, and when that fails, they are those
+;; of the old reading, and polls begin again where that one ended.
+(define (agent-tree--reload t wait? page)
+  (define revision (vector-ref page 0))
+  (define end (vector-ref page 1)) ; the last row to read here: polls bring what comes after it
+  (define pages (list (cons page #t))) ; (PAGE . WHOLE?), the latest first
+  (define (more query whole? then)
+    (agent-tree--ask t wait? (cons (cons 'revision revision) query) (lambda (page) (set! pages (cons (cons page whole?) pages)) (then page))))
+  (define (turns after)
+    (more `((children . 0) (after . ,after)) #f
+          (lambda (page)
+            (let* ((rows (vector-ref page 3)) (n (vector-length rows)) (last (if (= n agent-tree--page) (agent-entry-id (vector-ref rows (- n 1))) end)))
+              (if (< last end) (turns last) (find-place))))))
+  ;; Hold the entry point is on too.
+  (define (find-place)
+    (let* ((i (and (pair? (agent-tree--items t)) (not (agent-tree--at-last? t)) (agent-tree--item-at t)))
+           (key (and i (memq (agent-item-kind i) '(turn row step run)) (agent-entry-key (car (agent-item-rows i)))))
+           (key? (lambda (n) (string=? (agent-entry-key n) key))))
+      (if (and key (not (any (lambda (p) (any key? (vector->list (vector-ref (car p) 3)))) pages)))
+          (more `((node . ,key)) #t (lambda (page) (show)))
+          (show))))
+  (define (show)
+    (let ((before (agent-tree--total t)))
+      (agent-tree--drop! t) (agent-tree--total! t 0) (agent-tree--replaced! t #f)
+      (for-each hash-table-clear! (list (agent-tree--rows t) (agent-tree--under t) (agent-tree--texts t)))
+      (agent-tree--tops! t '()) (agent-tree--ranges! t '())
+      (for-each (lambda (p) (agent-tree--absorb! t (car p) (cdr p))) (reverse pages)) (agent-tree--seen! t revision)
+      (unless wait? (agent-tree--came! t before))
+      (agent-tree--render! t)))
+  (turns 0))
 ;; Count the entries that came since the history had BEFORE of them.
 (define (agent-tree--came! t before) (agent-tree--new! t (+ (agent-tree--new t) (max 0 (- (agent-tree--total t) before)))))
 ;; Call THEN once row ID and those around it are held.
@@ -768,7 +766,7 @@
           (agent-tree--load-end t gap)
           (loop (- left 1)))))))
 (define (agent-tree--load-end t gap)
-  (agent-tree--ask t 'quiet `((around . ,(max 1 (- (cadr (agent-item-rows gap)) (- (quotient agent-tree--page 2) 1)))))
+  (agent-tree--ask t #t `((around . ,(max 1 (- (cadr (agent-item-rows gap)) (- (quotient agent-tree--page 2) 1)))))
                    (lambda (page) (agent-tree--absorb! t page #t) (agent-tree--render! t))))
 (define (agent-tree--go-last t)
   (let* ((key (agent-tree--last-key t)) (span (agent-tree-span key)))
@@ -983,7 +981,9 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-refresh)
   "Read this agent's history again (r)."
   (interactive)
-  (let ((t (agent-tree--here))) (agent-tree--reload t #t #f) (agent-tree--mail-later t))
+  (let ((t (agent-tree--here)))
+    (agent-tree--ask t #t '() (lambda (page) (agent-tree--reload t #t page)))
+    (agent-tree--mail-later t))
   #f)
 (define (agent-tree--copied text) (kill-new text) (message "Copied ~a characters" (string-length text)) #f)
 (define (agent-tree--rows-at t)

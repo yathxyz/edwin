@@ -390,7 +390,8 @@ for (const mode of ['direct', 'gen'] as const) {
     const old = /Prompt|Turn \d|file-/, request = s.owner.request;
     // A jump.
     tree.replace().you('New question'); tree.says('New answer');
-    await s.press('[', 'q'); assert.doesNotMatch(s.text(), old); assert.match(s.text(), /New answer/); assert.match(s.E.echo, /This history was replaced and is read again; try once more/);
+    await s.press('[', 'q'); assert.doesNotMatch(s.text(), /New/); assert.match(s.E.echo, /This history was replaced and is read again; try once more/);
+    await s.tick(); assert.doesNotMatch(s.text(), old); assert.match(s.text(), /New answer/);
     await s.press('[', 'q'); assert.match(s.here(), /New question/);
     // An answer from before it was read again.
     let release: (() => void) | undefined; t.after(() => release?.());
@@ -497,12 +498,49 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.tick(); assert.ok(s.owner.request === request); await s.tick(); await s.tick(); assert.deepEqual(numbers(s, 'Again'), upTo(900)); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
   });
 
+  test(`${mode}: an answer that the history was replaced ends what asked, and the lines are old from then on until a poll`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => {
+      tree = hub.report('o_x', { title: 'Page work' }); hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' }).you('Look');
+      long(tree, 5, 120); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_in', agent: undefined }); return tree;
+    });
+    const request = s.owner.request, lens = s.E.current, old = /is read again; try once more/;
+    const refusedAt = async (line: string, ...keys: string[]) => { s.go(line); s.E.echo = ''; await s.press(...keys); assert.match(s.E.echo, old); assert.ok(s.E.current === lens); };
+    // While what came is read, and what is asked for next fails.
+    for (let i = 0; i < 600; i++) tree.says('Late');
+    s.owner.request = async (...a: Parameters<typeof request>) => {
+      if (a[1].includes('around=')) { tree.replace().you('New question'); long(tree, 2, 2); }
+      if (a[1].endsWith('/tree?limit=256')) throw new Error('a made-up fault');
+      return request(...a);
+    };
+    await s.tick(); await refusedAt('◆ Look at fonts', 'P'); s.owner.request = request;
+    await s.tick(); assert.match(s.text(), /New question/); assert.doesNotMatch(s.text(), /Late/);
+    // Each time it is read, it is replaced once more: that reading ends, the command's and the poll's.
+    let asked = 0;
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('children=') && ++asked < 9) tree.generation += '+'; return request(...a); };
+    await refusedAt('New question', 'r'); assert.equal(asked, 1); await s.tick(); assert.equal(asked, 2); await refusedAt('Turn 2 step 1', 'J');
+    s.owner.request = request; await s.tick(); s.go('Turn 2 step 1'); await s.press('J'); assert.match(s.text(), /"text": "Turn 2 step 1"/); await s.press('q');
+    // The history shown is there again after all.
+    const { generation } = tree; tree.generation = 'tail'; failing(s, 1); await s.tick(); await refusedAt('Turn 2 step 1', 'J');
+    tree.generation = generation; await s.tick(); s.go('Turn 2 step 1'); await s.press('J'); assert.match(s.text(), /"text": "Turn 2 step 1"/);
+  });
+
+  test(`${mode}: a turn that is no longer there when its end is asked for ends the command`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 5, 120); return tree; });
+    s.go('Prompt 1'); tree.replace().you('New question'); s.E.echo = '';
+    await s.press('g', 'l'); assert.match(s.E.echo, /is read again; try once more/); await s.tick(); assert.match(s.text(), /New question/); assert.doesNotMatch(s.text(), /Prompt/);
+  });
+
+
+
+
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
     const again = (...before: string[]) => { tree.replace(); for (const b of before) tree.you(b); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); for (let i = 0; i < 9; i++) tree.says('Something else'); };
     await s.press('/', ...'needle'); again(); await s.tick(); await s.press('RET'); assert.match(s.here(), /The needle/, s.E.echo);
-    again('Put before'); await s.press('G'); await s.press('n'); assert.match(s.E.echo, /was replaced and is read again/); assert.match(s.text(), /Put before/);
+    again('Put before'); await s.press('G'); await s.press('n'); assert.match(s.E.echo, /was replaced and is read again/); await s.tick(); assert.match(s.text(), /Put before/);
     await s.press('n'); assert.match(s.here(), /The needle/, s.E.echo);
     await s.press('/', ...'needle'); tree.replace().you('Without it'); await s.tick(); await s.press('RET'); assert.match(s.E.echo, /That entry is no longer in this history/);
   });
