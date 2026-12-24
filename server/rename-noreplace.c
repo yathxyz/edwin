@@ -8,14 +8,6 @@
 #endif
 #include <node_api.h>
 #include <uv.h>
-#ifdef _WIN32
-#include <windows.h>
-#include <wchar.h>
-#define PATH_CAP 32768
-#define path_char char16_t
-#define get_path napi_get_value_string_utf16
-#define path_length(s) wcslen((const wchar_t *)(s))
-#else
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -26,32 +18,25 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
-#define PATH_CAP PATH_MAX
-#define path_char char
-#define get_path napi_get_value_string_utf8
-#define path_length(s) strlen(s)
-#endif
 
 static napi_value rename_exclusive(napi_env env, napi_callback_info info) {
     napi_value args[2], result;
     size_t argc = 2;
-    path_char paths[2][PATH_CAP];
+    char paths[2][PATH_MAX];
     int err = 0;
     if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != 2) goto invalid;
     for (size_t i = 0; i < 2; i++) {
         size_t length, copied;
-        if (get_path(env, args[i], NULL, 0, &length) != napi_ok) goto invalid;
-        if (length >= PATH_CAP) { err = UV_ENAMETOOLONG; break; }
-        if (get_path(env, args[i], paths[i], PATH_CAP, &copied) != napi_ok || copied != length ||
-            !length || path_length(paths[i]) != length) goto invalid;
+        if (napi_get_value_string_utf8(env, args[i], NULL, 0, &length) != napi_ok) goto invalid;
+        if (length >= PATH_MAX) { err = UV_ENAMETOOLONG; break; }
+        if (napi_get_value_string_utf8(env, args[i], paths[i], PATH_MAX, &copied) != napi_ok || copied != length ||
+            !length || strlen(paths[i]) != length) goto invalid;
     }
     if (!err) {
 #if defined(__linux__) && defined(SYS_renameat2)
         if (syscall(SYS_renameat2, AT_FDCWD, paths[0], AT_FDCWD, paths[1], RENAME_NOREPLACE)) err = uv_translate_sys_error(errno);
 #elif defined(__APPLE__)
         if (renamex_np(paths[0], paths[1], RENAME_EXCL)) err = uv_translate_sys_error(errno);
-#elif defined(_WIN32)
-        if (!MoveFileExW((LPCWSTR)paths[0], (LPCWSTR)paths[1], 0)) err = uv_translate_sys_error(GetLastError());
 #else
         err = UV_ENOSYS;
 #endif

@@ -12,7 +12,7 @@ const base64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
 export function installStandaloneAgentHub(raw: unknown, stateDir: string | undefined, hostname: string | undefined,
   parseUrl: Parameters<typeof validateAgentHub>[1], http: (allowCleartext: boolean) => AgentHttp) {
   const { Ed, EdNativeHost: H, __n: N } = globalThis;
-  const absolute = (file: string) => N.windows() ? /^(?:[a-z]:[/\\]|[/\\]{2}[^/\\])/i.test(file) : file.startsWith('/');
+  const absolute = (file: string) => file.startsWith('/');
   let config: AgentHubConfig;
   if (raw && typeof raw === 'object' && 'tokenFile' in raw && typeof raw.tokenFile === 'string' && absolute(raw.tokenFile)) {
     H.protectAgentCredential(raw.tokenFile);
@@ -121,7 +121,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
     const base = H.resolve(stateDir ?? H.STATE_DIR);
     const dir = H.join(base, 'agent-hub-' + N.aiSha256(scope));
     N.mkdirs(dir);
-    if (N.lstat(dir)?.kind !== 'dir' || !N.windows() && ((N.stat(dir)?.mode ?? 0o777) & 0o077) !== 0) {
+    if (N.lstat(dir)?.kind !== 'dir' || ((N.stat(dir)?.mode ?? 0o777) & 0o077) !== 0) {
       throw new Error('Agent prompt directory is not private');
     }
     lock = N.tryStateLock(H.join(dir, 'writer.lock'), true);
@@ -133,10 +133,6 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
     const write = (file: string, data: string) => N.writePrivateState(path(file), data);
     const validateUri = (uri: string) => {
       if (!uriScheme.test(uri) || /[\s\u0000-\u001f\u007f]/u.test(uri)) throw new Error('Invalid resource URI');
-    };
-    const fileUri = (file: string) => {
-      const pieces = file.split('/').map((part, i) => N.windows() && i === 0 && /^[a-z]:$/i.test(part) ? part : encodeURIComponent(part));
-      return file.startsWith('//') && N.windows() ? 'file:' + pieces.join('/') : `file://${file.startsWith('/') ? '' : '/'}${pieces.join('/')}`;
     };
     installAgentPrompts({
       store: {
@@ -187,7 +183,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
       validateUri,
       attachment(file, { embed, mimeType }, requestBodyLimit) {
         if (!embed) {
-          const uri = uriScheme.test(file) && !absolute(file) ? file : absolute(file) ? fileUri(N.windows() ? file.replace(/\\/g, '/') : file) : '';
+          const uri = absolute(file) ? 'file://' + file.split('/').map(encodeURIComponent).join('/') : uriScheme.test(file) ? file : '';
           validateUri(uri);
           return { type: 'resource_link', uri, name: basename.exec(file)?.[1] ?? file, mimeType };
         }

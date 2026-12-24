@@ -7,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { MAX_LINE, ProtoError } from './proto.mts';
-import { PathError, absoluteFilePath, canonicalFilePath, checkPathName, decodePathName, expandHome, home, pathToId, realPath, relativeFileId, under, underConfigured, windowsOperand, windowsPathId } from './paths.mts';
+import { PathError, canonicalFilePath, checkPathName, decodePathName, expandHome, home, realPath, relativeFileId, under } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { FileError, fsyncDir, listedStamp, pinListed, readText } from './files.mts';
 import { ProtectedFileError, checkProtected } from './agent-files.mts';
@@ -26,7 +26,6 @@ const directoryFlags = fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
 const anchorOf = (fd: number) => `/proc/self/fd/${fd}`;
 const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}`;
 const fsp = fs.promises;
-const windows = process.platform === 'win32';
 const regularFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW;
 const directoryStamp = (fd: number) => {
   const st = fs.fstatSync(fd, { bigint: true });
@@ -90,7 +89,7 @@ interface DirectoryWork { source: string; index: boolean }
 function scanDirectory({ source, index }: DirectoryWork): DirectoryList {
   const result: DirectoryList = { entries: [] };
   if (index) result.index = [];
-  const d = fs.opendirSync(source, { encoding: (windows ? 'utf8' : 'buffer') as BufferEncoding, bufferSize: 1 });
+  const d = fs.opendirSync(source, { encoding: 'buffer' as BufferEncoding, bufferSize: 1 });
   let skipped = 0;
   try {
     for (let count = 0; ; count++) {
@@ -144,17 +143,13 @@ function checkOperand(auth: Authority, real: string): void {
   try { auth.checkWrite(real); } catch (e) { throw bad(e); }
   for (const root of new Set([auth.notesDir, auth.stateDir, auth.configDir, ...auth.writeRootsForFlags()])) {
     let r = root; try { r = canonicalFilePath(root); } catch (e) { /* not made yet */ }
-    if (underConfigured(root, real) || underConfigured(r, real)) throw new ProtoError('refused_path', `${real}: holds ${root}, a directory edwind is configured with`);
+    if (under(root, real) || under(r, real)) throw new ProtoError('refused_path', `${real}: holds ${root}, a directory edwind is configured with`);
   }
   if (auth.inState(real)) throw new ProtoError('refused_path', `${real}: inside edwind's state directory`);
 }
 
-/* Use the native async realpath, preserving Unix filename bytes and Windows long-name spelling. */
+/* Use the native async realpath, preserving filename bytes. */
 async function asyncRealpath(p: string): Promise<string> {
-  if (windows) {
-    const real = await new Promise<string>((resolve, reject) => fs.realpath.native(p, (e, r) => e ? reject(e) : resolve(r)));
-    try { return absoluteFilePath(real); } catch { throw new PathError('refused_path', `${p}: unsupported resolved Windows path`); }
-  }
   const raw = await new Promise<Buffer>((resolve, reject) => fs.realpath.native(p, { encoding: 'buffer' }, (e, r) => e ? reject(e) : resolve(r)));
   const real = decodePathName(raw);
   if (real === null) throw new PathError('refused_path', `${p}: resolves to a non-UTF-8 path edwind cannot address`);
@@ -162,12 +157,7 @@ async function asyncRealpath(p: string): Promise<string> {
 }
 
 async function asyncRealOrOriginal(p: string): Promise<string> {
-  try { return await asyncRealpath(p); }
-  catch (e) {
-    const parent = path.dirname(p);
-    if (!windows || !(e.code === 'ENOENT' || e.code === 'ENOTDIR') || parent === p) return p;
-    return path.join(await asyncRealOrOriginal(parent), path.basename(p));
-  }
+  try { return await asyncRealpath(p); } catch { return p; }
 }
 
 type Refusals = Pick<Authority, 'refuse' | 'realRefuse'>;
@@ -178,7 +168,7 @@ async function refusalPaths({ refuse, realRefuse }: Refusals): Promise<string[]>
   return [...paths];
 }
 const refusedBy = (paths: string[], real: string, above = false) =>
-  paths.some(p => underConfigured(real, p) || (above && underConfigured(p, real)));
+  paths.some(p => under(real, p) || (above && under(p, real)));
 const refusedPath = (real: string) => new ProtoError('refused_path', `${real}: refused`);
 
 async function protectedTargets(exclusions: readonly string[]): Promise<{ real: string; stat?: fs.BigIntStats }[]> {
@@ -218,14 +208,10 @@ async function previewPath(id: unknown, notesDir: string): Promise<string> {
     throw new ProtoError('no_buffer', 'No file to preview');
   }
   checkPathName(id);
-  let abs: string, relative: boolean;
-  if (windows) ({ path: abs, relative } = windowsOperand(id, notesDir));
-  else {
-    relative = !id.startsWith('/') && id !== '~' && !id.startsWith('~/');
-    const segs = id.split('/');
-    if (segs.some(s => s === '.' || s === '..' || (relative && s === ''))) throw new PathError('bad_id', `bad id ${JSON.stringify(id)}`);
-    abs = relative ? path.join(notesDir, id) : path.resolve(expandHome(id));
-  }
+  const relative = !id.startsWith('/') && id !== '~' && !id.startsWith('~/');
+  const segs = id.split('/');
+  if (segs.some(s => s === '.' || s === '..' || (relative && s === ''))) throw new PathError('bad_id', `bad id ${JSON.stringify(id)}`);
+  const abs = relative ? path.join(notesDir, id) : path.resolve(expandHome(id));
   let real: string;
   try { real = await asyncRealpath(abs); }
   catch (e) {
@@ -284,7 +270,7 @@ class ProjectWalk {
     }
     const realHome = await asyncRealOrOriginal(home());
     const safe = (p: string) => path.dirname(p) !== p &&
-      !(underConfigured(p, realHome) && underConfigured(realHome, p));
+      !(under(p, realHome) && under(realHome, p));
     if (this.options.dir !== undefined) {
       const real = await asyncRealpath(this.options.dir);
       return safe(real) ? real : null;
@@ -350,7 +336,7 @@ class ProjectWalk {
       } else if (!(await fsp.lstat(source)).isDirectory()) throw refusedPath(real);
       if (await asyncRealpath(source) !== real) throw refusedPath(real);
       // Node accepts the special 'buffer' encoding here, but its OpenDirOptions type omits it.
-      dir = await fsp.opendir(source, { encoding: (windows ? 'utf8' : 'buffer') as BufferEncoding, bufferSize: 32 });
+      dir = await fsp.opendir(source, { encoding: 'buffer' as BufferEncoding, bufferSize: 32 });
       if (await asyncRealpath(source) !== real) throw refusedPath(real);
       const rules = await this.ignoreFiles(real, source);
       this.stack.push({ real, relative, fd, dir, rules });
@@ -371,9 +357,6 @@ class ProjectWalk {
     if (name.startsWith('.')) return null;
     const directory = entry.isDirectory();
     if (directory && PROJECT_SKIP.has(name.toLowerCase())) return null;
-    if (windows) {
-      try { windowsPathId(name); } catch { this.skippedNames++; return null; }
-    }
     const relative = parent.relative ? `${parent.relative}/${name}` : name;
     if (this.ignored(relative, name, directory)) return null;
     const real = path.join(parent.real, name);
@@ -402,7 +385,7 @@ class ProjectWalk {
     }
     const note = this.notes && path.dirname(this.notes) !== this.notes ? relativeFileId(real, this.notes) : null;
     return note && this.notes && under(target, this.notes) && !note.startsWith('name:') && !(note === '~' || note.startsWith('~/'))
-      ? note : pathToId(real);
+      ? note : real;
   }
 
   async pull(): Promise<{ page: ProjectPage; more: boolean }> {
@@ -611,7 +594,7 @@ export class Fs {
       let result: DirectoryList;
       if (Array.isArray(names)) {
         if (identity !== a.identity) throw staleListing();
-        for (const n of names) { checkPathName(n); if (windows) windowsPathId(n); }
+        for (const n of names) checkPathName(n);
         result = { entries: [] };
         // A rejected lookup must not release the pinned fd under another in-flight lookup.
         for (const n of names) result.entries.push(await pageEntry(source, n));
@@ -636,7 +619,7 @@ export class Fs {
       }
       if (fd !== undefined) pin?.check(fd);
       if (canonicalFilePath(source) !== real || listedStamp(fs.statSync(real, { bigint: true })) !== identity) throw staleListing();
-      return { dir: pathToId(real), home: pathToId(home()), identity, canDelete: anchoredDirectories, ...result };
+      return { dir: real, home: home(), identity, canDelete: anchoredDirectories, ...result };
     } catch (e) { throw bad(e); }
     finally { if (fd !== undefined) fs.closeSync(fd); pin?.close(); }
   }
@@ -762,7 +745,7 @@ export class Fs {
     if (under(dstReal, srcReal)) throw new ProtoError('bad_request', dstReal === srcReal ? 'source and destination are the same' : 'cannot copy a directory into itself');
     let there = true;
     try { fs.lstatSync(dstReal); } catch (e) { if (e.code !== 'ENOENT') throw bad(e); there = false; }
-    if (there || this.server.buffers.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
+    if (there || this.server.buffers.all().some(sb => sb.file && under(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
     return { srcReal, dstReal, st, dir };
   }
   async copy(src: unknown, dst: unknown, listed?: unknown, exact = false): Promise<{ ok: true; src: string; dst: string; dir: boolean }> {

@@ -15,8 +15,8 @@ import os from 'node:os';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { Authority, absoluteFilePath, canonicalFilePath, expandHome, pathToId, windowsOperand } from './paths.mts';
-import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, localEndpointDirectory, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
+import { Authority, canonicalFilePath, expandHome } from './paths.mts';
+import { daemonDefaults, resolveLocalEndpoint, checkLocalEndpointLength, prepareLocalEndpoint, verifyLocalEndpoint, removeLocalEndpoint, onProcessStop } from './platform.mts';
 import { AgentAuthority, ProtectedFileError } from './agent-files.mts';
 import { openPromptWriter, PromptStoreBusy } from './agent-startup.mts';
 import { agentEncoder } from './agent-wire.mts';
@@ -130,9 +130,6 @@ export function loadConfig(file: string): Config {
   const str = <D extends string | undefined>(k: string, req: boolean, dflt?: D): string | D => { const v = cfg[k]; if (v === undefined || v === null) { if (req) throw new Error(`${file}: ${k} is required`); return dflt as D; } if (typeof v !== 'string' || !v) throw new Error(`${file}: ${k} must be a string`); return v; };
   const abs = <V extends string | undefined>(k: string, v: V): V => {
     if (v === undefined) return v;
-    if (process.platform === 'win32') {
-      try { return absoluteFilePath(v) as V; } catch (e) { throw new Error(`${file}: ${k}: ${e.message}`); }
-    }
     const p = expandHome(v);
     if (!path.isAbsolute(p)) throw new Error(`${file}: ${k} must be an absolute path`);
     return p as V;
@@ -143,7 +140,7 @@ export function loadConfig(file: string): Config {
     hubSocket: resolveLocalEndpoint(file, 'hubSocket', str('hubSocket', false, undefined)),
     webSocket: resolveLocalEndpoint(file, 'webSocket', str('webSocket', false, undefined)),
     stateDir: abs('stateDir', str('stateDir', false, defaults.stateDir)),
-    notesDir: abs('notesDir', str('notesDir', !defaults.notesDir, defaults.notesDir!)),
+    notesDir: abs('notesDir', str('notesDir', true)!),
     configDir: abs('configDir', str('configDir', false, defaults.configDir)),
     host: str('host', false, os.hostname()),
     logLevel: str('logLevel', false, 'info'),
@@ -279,8 +276,7 @@ export class Server {
          are checked on the descriptor, before reading. */
       const readChecked = (file: string): string | null => {
         try {
-          const operand = process.platform === 'win32' ? windowsOperand(file, process.cwd()).path : expandHome(file);
-          const real = this.auth.checkRead(canonicalFilePath(operand));
+          const real = this.auth.checkRead(canonicalFilePath(expandHome(file)));
           const r = agent ? agent.readText(real) : readText(real);
           return r.disk.format.binary ? null : r.text;
         } catch (e) { if (e instanceof ProtectedFileError) throw e; return null; }
@@ -577,9 +573,7 @@ export async function exportAll(cfg: Config, dir: string, log: Log): Promise<num
   fs.mkdirSync(dir, { recursive: true });
   let n = 0;
   for (const sb of server.buffers.all()) {
-    const name = process.platform === 'win32'
-      ? (sb.file ? pathToId(sb.file) : sb.id).replace(/[%<>:"/\\|?*\x00-\x1f]|[. ](?=[. ]*$)/g, c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0').toUpperCase())
-      : sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
+    const name = sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
     fs.writeFileSync(path.join(dir, name), sb.text, { mode: 0o600 }); n++;
   }
   await server.buffers.shutdown();
@@ -605,9 +599,9 @@ export async function run({ config, mode, exportDir }: DaemonOptions): Promise<n
   try { cfg = loadConfig(config); } catch (e) { fs.writeSync(2, `edwind: ${e.message}\n`); return 1; }
   const log = makeLog(cfg.logLevel);
   if (mode === 'roots') {
-    const a = new Authority(cfg), socketDir = localEndpointDirectory(cfg.socket);
+    const a = new Authority(cfg);
     for (const r of a.writeRootsForFlags()) process.stdout.write(r + '\n');
-    if (socketDir !== undefined) process.stdout.write(socketDir + '\n');
+    process.stdout.write(path.dirname(cfg.socket) + '\n');
     return 0;
   }
   if (mode === 'check') return check(cfg) ? 0 : 1;

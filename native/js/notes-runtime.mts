@@ -25,7 +25,6 @@ export class StandaloneNotes extends NotesIndex {
   private readonly H = globalThis.EdNativeHost;
   private readonly Ed = globalThis.Ed;
   private readonly L = globalThis.L;
-  private readonly windows = this.N.windows();
   private readonly disk = new Map<string, DiskNote>();
   private overlays = new Map<string, BufferNote>();
   private dir = '';
@@ -46,15 +45,10 @@ export class StandaloneNotes extends NotesIndex {
   private diskCount = 0;
 
   constructor() {
-    super(target => this.absoluteId(target), (source, target) => {
-      const t = this.slashes(target);
-      return [this.relativeLink(source.slice(0, source.lastIndexOf('/') + 1) + t), this.relativeLink(t)];
-    });
+    super(target => this.absoluteId(target), (source, target) =>
+      [this.relativeLink(source.slice(0, source.lastIndexOf('/') + 1) + target), this.relativeLink(target)]);
   }
 
-  private slashes(path: string) { return this.windows ? path.replace(/\\/g, '/') : path; }
-  private folded(path: string) { return this.windows ? path.toLowerCase() : path; }
-  private absolute(path: string) { return path.startsWith('/') || this.windows && /^(?:[a-z]:[/\\]|\\\\)/i.test(path); }
   private relativeLink(path: string) {
     const out: string[] = [];
     for (const segment of path.split('/')) {
@@ -67,15 +61,15 @@ export class StandaloneNotes extends NotesIndex {
   private under(path: string, root: string) {
     if (!root) return null;
     const prefix = root.endsWith('/') ? root : root + '/';
-    return this.folded(path).startsWith(this.folded(prefix)) ? path.slice(prefix.length) || null : null;
+    return path.startsWith(prefix) ? path.slice(prefix.length) || null : null;
   }
   private absoluteId(path: string) {
-    if (!this.root || !this.absolute(path) || path.includes('\0') || this.Ed.hooks.remoteFiles?.isPath(path)) return null;
+    if (!this.root || !path.startsWith('/') || path.includes('\0') || this.Ed.hooks.remoteFiles?.isPath(path)) return null;
     const p = this.H.resolve(path);
     return this.under(p, this.root) ?? this.under(p, this.dir);
   }
   private safeSegment(name: string) {
-    return !!name && !name.startsWith('.') && !/[\0/\ud800-\udfff]/u.test(name) && !(this.windows && /[\\:]/.test(name));
+    return !!name && !name.startsWith('.') && !/[\0/\ud800-\udfff]/u.test(name);
   }
   private indexable(id: string) {
     if (!NOTE_EXT.test(id) || this.ignored(id, false)) return false;
@@ -88,15 +82,7 @@ export class StandaloneNotes extends NotesIndex {
     }
     return true;
   }
-  private realpath(path: string) {
-    const real = this.N.realpath(path);
-    if (real === null || !this.windows) return real;
-    return this.H.resolve(this.slashes(real).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, ''));
-  }
-  private canonical(path: string) {
-    const real = this.realpath(path);
-    return real !== null && this.folded(real) === this.folded(path) ? real : null;
-  }
+  private canonical(path: string) { return this.N.realpath(path) === path ? path : null; }
   private path(id: string) { return this.H.join(this.root, id); }
   private fileEntry(path: string) {
     const info = this.N.lstat(path);
@@ -293,13 +279,13 @@ export class StandaloneNotes extends NotesIndex {
   boardHasDirectory() { return !!this.root; }
   boardGrammar() { return this.grammar; }
 
-  boardPath(raw: unknown, create: boolean) {
+  boardPath(id: unknown, create: boolean) {
     const bad = (message: string): never => { throw Object.assign(new Error(message), { code: 'bad_request' }); };
-    if (typeof raw !== 'string' || !raw) return bad('path is required');
-    const id = this.slashes(raw), parts = id.split('/');
-    if (id.startsWith('~') || id.startsWith('name:') || parts.some(p => !p || p === '.' || p === '..' ||
-        /[\0\ud800-\udfff]/u.test(p) || this.windows && (/[:]/.test(p) || /[. ]$/.test(p) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))))
-      return bad(`bad relative path ${JSON.stringify(raw)}`);
+    if (typeof id !== 'string' || !id) return bad('path is required');
+    const parts = id.split('/');
+    if (id.startsWith('~') || id.startsWith('name:') ||
+        parts.some(p => !p || p === '.' || p === '..' || /[\0\ud800-\udfff]/u.test(p)))
+      return bad(`bad relative path ${JSON.stringify(id)}`);
     if (!NOTE_EXT.test(id)) return bad('a note path must end in .md');
     const root = this.boardRoot(create);
     if (!this.root) return null;
@@ -333,7 +319,7 @@ export class StandaloneNotes extends NotesIndex {
   }
 
   override fileIdOf(x: unknown) {
-    if (typeof x === 'string' && this.absolute(x)) return super.fileIdOf(this.absoluteId(x));
+    if (typeof x === 'string' && x.startsWith('/')) return super.fileIdOf(this.absoluteId(x));
     return super.fileIdOf(x);
   }
   grepFiles(): GrepFile[] {

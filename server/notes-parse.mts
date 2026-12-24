@@ -5,7 +5,7 @@ import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { MessagePort } from 'node:worker_threads';
 import { lockdown } from './lockdown.mts';
 import { readProtected, type FileExclusions } from './agent-files.mts';
-import { PathError, canonicalFilePath, decodePathName, directoryNames, under } from './paths.mts';
+import { PathError, canonicalFilePath, decodePathName } from './paths.mts';
 import { compileGrammar, grepNotes, ignoreMatcher, MAX_FILE_BYTES, NOTE_EXT, parseFile } from '../src/notes-parse.mts';
 import type { Grammar, GrepHit, GrepJob, ParseResult, RawGrammar } from '../src/notes-parse.mts';
 
@@ -42,8 +42,8 @@ export function scanTree(root: string, ignorePatterns: readonly unknown[] | null
   let skippedNames = 0;
   while (stack.length) {
     const { dir, rel } = stack.pop()!;
-    let entries: (string | Buffer)[];
-    try { entries = directoryNames(dir); } catch (e) { continue; }
+    let entries: Buffer[];
+    try { entries = fs.readdirSync(dir, { encoding: 'buffer' }); } catch (e) { continue; }
     for (const raw of entries) {
       const name = decodePathName(raw);
       if (name === null) { skippedNames++; continue; }
@@ -53,7 +53,7 @@ export function scanTree(root: string, ignorePatterns: readonly unknown[] | null
       if (st.isSymbolicLink()) {
         let real;
         try { real = canonicalFilePath(abs); } catch (e) { if (e instanceof PathError) skippedNames++; continue; }
-        if (process.platform === 'win32' ? !under(real, realRoot) : real !== realRoot && !real.startsWith(realRoot + '/')) continue;
+        if (real !== realRoot && !real.startsWith(realRoot + '/')) continue;
         try { st = fs.statSync(real); } catch (e) { continue; }
         if (st.isDirectory()) { if (seen.has(real)) continue; seen.add(real); }
       }

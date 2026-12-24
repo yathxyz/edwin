@@ -10,7 +10,7 @@ import { Worker, MessageChannel, receiveMessageOnPort } from 'node:worker_thread
 import { fileURLToPath } from 'node:url';
 import { ProtoError } from './proto.mts';
 import { writeAtomic } from './files.mts';
-import { PathError, decodePathName, pathToId, realPath, relativeFileId, under, windowsPathId } from './paths.mts';
+import { PathError, decodePathName, realPath, relativeFileId, under } from './paths.mts';
 import { parseFile, compileGrammar, NOTE_EXT, ignoreMatcher } from '../src/notes-parse.mts';
 import type { RawGrammar, Grammar, GrepFile, GrepHit, GrepJob } from '../src/notes-parse.mts';
 import { NotesIndex, installNotesPrimitives, loadNotesGrammar } from '../src/notes-index.mts';
@@ -26,7 +26,6 @@ import type {
   ParsedFile, ParseOutcome, ParseItem, ParseJob, ScanJob, WorkerReply, ScannedReply, GreppedReply, SyncReply,
 } from './notes-parse.mts';
 
-const windows = process.platform === 'win32';
 export const name = 'notes';
 export const EDIT_DEBOUNCE_MS = 300;
 export const FS_DEBOUNCE_MS = 200;
@@ -104,14 +103,8 @@ export class Notes extends NotesIndex {
   constructor(server: Server) {
     const root = server.cfg.notesDir, realRoot = server.auth.realNotesDir();
     super(
-      target => {
-        const native = windows ? path.normalize(target) : target;
-        return path.isAbsolute(native) ? relativeFileId(native, realRoot) ?? relativeFileId(native, root) : null;
-      },
-      (source, target) => {
-        const rel = pathToId(target);
-        return [path.posix.normalize(path.posix.join(path.posix.dirname(source), rel)), path.posix.normalize(rel)];
-      },
+      target => path.isAbsolute(target) ? relativeFileId(target, realRoot) ?? relativeFileId(target, root) : null,
+      (source, target) => [path.posix.normalize(path.posix.join(path.posix.dirname(source), target)), path.posix.normalize(target)],
     );
     this.server = server; this.log = server.log; this.L = server.L;
     this.root = root; this.realRoot = realRoot;
@@ -277,9 +270,8 @@ export class Notes extends NotesIndex {
   onFsEvent(fname: string | Buffer | null) {
     if (this.stopped) return;
     if (!fname) { this.scheduleSweep(500); return; }
-    const name = decodePathName(fname);
-    if (name === null) { this.scheduleSweep(500); return; }
-    const rel = pathToId(name);
+    const rel = decodePathName(fname);
+    if (rel === null) { this.scheduleSweep(500); return; }
     if (this.indexable(rel)) {
       const t = this.fsTimers.get(rel); if (t) clearTimeout(t);
       this.fsTimers.set(rel, setTimeout(() => { this.fsTimers.delete(rel); this.checkFile(rel); }, FS_DEBOUNCE_MS));
@@ -422,15 +414,8 @@ export class Notes extends NotesIndex {
     return client.by();
   }
   /* The buffer of the notesDir-relative ID (opened or created); a path outside notesDir is bad_request. */
-  noteBuffer(raw: unknown, create: boolean): SBuf {
-    if (typeof raw !== 'string' || !raw) throw bad('path is required');
-    let id = raw;
-    if (windows) {
-      let fileId: ReturnType<typeof windowsPathId>;
-      try { fileId = windowsPathId(id); } catch (e) { throw bad(e.message); }
-      if (fileId.kind !== 'relative') throw bad(`path must be relative to the notes directory: ${JSON.stringify(id)}`);
-      id = fileId.id;
-    }
+  noteBuffer(id: unknown, create: boolean): SBuf {
+    if (typeof id !== 'string' || !id) throw bad('path is required');
     if (id.startsWith('/') || id.startsWith('~') || id.startsWith('name:') || id.includes('\0')) throw bad(`path must be relative to the notes directory: ${JSON.stringify(id)}`);
     const segs = id.split('/');
     if (segs.some(s => s === '' || s === '.' || s === '..')) throw bad(`bad relative path ${JSON.stringify(id)}`);
