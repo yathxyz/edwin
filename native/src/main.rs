@@ -148,6 +148,8 @@ struct Args {
     /// edwinclient -n: where it stands on the line (its places among the arguments after the program's name), so
     /// the detached frame gets the line without it.
     no_wait: Vec<usize>,
+    /// edwinclient -e: main.ts evaluates the forms in edwind before it needs the core.
+    eval: bool,
     /// --help, --version or a usage error: main.ts answers, and no edwind, terminal or window is opened.
     answer: bool,
 }
@@ -160,6 +162,7 @@ fn args(client: bool) -> Args {
         named: None,
         start: false,
         no_wait: Vec::new(),
+        eval: false,
         answer: false,
     };
     let (mut named, mut funcall, mut stdin) = (0, false, false);
@@ -209,6 +212,7 @@ fn args(client: bool) -> Args {
             // The rest are forms, evaluated with no frame, so with no frame for a -f before them either.
             "-e" | "--eval" if client => {
                 o.window = false;
+                o.eval = true;
                 if it.next().is_none() || funcall {
                     o.answer = true;
                 }
@@ -531,6 +535,18 @@ fn replaces_shipped_scheme() -> bool {
     })
 }
 
+/// The core decides as it loads whether edwind's Scheme may run programs here (host-native.ts). The snapshot holds the
+/// answer for an edwind on this machine, so a frame of a remote one starts cold. So does -e, which never loads the
+/// core: restoring it took 15 times the work of the whole command.
+fn snapshot_for(client: bool, eval: bool, edwind: Option<&OsStr>) -> Option<&'static Aligned<[u8]>> {
+    match edwind {
+        _ if eval => None,
+        Some(address) if sys::ssh_spec(address).is_none() => Some(SNAPSHOT_ATTACHED),
+        None if !client => Some(SNAPSHOT),
+        _ => None,
+    }
+}
+
 fn run_program() -> i32 {
     let client = is_client();
     let mut args = args(client);
@@ -565,13 +581,10 @@ fn run_program() -> i32 {
     } else {
         None
     };
-    // The core decides as it loads whether edwind's Scheme may run programs here (host-native.ts). The snapshot holds
-    // the answer for an edwind on this machine, so a frame of a remote one starts cold.
-    let snapshot = match &edwind {
-        _ if std::env::var_os("EDWIN_NO_SNAPSHOT").is_some() || replaces_shipped_scheme() => None,
-        Some((address, _)) if sys::ssh_spec(address).is_none() => Some(SNAPSHOT_ATTACHED),
-        None if !client => Some(SNAPSHOT),
-        _ => None,
+    let snapshot = if std::env::var_os("EDWIN_NO_SNAPSHOT").is_some() || replaces_shipped_scheme() {
+        None
+    } else {
+        snapshot_for(client, args.eval, edwind.as_ref().map(|(address, _)| address.as_os_str()))
     };
     natives::set_attachment(client, edwind);
     snapshot::init_v8(&ICU_DATA.0);
@@ -833,6 +846,17 @@ mod tests {
     // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
     // (terminal). Reserve more than that 162,614-byte gap for build variation.
     const WINDOWS_MARGIN: usize = 256 << 10;
+
+    #[test]
+    fn only_a_start_that_needs_the_core_restores_a_snapshot() {
+        let [local, remote] = ["/run/edwin/edit.sock", "ssh://host/run/edit.sock"].map(|s| Some(std::ffi::OsStr::new(s)));
+        let is = |got: Option<&super::Aligned<[u8]>>, want: &super::Aligned<[u8]>| got.is_some_and(|got| std::ptr::eq(got, want));
+        assert!(is(super::snapshot_for(false, false, None), super::SNAPSHOT));
+        assert!(is(super::snapshot_for(true, false, local), super::SNAPSHOT_ATTACHED));
+        for (client, eval, edwind) in [(true, true, local), (true, false, remote), (true, false, None)] {
+            assert!(super::snapshot_for(client, eval, edwind).is_none(), "{client} {eval} {edwind:?}");
+        }
+    }
 
     #[test]
     fn the_snapshot_stays_within_its_size() {
