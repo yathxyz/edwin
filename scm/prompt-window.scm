@@ -5,6 +5,9 @@
 
 (defvar prompt-window-keys? #t "Whether the mode line of the pane beside a prompt names its keys.")
 
+(defvar prompt-window-writing? #t "Whether faults of grammar and spelling in a prompt are marked (writing-mode).")
+(require 'writing)
+
 (define prompt-window--session #f)
 (define prompt-window--prompt #f)               ; the buffer the prompt is written in
 ;; A face of the pane: its buffer, the blocks it shows as (KEY . LINES), and the key of the one with the bar.
@@ -161,7 +164,7 @@
           (when new? (with-current-buffer (prompt-face-buffer prompt-window--answer) (agent-surface-show! (prompt-face-bar prompt-window--answer))))
           (prompt-window--title! prompt-window--answer
                                  (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1)))
-                                 (append (if (prompt-window--in-pane?) '("q back") '())
+                                 (append (if (prompt-window--in-pane?) '("q back") (if (null? writing--marks) '() '("M-s put right")))
                                          (if (= after 0) '("C-↑↓ read" "M-q quote" "M-i prompts" "M-p older" "M-r hide" "M-n newer") '("M-n newer" "M-i prompts" "M-q quote" "M-p older" "C-↑↓ read" "M-r hide"))))))))
 (define (prompt-window--answer! key)
   (set! prompt-window--at key)
@@ -457,7 +460,7 @@
 (define prompt-window--keys
   '((prompt-window-next "C-<down>") (prompt-window-previous "C-<up>") (prompt-window-scroll-down "M-<next>" "C-M-v") (prompt-window-scroll-up "M-<prior>")
     (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q")
-    (prompt-window-hide "M-r") (prompt-window-finish "C-x C-c")))
+    (prompt-window-hide "M-r") (writing-mode "M-S") (prompt-window-finish "C-x C-c")))
 (define prompt-window-mode-map (make-sparse-keymap "prompt-window-mode-map"))
 (define-minor-mode prompt-window-mode
   "The keys of a prompt written for an agent, with what the agent answered beside it."
@@ -469,11 +472,24 @@
           prompt-window--keys)
 (evil-define-key 'normal 'prompt-pane-mode "RET" 'prompt-window-toggle "TAB" 'prompt-window-toggle "/" 'prompt-window-find "T" 'prompt-window-tree "q" 'prompt-window-back)
 
+;; A word the agent used needs no mark. Its words are gathered again when there are more answers.
+(define prompt-window--words #f)                ; (ANSWERS . WORDS)
+(define (prompt-window--said? word)
+  (let ((answers (prompt-window--answers)))
+    (unless (and prompt-window--words (= (car prompt-window--words) (length answers)))
+      (let ((words (make-equal-hash-table)))
+        (for-each (lambda (a) (for-each (lambda (w) (hash-table-set! words w #t)) (regexp-split (regexp "[^\\p{L}\\p{M}'’]+" "u") (vector-ref a 2)))) answers)
+        (set! prompt-window--words (cons (length answers) words))))
+    (hash-table-contains? (cdr prompt-window--words) word)))
+(define (prompt-window--marks-changed)
+  (when (and (prompt-window--window) (prompt-window--on? prompt-window--answer)) (prompt-window--draw-answer!)))
+
 (define (prompt-window--buffer name)
   (let ((b (agent-surface name 'prompt-pane-mode))) (with-current-buffer b (setq-local display-line-numbers #f) (prompt-window-mode 1)) b))
 (define (prompt-window-open)
   (if prompt-window--session (prompt-window--here)
       (let ((session (prompt-session)))
+        (when prompt-window-writing? (writing-mode 1))
         (when session
           (set! prompt-window--session session)
           (set! prompt-window--prompt (current-buffer))
@@ -482,6 +498,8 @@
           (set! prompt-window--face prompt-window--answer)
           (rename-buffer (generate-new-buffer-name "Prompt"))        ; not the long name of a temporary file
           (setq-local corfu-auto #f)                                 ; this is no code; TAB still completes a word
+          (setq-local writing-known? prompt-window--said?)
+          (add-hook! 'writing-changed-hook prompt-window--marks-changed)
           (prompt-window-mode 1)
           (prompt-window--place!)
           (add-hook! 'post-command-hook prompt-window--follow)

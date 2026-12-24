@@ -162,6 +162,25 @@ test(':wq and ZZ give the prompt back from the prompt and the pane; another file
   assert.equal(leave('evil-save-and-quit'), 3); assert.equal(leave('evil-save-modified-and-close'), 3);
 });
 
+test('faults of spelling are marked with and without a session, but not the agent’s own words; the pane names the key while there are any', async () => {
+  const c = new Claude(); c.you('First.'); c.says('The zorbl waters the beds.');
+  for (const session of [true, false]) {
+    const t = await prompt('direct', session ? claude(c) : new Map());
+    t.ev("(define keys-named '()) (let ((old agent-surface-title!)) (set! agent-surface-title! (lambda (title hint) (set! keys-named hint) (old title hint))))");
+    t.E.current.text = 'Ask teh zorbl now';
+    const found = (list: string) => { t.ev(`(begin (set! %eglot-diagnostics (lambda () (vector ${list}))) (eglot-diagnostics-function (current-buffer)))`); };
+    const marks = () => t.ev('(length writing--marks)');
+    found('(vector 5 8 "SpellCheck" "") (vector 9 14 "SpellCheck" "")');
+    assert.equal(marks(), session ? 1 : 2);
+    if (session) assert.match(t.ev('keys-named') as string, /^M-s put right/);
+    await t.press('M-S'); assert.equal(marks(), 0); assert.equal(t.E.current.textProperties?.get('face')?.length ?? 0, 0);
+    assert.equal(t.ev('eglot-quiet'), true);
+    if (session) { assert.doesNotMatch(t.ev('keys-named') as string, /M-s/); await t.press('i M-S'); assert.equal(marks(), 1); }
+    else t.ev('(writing-mode 1)');
+    found(''); assert.equal(marks(), 0);
+    if (session) assert.doesNotMatch(t.ev('keys-named') as string, /M-s/);
+  }
+});
 test('asked for again, also from the pane, it is the same prompt that is given back', async () => {
   const c = new Claude(); c.you('One'); c.says('First.');
   const s = await prompt('direct', claude(c));
