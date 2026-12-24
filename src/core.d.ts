@@ -2233,6 +2233,7 @@ interface EdApi {
   reloadPersistent(): void;
   /* set by sync.ts */
   sync: EdSyncApi;
+  bootFrame(): void;
   bootServed(opts?: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown; deferScratchMode?: boolean }): Promise<EdSyncApi>;
   /* set by display.ts */
   display: EdDisplayApi;

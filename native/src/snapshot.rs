@@ -46,14 +46,22 @@ pub(crate) fn on_v8<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -
 }
 
 #[allow(dead_code)] // build.rs calls it; the binary only restores
-/// Run the snapshot's half of startup in a fresh isolate and serialize it. Err names the source that threw.
-pub fn create() -> Result<Vec<u8>, String> {
+/// Run the snapshot's half of startup in a fresh isolate and serialize it: of the standalone editor, or of a frame
+/// ATTACHED to edwind. Err names the source that threw.
+pub fn create(attached: bool) -> Result<Vec<u8>, String> {
     let mut iso = v8::Isolate::snapshot_creator(Some(natives::external_refs()), None);
     let failed = (|| -> Result<(), String> {
         let scope = &mut v8::HandleScope::new(&mut iso);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
         natives::install(scope, context);
+        let run = |scope: &mut v8::HandleScope, code: &str| {
+            let src = v8::String::new(scope, code).unwrap();
+            v8::Script::compile(scope, src, None).and_then(|s| s.run(scope)).is_some()
+        };
+        if attached && !run(scope, "globalThis.EdBootAttach = true") {
+            return Err("EdBootAttach was not set".into());
+        }
         for name in [
             "native/prelude",
             "native/host-native",
@@ -62,6 +70,12 @@ pub fn create() -> Result<Vec<u8>, String> {
         ] {
             if !natives::run_source(scope, name) {
                 return Err(format!("{name} failed while making the startup snapshot"));
+            }
+            scope.perform_microtask_checkpoint();
+        }
+        if attached {
+            if !run(scope, "Ed.bootFrame()") {
+                return Err("Ed.bootFrame failed while making the startup snapshot".into());
             }
             scope.perform_microtask_checkpoint();
         }
@@ -76,10 +90,9 @@ pub fn create() -> Result<Vec<u8>, String> {
         if !why.is_empty() {
             return Err(why);
         }
-        let src = v8::String::new(scope, "__native.freeze()").unwrap();
-        v8::Script::compile(scope, src, None)
-            .and_then(|s| s.run(scope))
-            .ok_or("freeze failed")?;
+        if !run(scope, "__native.freeze()") {
+            return Err("freeze failed".into());
+        }
         scope.set_default_context(context);
         Ok(())
     })();
