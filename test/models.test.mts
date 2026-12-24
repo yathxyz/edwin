@@ -647,7 +647,7 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
   });
 });
 
-test('R4.11: an error in init.scm is reported in *Messages* and the log, the forms before it hold, and edwind serves', async () => {
+test('R4.11: an error in init.scm is reported in *Messages* and the log, the other forms hold, and edwind serves', async () => {
   /* A credential name edit.json does not bind to an origin: no form may bind one (R14.4), so the form fails. */
   const init = `${LOCAL_INIT(A.origin!)}
 (define init-reached #t)
@@ -656,10 +656,10 @@ test('R4.11: an error in init.scm is reported in *Messages* and the log, the for
 `;
   await withInit(init, async (c, d, e) => {
     assert.equal((await c.call('status')).value.sample, true);
-    assert.equal(await value(c, '(list init-reached (bound? (quote init-after)))'), '(#t #f)');
+    assert.equal(await value(c, '(list init-reached (bound? (quote init-after)))'), '(#t #t)');
     assert.equal(await value(c, '(gptel-backends)'), '("anthropic" "local")');
     const msgs = await value(c, '(with-current-buffer "*Messages*" (buffer-string))');
-    assert.match(msgs, /Error in ~\/.config\/edwin\/init.scm: .*no credential named \\"not-declared\\" is configured/);
+    assert.match(msgs, /Error in ~\/.config\/edwin\/init.scm, line \d+: .*no credential named \\"not-declared\\" is configured/);
     assert.match(e.logs, /"event":"init_error".*not-declared/);
     /* The rogue origin heard nothing. */
     assert.ok(B.requests.every(r => !r.hasKey));

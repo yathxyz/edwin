@@ -323,7 +323,7 @@ const E = {
   history: [], pendingKeys: '',
   prefixArg: null, keepPrefix: false, uArg: false, uDigits: null, depth: 0,
   lastCommand: false, thisCommand: false, thisKeys: '', killRing: [], killIdx: 0,
-  isearch: null, cursorGoal: null, cmdSeq: 0,
+  isearch: null, cursorGoal: null, cmdSeq: 0, startError: null,
   inhibitRO: false, pasteText: '', timers: new Map(), suppressUndo: false, noUndo: false, running: 0,
 } as Partial<EdState> as EdState;
 
@@ -5425,7 +5425,7 @@ function message(s: string) {
     if (s) d.messages.push(s);
     return;
   }
-  E.echo = s;
+  E.echo = E.startError && s !== E.startError ? `${E.startError}\n${s}` : s;
   if (s) appendMessages(s + '\n');
 }
 function appendMessages(text: string, linePrefix = '') {
@@ -7566,7 +7566,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   E.thisCommand = L.cmdSym(def);
   E.thisKeys = keys || '';
   E.cmdSeq++;
-  if (!E.mini && E.depth === 0) E.echo = '';
+  if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
   const before = snap(b), wasActive = b.markActive, pin = b.pin;
   const excerpt = b.excerpt ? outerExcerpt ?? openExcerptCommand(b, E.thisCommand) : undefined;

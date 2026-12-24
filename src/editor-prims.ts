@@ -4658,7 +4658,20 @@ Ed.loadDeferredConfig = loadDeferredConfig;
 function loadUserInit() {
   const text = host.userConfig('init.scm');
   if (text === null || text === undefined) return null;
-  try { evalText(text, '~/.config/edwin/init.scm'); return null; } catch (e) { return `Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`; }
+  const file = '~/.config/edwin/init.scm', forms = L.S.reader(text, file), errors: string[] = [];
+  /* A form that fails does not stop those after it; one that cannot be read ends the file. */
+  for (let more = true; more;) {
+    let at = forms.pos;
+    more = false;
+    try {
+      if (forms.done) break;
+      at = forms.pos;
+      const form = forms.form();
+      more = true;
+      L.resetOps(); L.ev(form);
+    } catch (e) { errors.push(`Error in ${file}, line ${text.slice(0, at).split('\n').length}: ${Ed.errorText(e)}`); }
+  }
+  return errors.join('\n') || null;
 }
 function resetConfig() {
   for (const [name] of CONFIG) {

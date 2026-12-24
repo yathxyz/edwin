@@ -546,7 +546,7 @@ async function start() {
     } }).EdNativeAi;
     const configDir = nativeAi.install();
     N.load('native/recovery');
-    nativeAi.installImage(configDir, () => Ed.loadUserInit(), restartImage);
+    nativeAi.installImage(configDir, () => { E.startError = Ed.loadUserInit(); }, restartImage);
   }
   screen?.restoreFont(host);
   trace('booted');

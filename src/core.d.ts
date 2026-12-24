@@ -1521,6 +1521,8 @@ interface EdState {
   thisCommand: SchemeValue;
   thisKeys: string;
   cmdSeq: number;
+  /** What went wrong in the user's init.scm: the start's other messages stand below it until the first command. */
+  startError: string | null;
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
