@@ -317,15 +317,20 @@ if (gui) globalThis.EdGui.installSettings();
 
 /* ---------- the clipboard of a frame attached over ssh ----------
    Its Scheme writes the clipboard only while a key or a click of the person is handled, and the program says so on the
-   last row, over whatever the frame draws there, until a later key or click, and at the shell when the frame leaves the
-   terminal before that. Its Scheme never reads the clipboard: the window's paste key and middle button hand the text
-   over as a terminal's paste arrives. */
-let notice = '', copyUntil = 0;
+   last row, over whatever the frame draws there, until a later key or click and for NOTICE_MS at least, and at the shell
+   when the frame leaves the terminal before that. A window waits that long before it closes or is iconified. Its Scheme
+   never reads the clipboard: the window's paste key and middle button hand the text over as a terminal's paste
+   arrives. */
+let notice = '', noticed = Infinity, notices = 0, copyUntil = 0;
 const ACT_MS = 5000;                                     // how long one key or click may take to write it
 const NOTICE_MS = 2000;                                  // how long the notice stays at least, whatever is typed
+/* Once the notice, if there is one, has been on the screen that long. */
+async function seen() {
+  while (notice && N.now() < noticed + NOTICE_MS) await new Promise(r => setTimeout(r, Math.min(50, noticed + NOTICE_MS - N.now())));
+}
 function guardClipboard(screen: EdDisplayBackend) {
   const { clipboard, loadImage, ...rest } = screen;
-  let last: EdDisplayModel | null = null, act = 0, noticed = 0;
+  let last: EdDisplayModel | null = null, act = 0;
   const draw = () => {
     if (!last) return;
     if (!notice) { screen.draw(last); return; }
@@ -336,16 +341,22 @@ function guardClipboard(screen: EdDisplayBackend) {
   backend = { ...rest, draw(m) { last = m; draw(); },
     ...(loadImage && { async loadImage(path) { try { return await loadImage(H.reach(path)); } catch (e) { return { error: e.message }; } } }) };
   host.onClipboard = (s, what = '') => {
-    if (N.now() > copyUntil || !copy(s)) return false;
+    if (quitting || exiting || N.now() > copyUntil || !copy(s)) return false;
     const n = s.split(/\r\n|[\r\n]/).length - (/[\r\n]$/.test(s) ? 1 : 0);
     notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard${what}`;
-    noticed = N.now();
+    noticed = Infinity;
     draw();
+    // The drawing reaches the screen when the event loop comes round, so not while this key's command still runs.
+    const mine = ++notices;
+    setTimeout(() => setTimeout(() => { if (mine === notices) noticed = N.now(); }));
     return true;
   };
   return (ev: EdDisplayEvent) => {
     const down = ev.type === 'key' || (ev.type === 'mouse' && ev.action === 'down');
-    if (down && notice && N.now() - noticed >= NOTICE_MS) { notice = ''; draw(); }
+    if (down && notice) {
+      const n = notices;
+      void seen().then(() => { if (n === notices && notice) { notice = ''; draw(); } });
+    }
     const paste = ev.type === 'key' ? ev.key === '<cmd:system-clipboard-yank>' && 'clipboard'
       : down && ev.button === 1 && clipboard?.primary && 'primary';
     if (paste && clipboard) {
@@ -380,7 +391,7 @@ function finish(code: number, why?: string, restart = false) {
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (why && windows) N.eprint(why + '\n');
-  if (gui && notice) N.eprint(notice + '\n');   // a copy by the key that ended the program
+  if (gui && notice) N.eprint(notice + '\n');   // a window that a signal ends does not wait
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
   N.exit(code, restart);
@@ -390,6 +401,7 @@ async function quit(code: number, restart = false, check?: () => void) {
   if (quitting) return;
   quitting = true;
   const saving = attached ? [...Ed.sync.buffers.values()].filter(b => b.saving) : [];
+  if (gui) await seen();
   if (attached) await drain();
   /* A save edwind refused (a full disk, a lost file) keeps the program open, as Vim stays when :wq cannot write. */
   const refused = saving.filter(b => b.saveError);
@@ -422,7 +434,7 @@ Ed.hooks.suspendFrame = () => {
   if (!gui && windows) { Ed.message('Shell suspend is not supported on Windows'); return; }
   try { host.suspend!(); } catch (e) { console.error(e); }
   copyUntil = 0;
-  if (gui) { if (!notice) screen!.iconify(); return; }
+  if (gui) { void seen().then(() => { if (!exiting) screen!.iconify(); }); return; }
   leaveTerminal();
   try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
   finally {

@@ -529,7 +529,11 @@ fn a_window_over_ssh_uses_the_clipboard_at_a_key_only() {
     let up = common::EdwindUp::start_with_init(Some(
         r#"(kill-new "at the start")
            (run-with-timer 0 #f (lambda () (kill-new "from a timer")))
-           (global-set-key "<f10>" 'save-buffer)"#,
+           (global-set-key "<f10>" 'save-buffer)
+           (define-command (odd-name) (switch-to-buffer (get-buffer-create (string #\a (integer->char 0) #\b))))
+           (global-set-key "<f8>" 'odd-name)
+           (define-command (copy-and-quit) (kill-new "copied last") (kill-emacs) (kill-new "after the end"))
+           (global-set-key "<f9>" 'copy-and-quit)"#,
     ));
     let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-ssh");
     let (c, remote) = (common::client(&dir), format!("box:{}", up.socket));
@@ -548,8 +552,13 @@ fn a_window_over_ssh_uses_the_clipboard_at_a_key_only() {
     assert_eq!(clipboard(), "from elsewhere");
     e.key("Escape").typed("yy");
     wait_for("the copied line on the clipboard", || clipboard() == "from elsewhere\n");
-    e.typed(":q!").key("Return");
+    e.key("F8");
+    // The window stays until its notice has been on the screen for two seconds.
+    e.key("F9");
+    wait_for("the last copy on the clipboard", || clipboard() == "copied last");
+    let copied = Instant::now();
     assert_eq!(e.exit(), 0, "{}", e.stderr());
+    assert!(copied.elapsed() >= Duration::from_millis(1700), "closed after {:?}", copied.elapsed());
 }
 
 /// A process of this test's, killed and reaped when dropped, unless reaped before (0).

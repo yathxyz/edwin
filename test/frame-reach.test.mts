@@ -664,14 +664,43 @@ describe('what the person does in the frame', options, () => {
       const from = run.term.out.length;
       await run.term.shows('2 lines put on the clipboard', F5);
       run.term.type(F7);
-      await pause(2100);
+      await pause(1000);
       assert.deepEqual(copied(), ['one\ntwo\n']);
       assert.doesNotMatch(run.term.tail(from), /said|typed soon/);
-      await run.term.shows('typed soon after', F7);
+      await run.term.shows('typed soon after');
       const left = run.term.out.length;
       run.term.type(F6);
       await run.term.exited;
       assert.match(run.term.out.subarray(left).toString().split('\x1b[?1049l')[1], /1 line put on the clipboard/);
+    } finally { await stop(run); }
+  });
+  test('a notice stays two seconds after it is on the screen, however long its command runs, and then goes for the key that came first', async () => {
+    const run = await start('remote', () => `
+(define (one n) (let ((from (current-time))) (string-match "\\\\(a+\\\\)+b" (make-string n #\\a)) (- (current-time) from)))
+(define (calibrate n) (if (< (one n) 1.2) (calibrate (+ n 1)) n))
+(define stall (calibrate 18))
+(define-command (copy-and-stall) (kill-new "one") (one stall))
+(global-set-key "<f5>" 'copy-and-stall)
+(define-command (say-key) (message "typed soon after"))
+(global-set-key "<f7>" 'say-key)
+(define-command (leave-and-copy) (kill-emacs) (kill-new "after the end"))
+(global-set-key "<f6>" 'leave-and-copy)`, baits, ['a.md']);
+    const at = new Map<string, number>();
+    run.term.child.stdout.on('data', d => {
+      for (const s of ['1 line put', 'typed soon']) if (!at.has(s) && String(d).includes(s)) at.set(s, Date.now());
+    });
+    try {
+      await run.term.shows('Some text');
+      run.term.type(F5);
+      await pause(600);
+      run.term.type(F7);
+      await run.term.until('the message under the notice', () => at.has('typed soon'));
+      const shown = at.get('typed soon')! - at.get('1 line put')!;
+      assert.ok(shown >= 1900, `the notice stayed ${shown} ms`);
+      const left = run.term.out.length;
+      run.term.type(F6);
+      await run.term.exited;
+      assert.doesNotMatch(run.term.out.subarray(left).toString('latin1'), /\x1b\]52;/);
     } finally { await stop(run); }
   });
   test('a copy by the key that suspends the frame is announced at the shell', async () => {
