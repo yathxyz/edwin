@@ -2792,7 +2792,10 @@ function bootFrame() {
   Ed.boot({ served: true, deferScratchMode: true });
   /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
      cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
-  if (host.config('gptel.scm') !== null) { try { L.evalText("(require 'gptel)"); } catch (e) { Ed.message(`Error in gptel.scm: ${Ed.errorText(e)}`); } }
+  if (host.config('gptel.scm') !== null) {
+    try { L.evalText("(require 'gptel)"); }
+    catch (e) { const why = `Error in gptel.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
+  }
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
