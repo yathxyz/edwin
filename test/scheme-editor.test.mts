@@ -203,6 +203,32 @@ test('a change hook that kills the buffer ends the command, and the dead buffer 
   }
 });
 
+test('a change hook that kills the selected buffer from another one leaves a live buffer current', async () => {
+  await fresh();
+  ev('(switch-to-buffer (get-buffer-create "selected"))');
+  const b = ed.E.current;
+  ev(`(define other (get-buffer-create "changed elsewhere"))
+      (define (kill-selected . _) (remove-hook! 'before-change-functions kill-selected) (kill-buffer "selected"))
+      (add-hook! 'before-change-functions kill-selected)`);
+  ed.Ed.applyOps(ev('other') as typeof b, [[0, 0, 'X']], 'remote');
+  assert.equal((ev('other') as typeof b).text, 'X');
+  assert.ok(!ed.E.buffers.includes(b));
+  assert.ok(ed.E.buffers.includes(ed.E.current));
+  assert.equal(ed.E.current, ed.E.win);
+});
+
+test('the change hooks after the one that killed the buffer do not run in another buffer', async () => {
+  await fresh();
+  ev('(switch-to-buffer (get-buffer-create "short-lived"))');
+  ev(`(define (write-more . _) (insert "from the later hook"))
+      (define (kill-it . _) (remove-hook! 'before-change-functions kill-it) (kill-buffer (current-buffer)))
+      (add-hook! 'before-change-functions write-more)
+      (add-hook! 'before-change-functions kill-it)`);
+  assert.throws(() => ev('(insert "X")'), /change hook killed/);
+  ev("(remove-hook! 'before-change-functions write-more)");
+  assert.ok(!ed.E.buffers.some((b: { text: string }) => b.text.includes('from the later hook')));
+});
+
 test('an edit whose place a before-change hook removed does not happen', async () => {
   await fresh('abc');
   const b = ed.E.current;

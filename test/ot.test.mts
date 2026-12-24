@@ -149,3 +149,59 @@ test('R6.17 partial undo: text another writer removed is skipped and reported', 
   assert.equal(v.partial, false);
   assert.equal(OT.applyOperation('aXYZb', v.op), 'ab');
 });
+
+/* The undo of A's group 1 in HISTORY, which ends in TEXT: the text after it. */
+const undoneBy = (history: UndoBatch[], text: string) => {
+  let t = text;
+  for (const { ops } of history.toReversed()) t = OT.apply(t, OT.invert(ops));
+  for (const { ops } of history) t = OT.apply(t, ops);
+  assert.equal(t, text, 'the history leads to the text');
+  return OT.applyOperation(text, OT.undoOps({ cid: 'A', g: 1 }, history, text).op);
+};
+test('text of A that another writer deleted and brought back goes with A’s undo', () => {
+  assert.equal(undoneBy([
+    { ver: 1, ops: [[1, '', 'X']], cid: 'A', undo: { g: 1 } },
+    { ver: 2, ops: [[1, 'X', '']], cid: 'B', undo: { g: 1 } },
+    { ver: 3, ops: [[1, '', 'X']], cid: 'B', undo: { g: 2, of: 1 } }], 'ZX'), 'Z');
+});
+test('an undo tag cancels a pair only when the batch is that undo, so A’s undo leaves other writers’ text', () => {
+  const A: UndoBatch = { ver: 1, ops: [[1, '', 'X']], cid: 'A', undo: { g: 1 } };
+  assert.equal(undoneBy([A,   // two writers bring back neighbours in the other order
+    { ver: 2, ops: [[1, 'X', '']], cid: 'B', undo: { g: 1 } }, { ver: 3, ops: [[0, 'Z', '']], cid: 'C', undo: { g: 1 } },
+    { ver: 4, ops: [[0, '', 'X']], cid: 'B', undo: { g: 2, of: 1 } }, { ver: 5, ops: [[1, '', 'Z']], cid: 'C', undo: { g: 2, of: 1 } }], 'XZ').includes('Z'), true);
+  assert.equal(undoneBy([A,   // a deletion that claims to undo an insertion
+    { ver: 2, ops: [[2, '', 'Y']], cid: 'B', undo: { g: 1 } },
+    { ver: 3, ops: [[1, 'X', '']], cid: 'B', undo: { g: 2, of: 1 } }], 'ZY'), 'ZY');
+  assert.equal(undoneBy([{ ver: 2, ops: [[1, '', 'X']], cid: 'A', undo: { g: 1 } },   // B's group 1 began with P, before this
+    { ver: 3, ops: [[1, 'X', '']], cid: 'B', undo: { g: 1 } },
+    { ver: 4, ops: [[0, 'P', 'X']], cid: 'B', undo: { g: 2, of: 1 } }], 'X').includes('P'), false);
+});
+test('A’s undo removes only text that A wrote, whatever other writers undo or claim to undo', () => {
+  fc.assert(fc.property(seeds, (seed: number) => {
+    const r = rng(seed), hist: UndoBatch[] = [], groups: Record<string, number> = { A: 0, B: 0, C: 0 };
+    const start = 'z'.repeat(r.int(0, 4));
+    let text = start;
+    const add = (cid: string, ops: EditOp[], undo: UndoBatch['undo']) => {
+      text = OT.apply(text, ops); hist.push({ ver: hist.length + 1, ops, cid, undo });
+    };
+    for (let n = r.int(3, 14); n > 0; n--) {
+      const cid = r.pick(['A', 'B', 'C']), again = groups[cid] && r.next() < 0.3, g = again ? groups[cid] : ++groups[cid];
+      const at = r.int(0, text.length);
+      if (cid === 'A') { add(cid, [[at, '', 'A'.repeat(r.int(1, 2))]], { g }); continue; }
+      const own = hist.filter(b => b.cid === cid), x = r.next();
+      if (own.length && x < 0.45) {
+        const of = r.pick(own).undo!.g!, first = hist.findIndex(b => b.cid === cid && b.undo!.g === of);
+        const ops = OT.toOps(OT.undoOps({ cid, g: of }, hist.slice(first), text).op, text);
+        if (ops.length) add(cid, ops, { g: ++groups[cid], of });
+      } else {
+        const del = text.slice(at, at + r.int(0, 3)), ins = r.next() < 0.5 ? cid.toLowerCase() : '';
+        if (del || ins) add(cid, [[at, del, ins]], own.length && x > 0.85 ? { g, of: r.pick(own).undo!.g! } : { g });
+      }
+    }
+    for (let g = 1; g <= groups.A; g++) {
+      const first = hist.findIndex(b => b.cid === 'A' && b.undo!.g === g);
+      const ops = OT.toOps(OT.undoOps({ cid: 'A', g }, hist.slice(first), text).op, text);
+      for (const [, del, ins] of ops) assert.match(del + '|' + ins, /^A*\|$/, `seed ${seed}`);
+    }
+  }), { ...params, examples: [] });
+});

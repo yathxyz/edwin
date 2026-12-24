@@ -2946,22 +2946,24 @@ function changeHooks() {
   return (bf && bf !== NIL) || (af && af !== NIL) ? true : false;
 }
 function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked = false) {
-  const save = E.current, live = bufferLive(b);
+  const save = E.current, saved = bufferLive(save), live = bufferLive(b);
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
       for (const fn of L.hookFns(name)) if (L.hooking.invoke(fn, args) instanceof Promise)
         signal('user-error', 'A checked change hook must be synchronous');
-    } else runHookSafely(name, args);
+    } else runHookSafely(name, args, () => live && !bufferLive(b));
   }
-  finally { inChangeHook = false; if (save !== b || !live || bufferLive(b)) E.current = save; }
+  finally { inChangeHook = false; E.current = saved && !bufferLive(save) ? E.win! : save; }
   if (live && name === 'before-change-functions') checkHookLeft(b);
 }
 function checkHookLeft(b: EdBuffer) { if (!bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`); }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
-   buffer-local and its default value, so one broken function cannot break every later edit. */
-function runHookSafely(name: string, args?: SchemeValue[]) {
+   buffer-local and its default value, so one broken function cannot break every later edit. The rest do not run
+   once ENDED says so. */
+function runHookSafely(name: string, args?: SchemeValue[], ended?: () => boolean) {
   for (const f of L.hookFns(name)) {
+    if (ended?.()) return;
     try { L.hooking.invoke(f, args); }
     catch (e) {
       if (L.isQuit(e)) throw e;
@@ -3104,6 +3106,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
         const pos = op[0], n = typeof op[1] === 'string' ? op[1].length : op[1], ins = op[2];
         const removed = editOne(b, pos, n, ins, whole);
         if (removed || ins) out.push([pos, removed, ins]);
+        if (live && !bufferLive(b)) break;
       }
     });
   } finally { b.pin = pin; }
