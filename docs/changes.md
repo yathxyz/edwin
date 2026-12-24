@@ -4,6 +4,7 @@
 
 - In a note, scrolling and the line motions of the Emacs state (`C-d`, `C-u`, `C-f`, `C-e`, `C-v`, `C-n`, arrows and the like)
   no longer stop at the edge of a code block.
+- In a shared note `o`, `cw` and the like are one undo step with what you type after them, as in any other file.
 - `C-u` goes on to the first line where the text cannot scroll further.
 
 ## 0.27.0

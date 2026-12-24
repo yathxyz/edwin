@@ -994,6 +994,21 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   w.close();
 });
 
+test('a change that goes on into Insert is one undo step in a shared buffer too', async () => {
+  const text = 'one two\nthree\n';
+  for (const [command, changed] of [['oX', 'one two\nX\nthree\n'], ['OX', 'X\none two\nthree\n'], ['cwX', 'X two\nthree\n'],
+    ['CX', 'X\nthree\n'], ['ccX', 'X\nthree\n']]) {
+    const id = note(`undo-into-insert-${command}.txt`, text), b = await sync.open(id); show(b);
+    await type(command + 'Y'); await keys('ESC'); await settled(b);
+    assert.equal(b.text, changed.replace('X', 'XY'), command);
+    await keys('u'); await settled(b); assert.equal(b.text, text, `${command}, undone`);
+    await keys('C-r'); await settled(b); assert.equal(b.text, changed.replace('X', 'XY'), `${command}, redone`);
+  }
+  const b = await sync.open(note('undo-before-insert.txt', text)); show(b);
+  await type('xiX'); await keys('ESC'); await settled(b); assert.equal(b.text, 'X' + text.slice(1));
+  await keys('u'); await settled(b); assert.equal(b.text, text.slice(1), 'a change before Insert stays a step of its own');
+});
+
 test('text of ours that another writer deleted and brought back is ours to undo', async t => {
   const id = note('undo-returned.md', 'abc\n');
   const b = await sync.open(id); show(b);
