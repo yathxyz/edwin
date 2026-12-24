@@ -875,7 +875,9 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
   "Indent this line while typing (C-t in Insert state)."
   (interactive "<c>")
   (let ((from-end (- (line-end-position) (point))))
-    (evil--shift (line-beginning-position) (line-end-position) count #t)
+    (if (= (line-beginning-position) (text--content-end (line-end-position)))
+        (insert (indent--padding 0 (* (or count 1) evil-shift-width)))
+        (evil--shift (line-beginning-position) (line-end-position) count #t))
     (goto-char (- (line-end-position) from-end))))
 
 (evil-define-command (evil-shift-left-line count)

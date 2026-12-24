@@ -163,6 +163,11 @@ test('RET within the indentation does not double it', async () => {
   await check('  foo bar\n', [1, 5], 'a RET ESC', { text: '  foo \n  bar\n' });
 });
 
+test('C-t in Insert state indents an empty line', async () => {
+  await check('x\n\ny\n', [2, 0], 'i C-t Z ESC', { text: 'x\n  Z\ny\n', at: [2, 2] });
+  await check('x\r\n\r\ny\r\n', [2, 0], 'i C-t Z ESC', { text: 'x\r\n  Z\r\ny\r\n' });
+});
+
 test('typing goes on after the text put by C-o p in Insert state', async () => {
   await check('foo bar\n', [1, 0], 'd w i C-o p Z ESC', { text: 'bfoo Zar\n' });
   await check('foo bar\n', [1, 4], 'y w i C-o P Z ESC', { text: 'foo barZbar\n' });
