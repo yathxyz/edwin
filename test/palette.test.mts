@@ -478,6 +478,32 @@ test('names that trickle in reach the picker after a fixed wait, however often m
   } finally { Ed.sync = before; }
 });
 
+for (const failing of ['scan', 'reader'])
+  test(`a failed ${failing} ${failing === 'scan' ? 'still shows the names that wait' : 'gets no more names'}`, async () => {
+    const before = Ed.sync, sizes: number[] = [];
+    let pages = 0, finished = false;
+    Ed.sync = {
+      started: true,
+      async call({ cmd }: { cmd: string }) {
+        if (cmd === 'fs-project-files-cancel') return {};
+        assert.equal(cmd, 'fs-project-files');
+        const page = pages++;
+        if (page === 2) return { error: { report: 'the disk went away' } };
+        return { value: { names: Array.from({ length: page ? 1 : 128 }, (_, i) => `failing/${page}-${i}.txt`), cursor: 'more' } };
+      },
+    };
+    try {
+      const start = scheme('(vector-ref (%project-inventory #t) 2)');
+      L.apply(start, [`Failing ${failing}`,
+        ([files]: [string[]]) => { sizes.push(files.length); if (failing === 'reader') throw new Error('the reader failed'); return false; },
+        () => { finished = true; return false; }]);
+      const job = Ed.jobs.list().find((j: { name: string }) => j.name === `Failing ${failing}`);
+      await assert.rejects(job.promise, failing === 'scan' ? /the disk went away/ : /the reader failed/);
+      assert.deepEqual(sizes, failing === 'scan' ? [128, 1] : [128]);
+      assert.equal(finished, false);
+    } finally { Ed.sync = before; }
+  });
+
 test('attached project picker releases a paged inventory while the next page is stalled', async () => {
   const main = show('shared-project-origin', 'unchanged'), before = Ed.sync;
   const page = Promise.withResolvers<{ value: { names: string[]; cursor: string } }>(),

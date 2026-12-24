@@ -617,8 +617,9 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
           let deadline = performance.now() + 6;
           for (;;) {
             ctx.throwIfCancelled();
-            if (outcome && 'error' in outcome) throw outcome.error;
-            if (outcome && !found.length) {
+            // A failed scan still shows the names it found; a failed ON-BATCH, which cancels the scan, gets no more.
+            if (outcome && (scan.cancelled || !found.length)) {
+              if ('error' in outcome) throw outcome.error;
               const { truncated, skippedNames, skippedDirs } = outcome.status;
               const notice = call(onDone, [!!truncated, skippedNames ?? 0, skippedDirs ?? 0]);
               if (typeof notice === 'string') ctx.progress({ count: count || undefined, message: notice });
