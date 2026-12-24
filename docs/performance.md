@@ -220,6 +220,7 @@ The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 
 `tools/feel-bench.py` starts the terminal program, does what a person does and counts user-space
 instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
 times are not compared here; builds take turns within each round.
+The changes below are all in main since 5341cf28. That commit itself was not measured: each section names what was.
 
 ### Starting
 
