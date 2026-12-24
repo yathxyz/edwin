@@ -1390,18 +1390,22 @@ CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one 
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
+const windowArg = (w: SchemeValue): EdWindow => w instanceof Ed.Window ? w : signal('wrong-type-argument', 'expected a window, got', w);
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
-  const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
-  if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
-  if (preview) Ed.scheduleRender();
-  const rows: SchemeValue[] = [];
-  for (const w of windows) {
-    if (!w.el) continue;
-    const r = w.el.getBoundingClientRect();
-    rows.push([w, r.left, r.top, r.right, r.bottom]);
-  }
-  return listOf(rows);
+  return listOf(Ed.display.windowRects().map(r => [r.win, r.left, r.top, r.right, r.bottom] as SchemeValue));
 });
+D('exchange-windows', 'WINDOW OTHER', 'Let two windows of the selected tab change places.', ([a, b]) => { Ed.exchangeWindows(windowArg(a), windowArg(b)); return false; });
+D('move-window-to-edge', 'WINDOW EDGE', 'Give WINDOW the whole left, right, top or bottom edge of the frame.', ([w, edge]) => {
+  const at = ['left', 'right', 'top', 'bottom'].indexOf(edge instanceof Sym ? edge.name : '');
+  if (at < 0) signal('wrong-type-argument', 'expected left, right, top or bottom, got', edge);
+  Ed.moveWindowToEdge(windowArg(w), at < 2 ? 'h' : 'v', at % 2 === 0);
+  return false;
+});
+D('resize-window', 'WINDOW COLUMNS ROWS [REPEAT]', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it. With REPEAT, for a command bound to a key, the same command again is the same step to undo.', ([w, cols, rows, repeat]) => {
+  Ed.display.resizeWindow(windowArg(w), num(cols), num(rows), truthy(repeat));
+  return false;
+});
+CMD('balance-windows', '', '', 'Share the room of the frame equally between its windows again (C-w =).', () => { Ed.display.balanceWindows(); return false; });
 alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
 
 /* ---------- keymaps ---------- */
@@ -1510,6 +1514,9 @@ const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Cal
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
+  // From a live evaluation, the command runs in the command loop's place: it may ask at any time, and is waited for.
+  const turn = L.S.canSuspendHere() ? Ed.keyTurn() : null;
+  if (turn) { yield new L.S.Block(turn.granted, 'the command loop'); turn.asked = true; }
   const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
   if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
@@ -1533,10 +1540,10 @@ interactiveCall.gen = function* ([c]) {
       : spec === undefined || spec === false || spec === L.UNSPEC ? [] : arr(spec);
     return yield* L.S.applyG(f, values);
   }
-  if (!args) return Ed.callInteractively(c);
   // Host commands keep their direct entry: it may own an asynchronous request
   // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
-  return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  const result = !args ? Ed.callInteractively(c) : f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  return (turn && (result as unknown) instanceof Promise ? yield new L.S.Block(result as unknown as Promise<SchemeValue>, L.cmdName(c)) : result) as SchemeValue;
 };
 function syncSpec(spec: string) {
   const b = cur(), out: SchemeValue[] = [];
@@ -1631,12 +1638,12 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
 blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
-  const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked, owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
   owner.prompt = mine;
   let shown = true;
   const hide = () => { if (shown && owner.prompt === mine) owner.prompt = saved; shown = false; };
   try {
-    const key = await Ed.nextKey({ as, hide }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
+    const key = await Ed.nextKey({ as, hide, raw: true }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
     return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
   } finally { hide(); }
 });
@@ -1815,9 +1822,8 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (exact) return exact.exact ??= [input];
       return groups[source(input)]?.keys ?? (all ??= groups.length === 1 ? groups[0].keys : groups.flatMap(g => g.keys));
     };
-    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
     let cleanup: SchemeProcedure | undefined, normalize: SchemeProcedure | undefined, selected: string | null = null;
-    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true, cancel,
+    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true,
       label: key => rows.get(key)!.row[1],
       group: groups.length > 1 ? key => rows.get(key)!.group : undefined,
       onExit: () => { if (cleanup) L.apply(cleanup, []); },
@@ -1862,18 +1868,11 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (m) { m.status = text === false ? undefined : ` [${str(text)}]`; Ed.scheduleRender(); }
       return false;
     };
-    const answer = Ed.readMini(str(prompt), '', complete, opts);
-    try {
-      if (active() && !L.absent(setup)) {
-        const stop = L.apply(L.toFn(setup), [publish, status]);
-        if (!L.absent(stop)) cleanup = L.toFn(stop);
-      }
-    } catch (error) {
-      cancel.onCancel?.();
-      await answer.catch(() => {});
-      throw error;
-    }
-    return rows.get(await answer)?.row[2] ?? false;
+    if (!L.absent(setup)) opts.onOpen = () => {
+      const stop = L.apply(L.toFn(setup), [publish, status]);
+      if (!L.absent(stop)) cleanup = L.toFn(stop);
+    };
+    return rows.get(await Ed.readMini(str(prompt), '', complete, opts))?.row[2] ?? false;
   });
 
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
@@ -3368,7 +3367,7 @@ function prepareList(view: EdBuffer, single: boolean, ctx: EdLifecycleContext): 
         const rest = targets.slice(i + 1);
         const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? ` +
           `(y, n, !${rest.length ? ' also saves ' + labels(rest) : ''}, or q) `;
-        const as = Ed.startKeyRead();
+        const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
         for (;;) {
           const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true, as))?.toLowerCase();
           checkPending(target, true);
@@ -3835,7 +3834,7 @@ function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
           const choose: SchemeProcedure = async ([policy]) => {
             if (!active || asked) return signal('user-error', 'No active exit choice');
             asked = true;
-            const as = Ed.startKeyRead();
+            const keys = Ed.askKeys(), as = keys instanceof Promise ? await keys : keys;
             for (;;) {
               const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true, as))?.toLowerCase();
               check();
@@ -4176,7 +4175,7 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false, cancel?: EdPromptCancel) {
-  const as = Ed.startKeyRead();
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
     const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly, as));

@@ -106,11 +106,12 @@
 (set-command-cooperative! 'scheme-repl-complete)
 
 (for-each (lambda (binding) (define-key scheme-repl-mode-map (car binding) (cdr binding)))
-          '(("RET" . scheme-repl-submit) ("C-j" . scheme-repl-newline) ("TAB" . scheme-repl-complete)
+          '(("RET" . scheme-repl-submit) ("TAB" . scheme-repl-complete)
             ("C-SPC" . scheme-repl-complete) ("C-c C-c" . scheme-repl-interrupt)
             ("C-c C-i" . scheme-repl-inspect-last-result) ("M-p" . scheme-repl-previous-input) ("M-n" . scheme-repl-next-input)))
 (let ((input (make-sparse-keymap "scheme-repl-mode-input-map")))
   (set-keymap-parent input scheme-repl-mode-map)
+  (define-key input "C-j" 'scheme-repl-newline)
   (define-key input "<up>" 'scheme-repl-up) (define-key input "<down>" 'scheme-repl-down)
   (for-each (lambda (state) (evil-set-mode-state-map! 'scheme-repl-mode state input)) '(insert emacs))
   (for-each (lambda (state) (evil-set-mode-state-map! 'scheme-repl-mode state scheme-repl-mode-map)) '(motion normal)))

@@ -160,18 +160,6 @@ function room(f: EdFrameState, tabs: number): [number, number] | false {
   const m = Ed.metrics(w), shown = f.tabs.length > 1 || L.truthy(L.get('tab-bar-show-always'));
   return [Math.floor(el.clientWidth / m.ch), Math.max(0, Math.floor(el.clientHeight / m.lh) + Number(shown) - Number(bar))];
 }
-// Match the integer divider edges used by redisplay. Only authenticated restores
-// need this all-or-nothing check; ordinary tab edits need not measure the frame.
-function fits(n: Tree, cols: number, rows: number): boolean {
-  if (cols < 1 || rows < 2) return false;
-  if (n.length !== 2) return true; // Decoder leaves can still have a diagnostic name in slot zero.
-  const horizontal = n[0] === 'h', kids = n[1], len = kids.length, space = horizontal ? cols - len + 1 : rows;
-  if (space < len * (horizontal ? 1 : 2)) return false;
-  return kids.every((kid, i) => {
-    const span = Math.floor(space * (i + 1) / len) - Math.floor(space * i / len);
-    return fits(kid, horizontal ? span : cols, horizontal ? rows : span);
-  });
-}
 function measureRoom(pin: Capture, tabs: number) {
   const size = room(pin.frame, tabs);
   if (size) pin.room = { tabs, cols: size[0], rows: size[1] };
@@ -183,6 +171,9 @@ L.D('%layout-room', 'TOKEN TAB-COUNT', 'Room for panes in cells, or #f without a
   if (!index(tabs, pin.limit + 1) || !tabs) return invalid('Invalid tab count');
   return measureRoom(pin, tabs);
 });
+
+L.D('%layout-fits?', 'ROOT COLUMNS ROWS', 'Whether every pane of ROOT, a tree of a layout plan, can be drawn in that room.', ([root, cols, rows]: SchemeValue[]) =>
+  Ed.display.fits(root as Tree, Number(cols), Number(rows)));
 
 function apply(args: SchemeValue[]) {
   arity(args, 'frame-layout-apply!');
@@ -266,8 +257,9 @@ function apply(args: SchemeValue[]) {
     check(root, tab?.wroot ?? null, 0);
     if (!index(selected, leaves)) return invalid('Invalid selected window');
     if (origin === CLOSED || spec === tabs[active] && Array.isArray(receipt)) {
+      // Only authenticated restores need this all-or-nothing check; ordinary tab edits need not measure the frame.
       const size = room(f, tabs.length);
-      if (size && !fits(root as Tree, ...size)) return L.signal('user-error', 'Not enough room to restore all panes');
+      if (size && !Ed.display.fits(root as Tree, ...size)) return L.signal('user-error', 'Not enough room to restore all panes');
     }
   }
   for (const w of pin.windows.keys()) if (w.dedicated && !kept.has(w)) return L.signal('dedicated-window', 'Cannot remove a dedicated window');
@@ -343,7 +335,7 @@ function apply(args: SchemeValue[]) {
 }
 Ed.frameLayouts = { target, checked, allFit(token, tabs) {
   const size = measureRoom(target(token), tabs.length);
-  return !size || tabs.every(tab => fits(tab[2] as Tree, ...size));
+  return !size || tabs.every(tab => Ed.display.fits(tab[2] as Tree, ...size));
 } };
 L.D('frame-layout', 'FRAME LIMIT', 'Read a bounded frame as #(TOKEN PLAN). LIMIT counts tabs and leaf windows.', capture);
 L.D('frame-layout-apply!', 'TOKEN PLAN', 'Validate and publish a live layout in the owning frame. Never visits files.', apply);

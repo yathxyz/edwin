@@ -169,6 +169,13 @@ in
     EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/key-reader.test.mts
     touch $out
   '';
+  # Windows by key in every kind of buffer: moving between them, exchanging, moving to an edge, sizes; both evaluators.
+  edwin-window-moves = pkgs.runCommand "edwin-window-moves" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/window-moves.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/window-moves.test.mts
+    touch $out
+  '';
   # save-place and recentf: what is recorded and restored, limits, the stores, the visit order; both evaluators.
   edwin-save-place = pkgs.runCommand "edwin-save-place" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR

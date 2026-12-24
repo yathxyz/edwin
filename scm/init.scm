@@ -175,6 +175,8 @@
   "SPC h k" 'describe-function
   "SPC h v" 'describe-variable
   "SPC h K" 'describe-key
+  "SPC h c" 'describe-key-briefly
+  "SPC h w" 'where-is
   "SPC h b" 'describe-bindings
   "SPC h d" 'devdocs-lookup          ; desktop only
   ;; text (y): fill, centre, wrap
