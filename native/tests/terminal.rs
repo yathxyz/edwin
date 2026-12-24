@@ -598,6 +598,32 @@ fn git_status_reads_no_directory_while_edwin_writes_its_state_there() {
 }
 
 #[test]
+fn git_status_does_not_wait_for_state_written_outside_the_repository() {
+    let d = workdir("status-beside-state");
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&repo)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(repo.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(repo.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&repo, &["-nw", "tracked.txt"],
+        &[("HOME", d.to_str().unwrap()), ("XDG_STATE_HOME", d.join("state").to_str().unwrap())]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    t.keys_until(" gg", b"Unstaged changes");
+    drop(lock);
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn unreadable_settings_are_never_replaced() {
     let d = workdir("unreadable-settings");
     let state = d.join("state/edwin");

@@ -329,7 +329,11 @@ const files: EdHostFiles = {
   renameDestination: name => N.renameVisitedDisk(resolve(name), agentCredential ?? null), renameChecked,
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
-  stateWriting: () => N.stateWriting(),
+  stateWriting(root) {
+    if (!N.stateWriting()) return false;
+    const state = N.realpath(STATE_DIR), dir = N.realpath(root);
+    return state === null || dir === null || state === dir || state.startsWith(dir === '/' ? dir : dir + '/');
+  },
   diskState: (name, forExport, reviewed) => N.diskState(checkedPath(resolve(name), forExport), forExport, reviewed?.parent, reviewed?.identity),
   diskStateAsync, writeCheckedAsync,
   entryIdentity: name => directIdentity(resolve(name)),
@@ -429,7 +433,7 @@ function jsonStorage(file: string): NativeJsonStorage {
   let dirty = new Map<string, string | null>(), updates: Update[] = [];
   const merge = (into: Map<string, string>, changes: Map<string, string | null>, due: Update[]) => {
     for (const [k, v] of changes) { if (v === null) into.delete(k); else into.set(k, v); }
-    for (const u of due) into.set(u.key, u.apply(into.get(u.key) ?? null));
+    for (const u of due) { try { into.set(u.key, u.apply(into.get(u.key) ?? null)); } catch (e) { failed(e); } }
     return into;
   };
   const commit = () => {
@@ -440,7 +444,7 @@ function jsonStorage(file: string): NativeJsonStorage {
     dirty = new Map(); updates = [];
     const finish = () => {
       writing = null;
-      try { map = merge(new Map(disk), dirty, updates); } catch (e) { failed(e); }
+      map = merge(new Map(disk), dirty, updates);
       for (const u of due) u.done();
       if (again) { again = false; commit(); }
     };
@@ -477,7 +481,8 @@ function jsonStorage(file: string): NativeJsonStorage {
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
-    /* Resolves when the write is over. Until then APPLY may run again, on what another editor wrote. */
+    /* Resolves when the write is over. Until then APPLY may run again, on what another editor wrote. APPLY must not
+       flush, and a key that is updated must never be set: updates are applied after what was set. */
     update(key, apply) {
       map.set(key, apply(map.get(key) ?? null));
       return new Promise<void>(done => { updates.push({ key, apply, done }); commit(); });

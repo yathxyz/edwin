@@ -619,7 +619,7 @@ async function statusPlaces(r: VcRepo, paths: Iterable<string>, places: GitModel
   };
   // Edwin's own state may lie in this repository. Another thread writes it, but only this one starts a write: with
   // none under way when a pass begins, none changes a directory within the pass.
-  const writing = () => Ed.host.files?.stateWriting?.() ?? false;
+  const writing = () => Ed.host.files?.stateWriting?.(r.root) ?? false;
   while (writing()) await statusTurn(r, 5);
   let deadline = performance.now() + 4;
   for (const path of paths) {

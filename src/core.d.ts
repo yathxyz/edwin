@@ -2667,7 +2667,7 @@ interface EdHostFiles {
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
   /* With a reviewed export file, also verify that its replacement can retain ownership. */
   diskState?(name: string, forExport?: boolean, reviewed?: EdDiskFileRevision): EdDiskRevision;
-  stateWriting?(): boolean; // Whether another thread is writing Edwin's own state (settings, local history).
+  stateWriting?(root: string): boolean; // Whether another thread is writing Edwin's own state (settings, local history) under ROOT.
   entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
