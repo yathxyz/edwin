@@ -544,6 +544,14 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(asked, 1); release!(); await s.settle(); await s.tick(); assert.match(s.text(), /Running it/); assert.doesNotMatch(s.text(), /● Bash/);
   });
 
+  test(`${mode}: n and N ask for nothing while the lines are of a replaced history`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 3, 3); return tree; });
+    await s.find('file-2'); tree.replace(); long(tree, 3, 3); failing(s, 1); await s.tick();
+    const request = s.owner.request; let asked = 0; s.owner.request = (...a: Parameters<typeof request>) => { asked++; return request(...a); };
+    for (const key of ['n', 'N']) { s.E.echo = ''; await s.press(key); assert.match(s.E.echo, /is read again; try once more/); }
+    assert.equal(asked, 0); await s.tick(); await s.press('n'); assert.match(s.here(), /file-2/);
+  });
 
 
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
