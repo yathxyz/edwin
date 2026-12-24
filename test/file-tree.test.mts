@@ -47,9 +47,9 @@ test('raw names and metadata cross the Scheme boundary without a display-mode de
   assert.notEqual(b.mode, 'dired-mode');
 });
 
-test('path and metadata helpers preserve volume roots and separate raw names from display text', () => {
-  assert.equal(call('file-path-strip-slash', '//box/share///'), '//box/share/');
-  assert.equal(call('file-path-parent', 'C:/dir'), 'C:/');
+test('path and metadata helpers separate raw names from display text', () => {
+  assert.equal(call('file-path-strip-slash', '/box/share///'), '/box/share');
+  assert.equal(call('file-path-parent', '/dir'), '/');
   assert.equal(call('file-backend-root?', server, '/'), true);
   const p = call('file-path-join', root + '/', raw);
   assert.equal(call('file-path-base', p), raw);

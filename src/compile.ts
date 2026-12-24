@@ -216,8 +216,7 @@ function place(p: Parse, file: string) {
   while (file.startsWith('./', from)) from += 2;
   if (from) file = file.slice(from);
   // The host folds '..' lexically, unlike the compiler's lookup through a symlink.
-  if (!file || file.length > MAX_PATH || (Ed.host.files?.tree?.windows
-    ? /(?:^|[/\\])\.\.(?:[/\\]|$)/ : /(?:^|\/)\.\.(?:\/|$)/).test(file)) return null;
+  if (!file || file.length > MAX_PATH || /(?:^|\/)\.\.(?:\/|$)/.test(file)) return null;
   if (file.startsWith('/')) return file;
   const base = p.dirs.length ? p.dirs[p.dirs.length - 1] : p.dir;
   if (base === false || (base === null && p.dirs.length)) return null;

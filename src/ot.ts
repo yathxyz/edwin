@@ -154,6 +154,8 @@ function toOps(o: EdTextOperation, text: EdText) {
   }
   return out;
 }
+/* Every operation has one normal form, so equal ones have equal components. */
+const sameOperation = (a: EdTextOperation, b: EdTextOperation) => a.c.length === b.c.length && a.c.every((x, i) => x === b.c[i]);
 /* Apply operation O to string S. */
 function applyOperation(s: string, o: EdTextOperation) {
   if (s.length !== o.baseLen) throw new OTError('bad_edit', 'the operation expects a different text length');
@@ -326,21 +328,25 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
       pending = pending ? compose(inv, pending) : inv;
       real = after; continue;
     }
-    let cancelled = false;
+    let cancelled = false, undo = b.undo;
     /* An undo of a group whose batches all lie in out cancels with them: the real text after it is the
-       reduced text without that group. Only the first pass (no skip, so pending is null) meets these. */
+       reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
+       The tag alone proves nothing: another writer chose it, the group may have begun before the walk, and an
+       insertion can come back on the other side of its neighbour. So the batch must be that very undo. */
     if (!pending && b.undo && b.undo.of !== undefined) {
       const g = { cid: b.undo.ofCid === undefined ? b.cid : b.undo.ofCid, g: b.undo.of };
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {
         const r = yield* reduceSeq(out, texts[j], g, j, sliced);
-        out.length = texts.length = j;
-        for (let k = 0; k < r.out.length; k++) {
-          if (sliced && k && k % UNDO_OP_CHUNK === 0) yield;
-          out.push(r.out[k]); texts.push(r.texts[k]);
-        }
-        red = r.text;
-        cancelled = true;
+        if (sameOperation(r.pending, large ? yield* undoOperation(b.ops, real.length, false) : fromOps(b.ops, real.length))) {
+          out.length = texts.length = j;
+          for (let k = 0; k < r.out.length; k++) {
+            if (sliced && k && k % UNDO_OP_CHUNK === 0) yield;
+            out.push(r.out[k]); texts.push(r.texts[k]);
+          }
+          red = r.text;
+          cancelled = true;
+        } else undo = { g: b.undo.g };   // an ordinary batch from here on: each nested walk would try it again
       }
     }
     if (!cancelled) {
@@ -350,10 +356,10 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
         const [bp, pp] = transform(op, pending);
         if (deletes(pp) < was) partial = true;
         const ops = toOps(bp, red);
-        texts.push(red); out.push({ ops, cid: b.cid, undo: b.undo });
+        texts.push(red); out.push({ ops, cid: b.cid, undo });
         red = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(red, ops, false) : apply(red, ops);
         pending = pp;
-      } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo: b.undo }); red = after; }
+      } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo }); red = after; }
     }
     real = after;
   }

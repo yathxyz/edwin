@@ -110,8 +110,7 @@ async function fixture(t: TestContext, mode: 'direct' | 'gen') {
 }
 
 for (const mode of ['direct', 'gen'] as const) {
-  const options = { skip: process.platform === 'win32' };
-  test(`checked SSH grep visits pin the searched route (${mode})`, options, async t => {
+  test(`checked SSH grep visits pin the searched route (${mode})`, async t => {
     const f = await fixture(t, mode), E = f.Ed.E;
     await writeFile(f.target, '\uFEFFneedle\r\nuntouched\r\n');
     await (await f.prepare())();
@@ -199,7 +198,7 @@ for (const mode of ['direct', 'gen'] as const) {
     return { ...f, E, keys, search, origin, edit, visitors, get, assertPrivate, assertNoWrites };
   }
 
-  test(`unseen SSH single-file edit visits without displaying and saves normally later (${mode})`, options, async t => {
+  test(`unseen SSH single-file edit visits without displaying and saves normally later (${mode})`, async t => {
     const f = await report(t, { 'target.txt': '\uFEFFneedle source row\r\nunchanged line\r\n' });
     const visited = f.Ed.hooks.visited;
     const opened: Edwin[] = [];
@@ -231,7 +230,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal((await f.calls('write')).length, 1);
   });
 
-  test(`two unseen SSH files are one undo step (${mode})`, options, async t => {
+  test(`two unseen SSH files are one undo step (${mode})`, async t => {
     const f = await report(t, { 'target.txt': 'needle first\r\nmixed ending\n', 'second.txt': 'needle second\n' });
     f.edit('first', 'second');
     await f.keys('C-c', 'C-c');
@@ -250,7 +249,7 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   for (const fail of ['stale disk', 'changed by hook'] as const) {
-    test(`failed second SSH visit (${fail}) is atomic (${mode})`, options, async t => {
+    test(`failed second SSH visit (${fail}) is atomic (${mode})`, async t => {
       const f = await report(t, { 'target.txt': 'needle first\n', 'second.txt': 'needle second\n' });
       f.edit('first', 'second');
       await f.keys('C-c', 'C-c');
@@ -297,7 +296,7 @@ for (const mode of ['direct', 'gen'] as const) {
 
   for (const independentEdit of [false, true]) {
     const outcome = independentEdit ? 'preserves an independently edited visitor' : 'retires the private first visitor';
-    test(`quitting during the second SSH visit ${outcome} (${mode})`, { ...options, timeout: 8000 }, async t => {
+    test(`quitting during the second SSH visit ${outcome} (${mode})`, { timeout: 8000 }, async t => {
       const f = await report(t, { 'target.txt': 'needle first\n', 'second.txt': 'needle second\n' });
       f.edit('first', 'second');
       await f.keys('C-c', 'C-c');
@@ -325,7 +324,7 @@ for (const mode of ['direct', 'gen'] as const) {
     });
   }
 
-  test(`cancelled and unchanged SSH reports never visit or write (${mode})`, options, async t => {
+  test(`cancelled and unchanged SSH reports never visit or write (${mode})`, async t => {
     const f = await report(t, { 'target.txt': 'needle original\n' });
     await f.keys('C-c', 'C-c');
     assert.doesNotMatch(f.E.prompt ?? '', /y or n/i);

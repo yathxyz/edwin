@@ -20,16 +20,15 @@ export function installStandaloneImage(configDir: string, loadInit: () => void, 
   const configRoot = configuredDirectory(configDir);
   const report = (why: string, e: unknown) => Ed.message(`Scheme image: ${why}: ${Ed.errorText(e)}`);
   const fail = (why: string): never => L.signal('user-error', why);
-  const same = (a: string, b: string) => N.windows() ? a.toLowerCase() === b.toLowerCase() : a === b;
   function dir(path: string, create: boolean) {
     if (create && N.pathAbsent(path)) N.mkdirs(path, 0o700);
     if (N.pathAbsent(path)) return false;
-    if (N.lstat(path)?.kind !== 'dir' || !same(H.truename(path), path)) throw new Error('Image directory is not a local directory');
+    if (N.lstat(path)?.kind !== 'dir' || H.truename(path) !== path) throw new Error('Image directory is not a local directory');
     return true;
   }
   function entry(file: string) {
     if (!dir(H.dirname(file), false) || N.pathAbsent(file)) return false;
-    if (N.lstat(file)?.kind !== 'file' || !same(H.truename(file), file)) throw new Error('Image state must be a regular file, not a link');
+    if (N.lstat(file)?.kind !== 'file' || H.truename(file) !== file) throw new Error('Image state must be a regular file, not a link');
     return true;
   }
   function read(file: string) {

@@ -122,9 +122,8 @@ for (const mode of ['direct', 'gen'] as const) {
       await saved;
     } finally { Ed.yesOrNo = ask; }
   };
-  const opt = { skip: process.platform === 'win32' };
 
-  test(`${mode}: SSH close cannot reuse consent after the backing file disappears`, opt, async t => {
+  test(`${mode}: SSH close cannot reuse consent after the backing file disappears`, async t => {
     const data = path.join(await dir(t), 'vanishing-file');
     await writeFile(data, 'saved'); const b = await visit(data); Ed.insertText(b, 'mine');
     const asked = [Promise.withResolvers<string>(), Promise.withResolvers<string>()], yesOrNo = Ed.yesOrNo;
@@ -145,7 +144,7 @@ for (const mode of ['direct', 'gen'] as const) {
     } finally { Ed.yesOrNo = yesOrNo; }
   });
 
-  test(`${mode}: SSH lifecycle preserves a symlink, Latin-1 bytes, line endings and access mode`, opt, async t => {
+  test(`${mode}: SSH lifecycle preserves a symlink, Latin-1 bytes, line endings and access mode`, async t => {
     const root = await dir(t), data = path.join(root, 'data'), alias = path.join(root, 'link');
     const original = Buffer.from('caf\xe9\r\n', 'latin1');
     await writeFile(data, original); await chmod(data, 0o640); await symlink('data', alias);
@@ -158,7 +157,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
   });
 
-  test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, opt, async t => {
+  test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {
     const root = await dir(t), data = path.join(root, 'multi-frame');
     const text = ('x'.repeat(65531) + '\u{1d11e}\r\n').repeat(17);
     await writeFile(data, '\uFEFF' + text);
@@ -170,7 +169,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.modified, false);
   });
 
-  test(`${mode}: a missing SSH leaf is not authority to create it through a replacement directory alias`, opt, async t => {
+  test(`${mode}: a missing SSH leaf is not authority to create it through a replacement directory alias`, async t => {
     const root = await dir(t), data = path.join(root, 'directory'), alias = path.join(root, 'alias');
     await mkdir(data); await symlink(data, alias);
     const b = await visit(path.join(alias, 'new')); Ed.insertText(b, 'not yet saved');
@@ -183,7 +182,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.modified, true);
   });
 
-  test(`${mode}: an identical file behind a different SSH endpoint is not the prepared destination`, opt, async t => {
+  test(`${mode}: an identical file behind a different SSH endpoint is not the prepared destination`, async t => {
     const root = await dir(t), file = path.join(root, 'endpoint');
     await writeFile(file, 'original'); const b = await visit(file);
     Ed.insertText(b, 'local '); const p = await prepare(b, 'save'), grants = trace.authorized;
@@ -193,7 +192,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(trace.authorized, grants); assert.equal(await readFile(file, 'utf8'), 'original');
   });
 
-  test(`${mode}: a same-byte replacement invalidates SSH revert without discarding local edits`, opt, async t => {
+  test(`${mode}: a same-byte replacement invalidates SSH revert without discarding local edits`, async t => {
     const root = await dir(t), file = path.join(root, 'notes'), replacement = file + '.new';
     await writeFile(file, 'original'); const b = await visit(file);
     Ed.insertText(b, 'local '); const p = await prepare(b, 'revert');
@@ -203,7 +202,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
   });
 
-  test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, opt, async t => {
+  test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, async t => {
     const root = await dir(t), file = path.join(root, 'review');
     await writeFile(file, 'initial', { mode: 0o600 }); const b = await visit(file);
     Ed.insertText(b, 'my '); await writeFile(file, 'other writer');
@@ -216,7 +215,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(await readFile(file, 'utf8'), 'other writer'); assert.equal(b.modified, true);
   });
 
-  test(`${mode}: an approved SSH overwrite can add the host-controlled final newline`, opt, async t => {
+  test(`${mode}: an approved SSH overwrite can add the host-controlled final newline`, async t => {
     const root = await dir(t), file = path.join(root, 'newline');
     await writeFile(file, 'initial');
     const b = await visit(file); Ed.insertText(b, 'mine ');
@@ -239,7 +238,7 @@ for (const mode of ['direct', 'gen'] as const) {
     } finally { L.set('require-final-newline', false); }
   });
 
-  test(`${mode}: SSH without xattr APIs can read and verify but cannot publish a save`, opt, async t => {
+  test(`${mode}: SSH without xattr APIs can read and verify but cannot publish a save`, async t => {
     const root = await dir(t), file = path.join(root, 'no-xattrs');
     await writeFile(file, 'initial');
     trace.fault = 'no-xattrs';
@@ -256,7 +255,7 @@ for (const mode of ['direct', 'gen'] as const) {
     } finally { trace.fault = ''; }
   });
 
-  test(`${mode}: an SSH publication that did not unlink the approved inode stays unconfirmed`, opt, async t => {
+  test(`${mode}: an SSH publication that did not unlink the approved inode stays unconfirmed`, async t => {
     const root = await dir(t), file = path.join(root, 'replace-race');
     await writeFile(file, 'initial');
     const b = await visit(file); Ed.insertText(b, 'mine ');
@@ -267,7 +266,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.modified, true);
   });
 
-  test(`${mode}: a dirty edit after SSH staging revokes authorization; a lost acknowledgement stays unknown`, opt, async t => {
+  test(`${mode}: a dirty edit after SSH staging revokes authorization; a lost acknowledgement stays unknown`, async t => {
     const root = await dir(t), file = path.join(root, 'pending');
     await writeFile(file, 'initial'); const b = await visit(file);
     Ed.insertText(b, 'send '); const first = await prepare(b, 'save');

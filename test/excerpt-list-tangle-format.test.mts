@@ -84,7 +84,7 @@ for (const why of ['unvisited', 'duplicate']) test(`a real note refuses ${why} o
   } finally { author.wire.outgoing = undefined; }
 });
 
-test('a dangling symlink is not evidence that a target leaf is absent', { skip: process.platform === 'win32' }, async t => {
+test('a dangling symlink is not evidence that a target leaf is absent', async t => {
   const { author, dir, note, stop } = await sharedFrames(); t.after(stop);
   note('dangling.md', block('linked', 'x')); symlinkSync('absent', join(dir.dirs.notes, 'linked'));
   const n = await author.sync.open('dangling.md');

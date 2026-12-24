@@ -121,8 +121,14 @@ let
         node --test --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts
         touch $out
       '';
+  # These wait for nothing that has a limit in seconds.
+  untimed = [ "edwin-typecheck" "edwin-grammars" "edwin-web-fixed-mount" "edwin-web-local" "edwin-module" "edwind-module" ];
 in
-{
+# A suite fails on its limits when the machine is slow, so a builder that offers no "benchmark" is not given one. Nix
+# offers it by default on Linux.
+lib.mapAttrs (name: check:
+  if builtins.elem name untimed then check else check.overrideAttrs { requiredSystemFeatures = [ "benchmark" ]; }
+) {
   edwin-excerpt-lists-direct = excerptLists "direct";
   edwin-excerpt-lists-gen = excerptLists "gen";
 
@@ -1001,7 +1007,7 @@ in
       '';
 
   # Hub HTTP/SSE agent sessions, with no real agents or credentials.
-  edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-transcript-scheme.test.mts" "agent-session-list-scheme.test.mts" "agent-tree-scheme.test.mts" "agent-prompts.test.mts" "agent-prompts-scheme.test.mts" "agent-steering-scheme.test.mts" "agent-prompt-owner.test.mts" "agent-capabilities.test.mts" ];
+  edit-agent-sessions = suite "agent-sessions" [ "agent-off-parity.test.mts" "agent-frame.test.mts" "agent-sessions.test.mts" "agent-transcript.test.mts" "agent-transcript-integration.test.mts" "agent-transcript-scheme.test.mts" "agent-session-list-scheme.test.mts" "agent-tree-scheme.test.mts" "prompt-window.test.mts" "agent-prompts.test.mts" "agent-prompts-scheme.test.mts" "agent-steering-scheme.test.mts" "agent-prompt-owner.test.mts" "agent-capabilities.test.mts" ];
 
   # programs.edwin (nix/edwin-module.nix) evaluates into a system: the user unit runs `edwin --fg-daemon` from the
   # package, is ready once `edwin-daemon --wait` returns and is not restarted after status 3, as the unit file

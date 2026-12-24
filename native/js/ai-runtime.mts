@@ -80,11 +80,12 @@ function openHttp(S: typeof L.S, replaceMalformed = false, allowCleartext = fals
     };
     signal.addEventListener('abort', cancel, { once: true });
     async function event(): Promise<HttpEvent> {
-      while (!closed) {
+      // A stream that says nothing for some two seconds, as the hub's does for hours, is asked less often.
+      for (let asked = 0; !closed; asked++) {
         signal.throwIfAborted();
         const item = N.aiHttpPoll(id);
         if (item) { if (item.error) throw fail(); return item; }
-        await delay(8);
+        await delay(asked < 250 ? 8 : 64);
       }
       signal.throwIfAborted();
       throw fail();
@@ -136,18 +137,16 @@ function install() {
   const conditionOf: AiOwner['conditionOf'] = e => ({ condition: e instanceof S.SchemeError ? e.kind : 'error',
     report: e instanceof S.SchemeError ? S.errorMessage(e) : 'AI operation failed', restarts: [], backtrace: [] });
   const fail = (message: string) => new S.SchemeError('user-error', message, []);
-  const absolute = (file: string) => N.windows() ? /^(?:[a-z]:[/\\]|[/\\]{2}[^/\\])/i.test(file) : file.startsWith('/');
+  const absolute = (file: string) => file.startsWith('/');
   const relative = (file: string, root: string) => {
     const prefix = root.endsWith('/') ? root : root + '/';
-    const inside = N.windows() ? file.toLowerCase().startsWith(prefix.toLowerCase()) : file.startsWith(prefix);
-    return inside ? file.slice(prefix.length) || null : null;
+    return file.startsWith(prefix) ? file.slice(prefix.length) || null : null;
   };
   const identity: AiOwner['files']['identity'] = (input, directory) => {
     if (!absolute(input) || Ed.hooks.remoteFiles?.isPath(input)) return null;
     // Use the path's real spelling (not a lexical collapse of `link/..`).
-    const real = N.realpath(input);
-    if (!real) return null;
-    const file = N.windows() ? H.truename(real) : real;
+    const file = N.realpath(input);
+    if (!file) return null;
     const key = N.aiFileIdentity(file, directory);
     return key === null ? null : { file, key };
   };
@@ -169,9 +168,9 @@ function install() {
   const brainConnection = (prefix: readonly unknown[]) => {
     const owner = prefix.at(-1) === '--owner';
     const count = prefix.length - Number(owner), program = prefix[0], script = prefix[count - 1];
-    if (typeof program !== 'string' || !(count === 1 && /(?:^|[/\\])brain(?:\.exe)?$/i.test(program)
-      || count >= 2 && /(?:^|[/\\])python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(program)
-        && typeof script === 'string' && /(?:^|[/\\])brain_cli\.py$/i.test(script)
+    if (typeof program !== 'string' || !(count === 1 && /(?:^|\/)brain$/i.test(program)
+      || count >= 2 && /(?:^|\/)python(?:3(?:\.\d+)?)?$/i.test(program)
+        && typeof script === 'string' && /(?:^|\/)brain_cli\.py$/i.test(script)
         && prefix.slice(1, count - 1).every((flag, i, flags) =>
           flag === '-I' || flag === '-B' || flag === '-u' || flag === '-Xutf8'
           || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
@@ -354,8 +353,7 @@ function install() {
   const privateRoots = resolvedRoots([credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd',
     '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
   const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
-  const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null ||
-    N.windows() && file.toLowerCase() === root.toLowerCase());
+  const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null);
   const protectedFile = (file: string) => underProtected(file, protectedRoots) || H.isAgentCredential(file);
   const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
   installStandaloneHistory(protectedStateFile);
@@ -606,11 +604,10 @@ function install() {
     // The shared importer reports only public validation errors, never reader details.
     catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
   };
-  const usagePathKey = N.windows() ? (path: string) => path.toLowerCase() : (path: string) => path;
-  const usageTokenPaths = new Set(brainTokens.map(token => usagePathKey(H.resolve(token))));
+  const usageTokenPaths = new Set(brainTokens.map(token => H.resolve(token)));
   const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
     // A configured token must not become the usage ledger even if it does not exist yet.
-    if (usageTokenPaths.has(usagePathKey(file))) throw fail('Protected AI source');
+    if (usageTokenPaths.has(file)) throw fail('Protected AI source');
     owner.files.checkNamed(file);
   }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;

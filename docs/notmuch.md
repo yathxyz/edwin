@@ -1,8 +1,8 @@
 # Reading mail with notmuch
 
 The [notmuch module](../modules/notmuch/1.0.0/README.md) ships as Scheme source with its
-own GPL-3.0-or-later LICENSE, separate from Edwin's MIT core. The Nix packages and Windows
-release include it; no module installation or `load-path` change is needed.
+own GPL-3.0-or-later LICENSE, separate from Edwin's MIT core. The Nix packages
+include it; no module installation or `load-path` change is needed.
 
 Configure and index your Maildir outside Edwin. In `init.scm` (edwind's init when attached):
 

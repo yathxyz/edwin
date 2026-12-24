@@ -214,3 +214,178 @@ separate 16 MiB baseline probe, changing one CRLF to a lone LF reduced the media
 from 186.3 ms to 131.4 ms. Edwin now normalizes uniform CRLF directly in validated native
 UTF-8 rather than allocating and rewriting a full V8 string. Mixed endings remain literal.
 The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 MiB.
+
+## What a person does, counted in instructions (December 2026)
+
+`tools/feel-bench.py` starts the terminal program, does what a person does and counts user-space
+instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
+times are not compared, except where a section says so; builds take turns within each round.
+The changes below are all in main since 5341cf28. That commit itself was not measured: each section names what was.
+
+### Starting
+
+Main 92325209 against the same main with the start fix (3e71051a), six rounds, medians; every row was lower in all six:
+
+|Start with|Main, M instr / CPU ms|Fix|
+|---|---:|---:|
+|nothing|3,084 / 949|1,436 / 464|
+|a small file|3,126 / 959|1,451 / 441|
+|code.ts (`src/editor-core.ts`)|4,330 / 1,206|2,882 / 744|
+|Markdown, 14,000 lines|3,659 / 1,090|2,455 / 719|
+|13 MB log|3,660 / 1,142|2,378 / 724|
+
+Memory after an empty start 139 → 119 MiB (lower in five of six). The binary grows from 80.2 to 90.4 MB.
+
+Part of this comes back at the first use of a feature: the first command palette rose from 1,458 to 1,922 M
+(four rounds), and the first project file picker in a folder of 200,000 files, with one key and `C-g`, from about
+830 to 1,190 M (six rounds). The start and two openings of that picker together fell from 4,440 to 3,160 M, less in all
+six rounds. The likely reason, not traced: the long start had already made V8 optimize the code that both share.
+
+### Attaching to the daemon
+
+A frame of the local edwind loaded all of Edwin's sources at every attach. It now restores a second startup snapshot
+(60920fd3, on top of the start fix); `ssh://` frames still load the sources. Main 92325209 against that branch, four
+rounds, medians, attaching a terminal with a 14,000-line Markdown file. The figures are the client's own, without the
+daemon's work:
+
+|Attach|Main, M instr / CPU ms|Second snapshot|
+|---|---:|---:|
+|first|4,242 / 621|1,162 / 154|
+|again|4,225 / 590|1,160 / 156|
+
+The slowest attach with the snapshot took 1,165 M, the fastest without it 4,204 M. Memory of the attached client
+121 → 114 MiB. Starting the daemon, the daemon at rest and typing while attached did not clearly change in instructions.
+The binary grows from 90.4 to 111.7 MB. The desktop window was not measured attached.
+
+`-e` sends one form to the daemon and needs none of Edwin's own code, so it restores no snapshot: 35.7 M instructions
+against 35.5 M in main; with a snapshot it took 526.6 M (ten runs, medians). A unit test in `native/src/main.rs` holds which
+starts restore one.
+
+### Command palette and project files
+
+The picker ranks its whole list each time files arrive, and the list ends at 5,000 files. They came in batches of 128:
+40 rankings for a full list whose names are all there at once. Now the first 128 are shown at once, and after them a
+batch waits until it is as long as the list so far and takes up to 1,024: 6 rankings. Names that trickle in from a slow
+source wait 100 ms at most. 0.24.0 against the change alone (d8ac8a63), six rounds, medians
+until the screen has been still for half a second:
+
+|Action|0.24.0, M instr / CPU ms|Fix|
+|---|---:|---:|
+|command palette, first|1,649 / 602|1,126 / 432|
+|command palette, again|1,222 / 360|610 / 209|
+|project files, first|495 / 188|457 / 165|
+|project files, again|466 / 155|386 / 121|
+
+Keys in the open picker did not clearly change. `test/palette.test.mts` counts the batches of 5,000 files (10 at most).
+
+### Typing in a big file
+
+Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
+work. 52% went to the word list for completion, which a worker made again from the whole text after
+every pause, and 32% to crash recovery, which copied and wrote the whole text five times a second
+while typing, on the thread that handles the keys (80–245 ms each time).
+
+- Recovery now appends the edits since the last checkpoint to the record when the text is longer than
+  64 Ki characters. The interval, the fsync and the atomic first copy are as before. The text is copied
+  again when the edits grow to half its length, when the file on disk changed, or when an append failed.
+- The word list of a big buffer is made again at most once in 5 s per million characters (10 s at most)
+  while it is edited; the first edit after a rest still shows after 150 ms. Words near point do not come
+  from this list.
+
+Keys at a person's pace (250 ms of quiet after each), four rounds of 31 keys, the builds taking turns; mean of
+all threads per key:
+
+|File|0.24.0, M instr / CPU ms|recovery|recovery and word list|
+|---|---:|---:|---:|
+|13 MB log|831 / 219|479 / 105|34 / 11|
+|code.ts (`src/editor-core.ts`)|172 / 45|148 / 39|55 / 18|
+|1 MB JSON, one value per line|131 / 43|109 / 34|59 / 24|
+|Markdown, 14,000 lines|141 / 36|134 / 36|108 / 31|
+
+The same on the tree that is merged (0.26.0 with the reconnect repair), 30 keys a round:
+
+|File|Before, M instr / CPU ms|After|
+|---|---:|---:|
+|13 MB log|868 / 156|25 / 7|
+|code.ts|107 / 19|57 / 14|
+|1 MB JSON|133 / 26|61 / 16|
+|Markdown|151 / 25|108 / 23|
+
+At this pace the time until a key shows did not change, for the work fits between two keys: over ten rounds the medians
+of the small file and the Markdown file differ by 0.1 and 0.4 ms, those of two copies of the old build by up to 1.0 ms.
+Faster typing meets that work: with 120 ms of quiet after each key, 95% of the keys in the 13 MB log showed within 47 ms
+in 0.24.0 and within 17 ms with both changes (four rounds on a busy machine, so only the direction is sure).
+
+A small file (2 KB) did not change (median 5 M). Tests count the work: 1,000 keys in a 300 KB text write one copy
+and less than 100 bytes per key after it (`test/native-save-recovery.test.mts`), and five edits in a
+1.7 MB text start no new word list (`test/pool.test.mts`).
+
+Seen and left alone: in that Markdown file about a third of a key is the search for runnable blocks,
+which reads the whole text (`scan` in `src/widgets.ts`): some 8 ms there, under 1 ms in a note of ordinary length.
+
+### One very long line
+
+A wrapped line was laid out as one object per character of the whole line at every draw, to show a few rows.
+Lines without spaces already had a shortcut; it now takes any line of 4,096 or more printable ASCII characters, with
+any number of faces (`longWrap` in `src/display.ts`). It finds where the rows start and makes glyphs for the rows it
+paints. Lines with tabs or other characters are laid out as before.
+
+0.25.0's code against the same with the change, four rounds, a JSON file of 0.8 MB on one line; mean of all threads:
+
+|Action|Before, M instr / CPU ms|After|
+|---|---:|---:|
+|open the file|2,013 / 424|575 / 147|
+|type a key, 250 ms of quiet after it|979 / 179|239 / 40|
+|move left|826 / 145|119 / 15|
+
+Typing and moving in code.ts did not change (157 and 8 M). The test compares the rows with the ordinary layout and
+allows 2,000 characters laid out one by one for a line of 90,000; before the change it was all of them.
+
+### Memory over an hour
+
+One terminal per row, side by side for an hour at a person's pace: four files (TypeScript, Scheme, Markdown, Rust), a
+jump, half pages, a search, a picker, and in the editing rows a typed line in each file on every lap. One run on a busy
+machine. Anonymous resident memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is `cb43ef06`, 0.26.0 with faster typing.
+
+| | Start | 5 min | 20 min | 40 min | 60 min | Keys typed |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.24.0, editing | 138 | 263 | 294 | 321 | 331 | 6,164 |
+| new, editing | 113 | 258 | 305 | 335 | 341 | 6,348 |
+| new, only reading | 112 | 208 | 223 | 229 | 239 | 0 |
+
+- The new build starts about 25 MiB lower, but that lead is gone once files are open. One run cannot tell 341 from 331.
+- Most of the growth comes in the first five minutes; the last 40 minutes added 36 MiB editing and 16 MiB reading.
+  Nothing was given back in five minutes of rest.
+- A line down cost about 5 M instructions after five minutes and after an hour. Other actions were not compared.
+- The editor core and its display kept almost nothing in a run of their own. Under Node, with a forced collection, 51.4 MiB was alive after
+  30 laps of editing and 52.9 after 120 (8,280 keys later); reading, 53.0 and 53.7. That run has no file access, picker,
+  worker or native code, so the rest of the growth is not explained: uncollected garbage, compiled code or native memory.
+
+### Looked at and left alone
+
+- **Command palette, file and buffer pickers, opened again.** About half of the work is V8's helper threads compiling
+  Edwin's code, not collecting garbage. It falls as the pickers are used: buffer list 346 → 90 M over four openings.
+  V8 throws away the compiled ranking loop once as it leaves it, about 9 ms of 170 per opening of the palette.
+- **To the end of a big log.** 22 → 89 M against the last measured commit. After some 10 jumps the new build takes 5 M; the
+  old one was not measured that warm, so warm-up is the likely reason, not a proven one.
+- **Next search match.** 8 M when a match is near. A word found once in 13 MB costs a case-insensitive scan of the whole
+  text, 155 M or some 50 ms (61 M at the last measured commit). A second way to search is not worth that.
+- **The daemon at rest.** It works for the first 20 s (527 M instructions in each 10 s), then 4–5 M per 10 s.
+- **Agenda.** Under Node with 1,000 synthetic tasks: 250–280 ms to open, 2–3 ms (median) to the next line.
+
+### Rejected: keeping compiled functions in the startup snapshot
+
+`create_blob` drops the functions' code (`FunctionCodeHandling::Clear`), so `Keep` looked like the way to a cheaper
+first use. Against the start fix, four rounds, medians: an empty start 1,445 → 1,392 M, the first command palette
+1,922 → 1,893 M, the first project files 444 → 427 M and the second 484 → 597 M; memory after a start 119 → 122 MiB.
+A start gains 4% and first use nothing clear.
+
+### Rejected: marking Scheme vectors with a private field
+
+Vectors made by Scheme are remembered in a `WeakSet`. Marking them with a private class field instead
+showed in a profile as cheaper. Against 0.24.0, four rounds of the pickers, Git status and start
+scenarios: 27,532 → 27,281 M instructions in total (medians, 0.9% less, less in every round). No
+action a person waits for changed clearly: the first command palette 1,630 → 1,633 M, an empty start
+3,076 → 3,089 M, Git status 457 → 462 M. The lists that seemed cheaper were opened four times
+each and varied more than the difference. Not worth a second representation; do not try it again
+without a workload dominated by vector allocation.

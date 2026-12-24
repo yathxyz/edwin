@@ -86,3 +86,31 @@ why.
 - A Workbench that serves `/v1/observed/{id}/tree`, and `/v1/observed/{id}/message` with `/messages`. Without
   them the list still works, and opening an agent says that the route is missing. `C` and `F` need `?context=` of the tree
   route and `/v1/observed/{id}/fork`; without them they say that they are not available yet.
+
+## The prompt window
+
+Claude Code and omp open the prompt you are writing in your editor with Ctrl+G. With `edwin -f prompt-window`, or
+`edwinclient -f prompt-window` for a frame of edwind, as that editor (`$VISUAL` or `$EDITOR`), the agent's last answer stands
+beside the prompt, or above it in a terminal of less than 120 columns. You can type at once; the answer comes when it is read.
+
+These keys work in the prompt, also in Insert state, and in the pane. The bar `▌` marks where you are in the pane.
+
+| Key | |
+|---|---|
+| `C-↓` `C-↑` | next, previous paragraph; in the overview the next, previous prompt |
+| `M-PageDown` `M-PageUp` | a page on, back (`C-M-v` too) |
+| `M-q` | quote in the prompt what has the bar, or what is selected in the pane |
+| `M-p` `M-n` | the answer before, after; `M-n` on the last one also looks for a newer one |
+| `M-i` | the overview: every prompt and what came of it; again: the answer to the prompt with the bar |
+| `M-/` | show only the prompts with some words in them or in what came of them; `M-/ RET` shows all again |
+| `M-r` | hide the pane, show it again |
+| `M-o` | go to the pane, where `RET` opens an entry into its steps and calls, `/` narrows, `T` shows the session in Workbench's tree (see above) and `q` goes back |
+
+`:wq`, `ZZ` and `C-x C-c` give the prompt back to the agent, from the pane too; `:cq` gives back nothing changed. No
+completions come up by themselves; TAB completes a word, also from the answer. To leave the names of the keys out of the
+pane's mode line, put `(define prompt-window-keys? #f)` in `init.scm`.
+
+The conversation is read from the session's own file on this machine, its end first, so a long one opens as fast as a short
+one. Nothing is written to it, and no Workbench is needed but for `T`. Which session it is, Edwin sees from the program that
+started it; where that is no such agent, or outside Linux, the prompt opens alone. A part of a conversation that you left by going back
+is not shown. The files are `native/js/prompt-session.ts` (finds and reads the session) and `scm/prompt-window.scm`.

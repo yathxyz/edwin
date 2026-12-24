@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.27.0
+
+- The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing
+  there with the agent's last answer beside it, or above it in a narrow terminal. From the prompt, also while you type,
+  `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-p` `M-n` show older and newer answers
+  and `M-i` every prompt before this one with what came of it. [More](agents.md#the-prompt-window)
 - Typing in a big file takes much less work: crash recovery writes the edits instead of the whole text five times a
   second, and the word list for completion is made again only every few seconds. In a 13 MB log a key costs about 7 ms of
   processor time instead of about 150.
@@ -10,6 +16,11 @@
   characters; lines with tabs or other characters are as before.
 - Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
   20 MB larger for it.
+- Windows is no longer supported. 0.26.1 was the last version whose source had support for it.
+- An Edwin that shows an agent at rest, or only keeps its connection to Workbench, uses less processor time.
+- Undo takes your newest text first, also when another writer had deleted it and brought it back.
+- A window in narrowed text keeps the wrapped row it starts on, instead of jumping back to the top of the line.
+- A change hook that kills its buffer ends the command with an error, and nothing more of the edit is made.
 
 ## 0.26.1
 

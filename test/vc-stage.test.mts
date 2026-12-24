@@ -581,7 +581,7 @@ test('a tracked UTF-8 path attaches its own full diff correctly', async () => {
   assertIndex(repo, 'café.txt', 'new\n');
 });
 
-test('actionable paths and discard questions distinguish controls, escapes and rename boundaries', { skip: process.platform === 'win32' }, async () => {
+test('actionable paths and discard questions distinguish controls, escapes and rename boundaries', async () => {
   const repo = mkdir('quoted-paths');
   git(repo, 'init', '-q', '-b', 'main');
   write(path.join(repo, 'left'), 'first\n'); write(path.join(repo, 'left -> middle'), 'second\n');
@@ -622,7 +622,7 @@ test('actionable paths and discard questions distinguish controls, escapes and r
   assert.deepEqual(saves, ['a\\tb', 'a?b', 'a\\\\tb'].map(name => `Save ${name} before committing? (y or n) `));
 });
 
-test('TODO rows distinguish raw Git path bytes and never visit an invalid spelling', { skip: process.platform === 'win32' }, async () => {
+test('TODO rows distinguish raw Git path bytes and never visit an invalid spelling', async () => {
   const repo = mkdir('raw-todos');
   git(repo, 'init', '-q', '-b', 'main');
   for (const suffix of [Buffer.of(0xff), Buffer.from('�'), Buffer.from('\\xff')])
@@ -644,15 +644,12 @@ test('refused: a name that is not UTF-8, under the image\'s replay', async () =>
   git(odd, 'init', '-q', '-b', 'main');
   const file = Buffer.concat([Buffer.from(odd + '/caf'), Buffer.from([0xe9]), Buffer.from('.txt')]);
   fs.writeFileSync(file, 'x\n');
-  const label = process.platform === 'win32' ? 'caf�.txt' : 'caf\\xe9.txt';
-  if (process.platform !== 'win32') {
-    fs.writeFileSync(Buffer.concat([Buffer.from(odd + '/caf'), Buffer.of(0xff), Buffer.from('.txt')]), 'y\n');
-    fs.writeFileSync(path.join(odd, 'caf�.txt'), 'z\n');
-  }
+  const label = 'caf\\xe9.txt';
+  fs.writeFileSync(Buffer.concat([Buffer.from(odd + '/caf'), Buffer.of(0xff), Buffer.from('.txt')]), 'y\n');
+  fs.writeFileSync(path.join(odd, 'caf�.txt'), 'z\n');
   from(path.join(odd, 'x'));
   await keys('SPC g g');
-  if (process.platform !== 'win32')
-    assert.deepEqual(lines().filter(l => l.startsWith('caf')).sort(), ['caf\\xe9.txt', 'caf\\xff.txt', 'caf�.txt']);
+  assert.deepEqual(lines().filter(l => l.startsWith('caf')).sort(), ['caf\\xe9.txt', 'caf\\xff.txt', 'caf�.txt']);
   goTo(label);
   const n = proc.calls.length;
   await keys('s');

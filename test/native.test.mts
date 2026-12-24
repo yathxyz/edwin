@@ -154,7 +154,7 @@ test('SSH directory views request metadata only for the selected names and direc
 
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
-  const N = { windows: () => false, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
+  const N = { edwind: () => null, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
   const ctx = vm.createContext({ __n: N });
   vm.runInContext(src, ctx);
   const H = ctx.EdNativeHost;
@@ -163,12 +163,13 @@ test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home dire
   assert.equal(H.resolve('/../x'), '/x');
   assert.equal(H.truename('./l'), '/w/t');
   assert.equal(H.truename('new.txt'), '/w/new.txt');
+  assert.equal(H.truename(String.raw`data\file`), String.raw`/w/data\file`);
 });
 
 test('cancelling a desktop directory scan before its first reply revokes the worker request', async () => {
   const cancelled: number[] = [];
   const ctx = vm.createContext({ __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
+    env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
     realpath: () => null, treeScan: () => 53, cancelFileIo: (id: number) => cancelled.push(id),
   } });
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
@@ -183,7 +184,7 @@ test('cancelling one pending save inspection does not cancel the next inspection
   type Reply = (value: EdDiskRevision, error: null) => void;
   const replies: Reply[] = [], cancelled: number[] = [];
   const ctx = vm.createContext({ __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
+    env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
     realpath: () => null, diskStateAsync: (_path: string, reply: Reply) => replies.push(reply),
     cancelFileIo: (id: number) => cancelled.push(id),
   } });
@@ -201,7 +202,7 @@ test('cancelling one pending save inspection does not cancel the next inspection
 test('host-native.ts: repeated home separators do not select a root-relative module', () => {
   const loaded: string[] = [];
   const ctx = vm.createContext({ __n: {
-    windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
+    env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/w',
     realpath: () => null, edwind: () => null,
     moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad: (p: string) => loaded.push(p),
   } });
@@ -213,7 +214,7 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
 test('host-native.ts: a frame of an SSH edwind runs no code of this machine', () => {
   const host = (socket: string | null) => {
     const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
-      windows: () => false, env: () => null, cwd: () => '/w', realpath: () => null, workerCount: () => 1, procSpawn() {},
+      env: () => null, cwd: () => '/w', realpath: () => null, workerCount: () => 1, procSpawn() {},
       edwind: () => socket && [socket], moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad() {},
     } });
     vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
@@ -230,7 +231,7 @@ test('host-native.ts: a file dropped on a frame of an SSH edwind is known by its
   const dirs = new Set([...files.keys()].flatMap(f => f.split('/').map((_, i, all) => all.slice(0, i).join('/') || '/')));
   const there = (p: string) => files.has(p) || dirs.has(p);
   const ctx = vm.createContext({ EdFileCodec: { decode: (text: string) => ({ text }) }, __n: {
-    windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/home/u', edwind: () => ['ssh://box/run/edwind.sock'],
+    env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/home/u', edwind: () => ['ssh://box/run/edwind.sock'],
     realpath: (p: string) => there(p) ? p : null, stat: (p: string) => there(p) ? { dir: dirs.has(p) } : null, lstat: (p: string) => there(p) ? {} : null,
     readFileBytes: (p: string) => files.get(p) ?? null,
   } });
@@ -247,43 +248,10 @@ test('host-native.ts: a file dropped on a frame of an SSH edwind is known by its
   assert.deepEqual([...host.list()], ['./notes.txt', './notes (2).txt', './.profile']);
 });
 
-test('host-native.ts: Windows local files keep their volume and home', () => {
-  const ctx = vm.createContext({
-    __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },
-  });
-  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
-  const H = ctx.EdNativeHost;
-  assert.equal(H.resolve('.\\draft.txt'), 'D:/work/draft.txt');
-  assert.equal(H.resolve('C:\\a\\..\\draft.txt'), 'C:/draft.txt');
-  assert.equal(H.resolve('~\\draft.txt'), 'C:/Users/u/draft.txt');
-  assert.equal(H.resolve('\\\\host\\share\\..\\draft.txt'), '//host/share/draft.txt');
-});
-
-test('host-native.ts: Windows verbatim drives reach the module loader, but UNC and devices do not', () => {
-  const resolved: string[] = [];
-  const ctx = vm.createContext({ __n: {
-    windows: () => true, env: () => null, cwd: () => 'D:\\work', edwind: () => null, moduleSuffix: () => '.dll',
-    installedDataDir: () => String.raw`\\?\C:\Edwin install`,
-    modulePath: (p: string) => { resolved.push(p); return null; },
-  } });
-  vm.runInContext(coreSource('scheme').text, ctx);
-  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
-  const host = ctx.EdNativeHost.createHost();
-  assert.deepEqual([...host.loadPath], ['/.config/edwin/lisp', 'C:/Edwin install/modules/notmuch/1.0.0']);
-  const modules = host.modules;
-  const local = String.raw`\\?\C:\plugins\x.dll`;
-  assert.equal(modules.load(local), false);
-  for (const path of [String.raw`\\host\share\x.dll`, String.raw`\\?\UNC\host\share\x.dll`,
-                      String.raw`\\.\C:\plugins\x.dll`, String.raw`\\?\GLOBALROOT\Device\x.dll`]) {
-    assert.throws(() => modules.load(path), /Not a local module path/);
-  }
-  assert.deepEqual(resolved, [local]);
-});
-
 test('host-native.ts refuses an unpaired surrogate before saving a new file without a format', () => {
   let written: Buffer | undefined;
   const ctx = vm.createContext({ TextEncoder, TextDecoder, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
+    env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
     moduleSuffix: () => null,
     writeCheckedDisk: (_path: string, bytes: Uint8Array) => { written = Buffer.from(bytes); },
   } });
@@ -310,7 +278,7 @@ test('a checked desktop save keeps a scalar spanning batches and cannot publish 
     },
     async run(name: string, input: unknown) { return jobs.get(name)!(structuredClone(input)); },
   }, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
+    env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
     moduleSuffix: () => null,
     writeCheckedDiskAsync(_path: string, bytes: Uint8Array | Uint8Array[], _rev: unknown, _force: boolean,
       reply: (value: EdDiskFileRevision, error: null) => void) {
@@ -347,7 +315,7 @@ test('host-native.ts routes previews through the native response callback withou
           ? [text.replace(/\r\n/g, '\n')] : text;
       } catch { return null; }
     },
-    windows: () => false, env: () => null, cwd: () => '/work', now: () => 0,
+    env: () => null, cwd: () => '/work', now: () => 0,
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
     stat: () => assert.fail('preview must not synchronously stat the file'),
     readFile: () => assert.fail('preview must not use the synchronous full-file read'),
@@ -427,7 +395,7 @@ test('host-native.ts preserves native paths, file formats and bounded byte count
   const disk = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0d, 0x0a]);
   const rawName = Buffer.from('notes-\xff.txt', 'latin1');
   const ctx = vm.createContext({ TextDecoder, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work',
+    env: () => null, cwd: () => '/work',
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
     pathFromBytes(bytes: Uint8Array) { assert.equal(bytes, rawName); return name; },
     readFileBytes(p: string) { assert.equal(p, path); return disk; },
@@ -448,7 +416,7 @@ test('host-native.ts preserves native paths, file formats and bounded byte count
 test('a listed read applies the caller’s limit to the opened referent', async () => {
   const bytes = Uint8Array.of(65, 66, 67, 68);
   const ctx = vm.createContext({ TextDecoder, Rope: E.current.rope.constructor, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work',
+    env: () => null, cwd: () => '/work',
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
     visitFile(_p: string, reply: (...args: unknown[]) => void, _rev: string, _root: string, _id: string,
       _parent: string, _entry: string, limit = 32 << 20) {
@@ -468,7 +436,7 @@ test('a listed read applies the caller’s limit to the opened referent', async 
 test('regular metadata reads wait for bounded bytes and preserve the text-only disk policy', async () => {
   let reply!: (bytes: Uint8Array | null, error: string | null) => void;
   const ctx = vm.createContext({ TextDecoder, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work',
+    env: () => null, cwd: () => '/work',
     moduleSuffix: () => null, realpath: () => null, edwind: () => null,
     readRegularFileAsync(_p: string, limit: number, done: typeof reply) {
       assert.equal(limit, 16); reply = done; return 1;
@@ -488,7 +456,7 @@ test('regular metadata reads wait for bounded bytes and preserve the text-only d
   }
 });
 
-test('real regular metadata and listed readers enforce distinct byte and link contracts', { skip: process.platform === 'win32' }, async () => {
+test('real regular metadata and listed readers enforce distinct byte and link contracts', async () => {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'edwin-reader-')));
   const file = path.join(dir, 'f'), alias = path.join(dir, 'alias');
   const files: Edwin = { resolve: (p: string) => path.resolve(dir, p), truename: (p: string) => p,
@@ -538,7 +506,7 @@ function attachedProgram(frozen?: number) {
   const ctx = vm.createContext({
     __n: {
       shippedConfig: (name: string) => shipped.get(name) ?? null,
-      now: () => clock.now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
+      now: () => clock.now, args: () => [], client: () => true, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, installedDataDir: () => '/share/edwin', workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,
       realpath: () => null,
@@ -751,7 +719,7 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
 
 test('native state ignores corrupt entries before restoring the window font', () => {
   const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
-    windows: () => false, env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
+    env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
     workerCount: () => 0, edwind: () => null,
     readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
     guiSize: () => ({ fontPx: 14 }),

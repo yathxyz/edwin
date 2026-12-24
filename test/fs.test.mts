@@ -9,7 +9,6 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentAuthority } from '../server/agent-files.mts';
 import { Fs } from '../server/fs.mts';
-import { pathToId } from '../server/paths.mts';
 import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
 import type { Server } from '../server/main.mts';
@@ -382,7 +381,7 @@ test('fs-project-files yields visit IDs and prunes ignore rules, dependencies, l
   assert.deepEqual(status, {});
   assert.equal((await call('fs-preview', { path: 'alias.md' })).value.text, 'sample\n');
   assert.equal((await c.open('root/visible.md')).text, 'sample\n');
-  assert.deepEqual((await project({ dir: outside })).names, [pathToId(path.join(fs.realpathSync.native(outside), 'o.md'))]);
+  assert.deepEqual((await project({ dir: outside })).names, [path.join(fs.realpathSync.native(outside), 'o.md')]);
   const denied = await call('fs-project-files', { dir: '~/sshlink' });
   assert.equal(denied.t, 'result');
   await refused('fs-project-files', { cursor: denied.value.cursor }, 'check real project root');
@@ -403,7 +402,7 @@ test('fs-project-files pages a directory and reports the 5,000-file cap', async 
   assert.deepEqual(capped.status, { truncated: true });
 });
 
-test('fs-project-files counts invalid Unix names without aliasing a real UTF-8 name', { skip: process.platform === 'win32' }, async () => {
+test('fs-project-files counts invalid Unix names without aliasing a real UTF-8 name', async () => {
   const visible = put('project-bytes/a\uFFFD.md');
   const raw = Buffer.concat([Buffer.from(at('project-bytes') + '/a'), Buffer.from([0xff]), Buffer.from('.md')]);
   fs.writeFileSync(raw, 'raw\n');
@@ -461,7 +460,7 @@ test('fs-project-files falls back to the daemon workspace, never to the notes ho
   `) });
   client = new EditClient(local.cfg.socket);
   await client.connect(); assert.equal((await client.hello()).t, 'welcome');
-  assert.deepEqual((await project({}, client)).names, [pathToId(visible)]);
+  assert.deepEqual((await project({}, client)).names, [visible]);
   assert.deepEqual((await project({ dir: local.dirs.home }, client)).names, []);
   assert.deepEqual((await project({ dir: path.parse(local.root).root }, client)).names, []);
 });

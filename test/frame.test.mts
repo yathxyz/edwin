@@ -566,7 +566,7 @@ for (const mode of ['direct', 'gen'] as const) test(`${mode}: a changed session 
   assert.equal(a.Ed.E.current, original);
 });
 
-test('a saved shared FIFO is never opened, and edwind stays responsive', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+test('a saved shared FIFO is never opened, and edwind stays responsive', { timeout: 8000 }, async t => {
   // Isolate the FIFO: a regression must not wedge the suite's shared daemon.
   const fixture = makeDir(), daemon = await startEdwind(fixture);
   const { Ed: core, L: l } = freshFrame();
@@ -992,6 +992,22 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   await until(() => /^(Undo(?: \(partial.*\))?|No further undo information)$/m.test(messages().slice(before)), 'the server undo reply');
   assert.ok(b.text === 'abc\n' || b.text === 'PQabc\n');
   w.close();
+});
+
+test('text of ours that another writer deleted and brought back is ours to undo', async t => {
+  const id = note('undo-returned.md', 'abc\n');
+  const b = await sync.open(id); show(b);
+  await type('iXY'); await keys('ESC'); await settled(b);
+  await type('$aZ'); await keys('ESC'); await settled(b);
+  assert.equal(b.text, 'XYabcZ\n');
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  assert.equal((await w.edit(id, b.sver, [[5, 'Z', '']], { g: 'cut' })).t, 'ack');
+  assert.equal((await w.edit(id, b.sver + 1, [[5, '', 'Z']], { g: 'back', of: 'cut' })).t, 'ack');
+  await until(() => b.hist.at(-1)!.cid !== sync.cid && b.text === 'XYabcZ\n', 'both remote edits');
+  await keys('u'); await settled(b);
+  assert.equal(b.text, 'XYabc\n', 'the newest text of ours goes first');
+  await keys('u'); await settled(b);
+  assert.equal(b.text, 'abc\n');
 });
 
 test('shared multicursor undo and redo restore points through another writer’s edit', async t => {

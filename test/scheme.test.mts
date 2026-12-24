@@ -309,7 +309,7 @@ describe(`Edwin Scheme (${MODE})`, () => {
     const previous = S.hooks.readFile;
     S.hooks.readFile = () => assert.fail('native module path passed to the source reader');
     try {
-      for (const form of ['(load-module "example.so")', '(require \'native-test "example.dll")']) {
+      for (const form of ['(load-module "example.so")', '(require \'native-test "example.dylib")']) {
         assert.throws(() => run(form), e =>
           e instanceof S.SchemeError && e.kind === 'module-error' && /not supported in this runtime/.test(e.message));
       }

@@ -1106,7 +1106,6 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
             (s.stream.as_raw_fd(), libc::POLLIN | out)
         }))
     });
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::proc::poll_fds(|fd, events| fds.push((fd, events)));
     fds
 }
@@ -1130,7 +1129,6 @@ fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> OsString {
 /// child's output or exit, and collect what arrived.
 pub fn wait(timeout: i32) -> Ready {
     let mut ready = Ready::default();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let timeout = match crate::proc::until_deadline() {
         Some(d) => {
             let ms = d.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
@@ -1177,7 +1175,6 @@ pub fn wait(timeout: i32) -> Ready {
             fds.push(libc::pollfd { fd: r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             i
         });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (children, tags) = {
             let children = fds.len();
             let tags = crate::proc::add_fds(&mut fds);
@@ -1279,7 +1276,6 @@ pub fn wait(timeout: i32) -> Ready {
                 ready.socket_lines.push((id, None));
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::proc::service(&fds[children..], &tags, &mut ready.procs);
     });
     ready
@@ -1290,7 +1286,6 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn terminal_input_is_delivered_while_compile_offer_is_pending() {
         use crate::proc;

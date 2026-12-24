@@ -53,7 +53,7 @@ test('ordinary save refuses a new hard link before offering an overwrite', async
 
 for (const listed of [false, true]) {
   const kind = listed ? 'list' : 'ordinary';
-  test(`${kind} save refuses a dangling link created after visiting a missing file`, { skip: process.platform === 'win32' }, async () => {
+  test(`${kind} save refuses a dangling link created after visiting a missing file`, async () => {
     const b = open(`${kind}-missing.txt`), outside = path(`${kind}-elsewhere.txt`);
     if (listed) {
       modify(b, 'new\n'); view(b, true);
@@ -125,8 +125,7 @@ for (const listed of [false, true]) {
     assert.ok(b.modified);
   });
 
-  test(`${kind} save requires affirmative approval to replace a newly read-only file and preserves its mode`,
-    { skip: process.platform === 'win32' }, async () => {
+  test(`${kind} save requires affirmative approval to replace a newly read-only file and preserves its mode`, async () => {
     const before = 'before before\n', after = listed ? 'before before\n local\n' : 'local local\n';
     const b = open(`${kind}-permission.txt`, before);
     const write = () => listed ? save(true) : ed.type(':w\n');
@@ -165,8 +164,7 @@ for (const listed of [false, true]) {
     } finally { chmodSync(b.file, 0o644); }
   });
 
-  test(`${kind} permission approval cannot authorize a target changed while the prompt was open`,
-    { skip: process.platform === 'win32' }, async () => {
+  test(`${kind} permission approval cannot authorize a target changed while the prompt was open`, async () => {
     const b = open(`${kind}-stale-permission.txt`, 'before\n');
     modify(b); view(b, listed);
     chmodSync(b.file, 0o444);
@@ -296,7 +294,7 @@ test('a formatter that changes the disk cannot authorize a stale projected save'
   }
 });
 
-test('permission consent does not bypass an unwritable directory', { skip: process.getuid?.() === 0 || process.platform === 'win32' }, async () => {
+test('permission consent does not bypass an unwritable directory', { skip: process.getuid?.() === 0 }, async () => {
   const dir = path('read-only-dir');
   mkdirSync(dir);
   const b = open('read-only-dir/target.txt', 'before\n');

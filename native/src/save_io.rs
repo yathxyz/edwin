@@ -246,7 +246,6 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_wake_save_and_revert_publish_each_receipt_before_waking() {
         use super::{Expected, ImageCache, Op, Receipt, Work, MAX_FILE_BYTES};
@@ -274,7 +273,6 @@ mod tests {
             {
                 // wait() also drains the process-global signal pipe. Don't take
                 // SIGCHLD out from under a parallel subprocess test.
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let _signals = crate::proc::tests::serial();
                 sys::wait(0);
             }
@@ -371,7 +369,6 @@ mod tests {
         assert_eq!(result, "ok");
     }
 
-    #[cfg(unix)]
     #[test]
     fn async_save_rechecks_all_retained_bytes_even_with_an_equal_length_inode() {
         let dir = directory("exact-preimage");
@@ -396,7 +393,6 @@ mod tests {
         assert_eq!(external.last(), Some(&8));
     }
 
-    #[cfg(unix)]
     #[test]
     fn async_save_guards_the_credential_inode_and_read_only_consent() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -432,7 +428,6 @@ mod tests {
         assert_eq!(mode & 0o777, 0o444);
     }
 
-    #[cfg(unix)]
     #[test]
     fn async_save_refuses_a_rebound_symlink_referent_directory() {
         let dir = directory("rebound-alias");
@@ -455,7 +450,6 @@ mod tests {
         assert_eq!(bytes.unwrap(), b"keep");
     }
 
-    #[cfg(unix)]
     #[test]
     fn async_save_reports_unknown_after_dispatch_without_retrying() {
         let dir = directory("postcommit");

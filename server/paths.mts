@@ -15,12 +15,7 @@ export class PathError extends Error {
   constructor(code: PathErrorCode, msg: string) { super(msg); this.code = code; }
 }
 
-const windows = process.platform === 'win32';
-const HOME = (windows ? process.env.USERPROFILE : process.env.HOME) || os.homedir();
-const slashWindows = (p: string): string => p.replace(/\\/g, '/');
-const driveRoot = /^[a-z]:\//i;
-const upperDrive = (p: string): string => /^[a-z]:/i.test(p) ? p[0].toUpperCase() + p.slice(1) : p;
-const deviceName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
+const HOME = process.env.HOME || os.homedir();
 
 /* Unix syscalls accept raw bytes, but edwind's authorization compares canonical string paths.
    Never let Node's replacement decoding alias an unrepresentable name with a real U+FFFD name. */
@@ -32,118 +27,31 @@ export function decodePathName(bytes: string | Buffer): string | null {
 export function checkPathName(name: string): void {
   if (decodePathName(name) === null) throw new PathError('refused_path', `edwind cannot address the non-UTF-8 path ${JSON.stringify(name)}`);
 }
-export const directoryNames = (dir: string): (string | Buffer)[] =>
-  windows ? fs.readdirSync(dir) : fs.readdirSync(dir, { encoding: 'buffer' });
 
-/* Validate before path.join/resolve can erase a component or interpret a namespace. */
-export function windowsPathId(raw: string): { id: string; kind: 'absolute' | 'home' | 'relative' } {
-  const id = upperDrive(slashWindows(raw));
-  const kind = driveRoot.test(id) ? 'absolute' : id === '~' || id.startsWith('~/') ? 'home' : 'relative';
-  const rest = kind === 'absolute' ? id.slice(3) : kind === 'home' ? id.slice(2) : id;
-  if (!(kind === 'absolute' && id.length === 3) && id !== '~' &&
-      rest.split('/').some(s => !s || /[. ]$|[<>:"|?*\x00-\x1f]/.test(s) || deviceName.test(s)))
-    throw new PathError('bad_id', `bad Windows path ${JSON.stringify(raw)}`);
-  return { id, kind };
-}
-
-/* Convert a native path (or a relative path fragment) to the wire spelling. */
-export const pathToId = (p: string): string => windows ? upperDrive(slashWindows(p)) : p;
-const nativeWindowsPath = (id: string): string => path.win32.normalize(id);
-const windowsAbsolute = (p: string): string => {
-  const { id, kind } = windowsPathId(p);
-  if (kind !== 'absolute') throw new PathError('bad_id', `expected a drive-rooted path: ${JSON.stringify(p)}`);
-  return nativeWindowsPath(id);
-};
-
-/* Resolved paths grant access using exact component case: NTFS can also have case-sensitive directories.
-   A lexical refusal can only restrict access, so for it err on the side of treating case as equivalent. */
-export function windowsUnder(p: string, root: string, ignoreCase = false): boolean {
-  p = upperDrive(slashWindows(p)); root = upperDrive(slashWindows(root));
-  if (ignoreCase) { p = p.toUpperCase(); root = root.toUpperCase(); }
-  return p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
-}
-
-/* Native realpath expands existing short aliases and uses filesystem casing. Never use the input spelling
-   if resolution of an existing entry fails, or if the result is not a supported local path. */
-function windowsReal(p: string): string {
-  const real = fs.realpathSync.native(p);
-  try { return windowsAbsolute(real); }
-  catch { throw new PathError('refused_path', `${p}: unsupported resolved Windows path`); }
-}
-
-function windowsRealPath(abs: string, follow: boolean): RealPath {
-  let parent: string;
-  try { parent = windowsReal(path.dirname(abs)); }
-  catch (e) { if (e instanceof PathError) throw e; throw new PathError(e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'no_buffer' : 'refused_path', `${abs}: ${e.code}`); }
-  const full = path.join(parent, path.basename(abs));
-  let stat: fs.Stats;
-  try { stat = fs.lstatSync(full); }
-  catch (e) {
-    if (e.code === 'ENOENT') return { real: full, exists: false, symlink: false, stat: null };
-    throw new PathError('refused_path', `${full}: ${e.code}`);
-  }
-  const symlink = stat.isSymbolicLink();
-  if (symlink && !follow) throw new PathError('refused_path', `${full}: cannot safely resolve the link's own spelling`);
-  try { return { real: windowsReal(full), exists: true, symlink, stat: symlink ? undefined : stat }; }
-  catch (e) { if (e instanceof PathError) throw e; throw new PathError('refused_path', `${full}: ${e.code}`); }
-}
-
-/* Resolve an existing path, or its nearest existing ancestor plus an as-yet uncreated tail. */
-function windowsRealOrMissing(p: string): string {
-  try {
-    const r = windowsRealPath(p, true);
-    return r.real;
-  } catch (e) {
-    if (!(e instanceof PathError) || e.code !== 'no_buffer') throw e;
-    const parent = path.dirname(p);
-    if (parent === p) return p; // an unavailable drive
-    return path.join(windowsRealOrMissing(parent), path.basename(p));
-  }
-}
-
-/* The file-operand grammar is also used by rename-file and fs-*. */
-export function windowsOperand(raw: string, notesDir: string): { path: string; relative: boolean } {
-  const { id, kind } = windowsPathId(raw);
-  return { path: kind === 'absolute' ? nativeWindowsPath(id)
-    : kind === 'home' ? path.join(windowsAbsolute(HOME), id.slice(2))
-    : path.join(notesDir, id), relative: kind === 'relative' };
-}
-
-/* Windows entry operations keep the final entry rather than following a symlink. */
-export const windowsEntry = (p: string): string => windowsRealPath(windowsAbsolute(p), false).real;
-
-/* Configuration inputs may retain a trailing directory separator, not ambiguous components. */
 export function absoluteFilePath(p: string): string {
   checkPathName(p);
-  if (!windows) return path.resolve(expandHome(p));
-  if (p.length > 3 && /[/\\]$/.test(p)) p = p.slice(0, -1);
-  if (windowsPathId(p).kind === 'home') return windowsOperand(p, '').path;
-  return windowsAbsolute(p);
+  return path.resolve(expandHome(p));
 }
 
 export function canonicalFilePath(p: string): string {
   checkPathName(p);
-  if (windows) return windowsReal(windowsAbsolute(p));
   const real = decodePathName(fs.realpathSync.native(p, { encoding: 'buffer' }));
   if (real === null) throw new PathError('refused_path', `${p}: resolves to a non-UTF-8 path edwind cannot address`);
   return real;
 }
-
-/* Match a configured path when it cannot yet be resolved, without using this to grant access. */
-export const underConfigured = (p: string, root: string): boolean => windows ? windowsUnder(p, root, true) : under(p, root);
 
 /* Expand a leading ~ to the service user's home. */
 export const expandHome = (p: string): string => (p === '~' ? HOME : p.startsWith('~/') ? path.join(HOME, p.slice(2)) : p);
 export const home = (): string => HOME;
 
 /* True when P equals ROOT or lies under it (both absolute, normalised). */
-export const under = (p: string, root: string): boolean => windows ? windowsUnder(p, root)
-  : p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
+export const under = (p: string, root: string): boolean =>
+  p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
 
-/* A wire ID strictly below ROOT, or null. Both inputs are native paths. */
+/* A wire ID strictly below ROOT, or null. */
 export function relativeFileId(p: string, root: string): string | null {
   if (!under(p, root) || p.length === root.length) return null;
-  return pathToId(p.slice(root.length + (windows && root.endsWith(path.sep) ? 0 : 1)));
+  return p.slice(root.length + 1);
 }
 
 /* The real path of P: its parent resolved by the kernel, the last component resolved if it exists and
@@ -152,7 +60,6 @@ export function relativeFileId(p: string, root: string): string | null {
 export interface RealPath { real: string; exists: boolean; symlink: boolean; stat?: fs.Stats | null }
 export function realPath(p: string): RealPath {
   checkPathName(p);
-  if (windows) return windowsRealPath(absoluteFilePath(p), true);
   const abs = path.resolve(expandHome(p));
   const parent = path.dirname(abs), base = path.basename(abs);
   let realParent: string;
@@ -191,11 +98,10 @@ export class Authority {
     this.realRefuse = this.refuse.map(r => this.resolveRefusal(r));
   }
   private resolveRefusal(p: string): string {
-    if (windows) return windowsRealOrMissing(p);
     try { return canonicalFilePath(p); } catch { return p; }
   }
   private matchesRefusal(real: string, above: boolean): boolean {
-    const matches = (r: string) => underConfigured(real, r) || (above && underConfigured(r, real));
+    const matches = (r: string) => under(real, r) || (above && under(r, real));
     /* Keep the original spellings refused and re-resolve each one to catch symlink rotation. */
     return this.refuse.some(matches) || this.realRefuse.some(matches) ||
       this.refuse.some(r => matches(this.resolveRefusal(r)));
@@ -208,16 +114,14 @@ export class Authority {
   /* In or on edwind's state directory (journals, snapshots, the image log), by either spelling. */
   inState(real: string): boolean {
     let r = this.stateDir; try { r = canonicalFilePath(r); } catch (e) { /* not made yet */ }
-    return underConfigured(real, r) || underConfigured(real, this.stateDir);
+    return under(real, r) || under(real, this.stateDir);
   }
   /* A read of REAL: anywhere but the refusal list. Throws PathError refused_path. */
   checkRead(real: string): string { if (this.refused(real)) throw new PathError('refused_path', `${real}: refused`); return real; }
   /* A write of REAL (save, create, rename, delete). Throws PathError refused_path. */
   checkWrite(real: string): string {
     if (this.refused(real)) throw new PathError('refused_path', `${real}: refused`);
-    const allowed = windows
-      ? this.writeRoots.some(r => { try { return under(real, windowsReal(r)); } catch { return false; } })
-      : this.realWriteRoots.some(r => under(real, r)) || this.writeRoots.some(r => under(real, r));
+    const allowed = this.realWriteRoots.some(r => under(real, r)) || this.writeRoots.some(r => under(real, r));
     if (!allowed) throw new PathError('refused_path', `${real}: outside the writable paths`);
     return real;
   }
@@ -232,12 +136,6 @@ export class Authority {
     if (id.startsWith('name:')) { const name = id.slice(5); if (!name) throw new PathError('bad_id', 'empty buffer name'); return { kind: 'name', name }; }
     if (id.includes('\0')) throw new PathError('bad_id', 'buffer id contains NUL');
     checkPathName(id);
-    if (windows) {
-      const operand = windowsOperand(id, this.notesDir);
-      const r = windowsRealPath(operand.path, true);
-      if (operand.relative && !under(r.real, this.realNotesDir())) throw new PathError('bad_id', `${JSON.stringify(id)} escapes the notes directory`);
-      return { kind: 'file', real: r.real, exists: r.exists, stat: r.stat };
-    }
     let p: string;
     if (id.startsWith('/')) p = id;
     else if (id === '~' || id.startsWith('~/')) p = expandHome(id);
@@ -254,7 +152,6 @@ export class Authority {
     return { kind: 'file', real: r.real, exists: r.exists, stat: r.stat };
   }
   realNotesDir(): string {
-    if (windows) return windowsRealOrMissing(this.notesDir);
     try { return canonicalFilePath(this.notesDir); } catch (e) { return this.notesDir; }
   }
   /* The id of a real file path: notesDir-relative, ~/…, or absolute. */
@@ -264,6 +161,6 @@ export class Authority {
     if (note !== null) return note;
     const h = (() => { try { return canonicalFilePath(HOME); } catch (e) { return HOME; } })();
     const local = relativeFileId(real, h);
-    return local === null ? pathToId(real) : '~/' + local;
+    return local === null ? real : '~/' + local;
   }
 }

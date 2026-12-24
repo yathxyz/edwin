@@ -15,63 +15,49 @@
 (function () {
 'use strict';
 const N = globalThis.__n;
-const windows = N.windows();
 
 const env = (k: string) => { const v = N.env(k); return v === undefined || v === null || v === '' ? null : v; };
 /* The directories are the process's: read by init(), when the program starts (not when the startup snapshot
    was made). */
 let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/', TEMP: string[] = [];
-const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
-const fromSystemPath = (p: string) => windows
-  ? slashes(p).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '') : p;
-const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
-const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
-const dirname = (p: string) => {
-  const volume = windows ? VOLUME.exec(p)?.[0] : undefined, i = p.lastIndexOf('/');
-  if (volume && i < volume.length) return join(volume, '');
-  return i <= 0 ? '/' : p.slice(0, i);
-};
+const join = (a: string, b: string) => (b.startsWith('/') ? b : (a.endsWith('/') ? a : a + '/') + b);
+const dirname = (p: string) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
 /* An absolute path without empty, . and .. segments (as the shell's cd does, not following links). */
 function normalize(p: string) {
-  const root = (windows && VOLUME.exec(p)?.[0]) || '/';
   const out: string[] = [];
-  for (const seg of (root === '/' ? p : p.slice(root.length)).split('/')) {
+  for (const seg of p.split('/')) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop(); else out.push(seg);
   }
-  return (root.endsWith('/') ? root : root + '/') + out.join('/');
+  return '/' + out.join('/');
 }
 /* A file name as the user gave it to an absolute path: ~ is the home directory, others are under CWD. So
    foo, ./foo and bar/../foo are one file. */
 function resolve(name: string) {
-  const n = slashes(String(name));
+  const n = String(name);
   if (n === '~') return HOME;
   if (n.startsWith('~/')) return normalize(join(HOME, n.slice(2)));
   return normalize(join(CWD, n));
 }
 /* The file's true name, every symbolic link resolved: two names for one file have the same true name. */
 function truename(name: string) {
-  const p = resolve(name), real = N.realpath(p);
-  if (!real) return p;
-  if (!windows) return real;
-  return normalize(fromSystemPath(real));
+  const p = resolve(name);
+  return N.realpath(p) || p;
 }
 function readDirs() {
-  HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
-  CWD = slashes(N.cwd());
-  if (windows) { HOME = normalize(HOME); CWD = normalize(CWD); }
-  CONFIG_DIR = join(slashes(env('XDG_CONFIG_HOME') || join(HOME, '.config')), 'edwin');
-  STATE_DIR = join(slashes(env('XDG_STATE_HOME') || join(HOME, '.local/state')), 'edwin');
+  HOME = env('HOME') || '/';
+  CWD = N.cwd();
+  CONFIG_DIR = join(env('XDG_CONFIG_HOME') || join(HOME, '.config'), 'edwin');
+  STATE_DIR = join(env('XDG_STATE_HOME') || join(HOME, '.local/state'), 'edwin');
   /* The system's temporary directory, by its true name. Do not track changes to files under it. */
-  const tmp = windows ? env('TMP') || env('TEMP') || env('USERPROFILE') : env('TMPDIR') || '/tmp';
-  TEMP = tmp ? [truename(tmp)] : [];
+  TEMP = [truename(env('TMPDIR') || '/tmp')];
 }
 readDirs();
 let agentCredential: string | undefined;
 function isAgentCredential(path: string, directId?: string | null) {
   if (!agentCredential) return false;
   const file = resolve(path);
-  if (windows ? file.toLowerCase() === agentCredential.toLowerCase() : file === agentCredential) return true;
+  if (file === agentCredential) return true;
   if (directId === undefined) return N.sameFile(file, agentCredential);
   // Resolve only the protected credential, never a visited or selected leaf.
   const secret = directId !== null && N.realpath(agentCredential);
@@ -147,6 +133,17 @@ async function readRegularTextAsync(name: string, limit: number): Promise<string
   return EdPool.run<string | null>('decode-native-metadata', bytes, {
     priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
   });
+}
+async function readRegularLines(name: string, limit: number, from: number): Promise<EdFileLines | null> {
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  const part = await fileIo<{ bytes: Uint8Array; size: number; identity: string } | null>((done, fail) => N.readRegularFileAsync(path, limit,
+    (bytes, error, size, identity) => error === null ? done(bytes && { bytes, size, identity }) : fail(new Error(error)), agentCredential, from));
+  if (!part) return null;
+  const { bytes, size, identity } = part, first = from ? bytes.indexOf(10) + 1 : 0, last = bytes.lastIndexOf(10) + 1;
+  // Without a line break after FROM no line begins here.
+  const start = from && !first ? last : first;
+  return { bytes: bytes.subarray(start, last), start: from + start, end: from + last, size, identity };
 }
 function decodeFile(bytes: Uint8Array, coding?: EdFileCoding, register?: EdRegisterCancel) {
   return globalThis.Ed.decodeDiskBytes(bytes, coding, register);
@@ -311,7 +308,7 @@ async function scanDirectory(dir: string, listed?: EdListedFile, spelling?: stri
     for (const e of batch) { index.push(e); keys.set(e.name, e); }
     if (!truncated) version += (version ? '\0' : '') + batch.map(e => e.name).join('\0');
   }, ...proof), register);
-  return { ...status, dir: windows ? normalize(fromSystemPath(status.dir)) : status.dir, index,
+  return { ...status, index,
     version: status.truncated ? undefined : version,
     async materialize(names, register) {
       if (names.some(name => !keys.has(name))) throw new Error('Name was not in the directory index');
@@ -338,6 +335,8 @@ const files: EdHostFiles = {
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   readRegularTextAsync,
+  // An attached frame asks for the files beside it, which are not those of an edwind on another machine.
+  readRegularLines,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
@@ -362,11 +361,10 @@ const files: EdHostFiles = {
       const id = N.inventoryFiles(start, HOME, discover, (names, count, status, error, revisions) => {
         if (error) return fail(new Error(error));
         if (names === null) {
-          if (status?.root) status.root = fromSystemPath(status.root);
           return done(status!);
         }
         try {
-          for (let i = 0; i < names.length; i++) names[i] = checked ? fromSystemPath(names[i]) : label(slashes(names[i]));
+          if (!checked) for (let i = 0; i < names.length; i++) names[i] = label(names[i]);
           publish(names, count!, revisions);
         } catch (e) { N.cancelFileIo(id); fail(e); }
       }, checked, excluded);
@@ -374,7 +372,7 @@ const files: EdHostFiles = {
     }, register);
   },
   tree: {
-    windows, entry: p => N.lstat(p), scan: scanDirectory,
+    entry: p => N.lstat(p), scan: scanDirectory,
     names: (dir, limit) => N.readDir(dir, limit).map(e => e[0]),
     version(dir, register) {
       let version = '';
@@ -384,12 +382,8 @@ const files: EdHostFiles = {
         else done(status!.truncated ? undefined : version);
       }), register);
     },
-    async probe(dir, name, register) {
-      const probe = await fileIo<EdTreeProbe>((done, fail) => N.treeProbe(dir, name,
-        (_batch, status, error) => error ? fail(new Error(error)) : done(status!)), register);
-      if (windows) probe.dir = normalize(fromSystemPath(probe.dir));
-      return probe;
-    },
+    probe: (dir, name, register) => fileIo<EdTreeProbe>((done, fail) => N.treeProbe(dir, name,
+      (_batch, status, error) => error ? fail(new Error(error)) : done(status!)), register),
     mtime: (dir, register) => fileIo<number | null>((done, fail) => N.treeMtime(dir,
       (_batch, mtime, error) => error ? fail(new Error(error)) : done(mtime ?? null)), register),
     preflight: (op, src, dst, listed) => N.treePreflight(op, src, dst, listed.parentIdentity, listed.entryRevision),
@@ -617,16 +611,11 @@ function moduleLoader(suffix: string): EdHostModules {
     if (name.startsWith('edwin:scm/')) return false;  // the virtual directory of shipped Scheme sources
     const S = globalThis.Scheme;
     const error = (message: string) => new S.SchemeError('module-error', message);
-    const p = slashes(name);
-    const verbatimDrive = windows && /^\/\/\?\/[a-z]:\//i.test(p);
-    if (p === '' || p.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(p) ||
-        (windows && p.startsWith('//') && !verbatimDrive)) {
-      throw error(`Not a local module path: ${name}`);
-    }
-    // Windows verbatim paths need backslashes. Otherwise leave '..' for the OS to resolve after symlinks.
-    const absolute = verbatimDrive ? p.replace(/\//g, '\\') : p.startsWith('~/')
-      ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${p.slice(2).replace(/^\/+/, '')}`
-      : join(CWD, p);
+    if (name === '' || name.includes('\0') || /^[a-z][a-z\d+.-]*:\/\//i.test(name)) throw error(`Not a local module path: ${name}`);
+    // Leave '..' for the OS to resolve after symlinks.
+    const absolute = name.startsWith('~/')
+      ? `${HOME.endsWith('/') ? HOME : HOME + '/'}${name.slice(2).replace(/^\/+/, '')}`
+      : join(CWD, name);
     let resolved: string | null;
     try { resolved = N.modulePath(absolute); }
     catch (e) { throw error(String(e instanceof Error ? e.message : e)); }
@@ -755,7 +744,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     get dirs() { return { home: HOME, cwd: CWD, config: CONFIG_DIR, state: STATE_DIR }; },
     get loadPath() {
       const dirs = [join(CONFIG_DIR, 'lisp')], root = N.installedDataDir();
-      if (root) dirs.push(join(fromSystemPath(root), 'modules/notmuch/1.0.0'));
+      if (root) dirs.push(join(root, 'modules/notmuch/1.0.0'));
       return dirs;
     },
     /* The program has started: its directories, its storage file. */
@@ -784,8 +773,8 @@ const handedOver = new Map<string, { shown: string; path: string }>();
 const REFUSED = 'a file of this machine, which a frame attached over ssh does not open; open it in a plain edwin, or drop it on the window';
 const refuse = (why = REFUSED): never => { throw new globalThis.Scheme.SchemeError('file-error', why); };
 /* A lookup compares spellings only: a guess must not show which directories lead to a file. */
-const spelling = (name: string) => slashes(name).replace(/\/(\.?\/)+/g, '/').replace(/^(\.\/)+/, '');
-const realname = (path: string) => { const real = N.realpath(path); return real && (windows ? normalize(fromSystemPath(real)) : real); };
+const spelling = (name: string) => name.replace(/\/(\.?\/)+/g, '/').replace(/^(\.\/)+/, '');
+const realname = (path: string) => N.realpath(path);
 /* Under Edwin's own state or configuration, which hold its logins and what it runs. */
 function edwinsOwn(path: string) {
   const p = path.toLowerCase() + '/';
@@ -796,7 +785,7 @@ function edwinsOwn(path: string) {
 function handOver(given: string, dropped = false) {
   const named = resolve(given), parent = realname(dirname(named));
   const path = realname(named) ?? (parent && join(parent, named.slice(named.lastIndexOf('/') + 1)));
-  let shown = slashes(given);
+  let shown = given;
   if (dropped) {
     const [, stem, end] = /([^/]+?)(\.[^./]*)?$/.exec(named) ?? ['', '', ''];
     shown = `./${stem}${end ?? ''}`;
@@ -819,7 +808,6 @@ function reach(name: string) {
 const shownName = (name: string) => handedOver.get(spelling(name))?.shown ?? name;
 
 const handedTree: Decided<EdHostTree> = {
-  windows,
   entry: name => handed(name) ? N.lstat(reach(name)) : null,
   scan: async () => refuse(),
   names: () => refuse(), preflight: () => refuse(), rename: () => refuse(), copy: () => refuse(), removeAt: () => refuse(), mkdir: () => refuse(),
@@ -851,7 +839,7 @@ const handedFiles: Decided<EdHostFiles> = {
   tree: handedTree,
   remove: () => refuse(),
   projectFiles: async () => refuse(),
-  temp: undefined, entryIdentity: undefined, diagnosticIdentity: undefined, pathFromBytes: undefined,
+  readRegularLines: undefined, temp: undefined, entryIdentity: undefined, diagnosticIdentity: undefined, pathFromBytes: undefined,
   renameDestination: undefined, renameChecked: undefined,
 };
 

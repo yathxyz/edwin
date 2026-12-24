@@ -204,10 +204,8 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
     Ed.setWindowBuffer(b); Ed.insertText(b, 'unsaved');
     const move = (path: string) => L.call('rename-visited-file', [path]);
     await assert.rejects(async () => move(occupied), /destination exists/);
-    if (process.platform !== 'win32') {
-      const alias = join(root, 'alias'); symlinkSync(occupied, alias);
-      await assert.rejects(async () => move(alias), /destination exists/);
-    }
+    const alias = join(root, 'alias'); symlinkSync(occupied, alias);
+    await assert.rejects(async () => move(alias), /destination exists/);
     assert.equal(b.file, src); assert.equal(readFileSync(occupied, 'utf8'), 'leave me');
     // From the command loop, which owns the keys: a question asked from outside it is refused.
     const moving = new Promise((resolve, reject) => Ed.deferCommand(async () => { try { resolve(await move(dst)); } catch (e) { reject(e); } }));

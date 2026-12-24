@@ -228,7 +228,7 @@ opening.gen = function* (args) {
   arity('worktree-open', args, 2);
   if (!L.S.canSuspendHere()) return opening(args) as SchemeValue;
   const backend = choice(args[1], ['git', 'jj', 'auto']), root = args[0];
-  const o = typeof root === 'string' && root.length <= 4096 && /^(?:\/|[A-Za-z]:\/)/.test(root) ? capture(backend, false, undefined, root) : root;
+  const o = typeof root === 'string' && root.length <= 4096 && root.startsWith('/') ? capture(backend, false, undefined, root) : root;
   if (!(o instanceof Origin) || o.spent || o.backend !== backend || o.frame !== frame() || !scope(o) || !atOrigin(o)) return stale();
   if (live.size >= 128) return fail('Too many open worktree requests');
   const r = new Repo(o); live.add(r); o.spent = true; o.admitted = r;

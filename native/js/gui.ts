@@ -146,7 +146,7 @@ function screen(): EdGuiScreen {
 }
 
 /* A keydown as the page's frame gets it, for Ed.keyName. altGraph: the window found that Control and Alt made the
-   character (AltGr on Windows-style layouts), so the key is the character, as on the page. */
+   character (AltGr), so the key is the character, as on the page. */
 const keydown = (ev: Parameters<EdGuiApi['keydown']>[0]): EdKeyEvent => ({
   key: String(ev.key), code: String(ev.code || ''), isComposing: false,
   ctrlKey: !!ev.ctrlKey, altKey: !!ev.altKey, shiftKey: !!ev.shiftKey, metaKey: !!ev.metaKey,

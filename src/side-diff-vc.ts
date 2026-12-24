@@ -10,7 +10,7 @@ const stale = (): never => signal('stale-view-stream', 'The issued comparison, f
 const shown = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch =>
   ch === '\\' || ch.charCodeAt(0) < 32 ? JSON.stringify(ch).slice(1, -1) : '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 const join = (dir: string, name: string) => dir + (dir.endsWith('/') ? '' : '/') + name;
-const parent = (p: string) => p === '/' || /^[A-Za-z]:\/$/.test(p) || /^\/\/[^/]+\/[^/]+\/?$/.test(p) ? p : p.slice(0, p.lastIndexOf('/')).replace(/^([A-Za-z]:)$/, '$1/') || '/';
+const parent = (p: string) => p.slice(0, p.lastIndexOf('/')) || '/';
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function localFiles(path?: string) {

@@ -14,13 +14,12 @@ import { setTimeout } from 'node:timers/promises';
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-side-diff-vc-')));
 after(() => fs.rmSync(temp, { recursive: true, force: true }));
-const env: NodeJS.ProcessEnv = { ...process.env, HOME: temp, USERPROFILE: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+const env: NodeJS.ProcessEnv = { ...process.env, HOME: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
 for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'JJ_CONFIG']) delete env[key];
 const hasGit = spawnSync('git', ['--no-lazy-fetch', '--version'], { env }).status === 0;
 const hasJJ = spawnSync('jj', ['--version'], { env }).status === 0;
-const slash = (name: string) => process.platform === 'win32' ? name.replace(/\\/g, '/') : name;
-let cwd = slash(temp);
-const resolve = (name: string) => slash(path.resolve(cwd, name));
+let cwd = temp;
+const resolve = (name: string) => path.resolve(cwd, name);
 function readRegularDisk(name: string, limit: number) {
   const file = resolve(name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
@@ -32,7 +31,7 @@ function readRegularDisk(name: string, limit: number) {
 const proc = fakeProc();
 const spawn = proc.spawn;
 proc.spawn = (argv, opts, on) => spawn(argv, { ...opts, env: {
-  HOME: temp, USERPROFILE: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'),
+  HOME: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1', JJ_CONFIG: null, ...opts.env,
 } }, on);
 const { diskState, writeChecked, sameFile } = checkedLocalFiles(temp, globalThis.EdFileCodec);
@@ -45,7 +44,7 @@ const host = Object.assign(createHost({ workers: false }), {
     write: (name: string, text: string) => fs.writeFileSync(resolve(name), text),
     readRegular: (name: string, limit: number) => readRegularDisk(name, limit)?.text ?? null,
     readRegularDisk,
-    truename: (name: string) => { const abs = resolve(name); return fs.existsSync(abs) ? slash(fs.realpathSync(abs)) : abs; },
+    truename: (name: string) => { const abs = resolve(name); return fs.existsSync(abs) ? fs.realpathSync(abs) : abs; },
     exists: fs.existsSync,
     list: () => fs.readdirSync(cwd),
     tree: { entry(name: string) {
@@ -87,7 +86,7 @@ function git(...args: string[]) { command('git', args); }
 function jj(...args: string[]) { return command('jj', ['--no-pager', '--color=never', ...args]); }
 function write(name: string, text: string | Uint8Array) { fs.writeFileSync(resolve(name), text); }
 function workspace(name: string) {
-  cwd = slash(path.join(temp, name)); fs.mkdirSync(cwd);
+  cwd = path.join(temp, name); fs.mkdirSync(cwd);
   Ed.setWindowBuffer(Ed.getBufferCreate('*vc test workspace*'));
 }
 function gitInit(name: string) {
@@ -218,7 +217,7 @@ test('a jj diff with duplicate file headings cannot authorize a comparison', { s
 
 test('Git status index/HEAD keys and log file rows compare real blobs with the same live buffer', { skip: !hasGit }, async () => {
   gitInit('git-revisions');
-  const file = process.platform === 'win32' ? 'space [x].txt' : 'space [x]\n.txt';
+  const file = 'space [x]\n.txt';
   write(file, 'old\n'); git('add', '--', file); git('commit', '-qm', 'original subject');
   git('commit', '-qm', 'empty subject', '--allow-empty');
   write(file, 'index\n'); git('add', '--', file);
@@ -453,7 +452,7 @@ test('explicit index comparison checks the visited content receipt and never reo
   assert.equal(Ed.findLocalFile(missing, true), null);
 });
 
-test('status comparison applies the comparison budget to the opened file', { skip: !hasGit || process.platform === 'win32' }, async t => {
+test('status comparison applies the comparison budget to the opened file', { skip: !hasGit }, async t => {
   gitInit('comparison-budget');
   write('target', 'visible\n');
   fs.symlinkSync('target', resolve('page'));

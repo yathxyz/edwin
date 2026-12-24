@@ -59,7 +59,7 @@ export function installStandaloneProjector(notes: StandaloneNotes, brain: unknow
     cfg = projectionConfig(brain, models);
     if (!cfg) return;
     if (stateDir !== undefined && (!stateDir || /[\0\ud800-\udfff]/u.test(stateDir) || globalThis.Ed.hooks.remoteFiles?.isPath(stateDir) ||
-      !(stateDir.startsWith('~/') || stateDir.startsWith('/') || N.windows() && /^(?:[a-z]:[/\\]|\\\\)/i.test(stateDir))))
+      !(stateDir.startsWith('~/') || stateDir.startsWith('/'))))
       throw new Error('stateDir must be an absolute local path');
     state = H.resolve(stateDir ?? H.STATE_DIR);
   } catch (e) { log('warn', { config: e instanceof Error ? e.message : 'invalid standalone projection settings' }); return; }

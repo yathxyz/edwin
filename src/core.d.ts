@@ -883,7 +883,6 @@ interface EdBufferSync {
   guardedPending?: boolean;
   /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
   sverText: EdText;
-  gCount: number;
   create?: boolean;
   /* the rid of the open on its way */
   opening?: string | null;
@@ -1102,6 +1101,7 @@ interface EdWindow extends SchemeForeign {
   prev: EdBuffer[];
   /* made by popToBuffer */
   popup: boolean;
+  aside?: boolean;
   dedicated: boolean;
   previewOnly?: boolean;
   previewLayout?(cols: number): void;
@@ -1760,6 +1760,8 @@ interface EdHooks {
   beforeUserInit?: (() => void) | null;
   /* edwind (sync.ts) */
   modeStatus?: ((b: EdBuffer, frame?: EdFrameState) => string) | null;
+  /* a buffer's own mode line: its title, then what is said quietly */
+  modeLine?: (b: EdBuffer) => [string, string] | undefined;
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
@@ -1865,6 +1867,11 @@ interface EdApi {
   installAgentPrompts(steer: boolean): void;
   /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
   installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
+  installAgentSurface(): void;
+  /* SHOW empties B's surface and puts B in MODE */
+  /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */
+  workbenchAgent?(id: string, name: string): SchemeValue;
+  agentSurface: { show(b: EdBuffer, mode: string): SchemeValue };
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -1954,6 +1961,7 @@ interface EdApi {
   syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   bufferLive(b: EdBuffer): boolean;
+  checkHookLeft(b: EdBuffer): void;
   registerBuffer(b: EdBuffer): void;
   unregisterBuffer(b: EdBuffer): void;
   resetBuffers(next: EdBuffer[]): void;
@@ -2169,6 +2177,7 @@ interface EdApi {
   Window: EdWindowConstructor;
   Split: EdSplitConstructor;
   windowList(): EdWindow[];
+  quitLeavesWindow(w: EdWindow): boolean;
   displayRoot(frame?: EdFrameState): EdWindowNode | null;
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
@@ -2548,7 +2557,6 @@ type EdTreeReply<T, S> = (batch: T[] | null, status?: S, error?: string | null, 
 /* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
    refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
 interface EdHostTree {
-  windows?: boolean;
   entry(path: string): EdFileEntry | null;
   scan?(dir: string, listed?: EdListedFile, spelling?: string, register?: EdRegisterCancel): Promise<EdTreeScan>;
   probe?(dir: string, name: string, register?: EdRegisterCancel): Promise<EdTreeProbe>;
@@ -2644,6 +2652,9 @@ type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string;
 /* One metadata-only observation: checked canonical spelling, polling stamp, no-follow entry
    revision and the regular referent's readForVisit revision. */
 interface EdDiagnosticIdentity { real: string; stamp: string; entry: string; referent: string }
+/* BYTES begin at START, a line's first byte, and END is where the last whole line ends. SIZE and IDENTITY are of the
+   file they came from: another identity is another file. */
+interface EdFileLines { bytes: Uint8Array; start: number; end: number; size: number; identity: string }
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
@@ -2661,6 +2672,9 @@ interface EdHostFiles {
   readRegular(name: string, maxBytes: number): string | null;
   /* Off-thread bounded no-follow read for metadata; missing, binary and UTF-16 return null. */
   readRegularTextAsync?(name: string, maxBytes: number): Promise<string | null>;
+  /* The lines that begin in [FROM, FROM + maxBytes) and end there too, of a file that may be growing: undecoded, off
+     thread, never through a link. The host of an edwind on another machine has none. */
+  readRegularLines?(name: string, maxBytes: number, from: number): Promise<EdFileLines | null>;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
@@ -3577,6 +3591,9 @@ interface EdNatives extends EdNativeFileDecoder {
   /* With SINGLELINK, also refuse any hard link on the opened file. */
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null) => void, excluded?: string): number;
+  /* With FROM, at most MAX_BYTES from that byte on of a file that may be growing, with the size and the identity of the
+     file that supplied them. */
+  readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null, size: number, identity: string) => void, excluded: string | undefined, from: number): number;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   diagnosticIdentity(path: string, receive: (id: EdDiagnosticIdentity | null) => void, excluded?: string): number;
   visitFile(path: string, receive: (...args:
@@ -3648,9 +3665,8 @@ interface EdNatives extends EdNativeFileDecoder {
   /* why remote socket id closed (ssh's last line), or null */
   sockError(id: number): string | null;
   sockClose(id: number): void;
-  /* The executable is named edwinclient; the platform is Windows; an initial edwind connection, if attached. */
+  /* The executable is named edwinclient; an initial edwind connection, if attached. */
   client(): boolean;
-  windows(): boolean;
   edwind(): [address: string, id: number] | null;
   /* the window: its size and theme (null in a terminal), the model as JSON, and actions */
   guiSize(): { cols: number; rows: number; grid: number; theme?: 'light' | 'dark'; fontPx: number; fontOverride: boolean; maxFontPx: number; primarySelection: boolean } | null;
@@ -3668,7 +3684,7 @@ interface EdNatives extends EdNativeFileDecoder {
      error it is killed; output that is not UTF-8 ends it with an error unless lossy; merge sends its error
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      still-owned process group (false when no longer owned). Linux/macOS clean the group on leader exit
-     even if descendants closed all pipes. Windows has no procSpawn/openCwd compilation backend. */
+     even if descendants closed all pipes. */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
   procOpenCwd?(path: string, canonical: string): number;
   procCwdValid?(id: number): boolean;

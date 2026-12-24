@@ -1,8 +1,7 @@
-//! The JS/OS boundary. Windows strings are UTF-16; Unix uses UTF-8 with surrogateescape:
-//! each byte outside a valid UTF-8 sequence becomes an unpaired U+DC80..U+DCFF.
+//! The JS/OS boundary: UTF-8 with surrogateescape.
+//! Each byte outside a valid UTF-8 sequence becomes an unpaired U+DC80..U+DCFF.
 use std::ffi::{OsStr, OsString};
 
-#[cfg(unix)]
 pub fn to_utf16(value: &OsStr) -> Vec<u16> {
     let bytes = value.as_encoded_bytes();
     let mut units = Vec::with_capacity(bytes.len());
@@ -13,24 +12,11 @@ pub fn to_utf16(value: &OsStr) -> Vec<u16> {
     units
 }
 
-#[cfg(windows)]
-pub fn to_utf16(value: &OsStr) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    value.encode_wide().collect()
-}
-
 pub fn to_js<'s>(scope: &mut v8::HandleScope<'s>, value: &OsStr) -> Option<v8::Local<'s, v8::String>> {
     if let Some(text) = value.to_str() {
         return v8::String::new(scope, text);
     }
     v8::String::new_from_two_byte(scope, &to_utf16(value), v8::NewStringType::Normal)
-}
-
-#[cfg(windows)]
-pub fn js_utf16(scope: &mut v8::HandleScope, text: v8::Local<v8::String>) -> Vec<u16> {
-    let mut units = vec![0; text.length()];
-    text.write(scope, &mut units, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-    units
 }
 
 pub fn js_utf8(scope: &mut v8::HandleScope, text: v8::Local<v8::String>, replace: bool) -> Vec<u8> {
@@ -43,7 +29,6 @@ pub fn js_utf8(scope: &mut v8::HandleScope, text: v8::Local<v8::String>, replace
     bytes
 }
 
-#[cfg(unix)]
 pub fn from_js(scope: &mut v8::HandleScope, text: v8::Local<v8::String>) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
 
@@ -75,8 +60,3 @@ pub fn from_js(scope: &mut v8::HandleScope, text: v8::Local<v8::String>) -> Opti
     Some(OsString::from_vec(bytes))
 }
 
-#[cfg(windows)]
-pub fn from_js(scope: &mut v8::HandleScope, text: v8::Local<v8::String>) -> Option<OsString> {
-    use std::os::windows::ffi::OsStringExt;
-    Some(OsString::from_wide(&js_utf16(scope, text)))
-}

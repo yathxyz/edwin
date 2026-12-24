@@ -74,11 +74,10 @@ globalThis.__native = {
 let logFile: string | null = null;
 function logPath() {
   if (logFile !== null) return logFile;
-  const windows = N.windows();
-  const home = N.env('HOME') || (windows && N.env('USERPROFILE')) || '/tmp';
+  const home = N.env('HOME') || '/tmp';
   const dir = (N.env('XDG_STATE_HOME') || home + '/.local/state') + '/edwin';
   logFile = N.env('EDWIN_LOG') || dir + '/edwin.log';
-  const slash = Math.max(logFile.lastIndexOf('/'), windows ? logFile.lastIndexOf('\\') : -1);
+  const slash = logFile.lastIndexOf('/');
   if (slash >= 0) try { N.mkdirs(logFile.slice(0, slash + 1)); } catch (e) { /* the append reports it */ }
   return logFile;
 }

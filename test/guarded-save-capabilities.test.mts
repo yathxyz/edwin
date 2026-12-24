@@ -12,7 +12,7 @@ function fixture(t: TestContext, exists = true) {
   const file = path.join(dir, 'target');
   if (exists) {
     fs.writeFileSync(file, 'original\n');
-    if (process.platform !== 'win32') fs.chmodSync(file, 0o644); // exercise the private directory regardless of umask
+    fs.chmodSync(file, 0o644); // exercise the private directory regardless of umask
   }
   const disk = exists ? files.readText(file).disk : { ...files.newFileState().disk, revision: files.missingSaveRevision(file) };
   return { dir, file, disk };
@@ -60,7 +60,7 @@ test('unsupported exclusive rename falls back to publishing the staged inode by 
   assert.deepEqual(fs.readdirSync(dir), ['target']);
 });
 
-for (const which of ['destination', 'stage']) test(`${which} directory rejecting fsync refuses before publication`, { skip: process.platform === 'win32' }, t => {
+for (const which of ['destination', 'stage']) test(`${which} directory rejecting fsync refuses before publication`, t => {
   const { dir, file, disk } = fixture(t), sync = fs.fsyncSync, parent = fs.statSync(dir), original = fs.statSync(file);
   t.mock.method(fs, 'fsyncSync', (fd: number) => {
     const st = fs.fstatSync(fd);
@@ -92,7 +92,7 @@ for (const portalExists of [false, true]) test(`ordinary Linux save without a us
   assert.deepEqual(fs.readdirSync(dir), ['target']);
 });
 
-test('an unsafe synthesized staging mode is rejected without leaking its empty directory', { skip: process.platform === 'win32' }, t => {
+test('an unsafe synthesized staging mode is rejected without leaking its empty directory', t => {
   const { dir, file, disk } = fixture(t), mkdir = fs.mkdirSync;
   t.mock.method(fs, 'mkdirSync', (p: string, mode: number) => { mkdir(p, mode); fs.chmodSync(p, mode | 0o010); });
   assert.throws(() => files.saveAtomic(file, 'edit', disk.format, disk), /stag/i);
@@ -100,7 +100,7 @@ test('an unsafe synthesized staging mode is rejected without leaking its empty d
   assert.deepEqual(fs.readdirSync(dir), ['target']);
 });
 
-test('stage open failure cannot remove a different directory at the stage name', { skip: process.platform === 'win32' }, t => {
+test('stage open failure cannot remove a different directory at the stage name', t => {
   const { dir, file, disk } = fixture(t), open = fs.openSync;
   let replacement = '';
   t.mock.method(fs, 'openSync', (p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
