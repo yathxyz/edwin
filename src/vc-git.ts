@@ -598,9 +598,9 @@ function statusPlace(r: VcRepo, path: string, dirs?: StatusDirs): StatusPlace | 
   } catch { return undefined; } // Unverifiable files can be displayed but cannot authorize a visit or write.
 }
 
-async function statusTurn(r: VcRepo) {
+async function statusTurn(r: VcRepo, ms = 0) {
   const turn = Promise.withResolvers<void>();
-  setTimeout(turn.resolve, 0); await turn.promise;
+  setTimeout(turn.resolve, ms); await turn.promise;
   Vc.worktreeScopeOf?.(r)?.check(); // Legacy commit eligibility can parse porcelain without a request handle.
 }
 
@@ -617,9 +617,18 @@ async function statusPlaces(r: VcRepo, paths: Iterable<string>, places: GitModel
     }
     dirs.clear();
   };
+  // Edwin's own state may lie in this repository. Another thread writes it, but only this one starts a write: with
+  // none under way when a pass begins, none changes a directory within the pass.
+  const writing = () => Ed.host.files?.stateWriting?.() ?? false;
+  while (writing()) await statusTurn(r, 5);
   let deadline = performance.now() + 4;
   for (const path of paths) {
-    if (performance.now() >= deadline) { verifyDirs(); await statusTurn(r); deadline = performance.now() + 4; }
+    if (performance.now() >= deadline) {
+      verifyDirs();
+      await statusTurn(r);
+      while (writing()) await statusTurn(r, 5);
+      deadline = performance.now() + 4;
+    }
     const where = statusPlace(r, path, dirs);
     if (verify || places.has(path)) {
       if (!where || places.get(path)?.key !== where.key) staleStatus();

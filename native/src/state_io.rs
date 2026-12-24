@@ -218,6 +218,11 @@ pub(super) fn write_settings_file(scope: &mut v8::HandleScope, args: v8::Functio
     start(scope, receive, rv, Work::Settings { path: path.into(), expected, text });
 }
 
+/// Whether a write has yet to bring its outcome.
+pub(super) fn state_writing(_scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    rv.set_bool(busy());
+}
+
 /// Block until the write ID is over and call its callback before returning.
 pub(super) fn wait_state_write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);

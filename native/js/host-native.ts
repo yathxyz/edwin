@@ -329,6 +329,7 @@ const files: EdHostFiles = {
   renameDestination: name => N.renameVisitedDisk(resolve(name), agentCredential ?? null), renameChecked,
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
+  stateWriting: () => N.stateWriting(),
   diskState: (name, forExport, reviewed) => N.diskState(checkedPath(resolve(name), forExport), forExport, reviewed?.parent, reviewed?.identity),
   diskStateAsync, writeCheckedAsync,
   entryIdentity: name => directIdentity(resolve(name)),

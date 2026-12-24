@@ -2667,6 +2667,7 @@ interface EdHostFiles {
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
   /* With a reviewed export file, also verify that its replacement can retain ownership. */
   diskState?(name: string, forExport?: boolean, reviewed?: EdDiskFileRevision): EdDiskRevision;
+  stateWriting?(): boolean; // Whether another thread is writing Edwin's own state (settings, local history).
   entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
@@ -3608,6 +3609,7 @@ interface EdNatives extends EdNativeFileDecoder {
   writeSettingsFile(path: string, stamp: string | null, text: string, reply: (error: string | null, stamp: string | null, text?: string | null) => void): number;
   /* Return when the write ID is over and its reply has run. */
   waitStateWrite(id: number): void;
+  stateWriting(): boolean;
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;

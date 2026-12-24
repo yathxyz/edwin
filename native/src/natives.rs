@@ -11,7 +11,7 @@ mod save_io;
 use save_io::{state as disk_state_async, write as write_checked_disk_async};
 #[path = "state_io.rs"]
 mod state_io;
-use state_io::{wait_state_write, write_history_record, write_settings_file};
+use state_io::{state_writing, wait_state_write, write_history_record, write_settings_file};
 #[path = "worktree_index.rs"]
 mod worktree_index;
 use worktree_index::git_index;
@@ -3526,7 +3526,7 @@ macro_rules! natives {
             "eprint" eprint, "env" env, "cwd" cwd, "now" now, "localTimeZone" local_time_zone,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "writePrivateState" write_private_state, "appendPrivateState" append_private_state,
-            "writeHistoryRecord" write_history_record, "writeSettingsFile" write_settings_file, "waitStateWrite" wait_state_write,
+            "writeHistoryRecord" write_history_record, "writeSettingsFile" write_settings_file, "waitStateWrite" wait_state_write, "stateWriting" state_writing,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,

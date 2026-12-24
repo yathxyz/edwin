@@ -571,6 +571,33 @@ fn a_settings_write_under_way_holds_up_no_key_but_does_hold_up_quitting() {
 }
 
 #[test]
+fn git_status_reads_no_directory_while_edwin_writes_its_state_there() {
+    let d = workdir("status-and-state");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(d.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(d.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "tracked.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    let from = t.out.len();
+    t.keys(" gg");
+    t.pump(1500);
+    assert!(!contains(&t.out[from..], b"Unstaged changes"), "the status was read during the write");
+    drop(lock);
+    t.wait_for(from, b"Unstaged changes");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn unreadable_settings_are_never_replaced() {
     let d = workdir("unreadable-settings");
     let state = d.join("state/edwin");
