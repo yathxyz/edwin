@@ -151,6 +151,17 @@ test('no completions come up by themselves in a prompt; TAB asks for them', asyn
   await s.press('TAB'); assert.equal(s.E.current.text, 'Rhododendron');
 });
 
+test(':wq and ZZ give the prompt back from the prompt and the pane; another file opened from there they only save and close', async () => {
+  const c = new Claude(); c.you('One'); c.says('Two.');
+  const s = await prompt('direct', claude(c));
+  s.ev("(begin (define given '()) (set! prompt-window-finish (lambda () (set! given (cons (buffer-name) given)))) (define prompt (current-buffer)))");
+  const leave = (command: string) => { try { s.ev(`(${command})`); } catch { /* the made-up file system writes nothing */ } return s.ev('(length given)'); };
+  assert.equal(leave('evil-save-and-quit'), 1); assert.equal(leave('evil-save-modified-and-close'), 2);
+  s.ev('(select-window prompt-window--pane)'); assert.equal(leave('evil-save-and-quit'), 3);
+  s.ev('(begin (select-window (get-buffer-window prompt)) (switch-to-buffer (get-buffer-create "plan.md")))');
+  assert.equal(leave('evil-save-and-quit'), 3); assert.equal(leave('evil-save-modified-and-close'), 3);
+});
+
 test('asked for again, also from the pane, it is the same prompt that is given back', async () => {
   const c = new Claude(); c.you('One'); c.says('First.');
   const s = await prompt('direct', claude(c));
