@@ -63,6 +63,34 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('z', 'c'); assert.equal(s.steps().length, 3);
   });
 
+  test(`${mode}: a long title takes more lines, and what stands behind it is not cut off`, async t => {
+    const words = (n: number, w: string) => Array.from({ length: n }, (_, i) => `${w}${i + 1}`).join(' ');
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: words(30, 'name') });
+      tree.head = { ...tree.head, name: words(30, 'name') };
+      tree.you(words(30, 'word')); tree.says('Done.'); tree.you(words(400, 'much')); tree.says('Done too.'); tree.you('Short'); tree.says('Last.');
+      return tree;
+    }, 'name1');
+    const flat = s.text().replace(/\s+/g, ' ');
+    assert.ok(flat.includes(words(30, 'name')), 'the name is whole');
+    assert.ok(flat.includes(words(30, 'word') + ' 1 entry'), 'the prompt is whole, and its count is seen');
+    const at = s.lines().findIndex(l => l.includes('much1 ')), end = s.lines().findIndex(l => l.includes('…'));
+    assert.equal(end - at, 3, 'a very long prompt takes four lines');
+    assert.ok(flat.slice(flat.indexOf('…')).startsWith('… 1 entry'), flat);
+  });
+
+  test(`${mode}: a title of wide letters, one that fills its lines and an empty one keep to the window and their signs`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you(' '); tree.says('One.'); tree.you('字'.repeat(300)); tree.says('Two.'); tree.you('a'.repeat(900)); tree.says('Three.'); tree.you('Short'); tree.says('Last.');
+      return tree;
+    });
+    const most = s.L.evalText('(agent-tree-columns)') as number, wide = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)!), 0);
+    assert.deepEqual(s.lines().filter(l => wide(l) > most), []);
+    assert.equal(s.lines().filter(l => l.endsWith('…')).length, 2, s.text());
+    assert.equal(s.lines().filter(l => l.startsWith('▸')).length, 3, 'the empty prompt has its sign too');
+  });
+
   test(`${mode}: failures, questions and running calls are seen without opening anything`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });

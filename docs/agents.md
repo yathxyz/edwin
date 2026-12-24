@@ -21,11 +21,11 @@ started them; TAB on their line shows all of them or only those at work.
 
 ## The tree
 
-A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it
-made. A step that is finished folds to one line that says what it did and how long that took, such as
-`Read 6 files, searched 2 times, ran 1 command  14s`. A failed call stays visible under a closed step. The newest step
-stays open, and so does one with a helper, an open question or a call that still runs. A call and its result are one
-node. A branch left at a fork is one line where it left.
+A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it made.
+A step that is finished folds to one line that says what it did and how long that took, such as
+`Read 6 files, searched 2 times, ran 1 command  14s`; what the agent said there takes up to four lines. A failed call
+stays visible under a closed step. The newest step stays open, and so does one with a helper, an open question or a call
+that still runs. A call and its result are one node. A branch left at a fork is one node where it left.
 
 `?` lists the keys in Edwin.
 

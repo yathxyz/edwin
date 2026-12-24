@@ -308,12 +308,23 @@
              (said (if (> (string-length text) room) (string-append (substring text 0 (- room 1)) "…") text)))
         (append lead (list (if face (cons said face) said)) tail)))
     ;; Every line of TEXT, the first after LEAD, words without a face of their own in FACE.
-    (define (flow lead text face plain? tail)
+    (define (flow lead text face plain? tail) (flow-in width lead text face plain? tail))
+    (define (flow-in width lead text face plain? tail)
       (let* ((indent (size lead))
              (lines (map (lambda (l) (map (lambda (p) (if (and face (string? p)) (cons p face) p)) l)) (agent-prose text (- width indent) plain?))))
         (let loop ((ls lines) (lead lead))
           (let ((line (if (null? (car ls)) '() (append lead (car ls)))))
             (if (null? (cdr ls)) (list (append line tail)) (cons line (loop (cdr ls) (list (make-string indent #\space)))))))))
+    ;; A title: TEXT on as many lines as it needs, at most MOST, and TAIL behind it or, where it does not fit, below it.
+    (define (title lead text face most tail)
+      ;; Lines leave a column for the sign that a title goes on.
+      (let* ((said (agent-tree--one-line text)) (lines (if (string=? said "") (list lead) (flow-in (- width 1) lead said face #t '()))) (cut? (> (length lines) most))
+             (kept (reverse (if cut? (take lines most) lines))) (end (if cut? (append (car kept) (list (if face (cons "…" face) "…"))) (car kept))))
+        (append (reverse (cdr kept))
+                (cond ((null? tail) (list end))
+                      ((fits? (append end tail)) (list (append end tail)))
+                      (else (list end (cons (make-string (size lead) #\space) tail)))))))
+    (define (fits? line) (null? (cdr (agent-prose (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) line)) width #t))))
     (define (words n)
       (or (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)
           ;; A note comes on one line; the receipt has the message as it was written.
@@ -341,8 +352,8 @@
       (let* ((key (format #f "branch:~a" lo)) (ids (agent-tree--headings t lo hi)) (n (and (pair? ids) (agent-tree--row t (car ids)))) (count (+ 1 (- hi lo)))
              (fold (if (agent-tree--open? t key (filter-map (lambda (id) (agent-tree--row t id)) (iota count lo)) keep #f) 'open 'closed)))
         (emit! key depth 'branch fold (list lo hi) (list count n)
-               (lambda () (list (one (list (pad depth) (sign fold) (dim "└─ left at a fork: ")) (if n (plain (agent-entry-text n)) "the rest of the turn") 'dired-dim
-                                     (list (dim (string-append "  " (agent-tree--count count "entry" "entries"))))))))
+               (lambda () (title (list (pad depth) (sign fold) (dim "└─ left at a fork: ")) (if n (plain (agent-entry-text n)) "the rest of the turn") 'dired-dim 4
+                                 (list (dim (string-append "  " (agent-tree--count count "entry" "entries")))))))
         (when (eq? fold 'open) (span lo hi (+ depth 1)))))
     (define (turn n end depth)
       (let* ((key (agent-entry-key n)) (fold (if (agent-tree--open? t key '() keep (eqv? (agent-entry-id n) newest)) 'open 'closed))
@@ -352,9 +363,9 @@
                (lambda ()
                  (cons '()
                        (if (eq? fold 'open) (flow lead (words n) 'ba-head #f (rest n))
-                           (list (one lead (plain (agent-entry-text n)) 'ba-head
-                                      (append (if (> count 0) (list (dim (string-append "  " (agent-tree--count count "entry" "entries")))) '())
-                                              (troubles n))))))))
+                           (title lead (plain (agent-entry-text n)) 'ba-head 4
+                                  (append (if (> count 0) (list (dim (string-append "  " (agent-tree--count count "entry" "entries")))) '())
+                                          (troubles n)))))))
         (when (eq? fold 'open) (parts (agent-tree--parts t (+ 1 (agent-entry-id n)) end) (+ depth 1) (eqv? (agent-entry-id n) newest)))))
     ;; PARTS at DEPTH: more than three quiet ones next to each other become one line, but not the last.
     (define (parts ps depth live?)
@@ -393,7 +404,7 @@
                  (let ((lead (list (pad depth) (sign fold))))
                    (cond ((not said) (list (append lead (cons (dim sum) (cdr tail)))))
                          ((eq? fold 'open) (flow lead (words said) #f #f (rest said)))
-                         (else (list (one lead (plain (agent-entry-text said)) #f tail)))))))
+                         (else (title lead (plain (agent-entry-text said)) #f 4 tail))))))
         ;; What failed is seen in a closed step too.
         (for-each (lambda (n) (when (or (eq? fold 'open) (> (agent-entry-errors n) 0)) (row n (+ depth 1) #f))) made)))
     (define (row n depth last?)
@@ -422,7 +433,7 @@
         (emit! key depth 'row fold (list n) (list (words n))
                (lambda ()
                  (let ((lead (append (list (pad depth) (sign fold)) (if (string=? from "") '() (list (dim from))))))
-                   (if (eq? fold 'closed) (list (one lead (plain (agent-tree--says n)) face '()))
+                   (if (eq? fold 'closed) (title lead (plain (agent-tree--says n)) face 4 '())
                        (flow lead (words n) face #f (rest n))))))))
     (define (call n depth)
       (let* ((crew (agent-tree--crew t n)) (failure (find agent-entry-error? (agent-tree--results t n))) (key (agent-entry-key n))
@@ -462,15 +473,15 @@
       (let* ((state (agent-state-words (agent-entry-state n))) (doing (agent-entry-doing n)) (busy? (equal? (agent-entry-state n) "running")) (kind (agent-entry-label n)))
         (emit! (agent-entry-key n) depth 'row #f (list n) (list n)
                (lambda ()
-                 (cons (one (list (pad depth) (if busy? '("◆ " . git-added) (dim "◇ "))) (agent-entry-text n) 'dired-header
-                            (append (if (member kind '("Agent" "")) '() (list (dim (string-append "  " kind))))
-                                    (if (string=? (car state) "") '()
-                                        (list "  " (cons (string-append (car state) (if (agent-entry-took n) (string-append " in " (agent-tree--span (agent-entry-took n))) "")) (cdr state))))
-                                    (troubles n)))
-                       (if (and busy? doing)
-                           (list (one (list (pad (+ depth 1)))
-                                      (string-append (if (string=? (vector-ref doing 0) "Assistant") "" (string-append (vector-ref doing 0) ": ")) (vector-ref doing 1)) 'dired-dim '()))
-                           '()))))))
+                 (append (title (list (pad depth) (if busy? '("◆ " . git-added) (dim "◇ "))) (agent-entry-text n) 'dired-header 4
+                                (append (if (member kind '("Agent" "")) '() (list (dim (string-append "  " kind))))
+                                        (if (string=? (car state) "") '()
+                                            (list "  " (cons (string-append (car state) (if (agent-entry-took n) (string-append " in " (agent-tree--span (agent-entry-took n))) "")) (cdr state))))
+                                        (troubles n)))
+                         (if (and busy? doing)
+                             (list (one (list (pad (+ depth 1)))
+                                        (string-append (if (string=? (vector-ref doing 0) "Assistant") "" (string-append (vector-ref doing 0) ": ")) (vector-ref doing 1)) 'dired-dim '()))
+                             '()))))))
     (define (top)
       (let* ((h (agent-tree--head t)) (state (agent-state-words (vector-ref h 2))) (trail (map car (vector-ref h 4))) (mail (agent-tree--mail t))
              ;; Why messages cannot be read is said when one is written.
@@ -478,7 +489,7 @@
                          (else #f))))
         (emit! "top" 0 'top #f '() (list (agent-tree--name t) (vector-ref h 1) state trail (agent-tree--notice t) deaf (null? (agent-tree--tops t)))
                (lambda ()
-                 (append (list (one '() (agent-tree--name t) 'ba-title (append (if (vector-ref h 1) (list (dim (string-append "  " (vector-ref h 1)))) '()) (list "  " state))))
+                 (append (title '() (agent-tree--name t) 'ba-title 4 (append (if (vector-ref h 1) (list (dim (string-append "  " (vector-ref h 1)))) '()) (list "  " state)))
                          (if (null? trail) '() (list (one (list (dim "started by ")) (string-join trail " › ") 'dired-dim '())))
                          (if (agent-tree--notice t) (flow '() (agent-tree--notice t) 'dired-dim #t '()) '())
                          (if deaf (flow '() deaf 'dired-dim #t '()) '())

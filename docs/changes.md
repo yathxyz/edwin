@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- An agent's history shows the title of a closed prompt, step or helper on up to four lines instead of cutting it at
+  one, and what follows it (time, calls, errors) goes on a line of its own where it does not fit.
+- An agent's history that is replaced while you read it changes at once, when all of it is there; one that cannot be
+  read whole does not open half. `r` keeps the full texts you asked for.
+- A start takes about half the work: the editor's modules and Scheme files are in the startup snapshot. The first use of
+  a feature after it costs more than before.
+- The command palette and the project file picker rank a project's files about 7 times while they arrive, not 41.
+
 ## 0.25.0
 
 - `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
