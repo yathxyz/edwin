@@ -1222,7 +1222,23 @@ test('a restarted edwind with another history under the same version numbers doe
   off();
   assert.equal(b.text, await serverText(id));
   assert.equal(setAside(b), 1, 'what was typed is kept beside it');
-  assert.deepEqual(kept.map(m => [m.buf, m.copy.text]), [[id, 'keep one two\n']]);
+  assert.deepEqual(kept.map(m => [m.buf, m.copy.text, m.why, m.base]), [[id, 'keep one two\n', 'snapshot', 'keep one\n']]);
+});
+
+test('two texts of one page set aside in the same second are two buffers', { timeout: 20000 }, async t => {
+  const id = note('aside-twice.md', 'keep\n'), b = await sync.open(id); show(b);
+  const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m)); t.after(off);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const [text, code] of [['one', 'stale_base'], ['two', 'read_only']]) {
+    const sock: FakeSocket = sync.sock, send = t.mock.method(sock, 'send', () => {}); // edwind never gets these edits
+    await type('A' + text); await keys('ESC');
+    send.mock.restore();
+    sock.onmessage!({ data: JSON.stringify({ t: 'error', buf: id, code, msg: 'refused' }) });
+    await settled(b);
+    assert.equal(b.text, 'keep\n');
+  }
+  assert.deepEqual(kept.map(m => [m.copy.text, m.why, m.base]), [['keepone\n', 'diverged', 'keep\n'], ['keeptwo\n', 'read-only', 'keep\n']]);
+  assert.notEqual(kept[0].copy, kept[1].copy);
 });
 
 test('text that edwind had not yet saved when it ended reaches the file after the restart, without another key', { timeout: 60000 }, async () => {

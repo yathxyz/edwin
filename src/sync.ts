@@ -567,7 +567,7 @@ function finishSnap(b: SyncBuffer) {
     return;
   }
   /* A snapshot replaces the replica: edits the server never acknowledged are kept aside (R7.14, R7.18). */
-  offlineCopy(b, 'the server sent a fresh copy');
+  offlineCopy(b, 'snapshot', 'the server sent a fresh copy');
   discardPending(b); b.hist = [];
   const first = b.sver < 0;
   s.replicaVer = undefined;
@@ -871,7 +871,7 @@ function divergence(b: SyncBuffer, why: string) {
   b.sync.replicaVer = undefined;
   console.warn('edwin sync: divergence on', b.id, why);
   Ed.message(`${b.name}: ${why}; reloading it from edwind`);
-  offlineCopy(b, why);
+  offlineCopy(b, 'diverged', why);
   discardPending(b);
   reopen(b, why, { snap: true });
 }
@@ -879,14 +879,16 @@ function discardPending(b: SyncBuffer) {
   b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
   finishQueuedEdits(b, false);
 }
-function offlineCopy(b: SyncBuffer, why: string) {
+/* CODE says for a page why B's text is set aside, REASON says it to the reader. */
+function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' | 'no-writer', reason: string) {
   if (!b.inflight && !b.queue.length && !b.sync.untrackedLocal) return null;
   b.sync.untrackedLocal = false;
-  const name = `${b.name}~offline-${timeTag()}`;
+  const name = String(L.call('generate-new-buffer-name', [`${b.name}~offline-${timeTag()}`])); // Two in one second are two buffers.
   const nb = Ed.getBufferCreate(name);
   nb.text = b.rope.toString(); nb.modified = true; nb.mode = b.mode;
-  Ed.message(`${b.name}: your unsent edits are kept in ${name} (${why})`);
-  sync.emit('kept-aside', { buf: b.id, copy: nb }); // A page that shows neither the echo area nor the buffer list can show it.
+  Ed.message(`${b.name}: your unsent edits are kept in ${name} (${reason})`);
+  /* For a page that shows neither the echo area nor the buffer list. BASE: the last text edwind acknowledged. */
+  sync.emit('kept-aside', { buf: b.id, copy: nb, why: code, base: String(b.sync.sverText) });
   return nb;
 }
 function reopen(b: SyncBuffer, why: string, opts: { snap?: boolean } = {}) {
@@ -1719,7 +1721,7 @@ function imageQuery(from: number) {
   });
 }
 function refuseWriter(reason: string) {
-  for (const b of sync.buffers.values()) offlineCopy(b, reason);
+  for (const b of sync.buffers.values()) offlineCopy(b, 'no-writer', reason);
   Ed.message(reason);
   failBootstrap(reason);
 }
@@ -1760,7 +1762,7 @@ function onError(msg: SyncErrorMsg) {
       break;
     case 'recovery_required':
     case 'read_only':
-      if (b) { Ed.message(`${b.name} is read-only: ${(b.meta && b.meta.readOnly) || msg.msg}`); b.readOnly = true; if (b.inflight || b.queue.length) { offlineCopy(b, 'read-only'); reopen(b, 'read_only', { snap: true }); } }
+      if (b) { Ed.message(`${b.name} is read-only: ${(b.meta && b.meta.readOnly) || msg.msg}`); b.readOnly = true; if (b.inflight || b.queue.length) { offlineCopy(b, 'read-only', 'read-only'); reopen(b, 'read_only', { snap: true }); } }
       else Ed.message(msg.msg || 'read-only');
       break;
     case 'shutting_down': sync.backoff = Math.max(sync.backoff, BACKOFF_MIN); Ed.message('edwind is stopping; reconnecting'); break;
@@ -2846,7 +2848,7 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
     const transfer = pending as SyncTransfer;
     if (Array.isArray(pending)) {
       importPending(pending);
-      for (const b of sync.buffers.values()) { offlineCopy(b, 'no writer credential'); discardPending(b); b.sver = -1; }
+      for (const b of sync.buffers.values()) { offlineCopy(b, 'no-writer', 'no writer credential'); discardPending(b); b.sver = -1; }
     } else if (transfer.writer && transfer.resume && Number.isSafeInteger(transfer.guardHigh) && transfer.guardHigh >= 0) {
       sync.cid = transfer.writer; resumeCredential = transfer.resume; guardHigh = transfer.guardHigh;
       importPending(transfer.buffers);
