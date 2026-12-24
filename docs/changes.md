@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Typing in a big file takes much less work: crash recovery writes the edits instead of the whole text five times a
+  second, and the word list for completion is made again only every few seconds. In a 13 MB log a key costs about 7 ms of
+  processor time instead of about 150.
+- Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
+  20 MB larger for it.
+
+## 0.26.1
+
+- Releases are for Linux only from this version on. The last Windows build is 0.26.0.
 - What you type while edwind restarts stays. When the answer to the edit before it was lost with the connection, the
   page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
   journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
