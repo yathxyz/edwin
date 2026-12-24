@@ -442,28 +442,29 @@ machine. Anonymous resident memory in MiB; "new" is 5341cf28.
 
 ### Waiting for the disk
 
-Until 0.27.0 all of Edwin's own state was written on the thread that handles the keys, and each write waits until the disk has it
+Until 0.28.0 all of Edwin's own state was written on the thread that handles the keys, and each write waits until the disk has it
 (`fsync` of the file and of its folder). Typing one word of nine letters into a file of 2,000 lines made 17 such waits: the recovery
 record, the file's undo history (`file-history`) and the settings store (`storage.json`, also after a search). On a quiet disk a wait
 takes about 1 ms and nobody feels it. On a busy one the keys wait as long as the disk does. A watch of 40 minutes with 5341cf28 and
 0.24.0 (26,505 keys in each of three editors) found eleven keys that waited longer than 0.4 s, the longest 1.2 s. In ten of them the key
 thread slept in the file system: in `fsync`, but also in opening, writing and renaming a file. The eleventh is not explained.
 
-After 0.27.0 one thread (`edwin-state`, `native/src/state_io.rs`) writes the undo history and the settings, in the order they were asked for.
+After 0.28.0 one thread (`edwin-state`, `native/src/state_io.rs`) writes the undo history and the settings, in the order they were asked for.
 
 - At most one write of each kind is under way. What changes meanwhile goes with the next one, so a slow disk piles nothing up.
 - Quitting, restarting, suspending and a termination signal wait for the last write.
 - Recovery still writes on the key thread: its promise is that the text is safe. Its share of the waits is therefore still there.
 - `:w` no longer waits for the history record. A kill right after it can lose the last step of the history, not the file.
-- Git status reads directories only while no such write is under way, for the state folder may lie in the repository.
+- With the state folder inside the repository, Git status reads directories only while no such write is under way: a rename
+  within its pass over them would refuse the status.
 
 The released 0.27.0 against the change:
 
 |Slow disk|0.27.0|Change|
 |---|---:|---:|
-|every `fsync` 300 ms longer (strace), 96 keys typed: all waits|41.2 s|12.2 s|
-|the same, longest wait|1.48 s|0.36 s|
-|the same, median|195 ms|14 ms|
+|every `fsync` 300 ms longer (strace), 96 keys typed: all waits|41.0 s|11.6 s|
+|the same, longest wait|1.50 s|0.30 s|
+|the same, median|192 ms|6 ms|
 |disk kept busy, 12 minutes: keys that waited over 0.4 s|53 of 8,370|32 of 8,680|
 |the same, sum of these waits|40.2 s|22.9 s|
 |the same, longest wait|2.28 s|1.79 s|
@@ -472,6 +473,9 @@ The released 0.27.0 against the change:
 - The busy disk had 256 MB written and synced every five seconds, and small files made, synced and renamed without a pause. Both editors
   ran side by side, one run. What the key thread waited for was recorded, but not for which file.
 - The watch did not cover an editor attached to `edwind`, an agent hub or a language server.
+- On a quiet disk typing costs what it did: ten rounds in eight files, instructions within 3% and no difference in time. Pin both builds
+  to cores of one kind (`taskset`) for this. Left free on a processor with fast and slow cores, five rounds showed a difference that
+  0.27.0 entered twice did not confirm.
 
 ### Looked at and left alone
 
