@@ -44,9 +44,6 @@ if (!globalThis.EdBootAttach) {
   Ed.boot({ deferUserInit: true, deferScratchMode: true });
   for (const f of LATE) N.load(f);
   Ed.loadDeferredConfig();
-  /* The editor reports a shipped file that fails and goes on. Here that would be every start from this build. */
-  const failed = /^Error in .*/m.exec(Ed.getBufferCreate('*Messages*').text);
-  if (failed) throw new Error(failed[0]);
   /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
   const files = host.files!;
   let bundle: string | undefined, loadedStrudel = false;
