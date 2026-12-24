@@ -230,7 +230,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     }
     return `${this.config.url}/v1/${route}`;
   }
-  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void): Promise<Json> {
+  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void, dispatched?: () => void): Promise<Json> {
     const url = this.apiURL(method, route);
     if (this.stopped) throw new Error('Agent sessions are stopped');
     const token = this.token(), generation = this.generation;
@@ -243,6 +243,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     try {
       beforeDispatch?.(); // Persist intent only after all local preflight checks pass.
       op = this.host.http.open(url, method, headers, data, { stream: false, timeoutMs: REQUEST_TIMEOUT, maxBytes: RESPONSE_LIMIT });
+      dispatched?.();
       this.requests.add(op);
       const reply = op.response.then(async res => {
         const chunks: string[] = [];
@@ -708,7 +709,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     // Forgetting one of these could send its words twice, so a new one is refused instead.
     if (this.unanswered.size >= REGISTRY_LIMIT && !this.unanswered.has(what)) throw new Error(`Nothing was sent: ${REGISTRY_LIMIT} messages have no answer yet`);
     try {
-      const reply = await this.request('POST', route, { ...said, ...more, key }, () => { this.unanswered.set(what, key); });
+      const reply = await this.request('POST', route, { ...said, ...more, key }, undefined, () => { this.unanswered.set(what, key); });
       this.unanswered.delete(what); return reply;
     } catch (e) {
       if (refused(e)) this.unanswered.delete(what);

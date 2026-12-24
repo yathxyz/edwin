@@ -1366,6 +1366,16 @@ test('nor does a message that the hub has no way to take', async t => {
   stub.messages.set('o_x', inbox); await backend.message('o_x', 'hello');
 });
 
+test('nor does one whose request could not be made', async t => {
+  const stub = await new FakeAgentHub().start(); stub.report('o_x'); const inbox = stub.messages.get('o_x')!;
+  const backend = new AgentSessions({ cfg: { agentHub: { url: stub.url, tokenFile: '/unused', steer: true } }, buffers: { on: () => () => {} }, log: { debug() {} }, clients: [],
+    auth: { agent: { readCredential: () => stub.token } } } as unknown as Server);
+  t.after(async () => { backend.stop(); await stub.stop(); });
+  const made = t.mock.method(http, 'request', () => { throw new Error('no request today'); });
+  for (let i = 0; i < 1024; i++) await assert.rejects(backend.message('o_x', `unmade ${i}`), { message: 'no request today' });
+  made.mock.restore(); await backend.message('o_x', 'again'); assert.deepEqual(inbox.messages.map(m => m.text), ['again']);
+});
+
 test('a running turn is a daemon job: a second frame connection cancels it from its job list, once, at its incarnation', async t => {
   const hub = await new FakeAgentHub().start(), dir = makeDir();
   const tokenFile = path.join(dir.root, 'api-token'); fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });
