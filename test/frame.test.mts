@@ -994,6 +994,22 @@ test('R6.15-R6.18 undo by group: u takes a whole group back, C-r redoes, a parti
   w.close();
 });
 
+test('text of ours that another writer deleted and brought back is ours to undo', async t => {
+  const id = note('undo-returned.md', 'abc\n');
+  const b = await sync.open(id); show(b);
+  await type('iXY'); await keys('ESC'); await settled(b);
+  await type('$aZ'); await keys('ESC'); await settled(b);
+  assert.equal(b.text, 'XYabcZ\n');
+  const w = await client(); t.after(() => w.close()); await w.open(id);
+  assert.equal((await w.edit(id, b.sver, [[5, 'Z', '']], { g: 'cut' })).t, 'ack');
+  assert.equal((await w.edit(id, b.sver + 1, [[5, '', 'Z']], { g: 'back', of: 'cut' })).t, 'ack');
+  await until(() => b.hist.at(-1)!.cid !== sync.cid && b.text === 'XYabcZ\n', 'both remote edits');
+  await keys('u'); await settled(b);
+  assert.equal(b.text, 'XYabc\n', 'the newest text of ours goes first');
+  await keys('u'); await settled(b);
+  assert.equal(b.text, 'abc\n');
+});
+
 test('shared multicursor undo and redo restore points through another writer’s edit', async t => {
   const id = note('undo-cursors.txt', 'aa\nbb\n');
   const b = await sync.open(id); show(b);
