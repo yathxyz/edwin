@@ -83,7 +83,7 @@ function logPath() {
   return logFile;
 }
 const show = (a: unknown) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack || a.message) : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })());
-const log = (level: string) => (...a: unknown[]) => { try { N.appendFile(logPath(), `${new Date().toISOString()} ${level} ${a.map(show).join(' ')}\n`); } catch (e) { /* no log */ } };
+const log = (level: string) => (...a: unknown[]) => { try { N.appendFile(logPath(), `${new Date().toISOString()} ${level} ${a.map(show).join(' ').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ')}\n`); } catch (e) { /* no log */ } };
 globalThis.console = { log: log('info'), info: log('info'), warn: log('warn'), error: log('error'), debug: () => {}, trace: log('trace') };
 
 /* ---------- text and randomness ---------- */

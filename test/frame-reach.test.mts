@@ -9,9 +9,11 @@ import { test, describe, before, after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { Terminal, changed, clearEnvironment, machine, mark, marksIn, otherMachine, program, tree } from './frame-reach.mts';
 import type { Machine, Other } from './frame-reach.mts';
+import type { Msg } from './edit-client.mts';
 
 clearEnvironment();
 const edwin = program();
@@ -525,6 +527,39 @@ describe('control codes from the other side', options, () => {
   test('no C1 character at all', () => assert.equal(run.term.out.toString('utf8').match(/[\x80-\x9f]/), null));
 });
 
+/* The program prints what the other side says without a frame, too: when it ends, and as the answer to -e. */
+describe('control codes in what the program prints', options, () => {
+  const HOSTILE = '\x1b]52;c;QkFJVA==\x07\x1b]0;title\x07\x9b5m\rshown', WELCOME = { t: 'welcome', proto: 1, boot: 'b', imageEpoch: 'i', writer: 'b'.repeat(32), resume: 'c'.repeat(64), caps: { guardedEdit: true, writerIdentity: true, bootstrap: true } };
+  /* What an edwind answers to a message; the first is a ping, and -e then says hello and calls. */
+  const answers: Record<string, { args: string[]; status: number; answer(m: Msg): string }> = {
+    'a first answer that is no edwind': { args: [], status: 1, answer: () => HOSTILE },
+    'a refusal during the start': { args: [], status: 70, answer: () => `${JSON.stringify(WELCOME)}\n${JSON.stringify({ t: 'error', code: 'writer_replaced', msg: HOSTILE })}` },
+    'a value': { args: ['-e', 'x'], status: 0, answer: m => JSON.stringify(m.t === 'hello' ? WELCOME : { t: 'result', rid: m.rid, value: HOSTILE }) },
+    'an error report': { args: ['-e', 'x'], status: 1, answer: m => JSON.stringify(m.t === 'hello' ? WELCOME : { t: 'result', rid: m.rid, error: { report: HOSTILE } }) },
+    'an error message': { args: ['-e', 'x'], status: 1, answer: m => JSON.stringify(m.t === 'hello' ? WELCOME : { t: 'error', msg: HOSTILE }) },
+  };
+  for (const [name, { args, status, answer }] of Object.entries(answers)) test(name, async () => {
+    const near = await machine(), socket = path.join(near.run, 'other.sock');
+    const server = net.createServer(s => {
+      let rest = '';
+      s.on('error', () => {});
+      s.on('data', d => {
+        const lines = (rest + d).split('\n'); rest = lines.pop()!;
+        for (const line of lines) { const m = JSON.parse(line); s.write((m.t === 'ping' && name !== 'a first answer that is no edwind' ? JSON.stringify({ t: 'pong', rid: m.rid }) : answer(m)) + '\n'); }
+      });
+    });
+    await new Promise<void>(resolve => { server.listen(socket, resolve); });
+    const term = new Terminal(edwin.file, ['--remote', `box:${socket}`, ...args], { cwd: near.work, env: near.env });
+    try {
+      await term.until('what the other side said', () => term.out.includes('shown'));
+      assert.equal(await term.exited, status);
+      const out = term.out.toString('utf8');
+      assert.doesNotMatch(out, /\x1b\]52;|\x1b\]0;title|[\x80-\x9f]|\rshown/);
+      if (fs.existsSync(near.env.EDWIN_LOG)) assert.doesNotMatch(fs.readFileSync(near.env.EDWIN_LOG, 'utf8'), /[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    } finally { await term.close(); server.close(); await near.close(); }
+  });
+});
+
 /* ---------- what must still work ---------- */
 describe('what the person does in the frame', options, () => {
   const ESCAPE = '\x1b[27u', edit = (text: string) => `ggO${text}${ESCAPE}`;
@@ -617,7 +652,9 @@ describe('what the person does in the frame', options, () => {
 (define-command (copy-key) (kill-new "one\\ntwo\\n") (message "said by the other side") (run-with-timer 0.3 #f (lambda () (kill-new "after the key") (message "said later"))))
 (global-set-key "<f5>" 'copy-key)
 (define-command (copy-and-leave) (kill-new "last") (kill-emacs))
-(global-set-key "<f6>" 'copy-and-leave)`, baits, ['a.md']);
+(global-set-key "<f6>" 'copy-and-leave)
+(define-command (say-key) (message "typed soon after"))
+(global-set-key "<f7>" 'say-key)`, baits, ['a.md']);
     const copied = () => [...run.term.out.toString('latin1').matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)/g)].map(m => Buffer.from(m[1], 'base64').toString());
     try {
       await run.term.shows('Some text');
@@ -626,14 +663,23 @@ describe('what the person does in the frame', options, () => {
       assert.deepEqual(copied(), []);
       const from = run.term.out.length;
       await run.term.shows('2 lines put on the clipboard', F5);
-      await pause(800);
+      run.term.type(F7);
+      await pause(2100);
       assert.deepEqual(copied(), ['one\ntwo\n']);
-      assert.doesNotMatch(run.term.tail(from), /said/);
-      await run.term.shows('said later', 'l');
+      assert.doesNotMatch(run.term.tail(from), /said|typed soon/);
+      await run.term.shows('typed soon after', F7);
       const left = run.term.out.length;
       run.term.type(F6);
       await run.term.exited;
       assert.match(run.term.out.subarray(left).toString().split('\x1b[?1049l')[1], /1 line put on the clipboard/);
+    } finally { await stop(run); }
+  });
+  test('a copy by the key that suspends the frame is announced at the shell', async () => {
+    const run = await start('remote', () => `(define-command (copy-and-stop) (kill-new "stopped") (suspend-frame)) (global-set-key "<f5>" 'copy-and-stop)`, baits, ['a.md']);
+    try {
+      await run.term.shows('Some text');
+      run.term.type(F5);
+      await run.term.until('the shell', () => /1 line put on the clipboard/.test(run.term.out.toString().split('\x1b[?1049l')[1]?.split('\x1b[?1049h')[0] ?? ''));
     } finally { await stop(run); }
   });
   test('a link does not open: a key puts its address on the clipboard', async () => {

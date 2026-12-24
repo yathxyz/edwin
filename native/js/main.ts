@@ -317,13 +317,15 @@ if (gui) globalThis.EdGui.installSettings();
 
 /* ---------- the clipboard of a frame attached over ssh ----------
    Its Scheme writes the clipboard only while a key or a click of the person is handled, and the program says so on the
-   last row, over whatever the frame draws there, until the next key or click. Its Scheme never reads the clipboard: the
-   window's paste key and middle button hand the text over as a terminal's paste arrives. */
-let notice = '';
+   last row, over whatever the frame draws there, until a later key or click, and at the shell when the frame leaves the
+   terminal before that. Its Scheme never reads the clipboard: the window's paste key and middle button hand the text
+   over as a terminal's paste arrives. */
+let notice = '', copyUntil = 0;
 const ACT_MS = 5000;                                     // how long one key or click may take to write it
+const NOTICE_MS = 2000;                                  // how long the notice stays at least, whatever is typed
 function guardClipboard(screen: EdDisplayBackend) {
   const { clipboard, loadImage, ...rest } = screen;
-  let last: EdDisplayModel | null = null, act = 0, until = 0;
+  let last: EdDisplayModel | null = null, act = 0, noticed = 0;
   const draw = () => {
     if (!last) return;
     if (!notice) { screen.draw(last); return; }
@@ -334,15 +336,16 @@ function guardClipboard(screen: EdDisplayBackend) {
   backend = { ...rest, draw(m) { last = m; draw(); },
     ...(loadImage && { async loadImage(path) { try { return await loadImage(H.reach(path)); } catch (e) { return { error: e.message }; } } }) };
   host.onClipboard = (s, what = '') => {
-    if (N.now() > until || !copy(s)) return false;
+    if (N.now() > copyUntil || !copy(s)) return false;
     const n = s.split(/\r\n|[\r\n]/).length - (/[\r\n]$/.test(s) ? 1 : 0);
     notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard${what}`;
+    noticed = N.now();
     draw();
     return true;
   };
   return (ev: EdDisplayEvent) => {
     const down = ev.type === 'key' || (ev.type === 'mouse' && ev.action === 'down');
-    if (down && notice) { notice = ''; draw(); }
+    if (down && notice && N.now() - noticed >= NOTICE_MS) { notice = ''; draw(); }
     const paste = ev.type === 'key' ? ev.key === '<cmd:system-clipboard-yank>' && 'clipboard'
       : down && ev.button === 1 && clipboard?.primary && 'primary';
     if (paste && clipboard) {
@@ -351,9 +354,9 @@ function guardClipboard(screen: EdDisplayBackend) {
     }
     if (!down && !(ev.type === 'mouse' && ev.action === 'up')) { Ed.display.input(frame!, ev); return; }
     const mine = ++act;
-    until = N.now() + ACT_MS;
+    copyUntil = N.now() + ACT_MS;
     Ed.display.input(frame!, ev);
-    void Ed.whenIdle().then(() => { if (mine === act) until = 0; });
+    void Ed.whenIdle().then(() => { if (mine === act) copyUntil = 0; });
   };
 }
 const guarded = remote ? guardClipboard(backend) : undefined;
@@ -362,7 +365,7 @@ const input = guarded ?? ((ev: EdDisplayEvent) => Ed.display.input(frame!, ev));
 let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
 function leaveTerminal() {
   if (!terminalActive) return;
-  out(enc!.leave());
+  out(enc!.leave() + (notice && notice + '\r\n'));
   terminalActive = false;  // The command loop can still redisplay before the native loop returns.
 }
 function finish(code: number, why?: string, restart = false) {
@@ -377,7 +380,7 @@ function finish(code: number, why?: string, restart = false) {
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (why && windows) N.eprint(why + '\n');
-  if (notice) N.eprint(notice + '\n');   // a copy by the key that ended the program
+  if (gui && notice) N.eprint(notice + '\n');   // a copy by the key that ended the program
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
   N.exit(code, restart);
@@ -418,7 +421,8 @@ Ed.hooks.suspendFrame = () => {
   if (exiting) return;
   if (!gui && windows) { Ed.message('Shell suspend is not supported on Windows'); return; }
   try { host.suspend!(); } catch (e) { console.error(e); }
-  if (gui) { screen!.iconify(); return; }
+  copyUntil = 0;
+  if (gui) { if (!notice) screen!.iconify(); return; }
   leaveTerminal();
   try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
   finally {
