@@ -21,6 +21,7 @@
 (function () {
 'use strict';
 const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
+globalThis.__native.thaw();   // before anything here sets a timer, which it would move with the snapshot's
 const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); col: +LINE:COL's COL, in characters
    from 1; files: with -e, the FORMs (every argument after it, and a FILE before it too, as emacsclient takes them);
@@ -296,7 +297,6 @@ N.load('native/module-manager');
 if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
 const host = globalThis.EdHost;
 host.init!();
-globalThis.__native.thaw();
 host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();
