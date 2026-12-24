@@ -2848,6 +2848,7 @@ function bootFrame() {
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
+  if (E.booted && !frameBooted) throw new Error('Ed.bootServed: Edwin has already booted alone');
   if (frameBooted && sources) throw new Error('Ed.bootServed: the frame has already booted from other sources');
   sync.booted = true;
   if (sources) { host.sources = sources; host.config = name => (Object.prototype.hasOwnProperty.call(sources, name) ? sources[name] : null); }

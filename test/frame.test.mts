@@ -59,10 +59,16 @@ test('a legacy welcome rejects boot instead of leaving an online, unready frame'
 
 test('only a frame that booted as one may connect without booting', { timeout: 20000 }, async t => {
   const transport = () => { throw new Error('offline'); };
-  const standalone = freshFrame().Ed, frame = freshFrame().Ed;
+  const { Ed: standalone, L } = freshFrame(), frame = freshFrame().Ed;
   t.after(() => { standalone.sync.shutdown(); frame.sync.shutdown(); });
   standalone.boot();
-  await assert.rejects(standalone.bootServed({ transport }), /already booted/);
+  const { host } = standalone, { config } = host;
+  Object.assign(host, { kind: 'browser' });
+  const { storage } = host;
+  await assert.rejects(standalone.bootServed({ sources: {}, transport }), /already booted/);
+  assert.equal(host.storage, storage, 'the refused call changed nothing');
+  assert.equal(host.config, config);
+  assert.equal(L.evalText("(bound? '%image-server?)"), false);
   frame.bootFrame();
   await assert.rejects(frame.bootServed({ sources: {}, transport }), /already booted from other sources/);
 });
