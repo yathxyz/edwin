@@ -1,15 +1,15 @@
 # Edwin release highlights
 
-## 0.26.1
+## Unreleased
 
 - What you type while edwind restarts stays. When the answer to the edit before it was lost with the connection, the
   page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
   journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
 - Text that edwind had not yet saved when it ended is saved after the restart, without another key.
 - Typed text that edwind had not confirmed is also kept in such a buffer when the shared buffer was killed or could not
-  be opened again. Two texts kept in the same second no longer share one buffer.
+  be opened again, and typing stays when its file is renamed. Two texts kept in the same second no longer share one buffer.
 
-## Unreleased
+## 0.26.0
 
 - An agent's history shows the title of a closed prompt, step or helper on up to four lines instead of cutting it at
   one, and what follows it (time, calls, errors) goes on a line of its own where it does not fit.

@@ -198,7 +198,7 @@ export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number
 export interface SnapMsg { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: Meta; more?: true }
 export interface ChunkMsg { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean }
 export type MetaMsg = { t: 'meta'; buf: string } & Meta;
-export interface MovedMsg { t: 'moved'; buf: string; to: string }
+export interface MovedMsg { t: 'moved'; rid?: string; buf: string; to: string }
 export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number; guarded?: true }

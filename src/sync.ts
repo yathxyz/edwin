@@ -29,7 +29,7 @@ type SyncOpenedMsg = { t: 'opened'; rid?: string; buf: string; ver: number; inca
 type SyncSnapMsg = { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: SyncMeta; more?: true };
 type SyncChunkMsg = { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean };
 type SyncMetaMsg = { t: 'meta'; buf: string } & SyncMeta;
-type SyncMovedMsg = { t: 'moved'; buf: string; to: string };
+type SyncMovedMsg = { t: 'moved'; rid?: string; buf: string; to: string };
 type SyncKilledMsg = { t: 'killed'; buf: string };
 type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number };
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
@@ -1474,6 +1474,7 @@ function rangeRects(w: EdWindow, from: number, to: number) {
 /* ---------- moved, killed, display ---------- */
 function onMoved(msg: SyncMovedMsg) {
   const b = bufOf(msg); if (!b) return;
+  if (msg.rid && msg.rid !== b.sync.opening) return; // The answer to an open of a replica closed since, not of its namesake.
   sync.buffers.delete(b.id);
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source moved');
   /* This tab already holds a replica of the new id (an open of an old id edwind sent on): that one stays, and the
