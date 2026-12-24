@@ -1333,7 +1333,7 @@ CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was
 for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode'])
   CMD(mode, '', '', `Switch the current buffer to ${Ed.MODE_NAMES[mode]} mode.`, () => Ed.switchMajorMode(cur(), mode));
 /* What is current after a scope that began in B, a live buffer then if LIVE. */
-const currentAgain = (b: EdBuffer, live: boolean) => { E.current = live && !Ed.bufferLive(b) ? E.win! : b; };
+const currentAgain = (b: EdBuffer, live: boolean) => { E.current = live && !Ed.bufferLive(b) ? E.mini ? E.minibuf : E.win! : b; };
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current, live = Ed.bufferLive(w);
   try { return L.apply(f, []); }

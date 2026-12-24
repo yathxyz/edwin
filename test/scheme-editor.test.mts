@@ -232,6 +232,12 @@ test('no scope and no batch of edits goes on in a buffer that its change hook ki
   ed.Ed.hooks.applied = (_b: unknown, ops: unknown) => { seen.push(ops); };
   try { assert.throws(() => ed.Ed.applyOps(b, [[0, 3, ''], [0, 0, 'Z']]), /change hook killed/); } finally { ed.Ed.hooks.applied = applied; }
   assert.deepEqual(seen, [[[0, 'abc', '']]], 'the edit made before the hook ended the batch is handed on'); left(b);
+  b = await doomed('abc'); const quit: unknown[] = [];
+  ev("(define (stop . _) (when (= (point-max) 2) (remove-hook! 'after-change-functions stop) (keyboard-quit))) (add-hook! 'after-change-functions stop)");
+  ed.Ed.hooks.applied = (_b: unknown, ops: unknown) => { quit.push(ops); };
+  try { assert.throws(() => ed.Ed.applyOps(b, [[0, 1, ''], [0, 1, '']])); } finally { ed.Ed.hooks.applied = applied; }
+  assert.equal(b.text, 'c'); assert.deepEqual(quit, [[[0, 'a', ''], [0, 'b', '']]], 'so is the one after which C-g came');
+  ev('(erase-buffer)');
 });
 
 test('the change hooks after the one that killed the buffer do not run in another buffer', async () => {

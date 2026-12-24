@@ -2954,7 +2954,7 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
         signal('user-error', 'A checked change hook must be synchronous');
     } else runHookSafely(name, args, () => live && !bufferLive(b));
   }
-  finally { inChangeHook = false; E.current = saved && !bufferLive(save) ? E.win! : save; }
+  finally { inChangeHook = false; E.current = saved && !bufferLive(save) ? E.mini ? E.minibuf : E.win! : save; }
   if (live && name === 'before-change-functions') checkHookLeft(b);
 }
 function checkHookLeft(b: EdBuffer) { if (!bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`); }
@@ -3050,7 +3050,7 @@ function beginTimerEdit(b: EdBuffer) {
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
    the buffer first: WHOLE lacks that edit, which is in the log. */
-function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
+function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdAppliedOp[], whole?: string) {
   const ver = b.ver;
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
@@ -3064,9 +3064,9 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   if (removed || ins) {
     const entry = b.log[b.log.length - 1];
     shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+    out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
-  return removed;
 }
 /* The one way text changes (R6.8): OPS, an array of [pos, del, ins] applied in order, change the rope,
    shift every marker, append to the log, run the change hooks with (edit-origin) = ORIGIN (local when
@@ -3104,8 +3104,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
     withOrigin(eff, () => {
       for (const op of ops) {
         const pos = op[0], n = typeof op[1] === 'string' ? op[1].length : op[1], ins = op[2];
-        const removed = editOne(b, pos, n, ins, whole);
-        if (removed || ins) out.push([pos, removed, ins]);
+        editOne(b, pos, n, ins, out, whole);
         if (live && !bufferLive(b)) break;
       }
     });

@@ -187,7 +187,7 @@
          (if (every (lambda (k) (= (vector-ref at k) (vector-ref now k))) '(0 1 2)) ""
              (format #f "~a ~a " (vector-ref at 2) (vector-ref agent-tree--months (vector-ref at 1))))
          (two (vector-ref at 3)) ":" (two (vector-ref at 4))))))
-(define (agent-tree--today) (vector-ref (decode-wall-time (current-time) 'local) 2))
+(define (agent-tree--today) (let ((now (decode-wall-time (current-time) 'local))) (map (lambda (k) (vector-ref now k)) '(0 1 2))))
 (define (agent-tree--span ms)
   (let ((s (max 0 (inexact->exact (round (/ ms 1000))))))
     (cond ((< s 60) (format #f "~as" s))
@@ -432,7 +432,7 @@
       (let* ((key (agent-entry-key n))
              (long? (or (agent-entry-more? n) (> (string-length (words n)) (- width (* 2 depth) 2 (string-length from))) (string-index (words n) #\newline)))
              (fold (and long? (if (agent-tree--open? t key (agent-tree--kept t key (list n)) keep open?) 'open 'closed))))
-        (emit! key depth 'row fold (list n) (list (words n))
+        (emit! key depth 'row fold (list n) (list (words n) from)
                (lambda ()
                  (let ((lead (append (list (pad depth) (sign fold)) (if (string=? from "") '() (list (dim from))))))
                    (if (eq? fold 'closed) (title lead (plain (agent-tree--says n)) face 4 '())
@@ -498,7 +498,7 @@
                          (if (null? (agent-tree--tops t)) (list '() (list (dim "Nothing said yet"))) '()))))))
     ;; What the owner sent and the agent's own record does not show yet.
     (define (mail to r)
-      (emit! (string-append "mail:" (vector-ref r 0)) 0 'mail #f (list r) (list r)
+      (emit! (string-append "mail:" (vector-ref r 0)) 0 'mail #f (list r) (list r (agent-tree--clock (vector-ref r 2)) (agent-receipt-words r))
              (lambda ()
                (append (list '())
                        (flow (list "  " (dim (string-append (agent-tree--clock (vector-ref r 2)) "  You" (if to (string-append " to " to) "") ": "))) (vector-ref r 1) 'ba-head #f '())
@@ -527,7 +527,7 @@
 ;; that row, and with FOLLOW? those on the last node go on to the new last one.
 (define (agent-tree--render! t #!optional to follow?)
   (with-current-buffer (agent-tree--buffer t)
-    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (agent-tree--width t))
+    (let* ((windows (agent-tree--windows t)) (drawn (agent-tree--drawn t)) (width (agent-tree--width t)) (today (agent-tree--today))
            (last (and (pair? (agent-tree--items t)) (agent-tree--last-key t)))
            (points (map (lambda (w) (cons w (agent-tree-key (window-point w)))) windows))
            (following (if (and follow? (not (mark-active?))) (filter (lambda (p) (equal? (cdr p) last)) points) '()))
@@ -548,7 +548,7 @@
       (for-each (lambda (key) (unless (hash-table-contains? keys key) (hash-table-delete! drawn key))) (hash-table-keys drawn))
       (agent-tree--items! t (map car laid))
       (agent-tree--columns! t width)
-      (agent-tree--day! t (agent-tree--today))
+      (agent-tree--day! t today)
       (for-each (lambda (p) (set-window-point! (car p) (agent-tree--start (agent-tree--last-key t)))) following)
       (when to (goto-char (agent-tree--start (agent-tree--shown t to))))
       (when (agent-tree--at-last? t) (agent-tree--new! t 0))
@@ -629,7 +629,7 @@
             (still? (and (string=? (vector-ref page 0) (agent-tree--seen t)) (string=? (vector-ref page 0) (agent-tree--revision t))
                          (equal? (vector-ref page 5) (agent-tree--head t)) (equal? (vector-ref page 7) (agent-tree--notice t))
                          (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))
-                         (eqv? (agent-tree--day t) (agent-tree--today))))
+                         (equal? (agent-tree--day t) (agent-tree--today))))
             (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
        (define (done revision)
          (agent-tree--busy! t #f) (agent-tree--seen! t revision)

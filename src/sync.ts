@@ -77,7 +77,7 @@ type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease; cancel?: EdPromptCancel };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
-type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number };
+type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
 type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number };
@@ -2871,7 +2871,7 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
       importPending(pending);
       for (const b of sync.buffers.values()) { offlineCopy(b, 'no-writer', 'no writer credential'); discardPending(b); b.sver = -1; }
     } else if (transfer.writer && transfer.resume && Number.isSafeInteger(transfer.guardHigh) && transfer.guardHigh >= 0) {
-      sync.cid = transfer.writer; resumeCredential = transfer.resume; guardHigh = transfer.guardHigh;
+      sync.cid = transfer.writer; resumeCredential = transfer.resume; guardHigh = transfer.guardHigh; groupCount = transfer.groups || 0;
       importPending(transfer.buffers);
     }
   }
@@ -2908,7 +2908,7 @@ function exportPending() {
   const out: SyncPending[] = [];
   for (const b of sync.buffers.values()) if (b.inflight || b.queue.length) out.push({ buf: b.id, sver: b.sver, incarnation: b.sync.incarnation, sverText: String(b.sync.sverText), seq: ordinarySeq, inflight: b.inflight, queue: b.queue });
   return out.length && sync.cid && resumeCredential
-    ? { buffers: out, writer: sync.cid, resume: resumeCredential, guardHigh } satisfies SyncTransfer
+    ? { buffers: out, writer: sync.cid, resume: resumeCredential, guardHigh, groups: groupCount } satisfies SyncTransfer
     : out;
 }
 function restorePendingGroups(b: SyncBuffer) {
