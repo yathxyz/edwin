@@ -30,7 +30,7 @@
 
 (define-record-type <agent-tree>
   (agent-tree--make agent buffer from rows under folds texts drawn tops ranges head revision total notice items new
-                    mail sent search fault busy? columns era seen)
+                    mail sent search fault busy? columns era seen replaced?)
   agent-tree--tree?
   (agent agent-tree--agent)
   (buffer agent-tree--buffer)
@@ -38,7 +38,7 @@
   (rows agent-tree--rows)                               ; id -> row
   (under agent-tree--under)                             ; id of a call -> ids of its results and helpers
   (folds agent-tree--folds)                             ; key of a node -> whether the reader opened or closed it
-  (texts agent-tree--texts)                             ; key of a row -> every word of it, once asked for
+  (texts agent-tree--texts)                             ; key of a row -> every word of it, once asked for; of a call (INPUT OUTPUT . IDS), IDS of the results in OUTPUT
   (drawn agent-tree--drawn)                             ; key of a node -> what its block was drawn from
   (tops agent-tree--tops agent-tree--tops!)             ; ids of the rows without a parent, ascending
   (ranges agent-tree--ranges agent-tree--ranges!)       ; (FIRST . LAST) ids held, ascending and apart
@@ -54,8 +54,9 @@
   (fault agent-tree--fault agent-tree--fault!)
   (busy? agent-tree--busy? agent-tree--busy!)
   (columns agent-tree--columns agent-tree--columns!)
-  (era agent-tree--era agent-tree--era!)                ; counts the times the rows were dropped and read again
-  (seen agent-tree--seen agent-tree--seen!))            ; the revision up to which every new row was taken in: polls go on from it
+  (era agent-tree--era agent-tree--era!)                ; counts the times that what was asked for was dropped
+  (seen agent-tree--seen agent-tree--seen!)             ; the revision up to which every new row was taken in: polls go on from it
+  (replaced? agent-tree--replaced? agent-tree--replaced!)) ; the lines are of a history that was replaced since
 
 (defvar-local agent-tree--state #f "The agent whose history this buffer shows.")
 (define agent-tree--page 256)
@@ -104,52 +105,72 @@
 
 ;; Ask for QUERY and give THEN the page. WAIT? blocks the command; otherwise THEN runs later, and a failure is kept
 ;; for the mode line. Ids count within one history only: Workbench answers stale when it was replaced since the rows held
-;; were read, which reads it again and ends the command, unless WAIT? is quiet; an answer from before such a reading is
-;; dropped.
+;; were read. That ends what asked, and the next poll reads it again: nothing else does. Until then the lines are of a
+;; replaced history, as they are after a page of another generation, and no longer after one of theirs.
 (define (agent-tree--ask t wait? query then)
   (define era (agent-tree--era t))
   (define (take page)
     (cond ((not (= era (agent-tree--era t))) #f)
-          ((string? page) (agent-tree--busy! t #f) (agent-tree--fault! t page) (agent-tree--status! t))
+          ((string? page) (agent-tree--drop! t) (agent-tree--fault! t page) (agent-tree--status! t))
           ((eq? page 'stale)
-           (agent-tree--reload t wait? #f)
-           (when (eq? wait? #t) (user-error "This history was replaced and is read again; try once more")))
-          (else (agent-tree--fault! t #f) (then page))))
+           (agent-tree--drop! t) (agent-tree--replaced! t #t)
+           (when wait? (user-error "This history was replaced and is read again; try once more")))
+          (else
+           (let ((shown (agent-tree--revision t)))
+             (agent-tree--replaced! t (and shown (not (string=? (agent-tree--generation shown) (agent-tree--generation (vector-ref page 0)))))))
+           (agent-tree--fault! t #f) (then page))))
   (let ((query (append (list (cons 'limit agent-tree--page))
-                       (if (or (null? query) (assq 'since query)) '() (list (cons 'revision (agent-tree--revision t))))
+                       (if (or (null? query) (assq 'since query) (assq 'revision query)) '() (list (cons 'revision (agent-tree--revision t))))
                        query)))
     (if wait?
         (take (agent-read (agent-tree--agent t) query))
         (agent-read-later (agent-tree--agent t) query (lambda (page) (when (agent-tree--live? t) (take page))))))
   #f)
-;; Start over from the end of the transcript, keeping the folds and where the reader is. PAGE is the end, if known.
-(define (agent-tree--reload t waits? page)
-  (define wait? (and waits? 'quiet))
-  (define (fill page)
-    (agent-tree--era! t (+ 1 (agent-tree--era t))) (agent-tree--total! t 0)
-    (agent-tree--busy! t (not wait?)) ; what else was asked for is dropped
-    (for-each hash-table-clear! (list (agent-tree--rows t) (agent-tree--under t) (agent-tree--texts t)))
-    (agent-tree--tops! t '()) (agent-tree--ranges! t '())
-    (agent-tree--absorb! t page #t) (agent-tree--seen! t (vector-ref page 0))
-    (turns 0))
+;; Drop what was asked for and is not answered yet.
+(define (agent-tree--drop! t) (agent-tree--era! t (+ 1 (agent-tree--era t))) (agent-tree--busy! t #f))
+;; A revision is GENERATION:ROWS.TICK, and ids count within one GENERATION.
+(define agent-tree--revision-parts (regexp "^(.*):([0-9]+)[.]([0-9]+)$"))
+(define (agent-tree--generation revision) (cadr (regexp-match agent-tree--revision-parts revision)))
+;; Is every word of N held? Within one generation a row keeps its words, and a call only gets results.
+(define (agent-tree--worded? t n)
+  (let ((held (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)))
+    (and held (or (string? held) (equal? (cddr held) (map agent-entry-id (agent-tree--results t n)))))))
+;; Start over from PAGE, the end of the transcript, keeping the folds and where the reader is. The rows held, their
+;; revision and the lines that show them change together once all is read: until then, and when that fails, they are those
+;; of the old reading, and polls begin again where that one ended.
+(define (agent-tree--reload t wait? page)
+  (define revision (vector-ref page 0))
+  (define end (vector-ref page 1)) ; the last row to read here: polls bring what comes after it
+  (define pages (list (cons page #t))) ; (PAGE . WHOLE?), the latest first
+  (define (more query whole? then)
+    (agent-tree--ask t wait? (cons (cons 'revision revision) query) (lambda (page) (set! pages (cons (cons page whole?) pages)) (then page))))
   (define (turns after)
-    (agent-tree--ask t wait? `((children . 0) (after . ,after))
-                     (lambda (page)
-                       (let ((n (vector-length (vector-ref page 3))))
-                         (agent-tree--absorb! t page #f)
-                         (if (= n agent-tree--page)
-                             (turns (agent-entry-id (vector-ref (vector-ref page 3) (- n 1))))
-                             (find-place))))))
+    (more `((children . 0) (after . ,after)) #f
+          (lambda (page)
+            (let* ((rows (vector-ref page 3)) (n (vector-length rows)) (last (if (= n agent-tree--page) (agent-entry-id (vector-ref rows (- n 1))) end)))
+              (if (< last end) (turns last) (find-place))))))
   ;; Hold the entry point is on too.
   (define (find-place)
     (let* ((i (and (pair? (agent-tree--items t)) (not (agent-tree--at-last? t)) (agent-tree--item-at t)))
-           (key (and i (memq (agent-item-kind i) '(turn row step run)) (agent-entry-key (car (agent-item-rows i))))))
-      (if (and key (not (any (lambda (n) (string=? (agent-entry-key n) key)) (agent-tree--all-rows t))))
-          (agent-tree--ask t wait? `((node . ,key)) (lambda (page) (agent-tree--absorb! t page #t) (done)))
-          (done))))
-  (define (done) (agent-tree--busy! t #f) (agent-tree--render! t))
-  (unless wait? (agent-tree--busy! t #t)) ; a command's own can fail
-  (if page (fill page) (agent-tree--ask t wait? '() fill)))
+           (key (and i (memq (agent-item-kind i) '(turn row step run)) (agent-entry-key (car (agent-item-rows i)))))
+           (key? (lambda (n) (string=? (agent-entry-key n) key))))
+      (if (and key (not (any (lambda (p) (any key? (vector->list (vector-ref (car p) 3)))) pages)))
+          (more `((node . ,key)) #t (lambda (page) (show)))
+          (show))))
+  (define (show)
+    (let* ((before (agent-tree--total t)) (shown (agent-tree--revision t)) (texts (agent-tree--texts t))
+           (same? (and shown (string=? (agent-tree--generation shown) (agent-tree--generation revision)))))
+      (agent-tree--drop! t) (agent-tree--total! t 0) (agent-tree--replaced! t #f)
+      (hash-table-clear! (agent-tree--rows t)) (hash-table-clear! (agent-tree--under t))
+      (agent-tree--tops! t '()) (agent-tree--ranges! t '())
+      (for-each (lambda (p) (agent-tree--absorb! t (car p) (cdr p))) (reverse pages)) (agent-tree--seen! t revision)
+      (if same? (for-each (lambda (n) (unless (agent-tree--worded? t n) (hash-table-delete! texts (agent-entry-key n)))) (agent-tree--all-rows t))
+          (hash-table-clear! texts))
+      (unless wait? (agent-tree--came! t before))
+      (agent-tree--render! t)))
+  (turns 0))
+;; Count the entries that came since the history had BEFORE of them.
+(define (agent-tree--came! t before) (agent-tree--new! t (+ (agent-tree--new t) (max 0 (- (agent-tree--total t) before)))))
 ;; Call THEN once row ID and those around it are held.
 (define (agent-tree--need t wait? id then)
   (if (agent-tree--held? t id) (then)
@@ -420,7 +441,7 @@
                                 (busy? (list (one (list (pad depth) '("● " . git-added)) name 'git-added tail)))
                                 ((agent-entry-state n) (list (one (list (pad depth) (sign fold)) name 'dired-dim tail)))
                                 (else (list (one (list (pad depth) (sign fold)) name 'dired-dim (list (dim "  no result"))))))
-                          (cond (details (append (excerpt (car details) (+ depth 1) #f 12) (excerpt (cdr details) (+ depth 1) (if failure 'ba-over 'dired-dim) 24)))
+                          (cond (details (append (excerpt (car details) (+ depth 1) #f 12) (excerpt (cadr details) (+ depth 1) (if failure 'ba-over 'dired-dim) 24)))
                                 (failure (list (one (list (pad (+ depth 1))) (agent-entry-text failure) 'ba-over '())))
                                 (else '()))))))
               (when (pair? crew) (helpers! n crew (+ depth 1)))))))
@@ -582,20 +603,31 @@
                       (when (or (= 0 (modulo agent-tree--ticks 4)) (any agent-receipt-waiting? (agent-tree--receipts t))) (agent-tree--mail-later t))))
                   trees))))
 (define (agent-tree--poll t)
+  (define (take! . pages)
+    (let ((before (agent-tree--total t))) (for-each (lambda (page) (agent-tree--absorb! t page #t)) pages) (agent-tree--came! t before)))
   (agent-tree--busy! t #t)
   (agent-tree--ask
    t #f `((since . ,(agent-tree--seen t)))
    (lambda (page)
-     (let ((before (agent-tree--total t)) (newest (agent-tree--newest t)))
-       (define (count!) (agent-tree--new! t (+ (agent-tree--new t) (max 0 (- (agent-tree--total t) before)))))
-       (agent-tree--busy! t #f)
-       (cond ((vector-ref page 6) (agent-tree--total! t (vector-ref page 1)) (count!) (agent-tree--reload t #f page))
-             (else
-              (agent-tree--absorb! t page #t) (agent-tree--seen! t (vector-ref page 0)) (count!)
-              ;; A new turn begins, but the one being read stays open.
-              (when (and newest (not (eqv? newest (agent-tree--newest t))))
-                (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
-              (agent-tree--render! t #f #t)))))))
+     (let* ((seen (regexp-match agent-tree--revision-parts (agent-tree--seen t))) (newest (agent-tree--newest t))
+            (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
+       (define (done revision)
+         (agent-tree--busy! t #f) (agent-tree--seen! t revision)
+         ;; A new turn begins, but the one being read stays open.
+         (when (and newest (not (eqv? newest (agent-tree--newest t))))
+           (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
+         (agent-tree--render! t #f #t))
+       ;; More rows came than a page holds: first those after AFTER, which PAGE leaves out; BETWEEN has their pages so far, the
+       ;; latest first. Which helpers changed since the tick seen is in none of these, so the next poll still asks from there.
+       (define (fill after between)
+         (if (< after from)
+             (agent-tree--ask t #f `((around . ,(+ after 1 (quotient agent-tree--page 2))))
+                              (lambda (page)
+                                (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1))) (cons page between)))))
+             (begin (apply take! (reverse (cons page between))) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
+       (cond ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
+             ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen)) '()))
+             (else (agent-tree--reload t #f page)))))))
 
 ;;;; Messages
 ;; A receipt is #(ID TEXT AT TAKEN-AT #(STATE AT) PARENT), PARENT #(STATE AT) for the agent that started it, or #f.
@@ -626,11 +658,12 @@
                       old)
           new))
 (define (agent-tree--receipts t) (let ((m (agent-tree--mail t))) (if (vector? m) (vector-ref m 2) '())))
-;; Whether the row N is the message of receipt R in the agent's own record.
+;; Whether the row N is the message of receipt R in the agent's own record: it has all its words, or was cut within them.
 (define (agent-receipt--said? r n)
-  (let ((said (agent-tree--one-line (vector-ref r 1))))
+  (let ((sent (agent-tree--one-line (vector-ref r 1))) (said (agent-tree--one-line (agent-tree--says n))))
     (and (agent-entry-at n) (>= (agent-entry-at n) (- (vector-ref r 2) 5000))
-         (string-prefix? (substring said 0 (min 60 (string-length said))) (agent-tree--one-line (agent-tree--says n))))))
+         (or (string=? said sent)
+             (and (agent-entry-more? n) (string-suffix? "…" said) (string-prefix? (substring said 0 (- (string-length said) 1)) sent))))))
 ;; Each receipt, oldest first, as (RECEIPT . ROW), ROW the one held that shows its message, or #f. A row carries no id of
 ;; its receipt, only the words, so it stands for the oldest message it can be and for no other.
 (define (agent-tree--told t)
@@ -717,17 +750,17 @@
   "Show the history of AGENT at its newest entry; b goes back to FROM."
   (let ((shown (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
     (if shown
-        (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (agent-tree--poll shown))
+        (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (unless (agent-tree--busy? shown) (agent-tree--poll shown)))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
-                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f)))
+                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f)))
           (with-current-buffer buffer (setq-local agent-tree--state t))
           (switch-to-buffer buffer)
-          (agent-tree--reload t #t page)
-          (agent-tree--load-newest t)
+          (let ((read? #f))
+            (unwind-protect (begin (agent-tree--reload t #t page) (agent-tree--load-newest t) (set! read? #t)) (unless read? (kill-buffer buffer))))
+          (unless agent-tree--timer (set! agent-tree--timer (run-with-timer 2.5 2.5 agent-tree--tick)))
           (agent-tree--go-last t)
-          (agent-tree--mail-later t)
-          (unless agent-tree--timer (set! agent-tree--timer (run-with-timer 2.5 2.5 agent-tree--tick))))))
+          (agent-tree--mail-later t))))
   #f)
 ;; The turn that is open begins with what the owner asked: hold it from there on, unless it is very long.
 (define (agent-tree--load-newest t)
@@ -738,7 +771,7 @@
           (agent-tree--load-end t gap)
           (loop (- left 1)))))))
 (define (agent-tree--load-end t gap)
-  (agent-tree--ask t 'quiet `((around . ,(max 1 (- (cadr (agent-item-rows gap)) (- (quotient agent-tree--page 2) 1)))))
+  (agent-tree--ask t #t `((around . ,(max 1 (- (cadr (agent-item-rows gap)) (- (quotient agent-tree--page 2) 1)))))
                    (lambda (page) (agent-tree--absorb! t page #t) (agent-tree--render! t))))
 (define (agent-tree--go-last t)
   (let* ((key (agent-tree--last-key t)) (span (agent-tree-span key)))
@@ -747,6 +780,10 @@
     (recenter-point (if (> (- (line-number-at-pos (cdr span)) (line-number-at-pos (car span))) 4) 'center 'bottom)))
   (agent-tree--new! t 0) (agent-tree--status! t))
 (define (agent-tree--at t) (or (agent-tree--item-at t) (user-error "No node here")))
+;; The same for a command that reads, opens or writes to what the line stands for.
+(define (agent-tree--entry-at t)
+  (when (agent-tree--replaced? t) (user-error "This history was replaced and is read again; try once more"))
+  (agent-tree--at t))
 (define (agent-tree--row-of i) (and (memq (agent-item-kind i) '(turn row step)) (car (agent-item-rows i))))
 (define (agent-tree--go t i)
   (goto-char (agent-tree--start (agent-item-key i)))
@@ -768,9 +805,11 @@
          (when (and gap (eq? (agent-item-kind gap) 'gap)) (agent-tree--load-end t gap))))
       ((row)
        (cond ((not (agent-entry-is? n 'tool)) (agent-tree--fill-words t n))
-             ((not (hash-table-contains? texts (agent-entry-key n)))
-              (hash-table-set! texts (agent-entry-key n)
-                               (cons (agent-tree--whole t n) (string-join (map (lambda (r) (agent-tree--whole t r)) (agent-tree--results t n)) "\n")))))
+             ((not (agent-tree--worded? t n))
+              ;; Its results first: one that comes while their words are read is not among them.
+              (let ((results (agent-tree--results t n)))
+                (hash-table-set! texts (agent-entry-key n)
+                                 (cons* (agent-tree--whole t n) (string-join (map (lambda (r) (agent-tree--whole t r)) results) "\n") (map agent-entry-id results))))))
        (agent-tree--fold! t i #t))
       (else (agent-tree--fold! t i #t)))))
 (define (agent-tree--fill-words t n)
@@ -785,7 +824,7 @@
 (define-command (agent-tree-toggle)
   "Open or close the node at point (TAB, za). A text that is cut shows the rest first."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t)) (n (agent-tree--row-of i)))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t)) (n (agent-tree--row-of i)))
     (cond ((not (agent-item-fold i)) (user-error "Nothing folds here; RET opens it"))
           ((and n (eq? (agent-item-fold i) 'open) (agent-tree--cut? t n)) (agent-tree--fill-words t n) (agent-tree--render! t))
           ((eq? (agent-item-fold i) 'open) (agent-tree--fold! t i #f))
@@ -796,7 +835,7 @@
   "Open what the node at point is (RET): a helper's own history, the rows not loaded, a fold, or every word of the
 entry in a buffer of its own. On the title, the agent that started this one."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t)) (n (agent-tree--row-of i)))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t)) (n (agent-tree--row-of i)))
     (cond ((eq? (agent-item-kind i) 'top)
            (let ((trail (vector-ref (agent-tree--head t) 4)))
              (if (pair? trail) (agent-tree--enter t (cdr (last trail))) (user-error "No agent started this one"))))
@@ -818,7 +857,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-in)
   "Open the node at point, go to its first child when it is open, or go into the helper it is (l)."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t)) (n (agent-tree--row-of i)))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t)) (n (agent-tree--row-of i)))
     (cond ((and n (agent-entry-agent n)) (agent-tree--enter t (agent-entry-agent n)))
           ((eq? (agent-item-fold i) 'closed) (agent-tree--unfold t i))
           ((agent-tree--child t i) => (lambda (c) (agent-tree--go t c)))))
@@ -873,7 +912,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-down)
   "Go down to the first child, opening the node for it (g l, C-M-d)."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t)) (key (agent-item-key i)))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t)) (key (agent-item-key i)))
     (when (and (eq? (agent-item-fold i) 'closed) (agent-tree--inner? i)) (agent-tree--unfold t i))
     (let ((child (agent-tree--child t (agent-tree--item t key))))
       (if child (agent-tree--go t child) (user-error "Nothing inside this node"))))
@@ -882,7 +921,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-more)
   "Open one more level of the node at point (>)."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t))
          (closed (filter (lambda (x) (and (agent-tree--inner? x) (eq? (agent-item-fold x) 'closed))) (agent-tree--subtree t i))))
     (cond ((pair? closed)
            (let ((depth (apply min (map agent-item-depth closed))))
@@ -911,7 +950,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-unfold)
   "Open the node at point (zo)."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--at t))) (when (eq? (agent-item-fold i) 'closed) (agent-tree--unfold t i)))
+  (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t))) (when (eq? (agent-item-fold i) 'closed) (agent-tree--unfold t i)))
   #f)
 (define-command (agent-tree-overview)
   "Close every turn (zM)."
@@ -949,11 +988,13 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-refresh)
   "Read this agent's history again (r)."
   (interactive)
-  (let ((t (agent-tree--here))) (agent-tree--reload t #t #f) (agent-tree--mail-later t))
+  (let ((t (agent-tree--here)))
+    (agent-tree--ask t #t '() (lambda (page) (agent-tree--reload t #t page)))
+    (agent-tree--mail-later t))
   #f)
 (define (agent-tree--copied text) (kill-new text) (message "Copied ~a characters" (string-length text)) #f)
 (define (agent-tree--rows-at t)
-  (let* ((i (agent-tree--at t)) (rows (if (memq (agent-item-kind i) '(gap branch mail)) '() (agent-item-rows i))))
+  (let* ((i (agent-tree--entry-at t)) (rows (if (memq (agent-item-kind i) '(gap branch mail)) '() (agent-item-rows i))))
     (when (null? rows) (user-error "No entry here"))
     rows))
 (define-command (agent-tree-copy)
@@ -979,7 +1020,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-message)
   "Write a message to the helper at point, or else to the agent whose history this is (P)."
   (interactive)
-  (let* ((t (agent-tree--here)) (i (agent-tree--item-at t)) (n (and i (agent-tree--row-of i))))
+  (let* ((t (agent-tree--here)) (n (agent-tree--row-of (agent-tree--entry-at t))))
     (agent-tree-send (or (and n (agent-entry-agent n)) (agent-tree--agent t))))
   #f)
 
@@ -1074,7 +1115,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 
 ;; The place in the transcript the node at point stands for, for a search that goes on from it.
 (define (agent-tree--from-here t forward?)
-  (let* ((i (agent-tree--at t)) (edge (if forward? max min)))
+  (let* ((i (agent-tree--entry-at t)) (edge (if forward? max min)))
     (define (reach n)
       (if (agent-entry-is? n 'agent) (agent-entry-parent n) (apply edge (agent-entry-id n) (map agent-entry-id (agent-tree--results t n)))))
     (case (agent-item-kind i)
@@ -1141,10 +1182,10 @@ on to the next hits."
   #f)
 (define (agent-tree--find-again forward?)
   (let* ((t (agent-tree--here)) (search (or (agent-tree--search t) (user-error "Nothing searched for yet; / finds an entry")))
+         (from (agent-tree--from-here t forward?))
          (found (let ((found #f)) (agent-tree--ask t #t `((find . ,(car search)) (limit . 64)) (lambda (page) (set! found page))) found))
          (hits (map (lambda (hit) (vector-ref hit 0)) (vector->list (vector-ref found 2)))) (count (length hits))
          (places (sort (map (lambda (n) (cons (agent-tree--record-of t n) (agent-entry-id n))) hits) (lambda (a b) (< (car a) (car b)))))
-         (from (agent-tree--from-here t forward?))
          (next (if forward? (find (lambda (p) (> (car p) from)) places) (find (lambda (p) (< (car p) from)) (reverse places)))))
     (when (null? places) (user-error "Nothing found for ~a" (car search)))
     (let ((to (or next (if forward? (car places) (last places))))

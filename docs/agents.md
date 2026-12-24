@@ -71,7 +71,8 @@ asks nothing: where `agentHub.steer` is on, every program admitted to it may sen
 
 After `C-g` the message is still on its way. When it has arrived, its window closes; if you have written more there, that
 stays, not sent. After a lost answer send the same words again: they arrive once. That promise holds until Edwin, or the
-daemon it is attached to, ends. With 1024 messages unanswered, a new one is refused.
+daemon it is attached to, ends. With 1024 messages unanswered, a new one is refused; one that failed before it was sent
+is not among them.
 
 The message then stands at the end of the agent's history with what Workbench knows of it: not asked for yet, handed
 over and when, missed because the agent ended, or unknown. It gives way to the agent's own record of it once there is
