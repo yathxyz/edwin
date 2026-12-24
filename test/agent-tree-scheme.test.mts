@@ -471,12 +471,15 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: a history that cannot be read whole does not open, and does when asked for again`, async t => {
+    let inner!: FakeTree;
     const s = await open(t, mode, hub => {
-      const tree = hub.report('o_x', { title: 'Page work' }), inner = hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' }); for (let i = 1; i <= 800; i++) inner.you(`Inner ${i}`);
+      const tree = hub.report('o_x', { title: 'Page work' }); inner = hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' });
       long(tree, 2, 2); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_in', agent: undefined }); return tree;
     });
-    const lens = s.E.current; failing(s, 2);
-    s.go('◆ Look at fonts'); await s.press('RET'); assert.match(s.E.echo, /a made-up fault/); assert.ok(s.E.current === lens, s.E.current.name); assert.ok(!s.E.buffers.some((b: Runtime) => /Look at fonts/.test(b.name)));
+    const lens = s.E.current;
+    inner.replace().you('Long'); for (let i = 1; i <= 400; i++) inner.says(`Inner ${i}`);
+    const fails = async (n: number, of: string) => { s.go('◆ Look at fonts'); failing(s, n, of); await s.press('RET'); assert.match(s.E.echo, /a made-up fault/); assert.ok(s.E.current === lens, s.E.current.name); assert.ok(!s.E.buffers.some((b: Runtime) => /Look at fonts/.test(b.name))); };
+    await fails(1, 'around='); inner.replace(); for (let i = 1; i <= 800; i++) inner.you(`Inner ${i}`); await fails(2, 'children=');
     await s.press('RET'); assert.equal(s.E.current.name, '*Agent Look at fonts*'); assert.deepEqual(numbers(s, 'Inner'), upTo(800));
   });
 
