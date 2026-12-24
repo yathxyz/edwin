@@ -598,19 +598,32 @@
                       (when (or (= 0 (modulo agent-tree--ticks 4)) (any agent-receipt-waiting? (agent-tree--receipts t))) (agent-tree--mail-later t))))
                   trees))))
 (define (agent-tree--poll t)
+  (define (take! page)
+    (let ((before (agent-tree--total t))) (agent-tree--absorb! t page #t) (agent-tree--came! t before)))
   (agent-tree--busy! t #t)
   (agent-tree--ask
    t #f `((since . ,(agent-tree--seen t)))
    (lambda (page)
-     (let ((before (agent-tree--total t)) (newest (agent-tree--newest t)))
-       (agent-tree--busy! t #f)
-       (cond ((vector-ref page 6) (agent-tree--reload t #f page))
-             (else
-              (agent-tree--absorb! t page #t) (agent-tree--seen! t (vector-ref page 0)) (agent-tree--came! t before)
-              ;; A new turn begins, but the one being read stays open.
-              (when (and newest (not (eqv? newest (agent-tree--newest t))))
-                (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
-              (agent-tree--render! t #f #t)))))))
+     (let* ((seen (regexp-match agent-tree--revision-parts (agent-tree--seen t))) (newest (agent-tree--newest t))
+            (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
+       (define (done revision)
+         (agent-tree--busy! t #f) (agent-tree--seen! t revision)
+         ;; A new turn begins, but the one being read stays open.
+         (when (and newest (not (eqv? newest (agent-tree--newest t))))
+           (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
+         (agent-tree--render! t #f #t))
+       ;; More rows came than a page holds: first those after AFTER, which PAGE leaves out. Which helpers changed since the
+       ;; tick seen is in none of these pages, so the next poll still asks from there.
+       (define (fill after)
+         (if (< after from)
+             (agent-tree--ask t #f `((around . ,(+ after 1 (quotient agent-tree--page 2))))
+                              (lambda (page)
+                                (take! page)
+                                (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1)))))))
+             (begin (take! page) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
+       (cond ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
+             ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen))))
+             (else (agent-tree--reload t #f page)))))))
 
 ;;;; Messages
 ;; A receipt is #(ID TEXT AT TAKEN-AT #(STATE AT) PARENT), PARENT #(STATE AT) for the agent that started it, or #f.

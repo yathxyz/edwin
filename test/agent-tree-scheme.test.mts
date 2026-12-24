@@ -479,6 +479,24 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('RET'); assert.equal(s.E.current.name, '*Agent Look at fonts*'); assert.deepEqual(numbers(s, 'Inner'), upTo(800));
   });
 
+  test(`${mode}: more rows than a page holds since the last poll, or while a history is read, leave no gap`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.helper(tree.tool('Agent', 'Look at fonts'), 'a77', { says: 'Look at fonts' }); return tree; });
+    const request = s.owner.request, burst = (name: string, n: number) => { for (let i = 1; i <= n; i++) tree.says(`${name} ${i}`); };
+    s.go('Turn 2 step 1');
+    // What an old helper came to is not in the pages between.
+    burst('Late', 900); Object.assign(tree.workers[0], { state: 'done', tick: ++tree.tick });
+    assert.match(s.text(), /◆ Look at fonts/); await s.tick(); await s.tick();
+    assert.deepEqual(numbers(s, 'Late'), upTo(900)); assert.doesNotMatch(s.text(), /not loaded/); assert.match(s.here(), /Turn 2 step 1/); assert.match(s.text(), /◇ Look at fonts/); assert.match(s.text(), /Prompt 1/);
+    assert.equal(s.L.evalText('(agent-tree--new (agent-tree--here))'), 900);
+    // While it is read again.
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('children=')) { s.owner.request = request; burst('Meanwhile', 257); } return request(...a); };
+    await s.press('G', 'r'); await s.tick(); await s.tick(); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
+    // And when it fails on the way.
+    burst('Again', 900); failing(s, 2, 'around=');
+    await s.tick(); assert.ok(s.owner.request === request); await s.tick(); await s.tick(); assert.deepEqual(numbers(s, 'Again'), upTo(900)); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
+  });
+
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
