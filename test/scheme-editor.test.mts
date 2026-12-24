@@ -184,19 +184,23 @@ test('a whole new text keeps the edit a before-change hook made first, as the lo
   assert.equal(replayed, b.text);
 });
 
-test('a before-change hook that kills the buffer ends the edit, and the dead buffer is not current again', async () => {
-  await fresh();
-  ev('(switch-to-buffer (get-buffer-create "short-lived"))');
-  const b = ed.E.current;
-  assert.equal(b.name, 'short-lived');
-  ev(`(define (kill-it b e)
-        (remove-hook! 'before-change-functions kill-it)
-        (kill-buffer (current-buffer)))
-      (add-hook! 'before-change-functions kill-it)`);
-  assert.throws(() => ev('(insert "X")'), /change hook killed/);
-  assert.ok(!ed.E.buffers.includes(b));
-  assert.equal(b.text, '');
-  assert.ok(ed.E.buffers.includes(ed.E.current));
+test('a change hook that kills the buffer ends the command, and the dead buffer is not current again', async () => {
+  for (const [hook, text] of [['before-change-functions', ''], ['after-change-functions', 'X']]) {
+    await fresh();
+    ev('(switch-to-buffer (get-buffer-create "short-lived"))');
+    const b = ed.E.current;
+    assert.equal(b.name, 'short-lived');
+    ev(`(define (kill-it . _)
+          (remove-hook! '${hook} kill-it)
+          (set-buffer-modified-p #f)
+          (kill-buffer (current-buffer)))
+        (add-hook! '${hook} kill-it)`);
+    assert.throws(() => ev('(begin (insert "X") (insert "elsewhere"))'), /change hook killed/, hook);
+    assert.ok(!ed.E.buffers.includes(b), hook);
+    assert.equal(b.text, text);
+    assert.ok(ed.E.buffers.includes(ed.E.current), hook);
+    assert.equal(ed.E.current.text, '', hook);
+  }
 });
 
 test('an edit whose place a before-change hook removed does not happen', async () => {

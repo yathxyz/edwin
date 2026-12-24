@@ -2955,8 +2955,9 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
     } else runHookSafely(name, args);
   }
   finally { inChangeHook = false; if (save !== b || !live || bufferLive(b)) E.current = save; }
-  if (live && !bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`);
+  if (live && name === 'before-change-functions') checkHookLeft(b);
 }
+function checkHookLeft(b: EdBuffer) { if (!bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`); }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
    buffer-local and its default value, so one broken function cannot break every later edit. */
 function runHookSafely(name: string, args?: SchemeValue[]) {
@@ -3095,7 +3096,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // Off-current formatters and background edits can record undo immediately
   // after this call, without an enclosing command pin. Soft trimming must
   // not discard the head of the very batch we are still applying.
-  const before = b.ver, pin = b.pin;
+  const before = b.ver, pin = b.pin, live = bufferLive(b);
   b.pin = Math.min(before, pin);
   try {
     withOrigin(eff, () => {
@@ -3109,6 +3110,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
+  if (live) checkHookLeft(b);   // after the edit is handed on: what the command writes next would go to another buffer
   return out;
 }
 
