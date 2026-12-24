@@ -6,12 +6,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { edwindEnv, makeDir, startEdwind, stopEdwind, EditClient, LAUNCH, MAIN } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import type { OTModule } from './ot-sim.mts';
-import { windowsPathId, windowsUnder } from '../server/paths.mts';
 
 /* A client after hello, with the welcome kept on it. */
 type WelcomedClient = EditClient & { welcome: Msg };
@@ -21,13 +20,11 @@ interface RunResult { code: number | null; out: string }
 const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts') as OTModule;
 const { MAX_LINE, CODES } = await import('../server/proto.mts');
-const windows = process.platform === 'win32';
 
 let dir: TestDir, child: EdwindChild;
 before(async () => {
   dir = makeDir();
-  // A shell-supplied POSIX HOME must not shadow the native fixture profile.
-  child = await startEdwind(dir, { env: windows ? { HOME: '/git-bash-home' } : undefined });
+  child = await startEdwind(dir);
 });
 after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
 
@@ -227,7 +224,7 @@ test('R6.1 ids: notesDir-relative, ~/, and absolute; edits and saves use the can
   a.close();
 });
 
-test('R6.1 a symlink and its target name one buffer', { skip: windows && 'Unix symlink fixture' }, async () => {
+test('R6.1 a symlink and its target name one buffer', async () => {
   const a = await client();
   const abs = path.join(dir.dirs.notes, note('linked.md', 'i\n'));
   const link = path.join(dir.dirs.home, 'link.md');
@@ -296,13 +293,13 @@ test('R7.14 ack and edits carry h every 50 versions; it is FNV-1a of the text', 
 
 test('§7.3 save and revert; meta on change; R8.7 preserves Unix mode bits', async () => {
   const id = note('s.md', 'one\n');
-  if (!windows) fs.chmodSync(path.join(dir.dirs.notes, 's.md'), 0o644);
+  fs.chmodSync(path.join(dir.dirs.notes, 's.md'), 0o644);
   const a = await client(); await a.open(id);
   await a.edit(id, 0, [[0, '', 'zero\n']]);
   const r = await a.request({ t: 'save', buf: id });
   assert.deepEqual(r.value, { buf: id, ver: 1, saved: true });
   assert.equal(fs.readFileSync(path.join(dir.dirs.notes, 's.md'), 'utf8'), 'zero\none\n');
-  if (!windows) assert.equal(fs.statSync(path.join(dir.dirs.notes, 's.md')).mode & 0o777, 0o644);
+  assert.equal(fs.statSync(path.join(dir.dirs.notes, 's.md')).mode & 0o777, 0o644);
   const meta = await a.next(m => m.t === 'meta' && m.buf === id);
   assert.equal(meta.modified, false); assert.equal(meta.saved, 1);
   await a.edit(id, 1, [[0, 'zero', 'ZERO']]);
@@ -439,7 +436,7 @@ test('R6.19–R6.21 server undo: own newest group, undo-global, undo-writer, par
   a.close(); b.close();
 });
 
-test('R14.3 edwind refuses to start on a socket directory that is not 0700, or not its own', { skip: windows && 'Named pipes have no Unix socket directory or mode' }, async () => {
+test('R14.3 edwind refuses to start on a socket directory that is not 0700, or not its own', async () => {
   const d2 = makeDir();
   fs.chmodSync(d2.dirs.sock, 0o755);
   await assert.rejects(startEdwind(d2), /mode 755, not 700/);
@@ -449,7 +446,7 @@ test('R14.3 edwind refuses to start on a socket directory that is not 0700, or n
   fs.rmSync(d2.root, { recursive: true, force: true });
 });
 
-test('R15.2 the Unix socket is 0600', { skip: windows && 'Named pipes have no Unix mode bits' }, () => {
+test('R15.2 the Unix socket is 0600', () => {
   assert.equal(fs.statSync(dir.cfg.socket).mode & 0o777, 0o600);
 });
 
@@ -457,19 +454,6 @@ test('R15.4 edit.json with an unknown field is refused', async () => {
   const d2 = makeDir({ bogus: 1 });
   await assert.rejects(startEdwind(d2), /unknown field "bogus"/);
   fs.rmSync(d2.root, { recursive: true, force: true });
-});
-
-test('R15.4 Windows edit.json defaults to a per-user pipe and rejects invalid endpoints', { skip: !windows && 'Windows named-pipe configuration only' }, async () => {
-  const { loadConfig } = await import('../server/main.mts');
-  const file = path.join(dir.root, 'pipe-config.json');
-  fs.writeFileSync(file, '{}');
-  assert.equal(loadConfig(file).socket, `\\\\.\\pipe\\edwin-${os.userInfo().username}-edit`);
-  for (const key of ['socket', 'hubSocket', 'webSocket']) {
-    for (const invalid of [dir.dirs.notes, '\\\\.\\pipe\\']) {
-      fs.writeFileSync(file, JSON.stringify({ [key]: invalid }));
-      assert.throws(() => loadConfig(file), new RegExp(`${key} must be a Windows named pipe`));
-    }
-  }
 });
 
 test('R7.8 shutting_down: a stopping edwind tells its clients and exits cleanly', async () => {
@@ -483,8 +467,7 @@ test('R7.8 shutting_down: a stopping edwind tells its clients and exits cleanly'
   assert.equal(e.code, 'shutting_down');
   await stopped;
   assert.equal(ch.exitCode, 0, ch.logs);
-  if (windows) await assert.rejects(new EditClient(d2.cfg.socket).connect(), { code: 'ENOENT' });
-  else assert.equal(fs.existsSync(d2.cfg.socket), false, 'the socket is removed');
+  assert.equal(fs.existsSync(d2.cfg.socket), false, 'the socket is removed');
   fs.rmSync(d2.root, { recursive: true, force: true });
 });
 
@@ -523,7 +506,7 @@ test('R16.17 limits: 500 open buffers, a flood of edits and a deep recursion lea
   a.close(); b.close();
 });
 
-test('R16.16 the Node flags of bin/edwind are in effect: no eval, locked intrinsics, a sized stack, no child processes', { skip: windows && 'Reads Linux /proc/PID/cmdline' }, async () => {
+test('R16.16 the Node flags of bin/edwind are in effect: no eval, locked intrinsics, a sized stack, no child processes', async () => {
   const cmd = fs.readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0');
   assert.ok(cmd.includes('--disallow-code-generation-from-strings'), '--disallow-code-generation-from-strings');
   /* The intrinsics are locked in-process (lockdown.mts, its own suite), not by --frozen-intrinsics, which made
@@ -569,7 +552,7 @@ test('open{create} of a notesDir-relative id makes the missing directories insid
   a.close();
 });
 
-test('open{create} refuses a symlink out of notesDir and a dangling symlink', { skip: windows && 'Unix symlink fixtures' }, async () => {
+test('open{create} refuses a symlink out of notesDir and a dangling symlink', async () => {
   const a = await client();
   /* A symlink out of notesDir on the way: refused, and nothing is created at its target. */
   const outside = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'edwind-linkout-'));
@@ -584,104 +567,6 @@ test('open{create} refuses a symlink out of notesDir and a dangling symlink', { 
   assert.ok(d.error && ['bad_request', 'refused_path'].includes(d.error.code), JSON.stringify(d.error));
   assert.equal(fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), false);
   a.close();
-});
-
-for (const [name, inputs] of [
-  ['dot components', ['../f', 'a\\..\\f', 'C:/safe\\../f', 'a/./f']],
-  ['trailing dot', ['C:\\Notes.\\f', 'f.txt.']],
-  ['trailing space', ['C:/Notes /f', 'sub\\f.txt ']],
-  ['alternate streams', ['f.txt:stream', 'C:\\Notes\\f.txt::$DATA']],
-  ['device names', ['NUL', 'a/con.txt', 'COM1.md', 'AUX .txt', 'LPT²', 'CONOUT$']],
-  ['UNC', ['\\\\server\\share\\f', '//server/share/f']],
-  ['extended/device paths', ['\\\\?\\C:\\Notes\\f', '//?/UNC/server/share/f', '\\\\.\\C:\\Notes\\f']],
-  ['drive-relative and root-relative', ['C:f', 'C:', '\\Notes\\f', '/Notes/f']],
-  ['empty components', ['a//b', 'C:/a\\\\b', 'a/']],
-] as const) test(`Windows file path rule refuses ${name}`, () => {
-  for (const id of inputs) assert.throws(() => windowsPathId(id), { code: 'bad_id' }, id);
-});
-
-test('Windows file path rule normalizes mixed separators; another drive or a sibling is not contained', () => {
-  assert.deepEqual(windowsPathId('c:\\Notes/a\\File.txt'), { id: 'C:/Notes/a/File.txt', kind: 'absolute' });
-  assert.deepEqual(windowsPathId('~\\a/File.txt'), { id: '~/a/File.txt', kind: 'home' });
-  assert.deepEqual(windowsPathId('a\\b/File.txt'), { id: 'a/b/File.txt', kind: 'relative' });
-  assert.ok(windowsUnder('c:\\Notes/a\\File.txt', 'C:/Notes'));
-  assert.ok(windowsUnder('C:/Notes/a', 'C:\\'));
-  assert.equal(windowsUnder('D:/Notes/a', 'C:/Notes', true), false);
-  assert.equal(windowsUnder('C:/Notes-Other/a', 'C:/Notes', true), false);
-});
-
-test('Windows refusals compare case-insensitively, but unresolved case variants cannot grant containment', () => {
-  assert.ok(windowsUnder('c:/NOTES/Secret/file.txt', 'C:\\Notes\\secret', true));
-  assert.equal(windowsUnder('c:/NOTES/Secret/file.txt', 'C:\\Notes\\secret'), false);
-});
-
-test('Windows 8.3 spelling needs filesystem resolution before it can match a long-name root', () => {
-  const short = windowsPathId('C:/LONGNO~1/FILE~1.TXT');
-  assert.equal(short.kind, 'absolute');
-  assert.equal(windowsUnder(short.id, 'C:/Long Notes', true), false);
-  assert.ok(windowsUnder('C:/Long Notes/File name.txt', 'C:/Long Notes', true));
-});
-
-test('Windows files: native and mixed-case aliases edit and save one canonical ID', { skip: !windows && 'Requires native Windows filesystem' }, async () => {
-  const sub = path.join(dir.dirs.notes, 'PathCase');
-  fs.mkdirSync(sub);
-  const abs = path.join(sub, 'Leaf.txt');
-  fs.writeFileSync(abs, 'before\n');
-  const a = await client();
-  try {
-    const opened = await a.open(path.join(dir.dirs.notes, 'PATHCASE', 'leaf.txt'));
-    assert.equal(opened.text, 'before\n');
-    const ack = await a.edit('pathcase\\LEAF.txt', opened.ver!, [[0, '', 'edited ']]);
-    assert.equal(ack.buf, 'PathCase/Leaf.txt');
-    const saved = await a.request({ t: 'save', buf: 'PathCase/Leaf.txt' });
-    assert.deepEqual(saved.value, { buf: ack.buf, ver: ack.ver, saved: true });
-    assert.equal(fs.readFileSync(abs, 'utf8'), 'edited before\n');
-    assert.equal((await a.call('fs-stat', [{ path: 'PATHCASE\\leaf.txt' }])).value.id, ack.buf);
-    const extra = path.join(dir.root, 'Absolute.txt');
-    fs.writeFileSync(extra, 'absolute\n');
-    assert.equal((await a.open(extra)).text, 'absolute\n');
-    const id = (await a.call('fs-stat', [{ path: extra }])).value.id;
-    assert.match(id, /^[A-Z]:\/.*\/Absolute\.txt$/);
-    assert.equal((await a.open(id)).text, 'absolute\n');
-  } finally { a.close(); }
-});
-
-test('Windows files: refuse aliases of a protected file and a relative junction outside notesDir', { skip: !windows && 'Requires native Windows filesystem' }, async () => {
-  const secret = path.join(dir.dirs.home, '.ssh', 'authorized_keys');
-  fs.mkdirSync(path.dirname(secret), { recursive: true });
-  fs.writeFileSync(secret, 'secret\n');
-  fs.writeFileSync(secret + ':private', 'stream\n');
-  fs.symlinkSync(dir.dirs.home, path.join(dir.dirs.notes, 'home-junction'), 'junction');
-  const a = await client();
-  try {
-    assert.equal((await a.open('~\\.SSH/authorized_keys')).error!.code, 'refused_path');
-    for (const id of [secret + '.', secret + ' ', secret + ':private', '\\\\?\\' + secret, 'sub\\..\\NUL.txt'])
-      assert.equal((await a.open(id, { create: true })).error!.code, 'bad_id', id);
-    assert.equal((await a.open('home-junction/.ssh/authorized_keys')).error!.code, 'bad_id');
-    const escaped = await a.open('home-junction/newdir/escaped.txt', { create: true });
-    assert.equal(escaped.error!.code, 'bad_request');
-    assert.equal(fs.existsSync(path.join(dir.dirs.home, 'newdir')), false);
-  } finally { a.close(); }
-});
-
-test('Windows files: an actual 8.3 alias of a refused directory is also refused', { skip: !windows && 'Requires native Windows filesystem' }, async t => {
-  const secretDir = path.join(dir.dirs.home, '.ssh');
-  fs.mkdirSync(secretDir, { recursive: true });
-  fs.writeFileSync(path.join(secretDir, 'short-alias.txt'), 'secret\n');
-  const cmd = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/q', '/u', '/c', 'for %I in ("%EDWIND_SHORT_TEST%") do @echo %~sI'], {
-    encoding: 'utf16le', windowsVerbatimArguments: true, env: { ...process.env, EDWIND_SHORT_TEST: secretDir },
-  });
-  assert.equal(cmd.error, undefined);
-  assert.equal(cmd.status, 0, cmd.stderr);
-  const short = cmd.stdout.trimEnd();
-  if (path.basename(short).toUpperCase() === path.basename(secretDir).toUpperCase()) {
-    t.skip('No 8.3 alias assigned on the test volume'); return;
-  }
-  const alias = path.join(short, 'short-alias.txt');
-  assert.equal(fs.readFileSync(alias, 'utf8'), 'secret\n', 'the fixture is an actual filesystem alias');
-  const a = await client();
-  try { assert.equal((await a.open(alias)).error!.code, 'refused_path'); }
-  finally { a.close(); }
 });
 
 test('every §7.8 code is one edwind knows', () => {

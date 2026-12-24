@@ -566,7 +566,7 @@ for (const mode of ['direct', 'gen'] as const) test(`${mode}: a changed session 
   assert.equal(a.Ed.E.current, original);
 });
 
-test('a saved shared FIFO is never opened, and edwind stays responsive', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+test('a saved shared FIFO is never opened, and edwind stays responsive', { timeout: 8000 }, async t => {
   // Isolate the FIFO: a regression must not wedge the suite's shared daemon.
   const fixture = makeDir(), daemon = await startEdwind(fixture);
   const { Ed: core, L: l } = freshFrame();

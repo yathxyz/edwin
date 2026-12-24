@@ -15,8 +15,6 @@ import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts'
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
 import type { EditOp } from './ot-sim.mts';
 
-const windows = process.platform === 'win32';
-const windowsDirectoryRename = windows && 'Node rename cannot replace the reserved destination directory on Windows';
 
 let dir: TestDir, child: EdwindChild;
 before(async () => {
@@ -154,7 +152,7 @@ test('R8.14 a deleted file keeps its buffer; only a reviewed recreation writes i
   const fresh = (await a.request(review)).value.permit;
   assert.equal((await a.request({ ...approval, permit: fresh })).value.saved, true);
   assert.equal(fs.readFileSync(p, 'utf8'), 'keep\n');
-  if (!windows) assert.equal(fs.statSync(p).mode & 0o777, 0o600, 'a new file is 0600 on Unix');
+  assert.equal(fs.statSync(p).mode & 0o777, 0o600, 'a new file is 0600 on Unix');
   // The watcher can clear 'deleted' as soon as the recreated file exists, while its save checkpoint
   // still makes the buffer modified. Both notifications can be queued before the save reply.
   await a.next(m => m.t === 'meta' && m.buf === id && m.diskChanged === null && m.modified === false);
@@ -366,7 +364,7 @@ test('R8.15 edwind\'s own saves never read back as disk changes; an identical ex
 
 test('R8.7 a save replaces an existing file atomically and preserves Unix mode bits', async () => {
   const { p, id } = file('atomic.md', 'short\n');
-  if (!windows) fs.chmodSync(p, 0o640);
+  fs.chmodSync(p, 0o640);
   const a = await client();
   await a.open(id);
   const big = 'x'.repeat(3 * 1024 * 1024) + '\n';
@@ -377,7 +375,7 @@ test('R8.7 a save replaces an existing file atomically and preserves Unix mode b
     // new file staged alongside it. No sampling race with a concurrent reader.
     assert.deepEqual(await atomicStage(), { old: 'short\n', stagedBytes: Buffer.byteLength(big + 'short\n') });
     assert.equal(fs.readFileSync(p, 'utf8'), big + 'short\n');
-    if (!windows) assert.equal(fs.statSync(p).mode & 0o777, 0o640);
+    assert.equal(fs.statSync(p).mode & 0o777, 0o640);
   } finally { a.close(); }
 });
 
@@ -388,26 +386,11 @@ test('R8.7 a reader holding the old target either sees the old file or blocks re
     await a.open(id);
     await a.edit(id, 0, [[0, 'before', 'after']]);
     const fd = fs.openSync(p, 'r');
-    let blocked = false;
     try {
-      const save = await a.request({ t: 'save', buf: id });
-      blocked = windows && save.t === 'error';
-      if (blocked) {
-        assert.equal(save.code, 'refused_path');
-        assert.match(save.msg, /^save failed: (EACCES|EBUSY|EPERM)$/);
-        assert.equal(fs.readFileSync(p, 'utf8'), 'before\n');
-        assert.equal((await a.open(id)).meta!.modified, true);
-        assert.deepEqual(fs.readdirSync(path.dirname(p)).filter(n => n.startsWith('.held-open.md.edwind-')), []);
-      } else {
-        assert.equal(save.value?.saved, true);
-        assert.equal(fs.readFileSync(p, 'utf8'), 'after\n');
-      }
-      assert.equal(fs.readFileSync(fd, 'utf8'), 'before\n');
-    } finally { fs.closeSync(fd); }
-    if (blocked) {
       assert.equal((await a.request({ t: 'save', buf: id })).value?.saved, true);
       assert.equal(fs.readFileSync(p, 'utf8'), 'after\n');
-    }
+      assert.equal(fs.readFileSync(fd, 'utf8'), 'before\n');
+    } finally { fs.closeSync(fd); }
   } finally { a.close(); }
 });
 
@@ -470,7 +453,7 @@ test('R6.1 rename-file never replaces: an existing destination, or one a buffer 
   a.close();
 });
 
-test('R6.1 rename-file of a directory: buffers under it follow, ids of files not loaded are sent on, the notes index moves', { skip: windowsDirectoryRename }, async () => {
+test('R6.1 rename-file of a directory: buffers under it follow, ids of files not loaded are sent on, the notes index moves', async () => {
   const sub = path.join(dir.dirs.notes, 'proj');
   fs.mkdirSync(sub);
   fs.writeFileSync(path.join(sub, 'one.md'), '# One\n\n[[two]]\n');
@@ -496,7 +479,7 @@ test('R6.1 rename-file of a directory: buffers under it follow, ids of files not
   a.close();
 });
 
-test('R6.1 a directory\'s moved record sends on only files that went with it: a new note under the old name is made there', { skip: windowsDirectoryRename }, async () => {
+test('R6.1 a directory\'s moved record sends on only files that went with it: a new note under the old name is made there', async () => {
   const a = await client();
   fs.mkdirSync(path.join(dir.dirs.notes, 'daily'));
   fs.writeFileSync(path.join(dir.dirs.notes, 'daily', 'old.md'), 'old\n');

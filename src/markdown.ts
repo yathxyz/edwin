@@ -1278,9 +1278,9 @@ async function openLink(target: string) {
   if (dest) {
     const file = b.file, remote = H.remoteFiles;
     let name = dest;
-    if (!/^(?:\/|~\/|[A-Za-z]:[\\/])/.test(dest) && !remote?.isPath(dest)) {
+    if (!/^~?\//.test(dest) && !remote?.isPath(dest)) {
       if (!file && b.brainNote) signal('user-error', 'This note has no directory for relative file links');
-      const dir = file ? remote?.isPath(file) ? remote.parent(file).replace(/\/$/, '') + '/' : file.slice(0, Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1) : '';
+      const dir = file ? remote?.isPath(file) ? remote.parent(file).replace(/\/$/, '') + '/' : file.slice(0, file.lastIndexOf('/') + 1) : '';
       name = dir + dest;
       if (!Ed.host.files && !remote?.isPath(file)) {
         const parts: string[] = [];

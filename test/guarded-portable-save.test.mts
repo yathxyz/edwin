@@ -38,7 +38,7 @@ for (const change of ['same-size write', 'identical replacement', 'link added', 
     assert.deepEqual(fs.readFileSync(file), bytes); assert.equal(fs.lstatSync(file, { bigint: true }).ino, before.ino);
   });
 
-test('portable Unix save keeps final mode private until commit', { skip: process.platform === 'win32' }, t => {
+test('portable Unix save keeps final mode private until commit', t => {
   const { dir, file } = fixture(t); fs.chmodSync(file, 0o775);
   const disk = files.readText(file).disk, sync = fs.fsyncSync;
   t.mock.method(fs, 'fsyncSync', (fd: number) => {
@@ -60,7 +60,7 @@ for (const exists of [false, true]) test(`portable ${exists ? 'replacement' : 'c
   assert.equal(fs.readFileSync(file, 'utf8'), 'again\n');
 });
 
-test('portable Unix save detects parent substitution during staging and leaves the new directory alone', { skip: process.platform === 'win32' }, t => {
+test('portable Unix save detects parent substitution during staging and leaves the new directory alone', t => {
   const { dir, file } = fixture(t, false), parent = path.join(dir, 'parent'), moved = path.join(dir, 'moved');
   fs.mkdirSync(parent); const target = path.join(parent, path.basename(file)); fs.writeFileSync(target, 'seed\n');
   const disk = files.readText(target).disk, sync = fs.fsyncSync;
@@ -124,7 +124,7 @@ test('portable creation does not unlink a replacement at its former stage name',
   assert.equal(fs.readFileSync(replacement, 'utf8'), 'unrelated\n');
 });
 
-test('portable stage is retired when the same parent changes permissions immediately after mkdir', { skip: process.platform === 'win32' }, t => {
+test('portable stage is retired when the same parent changes permissions immediately after mkdir', t => {
   const { dir, file } = fixture(t);
   fs.chmodSync(file, 0o644);
   const disk = files.readText(file).disk, mkdir = fs.mkdirSync;
@@ -134,7 +134,7 @@ test('portable stage is retired when the same parent changes permissions immedia
   assert.deepEqual(fs.readdirSync(dir), ['note']);
 });
 
-test('portable Unix creates a new file under an owner-restricting umask', { skip: process.platform === 'win32' }, t => {
+test('portable Unix creates a new file under an owner-restricting umask', t => {
   const { file, save } = fixture(t, false);
   const old = process.umask(0o400);
   try { save(); } finally { process.umask(old); }

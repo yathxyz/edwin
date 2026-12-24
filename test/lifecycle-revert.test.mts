@@ -67,7 +67,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     assert.match(Ed.E.echo ?? '', /changed.*revert/);
     assert.equal(readFileSync(path, 'utf8'), 'replacement');
   });
-  await t.test('symlinked parent swapped for a directory containing the same inode', { skip: process.platform === 'win32' }, async () => {
+  await t.test('symlinked parent swapped for a directory containing the same inode', async () => {
     const left = join(root, 'left'), right = join(root, 'right'), dir = join(root, 'alias');
     mkdirSync(left); mkdirSync(right); symlinkSync(left, dir);
     writeFileSync(join(left, 'note'), 'disk'); linkSync(join(left, 'note'), join(right, 'note'));
@@ -78,7 +78,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     assert.equal(b.text, text); assert.equal(b.modified, true); assert.equal(b.file, path);
     assert.equal(readFileSync(join(right, 'note'), 'utf8'), 'disk');
   });
-  await t.test('a symlink cannot transfer consent to a replacement referent parent at the same spelling', { skip: process.platform === 'win32' }, async () => {
+  await t.test('a symlink cannot transfer consent to a replacement referent parent at the same spelling', async () => {
     const dir = join(root, 'target'), next = join(root, 'staged'), path = join(root, 'link');
     mkdirSync(dir); mkdirSync(next); writeFileSync(join(dir, 'body'), 'saved');
     linkSync(join(dir, 'body'), join(next, 'body')); symlinkSync(join(dir, 'body'), path);
@@ -89,7 +89,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     assert.equal(b.ver, ver); assert.equal(b.modified, true); assert.equal(b.text, 'minesaved');
     assert.equal(readFileSync(path, 'utf8'), 'saved');
   });
-  await t.test('the backend’s checked row opens an unopened file despite a colliding user label', { skip: process.platform === 'win32' }, async () => {
+  await t.test('the backend’s checked row opens an unopened file despite a colliding user label', async () => {
     const dir = join(root, 'rows'), name = 'report.txt', path = join(dir, name); mkdirSync(dir); writeFileSync(path, 'selected bytes');
     const host = EdHost.files = { ...files, readWithRevision: undefined, diskState: undefined, tree: { entry(p: string) {
       return { kind: p === dir ? 'dir' : 'file', size: 14, mode: 0o644, mtime: 1 };

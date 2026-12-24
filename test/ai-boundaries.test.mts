@@ -99,7 +99,7 @@ test('remote typed text needs no review; a hook-added excerpt needs a canonical 
   } finally { await form(c, `(remove-hook! 'ai-before-request-hook 'boundary-add-excerpt)`); }
 });
 
-test('remote disclosure shows the canonical source, honors a decline, and rechecks after rename', { skip: process.platform === 'win32' }, async t => {
+test('remote disclosure shows the canonical source, honors a decline, and rechecks after rename', async t => {
   const frame = await connect(t, 'frame'), cli = await connect(t);
   fs.writeFileSync(note('actual.txt'), 'Reviewed excerpt\n');
   fs.mkdirSync(note('sub'));

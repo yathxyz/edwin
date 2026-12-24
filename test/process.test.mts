@@ -126,9 +126,7 @@ test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, o
   c.close();
 });
 
-test('literal argv future over the hub: live stdout/stderr, touch, completion, cancellation and deadline', {
-  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
-}, async () => {
+test('literal argv future over the hub: live stdout/stderr, touch, completion, cancellation and deadline', async () => {
   const c = await client({ kind: 'frame' }); await hubUp(c);
   // Attached M-: sends a live evaluation. A plain frame call suspends in the debugger on an unhandled condition.
   const evaluate = (form: string) => c.request({ t: 'call', form, evaluation: {} });
@@ -212,9 +210,7 @@ test('attachment staging rejects links in the authorised path and cleans up in t
   assert.deepEqual(fs.readdirSync(path.join(moved, 'parts')), []);
 });
 
-test('hub process input is not spawn metadata; raw output is published exclusively by edwind', {
-  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
-}, async () => {
+test('hub process input is not spawn metadata; raw output is published exclusively by edwind', async () => {
   const c = await client(); await hubUp(c);
   const live = installRealAdapters(hub), out = path.join(dir.dirs.notes, 'part.bin');
   const secret = 'fixture-body-🦉', input = `(string-append ${JSON.stringify(secret)} (make-string 70000 #\\a) (string (integer->char 3)) "\\n")`;
@@ -241,9 +237,7 @@ test('hub process input is not spawn metadata; raw output is published exclusive
   } finally { c.close(); hub.programs.delete(command); killAdapters(live); }
 });
 
-test('a hub pipe and its job are private to the calling future', {
-  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
-}, async () => {
+test('a hub pipe and its job are private to the calling future', async () => {
   const owner = await client(), observer = await client(); await hubUp(owner);
   const live = installRealAdapters(hub), gate = path.join(dir.root, 'release-private-pipe');
   const input = 'private pipe fixture';

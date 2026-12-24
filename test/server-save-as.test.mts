@@ -59,7 +59,7 @@ for (const race of ['client', 'disk'] as const) test(`server save-as leaves only
   assert.ok(f.source.modified);
 });
 
-test('server save-as cannot follow a name retargeted after approval', { skip: process.platform === 'win32' }, async t => {
+test('server save-as cannot follow a name retargeted after approval', async t => {
   const f = await fixture(t), commit = f.holdCommit();
   const link = f.file + '.link', other = f.file + '.other';
   writeFileSync(other, 'other\n');

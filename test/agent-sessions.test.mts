@@ -435,7 +435,7 @@ test('configured ordinary file I/O follows main', async t => {
   await c.connect(); await c.hello();
 
   const permissions = { skip: process.getuid?.() === 0 && 'root bypasses read permission' };
-  await t.test('device opens are refused', { skip: process.platform === 'win32' }, async () => {
+  await t.test('device opens are refused', async () => {
     const opened = await c.open('/dev/null');
     assert.equal(opened.text, null);
     assert.equal(opened.error?.code, 'refused_path');
@@ -458,7 +458,7 @@ test('configured ordinary file I/O follows main', async t => {
     assert.equal(fs.statSync(file).mode & 0o777, 0o200);
     fs.chmodSync(file, 0o600); assert.equal(fs.readFileSync(file, 'utf8'), 'saved\n');
   });
-  await t.test('FIFO open is refused without waiting for a writer', { skip: process.platform === 'win32' }, async () => {
+  await t.test('FIFO open is refused without waiting for a writer', async () => {
     const fifo = path.join(config, 'pipe'); execFileSync('mkfifo', [fifo]);
     const opened = await c.open(fifo);
     assert.equal(opened.text, null);

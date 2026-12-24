@@ -101,7 +101,7 @@ export abstract class NotesIndex {
           let rel = t.split('#', 1)[0];
           if (!rel) return l.srcFile;
           try { rel = decodeURIComponent(rel); } catch (e) { return null; }
-          if (rel.startsWith('/') || /^[a-z]:[\\/]/i.test(rel)) {
+          if (rel.startsWith('/')) {
             const id = this.resolveAbsoluteLink(rel);
             if (id === null) return null;
             return this.files.has(id) ? id : resolveName(stripExt(id), l);
@@ -141,7 +141,7 @@ export abstract class NotesIndex {
     if (typeof x !== 'string' || !x) return null;
     const id = x.replace(/^\.\//, '');
     if (this.files.has(id)) return id;
-    if (id.startsWith('/') || /^[a-z]:[\\/]/i.test(id)) {
+    if (id.startsWith('/')) {
       const local = this.resolveAbsoluteLink(id);
       return local !== null && this.files.has(local) ? local : null;
     }
