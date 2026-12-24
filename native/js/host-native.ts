@@ -134,6 +134,17 @@ async function readRegularTextAsync(name: string, limit: number): Promise<string
     priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
   });
 }
+async function readRegularLines(name: string, limit: number, from: number): Promise<EdFileLines | null> {
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  const part = await fileIo<{ bytes: Uint8Array; size: number; identity: string } | null>((done, fail) => N.readRegularFileAsync(path, limit,
+    (bytes, error, size, identity) => error === null ? done(bytes && { bytes, size, identity }) : fail(new Error(error)), agentCredential, from));
+  if (!part) return null;
+  const { bytes, size, identity } = part, first = from ? bytes.indexOf(10) + 1 : 0, last = bytes.lastIndexOf(10) + 1;
+  // Without a line break after FROM no line begins here.
+  const start = from && !first ? last : first;
+  return { bytes: bytes.subarray(start, last), start: from + start, end: from + last, size, identity };
+}
 function decodeFile(bytes: Uint8Array, coding?: EdFileCoding, register?: EdRegisterCancel) {
   return globalThis.Ed.decodeDiskBytes(bytes, coding, register);
 }
@@ -324,6 +335,8 @@ const files: EdHostFiles = {
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   readRegularTextAsync,
+  // An attached frame asks for the files beside it, which are not those of an edwind on another machine.
+  ...(N.edwind()?.[0].startsWith('ssh://') ? {} : { readRegularLines }),
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),

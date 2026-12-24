@@ -1101,6 +1101,7 @@ interface EdWindow extends SchemeForeign {
   prev: EdBuffer[];
   /* made by popToBuffer */
   popup: boolean;
+  aside?: boolean;
   dedicated: boolean;
   previewOnly?: boolean;
   previewLayout?(cols: number): void;
@@ -1759,6 +1760,8 @@ interface EdHooks {
   beforeUserInit?: (() => void) | null;
   /* edwind (sync.ts) */
   modeStatus?: ((b: EdBuffer, frame?: EdFrameState) => string) | null;
+  /* a buffer's own mode line: its title, then what is said quietly */
+  modeLine?: (b: EdBuffer) => [string, string] | undefined;
   statusKey?: (() => string) | null;
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
@@ -1864,6 +1867,11 @@ interface EdApi {
   installAgentPrompts(steer: boolean): void;
   /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
   installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
+  installAgentSurface(): void;
+  /* SHOW empties B's surface and puts B in MODE */
+  /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */
+  workbenchAgent?(id: string, name: string): SchemeValue;
+  agentSurface: { show(b: EdBuffer, mode: string): SchemeValue };
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -2169,6 +2177,7 @@ interface EdApi {
   Window: EdWindowConstructor;
   Split: EdSplitConstructor;
   windowList(): EdWindow[];
+  quitLeavesWindow(w: EdWindow): boolean;
   displayRoot(frame?: EdFrameState): EdWindowNode | null;
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
@@ -2643,6 +2652,9 @@ type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string;
 /* One metadata-only observation: checked canonical spelling, polling stamp, no-follow entry
    revision and the regular referent's readForVisit revision. */
 interface EdDiagnosticIdentity { real: string; stamp: string; entry: string; referent: string }
+/* BYTES begin at START, a line's first byte, and END is where the last whole line ends. SIZE and IDENTITY are of the
+   file they came from: another identity is another file. */
+interface EdFileLines { bytes: Uint8Array; start: number; end: number; size: number; identity: string }
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
@@ -2660,6 +2672,9 @@ interface EdHostFiles {
   readRegular(name: string, maxBytes: number): string | null;
   /* Off-thread bounded no-follow read for metadata; missing, binary and UTF-16 return null. */
   readRegularTextAsync?(name: string, maxBytes: number): Promise<string | null>;
+  /* The lines that begin in [FROM, FROM + maxBytes) and end there too, of a file that may be growing: undecoded, off
+     thread, never through a link. The host of an edwind on another machine has none. */
+  readRegularLines?(name: string, maxBytes: number, from: number): Promise<EdFileLines | null>;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
@@ -3575,6 +3590,9 @@ interface EdNatives extends EdNativeFileDecoder {
   /* With SINGLELINK, also refuse any hard link on the opened file. */
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null) => void, excluded?: string): number;
+  /* With FROM, at most MAX_BYTES from that byte on of a file that may be growing, with the size and the identity of the
+     file that supplied them. */
+  readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null, size: number, identity: string) => void, excluded: string | undefined, from: number): number;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   diagnosticIdentity(path: string, receive: (id: EdDiagnosticIdentity | null) => void, excluded?: string): number;
   visitFile(path: string, receive: (...args:

@@ -3,6 +3,7 @@
 globalThis.Ed.installAgentTree = function (steer, send) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
+Ed.installAgentSurface();
 const { signal, intern } = L;
 type Wire = Record<string, unknown>;
 /* AGENT is a helper that only its parent's transcript names; ID is then the session whose files hold it. */
@@ -18,6 +19,7 @@ function agent(id: string, inner: string | undefined, name: string): SchemeValue
   const h: Agent = { id, agent: inner, name, __print: () => '#<agent>' };
   agents.add(h); return h as unknown as SchemeValue;
 }
+Ed.workbenchAgent = (id, name) => agent(id, undefined, name);
 function agentOf(x: SchemeValue): Agent {
   if (agents.has(x as object)) return x as unknown as Agent;
   if (!api().isRow(x)) return signal('wrong-type-argument', 'Expected an agent', x) as never;
@@ -167,13 +169,43 @@ if (steer) {
   };
 }
 
+L.D('json-lines-pretty', 'TEXT', 'TEXT, one JSON value to a line, with line breaks and indentation between its tokens and nothing else changed.', ([given]: SchemeValue[]) =>
+  L.S.str(given, 'json-lines-pretty').split('\n').filter(l => l.trim()).map(l => {
+    let out = '', depth = 0;
+    const open = () => '\n' + '  '.repeat(depth), tokens = l.match(/"(?:[^"\\]|\\.)*"|[[\]{},:]|[^\s"[\]{},:]+|"/g) ?? [];
+    tokens.forEach((t, i) => {
+      if (t === '{' || t === '[') { depth++; out += tokens[i + 1] === '}' || tokens[i + 1] === ']' ? t : t + open(); }
+      else if (t === '}' || t === ']') { depth = Math.max(0, depth - 1); out += tokens[i - 1] === '{' || tokens[i - 1] === '[' ? t : open() + t; }
+      else out += t === ',' ? t + open() : t === ':' ? ': ' : t;
+    });
+    return out + '\n';
+  }).join('\n'));
+L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in agent-tree-mode.', ([x]: SchemeValue[]) => {
+  const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [`*Agent ${agentOf(x).name.slice(0, 60).trim()}*`])));
+  return Ed.agentSurface.show(b, 'agent-tree-mode');
+});
+L.D('agent-context-buffer', '', 'The buffer *Agent Context*, emptied, in agent-context-mode.', () => {
+  const b = Ed.getBufferCreate('*Agent Context*');
+  b.rope.reset(''); b.pt = 0; return Ed.agentSurface.show(b, 'agent-context-mode');
+});
+Ed.modeParents.set('agent-tree-mode', 'special-mode');
+Ed.MODE_NAMES['agent-tree-mode'] = 'Agent';
+try { L.evalText("(require 'agent-tree)"); } catch (e) { Ed.message(`Error in agent-tree.scm: ${Ed.errorText(e)}`); }
+};
+
 /* ---------- the surface ---------- */
+/* Rows of a history as a read-only buffer, for scm/agent-tree.scm and scm/prompt-window.scm, with a hub or without. */
+globalThis.Ed.installAgentSurface = function () {
+'use strict';
+const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
+if (Ed.agentSurface) return;
+const { signal, intern } = L;
 /* The buffer is a run of blocks, one to each entry shown. A drawing names every block in order and gives the lines of
    those that changed; the others keep their text, and with it point, marks and folds of the eye. */
 interface Block { key: string; text: string; faces: { s: number; e: number; value: string }[] }
-interface Surface { blocks: Block[]; starts: number[]; status: string }
-const surfaces = new WeakMap<EdBuffer, Surface>();
-const surface = (): Surface => surfaces.get(E.current) ?? signal('user-error', 'No agent\'s history here') as never;
+interface Surface { blocks: Block[]; starts: number[]; status: string; own?: [string, string] }
+const shown = new WeakMap<EdBuffer, Surface>();
+const surface = (): Surface => shown.get(E.current) ?? signal('user-error', 'No agent\'s history here') as never;
 function blockOf(key: string, lines: SchemeValue): Block {
   const faces: Block['faces'] = [];
   let out = '';
@@ -318,53 +350,78 @@ L.D('agent-prose', 'TEXT COLUMNS [PLAIN?]', 'TEXT as a list of lines at most COL
     const item = /^(?:•|▎|\d+[.)]) */u.exec(whole.slice(hang, hang + 8).map(c => c.ch).join(''));
     // Always room for a wide character after it, so every line takes some of the text.
     const lead = Array.from({ length: Math.min(most - 4, hang + (item ? [...item[0]].length : 0)) }, () => ({ ch: ' ', face: '' }));
-    let rest = whole;
-    while (rest.length && rest[rest.length - 1].ch === ' ') rest = rest.slice(0, -1);
+    let from = 0, end = whole.length;
+    while (end && whole[end - 1].ch === ' ') end--;
     for (;;) {
-      let width = 0, at = 0, space = -1;
-      for (; at < rest.length; at++) {
-        const w = Ed.display.charWidth(rest[at].ch.codePointAt(0)!);
+      const before = from ? lead : [], first = from || lead.length;
+      let width = before.length, at = from, space = -1;
+      for (; at < end; at++) {
+        const w = Ed.display.charWidth(whole[at].ch.codePointAt(0)!);
         if (width + w > most) break;
-        if (rest[at].ch === ' ' && at > lead.length) space = at;
+        if (whole[at].ch === ' ' && at > first) space = at;
         width += w;
       }
-      if (at >= rest.length) break;
-      const cut = rest[at].ch === ' ' || space < 0 ? at : space;
-      emit(rest.slice(0, cut));
-      let next = cut; while (next < rest.length && rest[next].ch === ' ') next++;
-      rest = [...lead, ...rest.slice(next)];
+      if (at >= end) { emit([...before, ...whole.slice(from, end)]); break; }
+      const cut = whole[at].ch === ' ' || space < 0 ? at : space;
+      emit([...before, ...whole.slice(from, cut)]);
+      from = cut; while (from < end && whole[from].ch === ' ') from++;
     }
-    emit(rest);
   }
   return L.listOf(out);
 });
-L.D('json-lines-pretty', 'TEXT', 'TEXT, one JSON value to a line, with line breaks and indentation between its tokens and nothing else changed.', ([given]: SchemeValue[]) =>
-  L.S.str(given, 'json-lines-pretty').split('\n').filter(l => l.trim()).map(l => {
-    let out = '', depth = 0;
-    const open = () => '\n' + '  '.repeat(depth), tokens = l.match(/"(?:[^"\\]|\\.)*"|[[\]{},:]|[^\s"[\]{},:]+|"/g) ?? [];
-    tokens.forEach((t, i) => {
-      if (t === '{' || t === '[') { depth++; out += tokens[i + 1] === '}' || tokens[i + 1] === ']' ? t : t + open(); }
-      else if (t === '}' || t === ']') { depth = Math.max(0, depth - 1); out += tokens[i - 1] === '{' || tokens[i - 1] === '[' ? t : open() + t; }
-      else out += t === ',' ? t + open() : t === ':' ? ': ' : t;
-    });
-    return out + '\n';
-  }).join('\n'));
-L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in agent-tree-mode.', ([x]: SchemeValue[]) => {
-  const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [`*Agent ${agentOf(x).name.slice(0, 60).trim()}*`])));
-  Ed.switchMajorMode(b, 'agent-tree-mode'); b.readOnly = true; b.evilState = 'normal';
-  surfaces.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+/* Point and the view of a buffer that need not be in the selected window; its lines are never wrapped. */
+function look(at: number, first: number | null) {
+  const b = E.current, w = windowOf(b);
+  b.pt = at;
+  if (!w) return;
+  w.pt = at;
+  if (first !== null) w.start = b.rope.lineStart(Math.max(1, first));
+  Ed.scheduleRender();
+}
+const windowOf = (b: EdBuffer) => E.sel?.buffer === b ? E.sel : Ed.allWindows().find(w => w.buffer === b);
+const lineOf = (b: EdBuffer, p: number) => Ed.lineNo(b.rope, p);
+const lastStart = (b: EdBuffer, w: EdWindow) => Math.max(1, lineOf(b, b.rope.length) - w.rows);
+/* The lines the block KEY stands on, without the empty ones after it. */
+function linesOf(key: SchemeValue): [number, number] | null {
+  const s = surface(), i = s.blocks.findIndex(x => x.key === key);
+  if (i < 0) return null;
+  const from = lineOf(E.current, s.starts[i]);
+  return [from, from + s.blocks[i].text.trimEnd().split('\n').length - 1];
+}
+L.D('agent-surface-show!', 'KEY', 'Put point on the block KEY, and scroll if not all of it is in view: then it begins on the second row, or lower at the end. No rows are left empty below the last block while there are others above.', ([key]: SchemeValue[]) => {
+  const at = linesOf(key), b = E.current, w = windowOf(b);
+  if (!at) return false;
+  const top = w ? lineOf(b, w.start) : 1;
+  look(b.rope.lineStart(at[0]), w && (at[0] < top || at[1] >= top + w.rows || top > lastStart(b, w)) ? Math.min(at[0] - 1, lastStart(b, w)) : null);
+  return true;
 });
-L.D('agent-context-buffer', '', 'The buffer *Agent Context*, emptied, in agent-context-mode.', () => {
-  const b = Ed.getBufferCreate('*Agent Context*');
-  b.rope.reset(''); b.pt = 0; Ed.switchMajorMode(b, 'agent-context-mode'); b.readOnly = true; b.evilState = 'normal';
-  surfaces.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+L.D('agent-surface-hidden', 'KEY', 'How many lines of the block KEY stand above and below the view, as (ABOVE . BELOW).', ([key]: SchemeValue[]) => {
+  const at = linesOf(key), b = E.current, w = windowOf(b), top = w ? lineOf(b, w.start) : 1;
+  return at && w ? new L.Pair(Math.max(0, top - at[0]), Math.max(0, at[1] - (top + w.rows - 1))) : new L.Pair(0, 0);
 });
+L.D('agent-surface-scroll!', 'PAGES', 'Scroll by PAGES of the window, two rows less, and put point on the first block that begins in view. Return whether there was more to scroll to.', ([n]: SchemeValue[]) => {
+  const s = surface(), b = E.current, w = windowOf(b);
+  if (!w) return false;
+  const top = lineOf(b, w.start), to = Math.max(1, Math.min(lastStart(b, w), top + Math.round((n as number) * Math.max(1, w.rows - 2))));
+  if (to === top) return false;
+  const start = b.rope.lineStart(to), end = b.rope.lineStart(Math.min(lineOf(b, b.rope.length), to + w.rows));
+  look(s.starts.find(p => p >= start && p < end) ?? start, to);
+  return true;
+});
+L.D('agent-surface-title!', 'TITLE HINT', 'Let the mode line of the current agent buffer be TITLE and, quietly, HINT.', ([title, hint]: SchemeValue[]) => {
+  surface().own = [L.S.str(title, 'agent-surface-title!'), L.S.str(hint, 'agent-surface-title!')]; Ed.scheduleRender(); return false;
+});
+L.D('agent-surface', 'NAME MODE', 'The buffer NAME, new, for blocks to be shown in, in MODE.', ([name, mode]: SchemeValue[]) =>
+  Ed.agentSurface.show(Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [name]))), L.S.sym(mode).name));
 L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current agent buffer.', ([given]: SchemeValue[]) => {
-  surface().status = line(given); Ed.scheduleRender(); return false;
+  surface().status = L.S.str(given, 'agent-tree-status!').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 512); Ed.scheduleRender(); return false;
 });
 const said = Ed.hooks.modeStatus;
-Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), surfaces.get(b)?.status].filter(Boolean).join(' · ');
-Ed.modeParents.set('agent-tree-mode', 'special-mode');
-Ed.MODE_NAMES['agent-tree-mode'] = 'Agent';
-try { L.evalText("(require 'agent-tree)"); } catch (e) { Ed.message(`Error in agent-tree.scm: ${Ed.errorText(e)}`); }
+Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), shown.get(b)?.status].filter(Boolean).join(' · ');
+const line = Ed.hooks.modeLine;
+Ed.hooks.modeLine = b => shown.get(b)?.own ?? line?.(b);
+Ed.agentSurface = { show(b, mode) {
+  Ed.switchMajorMode(b, mode); b.readOnly = true; b.evilState = 'normal';
+  shown.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+} };
 };

@@ -1213,7 +1213,7 @@ the browser's buffer. A browser's scratch buffer stays open.
 Type :q! to explicitly discard unsaved changes."
   #:no-repeat
   (interactive "<!>")
-  (cond ((pair? (cdr (window-list))) (delete-window))
+  (cond ((quit-leaves-window?) (delete-window))
         ((and bang (or (can-kill-emacs?) (not (equal? (buffer-name) "*scratch*"))))
          (user-error "Type :q! or ZQ using physical keys to discard changes"))
         ((can-kill-emacs?) (evil--quit-program))
@@ -1261,6 +1261,7 @@ Type :q! to explicitly discard unsaved changes."
   #:no-repeat
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
         ((brain-note-buffer?) (brain-note-save-and-quit))
+        ((and (bound? 'prompt-window-mode) prompt-window-mode) (prompt-window-finish))
         (else (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f))))))
 
 (evil-define-command (evil-save-modified-and-close)
@@ -1268,6 +1269,7 @@ Type :q! to explicitly discard unsaved changes."
   #:no-repeat
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
         ((brain-note-buffer?) (brain-note-save-and-quit))
+        ((and (bound? 'prompt-window-mode) prompt-window-mode) (prompt-window-finish))
         (else (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
                                 (lambda () (evil-quit #f))))))
 

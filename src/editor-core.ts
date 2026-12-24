@@ -903,6 +903,8 @@ Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; },
 } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
+/* Whether quitting W leaves another window to go on in. A window ASIDE only shows something for the others. */
+function quitLeavesWindow(w: EdWindow) { return windowList().some(x => x !== w && (w.aside || !x.aside)); }
 /* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
 function allWindows() {
   const out: EdWindow[] = [];
@@ -5777,13 +5779,13 @@ function captureKeyboardDiscard(origin: object | undefined): EdKeyboardDiscard |
       debugClose?.check();
     };
     check();
-    if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
+    if (processCode === undefined && quitLeavesWindow(window)) { deleteWindow(window); return false; }
     if (!exit && (processCode !== undefined || name === '*scratch*')) {
       message('Edwin lives in this page; close the tab to leave'); return false;
     }
     const checkCommit = () => {
       check();
-      if (processCode === undefined && windowList().length !== 1)
+      if (processCode === undefined && quitLeavesWindow(window))
         signal('user-error', 'Discard cancelled: its window layout changed');
     };
     const quit = () => {
@@ -8765,7 +8767,7 @@ function windowState(w: EdWindow): EcWindowState {
   /* The selected window of a frame that is not the selected frame shows its own point (w.pt) with a ghost cursor. */
   const b = w.buffer, selected = w === E.sel && FS() === (E.frame || E.implicit);
   const look: EdLook = hooks.look ? hooks.look(b, w) : {};
-  const nums = L.get('display-line-numbers');
+  const nums = localValue(b, 'display-line-numbers');
   const numbers = w.previewLayout ? null : nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
   const comparison = globalThis.EdSideDiff?.active(w);
   const centered = !w.previewLayout && !comparison && truthy(localValue(b, 'centered-view-enabled'));
@@ -8810,6 +8812,8 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
   const unavailable = b.excerpt && !Ed.excerptBounds(b);
   const fence = !b.excerpt && !b.excerptList && hooks.fenceBody?.(b, pt);
   const embedded = fence && pt >= fence.start && pt < fence.close && accessibleFence(b, fence, physicalContentEnd(b.rope, eol(b.rope, fence.close))) && languageMode(fence.lang);
+  const own = hooks.modeLine?.(b);
+  if (own) return { tag: selected ? look.tag || '' : '', state: look.state || '', mark: '', name: own[0], pos: own[1], mode: '', extra: look.extra || '', sync: '', cmd: selected ? look.showcmd || '' : '' };
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly || unavailable ? '%%' : b.modified ? '**' : '--',
     name: unavailable ? `${b.name} [unavailable]` : b.name,
@@ -9420,7 +9424,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;
