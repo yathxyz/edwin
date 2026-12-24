@@ -35,7 +35,7 @@ const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const cancelError = () => new L.SchemeError('job-cancelled', 'Job cancelled', []);
 function projectKey(path: string) {
   const file = Ed.hooks.remoteFiles?.isPath(path) ? path : Ed.host.files?.resolve(path) ?? path;
-  return file.replace(/[/\\]+$/, '') || '/';
+  return file.replace(/\/+$/, '') || '/';
 }
 const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ');
 function publish(catalogue = true) {

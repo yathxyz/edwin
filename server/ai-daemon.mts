@@ -9,7 +9,7 @@ import { installAcpPipe } from './ai-acp-pipe.mts';
 import { MAX_PI_IMPORT, PI_SESSION_DIR, readPiChat } from './ai-import.mts';
 import { readText } from './files.mts';
 import { planAiMemory } from './brain.mts';
-import { canonicalFilePath, pathToId, under } from './paths.mts';
+import { canonicalFilePath, under } from './paths.mts';
 import { isLoopback } from './models.mts';
 import type { Models } from './models.mts';
 import type { Server } from './main.mts';
@@ -42,7 +42,7 @@ export function installAi(server: Server, models: Models) {
     files: {
       config: server.cfg.configFile,
       absolute: path.isAbsolute, resolve: path.resolve, canonical: canonicalFilePath,
-      relative: (file, root) => under(file, root) ? pathToId(path.relative(root, file)) || null : null,
+      relative: (file, root) => under(file, root) ? path.relative(root, file) || null : null,
       protected: file => auth.inRefused(file) || auth.inState(file),
       checkNamed: file => { auth.agent?.checkNamed(file); },
       identity(input, directory) {
@@ -121,8 +121,8 @@ export function installAi(server: Server, models: Models) {
   noteBuffer.where = 'server';
   server.defineCommand('gptel-note-files', () => {
     const root = auth.realNotesDir();
-    const base = path.relative(root, path.resolve(root, String(L.get('gptel-chat-directory')))).split(path.sep).join('/');
-    const memory = path.relative(root, path.resolve(root, String(L.get('gptel-memory-file')))).split(path.sep).join('/');
+    const base = path.relative(root, path.resolve(root, String(L.get('gptel-chat-directory'))));
+    const memory = path.relative(root, path.resolve(root, String(L.get('gptel-memory-file'))));
     const rows = server.notes?.query({ kind: 'file', path: base }) ?? [];
     const files = new Map<string, string>();
     for (const row of rows) if (row.path && row.path !== memory) files.set(row.path, row.title || row.path);

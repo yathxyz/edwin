@@ -1360,6 +1360,8 @@ withCurrentBuffer.gen = function* ([bufArg, f]) {
 
 /* ---------- windows ---------- */
 D('selected-window', '', 'The selected window.', () => E.sel);
+D('quit-leaves-window?', '', 'Whether quitting the selected window leaves another to go on in; one aside does not count.', () => Ed.quitLeavesWindow(E.sel!));
+D('window-aside!', 'WINDOW', 'Let WINDOW only show something for the others: quitting the last of them ends the program.', ([w]) => { windowArg(w).aside = true; return false; });
 D('window-list', '', 'Every window, top to bottom, left to right.', () => listOf(Ed.windowList()));
 D('window-buffer', '[window]', 'The buffer WINDOW shows.', ([w]) => (w instanceof Ed.Window ? w : E.sel!).buffer);
 D('window-row-count', '[WINDOW]', 'Number of displayed text rows in WINDOW.', ([w]) => {
@@ -3613,7 +3615,9 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoi
     delta += text.length - (z - a);
   }
   const finish = L.absent(place) ? undefined : L.toFn(place);
+  const live = Ed.bufferLive(b);
   Ed.applyBufferEdits(b, patches, pin, finish && (() => { L.callProc(finish, []); }));
+  if (live) Ed.checkHookLeft(b);
   return false;
 });
 

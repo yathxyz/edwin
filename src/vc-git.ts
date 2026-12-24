@@ -568,7 +568,7 @@ interface StatusPlace { key: string; rootRevision?: string; listed?: EdListedFil
 type StatusDirs = Map<string, EdFileEntry | null>;
 function statusPlace(r: VcRepo, path: string, dirs?: StatusDirs): StatusPlace | undefined {
   const files = Ed.host.files, tree = files?.tree, p = path.replace(/\/$/, '');
-  if (!tree || tree.windows || !p || displayOnlyPath(p) || p.split('/').some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) return;
+  if (!tree || !p || displayOnlyPath(p) || p.split('/').some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) return;
   try {
     const ancestor = (name: string) => {
       if (!dirs) return tree.entry(name);
@@ -1940,7 +1940,7 @@ function finishHistory(q: HistoryRead, repo: VcRepo) {
 Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
   const q = historyRequest(ctx, 'blame', filter);
   const origin = ctx.origin, file = origin.file;
-  if (!q && (origin.shared || !file || !/^(?:\/|[A-Za-z]:\/)/.test(file) || H.remoteFiles?.isPath(file)))
+  if (!q && (origin.shared || !file?.startsWith('/') || H.remoteFiles?.isPath(file)))
     return historyError('Blame needs a local visited file');
   const input = q ? q.input!() : Ed.gitBlameInput(ctx.repo, Ed.host.files!.truename(file!), origin);
   const source = q && blameBuffers.get(q.buffer);
@@ -2099,7 +2099,7 @@ const historyOrigins = new WeakMap<object, { src: EdBuffer; ver: number; line: n
 L.D<SchemeProcedure>('%git-history-request', 'KIND', 'Pin the source and backend choice without running Git or walking directories.', ([kind]) => {
   const src = cur(), vcs = Ed.vcViewRepo?.(src), blame = kind === intern('blame');
   if (!blame && kind !== intern('log')) return historyError('Unknown Git history kind');
-  if (blame && (vcs || !src.file || !/^(?:\/|[A-Za-z]:\/)/.test(src.file)))
+  if (blame && (vcs || !src.file?.startsWith('/')))
     return historyError(`${shown(src.name)} visits no file: git-blame blames a file's lines`);
   if (blame && H.remoteFiles?.isPath(src.file!)) return historyError('Git blame is not available for SSH files');
   if (blame && src.shared) return historyError('Blame needs a local visited file');

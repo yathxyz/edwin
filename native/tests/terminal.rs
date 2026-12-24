@@ -5,8 +5,6 @@
 //! Each test runs the binary on a pty in its own directory, answers the terminal queries as a terminal
 //! would (DA1, background colour), types keys and waits for the exit status.
 
-#![cfg(unix)]
-
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -587,6 +585,74 @@ fn cq_exits_nonzero_and_saves_nothing() {
     t.ready().keys(":cq 3\r");
     assert_eq!(t.exit(), 3);
     t.assert_final_leave(1);
+}
+
+/// D as the home of a Claude Code session of this process, which so stands where Claude Code does: made up, its last
+/// answer ANSWER.
+#[cfg(target_os = "linux")]
+fn claude_session(d: &Path, answer: &str) {
+    let (sessions, project) = (d.join(".claude/sessions"), d.join(".claude/projects/-made-up"));
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let stat = read("/proc/self/stat");
+    let started = stat.rsplit(')').next().unwrap().split_whitespace().nth(19).unwrap();
+    std::fs::write(sessions.join(format!("{}.json", std::process::id())), format!(r#"{{"sessionId":"made-up","cwd":"/made/up","procStart":"{started}"}}"#)).unwrap();
+    std::fs::write(project.join("made-up.jsonl"), [
+        r#"{"type":"user","uuid":"a","parentUuid":null,"timestamp":"2026-01-05T09:00:00Z","message":{"role":"user","content":"Water the beds"}}"#.to_string(),
+        format!(r#"{{"type":"assistant","uuid":"b","parentUuid":"a","timestamp":"2026-01-05T09:01:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"{answer}"}}]}}}}"#),
+    ].map(|l| l + "\n").concat()).unwrap();
+}
+
+/// However the prompt is left, the agent gets the prompt and nothing of the pane.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_prompt_window_gives_back_the_prompt_alone() {
+    for (n, (keys, code, text)) in [
+        (":wq\r", 0, "Hi draft"), ("ZZ", 0, "Hi draft"), (":x\r", 0, "Hi draft"), ("\x18\x03", 0, "Hi draft"),
+        (":cq\r", 1, "draft"), (":q!\r", 0, "draft"), ("ZQ", 0, "draft"),
+        // From within the pane.
+        ("\x1bo:wq\r", 0, "Hi draft"), ("\x1boZZ", 0, "Hi draft"), ("\x1bo\x18\x03", 0, "Hi draft"), ("\x1bo:cq\r", 1, "draft"),
+    ].into_iter().enumerate() {
+        let d = workdir(&format!("prompt-window-{n}"));
+        claude_session(&d, "The beds are wet.");
+        std::fs::write(d.join("claude-prompt-1.md"), "draft").unwrap();
+        let mut t = Pty::spawn(&d, &["-f", "prompt-window", "claude-prompt-1.md"], &[]);
+        t.ready().wait_for(0, b"The beds are wet.");
+        t.keys_until("iHi ", b"INSERT");
+        // :q!, :cq and ZQ hold for the text and the window seen when they were typed.
+        t.keys_until("\x1b[27u", b"NORMAL");
+        let keys = keys.strip_prefix("\x1bo").map_or(keys, |rest| { t.keys_until("\x1bo", b"NORMAL"); rest });
+        t.keys(keys);
+        assert_eq!(t.exit(), code, "{keys:?}");
+        // As every file it saves, it ends with a line break.
+        assert_eq!(read(d.join("claude-prompt-1.md")).trim_end_matches('\n'), text, "{keys:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_prompts_in_one_edwind_keep_their_conversations() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let mut frames = ["one", "two"].map(|name| {
+        let d = workdir(&format!("prompt-window-{name}"));
+        claude_session(&d, &format!("The answer of {name}."));
+        std::fs::write(d.join("claude-prompt-1.md"), "").unwrap();
+        let t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "-f", "prompt-window", "claude-prompt-1.md"], &[]);
+        (name, d, t)
+    });
+    for (name, _, t) in &mut frames {
+        t.ready().wait_for(0, format!("The answer of {name}.").as_bytes());
+        t.keys(&format!("iFor {name}"));
+    }
+    for (name, d, t) in &mut frames {
+        t.keys("\x18\x03");
+        assert_eq!(t.exit(), 0);
+        assert_eq!(read(d.join("claude-prompt-1.md")).trim_end(), format!("For {name}"));
+    }
+    up.finish();
 }
 
 #[test]
@@ -1410,7 +1476,6 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
     #[track_caller]
@@ -1847,7 +1912,6 @@ fn side_diff_takes_crlf_from_mixed_input_without_doubling_cr() {
     assert_eq!(t.exit(), 0);
 }
 
-#[cfg(unix)]
 #[test]
 fn side_diff_preserves_symlink_target_format_on_save() {
     let d = workdir("side-diff-link-format");

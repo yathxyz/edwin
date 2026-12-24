@@ -903,6 +903,12 @@ Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; },
 } });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
+/* Whether quitting W leaves another window to go on in. A window ASIDE only shows something for the others, unless a
+   text that can be edited was put in it. */
+function quitLeavesWindow(w: EdWindow) {
+  const aside = (x: EdWindow) => x.aside && x.buffer.readOnly && !x.buffer.file;
+  return windowList().some(x => x !== w && (aside(w) || !aside(x)));
+}
 /* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
 function allWindows() {
   const out: EdWindow[] = [];
@@ -2946,20 +2952,24 @@ function changeHooks() {
   return (bf && bf !== NIL) || (af && af !== NIL) ? true : false;
 }
 function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked = false) {
-  const save = E.current;
+  const save = E.current, saved = bufferLive(save), live = bufferLive(b);
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
       for (const fn of L.hookFns(name)) if (L.hooking.invoke(fn, args) instanceof Promise)
         signal('user-error', 'A checked change hook must be synchronous');
-    } else runHookSafely(name, args);
+    } else runHookSafely(name, args, () => live && !bufferLive(b));
   }
-  finally { inChangeHook = false; E.current = save; }
+  finally { inChangeHook = false; E.current = saved && !bufferLive(save) ? E.mini ? E.minibuf : E.win! : save; }
+  if (live && name === 'before-change-functions') checkHookLeft(b);
 }
+function checkHookLeft(b: EdBuffer) { if (!bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`); }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
-   buffer-local and its default value, so one broken function cannot break every later edit. */
-function runHookSafely(name: string, args?: SchemeValue[]) {
+   buffer-local and its default value, so one broken function cannot break every later edit. The rest do not run
+   once ENDED says so. */
+function runHookSafely(name: string, args?: SchemeValue[], ended?: () => boolean) {
   for (const f of L.hookFns(name)) {
+    if (ended?.()) return;
     try { L.hooking.invoke(f, args); }
     catch (e) {
       if (L.isQuit(e)) throw e;
@@ -3046,7 +3056,7 @@ function beginTimerEdit(b: EdBuffer) {
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
    the buffer first: WHOLE lacks that edit, which is in the log. */
-function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
+function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdAppliedOp[], whole?: string) {
   const ver = b.ver;
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
@@ -3060,9 +3070,9 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   if (removed || ins) {
     const entry = b.log[b.log.length - 1];
     shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+    out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
-  return removed;
 }
 /* The one way text changes (R6.8): OPS, an array of [pos, del, ins] applied in order, change the rope,
    shift every marker, append to the log, run the change hooks with (edit-origin) = ORIGIN (local when
@@ -3094,20 +3104,23 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // Off-current formatters and background edits can record undo immediately
   // after this call, without an enclosing command pin. Soft trimming must
   // not discard the head of the very batch we are still applying.
-  const before = b.ver, pin = b.pin;
+  const before = b.ver, pin = b.pin, live = bufferLive(b);
   b.pin = Math.min(before, pin);
   try {
     withOrigin(eff, () => {
       for (const op of ops) {
         const pos = op[0], n = typeof op[1] === 'string' ? op[1].length : op[1], ins = op[2];
-        const removed = editOne(b, pos, n, ins, whole);
-        if (removed || ins) out.push([pos, removed, ins]);
+        editOne(b, pos, n, ins, out, whole);
+        if (live && !bufferLive(b)) break;
       }
     });
-  } finally { b.pin = pin; }
+  }
+  catch (e) { publishEdits(b, out, eff); throw e; }   // what was applied before a hook ended the batch
+  finally { b.pin = pin; }
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
+  if (live) checkHookLeft(b);   // after the edit is handed on: what the command writes next would go to another buffer
   return out;
 }
 
@@ -5770,13 +5783,13 @@ function captureKeyboardDiscard(origin: object | undefined): EdKeyboardDiscard |
       debugClose?.check();
     };
     check();
-    if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
+    if (processCode === undefined && quitLeavesWindow(window)) { deleteWindow(window); return false; }
     if (!exit && (processCode !== undefined || name === '*scratch*')) {
       message('Edwin lives in this page; close the tab to leave'); return false;
     }
     const checkCommit = () => {
       check();
-      if (processCode === undefined && windowList().length !== 1)
+      if (processCode === undefined && quitLeavesWindow(window))
         signal('user-error', 'Discard cancelled: its window layout changed');
     };
     const quit = () => {
@@ -8758,7 +8771,7 @@ function windowState(w: EdWindow): EcWindowState {
   /* The selected window of a frame that is not the selected frame shows its own point (w.pt) with a ghost cursor. */
   const b = w.buffer, selected = w === E.sel && FS() === (E.frame || E.implicit);
   const look: EdLook = hooks.look ? hooks.look(b, w) : {};
-  const nums = L.get('display-line-numbers');
+  const nums = localValue(b, 'display-line-numbers');
   const numbers = w.previewLayout ? null : nums === intern('relative') ? 'relative' : truthy(nums) && nums !== NIL ? 'absolute' : null;
   const comparison = globalThis.EdSideDiff?.active(w);
   const centered = !w.previewLayout && !comparison && truthy(localValue(b, 'centered-view-enabled'));
@@ -8803,6 +8816,8 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
   const unavailable = b.excerpt && !Ed.excerptBounds(b);
   const fence = !b.excerpt && !b.excerptList && hooks.fenceBody?.(b, pt);
   const embedded = fence && pt >= fence.start && pt < fence.close && accessibleFence(b, fence, physicalContentEnd(b.rope, eol(b.rope, fence.close))) && languageMode(fence.lang);
+  const own = hooks.modeLine?.(b);
+  if (own) return { tag: selected ? look.tag || '' : '', state: look.state || '', mark: '', name: own[0], pos: own[1], mode: '', extra: look.extra || '', sync: '', cmd: selected ? look.showcmd || '' : '' };
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly || unavailable ? '%%' : b.modified ? '**' : '--',
     name: unavailable ? `${b.name} [unavailable]` : b.name,
@@ -9379,6 +9394,7 @@ globalThis.Ed = {
   applyCheckedExcerptOps, checkDocumentRange, joinDocumentOps,
   applyCursorEdits,
   applyBufferEdits,
+  checkHookLeft,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
@@ -9412,7 +9428,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

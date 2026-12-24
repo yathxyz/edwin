@@ -2,7 +2,7 @@
 ;;; existing record, agenda and capture buffers consume the service JSON.
 
 (defvar brain-program "brain"
-  "Brain executable on PATH or an absolute path. A list adds fixed arguments, e.g. (\"python.exe\" \"C:/Brain/brain.py\"). #f selects the attached frame's legacy identity, or the default CLI when standalone.")
+  "Brain executable on PATH or an absolute path. A list adds fixed arguments, e.g. (\"python3\" \"/opt/brain/brain.py\"). #f selects the attached frame's legacy identity, or the default CLI when standalone.")
 (defvar brain-timeout 15
   "Seconds to wait for a Brain command. Browser-based login gets at least five minutes.")
 (defvar brain-note-tags '()

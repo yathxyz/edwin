@@ -1,7 +1,6 @@
 //! Bounded HTTPS downloads and portable, plain USTAR extraction for the module manager.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Ipv6Addr;
@@ -11,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
+const CURL: &str = "curl";
 const CURL_SECONDS: u64 = 120;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDERR_LIMIT: usize = 8192;
@@ -79,8 +78,8 @@ pub(crate) fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn curl_command(program: impl AsRef<OsStr>, url: &str, max: usize) -> Command {
-    let mut command = Command::new(program);
+fn curl_command(url: &str, max: usize) -> Command {
+    let mut command = Command::new(CURL);
     command
         .args([
             "--disable", // must be first: do not load the user's curl configuration
@@ -106,23 +105,7 @@ fn curl_missing() -> String {
 pub(crate) fn fetch_https(url: &str, max: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
     check_cancelled(cancelled)?;
     validate_url(url)?;
-    #[cfg(not(windows))]
-    let mut command = curl_command(CURL, url, max);
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        // Use an absolute .exe from PATH, rather than an implicit Windows search location.
-        let paths = std::env::var_os("PATH").ok_or_else(curl_missing)?;
-        let exe = std::env::split_paths(&paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .filter_map(|dir| std::path::absolute(dir.join(CURL)).ok())
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(curl_missing)?;
-        let mut command = curl_command(exe, url, max);
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
+    let mut command = curl_command(url, max);
     check_cancelled(cancelled)?;
     let mut child = command.spawn().map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => curl_missing(),
@@ -373,7 +356,7 @@ fn header_size(header: &[u8]) -> Result<u64, String> {
     octal(&header[124..136]).ok_or_else(|| "invalid USTAR member size".into())
 }
 
-// Use the same portable namespace on both hosts. In particular, a tilde can
+// Keep archives in one portable namespace. In particular, a tilde can
 // denote a generated Windows 8.3 alias, and ASCII folding is sufficient here.
 fn portable_component(part: &str) -> bool {
     if part.is_empty()
@@ -470,18 +453,6 @@ fn parse_ustar<'a>(mut bytes: &'a [u8], cancelled: &AtomicBool, max_entries: usi
     Err("USTAR archive has no end marker".into())
 }
 
-#[cfg(not(windows))]
-fn is_reparse_point(_: &fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
 /// The caller must own the existing, empty staging directory exclusively and discard it on error.
 /// The whole archive is validated before any entry is written.
 pub(crate) fn unpack_tar(bytes: &[u8], fresh: &Path, cancelled: &AtomicBool) -> Result<(), String> {
@@ -494,7 +465,7 @@ pub(crate) fn unpack_tar(bytes: &[u8], fresh: &Path, cancelled: &AtomicBool) -> 
     let fresh = staging.as_path();
     let fresh_error = |err| format!("cannot inspect module staging directory {fresh:?}: {err}");
     let meta = fs::symlink_metadata(fresh).map_err(fresh_error)?;
-    if !meta.is_dir() || is_reparse_point(&meta) {
+    if !meta.is_dir() {
         return Err(format!("module staging path {fresh:?} is not a fresh directory"));
     }
     if fs::read_dir(fresh).map_err(fresh_error)?.next().transpose().map_err(fresh_error)?.is_some() {
@@ -618,11 +589,8 @@ mod tests {
         assert_eq!(fs::read(scratch.0.join(prefix).join(long_name)).unwrap(), [17; BLOCK]);
         assert!(scratch.0.join("empty").is_dir());
         assert_eq!(fs::metadata(scratch.0.join("empty.scm")).unwrap().len(), 0);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&sample).unwrap().permissions().mode() & 0o7111, 0);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&sample).unwrap().permissions().mode() & 0o7111, 0);
     }
 
     #[test]
@@ -739,16 +707,13 @@ mod tests {
         assert!(unpack_tar(&bytes, &not_dir, &NOT_CANCELLED).is_err());
         assert!(unpack_tar(&bytes, &scratch.0, &NOT_CANCELLED).unwrap_err().contains("not empty"));
 
-        #[cfg(unix)]
-        {
-            let real = scratch.0.join("real");
-            let link = scratch.0.join("link");
-            fs::create_dir(&real).unwrap();
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            assert!(unpack_tar(&bytes, &link, &NOT_CANCELLED).unwrap_err().contains("not a fresh directory"));
-            assert!(unpack_tar(&bytes, &link.join("."), &NOT_CANCELLED).unwrap_err().contains("not a fresh directory"));
-            assert!(fs::read_dir(&real).unwrap().next().is_none());
-        }
+        let real = scratch.0.join("real");
+        let link = scratch.0.join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(unpack_tar(&bytes, &link, &NOT_CANCELLED).unwrap_err().contains("not a fresh directory"));
+        assert!(unpack_tar(&bytes, &link.join("."), &NOT_CANCELLED).unwrap_err().contains("not a fresh directory"));
+        assert!(fs::read_dir(&real).unwrap().next().is_none());
     }
 
     #[test]
@@ -768,8 +733,8 @@ mod tests {
         ] {
             assert!(validate_url(bad).is_err(), "accepted {bad:?}");
         }
-        let command = curl_command(CURL, url, 1234);
-        assert_eq!(command.get_program(), OsStr::new(CURL));
+        let command = curl_command(url, 1234);
+        assert_eq!(command.get_program(), CURL);
         let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(args, [
             "--disable", "--proto", "=https", "--proto-redir", "=https", "--location",

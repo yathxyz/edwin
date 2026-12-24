@@ -132,17 +132,15 @@ test('guarded write needs negotiation, the source subscription and write authori
   await snapshot(old, false); await snapshot(cli, false);
   const request = guard('1', incarnation, 0, [[0, '', '?']]);
   for (const c of [old, cli]) assert.equal((await c.request(request)).code, 'bad_request');
-  if (process.platform !== 'win32') {
-    // The source is still subscribed, but its path now resolves to a refused target.
-    const refused = path.join(f.dir.dirs.home, '.ssh', 'refused.md'), backup = f.file + '.backup';
-    fs.mkdirSync(path.dirname(refused), { recursive: true });
-    fs.writeFileSync(refused, text);
-    fs.renameSync(f.file, backup);
-    fs.symlinkSync(refused, f.file);
-    assert.equal((await a.request(request)).code, 'refused_path');
-    fs.unlinkSync(f.file);
-    fs.renameSync(backup, f.file);
-  }
+  // The source is still subscribed, but its path now resolves to a refused target.
+  const refused = path.join(f.dir.dirs.home, '.ssh', 'refused.md'), backup = f.file + '.backup';
+  fs.mkdirSync(path.dirname(refused), { recursive: true });
+  fs.writeFileSync(refused, text);
+  fs.renameSync(f.file, backup);
+  fs.symlinkSync(refused, f.file);
+  assert.equal((await a.request(request)).code, 'refused_path');
+  fs.unlinkSync(f.file);
+  fs.renameSync(backup, f.file);
   assert.equal((await stranger.request(request)).code, 'no_buffer');
   const second = guard('2', incarnation, 0, request.ops);
   send(a, { t: 'call', rid: 'make-read-only', buf, form: '(set-buffer-read-only! #t)' }, second);

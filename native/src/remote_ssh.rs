@@ -3,7 +3,6 @@
 use super::platform;
 use std::{fmt::Write, io, process::Command};
 
-#[cfg(unix)]
 use std::{
     collections::HashMap,
     os::unix::ffi::OsStrExt,
@@ -14,14 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
 static CONTROLS: LazyLock<Controls> = LazyLock::new(Controls::default);
 
-#[cfg(unix)]
 #[derive(Default)]
 struct Controls(Mutex<ControlState>);
 
-#[cfg(unix)]
 #[derive(Default)]
 struct ControlState {
     dir: Option<PathBuf>,
@@ -29,7 +25,6 @@ struct ControlState {
     active: HashMap<String, HashMap<String, Control>>,
 }
 
-#[cfg(unix)]
 impl ControlState {
     fn control_path(&mut self) -> io::Result<PathBuf> {
         if self.dir.is_none() {
@@ -47,7 +42,6 @@ impl ControlState {
     }
 }
 
-#[cfg(unix)]
 impl Controls {
     fn activate(
         &self,
@@ -55,7 +49,7 @@ impl Controls {
         port: &str,
         generation: u32,
         cmd: &mut Command,
-        exit_command: impl FnOnce(&Path) -> io::Result<Command>,
+        exit_command: impl FnOnce(&Path) -> Command,
     ) -> io::Result<()> {
         let old = {
             let mut state = self.0.lock().unwrap();
@@ -67,7 +61,7 @@ impl Controls {
             }
             let socket = state.control_path()?;
             cmd.arg(&socket);
-            let exit = exit_command(&socket)?;
+            let exit = exit_command(&socket);
             state.active.entry(dest.to_owned()).or_default().insert(
                 port.to_owned(),
                 Control { generation, socket, exit },
@@ -111,14 +105,12 @@ impl Controls {
     }
 }
 
-#[cfg(unix)]
 struct Control {
     generation: u32,
     socket: PathBuf,
     exit: Command,
 }
 
-#[cfg(unix)]
 impl Control {
     fn close(self) {
         if let Some(exit) = self.begin_exit() {
@@ -131,8 +123,8 @@ impl Control {
         if !self.socket.exists() {
             return None;
         }
-        match platform::spawn(&mut self.exit) {
-            Ok((child, ())) => Some(Closing { child: Some(child), socket: self.socket }),
+        match self.exit.spawn() {
+            Ok(child) => Some(Closing { child: Some(child), socket: self.socket }),
             Err(_) => {
                 let _ = std::fs::remove_file(self.socket);
                 None
@@ -141,19 +133,16 @@ impl Control {
     }
 }
 
-#[cfg(unix)]
 struct Closing {
     child: Option<Child>,
     socket: PathBuf,
 }
 
-#[cfg(unix)]
 fn wait_for_exits(exits: &mut [Closing]) {
     let deadline = Instant::now() + Duration::from_millis(500);
     wait_for_exits_until(exits, || Instant::now() >= deadline);
 }
 
-#[cfg(unix)]
 fn wait_for_exits_until(exits: &mut [Closing], mut expired: impl FnMut() -> bool) {
     loop {
         let mut running = false;
@@ -166,7 +155,7 @@ fn wait_for_exits_until(exits: &mut [Closing], mut expired: impl FnMut() -> bool
                     continue;
                 }
                 _ => {
-                    platform::terminate(child, &());
+                    platform::terminate(child);
                     let _ = child.wait();
                 }
             }
@@ -181,15 +170,11 @@ fn wait_for_exits_until(exits: &mut [Closing], mut expired: impl FnMut() -> bool
 }
 
 pub(super) fn cleanup() {
-    #[cfg(unix)]
     CONTROLS.cleanup();
 }
 
 pub(super) fn retire(dest: &str, port: &str, generation: u32) {
-    #[cfg(unix)]
     CONTROLS.retire(dest, port, generation);
-    #[cfg(windows)]
-    let _ = (dest, port, generation);
 }
 
 struct Launcher {
@@ -199,10 +184,10 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn batch(&self) -> io::Result<Command> {
-        let mut cmd = platform::ssh_command(&self.program)?;
+    fn batch(&self) -> Command {
+        let mut cmd = platform::ssh_command(&self.program);
         // BatchMode is not inherited by the ssh spawned by ProxyJump. The askpass
-        // override is, and the platform launcher also takes away the terminal/console.
+        // override is, and ssh_command also takes away the terminal.
         // Arbitrary ProxyCommand launchers can still override that environment or open
         // their own terminal; these settings aren't a sandbox for external commands.
         cmd.env("SSH_ASKPASS_REQUIRE", "never").args(&self.prefix).args([
@@ -210,7 +195,7 @@ impl Launcher {
             "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "-o", "RemoteCommand=none", "-o", "StdinNull=no",
         ]);
-        Ok(cmd)
+        cmd
     }
 
     fn destination(&self, cmd: &mut Command, dest: &str, port: &str) {
@@ -221,13 +206,12 @@ impl Launcher {
             .args(["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "--", dest]);
     }
 
-    #[cfg(unix)]
-    fn exit(&self, dest: &str, port: &str, socket: &Path) -> io::Result<Command> {
-        let mut cmd = self.batch()?;
+    fn exit(&self, dest: &str, port: &str, socket: &Path) -> Command {
+        let mut cmd = self.batch();
         cmd.arg("-S").arg(socket).args(["-O", "exit"]);
         self.destination(&mut cmd, dest, port);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        Ok(cmd)
+        cmd
     }
 
     fn transfer(
@@ -237,18 +221,11 @@ impl Launcher {
         mut script: String,
         input_len: usize,
         generation: u32,
-        #[cfg(unix)] controls: &Controls,
+        controls: &Controls,
     ) -> io::Result<Command> {
-        let mut cmd = self.batch()?;
-        #[cfg(unix)]
-        {
-            cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-S"]);
-            controls.activate(dest, port, generation, &mut cmd, |socket| {
-                self.exit(dest, port, socket)
-            })?;
-        }
-        #[cfg(windows)]
-        let _ = generation; // Microsoft OpenSSH does not support connection multiplexing.
+        let mut cmd = self.batch();
+        cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-S"]);
+        controls.activate(dest, port, generation, &mut cmd, |socket| self.exit(dest, port, socket))?;
         self.destination(&mut cmd, dest, port);
         // The helper verifies the exact UTF-8 byte count before committing an upload.
         write!(script, " {input_len}").unwrap();
@@ -265,14 +242,10 @@ pub(super) fn command(
     generation: u32,
 ) -> io::Result<Command> {
     let (program, prefix, options) = crate::sys::ssh_launcher();
-    Launcher { program, prefix, options }.transfer(
-        dest, port, script, input_len, generation,
-        #[cfg(unix)]
-        &CONTROLS,
-    )
+    Launcher { program, prefix, options }.transfer(dest, port, script, input_len, generation, &CONTROLS)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -374,7 +347,7 @@ fi
         let mut state = ControlState::default();
         let socket = state.control_path().unwrap();
         fs::write(&socket, "").unwrap();
-        let mut child = platform::ssh_command("/bin/sh").unwrap()
+        let mut child = platform::ssh_command("/bin/sh")
             .args(["-c", "read -r line"]).stdin(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -409,7 +382,7 @@ fi
             format!("{}::ssh_session_probe", module_path!().split_once("::").unwrap().1),
         ];
         let output = Launcher { program: "/bin/sh".into(), prefix, options: Vec::new() }.batch()
-            .unwrap().env("EDWIN_TEST_SSH_SESSION_PROBE", "1").output().unwrap();
+            .env("EDWIN_TEST_SSH_SESSION_PROBE", "1").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
     }

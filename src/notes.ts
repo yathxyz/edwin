@@ -179,7 +179,7 @@ function indexedPath(path: string, served: boolean) {
   const wrongBackend = () => signal('user-error', 'The indexed path belongs to another file backend');
   if (remoteFiles?.isPath(path)) return wrongBackend();
   if (servedFileId) {
-    const name = served && servedRoot && !/^(?:[/\\~]|[a-z]:)/i.test(path) ? servedRoot.replace(/\/?$/, '/') + path : path;
+    const name = served && servedRoot && !/^[/~]/.test(path) ? servedRoot.replace(/\/?$/, '/') + path : path;
     const id = servedFileId(name);
     return (id !== null) === served ? id ?? path : wrongBackend();
   }

@@ -147,12 +147,10 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
   });
 
   await t.test('device opens are refused; directory reads retain their path and errno; symlink loops are visible', async () => {
-    if (process.platform !== 'win32') {
-      const dev = await client.open('/dev/null');
-      assert.equal(dev.text, null);
-      assert.equal(dev.error?.code, 'refused_path');
-      assert.match(dev.error?.msg, /not a regular file/);
-    }
+    const dev = await client.open('/dev/null');
+    assert.equal(dev.text, null);
+    assert.equal(dev.error?.code, 'refused_path');
+    assert.match(dev.error?.msg, /not a regular file/);
     const directory = await client.open(config);
     assert.equal(directory.error?.code, 'refused_path'); assert.equal(directory.error?.msg, `${config}: EISDIR`);
     const loop = path.join(config, 'self-link'); fs.symlinkSync('self-link', loop);
@@ -210,7 +208,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     } finally { sync.shutdown(); }
   });
 
-  await t.test('FIFO open is refused without opening or waiting for a writer', { skip: process.platform === 'win32' }, async () => {
+  await t.test('FIFO open is refused without opening or waiting for a writer', async () => {
     execFileSync('mkfifo', [fifo]);
     const opened = await client.open(fifo);
     assert.equal(opened.text, null);

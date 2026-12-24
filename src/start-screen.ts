@@ -36,7 +36,7 @@ function recentProjects(files: readonly string[]): string[] {
       if (repo) {
         const label = fs!.label(repo.root);
         roots.add((label === '.' ? repo.root : label).replace(/\/?$/, '/'));
-      } else if (!remote && slash > 0 && !(fs && /^(?:~\/|[a-z]:\/)/i.test(f))) roots.add(f.slice(0, slash + 1));
+      } else if (!remote && slash > 0 && !(fs && f.startsWith('~/'))) roots.add(f.slice(0, slash + 1));
     }
     if (roots.size === 3) break;
   }

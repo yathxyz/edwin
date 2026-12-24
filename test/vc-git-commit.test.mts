@@ -676,7 +676,7 @@ test('refused before any message is written: nothing staged, a conflict, no comm
   assert.equal(lastMessage(), '1 conflicted file: resolve and stage it first');
 });
 
-test('a branch whose name is not UTF-8 is never amended under another name', { skip: process.platform === 'win32' }, async () => {
+test('a branch whose name is not UTF-8 is never amended under another name', async () => {
   const dir = repoOf('bytes-branch');
   const head = rev(dir, 'HEAD');
   fs.writeFileSync(Buffer.concat([Buffer.from(path.join(dir, '.git', 'refs', 'heads') + path.sep), Buffer.of(0x62, 0xff)]), head + '\n');
@@ -970,7 +970,7 @@ test('concluding a merge: its merge heads are witnessed whole, and the parents c
   assert.deepEqual(git(dir, 'log', '-1', '--format=%P').trim().split(' ').slice(1), [b, d]);
 });
 
-test('a published commit\'s ref whose name is not UTF-8 is not named by another\'s: refused', { skip: process.platform === 'win32' }, async () => {
+test('a published commit\'s ref whose name is not UTF-8 is not named by another\'s: refused', async () => {
   const dir = repoOf('published-bytes');
   const remotes = path.join(dir, '.git', 'refs', 'remotes', 'o');
   fs.mkdirSync(remotes, { recursive: true });

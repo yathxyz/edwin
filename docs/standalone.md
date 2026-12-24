@@ -73,7 +73,7 @@ server's hub registry for these Scheme process commands.
 
 Local saves check the approved file and its permissions before writing. A save
 to a new name never replaces an existing entry. A replacing save checks the
-destination immediately before publishing, but Linux, macOS and Windows do not
+destination immediately before publishing, but Linux and macOS do not
 make that rename conditional on the checked destination still being there.
 Another writer can replace the entry in that gap. On Linux and macOS, Edwin can
 detect some displacements after publication, such as when the approved
@@ -82,10 +82,9 @@ unlinks the approved file and briefly puts its own file in that slot.
 
 Renaming a visited file never overwrites the destination. On Linux and macOS,
 another process can still change the source name between the final check and
-the move. Windows renames the open source file by handle; it does not depend on
-another lookup of the source leaf. On all three platforms, a directory or an
-alias in the path can be redirected after a check; pinning the parent keeps the
-operation in that directory, which may no longer be reachable at the same path.
+the move. A directory or an alias in the path can be redirected after a check;
+pinning the parent keeps the operation in that directory, which may no longer be
+reachable at the same path.
 Saving through symbolic or hard links writes the open file in place, not a
 replacement entry. The write still reaches that file if its name changes, and
 concurrent writers to the same inode are not locked out.

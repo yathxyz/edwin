@@ -1075,8 +1075,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     for (let i = 0; i < rowCount && y < r.y + textRows; i++) {
       if (skip > 0) { const n = Math.min(rowCount - i, skip); skip -= n; i += n - 1; continue; }
       const rw = x.long?.row(i) ?? x.rows[i];
-      if (!diff && !nowrap && !ghost && y === r.y && l.o === w.start && i && rw[0])
-        w._wrapStart = { line: l.o, gap: l.o + rw[0].p, version: b.ver };
+      if (!diff && !nowrap && !ghost && y === r.y && x === first && i && rw[0])
+        w._wrapStart = { line: w.start, gap: l.o + rw[0].p, version: b.ver };
       keys?.push([l.o, i]);
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
       if (rowBase !== 'default') g.fc[y].fill(rowBase, x0, x0 + cols);
@@ -1538,7 +1538,10 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
       else { gestures.delete(f); f._mouse = undefined; }
       hook(f.focused ? 'focus-in-hook' : 'focus-out-hook'); Ed.frameEvent(f.focused ? 'focus' : 'blur', f); redraw(f); return;
     }
-    case 'resize': gestures.delete(f); f._mouse = undefined; f._layout = undefined; redraw(f); return;
+    case 'resize':
+      gestures.delete(f); f._mouse = undefined; f._layout = undefined;
+      if (E.frame === f) hook('window-configuration-change-hook');
+      redraw(f); return;
     case 'mouse': mouse(f, ev, take); return;
   }
 }

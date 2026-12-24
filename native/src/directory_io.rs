@@ -195,7 +195,7 @@ impl Status {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[test]
 fn dired_page_rechecks_a_listed_link_even_when_the_original_directory_is_still_there() {
     use std::{fs, os::unix::fs::symlink};

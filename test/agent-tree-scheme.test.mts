@@ -150,6 +150,19 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /The very last/, 'point on the last node follows');
   });
 
+  test(`${mode}: the history of an agent at rest is not laid out again until something changes`, async t => {
+    let tree!: FakeTree;
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 3); tree.head = { state: 'idle' }; return tree; });
+    s.L.evalText('(define agent-tree-laid 0) (define lay-out agent-tree--layout) (set! agent-tree--layout (lambda x (set! agent-tree-laid (+ agent-tree-laid 1)) (apply lay-out x)))');
+    const laid = async () => { const before = Number(s.L.get('agent-tree-laid')); await s.tick(); return Number(s.L.get('agent-tree-laid')) - before; };
+    await s.tick(); for (let i = 0; i < 5; i++) assert.equal(await laid(), 0);
+    tree.says('One more thing'); assert.equal(await laid(), 1); assert.match(s.text(), /One more thing/); assert.equal(await laid(), 0);
+    tree.head = { ...tree.head, name: 'Other work' }; assert.equal(await laid(), 1); assert.match(s.text(), /Other work/); assert.equal(await laid(), 0);
+    s.L.evalText('(agent-tree--day! (agent-tree--here) 0)'); assert.equal(await laid(), 1, 'times get their date when the day is over'); assert.equal(await laid(), 0);
+    tree.head = { ...tree.head, state: 'running' }; assert.equal(await laid(), 1); assert.equal(await laid(), 1, 'the time of a running call moves on');
+    tree.head = { ...tree.head, state: 'idle' }; assert.equal(await laid(), 1); assert.equal(await laid(), 0);
+  });
+
   test(`${mode}: a new prompt keeps the turn being read open`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 6); return tree; });

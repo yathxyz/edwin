@@ -23,7 +23,7 @@ export const sshRoute = sshConfig ? 'openssh' : 'simulated-openssh';
 // Without a configured endpoint, use the native terminal suite's subprocess to simulate only stdio forwarding.
 // Both the daemon and the VM's editor, boot and protocol client are real.
 function sshTransport(socket: string): FakeSocket {
-  const command = sshConfig ? (process.platform === 'win32' ? 'ssh.exe' : 'ssh') : process.execPath;
+  const command = sshConfig ? 'ssh' : process.execPath;
   const args = ['-o', 'BatchMode=yes'];
   if (sshConfig) args.push('-F', sshConfig);
   else args.unshift(fileURLToPath(new URL('../native/tests/fake-ssh.mts', import.meta.url)));

@@ -37,18 +37,15 @@ const cur = () => E.current;
 
 const isDirEntry = (e: Pick<EdFileEntry, 'kind' | 'dir'>) => e.kind === 'dir' || !!e.dir;
 const join = (dir: string, name: string) => (dir.endsWith('/') ? dir : dir + '/') + name;
-const volumeRoot = (p: string) => /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$))/i.exec(p)?.[0];
-const absolutePath = (p: string) => p.startsWith('/') || !!volumeRoot(p);
 const parentOf = (p: string) => {
   if (H.remoteFiles?.isPath(p)) return H.remoteFiles.parent(p);
-  const volume = volumeRoot(p), i = p.lastIndexOf('/');
-  if (volume && i < volume.length) return join(volume, '');
+  const i = p.lastIndexOf('/');
   return i <= 0 ? (p.startsWith('/') ? '/' : p) : p.slice(0, i);
 };
 const baseOf = (p: string) => p.slice(p.lastIndexOf('/') + 1);
 const stripSlash = (p: string) => {
-  const s = p.replace(/\/+$/, '') || '/', volume = volumeRoot(p);
-  return volume && s.length <= volume.length || /^\/ssh:[^/]+:\/+$/.test(p) ? join(s, '') : s;
+  const s = p.replace(/\/+$/, '') || '/';
+  return /^\/ssh:[^/]+:\/+$/.test(p) ? join(s, '') : s;
 };
 const abbr = (p: string, home: string) => {
   if (!home) return p;
@@ -86,7 +83,7 @@ const SERVED: EdFileTree = {
   },
   async probe(dir, name, parent) {
     const r = await rpc('fs-stat', { path: join(dir, name), parent }) as { path: string; entry: EdFileEntry | null; identity?: string };
-    return { dir: parentOf(/^(?:[a-z]:\\|\\\\)/i.test(r.path) ? r.path.replace(/\\/g, '/') : r.path), entry: r.entry, identity: r.identity };
+    return { dir: parentOf(r.path), entry: r.entry, identity: r.identity };
   },
   resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: EdFileEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ?? p })),
   visit: (id, display, background) => Ed.sync.visit(id, display, background),
@@ -803,19 +800,18 @@ function directoryOf(b: EdBuffer): string | null {
   if (b.directory) return b.directory.dir;
   const f = b.file;
   if (!f) return null;
-  if (absolutePath(f) || f.startsWith('~/')) return parentOf(f);
+  if (f.startsWith('/') || f.startsWith('~/')) return parentOf(f);
   const notes = b.shared ? String(L.get('notes-directory') || '') : '';
   return notes ? parentOf(join(notes, f)) : null;
 }
 
 /* ---------- reading a path ---------- */
 /* What the input names, as Emacs reads it: after // the path starts again at /, after /~ at ~. */
-function effective(input: string, windows: boolean) {
+function effective(input: string) {
   if (H.remoteFiles?.isPath(input)) return input;
   const ssh = input.indexOf('//ssh:'); if (ssh >= 0 && H.remoteFiles) return input.slice(ssh + 1);
-  let s = windows ? input.replace(/\\/g, '/') : input;
-  const i = s.lastIndexOf('//'); if (i > 0 || i === 0 && !windows) s = s.slice(i + 1);
-  if (windows) s = s.replace(/^.*\/(?=[a-z]:\/)/is, '');
+  let s = input;
+  const i = s.lastIndexOf('//'); if (i >= 0) s = s.slice(i + 1);
   for (let j = s.lastIndexOf('/~'); j >= 0;) {
     if (j + 2 === s.length || s[j + 2] === '/') { s = s.slice(j + 1); break; }
     j = j ? s.lastIndexOf('/~', j - 1) : -1;
@@ -877,13 +873,11 @@ function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: 
   const read = async () => {
     if (closed || (E.frame ?? false) !== owner || !E.buffers.includes(source)) return L.quit(true);
     if (table) views.check(table.stream);
-    const windows = fs !== H.remoteFiles && (!!Ed.host.files?.tree?.windows || !!volumeRoot(root));
     const full = (text: string) => {
-      const s = effective(text, windows);
-      return absolutePath(s) ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
+      const s = effective(text);
+      return s.startsWith('/') ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
     };
-    const boundary = (s: string) => Math.max(s.lastIndexOf('/'),
-      windows && !H.remoteFiles?.isPath(s) && !(H.remoteFiles && s.includes('//ssh:')) ? s.lastIndexOf('\\') : -1) + 1;
+    const boundary = (s: string) => s.lastIndexOf('/') + 1;
     const field = (s: string) => s.slice(boundary(s));
     let checked: { row: EdViewRow; selection: Selection } | undefined, checking: Promise<void> | undefined;
     const wait = (t: PathTable, task: Promise<void>, missing = false) => {
@@ -1187,8 +1181,7 @@ block('directory-entry-preflight', 'BATCH ENTRY DEST', 'Check this listed operan
     if (to !== null) ledger.destination(to);
     await directorySource(stream).track(register => route.fs.preflight(op, path, to, listed, register));
     Ed.viewStreams.check(stream);
-    const key = to ?? path;
-    return route.fs === LOCAL && Ed.host.files?.tree?.windows ? key.toLowerCase() : key;
+    return to ?? path;
   });
 block('directory-entry-action!', 'STREAM ENTRY OP', 'Check a listed entry before visiting it, returning its raw path, or issuing a resolved selection for buffer-lifecycle-prepare.',
   async args => {

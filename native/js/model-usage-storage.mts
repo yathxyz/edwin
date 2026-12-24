@@ -3,12 +3,11 @@ import type { UsageStorage } from '../../server/ai-model-accounting.mts';
 export function standaloneUsageStorage(root: string, checkNamed: (file: string) => void): UsageStorage {
   const N = globalThis.__n as EdNatives & { decodeUtf8(bytes: Uint8Array): string | null };
   const { EdNativeHost: H, L: { S } } = globalThis;
-  const file = H.join(root, 'usage.jsonl'), windows = N.windows();
+  const file = H.join(root, 'usage.jsonl');
   const refused = () => new S.SchemeError('user-error', 'Cannot access the local model usage ledger', []);
   function directory(path: string) {
     if (N.lstat(path)?.kind !== 'dir') throw refused();
-    const real = H.truename(path);
-    if (windows ? real.toLowerCase() !== path.toLowerCase() : real !== path) throw refused();
+    if (H.truename(path) !== path) throw refused();
     const id = N.aiFileIdentity(path, true);
     if (id === null) throw refused();
     return id;

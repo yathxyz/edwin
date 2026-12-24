@@ -300,7 +300,6 @@ test('O h refuses, never asks, where a file it overwrites cannot be verified: a 
   await refused(sub, 'sub/');
   assert.equal(read(path.join(dir, 'sub', 'file')), 'precious\n');
   git(dir, 'reset', '-q', '--hard', start); fs.rmSync(path.join(dir, 'sub'), { recursive: true, force: true });
-  if (process.platform === 'win32') return;
   /* a directory named U+FFFD, and two whose names are bytes that are not UTF-8: three names, none alike */
   const dirs = [Buffer.from('�'), Buffer.of(0xfe), Buffer.of(0xff)].map(name => Buffer.concat([Buffer.from(dir + path.sep), name]));
   const files = dirs.map(d => Buffer.concat([d, Buffer.from('/p')]));
@@ -596,7 +595,7 @@ test('x on a part\'s heading names every file in the question, and discards them
   assert.equal(porcelain(dir).length, 12);
 });
 
-test('x on files whose names would be options or pathspec magic: each discarded alone, by literal pathspecs after --', { skip: process.platform === 'win32' }, async () => {
+test('x on files whose names would be options or pathspec magic: each discarded alone, by literal pathspecs after --', async () => {
   const dir = repoOf('odd-names');
   const names = ['-f', 'new\nline', ':(glob)*', '*'];
   for (const name of names) write(path.join(dir, name), 'base\n');
@@ -628,7 +627,7 @@ test('x on files whose names would be options or pathspec magic: each discarded 
   assert.equal(read(path.join(dir, 'keep')), 'untracked\n');
 });
 
-test('x: a part git stops partway in says which files it discarded and which it did not', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+test('x: a part git stops partway in says which files it discarded and which it did not', { skip: process.getuid?.() === 0 }, async () => {
   const dir = repoOf('partial');
   write(path.join(dir, 'd1', 'f'), 'gone\n'); write(path.join(dir, 'd2', 'ro', 'g'), 'kept\n'); write(path.join(dir, 'd2', 'h'), 'gone\n');
   fs.chmodSync(path.join(dir, 'd2', 'ro'), 0o555);
@@ -681,7 +680,7 @@ test('x: a file target from another status view, or from an older listing of thi
   assert.equal(read(path.join(other, 'a.txt')), 'precious too\n');
 });
 
-test('x: names escaped whole in the question, a backslash too, so two files never read alike', { skip: process.platform === 'win32' }, async () => {
+test('x: names escaped whole in the question, a backslash too, so two files never read alike', async () => {
   const dir = repoOf('escaped-discard');
   write(path.join(dir, 'b\\u202e'), 'x\n'); write(path.join(dir, 'b‮'), 'x\n');
   await statusOf(dir);
@@ -942,7 +941,7 @@ test('O s refused over a conflicted index (a stash pop\'s conflict, a rebase and
   }
 });
 
-test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named by its bytes read otherwise is never moved; a name that is not UTF-8 refused', { skip: process.platform === 'win32' }, async () => {
+test('O s, O m: the branch HEAD names is read as UTF-8, strictly; a branch named by its bytes read otherwise is never moved; a name that is not UTF-8 refused', async () => {
   const dir = repoOf('cafe');
   write(path.join(dir, 'a.txt'), 'second\n'); git(dir, 'commit', '-qam', 'second');
   const second = rev(dir, 'HEAD'), base = rev(dir, 'HEAD~1');
@@ -1141,7 +1140,7 @@ test('O h: the commit reset to pruned while the question is open is stale, not a
   assert.equal(read(path.join(dir, 'a.txt')), 'dirty\n');
 });
 
-test('a reset or a discard git fails after it may have written says so: a hard reset that cannot take the branch\'s lock, a directory git clean leaves in part', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+test('a reset or a discard git fails after it may have written says so: a hard reset that cannot take the branch\'s lock, a directory git clean leaves in part', { skip: process.getuid?.() === 0 }, async () => {
   const dir = repoOf('lock');
   git(dir, 'commit', '--allow-empty', '-qm', 'later');
   write(path.join(dir, 'a.txt'), 'dirty\n');
@@ -1168,7 +1167,7 @@ test('a reset or a discard git fails after it may have written says so: a hard r
   } finally { fs.chmodSync(path.join(dir, 'd', 'ro'), 0o755); }
 });
 
-test('x discards a whole file named * and one named :(glob)*, tracked and untracked, and nothing beside them', { skip: process.platform === 'win32' }, async () => {
+test('x discards a whole file named * and one named :(glob)*, tracked and untracked, and nothing beside them', async () => {
   const dir = repoOf('star');
   const tracked = ['t/*', 't/:(glob)*', 't/n'];
   for (const name of tracked) write(path.join(dir, name), 'base\n');

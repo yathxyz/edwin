@@ -15,19 +15,16 @@ use winit::event_loop::EventLoopProxy;
 use arboard::{LinuxClipboardKind, SetExtLinux};
 #[cfg(target_os = "linux")]
 mod x11;
-#[cfg(windows)]
-mod windows;
 
 const MAX_READS: usize = 4;
 const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 const HELPER_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const READ_CLIPBOARD: &str = "--edwin-read-clipboard";
 const READ_PRIMARY: &str = "--edwin-read-primary";
-const REPLACED_EXIT: i32 = 2;
 
 #[derive(Debug)]
 pub(super) struct ClipboardText {
@@ -52,10 +49,7 @@ impl Selection {
     }
 
     pub(super) fn supported(self) -> bool {
-        match self {
-            Self::Clipboard => cfg!(any(target_os = "linux", windows)),
-            Self::Primary => cfg!(target_os = "linux"),
-        }
+        cfg!(target_os = "linux")
     }
 
     fn set(self, cb: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
@@ -214,12 +208,6 @@ fn read(selection: Selection, deadline: Instant, closed: &AtomicBool) -> Option<
     }
     let mut cmd = Command::new(std::env::current_exe().ok()?);
     cmd.arg(selection.argument()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = cmd.spawn().ok()?;
     capture_read(&mut child, deadline, closed).ok()
 }
@@ -302,14 +290,12 @@ fn wait_for_read(
                 .map_err(|_| io::Error::other("clipboard pipe reader panicked"))??);
         }
         if let Some(status) = child.try_wait()? {
-            // The helper can flag malformed UTF-16 it already replaced on Windows.
-            let replaced = status.code() == Some(REPLACED_EXIT);
-            if !status.success() && !replaced {
+            if !status.success() {
                 return Err(io::Error::other("clipboard helper failed"));
             }
             if let Some(bytes) = bytes.take() {
                 return Ok(match String::from_utf8(bytes) {
-                    Ok(text) => ClipboardText { text, replaced },
+                    Ok(text) => ClipboardText { text, replaced: false },
                     Err(error) => ClipboardText {
                         text: String::from_utf8_lossy(error.as_bytes()).into_owned(),
                         replaced: true,
@@ -354,43 +340,7 @@ fn helper_text(selection: Selection) -> Option<Vec<u8>> {
     x11::text(selection)
 }
 
-#[cfg(windows)]
-fn helper_text(selection: Selection) -> Option<(Vec<u8>, bool)> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::ptr::null;
-    use windows_sys::Win32::System::{
-        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PROCESS_MEMORY},
-        Threading::GetCurrentProcess,
-    };
-
-    if selection != Selection::Clipboard {
-        return None;
-    }
-    // Cap committed memory even if a delayed rendering or clipboard mapping happens in Win32.
-    // SAFETY: the unnamed job becomes owned here; `limits` is the structure for this info class.
-    let _job = unsafe {
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            return None;
-        }
-        let job = OwnedHandle::from_raw_handle(job);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.ProcessMemoryLimit = HELPER_MEMORY_LIMIT;
-        if SetInformationJobObject(
-            job.as_raw_handle(), JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        ) == 0 || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0 {
-            return None;
-        }
-        job
-    };
-    windows::text()
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(target_os = "linux"))]
 fn helper_text(_selection: Selection) -> Option<Vec<u8>> {
     // This native host has no supported, capped retrieval backend on other targets.
     None
@@ -404,17 +354,13 @@ pub(crate) fn run_helper() {
         Some(arg) if arg == READ_PRIMARY => Selection::Primary,
         _ => return,
     };
-    #[cfg(windows)]
-    let data = helper_text(selection);
-    #[cfg(not(windows))]
-    let data = helper_text(selection).map(|bytes| (bytes, false));
-    let Some((bytes, replaced)) = data else { std::process::exit(1) };
+    let Some(bytes) = helper_text(selection) else { std::process::exit(1) };
     let result = {
         let mut stdout = io::stdout().lock();
         stdout.write_all(&bytes).and_then(|()| stdout.flush())
     };
     // Never owned a selection, so no clipboard manager handoff is needed in this process.
-    std::process::exit(if result.is_err() { 1 } else if replaced { REPLACED_EXIT } else { 0 });
+    std::process::exit(if result.is_err() { 1 } else { 0 });
 }
 
 #[cfg(test)]
@@ -466,13 +412,10 @@ mod tests {
     }
 
     fn assert_killed_and_reaped(child: &mut Child) {
-        #[cfg(unix)]
-        {
-            // SAFETY: a null status is allowed; WNOHANG ensures this test cannot block.
-            let waited = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
-            assert_eq!(waited, -1, "supervisor still owns a live child or zombie");
-            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
-        }
+        // SAFETY: a null status is allowed; WNOHANG ensures this test cannot block.
+        let waited = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(waited, -1, "supervisor still owns a live child or zombie");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
         assert!(!child.try_wait().unwrap().unwrap().success());
     }
 

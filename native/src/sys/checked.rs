@@ -7,8 +7,7 @@ use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg_attr(unix, path = "checked_unix.rs")]
-#[cfg_attr(windows, path = "checked_windows.rs")]
+#[path = "checked_unix.rs"]
 mod platform;
 use platform::{Dir, finish_write, metadata, prepare_stage};
 #[path = "checked_rename.rs"]
@@ -88,7 +87,6 @@ enum Access {
     Metadata,
     Read,
     Write,
-    #[cfg(unix)]
     Stage { mode: u32 },
 }
 
@@ -96,12 +94,8 @@ struct Meta {
     identity: String,
     stamp: String,
     revision: String,
-    #[cfg(windows)]
-    change_time: i64,
     links: u64,
-    #[cfg(unix)]
     mode: u32,
-    #[cfg(unix)]
     owner: (u32, u32),
     read_only: bool,
 }
@@ -109,26 +103,17 @@ struct Meta {
 impl Meta {
     fn check_export(&self) -> io::Result<()> {
         if self.links != 1 { return Err(Error::other("export target has multiple links")) }
-        #[cfg(unix)]
         if self.mode & 0o6002 != 0 { return Err(Error::other("unsafe export target permissions (set-id or world-writable)")) }
         Ok(())
     }
 
     fn same_version(&self, other: &Self) -> bool {
-        #[cfg(unix)]
         if self.mode != other.mode || self.owner != other.owner { return false }
-        #[cfg(windows)]
-        if self.change_time != other.change_time {
-            return false;
-        }
         self.links == other.links && self.revision == other.revision
     }
 
     fn permission_version(&self, writable: bool) -> String {
-        #[cfg(unix)]
-        { format!("{}:{}:{}:{}:{writable}", self.revision, self.mode, self.owner.0, self.owner.1) }
-        #[cfg(windows)]
-        { format!("{}:{}:{writable}", self.change_time, self.read_only) }
+        format!("{}:{}:{}:{}:{writable}", self.revision, self.mode, self.owner.0, self.owner.1)
     }
 }
 
@@ -231,7 +216,7 @@ struct Target<'a> {
 }
 
 /// Absolute labels are presentation only. Walk each relative component from the pinned
-/// root, without following a substitution at any level (including Windows reparse points).
+/// root, without following a substitution at any level.
 pub(crate) struct ProjectRoot {
     pub(crate) path: std::path::PathBuf,
     dir: Dir,
@@ -304,11 +289,7 @@ impl<'a> Target<'a> {
     fn check_private_slot(&self, excluded: Option<&Path>) -> io::Result<()> {
         let Some(secret) = excluded else { return Ok(()) };
         let Some(name) = secret.file_name() else { return Ok(()) };
-        #[cfg(unix)]
-        let same_name = self.name == name;
-        #[cfg(windows)]
-        let same_name = self.name.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase();
-        if same_name {
+        if self.name == name {
             match Dir::open(secret.parent().ok_or_else(changed)?) {
                 Ok(dir) if dir.identity == self.dir.identity => return Err(Error::other("Private file: access refused")),
                 Ok(_) => {}
@@ -369,8 +350,6 @@ impl<'a> Target<'a> {
                 Ok(Some(file))
             }
             Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => Ok(None),
-            #[cfg(windows)]
-            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Ok(None), // sharing or lock violation
             Err(e) => Err(missing_or_switched(e)),
         }
     }
@@ -409,38 +388,25 @@ impl<'a> Target<'a> {
         self.stage_candidate(random, |name| self.dir.create_stage(name, mode))
     }
 
-    fn check_export_metadata(&self, _original: &File, meta: &Meta) -> io::Result<()> {
+    fn check_export_metadata(&self, meta: &Meta) -> io::Result<()> {
         meta.check_export()?;
-        #[cfg(unix)]
-        {
-            if self.dir.ordinary_stage_owner(meta.owner)? { return Ok(()) }
-            // The group can depend on the directory, mount policy, or synthesized metadata.
-            // Probe the same private path as the writer, but never write any output.
-            let (stage, file) = self.create_stage(0o600, random_stage_name)?;
-            let result = platform::check_stage_owner(&file, meta);
-            stage.discard(&self.dir, file)?;
-            result
-        }
-        #[cfg(windows)]
-        self.stage_candidate(random_stage_name, |name| self.dir.check_export_owner(name, _original))
+        if self.dir.ordinary_stage_owner(meta.owner)? { return Ok(()) }
+        // The group can depend on the directory, mount policy, or synthesized metadata.
+        // Probe the same private path as the writer, but never write any output.
+        let (stage, file) = self.create_stage(0o600, random_stage_name)?;
+        let result = platform::check_stage_owner(&file, meta);
+        stage.discard(&self.dir, file)?;
+        result
     }
 
     fn stage<'b>(&self, chunks: impl Iterator<Item = &'b [u8]>, original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<(File, String)> {
         let replacing = original.is_some();
         let mode = if replacing { 0o600 } else if self.for_export { 0o644 } else { 0o666 };
-        #[cfg(unix)]
         let sync_dir = self.dir.prepare_sync()?;
         let (stage, mut file) = self.create_stage(mode, random_stage_name)?;
-        #[cfg(windows)]
-        let mut stage = stage;
         let result = (|| {
-            #[cfg(windows)]
-            if self.for_export && replacing {
-                stage.preserve_dacl(&self.dir.open_file(self.name, Access::Read, false)?)?;
-            }
-            // Unix creates the inode inside a pinned private directory, allowing the kernel to
+            // The inode is created inside a pinned private directory, allowing the kernel to
             // apply the creation mode, ACL and umask without changing the process-wide mask.
-            #[cfg(unix)]
             let intended_mode = match original { Some(m) => m.mode, None => metadata(&file)?.mode };
             let mut hash = Sha256::new();
             for bytes in chunks {
@@ -454,27 +420,18 @@ impl<'a> Target<'a> {
             recheck()?;
             self.check_spelling()?;
             let final_stage = metadata(&file)?;
-            #[cfg(unix)]
             if final_stage.mode != intended_mode || (!replacing && final_stage.mode & !mode != 0) {
                 return Err(Error::other("staged file permissions changed"));
             }
             if final_stage.links != 1 || !staged.same_version(&final_stage) { return Err(changed()) }
-            #[cfg(windows)]
-            stage.prepare_publish(&file)?;
             // Keep the last destination check next to publication, after spelling enumeration
             // and staging work. Creation is exclusive; replacement is not conditional.
             self.verify_parent()?;
             let approved = original.map(|meta| self.open_bound(false, meta)).transpose()?;
-            #[cfg(windows)]
-            let approved = {
-                // Some Windows filesystems won't replace an open destination.
-                drop(approved);
-                None::<File>
-            };
             stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)?;
             Ok((content, approved))
         })();
-        #[cfg(all(test, unix))]
+        #[cfg(test)]
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
@@ -484,9 +441,7 @@ impl<'a> Target<'a> {
         };
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
-        #[cfg(unix)]
         sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
-        #[cfg(unix)]
         if let Some(approved) = approved {
             // Ordinary replacement consumes the approved inode's sole link. This detects some
             // races without moving aside or attempting to restore any unapproved occupant.
@@ -495,8 +450,6 @@ impl<'a> Target<'a> {
                 return Err(published("destination displacement detected")(Error::other("the approved file still has a name")));
             }
         }
-        #[cfg(windows)]
-        let _ = approved;
         Ok((written, content))
     }
 
@@ -594,13 +547,12 @@ pub(crate) fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str
     if !m.is_file() || m.file_type().is_symlink() || super::file_revision(&fd)? != entry {
         return Err(Error::other("This host can copy only checked regular files"))
     }
-    let mut opts = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    { use std::os::unix::fs::{MetadataExt, OpenOptionsExt}; opts.mode(m.mode() & 0o777); }
-    std::io::copy(&mut fd, &mut opts.create_new(true).write(true).open(dst)?).map(|_| ())
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut out = File::options().create_new(true).write(true).mode(m.mode() & 0o777).open(dst)?;
+    std::io::copy(&mut fd, &mut out).map(|_| ())
 }
 pub(crate) use platform::entry_identity;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use tests::at_next_commit;
 
 fn random_stage_name() -> io::Result<u64> {
@@ -613,7 +565,7 @@ pub(crate) fn preflight_export_metadata(path: &Path, parent: &str, identity: &st
     let file = target.dir.open_file(target.name, Access::Metadata, false)?;
     let meta = metadata(&file)?;
     if meta.identity != identity { return Err(changed()) }
-    target.check_export_metadata(&file, &meta)
+    target.check_export_metadata(&meta)
 }
 
 pub(crate) fn read_checked_disk<T>(
@@ -672,33 +624,6 @@ pub(crate) struct DiagnosticIdentity {
     pub(crate) referent: String,
 }
 
-fn diagnostic_real(path: &Path) -> io::Result<PathBuf> {
-    let real = std::fs::canonicalize(path)?;
-    #[cfg(windows)]
-    let real = {
-        // Check and return the spelling the editor actually uses, not just its \\?\ equivalent.
-        use std::{ffi::OsString, path::{Component, Prefix}};
-        let mut parts = real.components();
-        let Some(Component::Prefix(prefix)) = parts.next() else { return Err(changed()) };
-        let mut label = match prefix.kind() {
-            Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
-            Prefix::VerbatimUNC(server, share) => {
-                let mut unc = OsString::from("//"); unc.push(server); unc.push("/"); unc.push(share); unc
-            }
-            _ => return Err(changed()),
-        };
-        for part in parts {
-            match part {
-                Component::RootDir => {}
-                Component::Normal(name) => { label.push("/"); label.push(name); }
-                _ => return Err(changed()),
-            }
-        }
-        PathBuf::from(label)
-    };
-    Ok(real)
-}
-
 /// Keep both the leaf (possibly a link) and its regular referent alive across canonicalization.
 /// A textual realpath by itself cannot establish which opened file supplied the metadata.
 pub(crate) fn diagnostic_identity(path: &Path, excluded: Option<&Path>, check: impl Fn() -> io::Result<()>) -> io::Result<DiagnosticIdentity> {
@@ -712,11 +637,11 @@ pub(crate) fn diagnostic_identity(path: &Path, excluded: Option<&Path>, check: i
     let entry = if link { super::file_revision(&leaf)? } else { meta.revision.clone() };
     check()?;
     check_private_identity(excluded, &meta.identity)?;
-    let real = diagnostic_real(path)?;
+    let real = std::fs::canonicalize(path)?;
     check()?;
     let canonical_parent = Dir::open(real.parent().ok_or_else(changed)?)?;
     let canonical = canonical_parent.open_file(real.file_name().ok_or_else(changed)?, Access::Metadata, false)?;
-    if !metadata(&canonical)?.same_version(&meta) || diagnostic_real(path)? != real ||
+    if !metadata(&canonical)?.same_version(&meta) || std::fs::canonicalize(path)? != real ||
         Dir::open(parent_path)?.identity != parent.identity || super::file_revision(&parent.pin_entry(name)?)? != entry ||
         (link && !metadata(&parent.open_file(name, Access::Metadata, true)?)?.same_version(&meta)) {
         return Err(changed());
@@ -751,6 +676,34 @@ pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
     }
     target.verify_parent()?;
     Ok(Some(data))
+}
+
+/// One part of a regular file that its owner may be appending to: as `read_regular_snapshot`, but growth is no
+/// change. The size and the identity are of the opened file, so a caller sees a replacement between two parts.
+pub(crate) fn read_regular_part(path: &Path, excluded: Option<&Path>,
+    read: impl FnOnce(&File) -> io::Result<Vec<u8>>) -> io::Result<Option<FilePart>> {
+    let target = match Target::pin(path, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    match target.dir.entry(target.name, false)? {
+        Entry::Missing => return Ok(None),
+        Entry::File => {}
+        _ => return Err(Error::other("not a regular file")),
+    }
+    let file = target.dir.open_file(target.name, Access::Read, false)?;
+    let identity = metadata(&file)?.identity;
+    check_private_identity(excluded, &identity)?;
+    let size = file.metadata()?.len();
+    let bytes = read(&file)?;
+    target.verify_parent()?;
+    Ok(Some(FilePart { bytes, size, identity }))
+}
+
+pub(crate) struct FilePart {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) identity: String,
 }
 
 fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>, excluded: Option<&Path>,
@@ -920,8 +873,7 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
                 file.sync_all().map_err(published("file durability unconfirmed"))?;
                 (finish_write(file).map_err(published("could not finish the written file"))?, content)
             } else {
-                // Some Windows filesystems will not replace an open destination, even if the
-                // handle shared deletion. Retain the identity, not an open handle to the old file.
+                // Retain the identity, not an open handle to the old file.
                 drop(read);
                 drop(writable);
                 target.stage(chunks, Some(&accepted), recheck)?
@@ -950,7 +902,6 @@ mod tests {
         dir
     }
 
-    #[cfg(unix)]
     #[test]
     fn diagnostic_receipt_distinguishes_replaced_links_to_the_same_inode() {
         use std::os::unix::fs::symlink;
@@ -1037,27 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn visited_rename_windows_tunneled_stamp_is_not_file_identity() {
-        let root = test_directory("rename-tunnel");
-        let (src, dst) = (root.join("source"), root.join("destination"));
-        fs::write(&src, b"visited").unwrap();
-        let pin = File::open(&src).unwrap();
-        let mut before = metadata(&pin).unwrap();
-        fs::rename(&src, &dst).unwrap();
-        let target = Target::pin(&dst, false).unwrap();
-        // Model NTFS restoring the creation time associated with the destination name.
-        // Only the pre-move stamp is synthetic; verify the real bound destination.
-        before.stamp = "previous creation time".into();
-        assert_eq!(checked_rename::windows_moved_leaf(&target, &before).unwrap().stamp, revision(&dst).stamp);
-        fs::rename(&dst, &src).unwrap();
-        fs::write(&dst, b"visited").unwrap();
-        assert!(checked_rename::windows_moved_leaf(&target, &before).is_err(),
-            "an identical copy at the new path is not the pinned file");
-        drop((pin, target));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn visited_rename_reports_an_intervening_same_length_write() {
         let root = test_directory("rename-edited");
         let (src, dst) = (root.join("source"), root.join("destination"));
@@ -1074,25 +1004,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn visited_rename_with_a_live_writer_does_not_certify_its_bytes() {
-        let root = test_directory("rename-live-writer");
-        let (src, dst) = (root.join("source"), root.join("destination"));
-        fs::write(&src, b"visited").unwrap();
-        let mut writer = fs::OpenOptions::new().write(true).open(&src).unwrap();
-        let parent = rename_destination(&dst, None).unwrap();
-        let observed = revision(&src);
-        let err = rename_visited(&src, &dst, &parent, observed, None).err().expect("writer must exclude rename");
-        assert_eq!(err.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION, before the move
-        assert!(!dst.exists());
-        writer.write_all(b"changed").unwrap();
-        drop(writer);
-        assert_eq!(fs::read(&src).unwrap(), b"changed");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn visited_rename_moves_the_observed_file_only_and_returns_its_new_save_receipt() {
         let root = test_directory("visited-rename");
@@ -1100,14 +1011,6 @@ mod tests {
         fs::write(&src, b"visited").unwrap();
         let parent = rename_destination(&dst, None).unwrap();
         fs::write(&dst, b"other").unwrap();
-        #[cfg(windows)]
-        {
-            // Make a tunneled creation time distinguishable even within one clock tick.
-            use std::os::windows::fs::FileTimesExt;
-            let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-            fs::OpenOptions::new().write(true).open(&dst).unwrap()
-                .set_times(fs::FileTimes::new().set_created(created)).unwrap();
-        }
         assert!(rename_destination(&dst, None).is_err());
         assert!(rename_visited(&src, &dst, &parent, revision(&src), None).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"other");
@@ -1126,7 +1029,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn visited_rename_reports_a_late_source_parent_switch_without_rollback() {
         let root = test_directory("rename-late-parent");
@@ -1148,7 +1050,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn visited_rename_flushes_each_parent_even_if_one_sync_fails() {
         use std::{cell::RefCell, rc::Rc};
@@ -1180,7 +1081,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn visited_rename_refuses_links_and_a_vacant_name_in_a_redirected_parent() {
         use std::os::unix::fs::symlink;
@@ -1242,7 +1142,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_replacing_save_reports_a_displaced_destination_after_commit() {
         let root = test_directory("replace-late-entry");
@@ -1279,7 +1178,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_read_refuses_a_late_symlink_retarget_to_the_same_inode() {
         use std::os::unix::fs::symlink;
@@ -1316,7 +1214,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_links_preserve_the_visited_inode_and_refuse_a_dangling_entry() {
         use std::os::unix::fs::symlink;
@@ -1348,7 +1245,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_new_alias_since_visit_does_not_change_either_name() {
         let dir = test_directory("new-alias");
@@ -1364,7 +1260,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_staging_is_private_through_final_validation() {
         use std::os::unix::fs::PermissionsExt;
@@ -1442,7 +1337,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_export_validates_leaf_and_permissions_before_read_or_write() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1476,7 +1370,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_final_permissions_checked_before_create_and_replace() {
         use std::os::unix::fs::PermissionsExt;
@@ -1496,7 +1389,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_inspecting_a_visitor_never_needs_to_open_its_contents_or_referent() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1514,13 +1406,11 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     pub(crate) fn at_next_commit(force_link: bool, hook: impl FnOnce() + 'static) {
         LINK_FALLBACK.set(force_link);
         AFTER_COMMIT.set(Some(Box::new(hook)));
     }
 
-    #[cfg(unix)]
     thread_local! {
         pub(super) static AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static LINK_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1529,7 +1419,6 @@ mod tests {
         pub(super) static RENAME_SYNC: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> io::Result<()>>>> = const { std::cell::RefCell::new(None) };
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_post_commit_link_cleanup_and_extra_links_require_reconciliation() {
         use std::os::unix::fs::MetadataExt;
@@ -1557,7 +1446,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_directory_sync_unavailable_leaves_destination_untouched() {
         use std::os::unix::fs::PermissionsExt;
@@ -1574,7 +1462,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_directory_sync_uses_its_precommit_handle() {
         use std::os::unix::fs::PermissionsExt;
@@ -1591,7 +1478,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_metadata_preflight_refuses_unpreservable_export_owner_and_group() {
         let dir = test_directory("owner-preflight");
@@ -1605,7 +1491,7 @@ mod tests {
         // the staging filesystem and its actual uid/gid untouched.
         for owner in [(uid.wrapping_add(1), gid), (uid, gid.wrapping_add(1))] {
             original.owner = owner;
-            let result = target.check_export_metadata(&file, &original);
+            let result = target.check_export_metadata(&original);
             assert!(matches!(result, Err(e) if e.to_string().contains("ownership")));
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
@@ -1613,7 +1499,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_existing_writable_save_requires_the_observed_permission_receipt() {
         use std::os::unix::fs::PermissionsExt;
@@ -1629,7 +1514,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn checked_permission_requires_matching_consent_and_preserves_mode() {
         use std::os::unix::fs::PermissionsExt;
