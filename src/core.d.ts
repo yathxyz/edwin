@@ -1050,7 +1050,7 @@ interface EdBuffer extends SchemeForeign {
   _mdf?: unknown;
   _mdfm?: unknown;
   /* pool.ts: the word index and running jobs */
-  _wix?: { src: string; ver: number; ix: EdWordIndex; busy: boolean } | null;
+  _wix?: { src: string; ver: number; ix: EdWordIndex; busy: boolean; next: number } | null;
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
@@ -2233,6 +2233,7 @@ interface EdApi {
   reloadPersistent(): void;
   /* set by sync.ts */
   sync: EdSyncApi;
+  bootFrame(): void;
   bootServed(opts?: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown; deferScratchMode?: boolean }): Promise<EdSyncApi>;
   /* set by display.ts */
   display: EdDisplayApi;
@@ -3597,6 +3598,7 @@ interface EdNatives extends EdNativeFileDecoder {
   writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, forExport: boolean,
     ...proof: [] | [location: string, identity: string, content: string, permissions: string, links: number, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
+  appendPrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;
   /* mtime in milliseconds */

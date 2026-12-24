@@ -178,7 +178,6 @@ pub(super) fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
 #[cfg(test)]
 mod tests {
     use crate::natives;
-    #[cfg(unix)]
     use crate::sys;
     use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -186,6 +185,20 @@ mod tests {
         let path = std::env::temp_dir().join(format!("edwin-async-save-{label}-{:016x}", getrandom::u64().unwrap()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    /// Crash recovery hides a failed append by writing the whole text again, so ask the system call itself.
+    #[test]
+    fn private_state_is_appended_to_and_never_created() {
+        let dir = directory("append");
+        let path = dir.join("record.json");
+        assert!(sys::append_private_state(&path, b"none\n").is_err());
+        assert!(!path.exists());
+        sys::write_private_state(&path, b"text\n").unwrap();
+        sys::append_private_state(&path, b"one\n").unwrap();
+        sys::append_private_state(&path, b"two\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"text\none\ntwo\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn exercise(dir: &Path, body: &'static str, setup: impl FnOnce(&Path) + Send + 'static) -> String {

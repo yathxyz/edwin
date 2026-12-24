@@ -170,6 +170,33 @@ test('change hooks get 1-based (beg end) and (beg end old-len), with the changed
   assert.equal(ed.L.write(got), `((before 2 2 "s${n}.txt") (after 2 4 0 local) (before 1 2 "s${n}.txt") (after 1 1 1 local))`);
 });
 
+test('a whole new text keeps the edit a before-change hook made first, as the log does', async () => {
+  await fresh('abcdefgh');
+  const b = ed.E.current, before = b.text, ver = b.ver;
+  ev(`(define (mark-first b e)
+        (remove-hook! 'before-change-functions mark-first)
+        (goto-char 1) (delete-char 1) (insert "X"))
+      (add-hook! 'before-change-functions mark-first)`);
+  b.text = 'a1234567';
+  let replayed = before;
+  for (const { v, pos, del, ins } of b.log) if (v > ver) replayed = replayed.slice(0, pos) + ins + replayed.slice(pos + del.length);
+  assert.equal(b.text, 'X1234567');
+  assert.equal(replayed, b.text);
+});
+
+test('an edit whose place a before-change hook removed does not happen', async () => {
+  await fresh('abc');
+  const b = ed.E.current;
+  ev(`(define (clear-first b e)
+        (remove-hook! 'before-change-functions clear-first)
+        (delete-region 1 4))
+      (goto-char 4)
+      (add-hook! 'before-change-functions clear-first)`);
+  assert.throws(() => ev('(insert "X")'), /change hook removed/);
+  assert.equal(b.text, '');
+  assert.deepEqual([b.log.at(-1)!.del, b.log.at(-1)!.ins], ['abc', '']);
+});
+
 test('change hooks run for undo, see edit-origin, and a failing one is removed (R4.22, R4.23)', async () => {
   await fresh('abc');
   ev(`(define seen '())

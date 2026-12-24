@@ -57,6 +57,16 @@ test('a legacy welcome rejects boot instead of leaving an online, unready frame'
   assert.ok(!states.includes('online'));
 });
 
+test('only a frame that booted as one may connect without booting', { timeout: 20000 }, async t => {
+  const transport = () => { throw new Error('offline'); };
+  const standalone = freshFrame().Ed, frame = freshFrame().Ed;
+  t.after(() => { standalone.sync.shutdown(); frame.sync.shutdown(); });
+  standalone.boot();
+  await assert.rejects(standalone.bootServed({ transport }), /already booted/);
+  frame.bootFrame();
+  await assert.rejects(frame.bootServed({ sources: {}, transport }), /already booted from other sources/);
+});
+
 test('an epoch change halfway through boot rejects the obsolete frame without applying the new image', { timeout: 5000 }, async () => {
   const { Ed, L } = freshFrame();
   const epochs: unknown[] = [];

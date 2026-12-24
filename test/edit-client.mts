@@ -108,7 +108,8 @@ export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNC
   child.stderr.on('data', d => { child.logs += d; if (process.env.EDWIND_LOG) process.stderr.write(d); });
   child.stdout.on('data', d => { child.logs += d; });
   return new Promise((resolve, reject) => {
-    const deadline = Date.now() + 15000;
+    // An edwind that gets a tenth of a core needs up to 25 s; one that is blocked fails here all the same.
+    const deadline = Date.now() + 60000;
     child.once('exit', code => { if (!child.ready) reject(new Error(`edwind exited with ${code}: ${child.logs}`)); });
     const poll = () => {
       if (child.ready || child.exitCode !== null || child.signalCode) return;
