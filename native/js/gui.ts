@@ -155,12 +155,12 @@ const keydown = (ev: Parameters<EdGuiApi['keydown']>[0]): EdKeyEvent => ({
 const charKey = (ch: string) => (ch === ' ' ? 'SPC' : ch === '\n' || ch === '\r' ? 'RET' : ch === '\t' ? 'TAB' : ch);
 
 /* One event from the window (JSON) for FRAME. ON holds what the program decides: close (the window's close
-   button) and drop (a file dropped on the window). */
+   button), drop (a file dropped on the window) and, when it takes them itself, input (keys and the mouse). */
 let clipboardWarned = false;
-function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }) {
+function handle(json: string, frame: EdFrame, on: Parameters<EdGuiApi['handle']>[2]) {
   let ev: GuiWindowEvent;
   try { ev = JSON.parse(json); } catch (e) { return; }
-  const Ed = globalThis.Ed, D = Ed.display;
+  const Ed = globalThis.Ed, D = Ed.display, input = on.input ?? ((ev: EdDisplayEvent) => D.input(frame, ev));
   switch (ev.type) {
     case 'key': {
       const e = keydown(ev);
@@ -168,10 +168,10 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
         && (e.ctrlKey ? e.code === 'KeyV' : e.key === 'Insert');
       const zoom = e.ctrlKey && !e.altKey && !e.metaKey && /^[=+\-0]$/.test(e.key);
       const k = paste ? '<cmd:system-clipboard-yank>' : zoom ? `C-${e.key}` : Ed.keyName(e);
-      if (k) D.input(frame, { type: 'key', key: k });
+      if (k) input({ type: 'key', key: k });
       return;
     }
-    case 'text': for (const ch of String(ev.text || '')) D.input(frame, { type: 'key', key: charKey(ch) }); return;
+    case 'text': for (const ch of String(ev.text || '')) input({ type: 'key', key: charKey(ch) }); return;
     case 'zoom': {
       const font = frame.backend?.fontScale;
       if (font) font.set(font.current + ev.steps, frame);
@@ -185,7 +185,7 @@ function handle(json: string, frame: EdFrame, on: { close(): void; drop(path: st
       Ed.renderFrame(frame);
       return;
     case 'mouse':
-      if (ev.grid === N.guiSize()?.grid) D.input(frame, ev);
+      if (ev.grid === N.guiSize()?.grid) input(ev);
       return;
     case 'image': imageReads.get(ev.request)?.(ev.result); return;
     case 'clipboard': {

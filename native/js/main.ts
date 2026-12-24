@@ -197,6 +197,15 @@ if (client && !edwind) {
   N.exit(70); return;
 }
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
+/* Attached over ssh, all Scheme here is the other machine's: it has the small host of host-native.ts, and of this
+   machine's files only those named on the command line, handed over now, before any of it runs. A name that is not a
+   path here (not /…, ~…, ./… or ../…) is one of edwind's notes, and any other is a file here, even where the two
+   machines share the notes directory's path. */
+const isRemote = (p: string) => p.startsWith('ssh://');
+const remote = !!edwind && isRemote(edwind[0]);
+const remoteNote = (name: string) => remote && !/^(\/|~|\.\.?(\/|$))/.test(name)
+  && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
+if (remote) for (const f of opts.files) if (f && !remoteNote(f)) H.handOver(f);
 
 /* Only the first hello is a startup wait; after welcome a frame keeps the usual reconnect policy. */
 function welcomeDeadline(path: string, fail: (why: string) => void) {
@@ -263,7 +272,7 @@ const dec = gui ? null : T.decoder();
 let terminalActive = !gui;
 const out = (s: string) => { if (terminalActive) N.ttyWrite(s); };
 let size = gui ? null : N.ttySize();
-const backend: EdDisplayBackend = gui ? screen!.backend : {
+let backend: EdDisplayBackend = gui ? screen!.backend : {
   tty: true,
   size: () => ({ cols: Math.max(8, size![0]), rows: Math.max(3, size![1]) }),
   draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
@@ -280,7 +289,6 @@ let fenceDone: (() => void) | null = null;
 const fence = new Promise<void>(r => { fenceDone = r; setTimeout(r, gui ? 0 : FENCE_MS); });
 if (!gui) { out(enc!.enter()); N.ttyFlush(); }
 
-const isRemote = (p: string) => p.startsWith('ssh://');
 /* The connection main.rs opened to edwind: the first of the boot (for a remote edwind, the one ssh). */
 let firstId: number | null = edwind ? edwind[1] : null;
 
@@ -292,14 +300,62 @@ if (N.env('EDWIN_TRACE')) {
   globalThis.EdHost.config = name => { console.log(`startup reads ${name}`); return config(name); };
 }
 N.load('brain-status');
-N.load('native/module-manager');
-/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
+/* What a remote edwind's Scheme must not reach: this machine's modules, and SSH from this machine. */
+if (!remote) { N.load('native/module-manager'); N.load('native/remote-files'); }
 const host = globalThis.EdHost;
 host.init!();
-host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
+const copy = (s: string) => {
+  if (gui) screen!.backend.clipboard.write('clipboard', s);
+  else if (s.length > 100000 || envOf('EDWIN_OSC52') === '0') return false;
+  else out(enc!.clipboard(s));
+  return true;
+};
+host.onClipboard = copy;
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();
+
+/* ---------- the clipboard of a frame attached over ssh ----------
+   Its Scheme writes the clipboard only while a key or a click of the person is handled, and the program says so on the
+   last row, over whatever the frame draws there, until the next key or click. Its Scheme never reads the clipboard: the
+   window's paste key and middle button hand the text over as a terminal's paste arrives. */
+const ACT_MS = 5000;                                     // how long one key or click may take to write it
+function guardClipboard(screen: EdDisplayBackend) {
+  const { clipboard, loadImage, ...rest } = screen;
+  let last: EdDisplayModel | null = null, notice = '', act = 0, until = 0;
+  const draw = () => {
+    if (!last) return;
+    if (!notice) { screen.draw(last); return; }
+    const { cols, rows, faces, lines, images } = last;
+    screen.draw({ ...last, faces: [...faces, { fg: '#000000', bg: '#ffd75f' }], images: images?.filter(i => i.y + i.h < rows),
+      lines: lines.with(rows - 1, [{ x: 0, w: cols, text: notice.slice(0, cols).padEnd(cols), f: faces.length }]) });
+  };
+  backend = { ...rest, draw(m) { last = m; draw(); },
+    ...(loadImage && { async loadImage(path) { try { return await loadImage(H.reach(path)); } catch (e) { return { error: e.message }; } } }) };
+  host.onClipboard = s => {
+    if (N.now() > until || !copy(s)) return false;
+    const n = s.split(/\r\n|[\r\n]/).length - (/[\r\n]$/.test(s) ? 1 : 0);
+    notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard`;
+    draw();
+    return true;
+  };
+  return (ev: EdDisplayEvent) => {
+    const down = ev.type === 'key' || (ev.type === 'mouse' && ev.action === 'down');
+    if (down && notice) { notice = ''; draw(); }
+    const paste = ev.type === 'key' ? ev.key === '<cmd:system-clipboard-yank>' && 'clipboard'
+      : down && ev.button === 1 && clipboard?.primary && 'primary';
+    if (paste && clipboard) {
+      void clipboard.read(paste).then(text => { if (text && frame) Ed.display.input(frame, { type: 'paste', text }); });
+      return;
+    }
+    if (!down && !(ev.type === 'mouse' && ev.action === 'up')) { Ed.display.input(frame!, ev); return; }
+    const mine = ++act;
+    until = N.now() + ACT_MS;
+    Ed.display.input(frame!, ev);
+    void Ed.whenIdle().then(() => { if (mine === act) until = 0; });
+  };
+}
+const guarded = remote ? guardClipboard(backend) : undefined;
+const input = guarded ?? ((ev: EdDisplayEvent) => Ed.display.input(frame!, ev));
 
 let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
 function leaveTerminal() {
@@ -371,15 +427,18 @@ Ed.hooks.suspendFrame = () => {
 };
 
 /* Legacy rescue for SSH buffers and attached frames' local files. Standalone local files
-   use the journal, which also covers uncatchable termination. */
+   use the journal, which also covers uncatchable termination. In a frame attached over ssh only
+   handed-over files are local. */
 function rescue() {
-  const dir = H.join(host.dirs!.state, 'rescue'), stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dir = H.join(H.STATE_DIR, 'rescue'), stamp = new Date().toISOString().replace(/[:.]/g, '-');
   try { N.mkdirs(dir); } catch (e) { return; }
   for (const b of E.buffers) {
     if (!b.file || !b.modified || b.shared) continue;
-    const remote = Ed.hooks.remoteFiles?.isPath(b.file);
-    if (globalThis.EdNativeRecovery && !remote) continue;
-    const name = remote ? 'ssh-' + crypto.randomUUID() : H.resolve(b.file).replace(/\//g, '%');
+    const isSsh = Ed.hooks.remoteFiles?.isPath(b.file);
+    if (globalThis.EdNativeRecovery && !isSsh) continue;
+    const path = remote ? H.handed(b.file) : H.resolve(b.file);
+    if (!path) continue;
+    const name = isSsh ? 'ssh-' + crypto.randomUUID() : path.replace(/\//g, '%');
     try { N.writeFile(H.join(dir, `${name}.${stamp}`), b.text); } catch (e) { console.error('rescue: ' + e.message); }
   }
 }
@@ -399,7 +458,7 @@ function dispatch(evs: EdTermEvent[]) {
       continue;
     }
     if (frame) {
-      Ed.display.input(frame, ev);
+      input(ev);
       if (ev.type === 'paste' && ev.invalidUtf8 && !warnedPaste) {
         warnedPaste = true;
         const view = frame;
@@ -421,7 +480,8 @@ globalThis.__native.handlers.gui = json => {
   if (!frame) return;
   globalThis.EdGui.handle(json, frame, {
     close: () => Ed.display.input(frame!, { type: 'key', key: '<cmd:save-buffers-kill-terminal>' }),
-    drop: path => { Promise.resolve(Ed.visit(path)).then(() => Ed.render(), e => { Ed.message(Ed.errorText(e)); Ed.render(); }); },
+    drop: path => { Promise.resolve(remote ? Ed.openLocalFile(H.handOver(path, true), true) : Ed.visit(path)).then(() => Ed.render(), e => { Ed.message(Ed.errorText(e)); Ed.render(); }); },
+    input: guarded,
   });
 };
 globalThis.__native.handlers.signal = name => {
@@ -501,19 +561,14 @@ function lineMessage(b: EdBuffer) {
   const n = b.rope.length ? Ed.lineCountB(b) : 0;
   return `"${Ed.fileLabel(b.file!)}" ${n}L, ${b.rope.length}C${b.readOnly ? ' [readonly]' : ''}`;
 }
-/* Attached to a remote edwind, a FILE argument that is not a path here (not /…, ~…, ./… or ../…) is one of its
-   notes, named as under its notes directory, and every other one is a file here, even where the two machines share
-   the notes directory's path. Inside, names resolve against the buffer's directory, as in TRAMP: from a note, the
-   remote notes directory. */
-let remote = false, notesRoot = '';
-const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name)
-  && !(windows && /^(?:[a-z]:[/\\]|\\|\.\.?\\)/i.test(name));
+/* A note of a remote edwind is named as under its notes directory. Inside, names resolve against the buffer's
+   directory, as in TRAMP: from a note, the remote notes directory. */
+let notesRoot = '';
 async function start() {
   Ed.reloadPersistent();
   L.set('load-path', L.listOf(host.loadPath));
   if (edwind) {
     const sock = edwind[0];
-    remote = isRemote(sock);
     Ed.hooks.localDaemonFiles = !remote;
     if (screen) {
       const beforeUserInit = Ed.hooks.beforeUserInit;
@@ -583,10 +638,10 @@ async function start() {
     const f = opts.files[i];
     try {
       if (!f) { failed.push('No file name given'); continue; }
-      const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!remoteNote(f);
+      const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!notesRoot && remoteNote(f);
       const path = note ? notesRoot.replace(/\/?$/, '/') + f : f;
       const localOnly = remote && !note && !ssh;
-      const stat = ssh || note ? null : N.stat(H.resolve(path));
+      const stat = ssh || note || remote ? null : N.stat(H.resolve(path));
       // Do not send the spelling of an ordinary local argument to the daemon's directory API.
       // An attached file visit routes by true name, including relative paths and links into notes.
       const mayBeDirectory = ssh || note || stat?.dir || path.endsWith('/');
@@ -598,7 +653,7 @@ async function start() {
       if (b instanceof Ed.Buffer) {
         if (opts.readOnly) b.readOnly = true;
         visited.unshift(b);
-        if (!b.directory && !ssh && !note && stat === null) fresh.add(b);
+        if (!b.directory && !ssh && !note && !(remote ? host.files!.exists(path) : stat)) fresh.add(b);
       }
       else if (b === false && E.echo) failed.push(E.echo);
     } catch (e) { failed.push(L.isQuit(e) ? 'Quit' : Ed.errorText(e)); }
