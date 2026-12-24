@@ -346,24 +346,31 @@ never runs past the last word's end onto the final newline."
 (define (evil--backward-word-end-1 big)
   (let ((c (evil--cls #f big)))
     (when (memv c '(1 2))
-      (while (and (not (bobp)) (= (evil--cls #f big) c)) (backward-char 1))))
+      (while (and (not (bobp)) (= (evil--cls #f big) c)) (backward-char 1)))
+    ;; Leave an empty line, which is a word of its own.
+    (when (and (= c 3) (bolp) (not (bobp))) (backward-char 1)))
   (while (and (not (bobp))
               (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
     (backward-char 1)))
 
 (evil-define-motion (evil-forward-word-begin count #!optional big)
   "Move to the start of the COUNTth next word (w).
-After an operator, a word at the end of a line stops at the line end, as in Vim."
+After an operator, a word at the end of a line stops at the line end, and an empty line
+at the start of the next one, as in Vim."
   (when (eobp) (signal 'end-of-buffer))
   (let ((n (or count 1)))
     (dotimes (i n)
       (let ((start (point)) (line (line-number-at-pos)))
         (evil--forward-word-begin-1 big)
         (when (and (= i (- n 1)) (evil-operator-state?)
-                   (> (line-number-at-pos) line)
-                   (< start (save-excursion (goto-char start) (line-end-position))))
+                   (> (line-number-at-pos) line))
           (goto-char start)
-          (end-of-line))))))
+          (goto-char (text--content-end (line-end-position)))
+          (when (= (point) start) (forward-line 1)))))
+    ;; The place after a final newline is not a Vim line: stay on the last character, or after it for an operator.
+    (when (and (eobp) (bolp) (not (bobp)))
+      (goto-char (text--content-end (- (point) 1)))
+      (unless (or (bolp) (evil-operator-state?)) (backward-char 1)))))
 
 (evil-define-motion (evil-forward-WORD-begin count)
   "Move to the start of the COUNTth next WORD (W)."

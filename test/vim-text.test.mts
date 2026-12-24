@@ -104,3 +104,15 @@ test('a deletion of nothing keeps the registers, a yank of nothing does not', as
   ] as const) await check(text, at, 'y y ' + keys, { text, reg: text.split('\n')[at[0] - 1] + '\n' });
   await check('foo bar\n', [1, 0], 'y w y 0', { reg: '' });
 });
+
+test('word motions at an empty line and at the last line', async () => {
+  await check('a\nfoo\n', [2, 1], 'w', { at: [2, 2] });
+  await check('a\nfoo\n', [2, 0], 'v w d', { text: 'a\n\n', reg: 'foo' });
+  await check('a\nfoo\n', [2, 0], '2 d w', { text: 'a\n\n', reg: 'foo' });
+  await check('foo\n\nbar\n', [2, 0], 'g e', { at: [1, 2] });
+  await check('foo\n\nbar\n', [3, 0], '2 g e', { at: [1, 2] });
+  // An operator from an empty line takes the line, not the next line's indentation.
+  await check('a\n\n  foo\n', [2, 0], 'd w', { text: 'a\n  foo\n', at: [2, 2], reg: '\n' });
+  await check('a\r\n\r\n  foo\r\n', [2, 0], 'd w', { text: 'a\r\n  foo\r\n' });
+  await check('foo\r\nbar\r\n', [1, 0], 'd w', { text: '\r\nbar\r\n', reg: 'foo' });
+});
