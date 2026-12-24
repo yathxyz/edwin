@@ -4,8 +4,9 @@
 Each BIN is a packaged bin/edwin (or LABEL=PATH). Every scenario runs in a fresh process with a fresh HOME, and the
 binaries take turns, so a busy machine is busy for each of them alike. For every action it prints user-space
 instructions and CPU time of the editor and all its threads and children until it is idle again, and the wall time to
-the first and to the last output. Instructions hardly depend on load; compare those first. Every action checks the
-drawn screen, so a key that did nothing is an error and not a fast sample.
+the first and to the last output. Instructions hardly depend on load; compare those first. What opens
+something waits for it on the drawn screen; other keys are not checked, so one that did nothing is a fast sample.
+An action ends after a set time of quiet: work that a timer starts later is counted with the next action, or not at all.
 
 Needs Linux with perf_event_paranoid <= 2, git, and Python with pyte. Fixtures are synthetic or copies of this
 repository's own files. JSON lines go to --out; the table to stdout.
@@ -78,9 +79,13 @@ class Editor:
                     'XDG_RUNTIME_DIR': f'{home}/run', 'TERM': 'xterm-256color', 'PWD': str(cwd), 'GIT_CONFIG_NOSYSTEM': '1'} | (env or {})
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.chdir(cwd)
-            os.read(gate_r, 1)
-            os.execve(argv[0], argv, environ)
+            # Whatever fails here ends the child alone: unwinding would run the parent's cleanup.
+            try:
+                os.chdir(cwd)
+                os.read(gate_r, 1)
+                os.execve(argv[0], argv, environ)
+            finally:
+                os._exit(127)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', self.rows, self.cols, 0, 0))
         self.instr = instruction_counters(self.pid)
         self.clock = counter(self.pid, 1, 1)
@@ -215,9 +220,11 @@ def fixtures(root):
             d.mkdir(parents=True)
             for k in range(20):
                 (d / f'file-{k:02}.ts').write_text(''.join(f'export const v{i}_{j}_{k}_{n} = {n};\n' for n in range(30)))
+    # An environment of its own: a GIT_DIR or GIT_INDEX_FILE from outside would lead these commits to a real repository.
+    env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
     git = lambda *a: subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'gc.auto=0', *a], cwd=repo, check=True,
-                                    stdout=subprocess.DEVNULL, env=os.environ | {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'})
-    git('init', '-q', '-b', 'main')
+                                    stdout=subprocess.DEVNULL, env=env)
+    git('init', '-q', '--template=', '-b', 'main')
     git('add', '.')
     git('commit', '-qm', 'first')
     for n in range(60):
@@ -481,7 +488,8 @@ def table(rows, labels):
                 mids.append(statistics.median(i))
                 cells.append(f'{mids[-1]:.1f} / {pct(i, 95):.1f}, {statistics.median(c):.1f} / {pct(c, 95):.1f}' + (f', {statistics.median(w):.0f}' if w else ''))
         ratio = f'{mids[-1] / mids[0]:.2f}' if len(mids) == len(labels) and mids[0] else ''
-        print(f'| {name} | {sum(r["action"] == name for r in rows) // len(labels)} | ' + ' | '.join(cells) + f' | {ratio} |')
+        n = [sum(r['action'] == name and r['label'] == l for r in rows) for l in labels]
+        print(f'| {name} | {n[0] if len(set(n)) == 1 else " / ".join(map(str, n))} | ' + ' | '.join(cells) + f' | {ratio} |')
 
 
 def main():

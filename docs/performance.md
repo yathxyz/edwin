@@ -219,7 +219,7 @@ The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 
 
 `tools/feel-bench.py` starts the terminal program, does what a person does and counts user-space
 instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
-times are not compared here; builds take turns within each round.
+times are not compared, except where a section says so; builds take turns within each round.
 The changes below are all in main since 5341cf28. That commit itself was not measured: each section names what was.
 
 ### Starting
@@ -245,7 +245,8 @@ six rounds. The likely reason, not traced: the long start had already made V8 op
 
 A frame of the local edwind loaded all of Edwin's sources at every attach. It now restores a second startup snapshot
 (60920fd3, on top of the start fix); `ssh://` frames still load the sources. Main 92325209 against that branch, four
-rounds, medians, attaching a terminal with a 14,000-line Markdown file:
+rounds, medians, attaching a terminal with a 14,000-line Markdown file. The figures are the client's own, without the
+daemon's work:
 
 |Attach|Main, M instr / CPU ms|Second snapshot|
 |---|---:|---:|
@@ -262,9 +263,10 @@ starts restore one.
 
 ### Command palette and project files
 
-The picker ranks its whole list each time files arrive. They came in batches of 128, so the generated repository was
-ranked 41 times while it opened. A batch is now as long as the list so far, 128 to 1,024 files: 7 times. Names that
-trickle in from a slow source wait 100 ms at most. 0.24.0 against the change alone (d8ac8a63), six rounds, medians
+The picker ranks its whole list each time files arrive, and the list ends at 5,000 files. They came in batches of 128:
+40 rankings for a full list whose names are all there at once. Now the first 128 are shown at once, and after them a
+batch waits until it is as long as the list so far and takes up to 1,024: 6 rankings. Names that trickle in from a slow
+source wait 100 ms at most. 0.24.0 against the change alone (d8ac8a63), six rounds, medians
 until the screen has been still for half a second:
 
 |Action|0.24.0, M instr / CPU ms|Fix|
@@ -343,7 +345,7 @@ allows 2,000 characters laid out one by one for a line of 90,000; before the cha
 
 One terminal per row, side by side for an hour at a person's pace: four files (TypeScript, Scheme, Markdown, Rust), a
 jump, half pages, a search, a picker, and in the editing rows a typed line in each file on every lap. One run on a busy
-machine. Private memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is `cb43ef06`, 0.26.0 with faster typing.
+machine. Anonymous resident memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is `cb43ef06`, 0.26.0 with faster typing.
 
 | | Start | 5 min | 20 min | 40 min | 60 min | Keys typed |
 |---|---:|---:|---:|---:|---:|---:|
@@ -354,8 +356,8 @@ machine. Private memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is
 - The new build starts about 25 MiB lower, but that lead is gone once files are open. One run cannot tell 341 from 331.
 - Most of the growth comes in the first five minutes; the last 40 minutes added 36 MiB editing and 16 MiB reading.
   Nothing was given back in five minutes of rest.
-- A line down cost about 5 M instructions after five minutes and after an hour: no slowing down.
-- The editor core and its display keep almost nothing. Under Node, with a forced collection, 51.4 MiB was alive after
+- A line down cost about 5 M instructions after five minutes and after an hour. Other actions were not compared.
+- The editor core and its display kept almost nothing in a run of their own. Under Node, with a forced collection, 51.4 MiB was alive after
   30 laps of editing and 52.9 after 120 (8,280 keys later); reading, 53.0 and 53.7. That run has no file access, picker,
   worker or native code, so the rest of the growth is not explained: uncollected garbage, compiled code or native memory.
 
@@ -364,7 +366,8 @@ machine. Private memory (`Anonymous` in `smaps_rollup`) in MiB; the new build is
 - **Command palette, file and buffer pickers, opened again.** About half of the work is V8's helper threads compiling
   Edwin's code, not collecting garbage. It falls as the pickers are used: buffer list 346 → 90 M over four openings.
   V8 throws away the compiled ranking loop once as it leaves it, about 9 ms of 170 per opening of the palette.
-- **To the end of a big log.** 22 → 89 M against the last measured commit was warm-up: after some 10 jumps it takes 5 M.
+- **To the end of a big log.** 22 → 89 M against the last measured commit. After some 10 jumps the new build takes 5 M; the
+  old one was not measured that warm, so warm-up is the likely reason, not a proven one.
 - **Next search match.** 8 M when a match is near. A word found once in 13 MB costs a case-insensitive scan of the whole
   text, 155 M or some 50 ms (61 M at the last measured commit). A second way to search is not worth that.
 - **The daemon at rest.** It works for the first 20 s (527 M instructions in each 10 s), then 4–5 M per 10 s.
