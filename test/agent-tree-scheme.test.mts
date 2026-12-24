@@ -494,8 +494,8 @@ for (const mode of ['direct', 'gen'] as const) {
     s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('children=')) { s.owner.request = request; burst('Meanwhile', 257); } return request(...a); };
     await s.press('G', 'r'); await s.tick(); await s.tick(); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
     // And when it fails on the way.
-    burst('Again', 900); failing(s, 2, 'around=');
-    await s.tick(); assert.ok(s.owner.request === request); await s.tick(); await s.tick(); assert.deepEqual(numbers(s, 'Again'), upTo(900)); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
+    burst('Again', 900); s.go('Meanwhile 200'); const before = s.text(); tree.you('Next prompt'); burst('Last', 600); failing(s, 2, 'around=');
+    await s.tick(); assert.ok(s.owner.request === request); assert.equal(s.text(), before); s.L.evalText('(agent-tree--render! (agent-tree--here))'); assert.equal(s.text(), before); await s.tick(); assert.match(s.here(), /Meanwhile 200$/); await s.tick(); assert.deepEqual(numbers(s, 'Again'), upTo(900)); assert.deepEqual(numbers(s, 'Meanwhile'), upTo(257));
   });
 
   test(`${mode}: an answer that the history was replaced ends what asked, and the lines are old from then on until a poll`, async t => {

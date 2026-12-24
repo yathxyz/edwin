@@ -596,8 +596,8 @@
                       (when (or (= 0 (modulo agent-tree--ticks 4)) (any agent-receipt-waiting? (agent-tree--receipts t))) (agent-tree--mail-later t))))
                   trees))))
 (define (agent-tree--poll t)
-  (define (take! page)
-    (let ((before (agent-tree--total t))) (agent-tree--absorb! t page #t) (agent-tree--came! t before)))
+  (define (take! . pages)
+    (let ((before (agent-tree--total t))) (for-each (lambda (page) (agent-tree--absorb! t page #t)) pages) (agent-tree--came! t before)))
   (agent-tree--busy! t #t)
   (agent-tree--ask
    t #f `((since . ,(agent-tree--seen t)))
@@ -610,17 +610,16 @@
          (when (and newest (not (eqv? newest (agent-tree--newest t))))
            (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
          (agent-tree--render! t #f #t))
-       ;; More rows came than a page holds: first those after AFTER, which PAGE leaves out. Which helpers changed since the
-       ;; tick seen is in none of these pages, so the next poll still asks from there.
-       (define (fill after)
+       ;; More rows came than a page holds: first those after AFTER, which PAGE leaves out; BETWEEN has their pages so far, the
+       ;; latest first. Which helpers changed since the tick seen is in none of these, so the next poll still asks from there.
+       (define (fill after between)
          (if (< after from)
              (agent-tree--ask t #f `((around . ,(+ after 1 (quotient agent-tree--page 2))))
                               (lambda (page)
-                                (take! page)
-                                (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1)))))))
-             (begin (take! page) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
+                                (let ((rows (vector-ref page 3))) (fill (agent-entry-id (vector-ref rows (- (vector-length rows) 1))) (cons page between)))))
+             (begin (apply take! (reverse (cons page between))) (done (format #f "~a:~a.~a" (cadr seen) total (cadddr seen))))))
        (cond ((not (vector-ref page 6)) (take! page) (done (vector-ref page 0)))
-             ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen))))
+             ((and (string=? (cadr seen) (agent-tree--generation (vector-ref page 0))) (< (string->number (caddr seen)) from)) (fill (string->number (caddr seen)) '()))
              (else (agent-tree--reload t #f page)))))))
 
 ;;;; Messages
