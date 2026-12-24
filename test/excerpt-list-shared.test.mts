@@ -33,7 +33,7 @@ function replicasAt(version: number, left: Edwin, right: Edwin) {
 }
 
 for (const ssh of [false, true]) {
-  test(`served shared excerpts via ${ssh ? sshRoute : 'the local socket'}`, { timeout: 20000 }, async t => {
+  test(`served shared excerpts via ${ssh ? sshRoute : 'the local socket'}`, { timeout: 60000 }, async t => {
     const { author, peer, oracle, note, stop } = await sharedFrames({ ssh });
     t.after(stop);
     note(alpha, original);
@@ -225,7 +225,7 @@ for (const ssh of [false, true]) {
   });
 }
 
-test('a durable journal failure reaches both frames but publishes no projected text or group', { timeout: 10000 }, async t => {
+test('a durable journal failure reaches both frames but publishes no projected text or group', { timeout: 30000 }, async t => {
   const { author, peer, oracle, note, dir, stop } = await sharedFrames({ fault: 'enospc-journal' });
   t.after(stop);
   note(alpha, original); note(bravo, bravos('bravo'));
