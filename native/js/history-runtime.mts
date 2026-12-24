@@ -5,10 +5,8 @@ import type { HistoryBatch, HistoryStamp } from '../../src/retained-history.mts'
 
 const MAX_TEXT = 1024 * 1024; // UTF-16 units, for both the base snapshot and the live text.
 const MAX_DELTAS = 2 * 1024 * 1024;
-const MAX_BATCHES = 1024, MAX_FILES = 64;
-const MAX_RECORD = 13 * 1024 * 1024, MAX_STORE = 64 * 1024 * 1024;
+const MAX_BATCHES = 1024, MAX_RECORD = 13 * 1024 * 1024;
 const FLUSH_MS = 250;
-const JOURNAL_NAME = /^[a-f0-9]{64}\.json$/;
 const validWriter = (value: unknown): value is string => typeof value === 'string' &&
   (/^[a-z][a-z0-9-]{0,63}$/.test(value) || /^agent:[^\p{C}\u2028\u2029]{1,128}$/u.test(value));
 const writerLabel = (by: unknown): string => typeof by !== 'string' ? 'unknown writer' : by.startsWith('agent:') ? by.slice(6) : by;
@@ -98,12 +96,12 @@ function load(s: Tracked, text: string) {
 
 export function installStandaloneHistory(protectedPath: (file: string) => boolean) {
   const { Ed, L, EdNativeHost: H, __n: N } = globalThis, { E, hooks } = Ed;
-  const root = H.join(H.STATE_DIR, 'file-history'), lock = H.join(root, 'write.lock');
+  const root = H.join(H.STATE_DIR, 'file-history');
   const tracked = new WeakMap<EdBuffer, Tracked>(), changed = new Set<Tracked>(), staged = new Set<Tracked>();
   // Only the most recently flushed base is retained. start()/drop() replace oldest on
   // load or compaction; ordinary edits change the batches, never this header.
   let header: { file: string; incarnation: string; oldest: Tracked['history']['oldest']; bytes: Uint8Array } | undefined;
-  let timer: number | undefined;
+  let timer: number | undefined, writing: { id: number; path: string } | undefined;
   const fail = (message: string): never => L.signal('user-error', message);
   const enabled = () => !Ed.host.private && L.truthy(L.get('local-history-enabled'));
   const eligible = (b: EdBuffer) => b.file && !b.shared && !b.directory && !b.fileFormat?.binary && !hooks.remoteFiles?.isPath(b.file);
@@ -113,7 +111,7 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
 
   function warn(s: Tracked, e: unknown) {
     if (header?.file === s.file) header = undefined;
-    s.durable = false;
+    s.durable = false; changed.delete(s);
     console.warn('local-history', { error: Ed.errorText(e) });
   }
 
@@ -190,6 +188,8 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     const fresh = (): Tracked => ({ file, path, name, stamp: null, durable: true, incarnation: crypto.randomUUID(),
       editorVer: b.ver, ver: 0, history: startHistory(base), writers: new Map(), head: new globalThis.Rope(text) });
     let s = fresh();
+    // A killed buffer's last record may still be on its way to this file.
+    if (writing?.path === path || [...changed].some(old => old.path === path)) settle();
     try {
       const stamp = N.fileStamp(path);
       if (stamp === null && N.pathAbsent(path)) { changed.add(s); schedule(); }
@@ -205,10 +205,9 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     tracked.set(b, s);
   }
 
+  /* The disk may take seconds, so another thread writes, one record at a time. What changes meanwhile stays in
+     `changed` and goes with a later write. */
   function save(s: Tracked) {
-    const stamp = N.fileStamp(s.path);
-    if (stamp !== s.stamp && (stamp !== null || !N.pathAbsent(s.path))) throw new Error('local history was advanced by another editor');
-    if (N.lstat(s.path)?.kind !== 'file' && !N.pathAbsent(s.path)) throw new Error('local history record must be a regular file');
     const batch = [...s.history.entries.values()].map(({ at, by, ops, undo }) => ({ at, by, ops,
       ...(undo.of === undefined ? {} : { of: [undo.ofCid, undo.of] }) }));
     const oldest = s.history.oldest;
@@ -217,23 +216,21 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
       const record = JSON.stringify({ format: 1, file: s.file, incarnation: s.incarnation, base });
       header = { file: s.file, incarnation: s.incarnation, oldest, bytes: N.encodeUtf8(record.slice(0, -1) + ',"batches":') };
     }
-    // Both pieces are published under the lease. The native returns the header's backing store.
-    header.bytes = N.writeHistoryRecord(s.path, header.bytes, JSON.stringify(batch) + '}');
-    s.stamp = N.fileStamp(s.path);
-  }
-
-  function prune() {
-    const files = [];
-    let size = 0;
-    for (const [name, dir] of N.readDir(root)) if (!dir && JOURNAL_NAME.test(name)) {
-      const path = H.join(root, name), stat = N.lstat(path);
-      if (stat?.kind === 'file') { files.push({ path, size: stat.size, mtime: stat.mtime }); size += stat.size; }
-    }
-    if (size <= MAX_STORE && files.length <= MAX_FILES) return;
-    files.sort((a, b) => a.mtime - b.mtime || (a.path < b.path ? -1 : 1));
-    for (let i = 0; size > MAX_STORE || files.length - i > MAX_FILES; i++) {
-      N.remove(files[i].path); size -= files[i].size;
-    }
+    const sent = header; // Its bytes are away until the reply.
+    const id = N.writeHistoryRecord(root, s.path, s.stamp, sent.bytes, JSON.stringify(batch) + '}', (error, stamp, bytes) => {
+      writing = undefined;
+      if (bytes) sent.bytes = bytes;
+      if (stamp !== null) s.stamp = stamp;
+      if (error !== null) {
+        if (stamp === null) warn(s, new Error(error));
+        else console.warn('local-history', { error });
+      } else if (stamp === null) { // Another Edwin is writing its history.
+        changed.add(s); schedule();
+        return;
+      }
+      if (changed.size) saveAll();
+    });
+    writing = { id, path: s.path };
   }
 
   function saveAll() {
@@ -242,23 +239,16 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     // Draining may have scheduled another checkpoint; this one already has the work.
     clearTimeout(timer); timer = undefined;
     if (!enabled()) { changed.clear(); header = undefined; return; }
-    if (!changed.size) return;
-    let lease: number | null = null;
-    try {
-      N.mkdirs(root, 0o700);
-      if (N.lstat(root)?.kind !== 'dir') throw new Error('local history directory is not a local directory');
-      lease = N.tryStateLock(lock, true);
-      if (lease === null) { schedule(); return; }
-      for (const s of changed) {
-        try { save(s); } catch (e) { warn(s, e); }
-        changed.delete(s);
-      }
-      prune();
-    } catch (e) {
-      for (const s of changed) warn(s, e);
-      changed.clear();
-      console.warn('local-history', { error: Ed.errorText(e) });
-    } finally { if (lease !== null) N.releaseStateLock(lease); }
+    for (const s of changed) {
+      if (writing) return;
+      changed.delete(s);
+      try { save(s); } catch (e) { warn(s, e); }
+    }
+  }
+
+  function settle() {
+    saveAll();
+    while (writing) N.waitStateWrite(writing.id);
   }
 
   function current(b: EdBuffer, s: Tracked) {
@@ -391,5 +381,5 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     if (s && header?.file === s.file) header = undefined;
     bufferKilled?.(b);
   };
-  Ed.host.onSuspend?.(saveAll);
+  Ed.host.onSuspend?.(settle);
 }

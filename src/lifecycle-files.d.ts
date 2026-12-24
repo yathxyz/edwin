@@ -11,8 +11,10 @@ interface EdHostFiles {
 }
 type EdDiskReply<T> = (...args: [value: T, error: null] | [value: null, error: Error & { published?: boolean }]) => void;
 interface EdNatives {
-  /** Synchronously publish a retained history under its lease. Moves PREFIX out and back on success. */
-  writeHistoryRecord(path: string, prefix: Uint8Array, tail: string): Uint8Array;
+  /** Publish a retained history in ROOT under its lease, off-thread. PREFIX moves out and comes back with REPLY.
+      No error and no stamp: another editor has the lease. An error with a stamp: written, but old records remain. */
+  writeHistoryRecord(root: string, path: string, stamp: string | null, prefix: Uint8Array, tail: string,
+    reply: (error: string | null, stamp: string | null, prefix?: Uint8Array) => void): number;
   diskStateAsync(path: string, reply: EdDiskReply<EdDiskRevision>, excluded?: string, baseline?: EdDiskFileRevision, strict?: boolean): number;
   /** Consumes the supplied view(s)' backing stores. Dispatch is the point of no cancellation. */
   writeCheckedDiskAsync(path: string, bytes: Uint8Array | Uint8Array[], expected: EdWritableDiskRevision,

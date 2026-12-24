@@ -35,7 +35,7 @@
 type DispTheme = 'light' | 'dark';
 type DispRGBA = [number, number, number, number];
 /* A face spec in palette tokens (the comment above FACES). */
-type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
+type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
 type DispGlyph = EdGlyph & { end?: number; widget?: EdWidgetView; track?: number };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
@@ -107,7 +107,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
 };
 /* A face spec: fg and bg are a token, a list of tokens tried in order (CSS var() fallbacks), '#rrggbb',
    'transparent' (the background shows) or 'rgb(r g b / a)' (blended over what is below); a is the opacity of bg;
-   w the font weight; i italic, u underline, s strike-through, box an outline in the fg colour; hide: the character
+   w the font weight; i italic, u underline (a token: in that colour), s strike-through, box an outline in the fg colour; hide: the character
    takes no cell; glyph: shown instead of the character. p orders the layers: 0 the area (echo, modeline,
    current line), 1 the text's own class, 2 the combinations (pa.d3, cand.sel), 3 the highlights, 4 avy, 5 the
    colours of other writers. A key "a.b" applies when a cell has both classes. */
@@ -129,7 +129,7 @@ const FACES: Record<string, DispFaceSpec> = {
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   'inline-image-note': { fg: 'dim' },
-  'inline-ghost': { fg: 'dim' },
+  'inline-ghost': { fg: 'dim' }, 'writing-mark': { u: 'rb1' },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
   'ml-tag': { fg: 's-fg', bg: 's-normal', w: 600 },
   'ml-tag.insert': { bg: 's-insert', p: 2 }, 'ml-tag.visual': { bg: 's-visual', p: 2 }, 'ml-tag.replace': { bg: 's-replace', p: 2 },
@@ -273,7 +273,7 @@ function faceLayers(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, Dis
 function resolveFace(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, DispLayer>): EdFace {
   const pal = PALETTE[theme];
   let fg = colorValue(pal.fg)!.hex, bg = colorValue(pal.bg)!.hex, fgT = false;
-  const out = { weight: 400, italic: false, underline: false, strike: false, box: false };
+  const out: Omit<EdFace, 'fg' | 'bg' | 'bold' | 'weight'> & { weight: number } = { weight: 400, italic: false, underline: false, strike: false, box: false };
   for (const { spec: e, bg: back, fg: front } of faceLayers(key, theme, rules)) {
     if (back && back !== 'transparent') {
       const alpha = (e.a ?? 1) * back.rgba[3];
@@ -282,7 +282,7 @@ function resolveFace(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, Di
     if (front === 'transparent') fgT = true; else if (front) { fg = front.hex; fgT = false; }
     if (e.w) out.weight = e.w;
     if (e.i) out.italic = true;
-    if (e.u) out.underline = true;
+    if (e.u) { out.underline = true; out.underlineColor = typeof e.u === 'string' ? colorValue(pal[e.u])!.hex : undefined; }
     if (e.s) out.strike = true;
     if (e.box) out.box = true;
   }
@@ -1231,8 +1231,9 @@ function drawCorfu(g: Grid, cur: { x: number; y: number } | null, topY: number, 
   items.forEach((it, i) => {
     const sel = i + c.scroll === c.index ? ' cand sel' : '', k = 'corfu' + sel, lim = x + w;
     g.fill(x, y + i, w, k);
-    let cx = g.text(x + 1, y + i, it.text.slice(0, c.prefix.length), k + ' cand-m', lim - 1);
-    cx = g.text(cx, y + i, it.text.slice(c.prefix.length), k, lim - 1);
+    const typed = Complete.typed(c, it.text);
+    let cx = g.text(x + 1, y + i, it.text.slice(0, typed), k + ' cand-m', lim - 1);
+    cx = g.text(cx, y + i, it.text.slice(typed), k, lim - 1);
     if (it.ann) { const aw = Math.min(strWidth(it.ann), Math.max(0, lim - 1 - cx - 2)); g.text(lim - 1 - aw, y + i, it.ann, k + ' ca', lim - 1); }
   });
   return { x, y, w, h };

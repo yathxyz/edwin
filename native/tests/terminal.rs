@@ -283,18 +283,16 @@ impl Pty {
         self.status.unwrap()
     }
     fn assert_final_leave(&mut self, visits: usize) {
+        assert_eq!(self.said_after_leave(visits), "", "after leaving the alternate screen");
+    }
+    /// Only what is said after the alternate screen is left stays for the person to read.
+    fn said_after_leave(&mut self, visits: usize) -> String {
         self.drain_output();
         let count = |seq: &[u8]| self.out.windows(seq.len()).filter(|w| *w == seq).count();
         assert_eq!(count(ENTER), visits, "alternate screen enters");
         assert_eq!(count(LEAVE), visits, "alternate screen leaves");
         let left = self.out.windows(LEAVE.len()).rposition(|w| w == LEAVE).unwrap();
-        let after = &self.out[left + LEAVE.len()..];
-        assert!(
-            after.is_empty(),
-            "{} bytes after leaving the alternate screen: {:?}",
-            after.len(),
-            String::from_utf8_lossy(&after[..after.len().min(80)])
-        );
+        String::from_utf8_lossy(&self.out[left + LEAVE.len()..]).into_owned()
     }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: signalling our own child.
@@ -539,6 +537,121 @@ fn prescient_choices_merge_across_native_processes() {
         assert!(saved.contains(&format!(r#"\"{key}\":[{count},"#)), "{saved}");
     }
     assert!(saved.contains(r#"\"tick\":4,"#), "{saved}");
+}
+
+/// A held settings lock stands for a disk that takes its time.
+#[test]
+fn a_settings_write_under_way_holds_up_no_key_but_does_hold_up_quitting() {
+    let d = workdir("slow-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    // JSON.stringify writes a lone surrogate, which a file name that is not UTF-8 brings, as an escape.
+    std::fs::write(&storage, r#"{"kept \ud800":"value \udfff"}"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The choice is saved after half a second; its write now waits for the lock.
+    t.keys_until("\x1b:(message \"still %d\" (+ 40 2))\r", b"still 42");
+    t.send_raw(b"\x18\x03");
+    t.pump(1500);
+    t.reap(false);
+    assert!(t.status.is_none(), "quit before the settings were written");
+    assert!(!read(&storage).contains("end-of-buffer"));
+    drop(lock);
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains(r#"\"end-of-buffer\":[1,"#), "{saved}");
+    assert!(saved.contains(r#""kept \ud800":"value \udfff""#), "{saved}");
+}
+
+#[test]
+fn git_status_reads_no_directory_while_edwin_writes_its_state_there() {
+    let d = workdir("status-and-state");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(d.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(d.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "tracked.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    let from = t.out.len();
+    t.keys(" gg");
+    t.pump(1500);
+    assert!(!contains(&t.out[from..], b"Unstaged changes"), "the status was read during the write");
+    drop(lock);
+    t.wait_for(from, b"Unstaged changes");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn git_status_does_not_wait_for_state_written_outside_the_repository() {
+    let d = workdir("status-beside-state");
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&repo)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(repo.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(repo.join("tracked.txt"), "working\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&repo, &["-nw", "tracked.txt"],
+        &[("HOME", d.to_str().unwrap()), ("XDG_STATE_HOME", d.join("state").to_str().unwrap())]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The write of this choice now waits for the lock.
+    t.keys_until(" gg", b"Unstaged changes");
+    drop(lock);
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn unreadable_settings_are_never_replaced() {
+    let d = workdir("unreadable-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, r#"{"edwin:one":"1","edwin:tw"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&storage), r#"{"edwin:one":"1","edwin:tw"#);
+}
+
+#[test]
+fn settings_are_saved_again_when_the_unreadable_file_is_gone() {
+    let d = workdir("removed-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, "[]").unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready().keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    std::fs::remove_file(&storage).unwrap();
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains("end-of-buffer"), "{saved}");
 }
 
 #[test]
@@ -4102,12 +4215,7 @@ fn welcome_failure(closes: bool) {
             t.drain_output();
             assert_eq!(String::from_utf8_lossy(&t.out), format!("{said}\r\n"));
         } else {
-            t.assert_final_leave(1);
-            assert!(
-                contains(&t.out, format!("{said}\n").as_bytes()),
-                "{:?}",
-                tail(&t.out)
-            );
+            assert_eq!(t.said_after_leave(1), format!("{said}\r\n"));
             // SAFETY: tcgetattr writes a termios to our pty master's local buffer.
             let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
             assert_eq!(unsafe { libc::tcgetattr(t.fd, term.as_mut_ptr()) }, 0);
@@ -4129,17 +4237,29 @@ fn edwinclient_reports_close_before_welcome() {
 }
 
 #[test]
+fn frame_gives_up_when_edwind_stops_after_its_welcome() {
+    let (mut t, listener, mut peer) = hello("welcome-then-gone", false);
+    t.answer_queries = false;
+    let addr = listener.local_addr().unwrap();
+    let socket = addr.as_pathname().unwrap().to_owned();
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    drop(peer);
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+    assert_eq!(t.exit(), 1, "screen tail: {:?}", tail(&t.out));
+    let socket = socket.display();
+    assert_eq!(t.said_after_leave(1),
+        format!("edwinclient: cannot attach to edwind at {socket}: it stopped while the frame was starting\r\n"));
+}
+
+#[test]
 fn frame_explains_an_unsupported_bootstrap() {
     let (mut t, _listener, mut peer) = hello("welcome-legacy-frame", false);
     t.answer_queries = false;
     peer.get_mut().write_all(WELCOME).unwrap();
     assert_eq!(t.exit(), 70);
-    t.assert_final_leave(1);
-    assert!(
-        contains(&t.out, b"edwind does not support frame bootstrap"),
-        "{:?}",
-        tail(&t.out)
-    );
+    let said = t.said_after_leave(1);
+    assert!(said.contains("edwind does not support frame bootstrap"), "{said:?}");
 }
 
 #[test]

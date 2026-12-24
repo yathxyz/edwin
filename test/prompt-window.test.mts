@@ -110,6 +110,29 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('q'); assert.equal(s.E.current.name, 'Prompt');
   });
 
+  test(`${mode}: M-? quotes the agent’s questions one after the other, and only the questions`, async () => {
+    const c = new Claude();
+    c.you('Plan it'); c.says('Is it done? It is, see `who?` and http://a.b/?q=1.\n\n```\nwhat?\n```\n\n> Your words?\n\n## Open\n\n- **Shall it run while you are away?** It needs someone, e.g. a friend. And who\n  would that be?\n  1. A neighbour?\n- Nothing else.\n\n2. Beans or peas? Both? pytest can tell.\n\nDo you mind?');
+    const s = await prompt(mode, claude(c)), text = () => s.E.current.text as string;
+    await s.press('M-?'); assert.equal(text(), '> Is it done?\n\n\n');
+    await s.press('u'); assert.equal(text(), '');
+    await s.press('i M-? y e s M-? n o'); assert.equal(text(), '> Is it done?\n\nyes\n\n> Shall it run while you are away?\n\nno\n');
+    assert.equal(s.bar()[0], '• Shall it run while you are away? It needs someone, e.g. a friend. And who');
+    await s.press('M-? M-?'); assert.match(text(), /> And who would that be\?\n\n> 1\. A neighbour\?\n\n\n?$/);
+    await s.press('ESC M-i M-?'); assert.match(text(), /> 2\. Beans or peas\? Both\?\n\n\n?$/); assert.deepEqual(s.bar(), ['2. Beans or peas? Both? pytest can tell.']);
+    await s.press('C-<down> M-q');   // quoted whole, it is answered too
+    const all = text(); await s.press('M-?'); assert.equal(text(), all); assert.match(s.E.echo, /No question is left/); assert.equal(s.E.current.name, 'Prompt');
+  });
+
+  test(`${mode}: M-? passes over a quotation in an item, and quotes every line of what has other line ends`, async () => {
+    const c = new Claude();
+    c.you('Plan it'); c.says('- > Ready?\n- Mine?\n  > Yours?\n\n1. - > Deep?\n\nShall\rwe go?\r\nNow?');
+    const s = await prompt(mode, claude(c));
+    await s.press('M-? M-?'); assert.equal((s.E.current.text as string).trimEnd(), '> Mine?\n\n> Shall we go? Now?');
+    await s.press('M-?'); assert.match(s.E.echo, /No question is left/);
+    await s.press('C-<down> M-q'); assert.ok((s.E.current.text as string).trimEnd().split('\n').slice(4).every(l => l.startsWith('>')), s.E.current.text); assert.doesNotMatch(s.E.current.text, /\r/);
+  });
+
   test(`${mode}: the prompts are narrowed as one types; C-g leaves them as they were`, async () => {
     const c = new Claude();
     for (const [a, b] of [['Plant beans', 'Done.'], ['Plant peas', 'They stand by the wall.'], ['Rest', 'Good.']]) { c.you(a); c.says(b); }
@@ -119,6 +142,13 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('C-g'); assert.deepEqual(shown(), ['Plant beans', 'Plant peas', 'Rest']);
     await s.press('M-/ b e a n s RET'); assert.deepEqual(shown(), ['Plant beans']);
     assert.equal(s.E.current.text, '');
+  });
+
+  test(`${mode}: the word looked for is seen, however far on in its line it stands`, async () => {
+    const c = new Claude();
+    c.you('Water them'); c.says(`${'A long line about the beds and what they need. '.repeat(8)}The barrel leaks.`);
+    const s = await prompt(mode, claude(c)); await s.press('M-/ b a r r e l RET');
+    assert.ok(s.pane().some(l => /… .*The barrel/.test(l)), s.pane().join('\n'));
   });
 
   test(`${mode}: the place in an answer is kept, and a long prompt is whole while the bar is on it`, async () => {
@@ -162,6 +192,26 @@ test(':wq and ZZ give the prompt back from the prompt and the pane; another file
   assert.equal(leave('evil-save-and-quit'), 3); assert.equal(leave('evil-save-modified-and-close'), 3);
 });
 
+test('faults of spelling are marked with and without a session, but not the agent’s own words; the pane names the key while there are any', async () => {
+  const c = new Claude(); c.you('First.'); c.says('The zorbl waters the beds.');
+  for (const session of [true, false]) {
+    const t = await prompt('direct', session ? claude(c) : new Map());
+    t.ev("(define keys-named '()) (let ((old agent-surface-title!)) (set! agent-surface-title! (lambda (title hint) (set! keys-named hint) (old title hint))))");
+    t.E.current.text = 'Ask teh zorbl now';
+    const found = (list: string) => { t.ev(`(begin (set! %eglot-diagnostics (lambda () (vector ${list}))) (eglot-diagnostics-function (current-buffer)))`); };
+    const marks = () => t.ev('(length writing--marks)');
+    found('(vector 5 8 "SpellCheck" "" "teh" "Ask teh zorbl now" 4) (vector 9 14 "SpellCheck" "" "zorbl" "Ask teh zorbl now" 8)');
+    assert.equal(marks(), session ? 1 : 2);
+    if (session) assert.match(t.ev('keys-named') as string, /^M-s put right/);
+    await t.press('M-S'); assert.equal(marks(), 0); assert.equal(t.E.current.textProperties?.get('face')?.length ?? 0, 0);
+    assert.equal(t.ev('eglot-quiet'), true);
+    if (session) { assert.doesNotMatch(t.ev('keys-named') as string, /M-s/); t.ev('(select-window prompt-window--pane)'); await t.press('M-S q'); }
+    else await t.press('i M-S');
+    assert.equal(marks(), session ? 1 : 2, 'shown again, from the pane too');
+    found(''); assert.equal(marks(), 0);
+    if (session) assert.doesNotMatch(t.ev('keys-named') as string, /M-s/);
+  }
+});
 test('asked for again, also from the pane, it is the same prompt that is given back', async () => {
   const c = new Claude(); c.you('One'); c.says('First.');
   const s = await prompt('direct', claude(c));

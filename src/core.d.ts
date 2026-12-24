@@ -2667,6 +2667,7 @@ interface EdHostFiles {
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
   /* With a reviewed export file, also verify that its replacement can retain ownership. */
   diskState?(name: string, forExport?: boolean, reviewed?: EdDiskFileRevision): EdDiskRevision;
+  stateWriting?(root: string): boolean; // Whether another thread is writing Edwin's own state (settings, local history) under ROOT.
   entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
@@ -3034,6 +3035,7 @@ interface EdFace {
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  underlineColor?: string;
   strike?: boolean;
   box?: boolean;
   /* GUI-only alternate backgrounds for selection and modeline transitions. */
@@ -3185,6 +3187,8 @@ interface CompleteApi {
   show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b?: EdBuffer): void;
   close(): void;
   accept(): Promise<void> | void;
+  /* how many characters at the start of the candidate TEXT are the ones typed: a correction has none */
+  typed(c: { prefix: string }, text: string): number;
   /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */
   atPoint(b: EdBuffer): boolean | Promise<boolean>;
   prefixAt(b: EdBuffer): { start: number; text: string; [k: string]: unknown } | null;
@@ -3604,7 +3608,12 @@ interface EdNatives extends EdNativeFileDecoder {
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null, revisions?: string[]) => void, checked?: boolean, excluded?: string): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
-  withStorageLock(path: string, update: () => void): void;
+  /* Both write on a thread of their own, in order, and only over the file that STAMP names (null: none). */
+  /* REPLY's TEXT is undefined when TEXT was written, else what another editor wrote first (null: no file), with its stamp. */
+  writeSettingsFile(path: string, stamp: string | null, text: string, reply: (error: string | null, stamp: string | null, text?: string | null) => void): number;
+  /* Return when the write ID is over and its reply has run. */
+  waitStateWrite(id: number): void;
+  stateWriting(): boolean;
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;

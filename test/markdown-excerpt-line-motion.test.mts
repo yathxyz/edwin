@@ -152,6 +152,18 @@ test('native Evil C-y scrolls for unchanged clipboard text and yanks only into i
   } finally { delete frame.backend.clipboard; Ed.host.clipboard = original; }
 });
 
+test('C-y puts newer clipboard text into an indented code block as its own lines', async () => {
+  const text = '- item\n\n  ~~~python\n  x = 1\n  y = 2\n  ~~~\n\nbelow', b = buffer(text, text.indexOf('y = 2'));
+  ev('(markdown-mode) (evil-normal-state)');
+  const frame = E.frame, last = Ed.host.clipboard;
+  frame.backend.clipboard = { read: async () => 'one()\ntwo()\n' };
+  Ed.host.clipboard = 'older';
+  try {
+    await keys('C-y'); assert.equal(b.text, text.replace('  y = 2', '  one()\n  two()\n  y = 2'), E.echo);
+    await keys('u'); assert.equal(b.text, text, E.echo);
+  } finally { delete frame.backend.clipboard; Ed.host.clipboard = last; }
+});
+
 test('counted motions and scrolling refuse atomically at bounds; folded rows are skipped', async () => {
   const text = 'outside\nstart\nhidden\nlast\noutside', b = buffer(text, 10);
   const start = text.indexOf('start'), last = text.indexOf('last');
@@ -169,7 +181,7 @@ test('counted motions and scrolling refuse atomically at bounds; folded rows are
   const after = snapshot(); await keys('C-v'); assert.match(E.echo, /End of buffer/i); assert.deepEqual(snapshot(), after);
 });
 
-for (const focused of [false, true]) test(`line and field motions stay in the ${focused ? 'focused' : 'inline'} quoted fence with LSP`, async () => {
+for (const focused of [false, true]) test(`field motions stay in the ${focused ? 'focused' : 'inline'} quoted fence with LSP, and line motions ${focused ? 'too' : 'leave it'}`, async () => {
   await Ed.lsp.shutdownAll(); Ed.deleteOtherWindows(E.sel); size.cols = 60;
   Ed.lsp.define('lines-python', ['python-mode'], [process.execPath, server]);
   const code = 'x = "界"\r\ny = "😀"', prefix = 'outside\r\n> ~~~python\r\n> ';
@@ -189,18 +201,19 @@ for (const focused of [false, true]) test(`line and field motions stay in the ${
   b.pt = start + 5;
   await keys('C-n'); assert.equal(b.pt, b.text.indexOf('😀'), E.echo);
   const point = b.pt;
-  await keys('C-n'); assert.match(E.echo, /End of buffer/i); assert.equal(b.pt, point);
+  await keys('C-n');
+  if (focused) { assert.match(E.echo, /End of buffer/i); assert.equal(b.pt, point); }
+  else assert.ok(b.pt > b.text.indexOf('\n', point) && b.pt < b.text.indexOf('last'), E.echo);
   assert.equal(source.text, text);
   assert.deepEqual([source.ver, history.nodes(source).length, sent('textDocument/didChange', doc.uri).length], state);
 });
 
-test('an editable list motion cannot move from one displayed occurrence to a neighbor', async () => {
+test('a line motion in an editable list goes from one displayed occurrence to its neighbor', async () => {
   const t = 'HEAD\n~~~scheme {tangle=out}\nfirst\n~~~\n~~~scheme {tangle=out}\nsecond\n~~~\n';
   const source = buffer(t), list = Ed.makeTanglePreview(source, 'note', 'out');
   Ed.setWindowBuffer(list); const start = list.pt = list.text.indexOf('first');
   ev('(evil-emacs-state)');
   await keys('C-n');
-  assert.equal(list.pt, start);
-  assert.match(E.echo, /End of buffer/i);
+  assert.ok(list.pt > start && list.pt <= list.text.indexOf('second'), E.echo);
   assert.equal(source.text, t);
 });

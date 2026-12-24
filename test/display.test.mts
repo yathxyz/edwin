@@ -20,7 +20,7 @@ interface Model {
   windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number }[];
 }
 /* A rule's declarations as the face tables spell them. */
-type Spec = { fg?: string[]; bg?: string[]; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; a?: number };
+type Spec = { fg?: string[]; bg?: string[]; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; a?: number };
 
 /* Boot with a host that keeps the stylesheets the modes register, for the face checks. */
 const host = createHost({ workers: false });
@@ -1148,7 +1148,7 @@ function specOf(body: string) {
     else if (k === 'background' && /^(var|#|rgb|transparent)/.test(v)) s.bg = chain(v);
     else if (k === 'font-weight') s.w = Number(v);
     else if (k === 'font-style' && v === 'italic') s.i = 1;
-    else if (k === 'text-decoration' && v.includes('underline')) s.u = 1;
+    else if (k === 'text-decoration' && v.includes('underline')) s.u = /var\(--([\w-]+)\)/.exec(v)?.[1] ?? 1;
     else if (k === 'text-decoration' && v.includes('line-through')) s.s = 1;
     else if (k === 'box-shadow' && /inset/.test(v) && /currentColor/.test(v)) s.box = 1;
     else if (k === 'display' && v === 'none') s.hide = 1;
@@ -1182,7 +1182,7 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     '.scheme-result': 'scheme-result', '.scheme-error': 'scheme-error',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
     '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
-    '#frame .inline-image-note': 'inline-image-note',
+    '#frame .inline-image-note': 'inline-image-note', '#frame .writing-mark': 'writing-mark',
     '.cursor-secondary': 'cursor-secondary',
     '.win.selected .ln.cl': 'cl', '.ln.pulse': 'pulse', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
     '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',

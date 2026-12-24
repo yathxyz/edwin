@@ -200,19 +200,16 @@ const remote = !!edwind && isRemote(edwind[0]);
 const remoteNote = (name: string) => remote && !/^(\/|~|\.\.?(\/|$))/.test(name);
 if (remote) for (const f of opts.files) if (f && !remoteNote(f)) H.handOver(f);
 
-/* Only the first hello is a startup wait; after welcome a frame keeps the usual reconnect policy. */
+/* A start waits for the welcome and, in a frame, for the bootstrap after it; then the usual reconnect policy holds. */
 function welcomeDeadline(path: string, fail: (why: string) => void) {
   let pending = true, timer: number | undefined;
   const received = () => { pending = false; clearTimeout(timer); };
-  const reject = (why: string) => {
-    if (!pending) return;
-    received();
-    fail(`cannot attach to edwind at ${path}: ${why}`);
-  };
+  const reject = (why: string) => fail(`cannot attach to edwind at ${path}: ${why}`);
+  const refuse = (why: string) => { if (pending) { received(); reject(why); } };
   return {
-    sent() { timer = setTimeout(() => reject(`no welcome in ${WELCOME_MS / 1000} s`), WELCOME_MS); },
-    received,
-    closed(why: string | null) { reject('connection closed before welcome' + (why ? ': ' + why : '')); },
+    sent() { timer = setTimeout(() => refuse(`no welcome in ${WELCOME_MS / 1000} s`), WELCOME_MS); },
+    received, reject,
+    closed(why: string | null) { refuse('connection closed before welcome' + (why ? ': ' + why : '')); },
   };
 }
 
@@ -379,10 +376,11 @@ function finish(code: number, why?: string, restart = false) {
     const warning = `${NAME}: quit before reporting the outcome of ${commits.map(job => job.name.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')).join(', ')}; verify before retrying`;
     why = why ? `${why}\n${warning}` : warning;
   }
-  if (why) { console.error(why); N.eprint(why + '\n'); }
+  if (why) console.error(why);
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
   if (gui && notice) N.eprint(notice + '\n');   // a window that a signal ends does not wait
+  if (why) N.eprint(why + '\n'); // The alternate screen would have taken it away.
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
   N.exit(code, restart);
@@ -534,15 +532,21 @@ const transport = (path: string) => (): EdTransport => {
   ws.send = s => N.sockSend(id, s);
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
   if (initial) {
-    const stop = () => { offWelcome(); offState(); };
+    /* Lost after the welcome, the frame has nothing to show yet: another edwind may come, but not for ever. */
+    let lost: number | undefined;
+    const stop = () => { clearTimeout(lost); offWelcome(); offReady(); offState(); };
     const welcome = welcomeDeadline(path, why => {
       stop(); finish(1, `${NAME}: ${why}`);
     });
     const send = ws.send;
     ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
-    const offWelcome = Ed.sync.on('welcome', () => { welcome.received(); stop(); });
+    let welcomed = false;
+    const offWelcome = Ed.sync.on('welcome', () => { welcomed = true; welcome.received(); });
+    const offReady = Ed.sync.on('ready', stop);
     const offState = Ed.sync.on('state', state => {
-      if (state === 'offline') welcome.closed(N.sockError(id));
+      if (state !== 'offline') return;
+      if (!welcomed) welcome.closed(N.sockError(id));
+      else lost ??= setTimeout(() => welcome.reject('it stopped while the frame was starting'), WELCOME_MS);
     });
   }
   setTimeout(() => { ws.readyState = 1; if (ws.onopen) ws.onopen(); }, 0);

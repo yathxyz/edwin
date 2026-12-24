@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- A slow or busy disk holds up keys less often: the undo history and the settings are written beside the editor. Quitting
+  still waits for the last write, and crash recovery still writes before the next key.
+- A settings file that cannot be read is no longer overwritten. Edwin says once that settings are not saved until you
+  repair or remove it.
+- When Edwin ends because it cannot attach, or because edwind had not confirmed your last edits, the reason now stays in the
+  terminal. Before, it vanished with Edwin's screen.
+- A frame gives up after 30 seconds when edwind stops while the frame is starting. It waited for ever.
+
+## 0.28.0
+
+- In a note, scrolling and the line motions of the Emacs state (`C-d`, `C-u`, `C-f`, `C-e`, `C-v`, `C-n`, arrows and the like)
+  no longer stop at the edge of a code block.
+- In a shared note `o`, `cw` and the like are one undo step with what you type after them, as in any other file.
+- `C-u` goes on to the first line where the text cannot scroll further.
+- The prompt window marks faults of grammar and spelling with a quiet line, when `harper-ls` is installed; `M-s` goes to one
+  and offers what to put. Nothing leaves the machine. `M-x writing-mode` does the same in any Markdown file. harper now
+  takes British spelling as right, not American; `harper-dialect` sets it.
+- `M-?` in the prompt window goes to the agent's next question and quotes it. [More](agents.md#the-prompt-window)
+
 ## 0.27.0
 
 - The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing

@@ -9,6 +9,9 @@ use directory_io::{tree_mtime, tree_probe, tree_rows, tree_scan};
 #[path = "save_io.rs"]
 mod save_io;
 use save_io::{state as disk_state_async, write as write_checked_disk_async};
+#[path = "state_io.rs"]
+mod state_io;
+use state_io::{state_writing, wait_state_write, write_history_record, write_settings_file};
 #[path = "worktree_index.rs"]
 mod worktree_index;
 use worktree_index::git_index;
@@ -1036,11 +1039,6 @@ struct FileRequest {
     cancelled: Arc<AtomicBool>,
 }
 
-enum FileMessage {
-    Queued(FileRequest),
-    History { path: OsString, prefix: save_io::Chunk, tail: Vec<u8>, done: mpsc::Sender<Result<save_io::Chunk, String>> },
-}
-
 #[derive(Clone)]
 struct FileReplies {
     tx: mpsc::Sender<(u32, FileReply)>,
@@ -1072,23 +1070,16 @@ impl FileReplies {
     }
 }
 
-fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileMessage>> {
+fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
     let (requests, run) = file_worker_loop(reply);
     std::thread::Builder::new().name(name.into()).spawn(run)?;
     Ok(requests)
 }
 
-fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOnce() + Send) {
-    let (requests, work) = mpsc::channel::<FileMessage>();
+fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileRequest>, impl FnOnce() + Send) {
+    let (requests, work) = mpsc::channel::<FileRequest>();
     (requests, move || {
-        while let Ok(message) = work.recv() {
-            let FileRequest { id, work, cancelled } = match message {
-                FileMessage::Queued(request) => request,
-                FileMessage::History { path, prefix, tail, done } => {
-                    let _ = done.send(publish_history(&path, prefix, &tail));
-                    continue;
-                }
-            };
+        while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
             if cancelled.load(Ordering::Relaxed) {
                 // Even a request cancelled before it starts has to free the lane.
                 let completion = match &work {
@@ -1160,7 +1151,7 @@ const FILE_LANE_WORKERS: usize = 3;
 const INVENTORY_QUEUE_LIMIT: usize = 16;
 
 struct FileWorker {
-    requests: mpsc::Sender<FileMessage>,
+    requests: mpsc::Sender<FileRequest>,
     active: Option<(u32, Arc<AtomicBool>)>,
 }
 
@@ -1217,7 +1208,7 @@ impl FileLane {
                 }
             }
             let worker = slot.as_mut().unwrap();
-            if let Err(mpsc::SendError(FileMessage::Queued(request))) = worker.requests.send(FileMessage::Queued(request)) {
+            if let Err(mpsc::SendError(request)) = worker.requests.send(request) {
                 *slot = None;
                 reply.send(id, request.work.failed("file I/O worker stopped".into()));
             } else {
@@ -1241,13 +1232,12 @@ impl Drop for PendingFile {
 }
 
 struct FileIo {
-    preview: Option<mpsc::Sender<FileMessage>>,
+    preview: Option<mpsc::Sender<FileRequest>>,
     inventory: FileLane,
     directories: FileLane,
     visits: FileLane,
     saves: FileLane,
     save_image: Option<save_io::ImageCache>,
-    last_writer: Option<usize>,
     reply: FileReplies,
     replies: mpsc::Receiver<(u32, FileReply)>,
     next_reply: Option<(u32, FileReply)>,
@@ -1265,7 +1255,6 @@ impl FileIo {
             visits: FileLane::new("edwin-file-read"),
             saves: FileLane::new("edwin-file-save"),
             save_image: None,
-            last_writer: None,
             reply,
             replies,
             next_reply: None,
@@ -1322,7 +1311,7 @@ impl FileIo {
                 if self.preview.is_none() {
                     self.preview = Some(file_worker("edwin-file-preview", self.reply.clone())?);
                 }
-                if self.preview.as_ref().unwrap().send(FileMessage::Queued(request)).is_err() {
+                if self.preview.as_ref().unwrap().send(request).is_err() {
                     self.preview = None;
                     return Err(std::io::Error::other("file I/O worker stopped"));
                 }
@@ -1351,6 +1340,7 @@ pub struct FileIoRuntime;
 impl Drop for FileIoRuntime {
     fn drop(&mut self) {
         FILE_IO.with(|io| drop(io.borrow_mut().take()));
+        state_io::clear();
         worktree_index::clear();
         vc_policy::clear();
     }
@@ -1445,10 +1435,11 @@ fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
 }
 
 pub fn file_io_busy() -> bool {
-    FILE_IO.with_borrow(|io| io.as_ref().is_some_and(|io| !io.pending.is_empty() || io.next_reply.is_some()))
+    state_io::busy() || FILE_IO.with_borrow(|io| io.as_ref().is_some_and(|io| !io.pending.is_empty() || io.next_reply.is_some()))
 }
 
 pub fn limit_file_io_wait(ms: f64) -> f64 {
+    let ms = if state_io::needs_polling() { if ms < 0.0 { 4.0 } else { ms.min(4.0) } } else { ms };
     FILE_IO.with_borrow(|io| {
         let Some(io) = io else { return ms };
         if io.next_reply.is_some() {
@@ -1462,6 +1453,7 @@ pub fn limit_file_io_wait(ms: f64) -> f64 {
 }
 
 pub fn pump_file_io(scope: &mut v8::HandleScope) {
+    state_io::pump(scope);
     let deadline = Instant::now() + Duration::from_millis(3);
     loop {
         let scope = &mut v8::HandleScope::new(scope);
@@ -1475,10 +1467,6 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     // for the next turn and make that turn run without sleeping.
                     io.next_reply = Some((id, reply));
                     break;
-                }
-                if matches!(&reply, FileReply::Save(Ok(save_io::Receipt::Written(_)))) {
-                    io.last_writer = io.saves.workers.iter().position(|w| w.as_ref()
-                        .and_then(|w| w.active.as_ref()).is_some_and(|(active, _)| *active == id));
                 }
                 let lane = match &reply {
                     FileReply::Visit(_) | FileReply::Regular(_) | FileReply::Part(_) => Some(&mut io.visits),
@@ -1674,11 +1662,11 @@ mod file_io_tests {
         std::fs::write(path.join("one"), "").unwrap();
         let (reply, result, fd) = file_wake_channel();
         let worker = file_worker("edwin-test-inventory-wake", reply).unwrap();
-        worker.send(FileMessage::Queued(FileRequest {
+        worker.send(FileRequest {
             id: 1,
             work: FileWork::Inventory { start: path.clone(), home: path.clone(), discover: false, checked: false, excluded: None },
             cancelled: Arc::new(AtomicBool::new(false)),
-        })).unwrap();
+        }).unwrap();
         assert!(matches!(result.recv_timeout(Duration::from_secs(2)), Ok((1, FileReply::Names(..)))));
         assert!(matches!(result.recv_timeout(Duration::from_secs(2)), Ok((1, FileReply::InventoryDone(Ok(_))))));
         std::fs::remove_dir_all(path).unwrap();
@@ -1812,8 +1800,8 @@ mod file_io_tests {
         std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
         let (reply, completion, fd) = file_wake_channel();
         let worker = file_worker("edwin-test-diagnostic", reply).unwrap();
-        worker.send(FileMessage::Queued(FileRequest { id: 1, work: FileWork::Diagnostic(path.clone(), None),
-            cancelled: Arc::new(AtomicBool::new(false)) })).unwrap();
+        worker.send(FileRequest { id: 1, work: FileWork::Diagnostic(path.clone(), None),
+            cancelled: Arc::new(AtomicBool::new(false)) }).unwrap();
         assert!(wait_for_file_wake(fd, 5000), "diagnostic reply did not wake the idle frame");
         let (1, FileReply::Diagnostic(Some(id))) = completion.recv_timeout(Duration::from_secs(5)).unwrap()
             else { panic!("no diagnostic receipt") };
@@ -1848,8 +1836,8 @@ mod file_io_tests {
         let (reply, result, fd) = file_wake_channel();
         let worker = file_worker("edwin-test-file-wake", reply).unwrap();
         for cancelled in [false, true] {
-            worker.send(FileMessage::Queued(FileRequest { id: 1, work: FileWork::Regular(std::env::current_exe().unwrap(), 1, None),
-                cancelled: Arc::new(AtomicBool::new(cancelled)) })).unwrap();
+            worker.send(FileRequest { id: 1, work: FileWork::Regular(std::env::current_exe().unwrap(), 1, None),
+                cancelled: Arc::new(AtomicBool::new(cancelled)) }).unwrap();
             // A capped or cancelled read still needs to wake the frame to free the lane.
             assert!(wait_for_file_wake(fd, 500), "file reply did not wake the frame");
             let (id, event) = result.try_recv().unwrap();
@@ -1866,20 +1854,20 @@ mod file_io_tests {
         let path = std::env::temp_dir().join(format!("edwin-offloaded-visit-{}", std::process::id()));
         let (reply, completion) = FileReplies::channel();
         let worker = file_worker("edwin-test-read", reply).unwrap();
-        worker.send(FileMessage::Queued(FileRequest {
+        worker.send(FileRequest {
             id: 0,
             work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None),
             cancelled: Arc::new(AtomicBool::new(true)),
-        })).unwrap();
+        }).unwrap();
         let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(id, 0);
         assert!(matches!(event, FileReply::Visit(Ok(None))));
         let read = || {
-            worker.send(FileMessage::Queued(FileRequest {
+            worker.send(FileRequest {
                 id: 1,
                 work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None),
                 cancelled: Arc::new(AtomicBool::new(false)),
-            })).unwrap();
+            }).unwrap();
             let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(id, 1);
             let FileReply::Visit(result) = event else { panic!("expected a visit result") };
@@ -2198,40 +2186,6 @@ fn write_file<'s>(
     }
 }
 
-fn publish_history(path: &OsStr, prefix: save_io::Chunk, tail: &[u8]) -> Result<save_io::Chunk, String> {
-    sys::write_history_record(Path::new(path), prefix.as_ref(), tail).map_err(|e| io_msg(path, &e))?;
-    Ok(prefix)
-}
-
-fn write_history_record(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let Some(path) = arg_os(scope, &args, 0) else { return };
-    let Some(text) = args.get(2).to_string(scope) else { return };
-    let tail = os_string::js_utf8(scope, text, true);
-    let Some(prefix) = save_io::Chunk::take(scope, args.get(1)) else { return };
-    // History owns a lease and must finish publishing before returning. Reuse the
-    // previous document writer for this sequential commit (disk journals batch
-    // fsyncs by writer), but never queue behind an unrelated, possibly blocked save.
-    let worker = FILE_IO.with_borrow(|io| {
-        let io = io.as_ref()?;
-        let w = io.saves.workers[io.last_writer?].as_ref()?;
-        w.active.is_none().then(|| w.requests.clone())
-    });
-    let result = if let Some(worker) = worker {
-        let (done, reply) = mpsc::channel();
-        if worker.send(FileMessage::History { path, prefix, tail, done }).is_err() {
-            return throw(scope, "file I/O worker stopped before publishing history");
-        }
-        // A private reply, not the editor event queue: never pump JS under the lease.
-        reply.recv().unwrap_or_else(|_| Err("history publication outcome unknown; reconcile with disk".into()))
-    } else {
-        publish_history(&path, prefix, &tail)
-    };
-    match result {
-        Ok(prefix) => rv.set(prefix.into_js(scope).into()),
-        Err(message) => throw(scope, &message),
-    }
-}
-
 fn write_private_state(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -2267,31 +2221,6 @@ fn append_file(
     if let Err(e) = r {
         throw(scope, &io_msg(&p, &e));
     }
-}
-
-// Lock a sidecar, not storage.json: an atomic replacement changes the data file's inode.
-fn with_storage_lock(
-    scope: &mut v8::HandleScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let Some(path) = arg_os(scope, &args, 0) else { return };
-    let Ok(update) = v8::Local::<v8::Function>::try_from(args.get(1)) else {
-        return throw(scope, "storage update must be a function");
-    };
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path);
-    let lock = match lock.and_then(|file| file.lock().map(|()| file)) {
-        Ok(lock) => lock,
-        Err(e) => return throw(scope, &io_msg(&path, &e)),
-    };
-    let recv = v8::undefined(scope).into();
-    update.call(scope, recv, &[]);
-    drop(lock);
 }
 
 // Dropping the isolate closes outstanding leases; process exit also closes the OS handles.
@@ -3607,7 +3536,7 @@ macro_rules! natives {
             "eprint" eprint, "env" env, "cwd" cwd, "now" now, "localTimeZone" local_time_zone,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "writePrivateState" write_private_state, "appendPrivateState" append_private_state,
-            "writeHistoryRecord" write_history_record,
+            "writeHistoryRecord" write_history_record, "writeSettingsFile" write_settings_file, "waitStateWrite" wait_state_write, "stateWriting" state_writing,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
@@ -3641,7 +3570,6 @@ macro_rules! natives {
             "moduleManagePoll" module_manage_poll, "moduleManageCancel" module_manage_cancel,
             "programStart" program_start, "programPoll" program_poll, "programCancel" program_cancel,
             "sshCommitAuthorize" ssh_commit_authorize,
-            "withStorageLock" with_storage_lock,
             "tryStateLock" try_state_lock, "releaseStateLock" release_state_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
             "procSpawn" proc_spawn,
@@ -5027,7 +4955,7 @@ mod visit_cancellation_tests {
         visits.dispatch(&reply);
         assert_eq!(visits.queued.len(), FILE_LANE_WORKERS);
         for (i, lane) in lanes.iter().enumerate() {
-            let FileMessage::Queued(active) = lane.try_recv().unwrap() else { panic!("expected visit") };
+            let active = lane.try_recv().unwrap();
             assert_eq!(active.id, i as u32 + 1);
             visits.dispatch(&reply);
             assert_eq!(visits.queued.len(), FILE_LANE_WORKERS - i);
@@ -5037,7 +4965,7 @@ mod visit_cancellation_tests {
         assert_eq!(visits.queued.len(), 1, "no fourth thread can be created");
         visits.completed(1);
         visits.dispatch(&reply);
-        let FileMessage::Queued(active) = lanes[0].try_recv().unwrap() else { panic!("expected queued visit") };
+        let active = lanes[0].try_recv().unwrap();
         assert_eq!(active.id, FILE_LANE_WORKERS as u32 + 1);
         assert!(visits.queued.is_empty());
     }

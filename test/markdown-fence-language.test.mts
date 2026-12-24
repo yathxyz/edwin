@@ -185,6 +185,28 @@ test('language deletions at both ends of an inline body leave its delimiter line
   place(b, code[0], code[0].length); await keys('C-d'); check(code);
 });
 
+test('scrolling and line motion leave an inline body as they leave any text', async () => {
+  const lines = [...Array.from({ length: 30 }, (_, i) => `above ${i}`), tick + 'python',
+    ...Array.from({ length: 12 }, (_, i) => `x${i} = ${i}`), tick, ...Array.from({ length: 60 }, (_, i) => `below ${i}`)];
+  const text = lines.join('\n'), first = lines.indexOf(tick + 'python') + 1, last = lines.lastIndexOf(tick) + 1;
+  const { source, main } = note(text);
+  const rows = main.rows;
+  main.rows = 20;
+  try {
+    for (const [state, down, up] of [['evil-normal-state', ['C-d', 'C-f', 'C-e'], ['C-u', 'C-b', 'C-y']],
+      ['evil-emacs-state', ['C-v', 'C-n', '<down>'], ['M-v', 'C-p', '<up>']]] as const) {
+      for (const key of [...down, ...up]) {
+        ev(`(${state})`);
+        place(source, 'x6'); main.start = pos(source, 'above 25'); Ed.render();
+        for (let i = 0; i < 24; i++) await keys(key);
+        const line = text.slice(0, source.pt).split('\n').length;
+        assert.ok((down as readonly string[]).includes(key) ? line > last : line < first, `${state} ${key}: line ${line}`);
+      }
+    }
+  } finally { main.rows = rows; }
+  assert.equal(source.text, text);
+});
+
 test('a restricted and read-only excerpt does not write past its bounds; a multi-line command undoes as one source edit', async () => {
   const code = ['(list 10)', '(list 20)'];
   const { b, source, main, check } = await fence('excerpt', 'scheme', code);

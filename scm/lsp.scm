@@ -64,7 +64,10 @@ signals lsp-error. Skipped, with a message, while the image replays."
 (define-language-server 'clangd :modes '(c-mode c++-mode) :command '("clangd"))
 (define-language-server 'typescript-language-server :modes '(typescript-mode tsx-mode js-mode)
   :command '("typescript-language-server" "--stdio"))
-(define-language-server 'harper-ls :modes '(markdown-mode) :command '("harper-ls" "--stdio"))
+;; harper reads English of one country at a time and marks the spelling of the others.
+(defvar harper-dialect "British" "The English harper takes as right: British, American, Canadian, Australian or Indian.")
+(define-language-server 'harper-ls :modes '(markdown-mode) :command '("harper-ls" "--stdio")
+  :settings (lambda (root) `((harper-ls (dialect . ,harper-dialect)))))
 
 ;;;; Cross references
 
