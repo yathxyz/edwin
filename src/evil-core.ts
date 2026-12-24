@@ -524,6 +524,14 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     return;
   }
 }
+/* Vim's :help d-special: d over several lines with only blanks before its start and after its end deletes whole lines. */
+function wholeLineDelete(b: EdBuffer, range: EdRange, forced: string | null, opSym: SchemeValue, editing: boolean): EdRange {
+  const t = b.rope, [s, e, type] = range;
+  if (opSym !== intern('evil-delete') || forced !== null || type === 'line' || type === 'block' || s > firstNonBlank(t, s)) return range;
+  const end = Ed.physicalContentEnd(t, eol(t, e));
+  let k = e; while (k < end && (t.at(k) === ' ' || t.at(k) === '\t')) k++;
+  return k === end && lineNo(t, s) < lineNo(t, e) ? normalize(b, s, e, 'line', editing) : range;
+}
 let operatorMotionPublication: SchemeValue = false;
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
@@ -555,7 +563,8 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
     let type = r[2] instanceof Sym ? r[2].name : 'exclusive';
     if (forced === 'line') type = 'line'; else if (forced === 'char' && type === 'line') type = 'exclusive';
     const [s, e] = [(r[0] as number) - 1, (r[1] as number) - 1];
-    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing) : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
+    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing)
+      : wholeLineDelete(b, [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type], forced, opSym, editing);
   }
   const savedType = L.get('evil-this-type'), savedPublication = L.get('evil--motion-publication');
   let dyn: SchemeValue, publication: SchemeValue;
@@ -575,7 +584,7 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
   else if (forced === 'block') type = 'block';
   else if (forced === 'char') type = type === 'line' ? 'exclusive' : type === 'exclusive' ? 'inclusive' : 'exclusive';
   if (type === 'block') E.blockCols = null;
-  const range = normalize(b, start, end, type, editing);
+  const range = wholeLineDelete(b, normalize(b, start, end, type, editing), forced, opSym, editing);
   if (publication !== true && !globalThis.EdCursors?.secondary()) operatorMotionPublication = publication;
   return range;
 }

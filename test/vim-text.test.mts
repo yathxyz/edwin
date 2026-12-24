@@ -125,3 +125,11 @@ test('iw and aw on an empty line', async () => {
   await check('a\n\n\n  foo bar\n', [2, 0], '2 d a w', { text: 'a\n bar\n', reg: '\n\n  foo' });
   await check('a\n\n', [2, 0], 'd a w', { text: 'a\n\n' });
 });
+
+test('d takes whole lines when only blanks are left around several lines', async () => {
+  await check('  foo\n  bar\nx\n', [1, 2], 'd 2 e', { text: 'x\n', reg: '  foo\n  bar\n' });
+  await check('a\n\nfoo\nx\n', [2, 0], 'd e', { text: 'a\nx\n' });
+  await check('  foo\n  bar\nx\n', [1, 2], 'c 2 e Z ESC', { text: '  Z\nx\n' });
+  await check('  foo\n  bar\nx\n', [1, 2], 'v 2 e d', { text: '  foo\n  bar\nx\n'.replace('foo\n  bar', '') });
+  await check('  foo\n  bar baz\nx\n', [1, 2], 'd 2 e', { text: '   baz\nx\n' });
+});
