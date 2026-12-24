@@ -1485,6 +1485,9 @@ const FRAME_CSS = `
 .edwin-frame .im { background: var(--ed-match); }
 .edwin-frame .pm { background: var(--ed-paren); }
 .edwin-frame .px { background: var(--ed-mismatch); }
+.edwin-frame .text :is(.rg, .lz, .pm, .cursor-secondary):not(#_) { color: var(--ed-fg); }
+.edwin-frame .text .im:not(#_) { color: var(--panel, #000000); }
+.edwin-frame .text .px:not(#_) { color: #000000; }
 .edwin-frame .text .cursor-secondary { display: inline; background: var(--cursor-secondary, var(--accent-soft, #d5c0e4)); box-shadow: inset 0 0 0 1px currentColor; }
 .edwin-frame .cur { --ed-cursor-paint: var(--ed-cursor); background: var(--ed-cursor-paint); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
 .edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor-paint); border-radius: 0; }
@@ -1492,7 +1495,7 @@ const FRAME_CSS = `
 .edwin-frame .cur.half { background: linear-gradient(transparent 55%, var(--ed-cursor-paint) 55%); color: inherit !important; }
 .edwin-frame .cur.ghost, .edwin-frame.unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="insert"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-type, #006800); }
-:root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); --ed-cursor-fg: #ffffff; }
+:root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); }
 :root[data-evil-state="visual"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-variable, #884900); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="replace"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-comment, #a60000); }
 .edwin-frame .kw { color: var(--ed-kw); font-weight: 500; }
@@ -1525,7 +1528,7 @@ const FRAME_CSS = `
 .edwin-frame .win:not(.selected) .ml-tag { opacity: 0.55; }
 .edwin-frame.unfocused .modeline { opacity: 0.85; }
 .edwin-frame.bell .win.selected .modeline { animation: edwin-bell 0.18s ease-out; }
-@keyframes edwin-bell { from { background: var(--syn-comment, #a60000); color: #fff; } }
+@keyframes edwin-bell { from { background: var(--syn-comment, #a60000); color: var(--ed-cursor-fg); } }
 .edwin-frame .ed-echo { min-height: 1.5em; padding: 3px 10px 5px; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ed-fg); max-height: 50%; overflow-y: auto; flex-shrink: 0; }
 .edwin-frame .ed-echo .prompt { color: var(--ed-fn); font-weight: 500; }
 .edwin-frame .ed-echo .miniline { display: flex; align-items: baseline; gap: 0; }
