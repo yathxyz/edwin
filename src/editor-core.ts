@@ -1112,9 +1112,10 @@ function deleteWindow(w: EdWindow | null, checkpoint = true) {
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
+  const beside = w.parent!.children, i = beside.indexOf(w), next = leaves(beside[i + 1] ?? beside[i - 1])[0];
   detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
-  if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  if (E.sel === w) { E.sel = null; selectWindow(next); }
   Ed.layouts?.changed();
   return true;
 }

@@ -84,7 +84,7 @@ fn window_keys_work_from_the_agenda() {
     check("5\x17>", "1/3 55");
     check("\x17L", "3/3 33");
     check("\x17x", "3/3 33");
-    check("\x17c", "1/2 50");
+    check("\x17c", "2/2 50");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
