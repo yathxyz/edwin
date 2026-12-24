@@ -581,10 +581,11 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
         kind: kind === 'served' || kind === 'ssh' ? 'network' : 'work',
       }, async ctx => {
         const scan = new ProjectCancel(), found: string[] = [];
-        let shown = 0, count = 0, wake: (() => void) | undefined;
+        let shown = 0, count = 0, wake: (() => void) | undefined, waited = false, timer: ReturnType<typeof setTimeout> | undefined;
         let outcome: { status: EdProjectInventory } | { error: unknown } | undefined;
         const notify = () => { const resume = wake; wake = undefined; resume?.(); };
         const deliver = (size: number) => {
+          clearTimeout(timer); timer = undefined; waited = false;
           const names = found.splice(0, size);
           shown += names.length;
           call(onBatch, [names]);
@@ -612,8 +613,8 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
         );
         try {
           /* The reader ranks its whole list again for each delivery. So a delivery waits until it is as long as that
-             list (or PROJECT_SLICE, which bounds one call), the scan ends, or PROJECT_WAIT_MS passes. */
-          let deadline = performance.now() + 6, waited = false;
+             list (or PROJECT_SLICE, which bounds one call), the scan ends, or its first name has waited PROJECT_WAIT_MS. */
+          let deadline = performance.now() + 6;
           for (;;) {
             ctx.throwIfCancelled();
             if (outcome && 'error' in outcome) throw outcome.error;
@@ -624,7 +625,6 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
               return;
             }
             if (found.length && (outcome || waited || found.length >= Math.min(shown, PROJECT_SLICE))) {
-              waited = false;
               deliver(PROJECT_SLICE);
               if (performance.now() >= deadline) {
                 await tick();
@@ -634,12 +634,12 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
             }
             const { promise, resolve } = Promise.withResolvers<void>();
             wake = resolve;
-            const timer = found.length ? setTimeout(() => { waited = true; notify(); }, PROJECT_WAIT_MS) : undefined;
+            if (found.length) timer ??= setTimeout(() => { waited = true; notify(); }, PROJECT_WAIT_MS);
             await promise;
-            clearTimeout(timer);
             deadline = performance.now() + 6;
           }
         } finally {
+          clearTimeout(timer);
           found.length = 0;
           if (!outcome && !scan.cancelled) scan.cancel();
         }

@@ -453,6 +453,31 @@ test('a large project reaches the picker in a few growing batches, since each on
   } finally { for (const name of names) Ed.Store.del(name); }
 });
 
+test('names that trickle in reach the picker after a fixed wait, however often more arrive', async () => {
+  const before = Ed.sync, late: number[] = [], done = Promise.withResolvers<void>();
+  let pages = 0;
+  Ed.sync = {
+    started: true,
+    async call({ cmd }: { cmd: string }) {
+      assert.equal(cmd, 'fs-project-files');
+      const first = !pages++;
+      if (!first) await new Promise(resolve => setTimeout(resolve, 20));
+      const names = Array.from({ length: first ? 1128 : 10 }, (_, i) => `trickle/${pages}-${i}.txt`);
+      return { value: { names, cursor: late.length || pages > 200 ? undefined : 'more' } };
+    },
+  };
+  try {
+    let shown = 0;
+    const start = scheme('(vector-ref (%project-inventory #t) 2)');
+    L.apply(start, ['Trickle',
+      ([files]: [string[]]) => { if (shown >= 1128) late.push(files.length); shown += files.length; return false; },
+      () => { done.resolve(); return false; }]);
+    await done.promise;
+    assert.equal(shown, 1128 + 10 * (pages - 1));
+    assert.ok(late[0] < 500, `${late[0]} names had gathered before the first of them was shown`);
+  } finally { Ed.sync = before; }
+});
+
 test('attached project picker releases a paged inventory while the next page is stalled', async () => {
   const main = show('shared-project-origin', 'unchanged'), before = Ed.sync;
   const page = Promise.withResolvers<{ value: { names: string[]; cursor: string } }>(),
