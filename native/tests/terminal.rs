@@ -2943,6 +2943,13 @@ fn a_start_prefers_and_survives_a_broken_library_of_the_user() {
     }
 }
 
+fn loaded_after_snapshot(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
+        .map(|(_, name)| name)
+        .collect()
+}
+
 /// A source outside the startup snapshot is compiled and evaluated again at every start: with 90 of them left out, a
 /// start took more than twice the work. A new one belongs in native/js/boot.ts or CONFIG, not in main.ts.
 #[test]
@@ -2954,17 +2961,31 @@ fn a_start_loads_almost_nothing_after_the_snapshot() {
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);
     let log = read(d.join("state/edwin/edwin.log"));
-    let loaded: Vec<&str> = log
-        .lines()
-        .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
-        .map(|(_, name)| name)
-        .collect();
-    assert_eq!(loaded, [
+    assert_eq!(loaded_after_snapshot(&log), [
         "brain-status", "native/module-manager", "native/remote-files",
         // Installed with the agent settings of edit.json.
         "agent-transcript.scm", "agent-prompts.scm", "agent-tree.scm", "agent-sessions.scm",
         "native/recovery",
     ]);
+}
+
+/// The same for a frame of the edwind on this machine, which has a snapshot of its own.
+#[test]
+fn an_attached_start_loads_almost_nothing_after_the_snapshot() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("attached-start-loads");
+    std::fs::write(d.join("plain.txt"), "Plain text\n").unwrap();
+    let mut t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "plain.txt"], &[("EDWIN_TRACE", "1")]);
+    t.ready().wait_for(0, b"Plain text");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let log = read(d.join("state/edwin/edwin.log"));
+    assert!(!log.contains("startup core loaded"), "the frame started cold");
+    assert_eq!(loaded_after_snapshot(&log), ["brain-status", "native/module-manager", "native/remote-files"]);
+    up.finish();
 }
 
 #[test]
