@@ -5,6 +5,7 @@ import { startEdwin } from './headless.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
+await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.ready;
 
 interface Outcome { text?: string; at?: [number, number]; reg?: string }
 let buffers = 0;
@@ -34,4 +35,45 @@ test(':m leaves the marks and the :g targets of the lines it passes', async () =
   await check('a1\na2\na3\na4\n', [1, 0], ':g/a/m2', { text: 'a1\na2\na4\na3\n', at: [3, 0] });
   await check('\nb', [2, 0], ':m0', { text: 'b\n', at: [1, 0] });
   await check('one\ntwo\nthree\n', [2, 1], "m a : 1 m $ RET ' a", { text: 'two\nthree\none\n', at: [1, 0] });
+});
+
+test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
+  await check('ax^2 $HOME b\n', [1, 0], ':s/x^2/-/', { text: 'a- $HOME b\n' });
+  await check('ax^2 $HOME b\n', [1, 0], ':s/$HOME/-/', { text: 'ax^2 - b\n' });
+  await check('ax^2 $HOME b\n', [1, 0], '/ $ H O RET', { at: [1, 5] });
+  await check('a *p\n* q\n', [1, 0], ':%s/*/-/', { text: 'a -p\n- q\n' });
+  await check('a *p\n* q\n', [1, 0], ':%s/^*/-/', { text: 'a *p\n- q\n' });
+  await check('a *p b\n', [1, 0], ':s/b\\|*p/-/g', { text: 'a - -\n' });
+  await check('a[1] = b\n', [1, 0], ':s/]/)/', { text: 'a[1) = b\n' });
+  // As anchors and repeats they stay what they were.
+  await check('ab\nbb\n', [1, 0], ':%s/\\(^a\\|b$\\)/-/g', { text: '--\nb-\n' });
+  await check('ab\ncd\n', [1, 0], ':%s/b$\\n^c/-/', { text: 'a-d\n' });
+  await check('aab\n', [1, 0], ':s/\\v^a*(b$)/-/', { text: '-\n' });
+});
+
+test('\\V and \\M in a Vim pattern make . * [ plain', async () => {
+  const text = 'axb a.b\nc[0]* d\n';
+  await check(text, [1, 0], ':%s/\\Va.b/-/g', { text: 'axb -\nc[0]* d\n' });
+  await check(text, [1, 0], ':%s/\\Va\\.b/-/g', { text: '- -\nc[0]* d\n' });
+  await check(text, [1, 0], ':%s/\\V[0]*/-/', { text: 'axb a.b\nc- d\n' });
+  await check(text, [1, 0], ':%s/\\Ma.b$/-/', { text: 'axb -\nc[0]* d\n' });
+  await check('a^b$c\n', [1, 0], ':s/\\V^b$/-/', { text: 'a-c\n' });
+  await check('ab ab\n', [1, 0], ':s/\\Vab\\$/-/', { text: 'ab -\n' });
+});
+
+test('\\u \\l and [[:upper:]] look at the case of the text in a search that ignores case', async () => {
+  await check('one Two\nthree\n', [1, 0], ':%s/\\u/-/g', { text: 'one -wo\nthree\n' });
+  await check('one Two\n', [1, 0], ':s/\\L/-/g', { text: 'one--wo\n' });
+  await check('ONe Two\n', [1, 0], ':s/\\l/-/g', { text: 'ON- T--\n' });
+  await check('one Two\n', [1, 0], ':s/[[:upper:]]/-/', { text: 'one -wo\n' });
+  await check('one oNE\n', [1, 0], ':s/n\\u/-/', { text: 'one o-\n' });
+  await check('one\n Two\n', [1, 0], '/ \\ u RET', { at: [2, 1] });
+  // The S of \_S is no capital of the pattern.
+  await check('xFoo\n', [1, 0], ':s/\\_Sfo/-/', { text: '-o\n' });
+});
+
+test('\\v takes {-} and {,2}, and \\v} is a brace', async () => {
+  await check('aabab\n', [1, 0], ':s/\\v.{-}b/-/', { text: '-ab\n' });
+  await check('aaab\n', [1, 0], ':s/\\va{,2}/-/', { text: '-ab\n' });
+  await check('{a}\n', [1, 0], ':s/\\v\\{a}/-/', { text: '-\n' });
 });
