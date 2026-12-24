@@ -5,6 +5,9 @@
 - Typing in a big file takes much less work: crash recovery writes the edits instead of the whole text five times a
   second, and the word list for completion is made again only every few seconds. In a 13 MB log a key costs about 7 ms of
   processor time instead of about 150.
+- A file with one very long line, such as JSON on a single line, opens and edits with about a quarter of the work, and keys
+  show sooner: Edwin lays out only the part of the line that it shows. This holds for lines of 4,096 or more plain ASCII
+  characters; lines with tabs or other characters are as before.
 - Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
   20 MB larger for it.
 
