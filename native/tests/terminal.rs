@@ -283,18 +283,16 @@ impl Pty {
         self.status.unwrap()
     }
     fn assert_final_leave(&mut self, visits: usize) {
+        assert_eq!(self.said_after_leave(visits), "", "after leaving the alternate screen");
+    }
+    /// Only what is said after the alternate screen is left stays for the person to read.
+    fn said_after_leave(&mut self, visits: usize) -> String {
         self.drain_output();
         let count = |seq: &[u8]| self.out.windows(seq.len()).filter(|w| *w == seq).count();
         assert_eq!(count(ENTER), visits, "alternate screen enters");
         assert_eq!(count(LEAVE), visits, "alternate screen leaves");
         let left = self.out.windows(LEAVE.len()).rposition(|w| w == LEAVE).unwrap();
-        let after = &self.out[left + LEAVE.len()..];
-        assert!(
-            after.is_empty(),
-            "{} bytes after leaving the alternate screen: {:?}",
-            after.len(),
-            String::from_utf8_lossy(&after[..after.len().min(80)])
-        );
+        String::from_utf8_lossy(&self.out[left + LEAVE.len()..]).into_owned()
     }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: signalling our own child.
@@ -4217,12 +4215,7 @@ fn welcome_failure(closes: bool) {
             t.drain_output();
             assert_eq!(String::from_utf8_lossy(&t.out), format!("{said}\r\n"));
         } else {
-            t.assert_final_leave(1);
-            assert!(
-                contains(&t.out, format!("{said}\n").as_bytes()),
-                "{:?}",
-                tail(&t.out)
-            );
+            assert_eq!(t.said_after_leave(1), format!("{said}\r\n"));
             // SAFETY: tcgetattr writes a termios to our pty master's local buffer.
             let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
             assert_eq!(unsafe { libc::tcgetattr(t.fd, term.as_mut_ptr()) }, 0);
@@ -4244,17 +4237,29 @@ fn edwinclient_reports_close_before_welcome() {
 }
 
 #[test]
+fn frame_gives_up_when_edwind_stops_after_its_welcome() {
+    let (mut t, listener, mut peer) = hello("welcome-then-gone", false);
+    t.answer_queries = false;
+    let addr = listener.local_addr().unwrap();
+    let socket = addr.as_pathname().unwrap().to_owned();
+    peer.get_mut().write_all(FRAME_WELCOME).unwrap();
+    drop(peer);
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+    assert_eq!(t.exit(), 1, "screen tail: {:?}", tail(&t.out));
+    let socket = socket.display();
+    assert_eq!(t.said_after_leave(1),
+        format!("edwinclient: cannot attach to edwind at {socket}: it stopped while the frame was starting\r\n"));
+}
+
+#[test]
 fn frame_explains_an_unsupported_bootstrap() {
     let (mut t, _listener, mut peer) = hello("welcome-legacy-frame", false);
     t.answer_queries = false;
     peer.get_mut().write_all(WELCOME).unwrap();
     assert_eq!(t.exit(), 70);
-    t.assert_final_leave(1);
-    assert!(
-        contains(&t.out, b"edwind does not support frame bootstrap"),
-        "{:?}",
-        tail(&t.out)
-    );
+    let said = t.said_after_leave(1);
+    assert!(said.contains("edwind does not support frame bootstrap"), "{said:?}");
 }
 
 #[test]

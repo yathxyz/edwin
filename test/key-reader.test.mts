@@ -650,6 +650,22 @@ test('a question of a command that host code runs is open as soon as it is asked
   await loopFree();
 });
 
+test('after a change hook killed the buffer inside a scope the next key goes to the window on the screen', async () => {
+  await Ed.whenIdle();
+  const other = show('key-reader-other');
+  for (const scope of ['save-excursion', 'with-current-buffer (current-buffer)']) {
+    show('key-reader-doomed');
+    ev(`(begin (define (key-reader-kill . _) (remove-hook! 'after-change-functions key-reader-kill) (kill-buffer "key-reader-doomed"))
+          (define-command (key-reader-doom) "" (interactive) (add-hook! 'after-change-functions key-reader-kill) (${scope} (insert "a"))))`);
+    await feed('<cmd:key-reader-doom>');
+    assert.equal(Ed.getBuffer('key-reader-doomed') ?? null, null, scope);
+    await feed('x');
+    assert.deepEqual([E.current, other.text], [other, 'x'], scope);
+    ev('(erase-buffer)');
+  }
+  await loopFree();
+});
+
 test('an evaluation whose buffer is killed while it waits goes on nowhere, also after the answer', async () => {
   await Ed.whenIdle();
   const other = show('key-reader-other');

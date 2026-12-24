@@ -706,7 +706,8 @@ mod platform {
         if unsafe { curl_easy_setopt(easy.0, XFERINFOFUNCTION, progress) } != 0 { return Err(()); }
         easy.number(NOPROGRESS, 0)?;
         let remaining = unsafe { &*data }.transfer.remaining().ok_or(())?;
-        easy.number(TIMEOUT_MS, remaining.as_millis().max(1) as c_long)?;
+        // Rounded up: stopped before its deadline, a request would count as failed, not as timed out.
+        easy.number(TIMEOUT_MS, remaining.as_micros().div_ceil(1000) as c_long)?;
         let ok = unsafe { curl_easy_perform(easy.0) } == 0;
         drop(easy);
         (ok && state.head_sent && state.transfer.remaining().is_some()).then_some(()).ok_or(())

@@ -7885,6 +7885,9 @@ async function commandLoop() {
   const opts: KeyReadOpts & { commands: true } = { sentinel: true, topLevel: true, commands: true };
   for (;;) {
     try {
+      // A scope left by the command before may have made a buffer current that a change hook had killed meanwhile.
+      const shown = selWin()?.buffer;
+      if (shown && !E.mini && !E.current.minibuf && !bufferLive(E.current)) E.current = shown;
       const k = await nextKey(opts);
       if (k === DEFERRED_COMMAND) {
         E.running++;

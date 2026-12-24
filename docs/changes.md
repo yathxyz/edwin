@@ -6,6 +6,9 @@
   still waits for the last write, and crash recovery still writes before the next key.
 - A settings file that cannot be read is no longer overwritten. Edwin says once that settings are not saved until you
   repair or remove it.
+- When Edwin ends because it cannot attach, or because edwind had not confirmed your last edits, the reason now stays in the
+  terminal. Before, it vanished with Edwin's screen.
+- A frame gives up after 30 seconds when edwind stops while the frame is starting. It waited for ever.
 
 ## 0.28.0
 
