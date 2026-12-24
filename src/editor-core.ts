@@ -3044,15 +3044,17 @@ function beginTimerEdit(b: EdBuffer) {
   b.pin = Math.min(b.ver, b.pin);
 }
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
-   (assigning b.text), so a large replacement resets the rope instead of splicing it. */
+   (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
+   the buffer first: WHOLE lacks that edit, which is in the log. */
 function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
+  const ver = b.ver;
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
   checkWritableText(b, pos, pos + n);
   let removed: string;
   if (n || ins) beginTimerEdit(b);
-  if (whole !== undefined && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
+  if (whole !== undefined && b.ver === ver && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
     const entry = b.log[b.log.length - 1];
