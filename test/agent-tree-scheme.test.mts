@@ -469,6 +469,16 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.tick(); assert.deepEqual(numbers(s, 'New'), upTo(800)); assert.doesNotMatch(s.text(), /not loaded|Turn 2/);
   });
 
+  test(`${mode}: a history that cannot be read whole does not open, and does when asked for again`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }), inner = hub.report('o_in', { title: 'Look at fonts', parent: 'o_x' }); for (let i = 1; i <= 800; i++) inner.you(`Inner ${i}`);
+      long(tree, 2, 2); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_in', agent: undefined }); return tree;
+    });
+    const lens = s.E.current; failing(s, 2);
+    s.go('◆ Look at fonts'); await s.press('RET'); assert.match(s.E.echo, /a made-up fault/); assert.ok(s.E.current === lens, s.E.current.name); assert.ok(!s.E.buffers.some((b: Runtime) => /Look at fonts/.test(b.name)));
+    await s.press('RET'); assert.equal(s.E.current.name, '*Agent Look at fonts*'); assert.deepEqual(numbers(s, 'Inner'), upTo(800));
+  });
+
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
