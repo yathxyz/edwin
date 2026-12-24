@@ -3033,6 +3033,7 @@ interface EdFace {
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  underlineColor?: string;
   strike?: boolean;
   box?: boolean;
   /* GUI-only alternate backgrounds for selection and modeline transitions. */
@@ -3184,6 +3185,8 @@ interface CompleteApi {
   show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b?: EdBuffer): void;
   close(): void;
   accept(): Promise<void> | void;
+  /* how many characters at the start of the candidate TEXT are the ones typed: a correction has none */
+  typed(c: { prefix: string }, text: string): number;
   /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */
   atPoint(b: EdBuffer): boolean | Promise<boolean>;
   prefixAt(b: EdBuffer): { start: number; text: string; [k: string]: unknown } | null;

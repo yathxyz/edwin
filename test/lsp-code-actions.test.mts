@@ -162,6 +162,16 @@ const applyEdit = (e: unknown) => ({ method: 'workspace/applyEdit', params: { ed
 /* The client's answers to the stand-in's own requests. */
 const answers = (f: ReturnType<typeof fake>) => f.of('answer').filter((a: { id: unknown }) => typeof a.id === 'string');
 
+test('the replacements for a part of the buffer: one bad edit is left out and the others stay', async () => {
+  const f = fake(), pr = project('replacements', { 'a.fake': 'one teh two\n' }), p = pr['a.fake']; await open(p);
+  const put = (r: unknown, newText: unknown) => ({ title: 'x', edit: { changes: { [uri(p)]: [{ range: r, newText }] } } });
+  f.answer({ 'textDocument/codeAction': { result: [put(range(0, 4, 0, 7), 'the'), put(undefined, 'a'), put({ start: null }, 'b'), put(range(0, 4, 9, 0), 'c'), put(range(0, 4, 0, 99), 'd'), put(range(0, 4, 0, 7), 3), { edit: changes(p, null) }, null,
+    put(range(0, 0, 0, 3), 'outside'), put(range(0, 7, 0, 7), 'm')] } });
+  L.evalText("(begin (define got #f) (define-command (test-replacements) (interactive) (set! got (%eglot-replacements 5 8))) (set-command-cooperative! 'test-replacements) (global-set-key \"<f9>\" 'test-replacements))");
+  await keys('<f9>'); await until(() => L.evalText('got'), 'the replacements');
+  assert.equal(String(L.evalText('(format #f "~s" got)')), '#(#(5 8 "the") #(8 8 "m"))');
+});
+
 test('initialize advertises code actions and executeCommand but not server-requested edits', async () => {
   const f = fake();
   await open(project('caps', { 'a.fake': 'x\n' })['a.fake']);

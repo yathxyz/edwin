@@ -611,6 +611,24 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
   const b = Ed.toBuffer(bb), [a, z] = region(b, s, e);
   return Ed.setTextProperty(b, a, z, propertyName(key), false, true);
 });
+D('%text-face-ranges', 'FACE RANGES', 'Give the built-in text FACE to RANGES of the current buffer, a list of #(START END ...) in their order, and to nothing else in it, narrowed or not. A range that touches text with another face is left out.', ([face, ranges]) => {
+  const b = cur(), name = String(face), size = b.rope.length, want: { s: number; e: number }[] = [];
+  if (!Ed.validTextFace(name)) signal('wrong-type-argument', 'expected a built-in text face name', face);
+  const spans = [...(b.textProperties?.get('face') ?? [])], others = spans.filter(r => String(r.value) !== name), same = new Set<number>(); let i = 0, o = 0;
+  for (const r of L.arr(ranges) as SchemeValue[][]) {
+    const s = num(r[0]) - 1, e = num(r[1]) - 1, last = want.at(-1);
+    if (s < 0 || e > size || s > e) signal('args-out-of-range', r[0], r[1]);
+    while (o < others.length && others[o].e <= s) o++;
+    if (o < others.length && others[o].s < e) continue;
+    if (last && s <= last.e) last.e = Math.max(last.e, e); else if (s < e) want.push({ s, e });
+  }
+  for (const r of spans) if (String(r.value) === name) {
+    while (i < want.length && want[i].s < r.s) i++;
+    if (i < want.length && want[i].s === r.s && want[i].e === r.e) same.add(i); else Ed.setTextProperty(b, r.s, r.e, 'face', false, true);
+  }
+  want.forEach((r, k) => { if (!same.has(k)) Ed.setTextProperty(b, r.s, r.e, 'face', face, false); });
+  return false;
+});
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
 defEdit('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
 L.defvar('self-insert-handlers', false, 'Table of typed characters (strings) to synchronous procedures. A handler receives the repeated text; its staged edits are applied only on a non-#f return, before ordinary self insertion, and it is not redispatched recursively.');
