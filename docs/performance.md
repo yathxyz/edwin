@@ -221,6 +221,20 @@ The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 
 instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
 times are not compared here; builds take turns within each round.
 
+### Starting
+
+Main 92325209 against the same main with the start fix (3e71051a), six rounds, medians; every row was lower in all six:
+
+|Start with|Main, M instr / CPU ms|Fix|
+|---|---:|---:|
+|nothing|3,084 / 949|1,436 / 464|
+|a small file|3,126 / 959|1,451 / 441|
+|code.ts (`src/editor-core.ts`)|4,330 / 1,206|2,882 / 744|
+|Markdown, 14,000 lines|3,659 / 1,090|2,455 / 719|
+|13 MB log|3,660 / 1,142|2,378 / 724|
+
+Memory after an empty start 139 → 119 MiB (lower in five of six). The binary grows from 80.2 to 90.4 MB.
+
 ### Typing in a big file
 
 Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
@@ -251,8 +265,35 @@ and less than 100 bytes per key after it (`test/native-save-recovery.test.mts`),
 
 Seen and left alone: in that Markdown file about a third of a key is the search for runnable blocks,
 which reads the whole text (`scan` in `src/widgets.ts`): some 8 ms there, under 1 ms in a note of ordinary length.
-One JSON line of 0.8 MB still costs about 1,000 M instructions (200 ms of CPU) per key,
-half of it drawing the line again and nearly half in V8's helper threads.
+
+### One very long line
+
+A wrapped line was laid out as one object per character of the whole line at every draw, to show a few rows.
+Lines without spaces already had a shortcut; it now takes any line of 4,096 or more printable ASCII characters, with
+any number of faces (`longWrap` in `src/display.ts`). It finds where the rows start and makes glyphs for the rows it
+paints. Lines with tabs or other characters are laid out as before.
+
+0.25.0's code against the same with the change, four rounds, a JSON file of 0.8 MB on one line; mean of all threads:
+
+|Action|Before, M instr / CPU ms|After|
+|---|---:|---:|
+|open the file|2,013 / 424|575 / 147|
+|type a key, 250 ms of quiet after it|979 / 179|239 / 40|
+|move left|826 / 145|119 / 15|
+
+Typing and moving in code.ts did not change (157 and 8 M). The test compares the rows with the ordinary layout and
+allows 2,000 characters laid out one by one for a line of 90,000; before the change it was all of them.
+
+### Looked at and left alone
+
+- **Command palette, file and buffer pickers, opened again.** About half of the work is V8's helper threads compiling
+  Edwin's code, not collecting garbage. It falls as the pickers are used: buffer list 346 → 90 M over four openings.
+  V8 throws away the compiled ranking loop once as it leaves it, about 9 ms of 170 per opening of the palette.
+- **To the end of a big log.** 22 → 89 M against the last measured commit was warm-up: after some 10 jumps it takes 5 M.
+- **Next search match.** 8 M when a match is near. A word found once in 13 MB costs a case-insensitive scan of the whole
+  text, 155 M or some 50 ms (61 M at the last measured commit). A second way to search is not worth that.
+- **The daemon at rest.** It works for the first 20 s (527 M instructions in each 10 s), then 4–5 M per 10 s.
+- **Agenda.** Under Node with 1,000 synthetic tasks: 250–280 ms to open, 2–3 ms (median) to the next line.
 
 ### Rejected: marking Scheme vectors with a private field
 
