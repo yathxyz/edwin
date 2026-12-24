@@ -157,6 +157,12 @@ test('entering Visual state keeps the column that j and k aim at', async () => {
   await check('abc\n\nabc\n', [1, 2], 'j V j k k ESC', { at: [1, 2] });
 });
 
+test('RET within the indentation does not double it', async () => {
+  await check('  foo\n', [1, 0], 'i RET Z ESC', { text: '\nZ  foo\n' });
+  await check('    foo\n', [1, 2], 'i RET ESC', { text: '  \n    foo\n' });
+  await check('  foo bar\n', [1, 5], 'a RET ESC', { text: '  foo \n  bar\n' });
+});
+
 test('typing goes on after the text put by C-o p in Insert state', async () => {
   await check('foo bar\n', [1, 0], 'd w i C-o p Z ESC', { text: 'bfoo Zar\n' });
   await check('foo bar\n', [1, 4], 'y w i C-o P Z ESC', { text: 'foo barZbar\n' });

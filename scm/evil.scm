@@ -779,7 +779,9 @@ the buffer's tree where its grammar has indent rules, the blanks before point ta
 brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, and on a line the rules leave alone
 (inside a string or a block comment), like the line above."
   (interactive "*")
-  (let ((indent (evil--line-indentation))
+  (let ((indent (let ((blanks (evil--line-indentation)) (column (- (point) (line-beginning-position))))
+                  ;; Within the indentation, what follows point goes to the new line by itself.
+                  (if (< column (string-length blanks)) (substring blanks 0 column) blanks)))
         (prefix (lisp-newline-prefix))
         (pair (evil--between-pair?)))
     (cond ((lisp-buffer?) (%insert-line-break) (insert prefix) (lisp-indent-line))
