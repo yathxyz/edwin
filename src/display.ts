@@ -1593,6 +1593,20 @@ function moveGesture(f: EdFrame, drag: DispGesture, ev: DispMouseEvent) {
     globalThis.EdWidgets.use(f, r.win, drag.widget, 'activate');
   }
 }
+/* After the start of selected window W moved: when point is outside its rows now, take it to the nearest line
+   which begins inside them, so that the next draw need not scroll back. */
+function keepPointShown(f: EdFrame, w: EdWindow) {
+  const b = w.buffer, st = Ed.windowState(w), r = (f._layout as DispLayout).rects.find(r => r.win === w)!;
+  const cols = textWidth(r.w, st), rows = r.h - 1;
+  let to = w.start, row = 0;
+  if (b.pt >= w.start) for (const l of Ed.renderBuffer(b, { ...st.opts, runs: true, html: false, from: w.start, count: rows, excerptCols: cols, cache: w._mcache })) {
+    if (row >= rows) break;
+    const long = st.nowrap ? undefined : longWrap(l, cols), shown = long ? [] : wrap(glyphsOf(l), cols, st.nowrap);
+    if (l.cl && row + (long?.cursor ?? shown.findIndex(gl => gl.some(x => x.cur))) < rows) return;
+    to = l.o; row += long?.count ?? shown.length;
+  }
+  b.pt = to; H.clampPoint?.(b);
+}
 function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const st = f._mouse || (f._mouse = { from: null, win: null, dragged: false });
   const clipboard = f.backend!.clipboard, button = ev.button ?? 0;
@@ -1615,8 +1629,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     const w = at && at.window; if (!w || !ev.dy) return;
     if (globalThis.EdSideDiff?.scroll(w, ev.dy * WHEEL_LINES)) { Ed.frameRender(); return; }
     Ed.scrollWindow(w, ev.dy * WHEEL_LINES);
-    const sel = f.sel === w, b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (H.clampPoint) H.clampPoint(b); }
+    if (f.sel === w && !E.mini) keepPointShown(f, w);
     Ed.frameRender(); return;
   }
   if (ev.action === 'drag') {

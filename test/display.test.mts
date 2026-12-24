@@ -1248,3 +1248,31 @@ test('zz puts a point among wrapped lines in the middle of the window', async ()
     assert.ok(draw().cursor!.y >= 8, 'zb still puts it at the bottom');
   } finally { size = old; }
 });
+
+test('the wheel scrolls back over wrapped lines and takes point along', async () => {
+  const old = size;
+  const wheel = (dy: number) => { D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy }); draw(); return Ed.lineNoB(E.current, E.sel.start); };
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-wheel.txt', 'text-mode', wrapping(40, 22), 0);
+    b.pt = Ed.lineStartB(b, 20);
+    draw(); await keys('z b'); draw();
+    const from = Ed.lineNoB(b, E.sel.start);
+    assert.equal(wheel(-1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(model!.cursor, 'point is on the screen');
+    const p = b.pt;
+    assert.equal(wheel(1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(b.pt >= E.sel.start && b.pt >= p, 'point stays on the shown text');
+  } finally { size = old; }
+});
+
+test('the wheel leaves a point which stays on the screen beside folded text alone', async () => {
+  const b = await show('fold-wheel.md', 'markdown-mode', Array.from({ length: 30 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  await keys('z M');
+  b.pt = b.text.indexOf('# H9\n'); draw();
+  D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy: 1 }); draw();
+  assert.equal(E.sel.start, b.text.indexOf('# H3\n'));
+  assert.equal(b.pt, b.text.indexOf('# H9\n'));
+});
