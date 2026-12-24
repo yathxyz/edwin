@@ -1050,7 +1050,7 @@ interface EdBuffer extends SchemeForeign {
   _mdf?: unknown;
   _mdfm?: unknown;
   /* pool.ts: the word index and running jobs */
-  _wix?: { src: string; ver: number; ix: EdWordIndex; busy: boolean } | null;
+  _wix?: { src: string; ver: number; ix: EdWordIndex; busy: boolean; next: number } | null;
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;

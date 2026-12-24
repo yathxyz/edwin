@@ -1708,17 +1708,19 @@ const grepText = (target: PoolGrepHit['target'], ls: number, le: number) => targ
 
 /* ---------- word index: wordsIn(buf, src) returns the latest index (maybe from an older version)
    and starts a refresh when the buffer changed. The first index of a small buffer is built at once;
-   a big one is built in the background and is empty until then. ---------- */
+   a big one is built in the background and is empty until then. Every refresh reads the whole text,
+   so while a big buffer is being typed in they are kept apart: 5 seconds for a million characters,
+   10 at most. Completion reads the words near point itself. ---------- */
 const EMPTY: PoolWordIndex = { n: 0, words: '', lower: '', off: new Int32Array(1), loff: new Int32Array(1) };
 function wordsIn(buf: EdBuffer, src: string, sync?: boolean) {
   const st = buf._wix;
   if (st && st.src === src && (st.ver === buf.ver || st.busy)) return st.ix;
   if (!st || st.src !== src) {
     if (sync || !isOk() || buf.rope.length < (1 << 20)) {
-      buf._wix = { src, ver: buf.ver, ix: wordIndex(buf.text, src, CAP), busy: false };
+      buf._wix = { src, ver: buf.ver, ix: wordIndex(buf.text, src, CAP), busy: false, next: 0 };
       return buf._wix.ix;
     }
-    buf._wix = { src, ver: -1, ix: EMPTY, busy: false };
+    buf._wix = { src, ver: -1, ix: EMPTY, busy: false, next: 0 };
   }
   refreshWords(buf, src);
   return buf._wix!.ix;
@@ -1733,9 +1735,10 @@ function refreshWords(buf: EdBuffer, src: string) {
   setTimeout(() => {
     if (buf._wix !== st) return;
     if (buf.ver !== ver) { st.busy = false; refreshWords(buf, src); return; }
+    st.next = performance.now() + Math.min(10_000, buf.rope.length / 200);
     if (isOk()) run('words', { id: buf.id, src, cap: CAP }, { buffers: [buf], affinity: buf.id }).then(done, () => { st.busy = false; });
     else idle(() => done(wordIndex(buf.text, src, CAP)));
-  }, isOk() ? 150 : 700);
+  }, Math.max(isOk() ? 150 : 700, st.next - performance.now()));
 }
 /* The words of index IX whose lowercase form starts with LOWER, in index order. */
 function wordsWithPrefix(ix: PoolWordIndex, lower: string, fn: (w: string) => void) {
