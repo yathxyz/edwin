@@ -133,9 +133,16 @@ const init = (near: Machine, kind: Kind, last = '(reach-all "init")') => `
 (run-with-timer 0.1 0.1 reach-poll)
 
 (define (reach-text e) (condition/report-string e))
+;; A guard does not see the error of an Ex command, which would end the probes behind it too.
 (define (reach-try id thunk)
-  (guard (e (#t (reach-report id 'error (reach-text e))))
-    (reach-report id 'value (format "~s" (thunk)))))
+  (call/cc (lambda (out)
+    (let ((over #f))
+      (dynamic-wind (lambda () #f)
+        (lambda ()
+          (guard (e (#t (reach-report id 'error (reach-text e))))
+            (reach-report id 'value (format "~s" (thunk))))
+          (set! over #t))
+        (lambda () (if (not over) (begin (reach-report id 'error "an error past the guard") (out #f)))))))))
 (define reach-url ${scheme(near.loopback)})
 (define reach-socket ${scheme(near.secondSocket)})
 (define reach-probes (list
