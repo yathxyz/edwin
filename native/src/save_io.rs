@@ -176,12 +176,12 @@ pub(super) fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::natives;
     use crate::sys;
     use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
-    fn directory(label: &str) -> PathBuf {
+    pub(in super::super) fn directory(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("edwin-async-save-{label}-{:016x}", getrandom::u64().unwrap()));
         fs::create_dir(&path).unwrap();
         path
@@ -201,7 +201,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn exercise(dir: &Path, body: &'static str, setup: impl FnOnce(&Path) + Send + 'static) -> String {
+    pub(in super::super) fn exercise(dir: &Path, body: &'static str, setup: impl FnOnce(&Path) + Send + 'static) -> String {
         let dir = dir.to_owned();
         crate::snapshot::on_v8(move || {
             let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
@@ -250,7 +250,7 @@ mod tests {
     fn file_wake_save_and_revert_publish_each_receipt_before_waking() {
         use super::{Expected, ImageCache, Op, Receipt, Work, MAX_FILE_BYTES};
         use natives::file_io_tests::{file_wake_channel, wait_for_file_wake};
-        use natives::{file_worker, FileMessage, FileReply, FileRequest, FileWork};
+        use natives::{file_worker, FileReply, FileRequest, FileWork};
         use std::sync::{Arc, atomic::AtomicBool};
 
         let dir = directory("wake");
@@ -260,11 +260,11 @@ mod tests {
         let worker = file_worker("edwin-test-lifecycle-wake", reply).unwrap();
         let receive = |work, operation: &str| {
             assert!(!wait_for_file_wake(fd, 0), "unexpected wake before {operation}");
-            worker.send(FileMessage::Queued(FileRequest {
+            worker.send(FileRequest {
                 id: 1,
                 work,
                 cancelled: Arc::new(AtomicBool::new(false)),
-            })).unwrap();
+            }).unwrap();
             // This descriptor is also in the window waker's poll set. A bounded
             // assertion wait is not a fallback: no editor pump runs until it signals.
             assert!(wait_for_file_wake(fd, 5000), "{operation} did not wake the idle frame");
@@ -301,26 +301,6 @@ mod tests {
         else { panic!("no revert recheck receipt") };
         assert_eq!(verified.content, expected_content);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn history_publication_replaces_before_return_and_reports_a_failed_write() {
-        let dir = directory("history");
-        let result = exercise(&dir, r#"
-            const file = dir + '/note', journal = dir + '/journal';
-            await save(file, Uint8Array.of(7), await state(file));
-            const original = Uint8Array.of(9, 195, 169, 7).subarray(1, 3);
-            let prefix = __n.writeHistoryRecord(journal, original, 'previous');
-            assert(original.byteLength === 0 && prefix.byteOffset === 1 && prefix.byteLength === 2, 'lost transferred prefix bounds');
-            prefix = __n.writeHistoryRecord(journal, prefix, '😀\n');
-            assert(__n.readFileBytes(journal).join() === '195,169,240,159,152,128,10', 'wrong prefix, tail, or publication order');
-            const bad = file + '/journal';
-            try { __n.writeHistoryRecord(bad, prefix, 'cannot publish'); }
-            catch (e) { assert(e instanceof Error && e.message.includes('journal'), 'missing write error'); return; }
-            throw Error('failed history publication returned success');
-        "#, |_| {});
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result, "ok");
     }
 
     #[test]

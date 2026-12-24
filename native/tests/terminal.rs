@@ -541,6 +541,50 @@ fn prescient_choices_merge_across_native_processes() {
     assert!(saved.contains(r#"\"tick\":4,"#), "{saved}");
 }
 
+/// A held settings lock stands for a disk that takes its time.
+#[test]
+fn a_settings_write_under_way_holds_up_no_key_but_does_hold_up_quitting() {
+    let d = workdir("slow-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    // JSON.stringify writes a lone surrogate, which a file name that is not UTF-8 brings, as an escape.
+    std::fs::write(&storage, r#"{"kept \ud800":"value \udfff"}"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let lock = std::fs::File::create(state.join("storage.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r");
+    t.pump(1500); // The choice is saved after half a second; its write now waits for the lock.
+    t.keys_until("\x1b:(message \"still %d\" (+ 40 2))\r", b"still 42");
+    t.send_raw(b"\x18\x03");
+    t.pump(1500);
+    t.reap(false);
+    assert!(t.status.is_none(), "quit before the settings were written");
+    assert!(!read(&storage).contains("end-of-buffer"));
+    drop(lock);
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains(r#"\"end-of-buffer\":[1,"#), "{saved}");
+    assert!(saved.contains(r#""kept \ud800":"value \udfff""#), "{saved}");
+}
+
+#[test]
+fn unreadable_settings_are_never_replaced() {
+    let d = workdir("unreadable-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, r#"{"edwin:one":"1","edwin:tw"#).unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready();
+    t.keys("\x1bxend-of-buffer\r\x18\x03");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&storage), r#"{"edwin:one":"1","edwin:tw"#);
+}
+
 #[test]
 fn c_x_c_c_leaves_terminal_silent() {
     quit_leaves_terminal("leave-c-x-c-c", "\x18\x03");

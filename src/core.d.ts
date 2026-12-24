@@ -3603,7 +3603,11 @@ interface EdNatives extends EdNativeFileDecoder {
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null, revisions?: string[]) => void, checked?: boolean, excluded?: string): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
-  withStorageLock(path: string, update: () => void): void;
+  /* Both write on a thread of their own, in order, and only over the file that STAMP names (null: none). */
+  /* REPLY's TEXT is undefined when TEXT was written, else what another editor wrote first (null: no file), with its stamp. */
+  writeSettingsFile(path: string, stamp: string | null, text: string, reply: (error: string | null, stamp: string | null, text?: string | null) => void): number;
+  /* Return when the write ID is over and its reply has run. */
+  waitStateWrite(id: number): void;
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
