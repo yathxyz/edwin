@@ -48,7 +48,8 @@ Edit FILEs or browse DIRs in a frame of edwind, Edwin's daemon (edwin --daemon),
   -R, --read-only    visit the files read-only
   --socket PATH      the edwind listening on PATH
   --remote HOST:SOCKET  the edwind listening on SOCKET on HOST, through ssh; FILEs are then its notes, by
-                     their names under its notes directory
+                     their names under its notes directory. Of this machine the frame opens only the
+                     files named here with a path (./FILE) or dropped on its window
   -a, --start-daemon ${windows ? 'not supported on Windows' : 'start your own edwind (edwin --daemon) when none answers'}
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   +LINE:COL          start there on character COL of the line (from 1)
