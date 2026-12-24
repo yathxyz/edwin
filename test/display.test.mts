@@ -1216,3 +1216,35 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   }
   for (const k of Object.keys(fromCss)) assert.ok(D.FACES[k], `the class ${k} has a face`);
 });
+
+/* Six words to a line of 40 columns: each line but the last takes WRAPS rows. */
+const wrapping = (count: number, words: number) =>
+  Array.from({ length: count }, (_, i) => `line${i} ` + Array.from({ length: words }, (_, j) => `word${j}`).join(' ')).join('\n') + '\n';
+
+test('scrolling to a line which wraps past the window stops at that line', async () => {
+  const old = size;
+  try {
+    size = { cols: 20, rows: 4 };
+    const b = await show('tall-line.txt', 'text-mode', '\na b\n' + 'long words '.repeat(12) + '\nafter\nthe end\n');
+    draw();
+    b.pt = b.text.indexOf('after') - 40;
+    const m = draw();
+    assert.equal(E.sel.start, b.text.indexOf('long'), 'the line with point is the first one, not one after it');
+    assert.ok(m.cursor, 'the cursor is on the screen');
+  } finally { size = old; }
+});
+
+test('zz puts a point among wrapped lines in the middle of the window', async () => {
+  const old = size;
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-center.txt', 'text-mode', wrapping(30, 22));
+    b.pt = Ed.lineStartB(b, 15);
+    draw();
+    await keys('z z');
+    const y = draw().cursor!.y;
+    assert.ok(y >= 3 && y <= 6, `row ${y} of 12`);
+    await keys('z b');
+    assert.ok(draw().cursor!.y >= 8, 'zb still puts it at the bottom');
+  } finally { size = old; }
+});

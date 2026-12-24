@@ -963,6 +963,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const controlFrame = selected ? f : undefined;
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
   if (selected && E.recenter) w._wrapStart = undefined;
+  const center = !diff && selected && E.recenter && E.recenter !== 'top' && E.recenter !== 'bottom';
   // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
   const cellAspect = 2.5;
   const linePx = hasImages || (drawing && gui) ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
@@ -1024,10 +1025,11 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       }
       row += x.height;
     }
-    if (curRow < textRows || ptLine <= startLine) break;
-    let need = curRow - textRows + 1, k = 0, acc = 0;
-    while (k < laid.length - 1 && acc < need) { acc += laid[k].height; k++; }
-    startLine += Math.max(1, k);
+    const over = curRow - (center ? Math.floor(textRows / 2) : textRows - 1);
+    if (over <= 0 || ptLine <= startLine) break;
+    let k = 0, acc = 0;
+    while (startLine + k < ptLine && acc < over) { acc += laid[k].height; k++; }
+    startLine += k;
   }
   /* Truncated lines scroll sideways to keep the cursor in view. */
   let hs = 0;
