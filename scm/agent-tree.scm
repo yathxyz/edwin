@@ -308,7 +308,8 @@
              (said (if (> (string-length text) room) (string-append (substring text 0 (- room 1)) "…") text)))
         (append lead (list (if face (cons said face) said)) tail)))
     ;; Every line of TEXT, the first after LEAD, words without a face of their own in FACE.
-    (define (flow lead text face plain? tail)
+    (define (flow lead text face plain? tail) (flow-in width lead text face plain? tail))
+    (define (flow-in width lead text face plain? tail)
       (let* ((indent (size lead))
              (lines (map (lambda (l) (map (lambda (p) (if (and face (string? p)) (cons p face) p)) l)) (agent-prose text (- width indent) plain?))))
         (let loop ((ls lines) (lead lead))
@@ -316,12 +317,14 @@
             (if (null? (cdr ls)) (list (append line tail)) (cons line (loop (cdr ls) (list (make-string indent #\space)))))))))
     ;; A title: TEXT on as many lines as it needs, at most MOST, and TAIL behind it or, where it does not fit, below it.
     (define (title lead text face most tail)
-      (let* ((lines (flow lead (agent-tree--one-line text) face #t '())) (cut? (> (length lines) most))
-             (kept (reverse (if cut? (take lines most) lines))) (end (if cut? (append (car kept) '("…")) (car kept))))
+      ;; Lines leave a column for the sign that a title goes on.
+      (let* ((said (agent-tree--one-line text)) (lines (if (string=? said "") (list lead) (flow-in (- width 1) lead said face #t '()))) (cut? (> (length lines) most))
+             (kept (reverse (if cut? (take lines most) lines))) (end (if cut? (append (car kept) (list (if face (cons "…" face) "…"))) (car kept))))
         (append (reverse (cdr kept))
                 (cond ((null? tail) (list end))
-                      ((<= (+ (size end) (size tail)) width) (list (append end tail)))
+                      ((fits? (append end tail)) (list (append end tail)))
                       (else (list end (cons (make-string (size lead) #\space) tail)))))))
+    (define (fits? line) (null? (cdr (agent-prose (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) line)) width #t))))
     (define (words n)
       (or (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)
           ;; A note comes on one line; the receipt has the message as it was written.

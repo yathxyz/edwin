@@ -79,6 +79,18 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.ok(flat.slice(flat.indexOf('…')).startsWith('… 1 entry'), flat);
   });
 
+  test(`${mode}: a title of wide letters, one that fills its lines and an empty one keep to the window and their signs`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you(' '); tree.says('One.'); tree.you('字'.repeat(300)); tree.says('Two.'); tree.you('a'.repeat(900)); tree.says('Three.'); tree.you('Short'); tree.says('Last.');
+      return tree;
+    });
+    const most = s.L.evalText('(agent-tree-columns)') as number, wide = (l: string) => [...l].reduce((n, c) => n + s.Ed.display.charWidth(c.codePointAt(0)!), 0);
+    assert.deepEqual(s.lines().filter(l => wide(l) > most), []);
+    assert.equal(s.lines().filter(l => l.endsWith('…')).length, 2, s.text());
+    assert.equal(s.lines().filter(l => l.startsWith('▸')).length, 3, 'the empty prompt has its sign too');
+  });
+
   test(`${mode}: failures, questions and running calls are seen without opening anything`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
