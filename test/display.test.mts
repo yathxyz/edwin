@@ -1316,3 +1316,17 @@ test('a tab in a candidate or a message shows as a blank', async () => {
   Ed.message('a\tb');
   assert.match(row(draw(), 15), /^a b +$/);
 });
+
+test('the mode line measures the text which can be shown', async () => {
+  const at = () => / (All|Top|Bot|\d+%) /.exec(row(draw(), 14))![1];
+  const b = await show('percent.md', 'markdown-mode', Array.from({ length: 9 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  assert.equal(at(), 'Top');
+  await keys('z M');
+  assert.equal(at(), 'All', 'every headline is on the screen');
+  await keys('z R');
+  ev('(narrow-to-region 400 430)');
+  assert.equal(at(), 'All', 'all of the narrowed text is on the screen');
+  ev('(widen)');
+  b.pt = b.rope.length;
+  assert.equal(at(), 'Bot');
+});

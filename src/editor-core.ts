@@ -8614,12 +8614,14 @@ function scrollWindow(w: EdWindow, lines: number) {
   w._wrapStart = undefined;
 }
 function onScroll(w: EdWindow) { void w; }
+/* The place of W's text between the first and the last line which narrowing and folds leave to show. */
 function percent(w: EdWindow) {
-  const b = w.buffer, total = lineCountB(b), first = lineNoB(b, w.start), lastShown = w.lastLine || first;
-  if (first <= 1 && lastShown >= total) return 'All';
-  if (first <= 1) return 'Top';
-  if (lastShown >= total) return 'Bot';
-  return Math.round((first - 1) / Math.max(1, total - 1) * 100) + '%';
+  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), top = line(1), end = line(vLineCount(b));
+  const first = lineNoB(b, w.start), lastShown = w.lastLine || first;
+  if (first <= top && lastShown >= end) return 'All';
+  if (first <= top) return 'Top';
+  if (lastShown >= end) return 'Bot';
+  return Math.round((first - top) / Math.max(1, end - top) * 100) + '%';
 }
 function lineHeight() { return metrics(E.sel!).lh; }
 /* Geometry of a window's text view. The style-derived parts (line height, character width,
