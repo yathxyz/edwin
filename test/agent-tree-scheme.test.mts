@@ -569,6 +569,17 @@ for (const mode of ['direct', 'gen'] as const) {
     s.go('Bash: make all'); await s.press('TAB'); assert.match(s.text(), /Bash input: make all\n +made it\n/);
   });
 
+  test(`${mode}: a call opened before its result came shows it after r, and after closing and opening it`, async t => {
+    let tree!: FakeTree, calls: number[] = [];
+    const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); calls = [tree.tool('Bash', 'make one'), tree.tool('Bash', 'make two')]; return tree; });
+    for (const name of ['one', 'two']) { s.go(`Bash: make ${name}`); await s.press('TAB'); }
+    tree.result(calls[0], 'made one'); tree.result(calls[1], 'made two'); await s.tick();
+    assert.match(s.text(), /Bash input: make one\n/, 'what is being read stays open');
+    s.go('Bash: make two'); await s.press('TAB', 'TAB'); assert.match(s.text(), /Bash input: make two\n +made two\n?/);
+    await s.press('r'); assert.match(s.text(), /▸ Bash: make one/); assert.match(s.text(), /Bash input: make two\n +made two\n?/);
+    s.go('Bash: make one'); await s.press('TAB'); assert.match(s.text(), /Bash input: make one\n +made one\n/);
+  });
+
   test(`${mode}: a search hit is found again by its key when the history was replaced meanwhile`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 2); tree.push('turn', 'You', 'Kept question', { key: 'kept' }); tree.push('message', 'Assistant', 'The needle', { key: 'needle' }); return tree; });
