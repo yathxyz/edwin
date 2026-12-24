@@ -453,6 +453,22 @@ fn read_regular_with(file: &std::fs::File, max_bytes: u64, reader: impl Read) ->
     Ok(bytes)
 }
 
+/// At most MAX_BYTES from the byte FROM on. A file that ends before FROM gives none.
+fn read_part<'a, R: Read>(file: &'a std::fs::File, max_bytes: u64, from: u64,
+    reader: impl FnOnce(&'a std::fs::File) -> R) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(size.saturating_sub(from).min(max_bytes)).map_err(std::io::Error::other)?)
+        .map_err(std::io::Error::other)?;
+    let mut handle = file;
+    handle.seek(SeekFrom::Start(from))?;
+    reader(file).take(max_bytes).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn file_byte_limit(value: v8::Local<v8::Value>) -> Option<u64> {
     let max = v8::Local::<v8::Number>::try_from(value).ok()?.value();
     ((0.0..=9_007_199_254_740_991.0).contains(&max) && max.fract() == 0.0).then_some(max as u64)
@@ -989,6 +1005,7 @@ enum FileWork {
     Visit(PathBuf, Option<ReadGuard>, u64, Option<PathBuf>),
     Diagnostic(PathBuf, Option<PathBuf>),
     Regular(PathBuf, u64, Option<PathBuf>),
+    Part(PathBuf, u64, u64, Option<PathBuf>),
     Save(save_io::Work),
     Directory(directory_io::Work),
     #[cfg(unix)]
@@ -1003,6 +1020,7 @@ impl FileWork {
             Self::Visit(..) => FileReply::Visit(Err(error)),
             Self::Diagnostic(..) => FileReply::Diagnostic(None),
             Self::Regular(..) => FileReply::Regular(Err(error)),
+            Self::Part(..) => FileReply::Part(Err(error)),
             Self::Save(_) => FileReply::Save(Err(std::io::Error::other(error))),
             Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
             #[cfg(unix)]
@@ -1017,6 +1035,7 @@ enum FileReply {
     Visit(Result<Option<VisitSnapshot>, String>),
     Diagnostic(Option<sys::DiagnosticIdentity>),
     Regular(Result<Option<Vec<u8>>, String>),
+    Part(Result<Option<sys::FilePart>, String>),
     Save(std::io::Result<save_io::Receipt>),
     Names(Vec<(PathBuf, Option<String>)>, usize),
     DirectoryBatch(directory_io::Batch),
@@ -1097,6 +1116,7 @@ fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOn
                     FileWork::Visit(..) => Some(FileReply::Visit(Ok(None))),
                     FileWork::Diagnostic(..) => Some(FileReply::Diagnostic(None)),
                     FileWork::Regular(..) => Some(FileReply::Regular(Ok(None))),
+                    FileWork::Part(..) => Some(FileReply::Part(Ok(None))),
                     FileWork::Save(_) => Some(FileReply::Save(Err(std::io::ErrorKind::ConnectionAborted.into()))),
                     FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
                     #[cfg(unix)]
@@ -1134,6 +1154,11 @@ fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOn
                     let result = sys::read_regular_snapshot(&path, excluded.as_deref(), |file|
                         read_regular_with(file, limit, VisitReader { reader: file, cancelled: &cancelled }));
                     reply.send(id, FileReply::Regular(result.map_err(|e| sys_msg(&e))));
+                }
+                FileWork::Part(path, limit, from, excluded) => {
+                    let result = sys::read_regular_part(&path, excluded.as_deref(), |file|
+                        read_part(file, limit, from, |reader| VisitReader { reader, cancelled: &cancelled }));
+                    reply.send(id, FileReply::Part(result.map_err(|e| sys_msg(&e))));
                 }
                 FileWork::Directory(work) => {
                     let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
@@ -1291,7 +1316,7 @@ impl FileIo {
                 self.saves.queued.push_back(request);
                 self.saves.dispatch(&self.reply);
             }
-            FileWork::Visit(..) | FileWork::Regular(..) => {
+            FileWork::Visit(..) | FileWork::Regular(..) | FileWork::Part(..) => {
                 self.visits.queued.push_back(request);
                 self.visits.dispatch(&self.reply);
             }
@@ -1416,7 +1441,12 @@ fn read_regular_file_async(scope: &mut v8::HandleScope, args: v8::FunctionCallba
         let Some(p) = arg_os(scope, &args, 3) else { return };
         Some(PathBuf::from(p))
     };
-    queue_file(scope, args.get(2), rv, FileWork::Regular(path.into(), limit.min(MAX_FILE_BYTES), excluded));
+    let limit = limit.min(MAX_FILE_BYTES);
+    let work = if args.get(4).is_undefined() { FileWork::Regular(path.into(), limit, excluded) } else {
+        let Some(from) = file_byte_limit(args.get(4)) else { return throw(scope, "invalid file offset") };
+        FileWork::Part(path.into(), limit, from, excluded)
+    };
+    queue_file(scope, args.get(2), rv, work);
 }
 
 fn inventory_files(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
@@ -1479,7 +1509,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                         .and_then(|w| w.active.as_ref()).is_some_and(|(active, _)| *active == id));
                 }
                 let lane = match &reply {
-                    FileReply::Visit(_) | FileReply::Regular(_) => Some(&mut io.visits),
+                    FileReply::Visit(_) | FileReply::Regular(_) | FileReply::Part(_) => Some(&mut io.visits),
                     FileReply::Save(_) => Some(&mut io.saves),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
                     FileReply::DirectoryDone(_) | FileReply::Diagnostic(_) => Some(&mut io.directories),
@@ -1553,6 +1583,21 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Err(error) => args[1] = v8::String::new(tc, &error).unwrap().into(),
                 }
                 2
+            }
+            FileReply::Part(result) => {
+                match result {
+                    Ok(Some(part)) => match byte_array(tc, part.bytes) {
+                        Some(bytes) => {
+                            args[0] = bytes.into();
+                            args[2] = v8::Number::new(tc, part.size as f64).into();
+                            args[3] = v8::String::new(tc, &part.identity).unwrap().into();
+                        }
+                        None => args[1] = v8::String::new(tc, "byte array too long for V8").unwrap().into(),
+                    },
+                    Ok(None) => {}
+                    Err(error) => args[1] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                4
             }
             FileReply::Save(result) => {
                 match result {
@@ -3885,6 +3930,15 @@ mod tests {
                         out[i + 4] = err || (bytes === null ? 'missing' : bytes.join());
                     });
                 __n.readRegularFileAsync(file, 4, (_bytes, err) => { out[8] = err; }, file);
+                for (const [i, [name, limit, from]] of [[file, 2, 0], [file, 9, 3], [file, 4, 4], [file, 4, 9], [alias, 4, 0], [dir + '/missing', 4, 1], [dir, 4, 0]].entries())
+                    __n.readRegularFileAsync(name, limit, (bytes, err, size, identity) => {
+                        out[i + 12] = err || (bytes === null ? 'missing' : `${bytes.join()}/${size}/${typeof identity}`);
+                    }, undefined, from);
+                __n.readRegularFileAsync(file, 4, (_bytes, err) => { out[19] = err; }, file, 1);
+                for (const from of [-1, 1.5, 2 ** 53, 'x', null]) {
+                    try { __n.readRegularFileAsync(file, 4, () => {}, undefined, from); out[20] = 'accepted ' + from; }
+                    catch (e) { out[20] ??= e.message; }
+                }
                 __n.diagnosticIdentity(alias, id => {
                     out[9] = id.real === file && id.entry === entry.revision && id.referent === regular.revision &&
                         id.stamp === __n.fileStamp(file);
@@ -3904,7 +3958,8 @@ mod tests {
             v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap().to_rust_string_lossy(scope)
         });
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused|true|Private file: access refused|true");
+        assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused|true|Private file: access refused|true|\
+97,98/4/string|100/4/string|/4/string|/4/string|not a regular file|missing|not a regular file|Private file: access refused|invalid file offset");
     }
 
     #[cfg(unix)]

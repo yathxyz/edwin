@@ -753,6 +753,34 @@ pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
     Ok(Some(data))
 }
 
+/// One part of a regular file that its owner may be appending to: as `read_regular_snapshot`, but growth is no
+/// change. The size and the identity are of the opened file, so a caller sees a replacement between two parts.
+pub(crate) fn read_regular_part(path: &Path, excluded: Option<&Path>,
+    read: impl FnOnce(&File) -> io::Result<Vec<u8>>) -> io::Result<Option<FilePart>> {
+    let target = match Target::pin(path, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    match target.dir.entry(target.name, false)? {
+        Entry::Missing => return Ok(None),
+        Entry::File => {}
+        _ => return Err(Error::other("not a regular file")),
+    }
+    let file = target.dir.open_file(target.name, Access::Read, false)?;
+    let identity = metadata(&file)?.identity;
+    check_private_identity(excluded, &identity)?;
+    let size = file.metadata()?.len();
+    let bytes = read(&file)?;
+    target.verify_parent()?;
+    Ok(Some(FilePart { bytes, size, identity }))
+}
+
+pub(crate) struct FilePart {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) identity: String,
+}
+
 fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>, excluded: Option<&Path>,
     read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
     let for_export = target.for_export;
