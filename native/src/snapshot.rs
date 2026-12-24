@@ -65,9 +65,9 @@ pub fn create() -> Result<Vec<u8>, String> {
             }
             scope.perform_microtask_checkpoint();
         }
-        // The editor reports a shipped file that fails and goes on. In the snapshot that would be every start from
-        // this build. Only here: a cold start also loads the user's own libraries, which may fail.
-        let src = "(/^Error in .*/m.exec(Ed.getBufferCreate('*Messages*').text) ?? [''])[0]";
+        // The editor reports a shipped file that fails or is missing and goes on. In the snapshot that would be
+        // every start from this build. Only here: a cold start also loads the user's own libraries, which may fail.
+        let src = "Ed.bootErrors.join('\\n')";
         let src = v8::String::new(scope, src).unwrap();
         let why = v8::Script::compile(scope, src, None)
             .and_then(|s| s.run(scope))
