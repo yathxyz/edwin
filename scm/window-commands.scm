@@ -1,30 +1,28 @@
 ;;; Window and tab navigation policy.
 
-(define (windmove--eligible? direction here there)
-  (let ((l (vector-ref here 1)) (t0 (vector-ref here 2)) (r (vector-ref here 3)) (b (vector-ref here 4))
-        (nl (vector-ref there 1)) (nt (vector-ref there 2)) (nr (vector-ref there 3)) (nb (vector-ref there 4)))
-    (case direction
-      ((left) (and (<= nr (+ l 1)) (> nb t0) (< nt b)))
-      ((right) (and (>= nl (- r 1)) (> nb t0) (< nt b)))
-      ((up) (and (<= nb (+ t0 1)) (> nr l) (< nl r)))
-      ((down) (and (>= nt (- b 1)) (> nr l) (< nl r))))))
+;; HERE and THERE are rows of window-geometry: the room between them in DIRECTION, and the length of the edge they share.
+(define (windmove--gap direction here there)
+  (case direction
+    ((left) (- (vector-ref here 1) (vector-ref there 3)))
+    ((right) (- (vector-ref there 1) (vector-ref here 3)))
+    ((up) (- (vector-ref here 2) (vector-ref there 4)))
+    ((down) (- (vector-ref there 2) (vector-ref here 4)))))
+(define (windmove--shared direction here there)
+  (let* ((from (if (memq direction '(left right)) 2 1)) (to (+ from 2)))
+    (- (min (vector-ref here to) (vector-ref there to)) (max (vector-ref here from) (vector-ref there from)))))
 
-(define (windmove--center-distance a b)
-  ;; Use twice the difference in centers; the factor of four cancels when comparing squares.
-  (let ((dx (- (+ (vector-ref a 1) (vector-ref a 3)) (+ (vector-ref b 1) (vector-ref b 3))))
-        (dy (- (+ (vector-ref a 2) (vector-ref a 4)) (+ (vector-ref b 2) (vector-ref b 4)))))
-    (+ (* dx dx) (* dy dy))))
-
+;; The nearest window in that direction; of those equally near the one with the longest shared edge, then the left or
+;; upper one, which window-geometry lists first. A difference of one is a divider, an odd cell or a rounded pixel.
 (define (windmove--select direction)
   (let* ((w (selected-window)) (rows (window-geometry)) (here (find (lambda (r) (eq? w (vector-ref r 0))) rows))
          (best (and here
-                    (let scan ((rest rows) (best #f) (distance +inf.0))
+                    (let scan ((rest rows) (best #f) (gap +inf.0) (shared 0))
                       (if (null? rest) best
-                          (let ((r (car rest)))
-                            (if (and (not (eq? r here)) (windmove--eligible? direction here r))
-                                (let ((d (windmove--center-distance here r)))
-                                  (if (< d distance) (scan (cdr rest) r d) (scan (cdr rest) best distance)))
-                                (scan (cdr rest) best distance))))))))
+                          (let* ((r (car rest)) (g (windmove--gap direction here r)) (s (windmove--shared direction here r)))
+                            (if (and (not (eq? r here)) (>= g -1) (> s 0)
+                                     (or (< (+ g 1) gap) (and (<= g (+ gap 1)) (> s (+ shared 1)))))
+                                (scan (cdr rest) r g s)
+                                (scan (cdr rest) best gap shared))))))))
     (unless best (user-error "No window ~a" direction))
     (select-window (vector-ref best 0)))
   #f)
@@ -37,6 +35,41 @@
 (alias! 'evil-window-right 'windmove-right)
 (alias! 'evil-window-up 'windmove-up)
 (alias! 'evil-window-down 'windmove-down)
+
+(define-command (evil-window-exchange)
+  "Exchange the window with the next one, or the last with the one before it (C-w x)."
+  (let* ((w (selected-window)) (rest (cdr (memq w (window-list))))
+         (other (if (pair? rest) (car rest) (window--before w))))
+    (unless other (user-error "No other window"))
+    (exchange-windows w other)
+    ;; As in Vim, the cursor stays where it is on the screen.
+    (select-window other))
+  #f)
+(define (window--before w)
+  (let loop ((windows (window-list)) (before #f))
+    (if (eq? (car windows) w) before (loop (cdr windows) (car windows)))))
+
+(define-command (evil-window-move-far-left) "Move the window to the left edge, at full height (C-w H)."
+  (move-window-to-edge (selected-window) 'left))
+(define-command (evil-window-move-far-right) "Move the window to the right edge, at full height (C-w L)."
+  (move-window-to-edge (selected-window) 'right))
+(define-command (evil-window-move-very-top) "Move the window to the top, at full width (C-w K)."
+  (move-window-to-edge (selected-window) 'top))
+(define-command (evil-window-move-very-bottom) "Move the window to the bottom, at full width (C-w J)."
+  (move-window-to-edge (selected-window) 'bottom))
+
+(define-command (evil-window-increase-height count) "Make the window COUNT rows taller (C-w +)."
+  (interactive "p")
+  (resize-window (selected-window) 0 count #t))
+(define-command (evil-window-decrease-height count) "Make the window COUNT rows shorter (C-w -)."
+  (interactive "p")
+  (resize-window (selected-window) 0 (- count) #t))
+(define-command (evil-window-increase-width count) "Make the window COUNT columns wider (C-w >)."
+  (interactive "p")
+  (resize-window (selected-window) count 0 #t))
+(define-command (evil-window-decrease-width count) "Make the window COUNT columns narrower (C-w <)."
+  (interactive "p")
+  (resize-window (selected-window) (- count) 0 #t))
 
 (define-command (evil-window-rotate-downwards)
   "Rotate the buffers through the windows (C-w r)."
@@ -59,9 +92,8 @@
 (define (layout--fit node cols rows selected keep! skip!)
   (define (contains? k)
     (or (eq? k selected) (and (= (vector-length k) 2) (vector-index contains? (vector-ref k 1)))))
-  (cond ((not cols) (layout--leaves! node keep!) node)
+  (cond ((or (not cols) (%layout-fits? node cols rows)) (layout--leaves! node keep!) node)
         ((or (< cols 1) (< rows 2)) (skip! node "no room") #f)
-        ((not (= (vector-length node) 2)) (keep! node) node)
         (else
          (let* ((h? (string=? (vector-ref node 0) "h")) (kids (vector-ref node 1)) (len (vector-length kids))
                 (n (min len (if h? (quotient (+ cols 1) 2) (quotient rows 2))))
@@ -126,7 +158,7 @@
          (plan (vector-ref snap 1)) (i (vector-ref plan 1)) (tab (vector-ref (vector-ref plan 2) i))
          (root (window--config-map (lambda (leaf) (%layout-save-view token (vector-ref leaf 0))) (vector-ref tab 2)))
          (key (vector)))
-    (hash-table-set! window--configurations key (vector (%layout-tab-id token i) (vector-ref tab 1) root))
+    (hash-table-set! window--configurations key (vector (%layout-tab-id token i) (vector-ref tab 1) root (%window-sizes)))
     key))
 
 (define (%window-configuration-restore! key)
@@ -139,6 +171,7 @@
            (tab (vector i (vector-ref saved 1) root))
            (skipped (layout--fit-tab! token (vector-length tabs) tab)))
       (vector-set! tabs i tab)
+      (unless (pair? skipped) (vector-set! plan 3 (vector-ref saved 3)))
       (frame-layout-apply! token plan)
       (when (pair? skipped) (message "Skipped (no room): ~a" (string-join skipped "; ")))
       #f)))

@@ -72,7 +72,7 @@ let checkedTransaction: LocalTextTransaction | undefined;
 let wake: (() => void) | null = null;
 /* The reader parked on wake, from parking until it runs again. Only one reader may hold it: a second reader would
    overwrite wake and strand the first, which for the command loop stops the editor. */
-interface KeyReader extends EdKeyReaderClass { hide?: () => void; refused?: boolean }
+interface KeyReader extends EdKeyReaderClass { hide?: () => void; raw?: boolean; refused?: boolean }
 let keyReader: KeyReader | null = null;
 interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
@@ -936,7 +936,7 @@ function displayRoot(f = FS()): EdWindowNode | null {
     const p: EdSplit = node.parent;
     let copy = tree.copies.get(p);
     if (!copy) tree.copies.set(p, copy = new Split(p.dir, []));
-    copy.children.length = p.children.length;
+    copy.children.length = p.children.length; copy.sizes = p.sizes;
     for (let i = 0; i < p.children.length; i++) copy.children[i] = p.children[i] === node ? view : p.children[i];
     view = copy; node = p;
   }
@@ -1048,7 +1048,7 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   const nw = new Window(w.buffer); nw.pt = w.buffer.pt; nw.start = w.start;
   const axis = dir === 'right' ? 'h' : 'v';
   const p = w.parent;
-  if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; }
+  if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; p.sizes = undefined; }
   else { const parent = w.parent; const sp = new Split(axis, [w, nw]); sp.parent = parent; if (!parent) E.root = sp; else parent.children[parent.children.indexOf(w)] = sp; }
   Ed.layouts?.changed();
   return nw;
@@ -1068,15 +1068,44 @@ function discardWindowState(w: EdWindow) {
   for (const entry of w.jumps) entry?.marker.release();
   w.jumps = []; w.jumpIdx = 0;
 }
+function detachWindow(w: EdWindow) {
+  const p = w.parent!;
+  p.children.splice(p.children.indexOf(w), 1); p.sizes = undefined;
+  if (p.children.length === 1) replaceNode(p, p.children[0]);
+}
+/* The checks and the winner entry of a command that moves W in the tree. */
+function rearrange(w: EdWindow) {
+  requireWindow(w);
+  if (E.root === w) signal('user-error', 'No other window');
+  if (Ed.tabs.isTransient(FS().tab)) signal('user-error', 'Cannot rearrange linked panes');
+  saveWinConfig();
+}
+function rearranged() { E.restoreScroll = true; Ed.layouts?.changed(); scheduleRender(); }
+function exchangeWindows(a: EdWindow, b: EdWindow) {
+  requireWindow(b); rearrange(a);
+  const p = a.parent!, q = b.parent!, i = p.children.indexOf(a), j = q.children.indexOf(b);
+  p.children[i] = b; q.children[j] = a;
+  a.parent = q; b.parent = p;
+  rearranged();
+}
+/* Give W the whole of one edge of the frame. */
+function moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean) {
+  rearrange(w);
+  detachWindow(w);
+  const root = E.root!;
+  if (root instanceof Split && root.dir === dir) {
+    root.children.splice(first ? 0 : root.children.length, 0, w); root.sizes = undefined;
+    w.parent = root;
+  } else E.root = new Split(dir, first ? [w, root] : [root, w]);
+  rearranged();
+}
 function deleteWindow(w: EdWindow | null, checkpoint = true) {
   w = w || E.sel!;
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
-  const p = w.parent!;
-  p.children.splice(p.children.indexOf(w), 1);
-  if (p.children.length === 1) replaceNode(p, p.children[0]);
+  detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
   if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
   Ed.layouts?.changed();
@@ -1112,7 +1141,7 @@ function winConfig(f: EdFrameState) {
   const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? {
     windowId: n.id, name: n.buffer.name, ref: bufferLive(n.buffer) ? bufferHandle(n.buffer) : { source: null },
     pt: n === f.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === f.sel, popup: n.popup,
-  } : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
+  } : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap), sizes: (n as EdSplit).sizes };
   return snap(f.wroot!);
 }
 function saveWinConfig() {
@@ -1299,6 +1328,7 @@ function deleteFrame(f: EdFrame) {
   const windows = f.el('windows');
   if (windows) watchWindowDom(windows, false);
   if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
+  if (keyTurnNow?.frame === f) endKeyTurn();
   for (const [el, type, fn, o] of f.listeners) el.removeEventListener(type, fn, o);
   f.listeners = [];
   if (!f.legacy && f.root) { for (const p of Object.values(f.parts)) if (p !== f.root && p.parentNode) p.parentNode.removeChild(p); f.root.classList.remove('edwin-frame', 'unfocused'); delete f.root.dataset.kind; }
@@ -5577,19 +5607,21 @@ function refuseKeyRead(): never {
    await it is not): the command loop and the command threads it runs own the keys. Any other reader is a guest: it
    gives way to an owner that arrives, and of two guests the one whose read started first reads (a minibuffer keeps
    the keys over a question asked while a command run from it worked). Threads started outside a command
-   (or for a background owner) never read, nor does a guest thread once it gave way. */
-type ThreadClass = 'owner' | 'guest' | 'refused';
+   (or for a background owner) never read, nor does a guest thread once it gave way. A live evaluation
+   (scheme-dev.ts) also runs outside the loop, but the user started it: its read waits for a turn (keyTurn). */
+type ThreadClass = 'owner' | 'guest' | 'refused' | 'live';
 const threadClass = new WeakMap<SchemeThreadState, ThreadClass>();
 const LOOP_READER: EdKeyReaderClass = { guest: false, thread: null, started: 0 };
 let readsStarted = 0;
 function keyReaderClass(): EdKeyReaderClass {
   const thread = L.S.threadState, cls = thread && threadClass.get(thread);
   if (cls === 'refused') refuseKeyRead();
-  return { guest: cls !== 'owner', thread, started: ++readsStarted };
+  return { guest: cls !== 'owner' && cls !== 'live', thread, started: ++readsStarted };
 }
 /* Take the keys for AS (from keyReaderClass, by default), refusing it if it may not, before it shows a prompt.
    A displaced guest's prompt goes at once, so the new reader's own prompt is the one it later puts back. */
 function startKeyRead(as = keyReaderClass(), topLevel = false) {
+  if (as.turn?.over) quietQuit();
   if (!topLevel && keyReader && !(keyReader.guest && (!as.guest || as.started < keyReader.started))) refuseKeyRead();
   const out = keyReader;
   if (out) {
@@ -5598,6 +5630,55 @@ function startKeyRead(as = keyReaderClass(), topLevel = false) {
     wakeUp();
   }
   return as;
+}
+/* The turn of the live evaluation (one runs at a time) to ask: the command loop grants it between two commands, as a
+   deferred command that lasts until endKeyTurn. So nobody else reads keys meanwhile, and the prompt never meets a
+   command half done. A reader belongs to the turn it asked in: once that is over, it quits instead of taking a key. */
+let keyTurnNow: EdKeyTurn | null = null;
+function allowKeyTurns(thread: SchemeThreadState) { threadClass.set(thread, 'live'); }
+/* The turn of the running thread, asked for if it has none; null for a thread that is no live evaluation. */
+function keyTurn(): EdKeyTurn | null {
+  const thread = L.S.threadState;
+  if (!thread || threadClass.get(thread) !== 'live') return null;
+  if (keyTurnNow?.thread !== thread) {
+    endKeyTurn();
+    const grant = Promise.withResolvers<void>(), over = Promise.withResolvers<void>();
+    const turn: EdKeyTurn = keyTurnNow = { thread, granted: grant.promise, frame: FS(), asked: true, over: false, end() {
+      turn.over = true;
+      wakeUp(); // its reader, to quit
+      grant.reject(new SchemeError('quit', 'Quit', [])); // if it still waits
+      over.resolve();
+    } };
+    deferCommand(async () => {
+      if (turn.over) return;
+      if (turn.frame !== FS()) return endKeyTurn(thread); // as an open prompt quits when another frame is selected
+      grant.resolve();
+      try { await waitForCommand(over.promise, thread); }
+      catch { hooks.interruptEvaluation?.(); }
+    });
+  }
+  keyTurnNow!.asked = true;
+  return keyTurnNow;
+}
+/* Call before a slice of THREAD, and the result after it: a turn the slice did not ask in again is over, once the
+   evaluation WAITS for something else or no key typed ahead is left for its next question. */
+function keyTurnSlice(thread: SchemeThreadState) {
+  const turn = keyTurnNow?.thread === thread ? keyTurnNow : null;
+  if (turn) turn.asked = false;
+  return (waits: boolean) => { if (turn && !turn.asked && (waits || !queue.length)) endKeyTurn(thread); };
+}
+function endKeyTurn(thread = keyTurnNow?.thread) {
+  const turn = keyTurnNow;
+  if (!turn || turn.thread !== thread) return;
+  keyTurnNow = null;
+  turn.end();
+}
+/* startKeyRead for a new question, after the turn it may have to wait for. An evaluation's prompt never opens within
+   the slice that asks, where the buffer of the evaluation is current and not the one on the screen; others open at once. */
+function askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass> {
+  const turn = keyTurn(), as = { ...keyReaderClass(), turn };
+  const turnOrSlice = turn ? turn.granted : as.thread?.liveEvaluation === undefined ? null : Promise.resolve();
+  return turnOrSlice ? turnOrSlice.then(() => startKeyRead(as)) : startKeyRead(as);
 }
 let commandSlices = 0;
 interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
@@ -5722,7 +5803,8 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
     if (discard) discardKeys.set(queued, discard);
   }
   enqueueKey(queued);
-  if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
+  // A raw read takes C-g as a key, unless it takes an earlier one.
+  if (k === 'C-g' && !commandSlices && !(keyReader?.raw && queue[0] === queued)) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit(owner = FS()) {
   const at = queue.findIndex(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === owner);
@@ -5733,6 +5815,7 @@ function takeQueuedQuit(owner = FS()) {
 /* Give the input backend a turn, not the command dispatcher: other keys still belong
    to later commands. An active foreground I/O wait gets first refusal in jobs.ts. */
 async function yieldCommand() {
+  if (keyTurnNow && keyTurnNow.thread === L.S.threadState && queue.length) keyTurnNow.asked = true;
   commandSlices++;
   try {
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -5792,11 +5875,12 @@ function replayMacro(keys: string[], count: number) {
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
+type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
-  const reader: KeyReader = { ...startKeyRead(opts?.topLevel ? LOOP_READER : opts?.as, opts?.topLevel), hide: opts?.hide };
+  const asked = opts?.topLevel ? startKeyRead(LOOP_READER, true) : opts?.as ? startKeyRead(opts.as) : askKeys();
+  const reader: KeyReader = { ...(asked instanceof Promise ? await asked : asked), hide: opts?.hide, raw: opts?.raw };
   if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
@@ -5807,7 +5891,7 @@ async function nextKey(opts?: KeyReadOpts) {
   const frame = E.frame;
   for (;;) {
     if (m?.done && 'error' in m.done) throw m.done.error;
-    if (opts?.cancel?.cancelled) quietQuit();
+    if (opts?.cancel?.cancelled || reader.turn?.over) quietQuit();
     if (opts?.confirmation && confirmationToken(frame) !== opts.confirmation) {
       // The window can have been replaced and restored before this reader
       // wakes. Discard its attempted answer, not the next window's typing.
@@ -5909,7 +5993,7 @@ const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0,
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
   if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
-  const as = startKeyRead();
+  const asked = askKeys(), as = asked instanceof Promise ? await asked : asked;
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
   const input = commandInput;
@@ -5935,6 +6019,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
+    opts.onOpen?.();
     while (!m.done) {
       const k = await nextKey(keyOpts);
       if (m.done) break;
@@ -6194,7 +6279,7 @@ function historyMove(d: number) {
   m.histIdx = k; const v = k < 0 ? '' : m.history[k]; E.minibuf.text = v; E.minibuf.pt = v.length;
 }
 async function readKeySeq(prompt: string) {
-  const as = startKeyRead(), owner = FS(), saved = owner.prompt;
+  const asked = askKeys(), as = asked instanceof Promise ? await asked : asked, owner = FS(), saved = owner.prompt;
   let shown: string | null = owner.prompt = prompt;
   // Put back the prompt it replaced unless another reader's is showing (or this one was already put back).
   const hide = () => { if (shown !== null && owner.prompt === shown) owner.prompt = saved; shown = null; };
@@ -6212,7 +6297,9 @@ const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>(
 async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void,
     freshInputOnly = false, reader?: EdKeyReaderClass) {
   if (cancel?.cancelled) quietQuit();
-  const as = startKeyRead(reader), owner = FS(), saved = owner.prompt, mine = prompt || '';
+  const asked = reader ? startKeyRead(reader) : askKeys(), as = asked instanceof Promise ? await asked : asked;
+  if (cancel?.cancelled) quietQuit();
+  const owner = FS(), saved = owner.prompt, mine = prompt || '';
   const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration,
     window: owner.sel, buffer: owner.sel?.buffer, validate } : undefined;
   owner.prompt = mine;
@@ -7612,7 +7699,7 @@ function notifyLayoutChange() {
    window-configuration-change-hook. */
 function windowLayout() {
   if (!E.root) return '';
-  const walk = (n: EdWindow | Split): string => (n instanceof Split ? n.dir + '(' + n.children.map(walk).join(',') + ')' : n.id + ':' + (n.buffer ? n.buffer.id : 0));
+  const walk = (n: EdWindow | Split): string => (n instanceof Split ? n.dir + (n.sizes ?? '') + '(' + n.children.map(walk).join(',') + ')' : n.id + ':' + (n.buffer ? n.buffer.id : 0));
   return walk(E.root);
 }
 /* Run FN as a callback outside any command (a thread result): its edits become one undo step,
@@ -8613,6 +8700,10 @@ function watchWindowDom(el: HTMLElement, visible: boolean) {
 /* Outside redisplay this lays out the real windows for geometry queries. */
 function ensureWindowDom(view = E.root!) {
   const root = $('windows')!, doc = root.ownerDocument;
+  const grow = (el: HTMLElement, size?: number) => {
+    const value = size === undefined ? '' : String(size);
+    if (el.style.flexGrow !== value) { el.style.flexGrow = value; sizeChanged(); }
+  };
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
       if (!node.el) {
@@ -8629,6 +8720,7 @@ function ensureWindowDom(view = E.root!) {
     if (!node.el) { node.el = doc.createElement('div'); }
     node.el.className = 'split ' + (node as EdSplit).dir;
     const kids = (node as EdSplit).children.map(build);
+    kids.forEach((kid, i) => grow(kid, (node as EdSplit).sizes?.[i]));
     // Keep children in order; move or append as needed without rebuilding their contents.
     for (let i = 0; i < kids.length; i++) if (node.el.children[i] !== kids[i]) {
       node.el.insertBefore(kids[i], node.el.children[i] || null);
@@ -9309,14 +9401,14 @@ globalThis.Ed = {
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, schemeIndent: SCHEME_INDENT, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   appendMessages,
-  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

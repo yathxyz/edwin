@@ -149,7 +149,7 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
     };
     w.view?.addEventListener('scroll', invalidate);
     // The reader owns C-g even on a cooperative command thread.
-    const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt;
+    const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked, owner = E.frame || E.implicit, saved = owner.prompt;
     owner.prompt = '';
     let shown = true;
     const hide = () => { if (shown && owner.prompt === '') owner.prompt = saved; shown = false; };

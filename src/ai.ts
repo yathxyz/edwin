@@ -1432,7 +1432,7 @@ async function readSecret(prompt: string) {
   /* Like read-passwd, keep the key out of keyboard macros, the . register and the repeat record:
      everything nextKey records while it is typed is dropped again. */
   const recs = [E.macro && E.macro.keys, E.ins && E.ins.keys, E.dotCand && E.dotCand.keys].filter(Array.isArray).map((a): [string[], number] => [a, a.length]);
-  const as = Ed.startKeyRead();
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
   let shown: string | null = null;
   const hide = () => { if (shown !== null && E.prompt === shown) E.prompt = null; shown = null; };
   try {

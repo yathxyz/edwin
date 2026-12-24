@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
+  state in every buffer: the agenda, lists, help, node views. Insert and Emacs state keep their keys, and so do the
+  buffers whose `C-j` and `C-k` step through sections or revisions (git status, a revision, a jj change, the time
+  machine); `C-w j` and `C-w k` move there. What the keys did in Normal state: help is `SPC h` (new: `SPC h c` names a
+  key's command, `SPC h w` finds a command's keys), recentring is `zz`, and `*scratch*` evaluates with `C-j` in
+  Insert state.
+- `C-w h j k l` and `windmove-*` work in the terminal and the desktop window. They always said "No window left". They
+  go to the window next to this one; of several, to the one with the longest shared edge, then to the left or upper one.
+  In the browser they could pass over a row or column.
+- New window keys, as in Vim: `C-w x` exchanges a window with the next, `C-w H J K L` moves it to an edge, `C-w + - > <`
+  resizes it by a count and `C-w =` makes the windows equal again. Opening or closing a window makes its row or
+  column equal too. `C-w u` undoes each of them; the same resize key pressed again is one step. `:h` lists them.
+  For your own commands: `exchange-windows`, `move-window-to-edge`,
+  `resize-window`, `balance-windows`, and `window-geometry` now answers in every kind of frame.
+- A Scheme evaluation can ask you: `(y-or-n-p "Sure?")` at `M-:`, `C-x C-e` or in the REPL shows its question and gets
+  the answer; it was refused with "Background tasks cannot read keys". The question comes when the command or
+  minibuffer you are in is done; select another frame first and the evaluation quits. `call-interactively` in an
+  evaluation runs its command as if you had typed it, and waits for it. An evaluation keeps its current buffer
+  whatever the windows show; if that buffer is killed while it waits, it is cancelled.
+
 ## 0.24.0
 
 - `M-x agent-sessions` (`C-c a l`) lists every coding agent reported to Workbench next to the hub's own sessions, with

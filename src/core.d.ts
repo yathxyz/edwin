@@ -1123,10 +1123,14 @@ interface EdWindow extends SchemeForeign {
 interface EdSplit {
   dir: 'h' | 'v';
   children: (EdWindow | EdSplit)[];
+  sizes?: number[]; // the children's shares after a resize; without it they are equal
   parent: EdSplit | null;
   el: HTMLElement | null;
 }
 type EdWindowNode = EdWindow | EdSplit;
+/* A window tree, or the vectors of a layout plan (frame-layout.ts): a split is #(DIR CHILDREN), a window longer. */
+type EdPaneTree = EdWindowNode | readonly unknown[];
+interface EdWindowRect { win: EdWindow; left: number; top: number; right: number; bottom: number }
 interface EdWindowConstructor {
   new(buffer: EdBuffer): EdWindow;
   prototype: EdWindow;
@@ -1310,7 +1314,9 @@ type EdCompleter = (input: string) => string[];
 interface EdPromptCancel { cancelled: boolean; onCancel: (() => void) | null }
 /* Who reads keys (startKeyRead): an owner (the command loop and its command threads) or a guest, its thread, and
    when its read started (of two guests the earlier reads). */
-interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number }
+interface EdKeyReaderClass { guest: boolean; thread: SchemeThreadState | null; started: number; turn?: EdKeyTurn | null }
+/* The turn of a live evaluation to ask (keyTurn), for the frame it was asked in; ASKED in this slice. */
+interface EdKeyTurn { thread: SchemeThreadState; granted: Promise<void>; frame: EdFrameState; asked: boolean; over: boolean; end(): void }
 interface EdMiniOpts {
   cancel?: EdPromptCancel;
   /* the history list, or the kind whose history to use */
@@ -1319,6 +1325,8 @@ interface EdMiniOpts {
   deferHistory?: boolean;
   /* no candidate selected at first */
   noIndex?: boolean;
+  /* The minibuffer is open. The call of readMini can return before that: an evaluation waits for its turn. */
+  onOpen?: () => void;
   onChange?: (text: string) => void;
   onKeyboardLine?: (text: string) => void; // A literal line entered and submitted by raw keys.
   onFreshSubmit?: () => void; // Submitted by a device RET in this frame and input generation.
@@ -1395,7 +1403,7 @@ interface EdSearchPaint {
 /* Native entries in a tab's winner history. */
 type EdWinConfig =
   | { dir?: undefined; windowId: number; ref: EdBufferHandle; name: string; pt: number; start: number; sel: boolean; popup: boolean }
-  | { dir: 'h' | 'v'; children: EdWinConfig[] };
+  | { dir: 'h' | 'v'; children: EdWinConfig[]; sizes?: number[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
   o: number;
@@ -2062,9 +2070,15 @@ interface EdApi {
   wakeInput(): void;
   flushReplay(): void;
   /* AS from startKeyRead, when the read began earlier; HIDE takes its prompt down if another reader displaces it. */
-  nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; sentinel?: boolean; input?: () => boolean }): Promise<string>;
+  nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* Begin a key read, before showing its prompt: refused if it may not read now; a guest it displaces goes first. */
   startKeyRead(as?: EdKeyReaderClass): EdKeyReaderClass;
+  /* The same for a new question. A live evaluation has to wait for the command loop first (keyTurn). */
+  askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass>;
+  keyTurn(): EdKeyTurn | null;
+  allowKeyTurns(thread: SchemeThreadState): void;
+  keyTurnSlice(thread: SchemeThreadState): (waits: boolean) => void;
+  endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
@@ -2159,6 +2173,8 @@ interface EdApi {
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
+  exchangeWindows(a: EdWindow, b: EdWindow): void;
+  moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean): void;
   deleteWindow(w: EdWindow, checkpoint?: boolean): void;
   discardWindowState(w: EdWindow): void;
   deleteOtherWindows(w: EdWindow): void;
@@ -3090,6 +3106,10 @@ interface EdDisplayApi {
   wrapBreak(first: number, overflow: number, lastSpace: number): number;
   textColumns(w: EdWindow): number;
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
+  windowRects(): EdWindowRect[];
+  fits(tree: EdPaneTree, cols: number, rows: number): boolean;
+  resizeWindow(w: EdWindow, cols: number, rows: number, repeat?: boolean): void;
+  balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;

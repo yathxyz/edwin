@@ -1444,6 +1444,12 @@ VISUAL   o swaps ends   I A insert on every line of a block
 INSERT   C-w delete word   C-u delete to indentation   C-r a paste
          C-t C-d shift line   C-o one Normal command
 
+WINDOWS  C-h C-j C-k C-l (or C-w h j k l) go left, down, up, right
+         C-w s v split   c close   o close the others   w W next, previous
+         C-w x exchange with the next   r rotate   H J K L move to that edge
+         C-w + - taller, shorter   > < wider, narrower (3 C-w +)   = equal
+         C-w u  C-w C-r undo, redo the arrangement
+
 TABS     gt/gT switch tabs; {count}gt selects a tab by number.
          :tabnew [file]  :tabclose [number]  :tabnext [number]
          :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
@@ -1599,7 +1605,14 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-w k" 'windmove-up          "C-w l" 'windmove-right
   "C-w <left>" 'windmove-left   "C-w <down>" 'windmove-down
   "C-w <up>" 'windmove-up       "C-w <right>" 'windmove-right
-  "C-w r" 'evil-window-rotate-downwards
+  "C-h" 'windmove-left          "C-j" 'windmove-down
+  "C-k" 'windmove-up            "C-l" 'windmove-right
+  "C-w r" 'evil-window-rotate-downwards "C-w x" 'evil-window-exchange
+  "C-w H" 'evil-window-move-far-left    "C-w J" 'evil-window-move-very-bottom
+  "C-w K" 'evil-window-move-very-top    "C-w L" 'evil-window-move-far-right
+  "C-w +" 'evil-window-increase-height  "C-w -" 'evil-window-decrease-height
+  "C-w >" 'evil-window-increase-width   "C-w <" 'evil-window-decrease-width
+  "C-w =" 'balance-windows
   "C-w u" 'winner-undo          "C-w C-r" 'winner-redo
   "C-z" 'evil-emacs-state)
 
