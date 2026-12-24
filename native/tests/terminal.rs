@@ -4283,6 +4283,7 @@ fn remote_notes_go_through_ssh() {
     // The same path on both machines here: as an argument, a full path is a file on this machine all the same.
     let here = format!("{}/here.md", up.notes);
     std::fs::write(&here, "here\n").unwrap();
+    std::fs::write(d.join("other.txt"), "not handed over\n").unwrap();
     // A note is named as it is under the remote notes directory; ./local.txt is a file on this machine.
     let c = client(&d);
     let mut t = Pty::spawn_program(
@@ -4295,6 +4296,10 @@ fn remote_notes_go_through_ssh() {
     t.keys("Gotyped over ssh").esc().keys_until(":w\r", b"Wrote ");
     t.keys_until(":e ./local.txt\r", b"local-only");
     t.keys("Aedited").esc().keys_until(":w\r", b"Wrote ");
+    // Of this machine's files the frame has only those named on the command line.
+    let from = t.out.len();
+    t.keys_until(":e ./other.txt\r", b"plain edwin");
+    assert!(!contains(&t.out[from..], b"not handed over"));
     // Scheme supplied by the SSH daemon cannot access the desktop process host, even in a local buffer.
     let from = t.out.len();
     t.keys(":!touch forbidden-proc\r");

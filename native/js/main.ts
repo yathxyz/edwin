@@ -331,10 +331,10 @@ function guardClipboard(screen: EdDisplayBackend) {
   };
   backend = { ...rest, draw(m) { last = m; draw(); },
     ...(loadImage && { async loadImage(path) { try { return await loadImage(H.reach(path)); } catch (e) { return { error: e.message }; } } }) };
-  host.onClipboard = s => {
+  host.onClipboard = (s, what = '') => {
     if (N.now() > until || !copy(s)) return false;
     const n = s.split(/\r\n|[\r\n]/).length - (/[\r\n]$/.test(s) ? 1 : 0);
-    notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard`;
+    notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard${what}`;
     draw();
     return true;
   };

@@ -782,7 +782,7 @@ type Decided<T> = { [K in keyof Required<T>]: T[K] };
    true name it had then. Only the program adds to them. */
 const handedOver = new Map<string, { shown: string; path: string }>();
 const REFUSED = 'a file of this machine, which a frame attached over ssh does not open; open it in a plain edwin, or drop it on the window';
-const refuse = (): never => { throw new Error(REFUSED); };
+const refuse = (why = REFUSED): never => { throw new globalThis.Scheme.SchemeError('file-error', why); };
 /* A lookup compares spellings only: a guess must not show which directories lead to a file. */
 const spelling = (name: string) => slashes(name).replace(/\/(\.?\/)+/g, '/').replace(/^(\.\/)+/, '');
 const realname = (path: string) => { const real = N.realpath(path); return real && (windows ? normalize(fromSystemPath(real)) : real); };
@@ -814,8 +814,7 @@ const handed = (name: string) => handedOver.get(spelling(name))?.path ?? null;
 function reach(name: string) {
   const path = handed(name) ?? refuse();
   const same = N.lstat(path) ? realname(path) === path : realname(dirname(path)) === dirname(path);
-  if (!same) throw new Error('its name now leads to another file');
-  return path;
+  return same ? path : refuse('its name now leads to another file');
 }
 const shownName = (name: string) => handedOver.get(spelling(name))?.shown ?? name;
 
@@ -823,7 +822,7 @@ const handedTree: Decided<EdHostTree> = {
   windows,
   entry: name => handed(name) ? N.lstat(reach(name)) : null,
   scan: async () => refuse(),
-  names: refuse, preflight: refuse, rename: refuse, copy: refuse, removeAt: refuse, mkdir: refuse,
+  names: () => refuse(), preflight: () => refuse(), rename: () => refuse(), copy: () => refuse(), removeAt: () => refuse(), mkdir: () => refuse(),
   list: undefined, probe: undefined, version: undefined, mtime: undefined, checkedListedReads: undefined, readListed: undefined,
 };
 const handedFiles: Decided<EdHostFiles> = {
@@ -850,7 +849,7 @@ const handedFiles: Decided<EdHostFiles> = {
   resolve: shownName, truename: shownName, label: shownName,
   cwd: '/',
   tree: handedTree,
-  remove: refuse,
+  remove: () => refuse(),
   projectFiles: async () => refuse(),
   temp: undefined, entryIdentity: undefined, diagnosticIdentity: undefined, pathFromBytes: undefined,
   renameDestination: undefined, renameChecked: undefined,
@@ -881,8 +880,8 @@ function remoteFrameHost(): Decided<EdHost> {
     setClipboard(s) { this.clipboard = String(s); this.onClipboard?.(this.clipboard); },
     openUrl(target) {
       this.clipboard = target;
-      return this.onClipboard?.(target) ? 'Links do not open from this frame; the address is on the clipboard'
-        : 'Links do not open from this frame, and the address could not be put on the clipboard';
+      return this.onClipboard?.(target, ': the address, as links do not open from this frame')
+        ? 'Links do not open from this frame; the address is on the clipboard' : 'Links do not open from this frame';
     },
     onCspViolation() {},
     idle: f => setTimeout(f, 0),

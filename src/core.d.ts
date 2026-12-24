@@ -2782,8 +2782,9 @@ interface EdHost {
   sources?: Record<string, string>;
   clipboard?: string;
   setClipboard(s: string): void;
-  /* native: the clipboard goes to the terminal or the window; true once sent */
-  onClipboard?: ((s: string) => boolean) | null;
+  /* native: the clipboard goes to the terminal or the window; true once sent. WHAT follows the number of lines where
+     the program announces a copy (a frame attached over ssh) */
+  onClipboard?: ((s: string, what?: string) => boolean) | null;
   /* open TARGET (a URL, or an absolute file name) in the desktop's application: null when it is on its way,
      else why not. CONFIRMED: the user said to open a file whose type is not on the allow-list */
   openUrl(target: string, confirmed: boolean): string | null;

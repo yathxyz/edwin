@@ -225,6 +225,28 @@ test('host-native.ts: a frame of an SSH edwind runs no code of this machine', ()
   for (const local of [null, '/run/edwind.sock']) assert.deepEqual(host(local), ['proc', 'runProgram', 'modules']);
 });
 
+test('host-native.ts: a file dropped on a frame of an SSH edwind is known by its last name alone', () => {
+  const files = new Map([['/home/u/a/notes.txt', 'first'], ['/home/u/b/notes.txt', 'second'], ['/home/u/.local/state/edwin/storage.json', '{}'], ['/home/u/.profile', 'dot']]);
+  const dirs = new Set([...files.keys()].flatMap(f => f.split('/').map((_, i, all) => all.slice(0, i).join('/') || '/')));
+  const there = (p: string) => files.has(p) || dirs.has(p);
+  const ctx = vm.createContext({ EdFileCodec: { decode: (text: string) => ({ text }) }, __n: {
+    windows: () => false, env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/home/u', edwind: () => ['ssh://box/run/edwind.sock'],
+    realpath: (p: string) => there(p) ? p : null, stat: (p: string) => there(p) ? { dir: dirs.has(p) } : null, lstat: (p: string) => there(p) ? {} : null,
+    readFileBytes: (p: string) => files.get(p) ?? null,
+  } });
+  vm.runInContext(coreSource('scheme').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const H = ctx.EdNativeHost, host = H.createHost().files, plain = /plain edwin/;
+  const read = (name: string) => host.read(name);
+  assert.throws(() => read('./notes.txt'), plain);
+  assert.deepEqual(['a/notes.txt', 'b/notes.txt', 'a/notes.txt', '.profile'].map(f => H.handOver('/home/u/' + f, true)),
+    ['./notes.txt', './notes (2).txt', './notes.txt', './.profile']);
+  assert.deepEqual(['./notes.txt', 'notes (2).txt', './.profile'].map(read), ['first', 'second', 'dot']);
+  for (const given of ['/home/u/a', '/home/u/.local/state/edwin/storage.json', '/home/u/.config/edwin/init.scm']) assert.throws(() => read(H.handOver(given, true)), plain);
+  for (const guess of ['/home/u/a/notes.txt', '~/a/notes.txt', 'a/notes.txt', 'a/../notes.txt']) assert.throws(() => read(guess), plain);
+  assert.deepEqual([...host.list()], ['./notes.txt', './notes (2).txt', './.profile']);
+});
+
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
     __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },

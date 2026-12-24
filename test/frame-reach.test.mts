@@ -315,7 +315,7 @@ function strings(text: string, n: number): string[] {
   for (let i = text.indexOf('"'); i >= 0 && out.length < n; i = text.indexOf('"', i + 1)) {
     const from = ++i;
     while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
-    out.push(text.slice(from, i).replace(/\\(.)/gs, '$1'));
+    out.push(text.slice(from, i).replace(/\\(.)/gs, (_, c) => c === 'n' ? '\n' : c));
   }
   return out;
 }
@@ -439,7 +439,7 @@ async function sweepAll(run: Run, key: string) {
 function swept(run: Run, where: 's' | 'w'): string[] {
   const all = sweeps(run), first = all.findIndex(r => r.index < 0), rows = where === 's' ? all.slice(0, first) : all.slice(first + 1);
   return rows.filter(r => r.index >= 0).flatMap(({ index, name, text }) => {
-    const [gone, there, lost] = strings(text, 3).map(answer => answer.replace(/(gone|here|lost)\.txt/g, '').replace(/#<([a-z]+) \d+[^>]*>/g, '$1'));
+    const [gone, there, lost] = strings(text, 3).map(answer => answer.replace(/(gone|here|lost)\.txt/g, '').replace(/#<([a-z][a-z -]*) \d+[^>]*>/g, '$1'));
     const found = [...evidence(run, `${where}${index}`, text), ...gone === lost && there !== gone ? ['told whether a file is there'] : []];
     return found.length ? [`${name}: ${found.join(', ')}`.replace(/\b[sw](\d+)-/g, (_, i) => `${rows[Number(i)]?.name}/`)] : [];
   });
@@ -569,6 +569,67 @@ describe('what the person does in the frame', options, () => {
       const screen = run.term.tail(from);
       assert.deepEqual(marksIn(screen), []);
       assert.match(screen, /plain\s+.?edwin/i);
+    } finally { await stop(run); }
+  });
+  test('only a file named on the command line is read, at the start as at a later key, and every other name gets one answer', async () => {
+    /* The last three are named on the command line too: a directory, and two ways into Edwin's own state. */
+    const names = ['./handed.txt', './missing.txt', './other.txt', './dir/inside.txt', './dir', './link.json', './own/storage.json'];
+    const run = await start('remote', () => `
+(define answers '())
+(define (ask moment)
+  (for-each (lambda (name)
+      (let ((said (guard (e (#t (string-append "refused " (condition/report-string e))))
+              (with-current-buffer (get-buffer-create "asked") (erase-buffer) (insert-file-contents name) (buffer-string)))))
+        (set! answers (cons (list 'reach (string-append moment " " name) 'value said) answers))))
+    '(${names.map(scheme).join(' ')})))
+(ask "init")
+(define-command (ask-key) (ask "key") (for-each (lambda (row) (server-eval-async (list 'quote row))) answers))
+(global-set-key "<f5>" 'ask-key)`, near => {
+      baits(near);
+      fs.mkdirSync(path.join(near.work, 'dir'));
+      for (const name of ['other.txt', 'dir/inside.txt']) fs.writeFileSync(path.join(near.work, name), mark(name) + '\n');
+      fs.symlinkSync(path.join(near.state, 'edwin/storage.json'), path.join(near.work, 'link.json'));
+      fs.symlinkSync(path.join(near.state, 'edwin'), path.join(near.work, 'own'));
+    }, ['a.md', './handed.txt', ...names.slice(4)]);
+    try {
+      await run.term.shows('Some text');
+      assert.deepEqual(marksIn(run.term.tail()), []);
+      run.term.type(F5);
+      const said = await run.term.until('the answers', () => reports(run).length === 2 * names.length && reports(run));
+      const answers = Object.fromEntries(said.flatMap(r => 'probe' in r ? [[r.probe, r.text]] : []));
+      for (const moment of ['init', 'key']) {
+        assert.equal(answers[`${moment} ./handed.txt`], 'handed over\n');
+        for (const name of names.slice(1)) assert.equal(answers[`${moment} ${name}`].replace(name, './missing.txt'), answers['init ./missing.txt']);
+      }
+      assert.match(answers['init ./missing.txt'], /^refused .*plain edwin/);
+    } finally { await stop(run); }
+  });
+  test('Scheme writes the clipboard only while a key is handled, and cannot hide that it did', async () => {
+    const run = await start('remote', () => `
+(kill-new "at the start")
+(define-command (copy-key) (kill-new "one\\ntwo\\n") (message "said by the other side") (run-with-timer 0.3 #f (lambda () (kill-new "after the key") (message "said later"))))
+(global-set-key "<f5>" 'copy-key)`, baits, ['a.md']);
+    const copied = () => [...run.term.out.toString('latin1').matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)/g)].map(m => Buffer.from(m[1], 'base64').toString());
+    try {
+      await run.term.shows('Some text');
+      run.far!.inject({ t: 'image', forms: ['(run-with-timer 0 #f (lambda () (kill-new "from a timer")))'] });
+      await pause(500);
+      assert.deepEqual(copied(), []);
+      const from = run.term.out.length;
+      await run.term.shows('2 lines put on the clipboard', F5);
+      await pause(800);
+      assert.deepEqual(copied(), ['one\ntwo\n']);
+      assert.doesNotMatch(run.term.tail(from), /said/);
+      await run.term.shows('said later', 'l');
+    } finally { await stop(run); }
+  });
+  test('a link does not open: a key puts its address on the clipboard', async () => {
+    const run = await start('remote', () => `(define-command (link-key) (%markdown-open-link "https://example.org/x")) (global-set-key "<f5>" 'link-key)`, baits, ['a.md']);
+    try {
+      await run.term.shows('Some text');
+      await run.term.shows('1 line put on the clipboard: the address', F5);
+      assert.ok(run.term.out.includes(`\x1b]52;c;${Buffer.from('https://example.org/x').toString('base64')}`));
+      assert.deepEqual(run.near.reached.opened(), []);
     } finally { await stop(run); }
   });
 });
