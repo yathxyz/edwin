@@ -170,8 +170,18 @@ export function installStandaloneImage(configDir: string, loadInit: () => void, 
     report('local log unavailable', e);
     loadInit();
   }
-  EdSchemeDev.recordDefinitions = forms => {
-    if (!usable || replaying) return;
+  /* What every start runs by itself needs no entry, which would win over the file from then on: a buffer that
+     visits a file of the configuration folder, and the whole of a shipped file. */
+  const roots = [H.resolve(configDir), configRoot];
+  function runsAtStart({ buf, text }: EdSchemeRequest) {
+    if (!buf) return false;
+    if (buf.shippedConfig !== undefined) return text.length === buf.rope.length;
+    if (!buf.file) return false;
+    const dir = H.resolve(H.dirname(buf.file)), real = configuredDirectory(dir);
+    return roots.some(root => [dir, real].some(d => d === root || d.startsWith(root + '/')));
+  }
+  EdSchemeDev.recordDefinitions = (forms, req) => {
+    if (!usable || replaying || runsAtStart(req)) return;
     try { record(forms); }
     catch (e) { report('definitions were not recorded', e); }
   };

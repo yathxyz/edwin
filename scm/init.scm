@@ -1,7 +1,9 @@
 ;;; init.scm --- your settings, loaded after emacs.scm and evil.scm
 
-;; Change anything here, then :w to keep it in this browser and :so to
-;; apply it now.  :e evil.scm shows how every Vim key is defined.
+;; In a browser, change anything here, then :w to keep it there and :so to
+;; apply it now.  In a terminal or a window this is Edwin's own file: put your
+;; settings in ~/.config/edwin/init.scm, which runs after it.
+;; :e evil.scm shows how every Vim key is defined.
 ;; The layout follows the desktop configuration (init.el, init-evil.el,
 ;; init-completion.el): the same leader keys, the same settings.
 

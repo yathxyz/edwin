@@ -132,7 +132,8 @@ and groups chat, GPTel and infill usage by model, caller and backend.
 
 Standalone has its own Scheme image journal and checkpoints under
 `$XDG_STATE_HOME/edwin/scheme-image`. Definitions evaluated interactively
-replay after `init.scm`. `image-log`, `image-problems`, `image-compact`,
+replay after `init.scm`, except those run from a file in the configuration
+folder, which is its own record. `image-log`, `image-problems`, `image-compact`,
 `image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`,
 `image-generations`, `image-rollback` and `image-restart` manage that image.
 Rollback and restart relaunch Edwin after you save or discard any modified

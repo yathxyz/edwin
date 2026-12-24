@@ -4615,6 +4615,12 @@ Ed.prepareBrowserConfig = async () => {
 };
 const savedConfig = (name: string) => host.asyncFiles ? browserConfig.get(name)?.text ?? null
   : host.files ? null : Ed.Store.get(name);
+D('%own-init-file', '', "The name of the user's init.scm when the current buffer shows a shipped file that cannot be saved, else #f. Its directory is made when missing, as a file is visited only in one that exists.", () => {
+  const { dirs, files } = host;
+  if (cur().shippedConfig === undefined || cur().file || !dirs || !files) return false;
+  if (!files.exists(dirs.config)) files.tree?.mkdir(dirs.config);
+  return files.label(`${dirs.config}/init.scm`);
+});
 const missingConfig = (name: string) => `Missing shipped Scheme file: ${name}`;
 function loadConfig(name: string, lazy?: string | boolean) {
   const saved = savedConfig(name), orig = shipped(name);

@@ -2405,7 +2405,7 @@ interface EdSchemeDevelopment {
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
-  recordDefinitions?: (forms: SchemeValue[]) => void;
+  recordDefinitions?: (forms: SchemeValue[], req: EdSchemeRequest) => void;
   highlight(loc: EdSchemeLocation | null): void;
   sourceOrigin(buf: EdBuffer, offset: number, text: string): EdSchemeLocation;
   visitDebugSource(loc: EdSchemeLocation | null, check?: () => void): Promise<boolean>;

@@ -486,6 +486,7 @@ lib.mapAttrs (name: check:
     "native-save-recovery.test.mts"
     "native-history-order.test.mts"
     "native-history-record.test.mts"
+    "native-image.test.mts"
   ];
 
   # Ed.proc (src/proc.ts): child processes for the core's TypeScript in a served frame against a real edwind, with

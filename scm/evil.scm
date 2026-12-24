@@ -1196,6 +1196,10 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
   (interactive "<f><!>")
   (cond (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
         ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))
+        ((%own-init-file)
+         => (lambda (init)
+              (user-error "~a is Edwin's own; put your settings in ~a (:e ~a), which runs after it"
+                          (buffer-name) init init)))
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
