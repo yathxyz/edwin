@@ -179,6 +179,32 @@ test('a viewport deep in a long uniform wrap retains faces, hit mapping and the 
   assert.equal(D.posAt(frame, end.x, end.y).pos, text.length);
 });
 
+test('a long line with spaces breaks where a short one does and makes glyphs only for the rows it shows', async () => {
+  let seed = 7;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  let text = '';
+  while (text.length < 90_000) text += 'w'.repeat(random(20) ? random(12) : 130) + ' '.repeat(random(30) ? 1 : 1 + random(70));
+  const b = await show('long-words.txt', 'fundamental-mode', text, 0);
+  ev(`(evil-emacs-state) (do ((i 1 (+ i 100))) ((> i 50000)) (put-text-property i (+ i 7) 'face 'kw))`);
+  const fromCodePoint = String.fromCodePoint;
+  for (const pt of [0, 3, 45_000, 45_003, 80_123, text.length - 1, text.length]) {
+    b.pt = pt;
+    const line = Ed.renderBuffer(b, { ...Ed.windowState(E.sel).opts, runs: true, html: false, from: 0, count: 1 })[0];
+    const expected: { t: string; p: number; k: string }[][] = D.wrap(D.glyphsOf(line), 60);
+    let made = 0, m: Model;
+    String.fromCodePoint = (...cp) => { made++; return fromCodePoint(...cp); };
+    try { m = draw(); } finally { String.fromCodePoint = fromCodePoint; }
+    assert.ok(made < 2000, `${made} characters laid out one by one`);
+    assert.equal(D.posAt(frame, m.cursor!.x, m.cursor!.y).pos, pt);
+    const top = D.posAt(frame, 0, 0).pos, first = expected.findIndex(r => r[0].p === top);
+    for (let y = 0; y < 14 && first + y < expected.length; y++) {
+      const want = expected[first + y];
+      assert.equal(row(m, y).trimEnd(), want.map(g => g.t).join('').trimEnd());
+      want.forEach((g, x) => assert.equal(faceAt(m, x, y).fg === D.PALETTE[m.theme].kw, g.k === 'kw', `the face at ${g.p}`));
+    }
+  }
+});
+
 test('gj and gk step through wrapped text around a fold without exposing the selected hidden rows', async () => {
   const head = 'h'.repeat(70), hidden = 'private'.repeat(11), tail = 'z'.repeat(70);
   const b = await show('*wrapped selection*', 'fundamental-mode', [head, hidden, tail].join('\n'), head.length + 1 + 62);
