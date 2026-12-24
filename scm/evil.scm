@@ -639,6 +639,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (evil--join start count bang)))
 
 (put 'evil-ex-join 'evil-repeat 'abort)
+(put 'evil-ex-join 'evil-ex-count #t)
 
 (define evil-ex--signed-integer (regexp "-?\\d+"))
 

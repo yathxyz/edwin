@@ -292,6 +292,9 @@ On whole lines the first line and its indentation stay."
 (for-each (lambda (command) (put command 'input-at-origin #t))
           '(evil-shift-right evil-shift-left evil-indent))
 
+(for-each (lambda (command) (put command 'evil-ex-count #t))
+          '(evil-delete evil-yank evil-shift-right evil-shift-left))
+
 (define (evil--fill beg end save-place?)
   (call-with-checked-text-write
    (lambda ()

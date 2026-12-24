@@ -164,6 +164,18 @@ test('typing goes on after the text put by C-o p in Insert state', async () => {
   await check('foo\nx\n', [1, 0], 'y y i C-o p Z ESC', { text: 'foo\nZfoo\nx\n' });
 });
 
+test('a count after :d :y :> :j takes that many lines from the last line of the range', async () => {
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':d 3', { text: 'd\ne\n', reg: 'a\nb\nc\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':2,3d2', { text: 'a\nb\ne\n', reg: 'c\nd\n' });
+  await check('a\nb\nc\nd\ne\n', [4, 0], ':d 9', { text: 'a\nb\nc\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':y 2', { text: 'a\nb\nc\nd\ne\n', reg: 'a\nb\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':j3', { text: 'a b c\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':g/b/d 2', { text: 'a\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':1,3>2', { text: 'a\nb\n  c\n  d\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':2>>', { text: 'a\n    b\nc\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':d a 2', { text: 'c\nd\ne\n', reg: 'a\nb\n' });
+});
+
 test('J leaves no carriage return inside the joined line', async () => {
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], 'J', { text: 'a b\r\n\r\n  c\r\nd\r\n', at: [1, 1] });
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], '4 J', { text: 'a b c\r\nd\r\n' });

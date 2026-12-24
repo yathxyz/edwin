@@ -236,8 +236,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const m = commandName.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
   let name = m![1], rest = command.slice(name.length);
-  let bang = false;
-  if (/^[<>]+$/.test(name) && name.length > 1) { rest = name.slice(1) + rest; name = name[0]; }
+  let bang = false, shifts: number | null = null;
+  if (/^(<+|>+)$/.test(name)) { shifts = name.length; name = name[0]; }
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
   let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
@@ -255,6 +255,14 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   Ed.requireLocalReplay(e!.cmd);
+  // :d 3 and :2,4y a 3 take that many lines from the last line of the range.
+  const counted = L.prop(e!.cmd, 'evil-ex-count') && /^([a-zA-Z"\-_+*]?)\s*(\d+)\s*$/.exec(arg);
+  if (counted) {
+    if (!+counted[2]) signal('user-error', 'E939: Positive count required');
+    const from = lines ? lines[1] : Ed.lineNo(b.rope, b.pt);
+    lines = [from, Math.max(from, Math.min(from + Number(counted[2]) - 1, Ed.lineNo(b.rope, Ed.lastLineStart(b.rope))))];
+    arg = counted[1];
+  }
   if (discard && !range && s === line) {
     if (e!.full === 'quit' && e!.cmd === intern('evil-quit') && bang && !arg) {
       await discard(); return;
@@ -268,10 +276,11 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       await discard(typeof code === 'number' ? code & 255 : 1); return;
     }
   }
-  const saved = E.ex;
+  const saved = E.ex, prefix = E.prefixArg;
+  if (shifts) E.prefixArg = shifts;
   E.ex = { owner: b, lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
   try { await ((truthy(L.prop(e!.cmd, 'ex-project')) && Ed.runInlineCommand(e!.cmd)) || Ed.callInteractively(e!.cmd)); }
-  finally { E.ex = saved; }
+  finally { E.ex = saved; E.prefixArg = prefix; }
 }
 EC.exExecute = exExecute;
 const runEx = D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) =>
