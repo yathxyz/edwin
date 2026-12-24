@@ -217,6 +217,23 @@ test('a change hook that kills the selected buffer from another one leaves a liv
   assert.equal(ed.E.current, ed.E.win);
 });
 
+test('no scope and no batch of edits goes on in a buffer that its change hook killed', async () => {
+  const kill = (hook: string, when = '#t') => ev(`(define (kill-it . _) (when ${when} (remove-hook! '${hook} kill-it) (set-buffer-modified-p #f) (kill-buffer (current-buffer)))) (add-hook! '${hook} kill-it)`);
+  const doomed = async (text = '') => { await fresh(); ev('(switch-to-buffer (get-buffer-create "short-lived"))'); if (text) ev(`(insert "${text}")`); return ed.E.current; };
+  const left = (b: object) => { assert.ok(!ed.E.buffers.includes(b)); assert.ok(ed.E.buffers.includes(ed.E.current)); assert.equal(ed.E.current.text, ''); };
+  for (const form of ['(save-excursion (insert "X"))', '(with-current-buffer (current-buffer) (insert "X"))']) {
+    const b = await doomed(); kill('before-change-functions');
+    assert.throws(() => ev(form), /change hook killed/); left(b);
+  }
+  let b = await doomed('abc'); kill('after-change-functions');
+  assert.throws(() => ev('(begin (apply-buffer-edits! (vector (vector 1 4 ""))) (insert "elsewhere"))'), /change hook killed/); left(b);
+  b = await doomed('abc'); kill('before-change-functions', '(= (point-max) 1)');
+  const seen: unknown[] = [], applied = ed.Ed.hooks.applied;
+  ed.Ed.hooks.applied = (_b: unknown, ops: unknown) => { seen.push(ops); };
+  try { assert.throws(() => ed.Ed.applyOps(b, [[0, 3, ''], [0, 0, 'Z']]), /change hook killed/); } finally { ed.Ed.hooks.applied = applied; }
+  assert.deepEqual(seen, [[[0, 'abc', '']]], 'the edit made before the hook ended the batch is handed on'); left(b);
+});
+
 test('the change hooks after the one that killed the buffer do not run in another buffer', async () => {
   await fresh();
   ev('(switch-to-buffer (get-buffer-create "short-lived"))');

@@ -30,7 +30,7 @@
 
 (define-record-type <agent-tree>
   (agent-tree--make agent buffer from rows under folds texts drawn tops ranges head revision total notice items new
-                    mail sent search fault busy? columns era seen replaced?)
+                    mail sent search fault busy? columns era seen replaced? day)
   agent-tree--tree?
   (agent agent-tree--agent)
   (buffer agent-tree--buffer)
@@ -56,7 +56,8 @@
   (columns agent-tree--columns agent-tree--columns!)
   (era agent-tree--era agent-tree--era!)                ; counts the times that what was asked for was dropped
   (seen agent-tree--seen agent-tree--seen!)             ; the revision up to which every new row was taken in: polls go on from it
-  (replaced? agent-tree--replaced? agent-tree--replaced!)) ; the lines are of a history that was replaced since
+  (replaced? agent-tree--replaced? agent-tree--replaced!) ; the lines are of a history that was replaced since
+  (day agent-tree--day agent-tree--day!))               ; the day it was drawn on: a time of today is shown without its date
 
 (defvar-local agent-tree--state #f "The agent whose history this buffer shows.")
 (define agent-tree--page 256)
@@ -186,6 +187,7 @@
          (if (every (lambda (k) (= (vector-ref at k) (vector-ref now k))) '(0 1 2)) ""
              (format #f "~a ~a " (vector-ref at 2) (vector-ref agent-tree--months (vector-ref at 1))))
          (two (vector-ref at 3)) ":" (two (vector-ref at 4))))))
+(define (agent-tree--today) (vector-ref (decode-wall-time (current-time) 'local) 2))
 (define (agent-tree--span ms)
   (let ((s (max 0 (inexact->exact (round (/ ms 1000))))))
     (cond ((< s 60) (format #f "~as" s))
@@ -546,6 +548,7 @@
       (for-each (lambda (key) (unless (hash-table-contains? keys key) (hash-table-delete! drawn key))) (hash-table-keys drawn))
       (agent-tree--items! t (map car laid))
       (agent-tree--columns! t width)
+      (agent-tree--day! t (agent-tree--today))
       (for-each (lambda (p) (set-window-point! (car p) (agent-tree--start (agent-tree--last-key t)))) following)
       (when to (goto-char (agent-tree--start (agent-tree--shown t to))))
       (when (agent-tree--at-last? t) (agent-tree--new! t 0))
@@ -625,7 +628,8 @@
             ;; Nothing to draw: the same history and head, no call whose time runs, and all of it drawn at this width and read.
             (still? (and (string=? (vector-ref page 0) (agent-tree--seen t)) (string=? (vector-ref page 0) (agent-tree--revision t))
                          (equal? (vector-ref page 5) (agent-tree--head t)) (equal? (vector-ref page 7) (agent-tree--notice t))
-                         (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))))
+                         (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))
+                         (eqv? (agent-tree--day t) (agent-tree--today))))
             (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
        (define (done revision)
          (agent-tree--busy! t #f) (agent-tree--seen! t revision)
@@ -772,7 +776,7 @@
         (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (unless (agent-tree--busy? shown) (agent-tree--poll shown)))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
-                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f)))
+                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f #f)))
           (with-current-buffer buffer (setq-local agent-tree--state t))
           (switch-to-buffer buffer)
           (let ((read? #f))

@@ -3109,7 +3109,9 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
         if (live && !bufferLive(b)) break;
       }
     });
-  } finally { b.pin = pin; }
+  }
+  catch (e) { publishEdits(b, out, eff); throw e; }   // what was applied before a hook ended the batch
+  finally { b.pin = pin; }
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
@@ -9385,6 +9387,7 @@ globalThis.Ed = {
   applyCheckedExcerptOps, checkDocumentRange, joinDocumentOps,
   applyCursorEdits,
   applyBufferEdits,
+  checkHookLeft,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,

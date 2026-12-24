@@ -1332,30 +1332,32 @@ CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was
 });
 for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode'])
   CMD(mode, '', '', `Switch the current buffer to ${Ed.MODE_NAMES[mode]} mode.`, () => Ed.switchMajorMode(cur(), mode));
+/* What is current after a scope that began in B, a live buffer then if LIVE. */
+const currentAgain = (b: EdBuffer, live: boolean) => { E.current = live && !Ed.bufferLive(b) ? E.win! : b; };
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
-  const b = cur(), p = b.pt, w = E.current;
+  const b = cur(), p = b.pt, w = E.current, live = Ed.bufferLive(w);
   try { return L.apply(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { currentAgain(w, live); if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 });
 D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([bufArg, f]) => {
-  const saved = E.current;
+  const saved = E.current, live = Ed.bufferLive(saved);
   E.current = Ed.toBuffer(bufArg);
-  try { return L.apply(f, []); } finally { E.current = saved; }
+  try { return L.apply(f, []); } finally { currentAgain(saved, live); }
 });
 /* The called Scheme thunk must share its caller's timeslices and dynamic extent. */
 const saveExcursion = L.S.gref('%save-excursion') as SchemeProcedure;
 saveExcursion.slicesCalls = true;
 saveExcursion.gen = function* ([f]) {
-  const b = cur(), p = b.pt, w = E.current;
+  const b = cur(), p = b.pt, w = E.current, live = Ed.bufferLive(w);
   try { return yield* L.S.applyG(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { currentAgain(w, live); if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 };
 const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
 withCurrentBuffer.slicesCalls = true;
 withCurrentBuffer.gen = function* ([bufArg, f]) {
-  const saved = E.current;
+  const saved = E.current, live = Ed.bufferLive(saved);
   E.current = Ed.toBuffer(bufArg);
-  try { return yield* L.S.applyG(f, []); } finally { E.current = saved; }
+  try { return yield* L.S.applyG(f, []); } finally { currentAgain(saved, live); }
 };
 
 /* ---------- windows ---------- */
@@ -3613,7 +3615,9 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoi
     delta += text.length - (z - a);
   }
   const finish = L.absent(place) ? undefined : L.toFn(place);
+  const live = Ed.bufferLive(b);
   Ed.applyBufferEdits(b, patches, pin, finish && (() => { L.callProc(finish, []); }));
+  if (live) Ed.checkHookLeft(b);
   return false;
 });
 

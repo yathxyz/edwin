@@ -477,7 +477,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -643,6 +643,7 @@ function onOpened(msg: SyncOpenedMsg) {
 /* ---------- local edits (R7.12, R6.15) ---------- */
 /* The undo group of the change a command is making in B: one per command, shared by an Evil insert
    session and by a run of self-inserts (R6.15). */
+let groupCount = 0;   // of every shared buffer: one closed and opened again must not use its numbers twice
 function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
@@ -651,7 +652,7 @@ function groupFor(b: SyncBuffer) {
   const w = E.sel, window = w?.buffer === b && (globalThis.EdCursors?.count(w) ?? 1) > 1 ? w.id : undefined;
   const selfRun = window === undefined && isSelf && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
   const cont = s.g !== undefined && s.gWindow === window && ((inSession && s.gSession) || selfRun);
-  if (!cont) { s.g = ++s.gCount; s.gRun = 0; } else s.gRun!++;
+  if (!cont) { s.g = ++groupCount; s.gRun = 0; } else s.gRun!++;
   s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = isSelf; s.gWindow = window;
   return s.g!;
 }
@@ -674,7 +675,7 @@ function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
-  const u = undo || { g: inlineInsertion === b ? ++s.gCount : groupFor(b) };
+  const u = undo || { g: inlineInsertion === b ? ++groupCount : groupFor(b) };
   if (inlineInsertion === b) s.g = undefined;
   if (!undo) {
     const guard = s.guarded;
@@ -1141,7 +1142,8 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
       from = Math.min(from, g.from);
     }
   }
-  const cid = sync.cid, next = b.sync.gCount;
+  const cid = sync.cid, next = groupCount;
+  groupCount += moves.length;
   // Capture immutable ops and tags. Incoming edits replace pending ops arrays; acks and trimming
   // can mutate the live history array and group metadata but cannot mutate this snapshot.
   const items: SyncHistItem[] = b.hist.slice(from - floor);
@@ -1217,7 +1219,6 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
 function shortSharedMove(b: SyncBuffer, move: SharedMove) {
   const step = planShared(b, [move]).step(0, false).next();
   if (!step.done) throw new Error('Synchronous shared undo suspended');
-  if (step.value.tag) b.sync.gCount++;
   applySharedStep(b, move, step.value);
   return !!step.value.tag;
 }
@@ -1269,7 +1270,6 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   // A single large group is still atomic, just like a direct undo.
   const steps = await planSharedRoute(planShared(b, moves), moves.length, check);
   check();
-  s.gCount += moves.length;
   for (let i = 0; i < moves.length; i++) {
     if (i) {
       await nextSharedTurn();
@@ -2912,10 +2912,10 @@ function exportPending() {
     : out;
 }
 function restorePendingGroups(b: SyncBuffer) {
-  const { inflight, queue, sync: s } = b;
+  const { inflight, queue } = b;
   for (const batch of inflight ? [inflight, ...queue] : queue) {
     const { g } = batch.undo;
-    if (typeof g === 'number') s.gCount = Math.max(s.gCount, g);
+    if (typeof g === 'number') groupCount = Math.max(groupCount, g);
     recordShared(b, g);
   }
 }

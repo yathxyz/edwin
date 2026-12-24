@@ -205,3 +205,9 @@ test('A’s undo removes only text that A wrote, whatever other writers undo or 
     }
   }), { ...params, examples: [] });
 });
+test('batches that falsely claim to undo another are read once, not once for each of the others', () => {
+  const hist: UndoBatch[] = [{ ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'Y']], cid: 'B', undo: { g: 1 } }];
+  let text = 'XY';
+  for (let i = 0; i < 200; i++) { hist.push({ ver: 3 + i, ops: [[text.length, '', 'b']], cid: 'B', undo: { g: 2 + i, of: 1 } }); text += 'b'; }
+  assert.equal(undoneBy(hist, text), text.slice(1));
+});

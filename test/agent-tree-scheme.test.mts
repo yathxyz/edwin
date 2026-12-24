@@ -158,6 +158,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.tick(); for (let i = 0; i < 5; i++) assert.equal(await laid(), 0);
     tree.says('One more thing'); assert.equal(await laid(), 1); assert.match(s.text(), /One more thing/); assert.equal(await laid(), 0);
     tree.head = { ...tree.head, name: 'Other work' }; assert.equal(await laid(), 1); assert.match(s.text(), /Other work/); assert.equal(await laid(), 0);
+    s.L.evalText('(agent-tree--day! (agent-tree--here) 0)'); assert.equal(await laid(), 1, 'times get their date when the day is over'); assert.equal(await laid(), 0);
     tree.head = { ...tree.head, state: 'running' }; assert.equal(await laid(), 1); assert.equal(await laid(), 1, 'the time of a running call moves on');
     tree.head = { ...tree.head, state: 'idle' }; assert.equal(await laid(), 1); assert.equal(await laid(), 0);
   });

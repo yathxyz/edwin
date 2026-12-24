@@ -328,7 +328,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
       pending = pending ? compose(inv, pending) : inv;
       real = after; continue;
     }
-    let cancelled = false;
+    let cancelled = false, undo = b.undo;
     /* An undo of a group whose batches all lie in out cancels with them: the real text after it is the
        reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
        The tag alone proves nothing: another writer chose it, the group may have begun before the walk, and an
@@ -346,7 +346,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
           }
           red = r.text;
           cancelled = true;
-        }
+        } else undo = { g: b.undo.g };   // an ordinary batch from here on: each nested walk would try it again
       }
     }
     if (!cancelled) {
@@ -356,10 +356,10 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
         const [bp, pp] = transform(op, pending);
         if (deletes(pp) < was) partial = true;
         const ops = toOps(bp, red);
-        texts.push(red); out.push({ ops, cid: b.cid, undo: b.undo });
+        texts.push(red); out.push({ ops, cid: b.cid, undo });
         red = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(red, ops, false) : apply(red, ops);
         pending = pp;
-      } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo: b.undo }); red = after; }
+      } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo }); red = after; }
     }
     real = after;
   }
