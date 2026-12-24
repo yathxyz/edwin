@@ -57,6 +57,16 @@ test('a legacy welcome rejects boot instead of leaving an online, unready frame'
   assert.ok(!states.includes('online'));
 });
 
+test('only a frame that booted as one may connect without booting', { timeout: 20000 }, async t => {
+  const transport = () => { throw new Error('offline'); };
+  const standalone = freshFrame().Ed, frame = freshFrame().Ed;
+  t.after(() => { standalone.sync.shutdown(); frame.sync.shutdown(); });
+  standalone.boot();
+  await assert.rejects(standalone.bootServed({ transport }), /already booted/);
+  frame.bootFrame();
+  await assert.rejects(frame.bootServed({ sources: {}, transport }), /already booted from other sources/);
+});
+
 test('an epoch change halfway through boot rejects the obsolete frame without applying the new image', { timeout: 5000 }, async () => {
   const { Ed, L } = freshFrame();
   const epochs: unknown[] = [];
@@ -1153,6 +1163,156 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   assert.equal(await serverText(id), '1keep23\n');
 });
 
+/* edwind journals a batch, but its answer is lost with the connection; the keys typed after it wait in the queue. */
+async function loseAnswer(t: TestContext, id: string, b: EdwinCore) {
+  const sock: FakeSocket = sync.sock, receive = sock.onmessage!;
+  sock.onmessage = event => { const m = JSON.parse(event.data); if (m.buf !== id || m.t === 'moved') receive(event); };
+  t.after(() => { sock.onmessage = receive; });
+  const ver = b.sver;
+  await type('A one'); await keys('ESC');
+  assert.ok(b.inflight && b.queue.length, 'one batch in flight, the later keys behind it');
+  const c = await client();
+  t.after(() => c.close());
+  for (let o; (o = await c.open(id)).ver === ver;) await new Promise(r => setTimeout(r, 10));
+  return c;
+}
+const restart = async () => {
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+};
+const setAside = (b: EdwinCore) => E.buffers.filter((x: EdwinCore) => x.name.startsWith(`${b.name}~offline-`)).length;
+
+test('keys typed while edwind restarts stay when the answer to the batch before them was lost', { timeout: 60000 }, async t => {
+  const id = note('restart-lost-ack.md', 'keep\n'), b = await sync.open(id); show(b);
+  await loseAnswer(t, id, b);
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  await type('A two'); await keys('ESC');
+  assert.equal(b.text, 'keep one two\n');
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+  await settled(b);
+  assert.equal(b.text, 'keep one two\n');
+  assert.equal(await serverText(id), 'keep one two\n');
+  assert.equal(setAside(b), 0);
+  /* The undo steps from before the restart are still there. */
+  await keys('u'); await settled(b);
+  assert.equal(await serverText(id), 'keep one\n');
+  await keys('u'); await settled(b);
+  assert.equal(await serverText(id), 'keep\n');
+});
+
+test('another writer between the lost answer and the restart: both texts stay, each once', { timeout: 60000 }, async t => {
+  const id = note('restart-two-writers.md', 'keep\n'), b = await sync.open(id); show(b);
+  const c = await loseAnswer(t, id, b), before = await c.open(id);
+  await c.edit(id, before.ver!, [[0, '', 'Theirs ']]);
+  await restart();
+  await settled(b);
+  assert.equal(b.text, 'Theirs keep one\n');
+  assert.equal(await serverText(id), b.text);
+  assert.equal(setAside(b), 0);
+});
+
+test('a restarted edwind with another history under the same version numbers does not replay it', { timeout: 60000 }, async t => {
+  const id = note('restart-other-history.md', 'keep\n'), b = await sync.open(id); show(b);
+  await type('A one'); await keys('ESC'); await settled(b);
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  await type('A two'); await keys('ESC');
+  const buffers = path.join(dir.dirs.state, 'buffers'), journal = fs.readdirSync(buffers).map(f => path.join(buffers, f))
+    .find(f => f.endsWith('.jsonl') && fs.readFileSync(f, 'utf8').includes(id))!;
+  const was = fs.readFileSync(journal, 'utf8');
+  fs.writeFileSync(journal, was.replaceAll('" "', '"_"').replaceAll('"o"', '"0"')); assert.notEqual(fs.readFileSync(journal, 'utf8'), was);
+  const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m));
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+  await settled(b);
+  off();
+  assert.equal(b.text, await serverText(id));
+  assert.equal(setAside(b), 1, 'what was typed is kept beside it');
+  assert.deepEqual(kept.map(m => [m.buf, m.copy.text, m.why, m.base]), [[id, 'keep one two\n', 'snapshot', 'keep one\n']]);
+});
+
+test('two texts of one page set aside in the same second are two buffers', { timeout: 20000 }, async t => {
+  const id = note('aside-twice.md', 'keep\n'), b = await sync.open(id); show(b);
+  const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m)); t.after(off);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const [text, code] of [['one', 'stale_base'], ['two', 'read_only']]) {
+    const sock: FakeSocket = sync.sock, send = t.mock.method(sock, 'send', () => {}); // edwind never gets these edits
+    await type('A' + text); await keys('ESC');
+    send.mock.restore();
+    sock.onmessage!({ data: JSON.stringify({ t: 'error', buf: id, code, msg: 'refused' }) });
+    await settled(b);
+    assert.equal(b.text, 'keep\n');
+  }
+  assert.deepEqual(kept.map(m => [m.copy.text, m.why, m.base]), [['keepone\n', 'diverged', 'keep\n'], ['keeptwo\n', 'read-only', 'keep\n']]);
+  assert.notEqual(kept[0].copy, kept[1].copy);
+});
+
+for (const [how, why] of [['killed', 'gone'], ['refused', 'gone'], ['unseen', 'snapshot'], ['recreated', 'snapshot']])
+  test(`typed text edwind never confirmed is kept aside: ${how}`, { timeout: 20000 }, async t => {
+    const id = note(`aside-${how}.md`, 'keep\n'), b = await sync.open(id); show(b);
+    const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m)); t.after(off);
+    const sock: FakeSocket = sync.sock, send = t.mock.method(sock, 'send', () => {}); // edwind never gets the edit
+    const receive = (m: Msg) => sock.onmessage!({ data: JSON.stringify({ buf: id, ...m }) });
+    await type('A one'); await keys('ESC');
+    if (how === 'killed') {
+      receive({ t: 'edits', ver: b.sver + 2, ops: [[0, '', 'x']], by: { kind: 'frame' } });
+      const opening = assert.rejects(sync.open(id), { code: 'no_buffer' }); // An open on its way when the buffer goes.
+      receive({ t: 'killed' }); await opening;
+    } else {
+      receive({ t: 'edits', ver: b.sver + 2, ops: [[0, '', 'x']], by: { kind: 'frame' } }); // One is missing: the frame opens the buffer again.
+      const rid = b.sync.opening; assert.ok(rid);
+      if (how === 'refused') receive({ t: 'error', rid, code: 'no_buffer', msg: 'no buffer' });
+      else {
+        /* The text of the last acknowledged version: two versions on, where the edit may have been made and undone,
+           or in the journal of another buffer. */
+        const ver = how === 'unseen' ? b.sver + 2 : b.sver, incarnation = how === 'unseen' ? b.sync.incarnation : 'other.1';
+        receive({ t: 'snap', rid, ver, text: 'keep\n', meta: { incarnation } }); receive({ t: 'opened', rid, ver, incarnation });
+        assert.equal(b.text, 'keep\n'); assert.equal(b.inflight, null);
+      }
+    }
+    send.mock.restore();
+    assert.deepEqual(kept.map(m => [m.buf, m.copy.text, m.why, m.base]), [[id, 'keep one\n', why, 'keep\n']]);
+    assert.ok(Ed.bufferLive(kept[0].copy));
+    sync.close(id);
+  });
+
+test('a file that moves while its last keys are unconfirmed keeps them and their undo steps', { timeout: 20000 }, async t => {
+  const id = note('moving.md', 'keep\n'), b = await sync.open(id); show(b);
+  const c = await loseAnswer(t, id, b); await c.open(id);
+  const to = id.replace('moving', 'moved'), aside = E.buffers.length;
+  const r = await c.call('rename-file', [{ src: id, dst: to }]); assert.ok(!r.error, JSON.stringify(r));
+  await until(() => b.id === to, 'moved'); await settled(b);
+  assert.equal(b.text, 'keep one\n'); assert.equal(await serverText(to), 'keep one\n');
+  assert.equal(E.buffers.length, aside, 'nothing set aside');
+  await keys('u'); await settled(b); assert.equal(await serverText(to), 'keep\n');
+});
+
+test('a late refusal of a batch no longer in flight and a late answer to another open change nothing', { timeout: 20000 }, async () => {
+  const id = note('late-refusal.md', 'keep\n'), b = await sync.open(id); show(b);
+  await type('A one'); await keys('ESC'); await settled(b);
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'error', buf: id, seq: 0, code: 'read_only', msg: 'journal write failed' }) });
+  assert.equal(b.readOnly, false);
+  sync.sock.onmessage({ data: JSON.stringify({ t: 'moved', rid: 'of-another-open', buf: id, to: 'elsewhere.md' }) });
+  assert.equal(b.id, id);
+  await type('A two'); await keys('ESC'); await settled(b);
+  assert.equal(await serverText(id), 'keep one two\n');
+});
+
+test('text that edwind had not yet saved when it ended reaches the file after the restart, without another key', { timeout: 60000 }, async () => {
+  const id = note('restart-save.md', 'keep\n'), b = await sync.open(id), file = path.join(dir.dirs.notes, id); show(b);
+  await type('A last'); await keys('ESC'); await settled(b);
+  await stopEdwind(child);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep\n', 'edwind ended before the save was due');
+  await until(() => sync.state !== 'online', 'offline');
+  child = await startEdwind(dir);
+  await until(() => fs.readFileSync(file, 'utf8') === 'keep last\n', 'the save', 15000);
+  await until(() => sync.state === 'online', 'online again', 15000);
+});
+
 test('requests fail before the close event when the transport is closing or closed', { timeout: 5000 }, async t => {
   const b = await sync.open(note('closing.md', 'keep\n'));
   t.after(() => sync.close(b));
@@ -1658,10 +1818,14 @@ test('an attached REPL keeps its last value across source evaluations and releas
   assert.match(afterClose.error?.report, /no longer retained/);
 });
 
-test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async () => {
+test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async t => {
   const id = note('e.md', 'safe\n');
   const b = await sync.open(id); show(b);
-  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: 1, ops: [[999, '', 'x']], undo: { g: 1 } }));
+  /* The edit reaches edwind damaged. */
+  const sock: FakeSocket = sync.sock, send = sock.send.bind(sock);
+  const damaged = t.mock.method(sock, 'send', (raw: string) => { const m = JSON.parse(raw); send(m.t === 'edit' ? JSON.stringify({ ...m, ops: [[999, '', 'x']] }) : raw); });
+  Ed.applyOps(b, [[0, '', 'x']], 'local');
+  damaged.mock.restore();
   await until(() => /refused an edit/.test(messages()), 'bad_edit reported');
   await settled(b);
   assert.equal(b.text, 'safe\n'); assert.equal(b.shared, true);

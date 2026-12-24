@@ -1390,18 +1390,22 @@ CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one 
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
+const windowArg = (w: SchemeValue): EdWindow => w instanceof Ed.Window ? w : signal('wrong-type-argument', 'expected a window, got', w);
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
-  const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
-  if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
-  if (preview) Ed.scheduleRender();
-  const rows: SchemeValue[] = [];
-  for (const w of windows) {
-    if (!w.el) continue;
-    const r = w.el.getBoundingClientRect();
-    rows.push([w, r.left, r.top, r.right, r.bottom]);
-  }
-  return listOf(rows);
+  return listOf(Ed.display.windowRects().map(r => [r.win, r.left, r.top, r.right, r.bottom] as SchemeValue));
 });
+D('exchange-windows', 'WINDOW OTHER', 'Let two windows of the selected tab change places.', ([a, b]) => { Ed.exchangeWindows(windowArg(a), windowArg(b)); return false; });
+D('move-window-to-edge', 'WINDOW EDGE', 'Give WINDOW the whole left, right, top or bottom edge of the frame.', ([w, edge]) => {
+  const at = ['left', 'right', 'top', 'bottom'].indexOf(edge instanceof Sym ? edge.name : '');
+  if (at < 0) signal('wrong-type-argument', 'expected left, right, top or bottom, got', edge);
+  Ed.moveWindowToEdge(windowArg(w), at < 2 ? 'h' : 'v', at % 2 === 0);
+  return false;
+});
+D('resize-window', 'WINDOW COLUMNS ROWS [REPEAT]', 'Make WINDOW larger, or smaller for negative numbers, at the expense of the windows beside it. With REPEAT, for a command bound to a key, the same command again is the same step to undo.', ([w, cols, rows, repeat]) => {
+  Ed.display.resizeWindow(windowArg(w), num(cols), num(rows), truthy(repeat));
+  return false;
+});
+CMD('balance-windows', '', '', 'Share the room of the frame equally between its windows again (C-w =).', () => { Ed.display.balanceWindows(); return false; });
 alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
 
 /* ---------- keymaps ---------- */
@@ -1510,6 +1514,9 @@ const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Cal
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
+  // From a live evaluation, the command runs in the command loop's place: it may ask at any time, and is waited for.
+  const turn = L.S.canSuspendHere() ? Ed.keyTurn() : null;
+  if (turn) { yield new L.S.Block(turn.granted, 'the command loop'); turn.asked = true; }
   const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
   if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
   if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
@@ -1533,10 +1540,10 @@ interactiveCall.gen = function* ([c]) {
       : spec === undefined || spec === false || spec === L.UNSPEC ? [] : arr(spec);
     return yield* L.S.applyG(f, values);
   }
-  if (!args) return Ed.callInteractively(c);
   // Host commands keep their direct entry: it may own an asynchronous request
   // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
-  return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  const result = !args ? Ed.callInteractively(c) : f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+  return (turn && (result as unknown) instanceof Promise ? yield new L.S.Block(result as unknown as Promise<SchemeValue>, L.cmdName(c)) : result) as SchemeValue;
 };
 function syncSpec(spec: string) {
   const b = cur(), out: SchemeValue[] = [];
@@ -1631,12 +1638,12 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
 blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
-  const as = Ed.startKeyRead(), owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked, owner = E.frame || E.implicit, saved = owner.prompt, mine = L.absent(prompt) ? '' : str(prompt);
   owner.prompt = mine;
   let shown = true;
   const hide = () => { if (shown && owner.prompt === mine) owner.prompt = saved; shown = false; };
   try {
-    const key = await Ed.nextKey({ as, hide }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
+    const key = await Ed.nextKey({ as, hide, raw: true }), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
     return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
   } finally { hide(); }
 });
@@ -1815,9 +1822,8 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (exact) return exact.exact ??= [input];
       return groups[source(input)]?.keys ?? (all ??= groups.length === 1 ? groups[0].keys : groups.flatMap(g => g.keys));
     };
-    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
     let cleanup: SchemeProcedure | undefined, normalize: SchemeProcedure | undefined, selected: string | null = null;
-    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true, cancel,
+    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true,
       label: key => rows.get(key)!.row[1],
       group: groups.length > 1 ? key => rows.get(key)!.group : undefined,
       onExit: () => { if (cleanup) L.apply(cleanup, []); },
@@ -1862,18 +1868,11 @@ blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OP
       if (m) { m.status = text === false ? undefined : ` [${str(text)}]`; Ed.scheduleRender(); }
       return false;
     };
-    const answer = Ed.readMini(str(prompt), '', complete, opts);
-    try {
-      if (active() && !L.absent(setup)) {
-        const stop = L.apply(L.toFn(setup), [publish, status]);
-        if (!L.absent(stop)) cleanup = L.toFn(stop);
-      }
-    } catch (error) {
-      cancel.onCancel?.();
-      await answer.catch(() => {});
-      throw error;
-    }
-    return rows.get(await answer)?.row[2] ?? false;
+    if (!L.absent(setup)) opts.onOpen = () => {
+      const stop = L.apply(L.toFn(setup), [publish, status]);
+      if (!L.absent(stop)) cleanup = L.toFn(stop);
+    };
+    return rows.get(await Ed.readMini(str(prompt), '', complete, opts))?.row[2] ?? false;
   });
 
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
@@ -3368,7 +3367,7 @@ function prepareList(view: EdBuffer, single: boolean, ctx: EdLifecycleContext): 
         const rest = targets.slice(i + 1);
         const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? ` +
           `(y, n, !${rest.length ? ' also saves ' + labels(rest) : ''}, or q) `;
-        const as = Ed.startKeyRead();
+        const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
         for (;;) {
           const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true, as))?.toLowerCase();
           checkPending(target, true);
@@ -3835,7 +3834,7 @@ function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
           const choose: SchemeProcedure = async ([policy]) => {
             if (!active || asked) return signal('user-error', 'No active exit choice');
             asked = true;
-            const as = Ed.startKeyRead();
+            const keys = Ed.askKeys(), as = keys instanceof Promise ? await keys : keys;
             for (;;) {
               const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true, as))?.toLowerCase();
               check();
@@ -4176,7 +4175,7 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
 async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false, cancel?: EdPromptCancel) {
-  const as = Ed.startKeyRead();
+  const asked = Ed.askKeys(), as = asked instanceof Promise ? await asked : asked;
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
     const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly, as));
@@ -4536,8 +4535,9 @@ CMD('ignore', '', '', 'Do nothing.', () => false);
 D('frame-released-key', '', 'Key the frame releases to the containing application.', () => E.leaderKey);
 
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
-/* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
-   native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
+/* "lazy" keeps shipped config out of the buffer list. "after-snapshot" too, and a host that defers the
+   user's init loads it with Ed.loadDeferredConfig, once its own part is in place. Markdown loads its main
+   mode on first use. */
 const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'after-snapshot'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
@@ -4550,6 +4550,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'], ['save-place.scm', 'lazy'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['ai-commands.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
+const bootErrors: string[] = Ed.bootErrors = [];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
@@ -4621,7 +4622,7 @@ function loadDeferredConfig() {
   deferredConfig = undefined;
   for (const name of names) {
     const error = loadConfig(name, true);
-    if (error) Ed.message(error);
+    if (error) { bootErrors.push(error); Ed.message(error); }
   }
 }
 Ed.loadDeferredConfig = loadDeferredConfig;
@@ -4745,8 +4746,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const msgs = Ed.getBufferCreate('*Messages*'); msgs.readOnly = true;
   const scratch = Ed.getBufferCreate(SCRATCH_NAME);
   startupScratch = { buffer: scratch, ver: scratch.ver, mode: scratch.mode, pending: true };
-  const errors = [];
-  if (browserConfigError) errors.push(browserConfigError);
+  if (browserConfigError) bootErrors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) {
     if (host.bootIncludes && !host.bootIncludes(name)) continue;
     if (lazy === 'after-snapshot' && opts.deferUserInit) {
@@ -4760,22 +4760,22 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
         L.defvar('markdown-mode-hook', NIL, 'Procedures called when Markdown mode is turned on.');
         CMD(markdownMode, '', '', 'Switch the current buffer to Markdown mode.', () => switchMajorMode(cur(), markdownMode));
         try { for (const lib of markdownLibraries) L.call('require', [intern(lib)]); }
-        catch (e) { errors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
-      } else errors.push(missingConfig(name));
+        catch (e) { bootErrors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
+      } else bootErrors.push(missingConfig(name));
       continue;
     }
     const err = loadConfig(name, lazy || servedBoot);
-    if (err) errors.push(err);
+    if (err) bootErrors.push(err);
   }
   /* The host's own settings go between the shipped files and the user's init (the terminal's keys, DT1). */
-  if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { errors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
+  if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { bootErrors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
   /* deferUserInit: the host evaluates the user's init later, with Ed.loadUserInit() (the desktop shell boots
      into its startup snapshot first, DT1). */
-  const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) errors.push(userErr);
+  const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) bootErrors.push(userErr);
   Ed.resetBuffers([scratch, ...E.buffers.filter(b => b.shippedConfig !== undefined), msgs]);
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
-  if (errors.length) errors.forEach(e => Ed.message(e));
+  if (bootErrors.length) bootErrors.forEach(e => Ed.message(e));
   else Ed.message(savedConfig('init.scm') !== null ? 'Loaded your saved init.scm. :h shows the key reference.' : 'Welcome to Edwin. :h shows the key reference; C-z toggles Emacs keys.');
   applyInitialScratchOptions();
   if (!opts.deferUserInit && !deferScratchMode) prepareBuffer(scratch);

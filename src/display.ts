@@ -55,7 +55,7 @@ interface DispImage { value: EdInlineImageView; w: number; h: number }
 interface DispPicture { picture: EdDrawingPicture; w: number; h: number }
 interface DispLaid {
   line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number;
-  uniform?: DispUniformWrap;
+  long?: DispLongWrap;
   drawing?: DispPicture;
   tone?: SideDiffTone; gap?: boolean; message?: string;
 }
@@ -518,27 +518,34 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
   return rows;
 }
 
-/* Long runs with no possible word break don't need one glyph object per
-   character. Their grid rows are affine spans; paint only rows we use. */
-type DispUniformWrap = { count: number; cursor: number; row(i: number): DispGlyph[] };
-function uniformWrap(line: EdRenderedLine, cols: number): DispUniformWrap | undefined {
+/* A long line of printable ASCII doesn't need one glyph object per character: every cell is one
+   character, so the breaks follow from the text alone. Glyphs are made for the rows we paint. */
+type DispLongWrap = { count: number; cursor: number; at(p: number): number; row(i: number): DispGlyph[] };
+function lastAtMost(count: number, value: (i: number) => number, p: number) {
+  let a = 0, z = count - 1;
+  while (a < z) { const m = (a + z + 1) >>> 1; if (value(m) <= p) a = m; else z = m - 1; }
+  return a;
+}
+function longWrap(line: EdRenderedLine, cols: number): DispLongWrap | undefined {
   const text = line.text!, runs = line.runs!;
-  if (text.length < 4096 || runs.length > 128 || /[^!-~]/.test(text)) return;
+  if (text.length < 4096 || /[^ -~]/.test(text)) return;
   for (const r of runs) if (r.k && r.k !== 'cur' && r.k !== 'secondary' || special(r.cls)) return;
-  const final = runs.at(-1), count = Math.ceil((text.length + Number(final?.s === text.length)) / cols);
+  // A cursor after the last character takes a cell of its own.
+  const length = text.length + Number(runs.at(-1)?.s === text.length), width = Math.max(1, cols), starts = [0];
+  for (let first = 0; first + width < length;) {
+    const space = text.slice(first, first + width).lastIndexOf(' ');
+    starts.push(first = wrapBreak(first, first + width, first + space));
+  }
+  const at = (p: number) => lastAtMost(starts.length, i => starts[i], p);
   const point = runs.find(r => r.k === 'cur');
   return {
-    count, cursor: point ? Math.floor(point.s / cols) : -1,
+    count: starts.length, cursor: point ? at(point.s) : -1, at,
     row(i) {
-      const start = i * cols, end = start + cols, out: DispGlyph[] = [];
-      for (const r of runs) {
-        if (r.e < start) continue;
-        if (r.s >= end) break;
-        const cur = r.k === 'cur', k = cur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
-        if (r.s === r.e) {
-          out.push({ t: ' ', w: 1, p: r.s, k, cur });
-          continue;
-        }
+      const start = starts[i], end = starts[i + 1] ?? length, out: DispGlyph[] = [];
+      for (let n = lastAtMost(runs.length, j => runs[j].s, start); n < runs.length && runs[n].s < end; n++) {
+        const r = runs[n], cur = r.k === 'cur';
+        const k = cur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
+        if (r.s === r.e) out.push({ t: ' ', w: 1, p: r.s, k, cur });
         for (let p = Math.max(start, r.s); p < Math.min(end, r.e); p++)
           out.push({ t: text[p], w: 1, p, k, cur, end: p + 1 });
       }
@@ -613,7 +620,36 @@ function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): 
   return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs,
     restrictionStart: b.restriction?.s, restrictionEnd: b.restriction?.e, map: [] };
 }
-/* Siblings share the room equally; side-by-side windows have a one-cell divider. If a split would leave a
+/* The cells NODE needs in direction DIR: a column, or a text row and a modeline, for each window, and the dividers. */
+function least(node: EdPaneTree, dir: 'h' | 'v'): number {
+  const split = node instanceof Ed.Split ? node : Array.isArray(node) && node.length === 2 ? { dir: node[0], children: node[1] as EdPaneTree[] } : null;
+  if (!split) return dir === 'h' ? 1 : 2;
+  const each = split.children.map(child => least(child, dir));
+  return split.dir === dir ? each.reduce((a, b) => a + b, dir === 'h' ? each.length - 1 : 0) : Math.max(...each);
+}
+/* Whether layout can draw every window of TREE: shares gives each what it needs if there is enough for all. */
+const fits = (tree: EdPaneTree, cols: number, rows: number) => least(tree, 'h') <= cols && least(tree, 'v') <= rows;
+/* The cells each child of SPLIT gets of ROOM: equal shares, or in proportion to the sizes a resize left. Then a
+   child that would get less than it needs takes the rest from the roomiest. */
+function shares(split: EdSplit, room: number): number[] {
+  const n = split.children.length, { sizes } = split, total = sizes?.reduce((a, b) => a + b, 0) ?? 0;
+  let sum = 0, edge = 0;
+  const out = !sizes ? split.children.map((_, i) => Math.floor(room * (i + 1) / n) - Math.floor(room * i / n)) : sizes.map(size => {
+    sum += size;
+    const next = Math.round(room * sum / total), cells = next - edge;
+    edge = next;
+    return cells;
+  });
+  const need = split.children.map(child => least(child, split.dir));
+  for (let i = 0; i < n; i++) while (out[i] < need[i]) {
+    const spare = out.map((cells, k) => cells - need[k]), most = Math.max(...spare);
+    if (most <= 0) return out;
+    const take = Math.min(most, need[i] - out[i]);
+    out[spare.indexOf(most)] -= take; out[i] += take;
+  }
+  return out;
+}
+/* Siblings share the room (shares); side-by-side windows have a one-cell divider. If a split would leave a
    pane without either text or a modeline, the caller discards this layout and draws just the selected pane. */
 function layout(node: EdWindowNode, x: number, y: number, w: number, h: number,
                 placeWindow: (win: EdWindow, x: number, y: number, w: number, h: number) => void, divs?: DispDivider[]): boolean {
@@ -623,23 +659,100 @@ function layout(node: EdWindowNode, x: number, y: number, w: number, h: number,
   if (node.dir === 'h') {
     const avail = w - n + 1;
     if (avail < n) return false;
+    const widths = shares(node, avail);
     let cx = x;
     for (let i = 0; i < n; i++) {
-      const cw = Math.floor(avail * (i + 1) / n) - Math.floor(avail * i / n);
+      const cw = widths[i];
       if (i) { divs?.push({ x: cx, y, h }); cx++; }
       if (!layout(node.children[i], cx, y, cw, h, placeWindow, divs)) return false;
       cx += cw;
     }
   } else {
     if (h < 2 * n) return false;
+    const heights = shares(node, h);
     let cy = y;
     for (let i = 0; i < n; i++) {
-      const ch = Math.floor(h * (i + 1) / n) - Math.floor(h * i / n);
+      const ch = heights[i];
       if (!layout(node.children[i], x, cy, w, ch, placeWindow, divs)) return false;
       cy += ch;
     }
   }
   return true;
+}
+/* Where each window of the selected frame is, preview aside: in pixels on a page, else in cells. Windows that do not
+   fit the frame, or have no surface at all, are placed on an ample one, so that they can still be told apart. */
+function windowRects(): EdWindowRect[] {
+  const f = E.frame, out: EdWindowRect[] = [];
+  if (f?.root) {
+    Ed.ensureWindowDom(); // a split or a resize may not be drawn yet
+    if (f.preview) Ed.scheduleRender();
+    for (const win of Ed.windowList()) {
+      const { left, top, right, bottom } = win.el!.getBoundingClientRect();
+      out.push({ win, left, top, right, bottom });
+    }
+    return out;
+  }
+  const place = (win: EdWindow, x: number, y: number, w: number, h: number) => { out.push({ win, left: x, top: y, right: x + w, bottom: y + h }); };
+  const drawn = f?._layout as DispLayout | undefined, size = f?.backend?.size() ?? { cols: 80, rows: 25 };
+  const top = drawn?.tabs.length ? 1 : 0, echo = drawn ? drawn.rows - drawn.echoY : 1;
+  if (!layout(E.root!, 0, top, size.cols, size.rows - top - echo, place)) {
+    out.length = 0;
+    layout(E.root!, 0, 0, 1 << 20, 1 << 20, place);
+  }
+  return out;
+}
+/* The sizes that give W DELTA more columns (DIR h) or rows (v), or fewer, or null if there is nothing to give (on a
+   hidden page nothing has a size): its nearest neighbours in that direction pay first, the later ones before the
+   earlier, down to what they need; what W gives up goes to one neighbour. */
+function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
+  let node: EdWindowNode = w;
+  while (node.parent && node.parent.dir !== dir) node = node.parent;
+  const split = node.parent;
+  if (!split) return L.signal('user-error', dir === 'h' ? 'No window beside this one' : 'No window above or below this one');
+  const rects = new Map(windowRects().map(r => [r.win, r])), kids = split.children, at = kids.indexOf(node);
+  const page = E.frame?.root && split.el?.getBoundingClientRect(), weights = split.sizes ?? kids.map(() => 1), all = weights.reduce((a, b) => a + b, 0);
+  const m = w.view && Ed.metrics(w), unit = m ? (dir === 'h' ? m.ch : m.lh) * Ed.frameScale(E.frame!) : 1;
+  const sizes = kids.map((kid, i) => {
+    if (page) return (dir === 'h' ? page.width : page.height) * weights[i] / all; // measured parts would count the dividers
+    const panes = Ed.leaves(kid).map(win => rects.get(win)!);
+    return dir === 'h' ? Math.max(...panes.map(r => r.right)) - Math.min(...panes.map(r => r.left))
+      : Math.max(...panes.map(r => r.bottom)) - Math.min(...panes.map(r => r.top));
+  });
+  const spare = kids.map((kid, i) => Math.max(0, sizes[i] - least(kid, dir) * unit));
+  const others = [...kids.keys()].filter(i => i > at).concat([...kids.keys()].filter(i => i < at).reverse());
+  const before = sizes[at];
+  let want = delta * unit;
+  if (want < 0) {
+    want = Math.min(-want, spare[at]);
+    sizes[at] -= want; sizes[others[0]] += want;
+  } else for (const i of others) {
+    const take = Math.min(want, spare[i]);
+    sizes[i] -= take; sizes[at] += take; want -= take;
+  }
+  return Math.abs(sizes[at] - before) >= 0.5 ? { split, sizes } : null; // half a pixel is rounding
+}
+let lastResize: { command: typeof E.thisCommand; step: EdWinConfig | undefined } | undefined;
+function resizeWindow(w: EdWindow, cols: number, rows: number, repeat = false) {
+  Ed.requireWindow(w);
+  const changes = [cols ? resized(w, 'h', cols) : null, rows ? resized(w, 'v', rows) : null].filter(change => change !== null);
+  if (!changes.length) return;
+  const command = E.thisCommand;
+  if (!repeat || !lastResize || lastResize.command !== command || E.lastCommand !== command || E.winHistory.at(-1) !== lastResize.step) {
+    Ed.saveWinConfig();
+    lastResize = { command, step: E.winHistory.at(-1) };
+  }
+  for (const { split, sizes } of changes) split.sizes = sizes;
+  Ed.scheduleRender();
+}
+/* Equal shares again in every split of the frame. */
+function balanceWindows() {
+  const sized: EdSplit[] = [];
+  const walk = (node: EdWindowNode) => { if (node instanceof Ed.Split) { if (node.sizes) sized.push(node); node.children.forEach(walk); } };
+  walk(E.root!);
+  if (!sized.length) return;
+  Ed.saveWinConfig();
+  for (const split of sized) split.sizes = undefined;
+  Ed.scheduleRender();
 }
 const SHAPES: Record<string, EdCursorShape> = { '': 'box', bar: 'bar', hbar: 'hbar', half: 'half' };
 function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLook | null) {
@@ -883,13 +996,13 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         return { line: l, gl: [], rows: [], drawing: { picture, w, h }, height: h };
       }
       const controls = widgets?.at(b, l.o);
-      const uniform = !nowrap && !controls?.length && !(ghost && l.cl) ? uniformWrap(l, cols) : undefined;
-      const gl = uniform ? [] : controls?.length ? glyphsOf1(l, undefined, controls, controlFrame, drag) : glyphsOf(l);
+      const long = !nowrap && !controls?.length && !(ghost && l.cl) ? longWrap(l, cols) : undefined;
+      const gl = long ? [] : controls?.length ? glyphsOf1(l, undefined, controls, controlFrame, drag) : glyphsOf(l);
       const previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
       const replace = previews && l.o !== ptStart && previews.some(im => im.replace) && !l.runs?.some(run => run.k === 'secondary');
-      const rows = replace || uniform ? [] : ghost && l.cl && gl.some(glyph => glyph.cur)
+      const rows = replace || long ? [] : ghost && l.cl && gl.some(glyph => glyph.cur)
         ? previewRows(l, ghost, cols, nowrap, controls, controlFrame, drag) : wrap(gl, cols, nowrap);
-      let height = replace ? 0 : uniform?.count ?? rows.length;
+      let height = replace ? 0 : long?.count ?? rows.length;
       let pics: DispImage[] | undefined;
       if (previews?.length) {
         const cap = Math.max(1, Math.min(12, Math.floor((textRows - 1) / previews.length)));
@@ -901,12 +1014,12 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
           return { value, w, h };
         });
       }
-      return { line: l, gl, rows, uniform: replace ? undefined : uniform, images: pics, height };
+      return { line: l, gl, rows, long: replace ? undefined : long, images: pics, height };
     });
     let row = 0; curRow = -1;
     for (const x of laid) {
       if (x.line.cl) {
-        const i = x.uniform?.cursor ?? x.rows.findIndex(rw => rw.some(y => y.cur));
+        const i = x.long?.cursor ?? x.rows.findIndex(rw => rw.some(y => y.cur));
         if (i >= 0) { curRow = row + i; break; }
       }
       row += x.height;
@@ -934,9 +1047,9 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
   const anchor = w._wrapStart, first = laid[0];
   if (!diff && !nowrap && !ghost && first && anchor?.line === w.start && anchor.version === b.ver) {
-    let a = 0, z = (first.uniform?.count ?? first.rows.length) - 1;
+    let a = 0, z = (first.long?.count ?? first.rows.length) - 1;
     const gap = anchor.gap - first.line.o;
-    if (first.uniform) a = Math.min(z, Math.floor(gap / cols));
+    if (first.long) a = first.long.at(gap);
     else while (a < z) {
       const m = (a + z + 1) >>> 1;
       if ((first.rows[m][0]?.p ?? 0) <= gap) a = m; else z = m - 1;
@@ -958,10 +1071,10 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
     paint.coveredUntil = -1;
-    const rowCount = x.uniform?.count ?? x.rows.length;
+    const rowCount = x.long?.count ?? x.rows.length;
     for (let i = 0; i < rowCount && y < r.y + textRows; i++) {
       if (skip > 0) { const n = Math.min(rowCount - i, skip); skip -= n; i += n - 1; continue; }
-      const rw = x.uniform?.row(i) ?? x.rows[i];
+      const rw = x.long?.row(i) ?? x.rows[i];
       if (!diff && !nowrap && !ghost && y === r.y && l.o === w.start && i && rw[0])
         w._wrapStart = { line: l.o, gap: l.o + rw[0].p, version: b.ver };
       keys?.push([l.o, i]);
@@ -995,7 +1108,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         if (skip > 0) { skip = Math.max(0, skip - h); i += h; continue; }
         if (value.id !== undefined) images.push({ id: value.id, x: x0, y, w: iw, h });
         else g.text(x0, y, value.note, 'default inline-image-note', x0 + cols);
-        if (gw && !x.rows.length && i === 0 && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
+        if (gw && !rowCount && i === 0 && l.n != null) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), 'default ln', r.x + gw);
         for (let j = 0; j < h && y < r.y + textRows; j++, y++) {
           keys?.push([l.o, 2 ** 32 + i++]);
           r.map.push({ y, pos: imageHit!, end: l.o, endX: x0 - r.x });
@@ -1558,5 +1671,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

@@ -47,6 +47,30 @@ for (const mode of ['direct', 'gen']) {
     Ed.loadUserInit();
     const messages = Ed.getBuffer('*Messages*').text;
     for (const file of missing) assert.ok(messages.includes(`Missing shipped Scheme file: ${file}`), messages);
+    for (const file of missing) assert.ok(Ed.bootErrors.includes(`Missing shipped Scheme file: ${file}`), Ed.bootErrors.join('\n'));
+  });
+
+  test(`${mode}: the build of the startup snapshot hears of every shipped file that fails`, () => {
+    const boot = (broken: string[]) => {
+      const host = createHost({ workers: false }), { config, readFile } = host;
+      host.config = name => broken.includes(name) ? '(car 1)' : config(name);
+      host.readFile = name => broken.includes(basename(name)) ? '(car 2)' : readFile(name);
+      const { Ed } = editor(mode, host);
+      Ed.boot({ deferUserInit: true, deferScratchMode: true });
+      Ed.loadDeferredConfig();
+      return Ed.bootErrors;
+    };
+    assert.deepEqual([...boot([])], []);
+    // Files that need a broken one may fail with it.
+    const errors = boot(['evil.scm', 'search.scm', 'outline-edit.scm']).join('\n');
+    for (const what of ['Error in evil.scm: ', 'Error in search.scm: ', 'Error loading Markdown libraries: ']) assert.ok(errors.includes(what), errors);
+    const host = createHost({ workers: false }), { config, readFile } = host;
+    const gptel = (name: string) => basename(name) === 'gptel.scm' ? '(car 3)' : null;
+    host.config = name => gptel(name) ?? config(name);
+    host.readFile = name => gptel(name) ?? readFile(name);
+    const { Ed } = editor(mode, host);
+    Ed.bootFrame();
+    assert.match(Ed.bootErrors.join('\n'), /^Error in gptel\.scm: .*$/, 'an attached frame boots gptel.scm too');
   });
 
   test(`${mode}: the console can kill and yank using only its shipped files, before connecting`, async t => {

@@ -435,6 +435,75 @@ test('an attached browser lists daemon project files and previews them without v
   } finally { Ed.sync = sync; L.set('project-root', root); Ed.visit = visit; }
 });
 
+test('a large project reaches the picker in a few growing batches, since each one ranks the whole list again', async () => {
+  const names = Array.from({ length: 5000 }, (_, i) => `batch-fixture/${i}.txt`);
+  for (const name of names) Ed.Store.set(name, '');
+  try {
+    const sizes: number[] = [], seen: string[] = [], done = Promise.withResolvers<void>();
+    const start = scheme('(vector-ref (%project-inventory #t) 2)');
+    L.apply(start, ['Batches',
+      ([files]: [string[]]) => { sizes.push(files.length); seen.push(...files); return false; },
+      () => { done.resolve(); return false; }]);
+    await done.promise;
+    assert.equal(seen.length, 5000);
+    assert.equal(new Set(seen).size, 5000);
+    assert.equal(sizes[0], 128, 'the first page does not wait');
+    assert.ok(Math.max(...sizes) <= 1024, `bounded calls: ${sizes}`);
+    assert.ok(sizes.length <= 10, `${sizes.length} batches: ${sizes}`);
+  } finally { for (const name of names) Ed.Store.del(name); }
+});
+
+test('names that trickle in reach the picker after a fixed wait, however often more arrive', async () => {
+  const before = Ed.sync, late: number[] = [], done = Promise.withResolvers<void>();
+  let pages = 0;
+  Ed.sync = {
+    started: true,
+    async call({ cmd }: { cmd: string }) {
+      assert.equal(cmd, 'fs-project-files');
+      const first = !pages++;
+      if (!first) await new Promise(resolve => setTimeout(resolve, 20));
+      const names = Array.from({ length: first ? 1128 : 10 }, (_, i) => `trickle/${pages}-${i}.txt`);
+      return { value: { names, cursor: late.length || pages > 200 ? undefined : 'more' } };
+    },
+  };
+  try {
+    let shown = 0;
+    const start = scheme('(vector-ref (%project-inventory #t) 2)');
+    L.apply(start, ['Trickle',
+      ([files]: [string[]]) => { if (shown >= 1128) late.push(files.length); shown += files.length; return false; },
+      () => { done.resolve(); return false; }]);
+    await done.promise;
+    assert.equal(shown, 1128 + 10 * (pages - 1));
+    assert.ok(late[0] < 500, `${late[0]} names had gathered before the first of them was shown`);
+  } finally { Ed.sync = before; }
+});
+
+for (const failing of ['scan', 'reader'])
+  test(`a failed ${failing} ${failing === 'scan' ? 'still shows the names that wait' : 'gets no more names'}`, async () => {
+    const before = Ed.sync, sizes: number[] = [];
+    let pages = 0, finished = false;
+    Ed.sync = {
+      started: true,
+      async call({ cmd }: { cmd: string }) {
+        if (cmd === 'fs-project-files-cancel') return {};
+        assert.equal(cmd, 'fs-project-files');
+        const page = pages++;
+        if (page === 2) return { error: { report: 'the disk went away' } };
+        return { value: { names: Array.from({ length: page ? 1 : 128 }, (_, i) => `failing/${page}-${i}.txt`), cursor: 'more' } };
+      },
+    };
+    try {
+      const start = scheme('(vector-ref (%project-inventory #t) 2)');
+      L.apply(start, [`Failing ${failing}`,
+        ([files]: [string[]]) => { sizes.push(files.length); if (failing === 'reader') throw new Error('the reader failed'); return false; },
+        () => { finished = true; return false; }]);
+      const job = Ed.jobs.list().find((j: { name: string }) => j.name === `Failing ${failing}`);
+      await assert.rejects(job.promise, failing === 'scan' ? /the disk went away/ : /the reader failed/);
+      assert.deepEqual(sizes, failing === 'scan' ? [128, 1] : [128]);
+      assert.equal(finished, false);
+    } finally { Ed.sync = before; }
+  });
+
 test('attached project picker releases a paged inventory while the next page is stalled', async () => {
   const main = show('shared-project-origin', 'unchanged'), before = Ed.sync;
   const page = Promise.withResolvers<{ value: { names: string[]; cursor: string } }>(),

@@ -210,6 +210,21 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
   assert.deepEqual(loaded, ['/home/u/plugins/x.so']);
 });
 
+test('host-native.ts: a frame of an SSH edwind runs no code of this machine', () => {
+  const host = (socket: string | null) => {
+    const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
+      windows: () => false, env: () => null, cwd: () => '/w', realpath: () => null, workerCount: () => 1, procSpawn() {},
+      edwind: () => socket && [socket], moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad() {},
+    } });
+    vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+    const host = ctx.EdNativeHost.createHost({ storage: {} });
+    host.init();
+    return ['proc', 'runProgram', 'modules'].filter(k => host[k]);
+  };
+  assert.deepEqual(host('ssh://box/run/edwind.sock'), []);
+  for (const local of [null, '/run/edwind.sock']) assert.deepEqual(host(local), ['proc', 'runProgram', 'modules']);
+});
+
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
     __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },
@@ -493,15 +508,15 @@ test('shared encoding cases distinguish structural binary signatures from simila
   }
 });
 
-test('a slow frame open leaves the whole welcome deadline after hello', () => {
-  let now = 0;
-  const sent: string[] = [], errors: string[] = [], exits: number[] = [];
+/* The attached program up to its loop, on a clock the test sets; FROZEN: with the prelude from a snapshot made at that time. */
+function attachedProgram(frozen?: number) {
+  const sent: string[] = [], errors: string[] = [], exits: number[] = [], clock = { now: frozen ?? 0 };
   const scm = new URL('../scm/', import.meta.url);
   const shipped = new Map(readdirSync(scm).map(f => [f, readFileSync(new URL(f, scm), 'utf8')]));
   const ctx = vm.createContext({
     __n: {
       shippedConfig: (name: string) => shipped.get(name) ?? null,
-      now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
+      now: () => clock.now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
       moduleSuffix: () => null, installedDataDir: () => '/share/edwin', workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,
       realpath: () => null,
@@ -515,15 +530,27 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
     const s = name.startsWith('native/') ? coreSource(name.slice(7), NATIVE_JS) : coreSource(name);
     vm.runInContext(s.text, ctx, { filename: s.filename });
   }
-  for (const name of ['prelude', 'host-native', 'term', 'main']) load('native/' + name);
+  for (const name of ['prelude', 'host-native']) load('native/' + name);
+  if (frozen !== undefined) { ctx.__native.freeze(); clock.now = 0; }
+  for (const name of ['term', 'main']) load('native/' + name);
+  return { native: ctx.__native, sent, errors, exits, clock };
+}
+
+test('a slow frame open leaves the whole welcome deadline after hello', () => {
+  const { native, sent, errors, exits, clock } = attachedProgram();
   assert.deepEqual(sent, []);
-  now = 40000; ctx.__native.tick(); // the loop gets to onopen only now
+  clock.now = 40000; native.tick(); // the loop gets to onopen only now
   assert.deepEqual(sent, ['hello']);
-  now += 29999; ctx.__native.tick();
+  clock.now += 29999; native.tick();
   assert.deepEqual(exits, [], errors.join(''));
-  now++; ctx.__native.tick();
+  clock.now++; native.tick();
   assert.deepEqual(exits, [1]);
   assert.match(errors.join(''), /no welcome in 30 s/);
+});
+
+test('restoring a snapshot does not shorten the wait for the terminal\'s colours', () => {
+  assert.equal(attachedProgram().native.tick(), 60);
+  assert.equal(attachedProgram(20000).native.tick(), 60);
 });
 
 test('require-final-newline adds the newline a saved file lacks', async () => {

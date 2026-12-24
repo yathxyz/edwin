@@ -51,6 +51,7 @@ test('requiring notmuch in a standalone browser explains how to reach a mailbox 
 
 test('the standalone page honors saved Scheme scratch settings before showing the buffer', async t => {
   const result = await inStandalonePage(t, `
+    win.L.evalText('(evil-insert-state)');
     const b = Ed.E.current, evaluate = Ed.lookupKey(Ed.kbd('C-j'), b);
     return JSON.stringify([b.name, b.mode, b.text, b.modified, evaluate === win.L.intern('eval-print-last-sexp')]);
   `, false, {
@@ -443,4 +444,93 @@ test('page vertical motion keeps the visual column in right-to-left rows', async
     return JSON.stringify([b.pt, Math.abs(x() - before) < 1]);
   `);
   assert.deepEqual(JSON.parse(result), [5, true]);
+});
+
+test('window keys move, resize, exchange and equalize the windows of a page', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    const box = w => { const r = w.el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+    await press('q'); // On the start screen a digit opens an item; elsewhere it is a count.
+    const a = E.sel, c = Ed.splitWindow(a, 'below'), b = Ed.splitWindow(a, 'right');
+    const visits = [];
+    for (const k of ['C-l', 'C-j', 'C-k', 'C-l', 'C-h']) { await press(k); visits.push([a, b, c].indexOf(E.sel)); }
+    const equal = [a, b, c].map(box), m = Ed.metrics(a);
+    await press('3 C-w > 2 C-w +');
+    const sized = [a, b, c].map(box);
+    await press('C-w =');
+    const again = [a, b, c].map(box);
+    await press('C-w L');
+    const edge = [a, b, c].map(box), selected = E.sel === a;
+    await press('C-w c');
+    const upper = Ed.windowList()[0], rows = () => { Ed.render(); return upper.el.offsetHeight; }, steps = [rows()];
+    win.L.evalText("(begin (resize-window (car (window-list)) 0 1) (resize-window (car (window-list)) 0 1))");
+    steps.push(rows());
+    E.frame.root.style.transform = 'scale(0.5)';
+    win.L.evalText("(resize-window (car (window-list)) 0 2)");
+    steps.push(rows());
+    return JSON.stringify({ visits, equal, sized, again, edge, selected, steps, ch: m.ch, lh: m.lh, left: Ed.windowList().length, shown: doc.querySelectorAll('#windows .win').length });
+  `));
+  const near = (x: number, y: number) => assert.ok(Math.abs(x - y) <= 1.5, `${x} is not near ${y}`);
+  assert.deepEqual(result.visits, [1, 2, 0, 1, 0]);
+  const [a, , c] = result.equal, [a2, b2, c2] = result.sized;
+  near(a2.w - a.w, 3 * result.ch); near(a2.h - a.h, 2 * result.lh); near(c.h - c2.h, 2 * result.lh); near(b2.h, a2.h);
+  assert.deepEqual(result.again, result.equal);
+  assert.ok(result.selected);
+  near(result.edge[0].h, a.h + c.h); near(result.edge[0].x, result.edge[1].x + result.edge[1].w);
+  near(result.steps[1] - result.steps[0], 2 * result.lh); near(result.steps[2] - result.steps[1], 2 * result.lh);
+  assert.equal(result.left, 2);
+  assert.equal(result.shown, 2);
+});
+
+test('window keys of a page stop at the next window, and a hidden page cannot resize one', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    await press('q');
+    const a = E.sel, b = Ed.splitWindow(a, 'below'), d = Ed.splitWindow(b, 'below'), c = Ed.splitWindow(b, 'right');
+    const names = new Map([[a, 'a'], [b, 'b'], [c, 'c'], [d, 'd']]), visits = [];
+    for (const from of [a, b, c, d]) {
+      let to = '';
+      for (const k of ['C-h', 'C-j', 'C-k', 'C-l']) { Ed.selectWindow(from); await press(k); to += names.get(E.sel); }
+      visits.push(to);
+    }
+    const heights = () => { Ed.render(); return [a, b, c, d].map(w => w.el.offsetHeight); };
+    const before = heights(), depth = E.winHistory.length, root = E.frame.root;
+    root.style.display = 'none';
+    win.L.evalText('(resize-window (selected-window) 0 1)');
+    root.style.display = '';
+    const after = heights(), hidden = E.winHistory.length - depth;
+    await press('3 C-w +');
+    const taller = heights();
+    await press('C-w u');
+    return JSON.stringify({ visits, before, after, hidden, taller, undone: heights() });
+  `));
+  assert.deepEqual(result.visits, ['abaa', 'bdac', 'bdac', 'ddbd']);
+  assert.ok(result.before.every((h: number) => h > 0));
+  assert.deepEqual(result.after, result.before);
+  assert.equal(result.hidden, 0);
+  assert.notDeepEqual(result.taller, result.before);
+  assert.deepEqual(result.undone, result.before);
+});
+
+test('widening and narrowing a window of a page by turns leaves the divider where it was', async t => {
+  const result = JSON.parse(await inStandalonePage(t, `
+    const { E } = Ed;
+    const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
+    await press('q');
+    const a = E.sel, b = Ed.splitWindow(a, 'right');
+    Ed.splitWindow(b, 'right'); Ed.splitWindow(b, 'below');
+    Ed.selectWindow(a);
+    const right = () => { Ed.render(); return a.el.getBoundingClientRect().right; };
+    const start = right();
+    await press('3 C-w >');
+    const wide = right();
+    for (let i = 0; i < 10; i++) await press('C-w > C-w <');
+    const end = right();
+    await press('3 C-w <');
+    return JSON.stringify({ start, wide, end, last: right() });
+  `));
+  assert.ok(result.wide - result.start > 10, JSON.stringify(result));
+  assert.ok(Math.abs(result.end - result.wide) < 0.1 && Math.abs(result.last - result.start) < 0.1, JSON.stringify(result));
 });

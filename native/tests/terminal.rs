@@ -490,6 +490,20 @@ fn keyboard_quit_unwinds_a_running_scheme_command() {
     assert_eq!(read(d.join("sample.txt")), format!("{}end\n", "cleaned".repeat(6)));
 }
 
+/// M-: evaluates beside the command loop. Its question shows, and the answer does not go into the file.
+#[test]
+fn a_question_of_an_evaluated_expression_is_asked() {
+    let dir = workdir("evaluated-question");
+    std::fs::write(dir.join("a.txt"), "text\n").unwrap();
+    let mut t = Pty::spawn(&dir, &["-nw", "a.txt"], &[]);
+    t.ready().keys_until("\x1b:(and (y-or-n-p \"Sure?\") (y-or-n-p \"Quite?\") (message \"answered\"))\r", b"Sure?");
+    t.keys_until("y", b"Quite?");
+    t.keys_until("y", b"answered");
+    t.keys("ZZ");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(dir.join("a.txt")), "text\n");
+}
+
 #[test]
 fn prescient_choices_merge_across_native_processes() {
     let d = workdir("shared-prescient");
@@ -2449,6 +2463,66 @@ fn sigkill_recovers_unsaved_edits_on_standalone_startup() {
     assert_eq!(t.keys(":q\r").exit(), 0);
 }
 
+/// Edits a big file until its recovery record holds appended lines, and kills the editor. CUT ends the record in
+/// the middle of a letter of its last line, as an append the kill interrupted leaves it.
+fn sigkill_recovers_appended_edits(name: &str, cut: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let d = workdir(name);
+    let file = d.join("big.txt");
+    let line = "größe der zeile\n";
+    std::fs::write(&file, line.repeat(20_000)).unwrap();
+    let appended = |path: &Path| -> String {
+        let bytes = std::fs::read(path).unwrap();
+        let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        std::str::from_utf8(&bytes[..whole]).unwrap().lines().skip(1).flat_map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            line["edits"].as_array().unwrap().iter().map(|e| e[2].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        }).collect()
+    };
+
+    let mut t = Pty::spawn(&d, &["big.txt"], &[]);
+    t.ready().keys("Aeins");
+    let copied = t.wait_until("a copy of the whole text", |_| {
+        let records = recovery_records(&d);
+        let [path] = records.as_slice() else { return None; };
+        read(path).contains("zeileeins").then(|| std::fs::metadata(path).unwrap())
+    });
+    for (keys, all) in [("zwei", "zwei"), ("dreiö", "zweidreiö")] {
+        t.keys(keys);
+        t.wait_until("the later edits appended to the same file", |_| {
+            let path = &recovery_records(&d)[0];
+            (appended(path) == all).then(|| assert_eq!(std::fs::metadata(path).unwrap().ino(), copied.ino()))
+        });
+    }
+    t.signal(libc::SIGKILL);
+    assert_eq!(t.exit(), 128 + libc::SIGKILL);
+    let path = &recovery_records(&d)[0];
+    if cut {
+        let bytes = std::fs::read(path).unwrap();
+        let letter = bytes.windows(2).rposition(|w| w == "ö".as_bytes()).unwrap();
+        std::fs::write(path, &bytes[..letter + 1]).unwrap();
+    }
+    let kept = appended(path);
+    assert!(kept.starts_with("zwei") && (kept == "zweidreiö") != cut, "{kept}");
+
+    let mut t = Pty::spawn(&d, &[], &[]);
+    t.wait_for(0, b"Recover unsaved edits for");
+    t.keys_until("y", b"Recovered unsaved edits for big.txt");
+    t.keys_until(":w\r", b"Wrote big.txt");
+    assert_eq!(read(&file), format!("größe der zeileeins{kept}\n{}", line.repeat(19_999)));
+    assert_eq!(t.keys(":q\r").exit(), 0);
+}
+
+#[test]
+fn sigkill_recovers_the_edits_appended_to_the_record_of_a_big_file() {
+    sigkill_recovers_appended_edits("big-recovery", false);
+}
+
+#[test]
+fn sigkill_halfway_through_an_appended_line_recovers_the_edits_before_it() {
+    sigkill_recovers_appended_edits("big-recovery-cut", true);
+}
+
 fn terminal_loss_rescues_changes(name: &str, sig: Option<libc::c_int>, code: i32) {
     let d = workdir(name);
     std::fs::write(d.join("r.txt"), "r\n").unwrap();
@@ -2907,6 +2981,71 @@ fn the_cold_start_works_as_the_snapshot_does() {
     t.ready().keys("Aer").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("c.txt")), "colder\n");
+}
+
+/// Making the snapshot fails on a shipped file that does not load. A start must not: here the file is the user's own,
+/// which a start prefers to the shipped one of its name, in the snapshot or not.
+#[test]
+fn a_start_prefers_and_survives_a_broken_library_of_the_user() {
+    let d = workdir("broken-library");
+    let lisp = d.join("config/edwin/lisp");
+    std::fs::create_dir_all(&lisp).unwrap();
+    std::fs::write(lisp.join("picker-project.scm"), "(define broken").unwrap();
+    std::fs::write(d.join("c.txt"), "still here\n").unwrap();
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")]] {
+        let mut t = Pty::spawn(&d, &["c.txt"], env);
+        t.ready().wait_for(0, b"still here");
+        t.keys_until(":b *Messages*\r", b"Error in pickers.scm");
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+        let mut t = Pty::spawn(&d, &["--module-list"], env);
+        assert_eq!(t.exit(), 0);
+    }
+}
+
+fn loaded_after_snapshot(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// A source outside the startup snapshot is compiled and evaluated again at every start: with 90 of them left out, a
+/// start took more than twice the work. A new one belongs in native/js/boot.ts or CONFIG, not in main.ts.
+#[test]
+fn a_start_loads_almost_nothing_after_the_snapshot() {
+    let d = workdir("start-loads");
+    std::fs::write(d.join("plain.txt"), "Plain text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["plain.txt"], &[("EDWIN_TRACE", "1")]);
+    t.ready().wait_for(0, b"Plain text");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let log = read(d.join("state/edwin/edwin.log"));
+    assert_eq!(loaded_after_snapshot(&log), [
+        "brain-status", "native/module-manager", "native/remote-files",
+        // Installed with the agent settings of edit.json.
+        "agent-transcript.scm", "agent-prompts.scm", "agent-tree.scm", "agent-sessions.scm",
+        "native/recovery",
+    ]);
+}
+
+/// The same for a frame of the edwind on this machine, which has a snapshot of its own.
+#[test]
+fn an_attached_start_loads_almost_nothing_after_the_snapshot() {
+    if !have_node() {
+        return;
+    }
+    let up = EdwindUp::start();
+    let d = workdir("attached-start-loads");
+    std::fs::write(d.join("plain.txt"), "Plain text\n").unwrap();
+    let mut t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "plain.txt"], &[("EDWIN_TRACE", "1")]);
+    t.ready().wait_for(0, b"Plain text");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let log = read(d.join("state/edwin/edwin.log"));
+    assert!(!log.contains("startup core loaded"), "the frame started cold");
+    assert_eq!(loaded_after_snapshot(&log), ["brain-status", "native/module-manager", "native/remote-files"]);
+    up.finish();
 }
 
 #[test]

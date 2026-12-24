@@ -46,6 +46,9 @@ static ICU_DATA: &Aligned<[u8]> =
 /// The startup snapshot build.rs made: the core loaded and booted with the shipped Scheme.
 static SNAPSHOT: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin")));
+/// The same for a frame attached to edwind, as far as Ed.bootServed goes without a connection.
+static SNAPSHOT_ATTACHED: &Aligned<[u8]> =
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot-attached.bin")));
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -145,6 +148,8 @@ struct Args {
     /// edwinclient -n: where it stands on the line (its places among the arguments after the program's name), so
     /// the detached frame gets the line without it.
     no_wait: Vec<usize>,
+    /// edwinclient -e: main.ts evaluates the forms in edwind before it needs the core.
+    eval: bool,
     /// --help, --version or a usage error: main.ts answers, and no edwind, terminal or window is opened.
     answer: bool,
 }
@@ -157,6 +162,7 @@ fn args(client: bool) -> Args {
         named: None,
         start: false,
         no_wait: Vec::new(),
+        eval: false,
         answer: false,
     };
     let (mut named, mut funcall, mut stdin) = (0, false, false);
@@ -206,6 +212,7 @@ fn args(client: bool) -> Args {
             // The rest are forms, evaluated with no frame, so with no frame for a -f before them either.
             "-e" | "--eval" if client => {
                 o.window = false;
+                o.eval = true;
                 if it.next().is_none() || funcall {
                     o.answer = true;
                 }
@@ -511,6 +518,35 @@ fn run() -> i32 {
     code
 }
 
+/// Whether the user's own ~/.config/edwin/lisp has a library by the name of a shipped one: `require` prefers it, and the
+/// snapshot already holds the shipped one, so such a start is a cold one. Some file systems ignore case.
+fn replaces_shipped_scheme() -> bool {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = || set("HOME").or_else(|| if cfg!(windows) { set("USERPROFILE") } else { None });
+    let Some(config) = set("XDG_CONFIG_HOME").or_else(|| Some(home()?.join(".config"))) else {
+        return false;
+    };
+    let Ok(files) = std::fs::read_dir(config.join("edwin/lisp")) else {
+        return false;
+    };
+    files.flatten().any(|file| {
+        let name = std::path::PathBuf::from(file.file_name()).with_extension("scm");
+        sources::SCM.iter().any(|(shipped, _)| name.as_os_str().eq_ignore_ascii_case(shipped))
+    })
+}
+
+/// The core decides as it loads whether edwind's Scheme may run programs here (host-native.ts). The snapshot holds the
+/// answer for an edwind on this machine, so a frame of a remote one starts cold. So does -e, which never loads the
+/// core: restoring it took 15 times the work of the whole command.
+fn snapshot_for(client: bool, eval: bool, edwind: Option<&OsStr>) -> Option<&'static Aligned<[u8]>> {
+    match edwind {
+        _ if eval => None,
+        Some(address) if sys::ssh_spec(address).is_none() => Some(SNAPSHOT_ATTACHED),
+        None if !client => Some(SNAPSHOT),
+        _ => None,
+    }
+}
+
 fn run_program() -> i32 {
     let client = is_client();
     let mut args = args(client);
@@ -545,16 +581,18 @@ fn run_program() -> i32 {
     } else {
         None
     };
-    let attached = edwind.is_some();
+    let snapshot = if std::env::var_os("EDWIN_NO_SNAPSHOT").is_some() || replaces_shipped_scheme() {
+        None
+    } else {
+        snapshot_for(client, args.eval, edwind.as_ref().map(|(address, _)| address.as_os_str()))
+    };
     natives::set_attachment(client, edwind);
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(Instant::now());
     let signals = sys::install_signals();
-    // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached;
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
-    if restore {
-        params = params.snapshot_blob(&SNAPSHOT.0[..]);
+    if let Some(snapshot) = snapshot {
+        params = params.snapshot_blob(&snapshot.0[..]);
     }
     let window = match open_window(&args) {
         Ok(w) => w,
@@ -574,7 +612,7 @@ fn run_program() -> i32 {
         "native/term",
         "native/main",
     ];
-    let names = if restore {
+    let names = if snapshot.is_some() {
         &fresh[3..]
     } else {
         natives::install(scope, context);
@@ -800,19 +838,31 @@ fn gui_loop(
 
 #[cfg(test)]
 mod tests {
-    /// Restoring the startup snapshot costs time and memory at every start.
-    const SNAPSHOT_MAX: usize = (12 << 20) + (64 << 10);
+    /// Restoring the startup snapshot costs time and memory at every start, but loading the same sources after it
+    /// costs far more: leaving 9 MiB of modules and Scheme out took 2.9 billion instructions and 138 MiB to the first
+    /// draw, against 1.1 billion and 112 MiB with them in (docs/performance.md). So raise this when features need it;
+    /// do not move sources out of the snapshot to stay under it.
+    const SNAPSHOT_MAX: usize = 24 << 20;
     // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
     // (terminal). Reserve more than that 162,614-byte gap for build variation.
     const WINDOWS_MARGIN: usize = 256 << 10;
 
     #[test]
+    fn only_a_start_that_needs_the_core_restores_a_snapshot() {
+        let [local, remote] = ["/run/edwin/edit.sock", "ssh://host/run/edit.sock"].map(|s| Some(std::ffi::OsStr::new(s)));
+        let is = |got: Option<&super::Aligned<[u8]>>, want: &super::Aligned<[u8]>| got.is_some_and(|got| std::ptr::eq(got, want));
+        assert!(is(super::snapshot_for(false, false, None), super::SNAPSHOT));
+        assert!(is(super::snapshot_for(true, false, local), super::SNAPSHOT_ATTACHED));
+        for (client, eval, edwind) in [(true, true, local), (true, false, remote), (true, false, None)] {
+            assert!(super::snapshot_for(client, eval, edwind).is_none(), "{client} {eval} {edwind:?}");
+        }
+    }
+
+    #[test]
     fn the_snapshot_stays_within_its_size() {
-        let n = super::SNAPSHOT.0.len();
         let max = SNAPSHOT_MAX - if cfg!(target_os = "linux") { WINDOWS_MARGIN } else { 0 };
-        assert!(
-            n <= max,
-            "the snapshot is {n} bytes, over this platform's budget of {max}"
-        );
+        for n in [super::SNAPSHOT.0.len(), super::SNAPSHOT_ATTACHED.0.len()] {
+            assert!(n <= max, "a snapshot is {n} bytes, over this platform's budget of {max}");
+        }
     }
 }

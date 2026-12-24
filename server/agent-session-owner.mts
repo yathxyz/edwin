@@ -230,7 +230,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     }
     return `${this.config.url}/v1/${route}`;
   }
-  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void): Promise<Json> {
+  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void, dispatched?: () => void): Promise<Json> {
     const url = this.apiURL(method, route);
     if (this.stopped) throw new Error('Agent sessions are stopped');
     const token = this.token(), generation = this.generation;
@@ -243,6 +243,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     try {
       beforeDispatch?.(); // Persist intent only after all local preflight checks pass.
       op = this.host.http.open(url, method, headers, data, { stream: false, timeoutMs: REQUEST_TIMEOUT, maxBytes: RESPONSE_LIMIT });
+      dispatched?.();
       this.requests.add(op);
       const reply = op.response.then(async res => {
         const chunks: string[] = [];
@@ -276,7 +277,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       }
       if (route.endsWith('/config') && [404, 405, 501].includes(status)) throw new Error('This hub does not support agent config options (POST /config is unavailable)');
       if (status === 404 && /^observed\/[^/]+\/(?:tree|message|fork)/.test(route) && !/observed/.test(text))
-        throw new Error(`This Workbench is too old to ${/\/message/.test(route) ? 'take a message for an agent' : 'give the history of an agent'}`);
+        throw Object.assign(new Error(`This Workbench is too old to ${/\/message/.test(route) ? 'take a message for an agent' : 'give the history of an agent'}`), { status });
       const error = answer && typeof answer === 'object' ? answer : {};
       if (method !== 'GET' && status === 409 && error.code === 'stale') throw Object.assign(replaced(), { status, stale: true });
       const needsGuard = status === 400 && (epochRoute.test(route) ||
@@ -707,12 +708,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const what = JSON.stringify([route, said]), key = this.unanswered.get(what) ?? crypto.randomUUID();
     // Forgetting one of these could send its words twice, so a new one is refused instead.
     if (this.unanswered.size >= REGISTRY_LIMIT && !this.unanswered.has(what)) throw new Error(`Nothing was sent: ${REGISTRY_LIMIT} messages have no answer yet`);
-    this.unanswered.set(what, key);
     try {
-      const reply = await this.request('POST', route, { ...said, ...more, key });
+      const reply = await this.request('POST', route, { ...said, ...more, key }, undefined, () => { this.unanswered.set(what, key); });
       this.unanswered.delete(what); return reply;
     } catch (e) {
-      if (refused(e)) { this.unanswered.delete(what); throw e; }
+      if (refused(e)) this.unanswered.delete(what);
+      // Neither this time nor before was it dispatched without a definite answer.
+      if (!this.unanswered.has(what)) throw e;
       throw new Error(`${unsure} (${e?.message || e}); ${again}`);
     }
   }

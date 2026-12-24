@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+- Typing in a big file takes much less work: crash recovery writes the edits instead of the whole text five times a
+  second, and the word list for completion is made again only every few seconds. In a 13 MB log a key costs about 7 ms of
+  processor time instead of about 150.
+- A file with one very long line, such as JSON on a single line, opens and edits with about a quarter of the work, and keys
+  show sooner: Edwin lays out only the part of the line that it shows. This holds for lines of 4,096 or more plain ASCII
+  characters; lines with tabs or other characters are as before.
+- Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
+  20 MB larger for it.
+
+## 0.26.1
+
+- Releases are for Linux only from this version on. The last Windows build is 0.26.0.
+- What you type while edwind restarts stays. When the answer to the edit before it was lost with the connection, the
+  page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
+  journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
+- Text that edwind had not yet saved when it ended is saved after the restart, without another key.
+- Typed text that edwind had not confirmed is also kept in such a buffer when the shared buffer was killed or could not
+  be opened again, and typing stays when its file is renamed. Two texts kept in the same second no longer share one buffer.
+
+## 0.26.0
+
+- An agent's history shows the title of a closed prompt, step or helper on up to four lines instead of cutting it at
+  one, and what follows it (time, calls, errors) goes on a line of its own where it does not fit.
+- An agent's history that is replaced while you read it changes at once, when all of it is there; one that cannot be
+  read whole does not open half. `r` keeps the full texts you asked for.
+- A start takes about half the work: the editor's modules and Scheme files are in the startup snapshot. The first use of
+  a feature after it costs more than before.
+- The command palette and the project file picker rank a project's files about 7 times while they arrive, not 41.
+
+## 0.25.0
+
+- `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
+  state in every buffer: the agenda, lists, help, node views. Insert and Emacs state keep their keys, and so do the
+  buffers whose `C-j` and `C-k` step through sections or revisions (git status, a revision, a jj change, the time
+  machine); `C-w j` and `C-w k` move there. What the keys did in Normal state: help is `SPC h` (new: `SPC h c` names a
+  key's command, `SPC h w` finds a command's keys), recentring is `zz`, and `*scratch*` evaluates with `C-j` in
+  Insert state.
+- `C-w h j k l` and `windmove-*` work in the terminal and the desktop window. They always said "No window left". They
+  go to the window next to this one; of several, to the one with the longest shared edge, then to the left or upper one.
+  In the browser they could pass over a row or column.
+- New window keys, as in Vim: `C-w x` exchanges a window with the next, `C-w H J K L` moves it to an edge, `C-w + - > <`
+  resizes it by a count and `C-w =` makes the windows equal again. Opening or closing a window makes its row or
+  column equal too. `C-w u` undoes each of them; the same resize key pressed again is one step. `:h` lists them.
+  For your own commands: `exchange-windows`, `move-window-to-edge`,
+  `resize-window`, `balance-windows`, and `window-geometry` now answers in every kind of frame.
+- A Scheme evaluation can ask you: `(y-or-n-p "Sure?")` at `M-:`, `C-x C-e` or in the REPL shows its question and gets
+  the answer; it was refused with "Background tasks cannot read keys". The question comes when the command or
+  minibuffer you are in is done; select another frame first and the evaluation quits. `call-interactively` in an
+  evaluation runs its command as if you had typed it, and waits for it. An evaluation keeps its current buffer
+  whatever the windows show; if that buffer is killed while it waits, it is cancelled.
+- A frame of an edwind reached over SSH loads no native modules, as it already started no local programs.
+
 ## 0.24.0
 
 - `M-x agent-sessions` (`C-c a l`) lists every coding agent reported to Workbench next to the hub's own sessions, with

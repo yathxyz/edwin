@@ -171,7 +171,8 @@ export interface Meta {
 export interface HelloMsg { t: 'hello'; proto: number; cid: string; writer?: string; resume?: string; kind: ClientKind; device?: string; session?: string; caps?: Record<string, unknown>; client?: string }
 export interface PingMsg { t: 'ping'; rid?: string }
 export interface PongMsg { t: 'pong'; rid?: string }
-export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number; incarnation?: string; create?: boolean }
+/* h: the hash of the text at `since`, which lets a restarted edwind replay for a frame that knows the old incarnation. */
+export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number; incarnation?: string; h?: number; create?: boolean }
 export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
 /* rid is a positive, strictly increasing safe integer encoded as a canonical decimal string. */
@@ -192,11 +193,12 @@ export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
 export type ResultMsg = { t: 'result'; rid?: string } & ({ value: unknown; error?: never; msg?: string; out?: string } | { error: Condition; value?: never; msg?: string; out?: string });
-export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string }
+/* continues: the frame's old incarnation, when this one was proved to go on from it. */
+export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string; continues?: string }
 export interface SnapMsg { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: Meta; more?: true }
 export interface ChunkMsg { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean }
 export type MetaMsg = { t: 'meta'; buf: string } & Meta;
-export interface MovedMsg { t: 'moved'; buf: string; to: string }
+export interface MovedMsg { t: 'moved'; rid?: string; buf: string; to: string }
 export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number; guarded?: true }

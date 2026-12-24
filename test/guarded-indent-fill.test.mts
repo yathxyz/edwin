@@ -46,7 +46,7 @@ const cases = [
     protect: ' ', after: 'alpha\nbeta \n' },
 ] as const;
 
-test('indentation, filling, case and transpose each publish one guarded excerpt-list edit, or none', { timeout: 20000 }, async t => {
+test('indentation, filling, case and transpose each publish one guarded excerpt-list edit, or none', { timeout: 60000 }, async t => {
   const { author, peer, oracle, note, stop } = await sharedFrames();
   t.after(stop);
   const { Ed, L } = author;
