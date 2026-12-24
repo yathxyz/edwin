@@ -11,6 +11,8 @@
 
 ## Unreleased
 
+## 0.26.0
+
 - An agent's history shows the title of a closed prompt, step or helper on up to four lines instead of cutting it at
   one, and what follows it (time, calls, errors) goes on a line of its own where it does not fit.
 - An agent's history that is replaced while you read it changes at once, when all of it is there; one that cannot be
