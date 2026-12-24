@@ -2197,6 +2197,8 @@ interface EdApi {
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
   prepareBrowserConfig(): Promise<void>;
   loadDeferredConfig(): void;
+  /* what went wrong in the files read at boot, one message each */
+  bootErrors: string[];
   loadUserInit(): string | null;
   applyInitialScratchOptions(): void;
   finishStartup(): void;

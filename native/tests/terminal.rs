@@ -2983,6 +2983,50 @@ fn the_cold_start_works_as_the_snapshot_does() {
     assert_eq!(read(d.join("c.txt")), "colder\n");
 }
 
+/// Making the snapshot fails on a shipped file that does not load. A start must not: here the file is the user's own,
+/// which a start prefers to the shipped one of its name, in the snapshot or not.
+#[test]
+fn a_start_prefers_and_survives_a_broken_library_of_the_user() {
+    let d = workdir("broken-library");
+    let lisp = d.join("config/edwin/lisp");
+    std::fs::create_dir_all(&lisp).unwrap();
+    std::fs::write(lisp.join("picker-project.scm"), "(define broken").unwrap();
+    std::fs::write(d.join("c.txt"), "still here\n").unwrap();
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")]] {
+        let mut t = Pty::spawn(&d, &["c.txt"], env);
+        t.ready().wait_for(0, b"still here");
+        t.keys_until(":b *Messages*\r", b"Error in pickers.scm");
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+        let mut t = Pty::spawn(&d, &["--module-list"], env);
+        assert_eq!(t.exit(), 0);
+    }
+}
+
+/// A source outside the startup snapshot is compiled and evaluated again at every start: with 90 of them left out, a
+/// start took more than twice the work. A new one belongs in native/js/boot.ts or CONFIG, not in main.ts.
+#[test]
+fn a_start_loads_almost_nothing_after_the_snapshot() {
+    let d = workdir("start-loads");
+    std::fs::write(d.join("plain.txt"), "Plain text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["plain.txt"], &[("EDWIN_TRACE", "1")]);
+    t.ready().wait_for(0, b"Plain text");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    let log = read(d.join("state/edwin/edwin.log"));
+    let loaded: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("startup loads ").or_else(|| l.split_once("startup reads ")))
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(loaded, [
+        "brain-status", "native/module-manager", "native/remote-files",
+        // Installed with the agent settings of edit.json.
+        "agent-transcript.scm", "agent-prompts.scm", "agent-tree.scm", "agent-sessions.scm",
+        "native/recovery",
+    ]);
+}
+
 #[test]
 fn file_first_loads_markdown_only_when_scratch_is_visited() {
     let d = workdir("file-first-scratch");

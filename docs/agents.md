@@ -21,11 +21,11 @@ started them; TAB on their line shows all of them or only those at work.
 
 ## The tree
 
-A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it
-made. A step that is finished folds to one line that says what it did and how long that took, such as
-`Read 6 files, searched 2 times, ran 1 command  14s`. A failed call stays visible under a closed step. The newest step
-stays open, and so does one with a helper, an open question or a call that still runs. A call and its result are one
-node. A branch left at a fork is one line where it left.
+A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it made.
+A step that is finished folds to one line that says what it did and how long that took, such as
+`Read 6 files, searched 2 times, ran 1 command  14s`; what the agent said there takes up to four lines. A failed call
+stays visible under a closed step. The newest step stays open, and so does one with a helper, an open question or a call
+that still runs. A call and its result are one node. A branch left at a fork is one node where it left.
 
 `?` lists the keys in Edwin.
 
@@ -71,7 +71,8 @@ asks nothing: where `agentHub.steer` is on, every program admitted to it may sen
 
 After `C-g` the message is still on its way. When it has arrived, its window closes; if you have written more there, that
 stays, not sent. After a lost answer send the same words again: they arrive once. That promise holds until Edwin, or the
-daemon it is attached to, ends. With 1024 messages unanswered, a new one is refused.
+daemon it is attached to, ends. With 1024 messages unanswered, a new one is refused; one that failed before it was sent
+is not among them.
 
 The message then stands at the end of the agent's history with what Workbench knows of it: not asked for yet, handed
 over and when, missed because the agent ended, or unknown. It gives way to the agent's own record of it once there is

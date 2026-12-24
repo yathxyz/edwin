@@ -159,7 +159,8 @@ function sameText(a: CapturedText, b: CapturedText): boolean {
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
-  readonly incarnation = randomId();
+  /* The journal's id, which a restart keeps and a recreated buffer does not, and one of this object. */
+  readonly incarnation: string;
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   private saved: CapturedText = '';
   private savedLength = 0;
@@ -214,6 +215,7 @@ export class SBuf {
   declare hold?: Hold | null;
   constructor(owner: Buffers, { id, jid, name, file, ed }: SBufInit) {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
+    this.incarnation = `${jid}.${randomId()}`;
     this.ver = 0; this.history = new BufferHistory(); this.seqIndex = new Map();
     this.savedText = ''; this.savedHash = sha256(''); this.savedVer = 0;
     this.readOnly = false; this.diskChanged = null; this.disk = null;
@@ -290,7 +292,7 @@ export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log
 export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; fileState?: FileState; special?: boolean }
 /* buffer-list (§13.1). */
 export interface BufferListEntry { id: string; name: string; mode: string; modified: boolean; readOnly: string | false; ver: number; file: string | null; writers: By[] }
-export interface OpenOptions { rid?: string; since?: number; incarnation?: string; create?: boolean; boundedBytes?: number }
+export interface OpenOptions { rid?: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
 export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
@@ -641,6 +643,7 @@ export class Buffers {
     }
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
+    if (sb.modified) sb.touched(); // The save that was due when edwind ended.
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });
     return sb;
   }
@@ -870,39 +873,46 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  async open(client: Client, msg: { buf: string; expectedOpen?: unknown }, { rid, since, incarnation, create, boundedBytes }: OpenOptions): Promise<void> {
+  async open(client: Client, msg: { buf: string; expectedOpen?: unknown }, { rid, since, incarnation, h, create, boundedBytes }: OpenOptions): Promise<void> {
     const r = msg.expectedOpen === undefined ? this.resolve(msg.buf, create, boundedBytes) : this.byId.get(msg.buf);
     if (!r || msg.expectedOpen !== undefined && (!('incarnation' in r) || r.incarnation !== msg.expectedOpen))
       throw new ProtoError('refused_path', 'Listed buffer changed before opening');
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
-    const sb = r as SBuf;
+    const sb = r as SBuf, { id } = sb;
     let grant = sb.grants.get(client);
     if (!grant) sb.grants.set(client, grant = { client, generation: randomId() });
     /* A dirty hold already changed the rope but has no version yet. Its eventual journal
        commit (or rollback) must settle before we subscribe or choose a snapshot/replay head. */
+    const restarted = !!incarnation && incarnation !== sb.incarnation && incarnation.startsWith(`${sb.jid}.`);
+    let continues = incarnation === undefined || incarnation === sb.incarnation, compared = !restarted;
     for (;;) {
+      const pending = sb.history.entries.get(sb.ver)?.pending;
       if (sb.hold?.ops.length) await this.seq.waitHeld(sb, client);
-      else {
-        const pending = sb.history.entries.get(sb.ver)?.pending;
-        if (!pending) break;
-        try { await pending; } catch { /* rolled back */ }
-      }
+      else if (pending) try { await pending; } catch { /* rolled back */ }
+      else if (!continues && !compared && since !== undefined && h !== undefined && this.seq.inHistory(sb, since)) {
+        // The same journal, and only what is in it is sent out: the same text at SINCE means the same history from there.
+        const { oldest } = sb.history;
+        try { continues = OT.hash(await sb.history.text(since, sb.ver, sb.ed.rope)) === h; compared = true; }
+        catch { compared = sb.history.oldest === oldest; } // Trimming under the walk may still have left SINCE.
+      } else break;
       if (client.closed) return;
       if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
     }
     if (client.closed || sb.grants.get(client) !== grant || this.byId.get(sb.id) !== sb)
       throw new ProtoError('no_buffer', `open canceled for ${JSON.stringify(msg.buf)}`);
+    if (sb.id !== id) { client.send({ t: 'moved', buf: msg.buf, to: sb.id }); return; } // It was not subscribed when the others were told.
     client.server.debugger?.checkViewAccess(client, sb.id);
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
-    if (since !== undefined && (incarnation === undefined || incarnation === sb.incarnation) && this.seq.inHistory(sb, since) &&
+    if (since !== undefined && continues && this.seq.inHistory(sb, since) &&
         this.mayReplay(sb, since) && client.sendReplay(this.seq.replayMessages(client, sb, since))) {
-      if (sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
+      if (restarted || sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
+      continues = false;
       this.snapshot(client, sb, rid);
     }
-    client.send({ t: 'opened', rid, buf: sb.id, ver: sb.ver, incarnation: client.guardedEdits ? sb.incarnation : undefined });
+    client.send({ t: 'opened', rid, buf: sb.id, ver: sb.ver, incarnation: client.guardedEdits ? sb.incarnation : undefined, continues: continues ? incarnation : undefined });
     this.index.set(sb.indexEntry());
   }
   /* snap, in 1 MiB pieces (R14.14). */

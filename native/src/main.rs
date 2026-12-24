@@ -511,6 +511,23 @@ fn run() -> i32 {
     code
 }
 
+/// Whether the user's own ~/.config/edwin/lisp has a library by the name of a shipped one: `require` prefers it, and the
+/// snapshot already holds the shipped one, so such a start is a cold one. Some file systems ignore case.
+fn replaces_shipped_scheme() -> bool {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = || set("HOME").or_else(|| if cfg!(windows) { set("USERPROFILE") } else { None });
+    let Some(config) = set("XDG_CONFIG_HOME").or_else(|| Some(home()?.join(".config"))) else {
+        return false;
+    };
+    let Ok(files) = std::fs::read_dir(config.join("edwin/lisp")) else {
+        return false;
+    };
+    files.flatten().any(|file| {
+        let name = std::path::PathBuf::from(file.file_name()).with_extension("scm");
+        sources::SCM.iter().any(|(shipped, _)| name.as_os_str().eq_ignore_ascii_case(shipped))
+    })
+}
+
 fn run_program() -> i32 {
     let client = is_client();
     let mut args = args(client);
@@ -551,7 +568,7 @@ fn run_program() -> i32 {
     natives::start_clock(Instant::now());
     let signals = sys::install_signals();
     // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached;
+    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached && !replaces_shipped_scheme();
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
     if restore {
         params = params.snapshot_blob(&SNAPSHOT.0[..]);
@@ -800,8 +817,11 @@ fn gui_loop(
 
 #[cfg(test)]
 mod tests {
-    /// Restoring the startup snapshot costs time and memory at every start.
-    const SNAPSHOT_MAX: usize = (12 << 20) + (64 << 10);
+    /// Restoring the startup snapshot costs time and memory at every start, but loading the same sources after it
+    /// costs far more: leaving 9 MiB of modules and Scheme out took 2.9 billion instructions and 138 MiB to the first
+    /// draw, against 1.1 billion and 112 MiB with them in (docs/performance.md). So raise this when features need it;
+    /// do not move sources out of the snapshot to stay under it.
+    const SNAPSHOT_MAX: usize = 24 << 20;
     // At 20da585e Windows x64 used 12,609,121 bytes vs 12,446,507 on Linux
     // (terminal). Reserve more than that 162,614-byte gap for build variation.
     const WINDOWS_MARGIN: usize = 256 << 10;
