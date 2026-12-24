@@ -36,9 +36,10 @@ const marked = () => ((E.current.textProperties?.get('face') ?? []) as { s: numb
 
 test('what is worth a mark: not code, names, quotations, other languages, or what was in the answer', () => {
   const b = Ed.getBufferCreate('worth'); Ed.setWindowBuffer(b);
+  L.evalText('(define real #f)');
   const worth = (text: string, found: string, code = 'SpellCheck') => {
     b.text = text;
-    const at = found.split(' | ').map(w => { const s = text.indexOf(w) + 1; return `(vector ${s} ${s + w.length} ${JSON.stringify(code)} "")`; });
+    const at = found.split(' | ').map(w => { const s = text.indexOf(w) + 1; return `(vector ${s} ${s + w.length} ${JSON.stringify(code)} "" ${JSON.stringify(w)} ${JSON.stringify(text)} ${s - 1})`; });
     L.evalText(`(set! %eglot-diagnostics (lambda () (vector ${at.join(' ')})))`);
     return [...L.arr(L.evalText('(map writing--text (writing--faults))'))].join(' | ');
   };
@@ -52,7 +53,7 @@ test('what is worth a mark: not code, names, quotations, other languages, or wha
   for (const code of ['SentenceCapitalization', 'Dashes', 'DiscourseMarkers', 'ExpandDirectory']) assert.equal(worth('the dir', 'the', code), '', code);
   L.evalText("(setq-local writing-known? (lambda (w) (string=? w \"nushell\")))");
   assert.equal(worth('Try nushell and teh rest', 'nushell | teh'), 'teh'); assert.equal(worth('Try nushell and noone', 'nushell | noone', 'SplitWords'), 'noone');
-  L.evalText('(define real #f)'); L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
+  L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
 });
 
 test('of the words to put for an unknown one, the likeliest slip comes first', () => {
@@ -60,6 +61,38 @@ test('of the words to put for an unknown one, the likeliest slip comes first', (
   for (const [from, right, ...others] of [['untill', 'until', 'distill', 'uphill'], ['wich', 'which', 'with', 'wish'], ['Befor', 'before', 'be for', 'bear'], ['teh', 'the', 'ten', 'tech'], ['wether', 'whether', 'wet her', 'wither'],
     ['recieved', 'received', 'relieved'], ['dont', "don't", 'done', 'don'], ['chagne', 'change', 'champagne']]) assert.equal(String(best(from, ...others, right)), right);
   assert.equal(L.evalText('(writing--far "the" "The")'), 0);
+});
+
+test('a part of a buffer, and a face someone else put there', async () => {
+  const text = 'One teh here.\nTwo wich there.\nThree beleive it.\n', b = Ed.getBufferCreate('part'); Ed.setWindowBuffer(b); b.text = text;
+  const spans = () => ((b.textProperties?.get('face') ?? []) as { s: number; e: number; value: { name: string } }[]).map(p => `${b.text.slice(p.s, p.e)} ${p.value.name}`);
+  const find = (...words: string[]) => { const at = words.map(w => { const s = b.text.indexOf(w), from = b.text.lastIndexOf('\n', s) + 1; return `(vector ${s + 1} ${s + w.length + 1} "SpellCheck" "" "${w}" ${JSON.stringify(b.text.slice(from, b.text.indexOf('\n', s)))} ${s - from})`; });
+    L.evalText(`(begin (set! %eglot-diagnostics (lambda () (vector ${at.join(' ')}))) (when eglot-diagnostics-function (eglot-diagnostics-function (current-buffer))))`); };
+  const real = L.evalText('%eglot-diagnostics');
+  find('teh', 'wich', 'beleive'); L.evalText('(writing-mode 1)'); const all = ['teh writing-mark', 'wich writing-mark', 'beleive writing-mark']; assert.deepEqual(spans(), all);
+  // Narrowed to the second line, the marks around it stay and go as harper says, and the keys keep inside.
+  L.evalText('(narrow-to-region 15 30)'); find('teh', 'wich', 'beleive'); assert.deepEqual(spans(), all);
+  await keys('ESC g g ] s'); assert.equal(b.pt, b.text.indexOf('wich')); await keys('] s'); assert.equal(b.pt, b.text.indexOf('wich')); await keys('[ s'); assert.equal(b.pt, b.text.indexOf('wich'));
+  find('wich', 'beleive'); assert.deepEqual(spans(), all.slice(1));
+  L.evalText('(narrow-to-region 19 21)'); find('teh', 'wich'); assert.deepEqual(spans(), all.slice(0, 2)); await keys('] s'); assert.match(E.echo, /Nothing is marked/);
+  L.evalText('(widen)'); assert.deepEqual(spans(), all.slice(0, 2)); find('teh', 'wich', 'beleive'); assert.deepEqual(spans(), all);
+  // Another's face stays, where a mark comes, goes, and with the mode.
+  L.evalText("(put-text-property 1 4 'face 'markdown-bold)"); L.evalText("(put-text-property 19 23 'face 'markdown-bold)");
+  const own = ['One markdown-bold', 'wich markdown-bold'];
+  find('teh', 'wich', 'beleive'); assert.deepEqual(spans(), ['One markdown-bold', 'teh writing-mark', 'wich markdown-bold', 'beleive writing-mark']);
+  L.evalText('(writing-toggle)'); assert.deepEqual(spans(), own); L.evalText('(writing-toggle)'); assert.equal(spans().length, 4); L.evalText('(writing-mode 0)'); assert.deepEqual(spans(), own);
+  L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
+});
+
+test('while a word waits for its mark, a key does not judge every fault again', async () => {
+  const b = Ed.getBufferCreate('waits'); Ed.setWindowBuffer(b); b.text = 'It werks';
+  const real = L.evalText('%eglot-diagnostics'); L.evalText('(define asked 0)');
+  L.evalText('(set! %eglot-diagnostics (lambda () (set! asked (+ asked 1)) (vector (vector 4 9 "SpellCheck" "" "werks" "It werks" 3))))'); L.evalText('(writing-mode 1)');
+  await keys('ESC A'); L.evalText('(eglot-diagnostics-function (current-buffer))'); assert.deepEqual(marked(), []);
+  const before = Number(L.evalText('asked')); await type('hop'); assert.equal(Number(L.evalText('asked')), before);
+  await keys('DEL DEL DEL'); assert.equal(Number(L.evalText('asked')), before); await type(' '); assert.deepEqual(marked(), ['werks']); await keys('ESC');
+  const markers = b.markers.size; await keys('A'); for (let i = 0; i < 5; i++) { b.pt = 8; L.evalText('(eglot-diagnostics-function (current-buffer))'); } assert.ok(b.markers.size <= markers + 2, 'markers do not pile up'); await keys('ESC');
+  L.evalText('(writing-mode 0)'); L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
 });
 
 const REAL = process.env.EDWIN_LSP_SERVERS === '1' ? false : 'EDWIN_LSP_SERVERS is not 1 (the check sets it, with harper-ls on PATH)';

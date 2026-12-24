@@ -12,66 +12,77 @@
 (define writing--left '())                      ; (CODE . TEXT) of what was left as it is, until Edwin ends
 ;; Each buffer has its own of these.
 (define writing--marks '())                     ; the faults that are drawn
-(define writing--held #f)                       ; whether the word being typed waits for its mark
+(define writing--held #f)                       ; where the word being typed is that waits for its mark, as markers (START . END)
 (define writing--from #f)                       ; where the cursor was when putting right began
 (define writing--off? #f)                       ; whether the marks are taken away for now
+(define writing--places '())                    ; the markers in use for the offers shown
 (define writing--why #f)                        ; what is wrong with the fault whose offers are shown
 
-(define (writing--text d) (buffer-substring (vector-ref d 0) (vector-ref d 1)))
+(define (writing--text d) (vector-ref d 4))
 (define writing--space (regexp "[\\s()\"“”,;]"))
 (define writing--program (regexp "[/\\\\_@#$=~<>|+0-9]|^-|.\\.\\w|[a-z][A-Z]"))
 (define writing--gap (regexp "\\s+"))
-;; What stands around START to END without a space.
-(define (writing--around start end)
-  (let ((lo (line-beginning-position)) (hi (line-end-position)))
-    (define (space? p) (regexp-match writing--space (buffer-substring p (+ p 1))))
-    (let ((s (let loop ((s start)) (if (or (<= s lo) (space? (- s 1))) s (loop (- s 1)))))
-          (e (let loop ((e end)) (if (or (>= e hi) (space? e)) e (loop (+ e 1))))))
-      (buffer-substring s e))))
+(define writing--quoted (regexp "^\\s*>"))
+(define writing--beyond (regexp "[^\\p{L}\\p{M}'’]" "u"))
+(define (writing--space? line p) (regexp-match writing--space (substring line p (+ p 1))))
+;; What stands around the text of D without a space.
+(define (writing--around d)
+  (let* ((line (vector-ref d 5)) (at (vector-ref d 6)) (hi (string-length line)))
+    (substring line
+               (let loop ((s at)) (if (or (= s 0) (writing--space? line (- s 1))) s (loop (- s 1))))
+               (let loop ((e (min hi (+ at (string-length (writing--text d)))))) (if (or (>= e hi) (writing--space? line e)) e (loop (+ e 1)))))))
+;; What stands before D in its line, the spaces between them left out: its last character, or #f.
+(define (writing--before d)
+  (let loop ((p (- (vector-ref d 6) 1)))
+    (and (>= p 0) (let ((c (substring (vector-ref d 5) p (+ p 1)))) (if (regexp-match writing--gap c) (loop (- p 1)) c)))))
 ;; A word harper does not know; one that could be two words it does know, or begins with un, has a rule of its own.
 (define (writing--spelling? d) (member (vector-ref d 2) '("SpellCheck" "SplitWords" "WrongNegative")))
 (define (writing--reason d) (if (writing--spelling? d) (format #f "harper does not know “~a”" (writing--text d)) (vector-ref d 3)))
-;; A line where harper does not know a third of the words, and three at least, is not in English.
+;; Where a line begins of which harper does not know a third of the words, and three at least: it is not in English.
+(define (writing--line d) (- (vector-ref d 0) (vector-ref d 6)))
 (define (writing--foreign unknown)
-  (define lines (make-equal-hash-table))
-  (for-each (lambda (d) (goto-char (vector-ref d 0)) (hash-table-update!/default lines (line-beginning-position) (lambda (n) (+ n 1)) 0)) unknown)
+  (define lines (make-equal-hash-table))        ; how many are unknown in a line, and the line
+  (for-each (lambda (d) (hash-table-update!/default lines (writing--line d) (lambda (n) (cons (+ (car n) 1) (vector-ref d 5))) '(0 . ""))) unknown)
   (filter (lambda (line)
-            (let ((n (hash-table-ref/default lines line 0)))
-              (goto-char line)
-              (and (>= n 3) (>= (* 3 n) (length (regexp-split writing--gap (string-trim (buffer-substring line (line-end-position)))))))))
+            (let ((n (hash-table-ref/default lines line #f)))
+              (and (>= (car n) 3) (>= (* 3 (car n)) (length (regexp-split writing--gap (string-trim (cdr n))))))))
           (hash-table-keys lines)))
 (define (writing--worth? d foreign)
-  (let* ((start (vector-ref d 0)) (end (vector-ref d 1)) (code (vector-ref d 2)) (text (writing--text d)))
-    (goto-char start)
-    (let* ((line (line-beginning-position)) (before (string-trim (buffer-substring line start))))
-      (not (or (= start end) (member code writing-rules-off) (string-prefix? "Expand" code) (memv line foreign)
-               (string-prefix? ">" (string-trim (buffer-substring line (line-end-position))))     ; someone else's words
-               (member (cons code text) writing--left)
-               (and (not (regexp-match writing--space text)) (regexp-match writing--program (writing--around start end)))
-               (and (writing--spelling? d)
-                    (or (and writing-known? (writing-known? text))
-                        ;; a name
-                        (and (not (string=? (substring text 0 1) (string-downcase (substring text 0 1))))
-                             (not (string=? before "")) (not (regexp-match (regexp "[.!?:*#-]$") before))))))))))
-;; What deserves a mark in the current buffer, as #(START END CODE MESSAGE).
+  (let ((code (vector-ref d 2)) (text (writing--text d)))
+    (not (or (string=? text "") (member code writing-rules-off) (string-prefix? "Expand" code) (memv (writing--line d) foreign)
+             (regexp-match writing--quoted (vector-ref d 5))     ; someone else's words
+             (member (cons code text) writing--left)
+             (and (not (regexp-match writing--space text)) (regexp-match writing--program (writing--around d)))
+             (and (writing--spelling? d)
+                  (or (and writing-known? (writing-known? text))
+                      ;; a name
+                      (let ((before (writing--before d)))
+                        (and before (not (string-contains ".!?:*#-" before)) (not (string=? (substring text 0 1) (string-downcase (substring text 0 1))))))))))))
+;; What deserves a mark in the current buffer, narrowed or not, as #(START END CODE MESSAGE TEXT LINE COLUMN); and of that what can be gone to.
 (define (writing--faults)
   (if writing--off? '()
-      (save-excursion
-        (let* ((all (vector->list (%eglot-diagnostics))) (foreign (writing--foreign (filter writing--spelling? all))))
-          (filter (lambda (d) (writing--worth? d foreign)) all)))))
+      (let* ((all (vector->list (%eglot-diagnostics))) (foreign (writing--foreign (filter writing--spelling? all))))
+        (filter (lambda (d) (writing--worth? d foreign)) all))))
+(define (writing--seen? d) (and (>= (vector-ref d 0) (point-min)) (<= (vector-ref d 1) (point-max))))
+(define (writing--seen faults) (filter writing--seen? faults))
 
-(define (writing--typing? d) (and (not (evil-normal-state?)) (<= (vector-ref d 0) (point) (vector-ref d 1))))
+(define (writing--typing? d) (and (not (evil-normal-state?)) (<= (vector-ref d 0) (point) (vector-ref d 1)) (writing--seen? d)))
+;; A marker moves with every edit for as long as the buffer lives, unless it is let go.
+(define (writing--release! markers) (for-each (lambda (m) (set-marker m #f)) markers))
 (define (writing--draw!)
-  (let* ((faults (writing--faults)) (shown (remove writing--typing? faults)) (some? (pair? writing--marks)))
-    (setq-local writing--held (not (= (length shown) (length faults))))
-    (remove-text-property (point-min) (point-max) 'face)
-    (for-each (lambda (d) (put-text-property (vector-ref d 0) (vector-ref d 1) 'face 'writing-mark)) shown)
+  (let* ((faults (writing--faults)) (held (find writing--typing? faults)) (shown (remove writing--typing? faults)) (some? (pair? writing--marks)))
+    (when writing--held (writing--release! (list (car writing--held) (cdr writing--held))))
+    (setq-local writing--held (and held (cons (copy-marker (vector-ref held 0)) (copy-marker (vector-ref held 1)))))
+    (%text-face-ranges 'writing-mark shown)
     (setq-local writing--marks shown)
     (unless (eq? some? (pair? shown)) (run-hooks 'writing-changed-hook))))
 (define (writing--changed b) (with-current-buffer b (when writing-enabled (writing--draw!))))
 ;; The word being typed gets its mark once the cursor is past it. What is wrong stays to be read while the offers are looked through.
+(define (writing--past? start end)
+  (or (evil-normal-state?) (< (point) start) (< end (point-min)) (> (- (point) end) 30)
+      (and (> (point) end) (regexp-match writing--beyond (buffer-substring end (point))))))
 (define (writing--after-command)
-  (when (and writing--held writing-enabled (not (any writing--typing? (writing--faults)))) (writing--draw!))
+  (when (and writing--held writing-enabled (writing--past? (marker-position (car writing--held)) (marker-position (cdr writing--held)))) (writing--draw!))
   (when writing--why
     (if (memq this-command '(corfu-next corfu-previous)) (message "~a" writing--why)
         (unless (eq? this-command 'writing-fix) (setq-local writing--why #f)))))
@@ -89,11 +100,11 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
   (setq-local eglot-diagnostics-function (and writing-enabled writing--changed))
   (if writing-enabled
       (begin (add-hook! 'post-command-hook writing--after-command) (writing--draw!))
-      (begin (remove-text-property (point-min) (point-max) 'face) (setq-local writing--marks '()) (run-hooks 'writing-changed-hook))))
+      (begin (%text-face-ranges 'writing-mark '()) (setq-local writing--marks '()) (run-hooks 'writing-changed-hook))))
 
 ;;;; Going to one and putting it right
 (define (writing--need)
-  (let ((faults (writing--faults))) (when (null? faults) (user-error "Nothing is marked")) faults))
+  (let ((faults (writing--seen (writing--faults)))) (when (null? faults) (user-error "Nothing is marked")) faults))
 (define (writing--here faults) (find (lambda (d) (<= (vector-ref d 0) (point) (vector-ref d 1))) faults))
 (define (writing--after faults from) (or (find (lambda (d) (> (vector-ref d 0) from)) faults) (car faults)))
 (define-command (writing-next) "Go to the next marked fault, from the last one to the first (]s)." (interactive)
@@ -104,21 +115,20 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
 
 ;; TEXT for START to END; when nothing else is marked, back to where it began.
 (define (writing--put! start end text)
-  (let ((more (remove (lambda (x) (<= (vector-ref x 0) start end (vector-ref x 1))) (writing--faults))))
-    (remove-text-property start end 'face)
+  (let ((more (remove (lambda (x) (<= (vector-ref x 0) start end (vector-ref x 1))) (writing--seen (writing--faults)))))
     (goto-char start) (delete-region start end) (insert text)
     (%eglot-send-changes)
     (writing--done! more)))
 (define (writing--done! more) (when (and (null? more) writing--from) (goto-char writing--from)))
 (define (writing--keep! d)
-  (let* ((text (writing--text d)) (more (remove (lambda (x) (string=? (writing--text x) text)) (writing--faults))))
+  (let* ((text (writing--text d)) (more (remove (lambda (x) (string=? (writing--text x) text)) (writing--seen (writing--faults)))))
     (%eglot-execute-command "HarperAddToUserDict" (vector text 'document))
     (writing--done! more)
     (message "“~a” is a word from now on" text)))
 (define (writing--leave! d)
   (set! writing--left (cons (cons (vector-ref d 2) (writing--text d)) writing--left))
   (writing--draw!)
-  (writing--done! writing--marks))
+  (writing--done! (writing--seen writing--marks)))
 ;; How far TO is from the typed FROM. Two letters swapped or an apostrophe left out is the likeliest slip, then a letter
 ;; left out or too many, then another letter in its place.
 (define (writing--far from to)
@@ -142,12 +152,15 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
 (define (writing--offer! d)
   (let* ((start (vector-ref d 0)) (end (vector-ref d 1)) (offers (make-equal-hash-table)) (names '()))
     (define (offer! name act) (unless (hash-table-contains? offers name) (hash-table-set! offers name act) (set! names (cons name names))))
+    (writing--release! writing--places)
+    (setq-local writing--places '())
     (goto-char (if (evil-normal-state?) start end))
     (for-each (lambda (r)
                 (let* ((s (vector-ref r 0)) (e (vector-ref r 1))
                        (now (string-append (if (< start s) (buffer-substring start s) "") (vector-ref r 2) (if (< e end) (buffer-substring e end) ""))))
                   (offer! (if (string=? (string-trim now) "") "(nothing)" now)
                           (let ((from (copy-marker s)) (to (copy-marker e)) (was (buffer-substring s e)))
+                            (setq-local writing--places (cons* from to writing--places))
                             (lambda ()
                               (unless (string=? (buffer-substring from to) was) (user-error "The text here has changed"))
                               (writing--put! (marker-position from) (marker-position to) (vector-ref r 2)))))))
@@ -161,13 +174,15 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
   "Offer what to put for the marked fault at point, else for the next one; again goes on to the one after (M-s, z=)."
   (interactive)
   (let ((passed? (memq last-command '(writing-fix corfu-next corfu-previous))) (faults (writing--need)))
-    (unless (and writing--from (or passed? (eq? last-command 'corfu-insert))) (setq-local writing--from (copy-marker (point) #t)))
+    (unless (and writing--from (or passed? (eq? last-command 'corfu-insert)))
+      (when writing--from (writing--release! (list writing--from)))
+      (setq-local writing--from (copy-marker (point) #t)))
     (writing--offer! (or (and (not passed?) (writing--here faults)) (writing--after faults (point)))))
   #f)
 (define-command (writing-keep-word)
   "Keep the marked word at point: harper adds it to its list of your words (zg)."
   (interactive)
-  (writing--keep! (or (find writing--spelling? (filter (lambda (d) (<= (vector-ref d 0) (point) (vector-ref d 1))) (writing--faults))) (user-error "No unknown word here")))
+  (writing--keep! (or (find writing--spelling? (filter (lambda (d) (<= (vector-ref d 0) (point) (vector-ref d 1))) (writing--seen (writing--faults)))) (user-error "No unknown word here")))
   #f)
 (for-each set-command-cooperative! '(writing-fix writing-keep-word))
 (define-key writing-mode-map "M-s" 'writing-fix)

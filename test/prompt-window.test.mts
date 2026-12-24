@@ -191,7 +191,7 @@ test('faults of spelling are marked with and without a session, but not the agen
     t.E.current.text = 'Ask teh zorbl now';
     const found = (list: string) => { t.ev(`(begin (set! %eglot-diagnostics (lambda () (vector ${list}))) (eglot-diagnostics-function (current-buffer)))`); };
     const marks = () => t.ev('(length writing--marks)');
-    found('(vector 5 8 "SpellCheck" "") (vector 9 14 "SpellCheck" "")');
+    found('(vector 5 8 "SpellCheck" "" "teh" "Ask teh zorbl now" 4) (vector 9 14 "SpellCheck" "" "zorbl" "Ask teh zorbl now" 8)');
     assert.equal(marks(), session ? 1 : 2);
     if (session) assert.match(t.ev('keys-named') as string, /^M-s put right/);
     await t.press('M-S'); assert.equal(marks(), 0); assert.equal(t.E.current.textProperties?.get('face')?.length ?? 0, 0);

@@ -2395,8 +2395,13 @@ H.postCommand = (def, b0, failed) => {
   showDiagAt(cur());
 };
 
-D('%eglot-diagnostics', '[BUFFER]', 'Vector of #(START END CODE MESSAGE), the diagnostics of the file BUFFER visits (default current) in their order there; CODE is "" without one.', ([bb]: SchemeValue[]) =>
-  (placed.get(Ed.toBuffer(bb))?.items ?? []).map(it => [it.start.pos + 1, it.end.pos + 1, String(it.d.raw.code ?? ''), it.d.message]).sort((x, y) => Number(x[0]) - Number(y[0]) || Number(x[1]) - Number(y[1])));
+D('%eglot-diagnostics', '[BUFFER]', 'Vector of #(START END CODE MESSAGE TEXT LINE COLUMN), the diagnostics of the file BUFFER visits (default current) in their order there, narrowed or not; CODE is "" without one, TEXT stands from START to END, and LINE is the line where START is COLUMN characters in.', ([bb]: SchemeValue[]) => {
+  const b = Ed.toBuffer(bb), t = b.rope; let from = 0, to = -1, line = '';
+  return (placed.get(b)?.items ?? []).map(it => ({ s: it.start.pos, e: it.end.pos, d: it.d })).sort((x, y) => x.s - y.s || x.e - y.e).map(({ s, e, d }) => {
+    if (s > to) { from = Ed.bol(t, s); to = Ed.eol(t, s); line = t.slice(from, to); }
+    return [s + 1, e + 1, String(d.raw.code ?? ''), d.message, t.slice(s, e), line, s - from];
+  });
+});
 D('%eglot-send-changes', '', "Tell the current buffer's language server of its edits now.", () => { flush(cur()); return false; });
 /* Only what is one edit of this very document counts; an action's command is passed over (harper-ls's keeps statistics). */
 Ed.blockingEditorPrimitive('%eglot-replacements', 'START END', "Vector of #(START END TEXT), the single edits the current buffer's language server has for its diagnostics in START to END.", async ([from, to]) => {
