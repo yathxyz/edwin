@@ -255,6 +255,10 @@ The slowest attach with the snapshot took 1,165 M, the fastest without it 4,204 
 121 → 114 MiB. Starting the daemon, the daemon at rest and typing while attached did not clearly change in instructions.
 The binary grows from 90.4 to 111.7 MB. The desktop window was not measured attached.
 
+`-e` sends one form to the daemon and needs none of Edwin's own code, so it restores no snapshot: 35.7 M instructions
+against 35.5 M in main; with a snapshot it took 526.6 M (ten runs, medians). A unit test in `native/src/main.rs` holds which
+starts restore one.
+
 ### Typing in a big file
 
 Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
@@ -278,6 +282,20 @@ all threads per key:
 |code.ts (`src/editor-core.ts`)|172 / 45|148 / 39|55 / 18|
 |1 MB JSON, one value per line|131 / 43|109 / 34|59 / 24|
 |Markdown, 14,000 lines|141 / 36|134 / 36|108 / 31|
+
+The same on the tree that is merged (0.26.0 with the reconnect repair), 30 keys a round:
+
+|File|Before, M instr / CPU ms|After|
+|---|---:|---:|
+|13 MB log|868 / 156|25 / 7|
+|code.ts|107 / 19|57 / 14|
+|1 MB JSON|133 / 26|61 / 16|
+|Markdown|151 / 25|108 / 23|
+
+At this pace the time until a key shows did not change, for the work fits between two keys: over ten rounds the medians
+of the small file and the Markdown file differ by 0.1 and 0.4 ms, those of two copies of the old build by up to 1.0 ms.
+Faster typing meets that work: with 120 ms of quiet after each key, 95% of the keys in the 13 MB log showed within 47 ms
+in 0.24.0 and within 17 ms with both changes (four rounds on a busy machine, so only the direction is sure).
 
 A small file (2 KB) did not change (median 5 M). Tests count the work: 1,000 keys in a 300 KB text write one copy
 and less than 100 bytes per key after it (`test/native-save-recovery.test.mts`), and five edits in a
