@@ -398,11 +398,28 @@ rounds, medians:
 - Only the first opening of the list costs more; the second to fifth cost the same in both (three rounds of their own). As with the
   palette, this is probably work that the start no longer does; not traced. The start saves more than four times as much.
 - The history varied from 2,899 to 6,208 M in 0.25.0, so its difference is not established.
-- **An open tree is drawn again at every poll.** `agent-tree--poll` runs every 2.5 s and ends in `agent-tree--render!`, which lays out the
-  whole history also when nothing came: some 225 M instructions each time in this history. A key at that moment waits for it: one line up in
-  twenty costs about 200 M / 55 ms instead of 7 M / 5 ms.
-- **A configured hub keeps Edwin awake.** `event()` in `native/js/ai-runtime.mts` asks for the next piece of the hub's stream every 8 ms:
-  about 1% of a core at rest, against almost nothing without a hub. Both were so in 0.25.0; neither is changed here.
+- **An open tree was drawn again at every poll.** `agent-tree--poll` runs every 2.5 s and ended in `agent-tree--render!`, which laid out the
+  whole history also when nothing came: some 225 M instructions each time in this history. A key at that moment waited for it: one line up in
+  twenty cost about 200 M / 55 ms instead of 7 M / 5 ms.
+- **A configured hub kept Edwin awake.** `event()` in `native/js/ai-runtime.mts` asked for the next piece of the hub's stream every 8 ms:
+  about 1% of a core at rest, against almost nothing without a hub.
+
+Both were so in 0.25.0, and 0.27.0 changes both: the poll draws only when something is new, and after two quiet seconds `event()` asks
+every 64 ms. 5341cf28 against the released 0.27.0, three rounds, medians and the 95th percentile of the single keys:
+
+|Action|5341cf28, M instr / CPU ms|0.27.0|
+|---|---:|---:|
+|a text file at rest, hub connected, 10 s|22 / 124|2.5 / 18|
+|open tree at rest, 10 s|809 / 289|149 / 59|
+|line up in it|7.8 / 6; 95th 165 / 51|7.7 / 3; 95th 75 / 19|
+|open tree, agent running, 10 s|684 / 244|648 / 160|
+|line up in it|11 / 6; 95th 225 / 48|11 / 5; 95th 183 / 40|
+|a step arrives, 5 s|433 / 158|254 / 142|
+
+- The first three rows held in every round. The machine was busy, so instructions count more than times. The arriving step varied
+  from 239 to 692 M in both builds: its difference is not established.
+- The price: a model's first words after five quiet seconds come 29 ms after they are sent, not 15 (medians of 12). After no pause or
+  one second the builds do not differ clearly (78 and 87 ms, 16 and 15 ms).
 
 ### Memory over three hours
 
@@ -434,7 +451,8 @@ while a full check ran on the machine. Delaying only the two waits after a searc
 
 A watch on every key looked for another cause: two editors of 5341cf28 and one of 0.24.0 did the same work faster for 40 minutes, 26,505 keys
 each. None hung. Eleven keys waited longer than 0.4 s, in both versions, the longest 1.2 s; in ten of them the key thread slept in the file
-system: in `fsync`, but also in opening, writing and renaming a file while the disk's journal was full. The eleventh (0.6 s) is not explained.
+system: in `fsync`, but also in opening, writing and renaming a file while the disk's journal was full. The eleventh (0.57 s) is not explained.
+The watch did not cover an editor attached to `edwind`, an agent hub or a language server.
 
 ### Looked at and left alone
 
