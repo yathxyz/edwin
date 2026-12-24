@@ -417,6 +417,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
   // they cannot stop at a breakpoint that needs another command to continue.
   ts.canSuspend = !environment;
   ts.liveEvaluation = !foreground;
+  if (ts.canSuspend && ts.liveEvaluation) Ed.allowKeyTurns(ts);
   if (ts.canSuspend && req.step) ts.stepper = S.createStepper('into');
   const job: Evaluation = {
     req, ts, parent, gen: dynamics ? S.withThreadDynamics(dynamics, evaluateForms) : evaluateForms(),
@@ -446,6 +447,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
 }
 function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown }) {
   Ed.finishLifecycleTask(job.ts);
+  Ed.endKeyTurn(job.ts);
   running = job.parent;
   if (!running) EdSchemeDev.highlight(null);
   let result: EdSchemeResult;
@@ -478,8 +480,9 @@ function schedule(job: Evaluation) {
 }
 function pump(job: Evaluation, input?: { value: unknown } | { error: unknown }) {
   if (running !== job || job.pause) return;
+  const settleTurn = Ed.keyTurnSlice(job.ts);
   const old = S.switchTo(job.ts), before = E.current, selected = E.sel, shown = selected?.buffer, mini = E.mini;
-  E.current = job.current.minibuf || E.buffers.includes(job.current) ? job.current : before;
+  E.current = job.current;
   let r: IteratorResult<unknown, SchemeValue> | undefined, failure: { cause: unknown } | undefined;
   try {
     L.resetOps();
@@ -490,15 +493,17 @@ function pump(job: Evaluation, input?: { value: unknown } | { error: unknown }) 
     } else r = input && 'error' in input ? job.gen.throw(input.error) : job.gen.next(input?.value);
   } catch (cause) { failure = { cause }; }
   finally {
-    // Lisp retains its current buffer between slices; the input loop sees the actual UI.
+    // The evaluation keeps its current buffer between slices; the input loop sees the actual UI.
     const changedUI = E.sel !== selected || E.sel?.buffer !== shown || E.mini !== mini;
-    job.current = E.mini && E.current === E.minibuf && E.mini !== mini ? E.sel?.buffer ?? before : E.current;
+    job.current = E.current;
     E.current = changedUI ? (E.mini ? E.minibuf : E.sel?.buffer ?? before) : before;
     S.switchTo(old);
   }
+  const y = r?.value;
+  settleTurn(y instanceof S.Block);
   if (!r || r.done) { finish(job, r?.value as SchemeValue, failure); return; }
-  const y = r.value;
   if (y instanceof S.StepPause) {
+    Ed.endKeyTurn(job.ts); // the debugger's commands need the keys; a question after it gets a new turn
     job.pause = y; debugView = { pause: y, frames: y.frames, job };
     EdSchemeDev.highlight(y.loc);
     renderDebug(debugView);
@@ -532,6 +537,7 @@ function cancel(job: Evaluation, close = true) {
   if (job.cancelled) return;
   job.cancelled = true;
   Ed.cancelLifecycleTask(job.ts);
+  Ed.endKeyTurn(job.ts);
   job.waiting = null;
   job.pause = null;
   const view = debugView?.job === job ? debugView : null;
@@ -569,6 +575,8 @@ const priorBufferKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const view = debugView;
   priorBufferKilled?.(b);
+  // An evaluation goes on in its own buffer or, unless it killed that itself, not at all. In the debugger its stack stays.
+  if (running?.current === b && !running.pause && S.threadState !== running.ts) cancel(running);
   if (b === inspectorBuffer) { inspection = undefined; inspectorBuffer = undefined; }
   if (debugView !== view || view?.display?.buf !== b) return;
   if (inspection?.check) inspection = undefined;

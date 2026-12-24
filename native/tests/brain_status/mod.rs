@@ -51,6 +51,44 @@ fn standalone_agenda_paginates_and_follows_external_changes() {
     assert_eq!(t.exit(), 0);
 }
 
+/// C-h, C-j, C-k and C-l, then C-w x, L, > and c, typed in the agenda. `fixture-window` says which window of how many is
+/// selected, and its columns.
+#[test]
+fn window_keys_work_from_the_agenda() {
+    let dir = setup("agenda-window-keys");
+    let init = dir.join("config/edwin/init.scm");
+    fs::write(&init, read(&init) + r#"
+(define-command (fixture-window)
+  (let* ((all (window-list)) (w (selected-window))
+         (g (find (lambda (r) (eq? (vector-ref r 0) w)) (window-geometry))))
+    (call-with-temporary-buffer " *fixture window*" (format #f "~a/~a ~a ~a." (- (length all) (length (memq w all)) -1) (length all)
+                                                            (- (vector-ref g 3) (vector-ref g 1)) (buffer-name))
+      (lambda (b) (with-current-buffer b (write-region #f #f "window.out"))))))
+(define-key global-map "C-x G" 'fixture-window)
+"#).unwrap();
+    let mut t = Pty::spawn(&dir, &["-nw"], &[]);
+    t.ready().resize(101, 30);
+    t.keys_until("\x1bxbrain-agenda\r", b"all open tasks");
+    t.keys_until("a", b"days from");
+    let out = dir.join("window.out");
+    let mut check = |keys: &str, window: &str| {
+        let _ = fs::remove_file(&out);
+        t.keys(keys).keys("\x18G");
+        t.wait_until("the selected window", |_| fs::read_to_string(&out).ok().filter(|s| s.ends_with('.')));
+        assert_eq!(read(&out), format!("{window} *Agenda*."), "{keys:?}");
+    };
+    check("\x17o\x17v\x17s", "1/3 50");
+    check("\x0a", "2/3 50");
+    check("\x0c", "3/3 50");
+    check("\x08\x0b", "1/3 50");
+    check("5\x17>", "1/3 55");
+    check("\x17L", "3/3 33");
+    check("\x17x", "3/3 33");
+    check("\x17c", "1/2 50");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 fn setup(name: &str) -> PathBuf {
     let dir = workdir(name);
     fs::create_dir_all(dir.join("config/edwin")).unwrap();

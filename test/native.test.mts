@@ -210,6 +210,21 @@ test('host-native.ts: repeated home separators do not select a root-relative mod
   assert.deepEqual(loaded, ['/home/u/plugins/x.so']);
 });
 
+test('host-native.ts: a frame of an SSH edwind runs no code of this machine', () => {
+  const host = (socket: string | null) => {
+    const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
+      windows: () => false, env: () => null, cwd: () => '/w', realpath: () => null, workerCount: () => 1, procSpawn() {},
+      edwind: () => socket && [socket], moduleSuffix: () => '.so', modulePath: (p: string) => p, moduleLoad() {},
+    } });
+    vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+    const host = ctx.EdNativeHost.createHost({ storage: {} });
+    host.init();
+    return ['proc', 'runProgram', 'modules'].filter(k => host[k]);
+  };
+  assert.deepEqual(host('ssh://box/run/edwind.sock'), []);
+  for (const local of [null, '/run/edwind.sock']) assert.deepEqual(host(local), ['proc', 'runProgram', 'modules']);
+});
+
 test('host-native.ts: Windows local files keep their volume and home', () => {
   const ctx = vm.createContext({
     __n: { windows: () => true, env: (k: string) => k === 'USERPROFILE' ? 'C:\\Users\\u' : null, cwd: () => 'D:\\work', realpath: () => null },

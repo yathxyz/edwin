@@ -490,6 +490,20 @@ fn keyboard_quit_unwinds_a_running_scheme_command() {
     assert_eq!(read(d.join("sample.txt")), format!("{}end\n", "cleaned".repeat(6)));
 }
 
+/// M-: evaluates beside the command loop. Its question shows, and the answer does not go into the file.
+#[test]
+fn a_question_of_an_evaluated_expression_is_asked() {
+    let dir = workdir("evaluated-question");
+    std::fs::write(dir.join("a.txt"), "text\n").unwrap();
+    let mut t = Pty::spawn(&dir, &["-nw", "a.txt"], &[]);
+    t.ready().keys_until("\x1b:(and (y-or-n-p \"Sure?\") (y-or-n-p \"Quite?\") (message \"answered\"))\r", b"Sure?");
+    t.keys_until("y", b"Quite?");
+    t.keys_until("y", b"answered");
+    t.keys("ZZ");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(dir.join("a.txt")), "text\n");
+}
+
 #[test]
 fn prescient_choices_merge_across_native_processes() {
     let d = workdir("shared-prescient");
