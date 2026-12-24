@@ -250,6 +250,52 @@ test('guarded source replica', { timeout: 5000 }, async t => {
     sequenced(next.request); result(next.request); await next.pending;
   });
 
+  await t.test('a guarded edit confirmed after its wait ended is undone in the order edwind gave it', async ctx => {
+    const lose = (b: Edwin, request: Msg, pending: Promise<void>) => { // The answer is lost, the wait ends, then edwind replays.
+      Ed.hooks.cancelGuarded(b);
+      return assert.rejects(pending, /outcome is unknown/).then(() => assert.equal(b.sync.guardedPending, false, request.rid));
+    };
+    const type = (b: Edwin, text: string) => { E.cmdSeq++; Ed.applyOps(b, [[b.text.length, '', text]], 'local'); };
+    const acks = (b: Edwin, ver: number) => { while (b.inflight) receive({ t: 'ack', buf: b.id, seq: b.inflight.seq, ver: ++ver }); return ver; };
+    const undo = (b: Edwin) => { E.cmdSeq++; Ed.undoStep(b); return b.text; };
+
+    await ctx.test('typed while it waited and after', async () => {
+      const b = await source('late-typing');
+      type(b, '0'); acks(b, 0);
+      const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
+      type(b, '1');
+      await lose(b, request, pending);
+      type(b, '2');
+      sequenced(request); opened(b.id, 2); assert.equal(acks(b, 2), 4);
+      assert.equal(b.text, 'aBBc012');
+      assert.deepEqual([undo(b), undo(b), undo(b), undo(b)], ['aBBc01', 'aBBc0', 'abc0', 'abc']);
+      for (const text of ['abc0', 'aBBc0', 'aBBc01', 'aBBc012']) { E.cmdSeq++; Ed.redoStep(b); assert.equal(b.text, text); }
+      acks(b, 4);
+    });
+    await ctx.test('what was typed is undone before it comes', async () => {
+      const b = await source('late-undone');
+      const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
+      type(b, '1');
+      await lose(b, request, pending);
+      assert.equal(undo(b), 'abc');
+      sequenced(request); opened(b.id, 1); acks(b, 1);
+      assert.equal(b.text, 'aBBc');
+      assert.equal(undo(b), 'abc');
+      acks(b, 3);
+    });
+    await ctx.test('an undo with nothing typed after it', async () => {
+      const b = await source('late-undo');
+      const first = guarded(b, [[1, 'b', 'BB']]);
+      sequenced(first.request); result(first.request); await first.pending;
+      const plan = history(b, true), { pending, request } = guarded(b, plan.ops, plan);
+      await lose(b, request, pending);
+      sequenced(request); opened(b.id, 2);
+      assert.equal(b.text, 'abc');
+      assert.equal(history(b, false).g, request.undo.g, 'it can be redone');
+      assert.throws(() => history(b, true), /no recent exact undo edge/);
+    });
+  });
+
   await t.test('an older daemon cannot silently receive ordinary OT for a bounded operation', async ctx => {
     reconnect(ctx, false);
     const b = await source('old-daemon');

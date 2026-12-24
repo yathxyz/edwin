@@ -104,6 +104,8 @@ interface SyncBufState extends EdBufferSync {
   incarnation?: string;
   openedOn?: EdTransport;
   guarded?: GuardRequest;
+  /* A guarded edit that is waited for no longer but may still come, and the undo state it was sent from. */
+  late?: { guard: GuardRequest; after: UndoNode<SharedEdge> };
   create: boolean;
   boundedBytes?: number;
   expectedOpen?: string;
@@ -630,6 +632,7 @@ function onOpened(msg: SyncOpenedMsg) {
   s.expectedOpen = undefined;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;
+  s.late = undefined; // edwind has replayed all it has.
   if (b.inflight) sendEdit(b);   // R7.16: resend the unacknowledged batch
   else sendNextQueued(b);
   if (s.guarded?.reconcile) {
@@ -736,8 +739,9 @@ function onEdits(msg: SyncEditsMsg) {
   if (msg.ver <= b.sver) return;                       // already applied (a replay overlap)
   if (msg.ver !== b.sver + 1) { reopen(b, 'edits out of order'); return; }
   const guard = s.guarded;
-  const ownGuard = guard && s.incarnation === guard.incarnation && msg.ver === guard.base + 1 &&
-    msg.by?.cid === sync.cid && msg.undo?.g === guard.tag.g ? guard : undefined;
+  const confirms = (g: GuardRequest) => s.incarnation === g.incarnation && msg.ver === g.base + 1 &&
+    msg.by?.cid === sync.cid && msg.undo?.g === g.tag.g;
+  const ownGuard = guard && confirms(guard) ? guard : undefined;
   const pending = !!(b.inflight || b.queue.length), visibleVer = b.ver, tracked = s.replicaVer === visibleVer;
   s.replicaVer = undefined; // Callbacks must not acquire an acknowledged base partway through installation.
   const matchingOps = !!ownGuard && sameGuardOps(ownGuard.ops, msg.ops);
@@ -773,6 +777,7 @@ function onEdits(msg: SyncEditsMsg) {
   const undo = msg.undo ?? (own ? { g: 'server-' + msg.ver } : undefined);
   pushHist(b, { ver: msg.ver, ops: msg.ops, cid: msg.by?.cid ?? null, undo, by: msg.by });
   if (ownGuard) applyGuardHistory(ownGuard, msg.ver);
+  else if (s.late && confirms(s.late.guard)) recordLateGuard(b, s.late, msg.ver);
   else if (own && undo) recordShared(b, undo.g, msg.ver);
   if (guard) publishDeferredGroups(guard);
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
@@ -993,6 +998,7 @@ function unknownGuard(guard: GuardRequest, why: string) {
 function stopWaiting(guard: GuardRequest, why: string) {
   if (guard.installed && !guard.reconcile) { finishGuard(guard); return; } // exact durable delivery, even without the reply
   const b = guard.buffer;
+  if (!guard.installed) b.sync.late = { guard, after: b.sync.tree.current };
   unknownGuard(guard, why);
   // The missing batch may already be durable. Reopen for history, never resend
   // the command, and don't reuse a projection callback on any late delivery.
@@ -1044,6 +1050,14 @@ function applyGuardHistory(guard: GuardRequest, from: number) {
   const group = { key: g, from };
   if (undo) { node.data.inverse = group; tree.move(node.parent!); }
   else { node.data.group = group; tree.move(node); }
+}
+/* What was changed here after the guarded edit was sent stays after it. */
+function recordLateGuard(b: SyncBuffer, { guard, after }: NonNullable<SyncBufState['late']>, from: number) {
+  const { tree } = b.sync;
+  let next = tree.current;
+  while (next.parent && next.parent !== after) next = next.parent;
+  if (next.parent) { tree.insert(next, { group: { key: guard.tag.g, from }, inverse: null }); tree.addWeight(0, 0); }
+  else applyGuardHistory(guard, from);
 }
 H.guardShared = b => guardShared(b as SyncBuffer);
 H.cancelGuarded = source => {
