@@ -1356,6 +1356,16 @@ test('a message that was never dispatched holds no place; one whose answer was l
   assert.equal((await backend.message('o_x', 'are you there?')).id, 'm1'); assert.deepEqual(inbox.messages.map(m => m.text), ['are you there?', 'hello']);
 });
 
+test('nor does a message that the hub has no way to take', async t => {
+  const stub = await new FakeAgentHub().start(); stub.report('o_x'); const inbox = stub.messages.get('o_x')!;
+  const backend = new AgentSessions({ cfg: { agentHub: { url: stub.url, tokenFile: '/unused', steer: true } }, buffers: { on: () => () => {} }, log: { debug() {} }, clients: [],
+    auth: { agent: { readCredential: () => stub.token } } } as unknown as Server);
+  t.after(async () => { backend.stop(); await stub.stop(); });
+  stub.messages.delete('o_x');
+  for (let i = 0; i < 1024; i++) await assert.rejects(backend.message('o_x', `refused ${i}`), { message: 'This Workbench is too old to take a message for an agent' });
+  stub.messages.set('o_x', inbox); await backend.message('o_x', 'hello');
+});
+
 test('a running turn is a daemon job: a second frame connection cancels it from its job list, once, at its incarnation', async t => {
   const hub = await new FakeAgentHub().start(), dir = makeDir();
   const tokenFile = path.join(dir.root, 'api-token'); fs.writeFileSync(tokenFile, hub.token, { mode: 0o600 });

@@ -276,7 +276,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       }
       if (route.endsWith('/config') && [404, 405, 501].includes(status)) throw new Error('This hub does not support agent config options (POST /config is unavailable)');
       if (status === 404 && /^observed\/[^/]+\/(?:tree|message|fork)/.test(route) && !/observed/.test(text))
-        throw new Error(`This Workbench is too old to ${/\/message/.test(route) ? 'take a message for an agent' : 'give the history of an agent'}`);
+        throw Object.assign(new Error(`This Workbench is too old to ${/\/message/.test(route) ? 'take a message for an agent' : 'give the history of an agent'}`), { status });
       const error = answer && typeof answer === 'object' ? answer : {};
       if (method !== 'GET' && status === 409 && error.code === 'stale') throw Object.assign(replaced(), { status, stale: true });
       const needsGuard = status === 400 && (epochRoute.test(route) ||
