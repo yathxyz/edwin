@@ -236,7 +236,8 @@ D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Cal
   const b = cur(), value = str(text), kind = yankKind(type), key = regKey(r);
   checkYankRegister(key);
   return () => {
-    if (key !== '_') publishYank(b, () => storeYank(b, value, kind, key, true));
+    // A deletion of nothing leaves the registers alone.
+    if (key !== '_' && (value || kind === 'line')) publishYank(b, () => storeYank(b, value, kind, key, true));
     return false;
   };
 });

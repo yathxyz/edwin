@@ -96,3 +96,11 @@ test('x X r R p take a whole character: an emoji, or a letter with its combining
   await check('e\u0301e\u0301\nab\n', [1, 0], 'C-v j r Z', { text: 'Ze\u0301\nZb\n' });
   await check('ab\r\nc\r\n', [1, 0], 'V j r Z', { text: 'ZZ\r\nZ\r\n' });
 });
+
+test('a deletion of nothing keeps the registers, a yank of nothing does not', async () => {
+  for (const [text, at, keys] of [
+    ['foo bar\n', [1, 0], 'd 0'], ['  foo\n', [1, 2], 'd ^'], ['a\n\nb\n', [2, 0], 'D'], ['a\n\nb\n', [2, 0], 'd $'],
+    ['f() x\n', [1, 1], 'd i ('], ['foo\n', [1, 0], 'c 0 ESC'], ['foo\n', [1, 1], 'm a d ` a'], ['a\n\nb\n', [2, 0], 'C-v d'],
+  ] as const) await check(text, at, 'y y ' + keys, { text, reg: text.split('\n')[at[0] - 1] + '\n' });
+  await check('foo bar\n', [1, 0], 'y w y 0', { reg: '' });
+});
