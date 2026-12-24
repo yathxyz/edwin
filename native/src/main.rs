@@ -511,6 +511,23 @@ fn run() -> i32 {
     code
 }
 
+/// Whether the user's own ~/.config/edwin/lisp has a library by the name of a shipped one: `require` prefers it, and the
+/// snapshot already holds the shipped one, so such a start is a cold one.
+fn replaces_shipped_scheme() -> bool {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = || set("HOME").or_else(|| if cfg!(windows) { set("USERPROFILE") } else { None });
+    let Some(config) = set("XDG_CONFIG_HOME").or_else(|| Some(home()?.join(".config"))) else {
+        return false;
+    };
+    let Ok(files) = std::fs::read_dir(config.join("edwin/lisp")) else {
+        return false;
+    };
+    files.flatten().any(|file| {
+        let name = std::path::PathBuf::from(file.file_name()).with_extension("scm");
+        sources::SCM.iter().any(|(shipped, _)| name.as_os_str() == *shipped)
+    })
+}
+
 fn run_program() -> i32 {
     let client = is_client();
     let mut args = args(client);
@@ -551,7 +568,7 @@ fn run_program() -> i32 {
     natives::start_clock(Instant::now());
     let signals = sys::install_signals();
     // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached;
+    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached && !replaces_shipped_scheme();
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
     if restore {
         params = params.snapshot_blob(&SNAPSHOT.0[..]);

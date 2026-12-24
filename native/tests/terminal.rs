@@ -2909,21 +2909,24 @@ fn the_cold_start_works_as_the_snapshot_does() {
     assert_eq!(read(d.join("c.txt")), "colder\n");
 }
 
-/// Making the snapshot fails on a shipped file that does not load. A start must not: here the file is the user's own.
+/// Making the snapshot fails on a shipped file that does not load. A start must not: here the file is the user's own,
+/// which a start prefers to the shipped one of its name, in the snapshot or not.
 #[test]
-fn a_cold_start_survives_a_broken_library_of_the_user() {
-    let d = workdir("cold-broken-library");
+fn a_start_prefers_and_survives_a_broken_library_of_the_user() {
+    let d = workdir("broken-library");
     let lisp = d.join("config/edwin/lisp");
     std::fs::create_dir_all(&lisp).unwrap();
     std::fs::write(lisp.join("picker-project.scm"), "(define broken").unwrap();
     std::fs::write(d.join("c.txt"), "still here\n").unwrap();
-    let mut t = Pty::spawn(&d, &["c.txt"], &[("EDWIN_NO_SNAPSHOT", "1")]);
-    t.ready().wait_for(0, b"still here");
-    t.keys_until(":b *Messages*\r", b"Error in pickers.scm");
-    t.keys(":q!\r");
-    assert_eq!(t.exit(), 0);
-    let mut t = Pty::spawn(&d, &["--module-list"], &[("EDWIN_NO_SNAPSHOT", "1")]);
-    assert_eq!(t.exit(), 0);
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")]] {
+        let mut t = Pty::spawn(&d, &["c.txt"], env);
+        t.ready().wait_for(0, b"still here");
+        t.keys_until(":b *Messages*\r", b"Error in pickers.scm");
+        t.keys(":q!\r");
+        assert_eq!(t.exit(), 0);
+        let mut t = Pty::spawn(&d, &["--module-list"], env);
+        assert_eq!(t.exit(), 0);
+    }
 }
 
 /// A source outside the startup snapshot is compiled and evaluated again at every start: with 90 of them left out, a
