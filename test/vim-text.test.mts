@@ -133,3 +133,10 @@ test('d takes whole lines when only blanks are left around several lines', async
   await check('  foo\n  bar\nx\n', [1, 2], 'v 2 e d', { text: '  foo\n  bar\nx\n'.replace('foo\n  bar', '') });
   await check('  foo\n  bar baz\nx\n', [1, 2], 'd 2 e', { text: '   baz\nx\n' });
 });
+
+test('v$ on the last line leaves the final newline', async () => {
+  await check('a\nfoo\n', [2, 1], 'v $ d', { text: 'a\nf\n', reg: 'oo' });
+  await check('a\nfoo\n', [2, 1], 'v $ y', { reg: 'oo' });
+  await check('a\r\nfoo\r\n', [2, 1], 'v $ c Z ESC', { text: 'a\r\nfZ\r\n', reg: 'oo' });
+  await check('a\nfoo\nb\n', [2, 1], 'v $ d', { text: 'a\nfb\n', reg: 'oo\n' });
+});

@@ -716,6 +716,9 @@ function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
   const first = Math.min(b.pt, b.mark ?? b.pt), last = Math.max(b.pt, b.mark ?? b.pt);
   const whole = editing && b.visual === 'line' && listWholeLines(b, first, last);
   const r: EdRange = whole ? [...whole, 'line'] : visualBounds(b);
+  // v$ on the last line stops before the final newline: there is no next line to join.
+  if (b.visual === 'char' && r[1] === b.rope.length && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
+    r[1] = Math.max(r[0], Ed.physicalContentEnd(b.rope, r[1] - 1));
   if (exit) setState(b, 'normal');
   return r;
 }
