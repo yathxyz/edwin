@@ -124,6 +124,15 @@ for (const mode of ['direct', 'gen'] as const) {
     const all = text(); await s.press('M-?'); assert.equal(text(), all); assert.match(s.E.echo, /No question is left/); assert.equal(s.E.current.name, 'Prompt');
   });
 
+  test(`${mode}: M-? passes over a quotation in an item, and quotes every line of what has other line ends`, async () => {
+    const c = new Claude();
+    c.you('Plan it'); c.says('- > Ready?\n- Mine?\n  > Yours?\n\n1. - > Deep?\n\nShall\rwe go?\r\nNow?');
+    const s = await prompt(mode, claude(c));
+    await s.press('M-? M-?'); assert.equal((s.E.current.text as string).trimEnd(), '> Mine?\n\n> Shall we go? Now?');
+    await s.press('M-?'); assert.match(s.E.echo, /No question is left/);
+    await s.press('C-<down> M-q'); assert.ok((s.E.current.text as string).trimEnd().split('\n').slice(4).every(l => l.startsWith('>')), s.E.current.text); assert.doesNotMatch(s.E.current.text, /\r/);
+  });
+
   test(`${mode}: the prompts are narrowed as one types; C-g leaves them as they were`, async () => {
     const c = new Claude();
     for (const [a, b] of [['Plant beans', 'Done.'], ['Plant peas', 'They stand by the wall.'], ['Rest', 'Good.']]) { c.you(a); c.says(b); }

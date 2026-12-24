@@ -614,21 +614,19 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
 D('%text-face-ranges', 'FACE RANGES', 'Give the built-in text FACE to RANGES of the current buffer, a list of #(START END ...) in their order, and to nothing else in it, narrowed or not. A range that touches text with another face is left out.', ([face, ranges]) => {
   const b = cur(), name = String(face), size = b.rope.length, want: { s: number; e: number }[] = [];
   if (!Ed.validTextFace(name)) signal('wrong-type-argument', 'expected a built-in text face name', face);
+  const spans = [...(b.textProperties?.get('face') ?? [])], others = spans.filter(r => String(r.value) !== name), same = new Set<number>(); let i = 0, o = 0;
   for (const r of L.arr(ranges) as SchemeValue[][]) {
     const s = num(r[0]) - 1, e = num(r[1]) - 1, last = want.at(-1);
     if (s < 0 || e > size || s > e) signal('args-out-of-range', r[0], r[1]);
+    while (o < others.length && others[o].e <= s) o++;
+    if (o < others.length && others[o].s < e) continue;
     if (last && s <= last.e) last.e = Math.max(last.e, e); else if (s < e) want.push({ s, e });
   }
-  const spans = [...(b.textProperties?.get('face') ?? [])], same = new Set<number>(); let i = 0;
   for (const r of spans) if (String(r.value) === name) {
     while (i < want.length && want[i].s < r.s) i++;
     if (i < want.length && want[i].s === r.s && want[i].e === r.e) same.add(i); else Ed.setTextProperty(b, r.s, r.e, 'face', false, true);
   }
-  const others = spans.filter(r => String(r.value) !== name); let o = 0;
-  want.forEach((r, k) => {
-    while (o < others.length && others[o].e <= r.s) o++;
-    if (!same.has(k) && !(o < others.length && others[o].s < r.e)) Ed.setTextProperty(b, r.s, r.e, 'face', face, false);
-  });
+  want.forEach((r, k) => { if (!same.has(k)) Ed.setTextProperty(b, r.s, r.e, 'face', face, false); });
   return false;
 });
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
