@@ -25,7 +25,7 @@ type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; 
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
 type SyncErrorMsg = { t: 'error'; code: string; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown };
 type SyncResultMsg = { t: 'result'; rid?: string; value?: unknown; error?: SyncCondition; msg?: string; out?: string };
-type SyncOpenedMsg = { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string };
+type SyncOpenedMsg = { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string; continues?: string };
 type SyncSnapMsg = { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: SyncMeta; more?: true };
 type SyncChunkMsg = { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean };
 type SyncMetaMsg = { t: 'meta'; buf: string } & SyncMeta;
@@ -445,12 +445,12 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
     failOpen(b, new Error('edwind does not support bounded layout opens'));
     return;
   }
-  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; create?: boolean; boundedBytes?: number; expectedOpen?: string } =
+  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number; expectedOpen?: string } =
     { t: 'open', rid, buf: b.id, expectedOpen: s.expectedOpen };
   const guarded = sync.welcome?.caps.guardedEdit === true;
   if (!opts.snap && !s.awaitingSnap && s.replicaVer === b.ver && b.sver >= 0 && (!guarded || s.incarnation)) {
     m.since = b.sver;
-    if (guarded) m.incarnation = s.incarnation;
+    if (guarded) { m.incarnation = s.incarnation; m.h = OT.hash(s.sverText); }
   }
   if (s.create) m.create = true;
   if (s.boundedBytes !== undefined) m.boundedBytes = s.boundedBytes;
@@ -614,7 +614,7 @@ function onOpened(msg: SyncOpenedMsg) {
   if (!s.opening || s.opening !== msg.rid) return;
   if (s.abandonedOpen) { closeBuffer(b); return; }
   if (s.awaitingSnap || s.replicaVer !== b.ver || b.sver !== msg.ver ||
-      (sync.welcome?.caps.guardedEdit === true && (!msg.incarnation || s.incarnation !== msg.incarnation))) {
+      (sync.welcome?.caps.guardedEdit === true && (!msg.incarnation || s.incarnation !== (msg.continues ?? msg.incarnation)))) {
     sendOpen(b, { snap: true });
     return;
   }
@@ -886,6 +886,7 @@ function offlineCopy(b: SyncBuffer, why: string) {
   const nb = Ed.getBufferCreate(name);
   nb.text = b.rope.toString(); nb.modified = true; nb.mode = b.mode;
   Ed.message(`${b.name}: your unsent edits are kept in ${name} (${why})`);
+  sync.emit('kept-aside', { buf: b.id, copy: nb }); // A page that shows neither the echo area nor the buffer list can show it.
   return nb;
 }
 function reopen(b: SyncBuffer, why: string, opts: { snap?: boolean } = {}) {

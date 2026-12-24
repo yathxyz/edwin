@@ -1153,6 +1153,89 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   assert.equal(await serverText(id), '1keep23\n');
 });
 
+/* edwind journals a batch, but its answer is lost with the connection; the keys typed after it wait in the queue. */
+async function loseAnswer(t: TestContext, id: string, b: EdwinCore) {
+  const sock: FakeSocket = sync.sock, receive = sock.onmessage!;
+  sock.onmessage = event => { if (JSON.parse(event.data).buf !== id) receive(event); };
+  t.after(() => { sock.onmessage = receive; });
+  const ver = b.sver;
+  await type('A one'); await keys('ESC');
+  assert.ok(b.inflight && b.queue.length, 'one batch in flight, the later keys behind it');
+  const c = await client();
+  t.after(() => c.close());
+  for (let o; (o = await c.open(id)).ver === ver;) await new Promise(r => setTimeout(r, 10));
+  return c;
+}
+const restart = async () => {
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+};
+const setAside = (b: EdwinCore) => E.buffers.filter((x: EdwinCore) => x.name.startsWith(`${b.name}~offline-`)).length;
+
+test('keys typed while edwind restarts stay when the answer to the batch before them was lost', { timeout: 60000 }, async t => {
+  const id = note('restart-lost-ack.md', 'keep\n'), b = await sync.open(id); show(b);
+  await loseAnswer(t, id, b);
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  await type('A two'); await keys('ESC');
+  assert.equal(b.text, 'keep one two\n');
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+  await settled(b);
+  assert.equal(b.text, 'keep one two\n');
+  assert.equal(await serverText(id), 'keep one two\n');
+  assert.equal(setAside(b), 0);
+  /* The undo steps from before the restart are still there. */
+  await keys('u'); await settled(b);
+  assert.equal(await serverText(id), 'keep one\n');
+  await keys('u'); await settled(b);
+  assert.equal(await serverText(id), 'keep\n');
+});
+
+test('another writer between the lost answer and the restart: both texts stay, each once', { timeout: 60000 }, async t => {
+  const id = note('restart-two-writers.md', 'keep\n'), b = await sync.open(id); show(b);
+  const c = await loseAnswer(t, id, b), before = await c.open(id);
+  await c.edit(id, before.ver!, [[0, '', 'Theirs ']]);
+  await restart();
+  await settled(b);
+  assert.equal(b.text, 'Theirs keep one\n');
+  assert.equal(await serverText(id), b.text);
+  assert.equal(setAside(b), 0);
+});
+
+test('a restarted edwind with another history under the same version numbers does not replay it', { timeout: 60000 }, async t => {
+  const id = note('restart-other-history.md', 'keep\n'), b = await sync.open(id); show(b);
+  await type('A one'); await keys('ESC'); await settled(b);
+  await stopEdwind(child);
+  await until(() => sync.state !== 'online', 'offline');
+  await type('A two'); await keys('ESC');
+  const buffers = path.join(dir.dirs.state, 'buffers'), journal = fs.readdirSync(buffers).map(f => path.join(buffers, f))
+    .find(f => f.endsWith('.jsonl') && fs.readFileSync(f, 'utf8').includes(id))!;
+  const was = fs.readFileSync(journal, 'utf8');
+  fs.writeFileSync(journal, was.replaceAll('" "', '"_"').replaceAll('"o"', '"0"')); assert.notEqual(fs.readFileSync(journal, 'utf8'), was);
+  const kept: Msg[] = [], off = sync.on('kept-aside', (m: Msg) => kept.push(m));
+  child = await startEdwind(dir);
+  await until(() => sync.state === 'online', 'online again', 15000);
+  await settled(b);
+  off();
+  assert.equal(b.text, await serverText(id));
+  assert.equal(setAside(b), 1, 'what was typed is kept beside it');
+  assert.deepEqual(kept.map(m => [m.buf, m.copy.text]), [[id, 'keep one two\n']]);
+});
+
+test('text that edwind had not yet saved when it ended reaches the file after the restart, without another key', { timeout: 60000 }, async () => {
+  const id = note('restart-save.md', 'keep\n'), b = await sync.open(id), file = path.join(dir.dirs.notes, id); show(b);
+  await type('A last'); await keys('ESC'); await settled(b);
+  await stopEdwind(child);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep\n', 'edwind ended before the save was due');
+  await until(() => sync.state !== 'online', 'offline');
+  child = await startEdwind(dir);
+  await until(() => fs.readFileSync(file, 'utf8') === 'keep last\n', 'the save', 15000);
+  await until(() => sync.state === 'online', 'online again', 15000);
+});
+
 test('requests fail before the close event when the transport is closing or closed', { timeout: 5000 }, async t => {
   const b = await sync.open(note('closing.md', 'keep\n'));
   t.after(() => sync.close(b));
