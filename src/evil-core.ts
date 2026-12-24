@@ -952,6 +952,8 @@ H.cursorPostPoint = (def, b) => {
   if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins) return false;
   const end = eol(b.rope, b.pt);
   if (def === intern('evil-end-of-line') || (b.pt === end - 1 && def === intern('evil-append'))) b.pt = end;
+  // A put leaves point on its last character; typing goes on after it.
+  else if ((def === intern('evil-paste-after') || def === intern('evil-paste-before')) && b.pt < end && b.pt === b.marks[']']) b.pt = graphemeEdge(b, b.pt, true);
   return true;
 };
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };

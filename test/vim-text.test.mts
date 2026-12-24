@@ -145,3 +145,10 @@ test('entering Visual state keeps the column that j and k aim at', async () => {
   await check('abc\n\nabc\n', [1, 2], 'j v j d', { text: 'abc\n\n', reg: '\nabc' });
   await check('abc\n\nabc\n', [1, 2], 'j V j k k ESC', { at: [1, 2] });
 });
+
+test('typing goes on after the text put by C-o p in Insert state', async () => {
+  await check('foo bar\n', [1, 0], 'd w i C-o p Z ESC', { text: 'bfoo Zar\n' });
+  await check('foo bar\n', [1, 4], 'y w i C-o P Z ESC', { text: 'foo barZbar\n' });
+  await check('foo bar\n', [1, 6], 'y l A C-o p Z ESC', { text: 'foo barrZ\n' });
+  await check('foo\nx\n', [1, 0], 'y y i C-o p Z ESC', { text: 'foo\nZfoo\nx\n' });
+});
