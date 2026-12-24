@@ -607,9 +607,27 @@ fn unreadable_settings_are_never_replaced() {
     std::fs::write(d.join("a.txt"), "one\n").unwrap();
     let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
     t.ready();
-    t.keys("\x1bxend-of-buffer\r\x18\x03");
+    t.keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&storage), r#"{"edwin:one":"1","edwin:tw"#);
+}
+
+#[test]
+fn settings_are_saved_again_when_the_unreadable_file_is_gone() {
+    let d = workdir("removed-settings");
+    let state = d.join("state/edwin");
+    std::fs::create_dir_all(&state).unwrap();
+    let storage = state.join("storage.json");
+    std::fs::write(&storage, "[]").unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "a.txt"], &[]);
+    t.ready().keys_until("\x1bxend-of-buffer\r", b"Settings are not saved: repair or remove ");
+    std::fs::remove_file(&storage).unwrap();
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+    let saved = read(&storage);
+    assert!(saved.contains("end-of-buffer"), "{saved}");
 }
 
 #[test]

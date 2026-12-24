@@ -417,8 +417,13 @@ function jsonStorage(file: string): NativeJsonStorage {
   const failed = (e: unknown) => console.error('storage: ' + (e instanceof Error ? e.message : e));
   /* The file as last seen, its stamp taken before its text: a write in between is then noticed by the next commit.
      An unreadable file has a stamp no file has, so it is read again then, and never replaced. */
-  let disk = new Map<string, string>(), stamp: string | null = '';
-  try { const seen = N.fileStamp(file); disk = parse(N.readFile(file)); stamp = seen; } catch (e) { failed(e); }
+  let disk = new Map<string, string>(), stamp: string | null = '', unreadable = false, told = false;
+  const read = (text: string | null) => {
+    unreadable = true;
+    disk = parse(text);
+    unreadable = told = false;
+  };
+  try { const seen = N.fileStamp(file); read(N.readFile(file)); stamp = seen; } catch (e) { unreadable = true; failed(e); }
   /* What this editor sees: the file and its own changes. */
   let map = new Map(disk), timer: number | null = null, writing: number | null = null, again = false;
   let dirty = new Map<string, string | null>(), updates: Update[] = [];
@@ -435,12 +440,17 @@ function jsonStorage(file: string): NativeJsonStorage {
     dirty = new Map(); updates = [];
     const finish = () => {
       writing = null;
-      map = merge(new Map(disk), dirty, updates);
+      try { map = merge(new Map(disk), dirty, updates); } catch (e) { failed(e); }
       for (const u of due) u.done();
       if (again) { again = false; commit(); }
     };
     const fail = (e: unknown) => {
       failed(e);
+      if (unreadable && !told) {
+        told = true;
+        globalThis.Ed.message(`Settings are not saved: repair or remove ${file}, which cannot be read`);
+        globalThis.Ed.scheduleRender();
+      }
       dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller looks for it in the file.
       finish();
     };
@@ -450,7 +460,7 @@ function jsonStorage(file: string): NativeJsonStorage {
         try {
           if (error !== null) throw new Error(error);
           /* Another editor has written since. Apply only this editor's changes to its text. */
-          if (newer !== undefined) { disk = parse(newer); stamp = now; write(); return; }
+          if (newer !== undefined) { read(newer); stamp = now; write(); return; }
         } catch (e) { fail(e); return; }
         disk = latest; stamp = now;
         finish();

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A slow or busy disk holds up keys less often: the undo history and the settings are written beside the editor. Quitting
+  still waits for the last write, and crash recovery still writes before the next key.
+- A settings file that cannot be read is no longer overwritten. Edwin says once that settings are not saved until you
+  repair or remove it.
+
 ## 0.27.0
 
 - The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing
