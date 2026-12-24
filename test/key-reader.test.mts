@@ -636,6 +636,20 @@ test('an evaluation keeps its own current buffer over its questions, whatever th
     }
 });
 
+test('a question of a command that host code runs is open as soon as it is asked', async () => {
+  await Ed.whenIdle();
+  let open = false;
+  const answer = new Promise(resolve => Ed.deferCommand(async () => {
+    const asked = Ed.callWithEditorIO(L.intern('y-or-n-p'), ['Sure?']);
+    open = E.prompt !== null;
+    Ed.feedKey('y');
+    resolve(await asked);
+  }));
+  assert.equal(await answer, true);
+  assert.equal(open, true);
+  await loopFree();
+});
+
 test('an evaluation whose buffer is killed while it waits goes on nowhere, also after the answer', async () => {
   await Ed.whenIdle();
   const other = show('key-reader-other');

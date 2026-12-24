@@ -5674,10 +5674,10 @@ function endKeyTurn(thread = keyTurnNow?.thread) {
   turn.end();
 }
 /* startKeyRead for a new question, after the turn it may have to wait for. An evaluation's prompt never opens within
-   the slice that asks, where the buffer of the evaluation is current and not the one on the screen. */
+   the slice that asks, where the buffer of the evaluation is current and not the one on the screen; others open at once. */
 function askKeys(): EdKeyReaderClass | Promise<EdKeyReaderClass> {
   const turn = keyTurn(), as = { ...keyReaderClass(), turn };
-  const turnOrSlice = turn ? turn.granted : as.thread && as.guest ? Promise.resolve() : null;
+  const turnOrSlice = turn ? turn.granted : as.thread?.liveEvaluation === undefined ? null : Promise.resolve();
   return turnOrSlice ? turnOrSlice.then(() => startKeyRead(as)) : startKeyRead(as);
 }
 let commandSlices = 0;
