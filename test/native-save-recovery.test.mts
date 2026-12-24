@@ -17,7 +17,7 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
   const files = checkedLocalFiles(root, EdFileCodec);
   Ed.host.files = { ...files, readRegularBytes(name: string, limit: number) {
     const bytes = readFileSync(name);
-    assert.ok(bytes.length <= limit);
+    assert.ok(Number.isSafeInteger(limit) && bytes.length <= limit);
     return new Uint8Array(bytes);
   } };
   const native = {
