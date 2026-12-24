@@ -135,6 +135,13 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.E.current.text, '');
   });
 
+  test(`${mode}: the word looked for is seen, however far on in its line it stands`, async () => {
+    const c = new Claude();
+    c.you('Water them'); c.says(`${'A long line about the beds and what they need. '.repeat(8)}The barrel leaks.`);
+    const s = await prompt(mode, claude(c)); await s.press('M-/ b a r r e l RET');
+    assert.ok(s.pane().some(l => /… .*The barrel/.test(l)), s.pane().join('\n'));
+  });
+
   test(`${mode}: the place in an answer is kept, and a long prompt is whole while the bar is on it`, async () => {
     const c = new Claude();
     c.you('Plant beans'); c.says('One.\n\nTwo.\n\nThree.');

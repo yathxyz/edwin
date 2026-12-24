@@ -4,7 +4,7 @@
 
 ;; Rules that say nothing of use in a text typed fast for a reader who takes it as it is.
 (defvar writing-rules-off '("SentenceCapitalization" "CapitalizePersonalPronouns" "Dashes" "LongSentences" "Spaces" "NoFrenchSpaces"
-                            "EllipsisLength" "UseEllipsisCharacter" "UnclosedQuotes" "QuoteSpacing" "OrthographicConsistency" "Gonna" "Wanna")
+                            "EllipsisLength" "UseEllipsisCharacter" "UnclosedQuotes" "QuoteSpacing" "DiscourseMarkers" "OrthographicConsistency" "Gonna" "Wanna")
   "Rules of harper whose findings are not marked, by name. Those that write a short word out (Expand...) never are.")
 (defvar writing-known? #f "In a buffer, a procedure of a word: whether it needs no mark, though harper does not know it.")
 (defvar writing-changed-hook '() "Run after the first mark came or the last one went.")
@@ -15,6 +15,7 @@
 (define writing--held #f)                       ; whether the word being typed waits for its mark
 (define writing--from #f)                       ; where the cursor was when putting right began
 (define writing--off? #f)                       ; whether the marks are taken away for now
+(define writing--why #f)                        ; what is wrong with the fault whose offers are shown
 
 (define (writing--text d) (buffer-substring (vector-ref d 0) (vector-ref d 1)))
 (define writing--space (regexp "[\\s()\"“”,;]"))
@@ -27,8 +28,8 @@
     (let ((s (let loop ((s start)) (if (or (<= s lo) (space? (- s 1))) s (loop (- s 1)))))
           (e (let loop ((e end)) (if (or (>= e hi) (space? e)) e (loop (+ e 1))))))
       (buffer-substring s e))))
-;; A word harper does not know; one that could be two words it does know has a rule of its own.
-(define (writing--spelling? d) (member (vector-ref d 2) '("SpellCheck" "SplitWords")))
+;; A word harper does not know; one that could be two words it does know, or begins with un, has a rule of its own.
+(define (writing--spelling? d) (member (vector-ref d 2) '("SpellCheck" "SplitWords" "WrongNegative")))
 ;; A line where harper does not know a third of the words, and three at least, is not in English.
 (define (writing--foreign unknown)
   (define lines (make-equal-hash-table))
@@ -67,8 +68,12 @@
     (setq-local writing--marks shown)
     (unless (eq? some? (pair? shown)) (run-hooks 'writing-changed-hook))))
 (define (writing--changed b) (with-current-buffer b (when writing-enabled (writing--draw!))))
-;; The word being typed gets its mark once the cursor is past it.
-(define (writing--after-command) (when (and writing--held writing-enabled (not (any writing--typing? (writing--faults)))) (writing--draw!)))
+;; The word being typed gets its mark once the cursor is past it. What is wrong stays to be read while the offers are looked through.
+(define (writing--after-command)
+  (when (and writing--held writing-enabled (not (any writing--typing? (writing--faults)))) (writing--draw!))
+  (when writing--why
+    (if (memq this-command '(corfu-next corfu-previous)) (message "~a" writing--why)
+        (unless (eq? this-command 'writing-fix) (setq-local writing--why #f)))))
 
 (define-command (writing-toggle) "Take the marks of faults away, or show them again (M-S)." (interactive)
   (setq-local writing--off? (not writing--off?))
@@ -113,23 +118,44 @@ to put there, M-S takes the marks away and back; in Normal state ]s and [s go to
   (set! writing--left (cons (cons (vector-ref d 2) (writing--text d)) writing--left))
   (writing--draw!)
   (writing--done! writing--marks))
+;; How far TO is from the typed FROM. Two letters swapped or an apostrophe left out is the likeliest slip, then a letter
+;; left out or too many, then another letter in its place.
+(define (writing--far from to)
+  (let* ((a (string-downcase from)) (b (string-downcase to)) (n (string-length b)))
+    (define (added c) (case c ((#\' #\’) 1) ((#\space) 3) (else 2)))
+    (define (row-of i before last)                ; the costs of the first I letters of A against each beginning of B
+      (let ((row (make-vector (+ n 1) (* 2 i))) (c (string-ref a (- i 1))))
+        (do ((j 1 (+ j 1))) ((> j n) row)
+          (let ((d (string-ref b (- j 1))))
+            (vector-set! row j (min (+ (vector-ref last j) 2) (+ (vector-ref row (- j 1)) (added d)) (+ (vector-ref last (- j 1)) (if (char=? c d) 0 3))
+                                    (if (and before (> j 1) (char=? c (string-ref b (- j 2))) (char=? d (string-ref a (- i 2)))) (+ (vector-ref before (- j 2)) 1) 1000)))))))
+    (let ((first (make-vector (+ n 1) 0)))
+      (do ((j 1 (+ j 1))) ((> j n)) (vector-set! first j (+ (vector-ref first (- j 1)) (added (string-ref b (- j 1))))))
+      (let loop ((i 1) (before #f) (last first))
+        (if (> i (string-length a)) (vector-ref last n) (loop (+ i 1) last (row-of i before last)))))))
+;; What harper would put for D, for an unknown word the likeliest first.
+(define (writing--replacements d)
+  (let ((rs (vector->list (%eglot-replacements (vector-ref d 0) (vector-ref d 1)))))
+    (define (far r) (writing--far (writing--text d) (vector-ref r 2)))
+    (if (writing--spelling? d) (sort rs (lambda (x y) (< (far x) (far y)))) rs)))
 (define (writing--offer! d)
   (let* ((start (vector-ref d 0)) (end (vector-ref d 1)) (offers (make-equal-hash-table)) (names '()))
     (define (offer! name act) (unless (hash-table-contains? offers name) (hash-table-set! offers name act) (set! names (cons name names))))
     (goto-char (if (evil-normal-state?) start end))
-    (vector-for-each (lambda (r)
-                       (let* ((s (vector-ref r 0)) (e (vector-ref r 1))
-                              (now (string-append (if (< start s) (buffer-substring start s) "") (vector-ref r 2) (if (< e end) (buffer-substring e end) ""))))
-                         (offer! (if (string=? (string-trim now) "") "(nothing)" now)
-                                 (let ((from (copy-marker s)) (to (copy-marker e)) (was (buffer-substring s e)))
-                                   (lambda ()
-                                     (unless (string=? (buffer-substring from to) was) (user-error "The text here has changed"))
-                                     (writing--put! (marker-position from) (marker-position to) (vector-ref r 2)))))))
-                     (%eglot-replacements start end))
+    (for-each (lambda (r)
+                (let* ((s (vector-ref r 0)) (e (vector-ref r 1))
+                       (now (string-append (if (< start s) (buffer-substring start s) "") (vector-ref r 2) (if (< e end) (buffer-substring e end) ""))))
+                  (offer! (if (string=? (string-trim now) "") "(nothing)" now)
+                          (let ((from (copy-marker s)) (to (copy-marker e)) (was (buffer-substring s e)))
+                            (lambda ()
+                              (unless (string=? (buffer-substring from to) was) (user-error "The text here has changed"))
+                              (writing--put! (marker-position from) (marker-position to) (vector-ref r 2)))))))
+              (writing--replacements d))
     (when (writing--spelling? d) (offer! (format #f "keep “~a” as a word" (writing--text d)) (lambda () (call-interactively 'writing-keep-word))))
     (offer! "leave it" (lambda () (writing--leave! d)))
     (show-completion-candidates start (reverse names) (lambda (name) ((hash-table-ref offers name))))
-    (message "~a" (vector-ref d 3))))
+    (setq-local writing--why (vector-ref d 3))
+    (message "~a" writing--why)))
 (define-command (writing-fix)
   "Offer what to put for the marked fault at point, else for the next one; again goes on to the one after (M-s, z=)."
   (interactive)

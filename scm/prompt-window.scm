@@ -57,6 +57,10 @@
     (if line (string-trim (regexp-replace prompt-window--marks line "")) "")))
 (define (prompt-window--cut text width)
   (if (<= (string-length text) width) text (string-append (substring text 0 (max 0 (- width 1))) "…")))
+;; A line with the word looked for, cut so that the word is seen.
+(define (prompt-window--around line width)
+  (let* ((word (car (regexp-split (regexp "\\s+") (string-trim (string-downcase prompt-window--query))))) (at (or (string-search-forward word (string-downcase line) 0) 0)))
+    (prompt-window--cut (if (< (+ at (string-length word)) width) line (substring line (max 0 (- at (quotient width 3))) (string-length line))) width)))
 (define (prompt-window--take lines n)
   (if (<= (length lines) n) lines
       (append (take lines (- n 1)) (list (list (prompt-window--dim (string-append "… " (prompt-window--count (- (length lines) (- n 1)) "more line" "more lines"))))))))
@@ -184,7 +188,7 @@
          (title (map (lambda (l) (map (lambda (p) (cons p 'markdown-bold)) l))
                      (cond (open? said) (whole? (prompt-window--take said 20)) ((<= (length said) 2) said)
                            (else (list (car said) (list (string-append (prompt-window--cut (caadr said) (- room 2)) " …")))))))
-         (came (prompt-window--gist (or (v 4) ""))) (hit (and hit (prompt-window--gist hit)))
+         (came (prompt-window--gist (or (v 4) ""))) (hit (and hit (prompt-window--around (prompt-window--gist hit) (- room 2))))
          (facts (append (if (> (v 5) 0) (list (cons (format #f "~a failed" (v 5)) 'scheme-error)) '())
                         (map prompt-window--dim
                              (append (if (> (v 6) 0) (list (prompt-window--count (v 6) "file changed" "files changed")) '())
@@ -196,7 +200,7 @@
             (list (cons (prompt-window--dim (string-append (prompt-window--clock (v 1)) " ")) (car title)))
             (prompt-window--under (cdr title))
             (if open? '() (prompt-window--under (list (if (v 4) (list (prompt-window--cut came room)) (list (prompt-window--dim "No answer"))))))
-            (if (and hit (not (string=? hit came))) (prompt-window--under (list (list (prompt-window--dim "… ") (prompt-window--cut hit (- room 2))))) '())
+            (if (and hit (not (string=? hit (prompt-window--cut came (- room 2))))) (prompt-window--under (list (list (prompt-window--dim "… ") hit))) '())
             (if (null? facts) '() (list (cons "      " (cons (car facts) (append-map (lambda (f) (list (prompt-window--dim ", ") f)) (cdr facts))))))
             (if open? '() '(())))))
 (define (prompt-window--step turn step width last?)

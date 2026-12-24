@@ -49,10 +49,17 @@ test('what is worth a mark: not code, names, quotations, other languages, or wha
   assert.equal(worth('Wich one? Teh second.', 'Wich | Teh'), 'Wich | Teh', 'a capital at a beginning is no name');
   assert.equal(worth('Bitte schau dir die Datei an', 'Bitte | schau | Datei'), '');
   assert.equal(worth('I should of done this and it recieves', 'should of', 'ModalOf'), 'should of');
-  for (const code of ['SentenceCapitalization', 'Dashes', 'ExpandDirectory']) assert.equal(worth('the dir', 'the', code), '', code);
+  for (const code of ['SentenceCapitalization', 'Dashes', 'DiscourseMarkers', 'ExpandDirectory']) assert.equal(worth('the dir', 'the', code), '', code);
   L.evalText("(setq-local writing-known? (lambda (w) (string=? w \"nushell\")))");
   assert.equal(worth('Try nushell and teh rest', 'nushell | teh'), 'teh'); assert.equal(worth('Try nushell and noone', 'nushell | noone', 'SplitWords'), 'noone');
   L.evalText('(define real #f)'); L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
+});
+
+test('of the words to put for an unknown one, the likeliest slip comes first', () => {
+  const best = (from: string, ...to: string[]) => L.evalText(`(car (sort '(${to.map(t => JSON.stringify(t)).join(' ')}) (lambda (x y) (< (writing--far "${from}" x) (writing--far "${from}" y)))))`);
+  for (const [from, right, ...others] of [['untill', 'until', 'distill', 'uphill'], ['wich', 'which', 'with', 'wish'], ['Befor', 'before', 'be for', 'bear'], ['teh', 'the', 'ten', 'tech'], ['wether', 'whether', 'wet her', 'wither'],
+    ['recieved', 'received', 'relieved'], ['dont', "don't", 'done', 'don'], ['chagne', 'change', 'champagne']]) assert.equal(String(best(from, ...others, right)), right);
+  assert.equal(L.evalText('(writing--far "the" "The")'), 0);
 });
 
 const REAL = process.env.EDWIN_LSP_SERVERS === '1' ? false : 'EDWIN_LSP_SERVERS is not 1 (the check sets it, with harper-ls on PATH)';
@@ -85,7 +92,7 @@ test('marks come by themselves and quietly, a fault is put right, and a word is 
 
   // Looking at another offer does not keep one at the fault; what is put goes where the fault is by then.
   await keys('G A'); await type('Teh end. '); await until(() => marked().length === 2, 'both marks');
-  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); await keys('C-n M-s'); assert.equal(E.corfu.cands[0].text, 'The');
+  const back = b.pt; await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); const why = E.echo; await keys('C-n'); assert.equal(E.echo, why, 'the reason stays'); await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'The');
   Ed.replaceText(b, 0, 0, 'Hello. '); await keys('RET'); assert.match(b.text, /^Hello\. Please[^]*It recieves\. The end\. /); assert.equal(marked()[0], 'recieves');
   await keys('M-s'); assert.equal(E.corfu.cands[0].text, 'receives'); await keys('RET'); assert.match(b.text, /It receives\. The end/); assert.equal(b.pt, back + 7);
   await type('Teh '); await until(() => marked().length === 1, 'the last mark');
