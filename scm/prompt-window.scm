@@ -8,7 +8,9 @@
 (define prompt-window--session #f)
 (define prompt-window--prompt #f)               ; the buffer the prompt is written in
 ;; A face of the pane: its buffer, the blocks it shows as (KEY . LINES), and the key of the one with the bar.
-(define-record-type prompt-face (prompt-face--make buffer blocks bar) prompt-face?
+(define-record-type prompt-face
+  (prompt-face--make buffer blocks bar)
+  prompt-face?
   (buffer prompt-face-buffer) (blocks prompt-face-blocks prompt-face-blocks!) (bar prompt-face-bar prompt-face-bar!))
 (define prompt-window--answer #f)
 (define prompt-window--overview #f)
