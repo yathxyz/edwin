@@ -1300,3 +1300,9 @@ test('the completion popup keeps its place over tabs and wide characters', async
   // A cluster of four cells cut on either side leaves blanks; the ones beside it stay.
   assert.equal(await popup('popup-wide.txt', 'ab' + '👩‍💻'.repeat(8) + 'z'), 'ab   ' + box + ' ' + '👩‍💻'.repeat(2) + 'z' + ' '.repeat(25));
 });
+
+test('a segment ends after a character terminals draw at different widths', async () => {
+  await show('clusters.txt', 'text-mode', 'ab 👩‍💻 cd 日本 éf 🇩🇪x');
+  const m = draw();
+  assert.deepEqual(m.lines[0].map(s => [s.x, s.text.trimEnd()]).slice(0, 3), [[0, 'ab 👩‍💻'], [7, ' cd 日本 éf 🇩🇪'], [23, 'x']]);
+});

@@ -318,6 +318,10 @@ function charWidth(cp: number) {
 }
 function strWidth(s: string) { let n = 0; for (const ch of s) n += charWidth(ch.codePointAt(0)!); return n; }
 
+/* Text which a terminal may draw in fewer cells than are counted here: flags, emoji joined to one or with a skin
+   tone, emoji shown as text, Hangul in separate letters, and direction marks. */
+const NARROWER = /[\u1160-\u11ff\u200d\u202a-\u202e\u2066-\u2069\u{1f1e6}-\u{1f1ff}\u{1f3fb}-\u{1f3ff}]|(?!\p{Emoji_Presentation})[\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}]/u;
+
 /* A grid of cells: CH holds each cell's text ('' in the right half of a wide character), FC its classes. */
 class Grid {
   declare cols: number;
@@ -361,7 +365,8 @@ class Grid {
     this.ch[y].fill(' ', a, z); this.fc[y].fill(k, a, z);
   }
   addClass(x: number, y: number, c: string) { if (y >= 0 && y < this.rows && x >= 0 && x < this.cols) this.fc[y][x] += ' ' + c; }
-  /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). */
+  /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). Without CUTS
+     (a terminal) a NARROWER character ends its segment, so that the encoder places what follows. */
   segments(y: number, face: (k: string) => number, cuts?: ReadonlySet<number>) {
     const row = this.ch[y], fr = this.fc[y], out: EdSegment[] = [];
     let x = 0;
@@ -371,7 +376,10 @@ class Grid {
       if (cuts) {
         while (e < this.cols && (row[e] === '' || (fr[e] === k && !cuts.has(e)))) e++;
       } else {
-        while (e < this.cols && (fr[e] === k || row[e] === '')) e++;
+        for (let lead = row[x]; e < this.cols; e++) if (row[e] !== '') {
+          if (fr[e] !== k || lead > '~' && NARROWER.test(lead)) break;
+          lead = row[e];
+        }
       }
       out.push({ x, w: e - x, text: row.slice(x, e).join(''), f: face(k) });
       x = e;
