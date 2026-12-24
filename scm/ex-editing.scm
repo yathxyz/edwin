@@ -202,11 +202,17 @@
     (unwind-protect
      (begin
        ;; Target the original first character, not a copy inserted at its gap.
-       (for-each (lambda (row) (set! markers (cons (copy-marker (vector-ref row 0) #t) markers))) targets)
+       ;; The newline before it tells whether the line was joined to another.
+       (for-each (lambda (row)
+                   (let ((beg (vector-ref row 0)))
+                     (set! markers (cons (cons (copy-marker beg #t) (copy-marker (max (point-min) (- beg 1)))) markers))))
+                 targets)
        (let replay ((left markers) (slice (+ (performance-now) 4)))
          (unless (null? left)
-           (let ((mark (car left)))
-             (unless (marker-deleted? mark)
+           (let ((mark (caar left)) (newline (cdar left)))
+             (unless (or (marker-deleted? mark)
+                         (and (marker-deleted? newline)
+                              (not (save-excursion (goto-char mark) (bolp)))))
                (goto-char (marker-position mark))
                (evil-ex-execute command)))
            (cond ((null? (cdr left)) #f)
@@ -214,7 +220,7 @@
                   (yield-editor-input)
                   (replay (cdr left) (+ (performance-now) 4)))
                  (else (replay (cdr left) slice))))))
-     (for-each (lambda (mark) (set-marker mark #f)) markers))))
+     (for-each (lambda (pair) (set-marker (car pair) #f) (set-marker (cdr pair) #f)) markers))))
 
 (define (ex--physical-end-line)
   (line-number-at-pos (+ (buffer-size #f #t) 1) #t))

@@ -181,6 +181,13 @@ test('an Ex range without a first line starts at the current line', async () => 
   await check('a\nb\n\nc\nd\n\n', [1, 0], ':g/./,/^$/-1j', { text: 'a b\n\nc d\n\n' });
 });
 
+test(':g leaves out a line that an earlier :j joined to another', async () => {
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':g/^/j', { text: 'a b\nc d\ne\n' });
+  await check('a\nb\nc\nd\n', [1, 0], ':g/[ab]/j!', { text: 'ab\nc\nd\n' });
+  await check('a\nb\nc\n', [1, 0], ':g/[ab]/+1s/^/-/', { text: 'a\n-b\n-c\n' });
+  await check('a\nb\nc\n', [1, 0], ':g/[bc]/-1d', { text: 'c\n' });
+});
+
 test('J leaves no carriage return inside the joined line', async () => {
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], 'J', { text: 'a b\r\n\r\n  c\r\nd\r\n', at: [1, 1] });
   await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], '4 J', { text: 'a b c\r\nd\r\n' });
