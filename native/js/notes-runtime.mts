@@ -122,7 +122,7 @@ export class StandaloneNotes extends NotesIndex {
       this.dir = typeof configured === 'string' && configured && !configured.includes('\0') && !this.Ed.hooks.remoteFiles?.isPath(configured)
         ? this.H.resolve(configured) : '';
     }
-    const real = this.dir ? this.realpath(this.dir) : null;
+    const real = this.dir ? this.N.realpath(this.dir) : null;
     const root = real && this.N.lstat(real)?.kind === 'dir' ? real : '';
     const ignore = this.L.get('notes-index-ignore'), keywords = this.L.get('notes-task-keywords'), done = this.L.get('notes-done-keywords');
     const newGrammar = rebuild || !this.grammar || keywords !== this.keywords || done !== this.doneKeywords;
@@ -159,7 +159,7 @@ export class StandaloneNotes extends NotesIndex {
   projectionRoot() {
     if (this.scan) { this.projectionChanged = true; return null; }
     const root = this.rootIdentity;
-    return this.projectionReady && root && this.realpath(this.dir) === root.path &&
+    return this.projectionReady && root && this.N.realpath(this.dir) === root.path &&
       this.N.aiFileIdentity(root.path, true) === root.key ? root : null;
   }
   projectionSaved(id: string, entry: IndexEntry) { return !entry.fromBuffer && !this.overlays.has(id); }

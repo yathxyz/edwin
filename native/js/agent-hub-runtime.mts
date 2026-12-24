@@ -134,6 +134,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
     const validateUri = (uri: string) => {
       if (!uriScheme.test(uri) || /[\s\u0000-\u001f\u007f]/u.test(uri)) throw new Error('Invalid resource URI');
     };
+    const fileUri = (file: string) => 'file://' + file.split('/').map(encodeURIComponent).join('/');
     installAgentPrompts({
       store: {
         entries: () => N.readDir(dir).map(([name]) => name),
@@ -183,7 +184,7 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
       validateUri,
       attachment(file, { embed, mimeType }, requestBodyLimit) {
         if (!embed) {
-          const uri = absolute(file) ? 'file://' + file.split('/').map(encodeURIComponent).join('/') : uriScheme.test(file) ? file : '';
+          const uri = absolute(file) ? fileUri(file) : uriScheme.test(file) ? file : '';
           validateUri(uri);
           return { type: 'resource_link', uri, name: basename.exec(file)?.[1] ?? file, mimeType };
         }
