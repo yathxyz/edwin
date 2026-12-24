@@ -2785,17 +2785,22 @@ function finishBootstrap(msg: SyncBootstrapReadyMsg) {
      publishing readiness so the frame's first local action does not run under that gate. */
   if (Ed.proc.replaying()) setTimeout(ready, 0); else ready();
 }
+/* The part of Ed.bootServed that needs neither a connection nor anything of this process: the desktop's attached frames
+   have it in a startup snapshot. */
+function bootFrame() {
+  const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
+  Ed.boot({ served: true, deferScratchMode: true });
+  /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
+     cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
+  if (host.config('gptel.scm') !== null) { try { L.evalText("(require 'gptel)"); } catch (e) { Ed.message(`Error in gptel.scm: ${Ed.errorText(e)}`); } }
+}
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
   sync.booted = true;
   if (sources) { host.sources = sources; host.config = name => (Object.prototype.hasOwnProperty.call(sources, name) ? sources[name] : null); }
   /* R4.12: the browser's lmacs:file:* and edwin:* stores are not read in served mode. */
   if (host.kind === 'browser') { host.pageStorage = host.storage; host.storage = memoryStorage(); }
-  const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
-  Ed.boot({ served: true, deferScratchMode: true });
-  /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
-     cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
-  if (host.config('gptel.scm') !== null) { try { L.evalText("(require 'gptel)"); } catch (e) { Ed.message(`Error in gptel.scm: ${Ed.errorText(e)}`); } }
+  if (!E.booted) bootFrame();
   Ed.hooks.serverCommand = serverCommand;
   if (globalThis.EdSchemeDev) {
     globalThis.EdSchemeDev.remoteEvaluate = remoteEvaluate;
@@ -2915,5 +2920,6 @@ function importPending(list: (SyncPending | null)[]) {
 
 Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
   save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+Ed.bootFrame = bootFrame;
 Ed.bootServed = bootServed;
 })();

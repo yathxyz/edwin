@@ -46,6 +46,9 @@ static ICU_DATA: &Aligned<[u8]> =
 /// The startup snapshot build.rs made: the core loaded and booted with the shipped Scheme.
 static SNAPSHOT: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin")));
+/// The same for a frame attached to edwind, as far as Ed.bootServed goes without a connection.
+static SNAPSHOT_ATTACHED: &Aligned<[u8]> =
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot-attached.bin")));
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -562,16 +565,21 @@ fn run_program() -> i32 {
     } else {
         None
     };
-    let attached = edwind.is_some();
+    // The core decides as it loads whether edwind's Scheme may run programs here (host-native.ts). The snapshot holds
+    // the answer for an edwind on this machine, so a frame of a remote one starts cold.
+    let snapshot = match &edwind {
+        _ if std::env::var_os("EDWIN_NO_SNAPSHOT").is_some() || replaces_shipped_scheme() => None,
+        Some((address, _)) if sys::ssh_spec(address).is_none() => Some(SNAPSHOT_ATTACHED),
+        None if !client => Some(SNAPSHOT),
+        _ => None,
+    };
     natives::set_attachment(client, edwind);
     snapshot::init_v8(&ICU_DATA.0);
     natives::start_clock(Instant::now());
     let signals = sys::install_signals();
-    // The snapshot holds edwin's own boot; an attached frame starts cold with Ed.bootServed.
-    let restore = std::env::var_os("EDWIN_NO_SNAPSHOT").is_none() && !client && !attached && !replaces_shipped_scheme();
     let mut params = v8::CreateParams::default().external_references(&**natives::external_refs());
-    if restore {
-        params = params.snapshot_blob(&SNAPSHOT.0[..]);
+    if let Some(snapshot) = snapshot {
+        params = params.snapshot_blob(&snapshot.0[..]);
     }
     let window = match open_window(&args) {
         Ok(w) => w,
@@ -591,7 +599,7 @@ fn run_program() -> i32 {
         "native/term",
         "native/main",
     ];
-    let names = if restore {
+    let names = if snapshot.is_some() {
         &fresh[3..]
     } else {
         natives::install(scope, context);
@@ -828,11 +836,9 @@ mod tests {
 
     #[test]
     fn the_snapshot_stays_within_its_size() {
-        let n = super::SNAPSHOT.0.len();
         let max = SNAPSHOT_MAX - if cfg!(target_os = "linux") { WINDOWS_MARGIN } else { 0 };
-        assert!(
-            n <= max,
-            "the snapshot is {n} bytes, over this platform's budget of {max}"
-        );
+        for n in [super::SNAPSHOT.0.len(), super::SNAPSHOT_ATTACHED.0.len()] {
+            assert!(n <= max, "a snapshot is {n} bytes, over this platform's budget of {max}");
+        }
     }
 }

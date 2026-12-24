@@ -515,7 +515,8 @@ async function start() {
     const sock = edwind[0];
     remote = isRemote(sock);
     Ed.hooks.localDaemonFiles = !remote;
-    if (screen) {
+    if (E.booted) screen?.bindScaleKeys();
+    else if (screen) {
       const beforeUserInit = Ed.hooks.beforeUserInit;
       Ed.hooks.beforeUserInit = () => { beforeUserInit?.(); screen.bindScaleKeys(); };
     }
