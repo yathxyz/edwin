@@ -281,14 +281,14 @@ export class Client {
   }
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
-    const incarnation = str(msg, 'incarnation', true);
+    const incarnation = str(msg, 'incarnation', true), h = int(msg, 'h', true);
     if (since !== undefined && this.kind === 'frame' && this.caps.writerIdentity !== true)
       throw new ProtoError('proto', 'Frame replay requires authenticated writer continuity. Upgrade the frame.');
     this.server.debugger?.checkViewAccess(this, buf);
     const boundedBytes = int(msg, 'boundedBytes', true);
     if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
       throw new ProtoError('bad_request', 'Invalid bounded open');
-    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, incarnation, create: msg.create === true, boundedBytes });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, incarnation, h, create: msg.create === true, boundedBytes });
   }
   onEdit(msg: WireMessage, wireBytes?: number): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');

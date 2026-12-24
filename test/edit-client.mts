@@ -7,6 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { windowsPipe } from '../server/platform.mts';
 import type { ChildProcess, ChildProcessByStdio } from 'node:child_process';
@@ -90,9 +91,12 @@ export function readPrimitiveRegistry(dir: TestDir, { nodeArgs = nodeFlags(), ma
   } finally { fs.closeSync(fd); fs.unlinkSync(out); }
 }
 
-/* Every edwind this process started dies with it, whatever the test did. */
+/* Every edwind this process started dies with it, whatever the test did. Under `node --test` they die after the file's
+   last test: one that a test out of time left behind would keep the process, and so the suite, from ending. */
 const children = new Set<EdwindChild>();
-process.once('exit', () => { for (const c of children) { try { c.kill('SIGKILL'); } catch (e) { /* gone */ } } });
+const killChildren = () => { for (const c of children) { try { c.kill('SIGKILL'); } catch (e) { /* gone */ } } };
+process.once('exit', killChildren);
+if (process.env.NODE_TEST_CONTEXT) after(killChildren);
 
 export function startEdwind(dir: TestDir, { nodeArgs = nodeFlags(), main = LAUNCH, env = {} }: StartOptions = {}): Promise<EdwindChild> {
   const child = spawn(process.execPath, [...nodeArgs, main, '--config', dir.file], {

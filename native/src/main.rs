@@ -519,7 +519,7 @@ fn run() -> i32 {
 }
 
 /// Whether the user's own ~/.config/edwin/lisp has a library by the name of a shipped one: `require` prefers it, and the
-/// snapshot already holds the shipped one, so such a start is a cold one.
+/// snapshot already holds the shipped one, so such a start is a cold one. Some file systems ignore case.
 fn replaces_shipped_scheme() -> bool {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let home = || set("HOME").or_else(|| if cfg!(windows) { set("USERPROFILE") } else { None });
@@ -531,7 +531,7 @@ fn replaces_shipped_scheme() -> bool {
     };
     files.flatten().any(|file| {
         let name = std::path::PathBuf::from(file.file_name()).with_extension("scm");
-        sources::SCM.iter().any(|(shipped, _)| name.as_os_str() == *shipped)
+        sources::SCM.iter().any(|(shipped, _)| name.as_os_str().eq_ignore_ascii_case(shipped))
     })
 }
 

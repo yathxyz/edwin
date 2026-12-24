@@ -122,6 +122,7 @@ if (steer) {
     if (!b) {
       b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${fork.after.slice(0, 60).trim()}*` : `*Message to ${a.name.slice(0, 60).trim()}*`])));
       const kept = drafts.get(to) ?? (given ? L.S.str(given[3], 'agent-compose') : '');
+      drafts.delete(to); // This buffer has it now; what it holds when it is killed is the next one.
       b.rope.reset(kept); b.pt = kept.length;
       Ed.registerBuffer(b); Ed.switchMajorMode(b, 'markdown-mode');
       Ed.makeLocal(b, 'agent-message-enabled'); b.locals!.set('agent-message-enabled', true);
@@ -156,12 +157,12 @@ if (steer) {
   });
   L.D('agent-compose-drop', '', 'Drop the message written in the current buffer and close its window.', () => {
     const l = letter(), b = E.current;
-    letters.delete(b); drafts.delete(address(l)); leave(b, l); return false;
+    letters.delete(b); leave(b, l); return false;
   });
   const killed = Ed.hooks.bufferKilled;
   Ed.hooks.bufferKilled = b => {
     const l = letters.get(b);
-    if (l) { letters.delete(b); if (b.text.trim()) drafts.set(address(l), b.text); else drafts.delete(address(l)); }
+    if (l) { letters.delete(b); if (b.text.trim()) drafts.set(address(l), b.text); }
     killed?.(b);
   };
 }
