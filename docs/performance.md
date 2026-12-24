@@ -214,3 +214,19 @@ separate 16 MiB baseline probe, changing one CRLF to a lone LF reduced the media
 from 186.3 ms to 131.4 ms. Edwin now normalizes uniform CRLF directly in validated native
 UTF-8 rather than allocating and rewriting a full V8 string. Mixed endings remain literal.
 The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 MiB.
+
+## What a person does, counted in instructions (December 2026)
+
+`tools/feel-bench.py` starts the terminal program, does what a person does and counts user-space
+instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
+times are not compared here; builds take turns within each round.
+
+### Rejected: marking Scheme vectors with a private field
+
+Vectors made by Scheme are remembered in a `WeakSet`. Marking them with a private class field instead
+showed in a profile as cheaper. Against 0.24.0, four rounds of the pickers, Git status and start
+scenarios: 27,532 → 27,281 M instructions in total (medians, 0.9% less, less in every round). No
+action a person waits for changed clearly: the first command palette 1,630 → 1,633 M, an empty start
+3,076 → 3,089 M, Git status 457 → 462 M. The lists that seemed cheaper were opened four times
+each and varied more than the difference. Not worth a second representation; do not try it again
+without a workload dominated by vector allocation.
