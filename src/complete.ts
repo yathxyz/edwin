@@ -187,6 +187,8 @@ function show(start: number, prefix: string, cands: EdCompletion[], auto: boolea
   return popup;
 }
 function close() { E.corfu = null; }
+/* How many characters at the start of the candidate TEXT are the ones typed: a correction has none. */
+const typed = (c: { prefix: string }, text: string) => (text.toLowerCase().startsWith(c.prefix.toLowerCase()) ? c.prefix.length : 0);
 /* Scheme supplies already ranked candidates and owns the edit. The same Corfu keys,
    rendering and pointer handling apply as for the built-in completion sources. */
 D('show-completion-candidates', 'START CANDIDATES ACCEPT', 'Show CANDIDATES in order at point. Call ACCEPT with the selected string; it performs the edit.', ([s, items, acceptItem]: SchemeValue[]) => {
@@ -300,7 +302,7 @@ H.renderOverlay = () => {
   const key = c.scroll + ' ' + c.index + ' ' + N + ' ' + c.prefix;
   if (el._cands !== c.cands || el._key !== key) {
     const tag = touch ? 'button' : 'div';
-    el.innerHTML = c.cands.slice(c.scroll, c.scroll + N).map((x, i) => `<${tag} class="cand${i + c.scroll === c.index ? ' sel' : ''}"${touch ? ` type="button" data-pick="${i + c.scroll}"` : ''}><span class="cl"><b>${esc(x.text.slice(0, c.prefix.length))}</b>${esc(x.text.slice(c.prefix.length))}</span>${x.ann ? `<span class="ca">${esc(x.ann)}</span>` : ''}</${tag}>`).join('');
+    el.innerHTML = c.cands.slice(c.scroll, c.scroll + N).map((x, i) => { const n = typed(c, x.text); return `<${tag} class="cand${i + c.scroll === c.index ? ' sel' : ''}"${touch ? ` type="button" data-pick="${i + c.scroll}"` : ''}><span class="cl"><b>${esc(x.text.slice(0, n))}</b>${esc(x.text.slice(n))}</span>${x.ann ? `<span class="ca">${esc(x.ann)}</span>` : ''}</${tag}>`; }).join('');
     el._cands = c.cands; el._key = key;
     if (touch) {
       el.hidden = false;
@@ -316,5 +318,5 @@ H.renderOverlay = () => {
   if (E.inFrame) place();
   else if (!placing) { placing = true; Ed.host.nextFrame(place); }
 };
-globalThis.Complete = { open, show, close, accept, atPoint, prefixAt, fileCandidates, setSource: (s: CompleteSource | null) => { source = s; } };
+globalThis.Complete = { open, show, close, accept, typed, atPoint, prefixAt, fileCandidates, setSource: (s: CompleteSource | null) => { source = s; } };
 })();

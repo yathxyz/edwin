@@ -357,6 +357,12 @@ function abbr(dir: string) {
   return home && (dir === home || dir.startsWith(home + '/')) ? '~' + dir.slice(home.length) : dir;
 }
 const label = (s: Session) => `${s.name} in ${abbr(s.root)}`;
+/* A buffer with eglot-quiet on hears nothing its server was not asked for: no counts in the mode line, nothing in
+   the echo area (writing.scm). What concerns a whole session is said unless all of its buffers are such. */
+L.defvar('eglot-quiet', false, 'Non-#f in a buffer: its language server shows nothing there by itself.');
+L.defvar('eglot-diagnostics-function', false, 'Called with the buffer it is local to a moment after its diagnostics changed.');
+const quiet = (b: EdBuffer) => L.truthy(Ed.localValue(b, 'eglot-quiet'));
+function say(s: Session, text: string) { if (!s.buffers.size || [...s.buffers].some(b => !quiet(b))) Ed.message(text); }
 
 /* file: URI segments use percent-encoded UTF-8 and, on the Unix host, the original escaped path bytes. */
 function uri(p: string) {
@@ -456,7 +462,7 @@ function notified(s: Session, method: string, params: unknown) {
   if (method === 'textDocument/publishDiagnostics') { published(s, params); return; }
   if (method === 'window/showMessage' && params && typeof params === 'object') {
     const { type, message } = params as { type?: unknown; message?: unknown };
-    if (typeof message === 'string' && (type === 1 || type === 2)) Ed.message(`${s.name}: ${MESSAGE_TYPES[type as number]}: ${message.slice(0, 500)}`);
+    if (typeof message === 'string' && (type === 1 || type === 2)) say(s, `${s.name}: ${MESSAGE_TYPES[type as number]}: ${message.slice(0, 500)}`);
   }
 }
 function stderr(s: Session, text: string) {
@@ -546,7 +552,7 @@ function spawnServer(s: Session, gen: number, argv: string[], env: Record<string
     let refused = false;
     for (const b of s.buffers) if (openDoc(s, b) === false) refused = true;
     if (s.gen !== gen || s.conn !== conn || conn.closed() !== null) return;
-    Ed.message(`${label(s)}: ${refused ? BODY_SYNC_ERROR : 'ready'}`);
+    say(s, `${label(s)}: ${refused ? BODY_SYNC_ERROR : 'ready'}`);
     settleWaiters(s);
   }, e => { if (s.gen === gen) lost(s, gen, Ed.errorText(e)); });
 }
@@ -567,14 +573,14 @@ function lost(s: Session, gen: number, why: string) {
   if (Date.now() - s.started >= timing.healthy) s.restarts = 0;
   if (s.restarts >= timing.restartMax) {
     s.state = 'failed';
-    Ed.message(`${label(s)}: ${why}; it ended ${s.restarts + 1} times in a row, so it is not started again (M-x eglot-reconnect starts it)`);
+    say(s, `${label(s)}: ${why}; it ended ${s.restarts + 1} times in a row, so it is not started again (M-x eglot-reconnect starts it)`);
     settleWaiters(s, lspError(`${label(s)}: ${why}`));
     return;
   }
   const delay = timing.restartDelay * 2 ** s.restarts;
   s.restarts++;
   s.state = 'restarting';
-  Ed.message(`${label(s)}: ${why}; starting it again in ${delay / 1000} s`);
+  say(s, `${label(s)}: ${why}; starting it again in ${delay / 1000} s`);
   s.timer = setTimeout(() => {
     s.timer = null;
     if (s.state !== 'restarting') return;
@@ -651,7 +657,7 @@ function attach(s: Session, b: EdBuffer) {
 function detach(b: EdBuffer) {
   const s = ofBuffer.get(b);
   if (!s) return;
-  closeDoc(b); forgetEldoc(b); forgetCompletion(b); unplace(b);
+  closeDoc(b); forgetEldoc(b); forgetCompletion(b); unplace(b); diagsChanged(s);
   ofBuffer.delete(b); s.buffers.delete(b);
   attachmentIds.delete(b);
   setFlag(b, false);
@@ -1144,7 +1150,7 @@ function sessionAt(server: LspServer, root: string, interactive = false): Sessio
 /* A start of S the user asked for (eglot, a visit) failed with WHY: said, and S shut down, so no session is kept
    and its buffers are detached (eglot-mode off). A start again after a crash is lost's instead (it counts). */
 const abandon = (s: Session) => (why: string) => {
-  Ed.message(`eglot: ${why}`);
+  say(s, `eglot: ${why}`);
   void shutdown(s);
 };
 /* A new session of SERVER in ROOT, kept at once (a second start in ROOT while direnv runs uses it), its child
@@ -2270,6 +2276,7 @@ function unplace(b: EdBuffer) {
   if (!p) return;
   for (const it of p.items) { b.temps.delete(it.start); b.temps.delete(it.end); }
   placed.delete(b);
+  diagDirtyOwners.add(b);
 }
 function liveBodyDiags(body: BodyDiags) {
   const { h, doc } = body;
@@ -2313,6 +2320,7 @@ function dropDiags(s: Session) {
 
 /* The mode line's counts of B's diagnostics: E errors, W warnings, N notes, those with none left out. */
 function countText(b: EdBuffer) {
+  if (quiet(b)) return '';
   const real = placed.get(b)?.counts;
   const body = b.excerpt ? diagnosticsAtBody(b)?.counts : bodyDiagsByOwner.get(b)?.counts;
   if (!real && !body) return '';
@@ -2370,7 +2378,7 @@ function showDiagAt(b: EdBuffer) {
     diagShown = null;
   }
   if (shown && shown.b === b) return;
-  const text = diagText(b);
+  const text = quiet(b) ? '' : diagText(b);
   if (!text) {
     if (diagShown && E.echo === diagShown.text) E.echo = '';
     diagShown = null;
@@ -2386,6 +2394,42 @@ H.postCommand = (def, b0, failed) => {
   if (E.depth > 0 || E.mini) return;
   showDiagAt(cur());
 };
+
+D('%eglot-diagnostics', '[BUFFER]', 'Vector of #(START END CODE MESSAGE TEXT LINE COLUMN), the diagnostics of the file BUFFER visits (default current) in their order there, narrowed or not; CODE is "" without one, TEXT stands from START to END, and LINE is the line where START is COLUMN characters in.', ([bb]: SchemeValue[]) => {
+  const b = Ed.toBuffer(bb), t = b.rope; let from = 0, to = -1, line = '';
+  return (placed.get(b)?.items ?? []).map(it => ({ s: it.start.pos, e: it.end.pos, d: it.d })).sort((x, y) => x.s - y.s || x.e - y.e).map(({ s, e, d }) => {
+    if (s > to) { from = Ed.bol(t, s); to = Ed.eol(t, s); line = t.slice(from, to); }
+    return [s + 1, e + 1, String(d.raw.code ?? ''), d.message, t.slice(s, e), line, s - from];
+  });
+});
+D('%eglot-send-changes', '', "Tell the current buffer's language server of its edits now.", () => { flush(cur()); return false; });
+/* Only what is one edit of this very document counts; an action's command is passed over (harper-ls's keeps statistics). */
+Ed.blockingEditorPrimitive('%eglot-replacements', 'START END', "Vector of #(START END TEXT), the single edits the current buffer's language server has for its diagnostics in START to END.", async ([from, to]) => {
+  const b = cur(), lo = L.S.int(from, '%eglot-replacements') - 1, hi = L.S.int(to, '%eglot-replacements') - 1;
+  flush(b);
+  const d = docs.get(b), ver = b.ver, index = locationIndex(b);
+  if (!d || !live(d)) return [];
+  const rpc = d.s.conn!.request('textDocument/codeAction', { textDocument: { uri: d.uri }, range: { start: index.position(lo), end: index.position(hi) },
+    context: { diagnostics: diagnosticsIn(b, lo, hi), triggerKind: 1 } }, { timeout: timing.request });
+  const reply = await Ed.jobs.waitFor(rpc, () => rpc.cancel());
+  if (cur() !== b || b.ver !== ver || !Array.isArray(reply)) return [];
+  return reply.slice(0, 50).flatMap((a: { edit?: { changes?: Record<string, { range: LspRange; newText: string }[]> } } | null) => {
+    const changes = a?.edit?.changes, own = changes && Object.keys(changes).length === 1 ? changes[d.uri] : undefined;
+    if (!Array.isArray(own) || own.length !== 1 || typeof own[0]?.newText !== 'string') return [];
+    const { start, end } = own[0].range, s = index.at(start.line, start.character), e = index.at(end.line, end.character);
+    return lo <= s && s <= e && e <= hi ? [[s + 1, e + 1, own[0].newText]] : [];
+  });
+});
+Ed.blockingEditorPrimitive('%eglot-execute-command', 'COMMAND ARGUMENTS', "Have the current buffer's language server run its COMMAND with a vector of string ARGUMENTS, where DOCUMENT (a symbol) stands for the buffer's address.", async ([command, args]) => {
+  const d = docs.get(cur()), name = L.S.str(command, '%eglot-execute-command');
+  if (!Array.isArray(args)) return signal('wrong-type-argument', 'expected a vector', args);
+  if (!d || !live(d)) return signal('user-error', 'The language server does not run here');
+  const rpc = d.s.conn!.request('workspace/executeCommand', { command: name, arguments: args.map((x: SchemeValue) => (x === intern('document') ? d.uri : L.S.str(x, '%eglot-execute-command'))) }, { timeout: timing.request });
+  await Ed.jobs.waitFor(rpc, () => rpc.cancel());
+  /* harper-ls then checks the file as it is on disk; so it is given the text as it stands. */
+  if (live(d) && d.sync.change) d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version: d.sent }, contentChanges: [{ text: d.text }] });
+  return false;
+});
 
 /* The public diagnostics view uses coordinates of B, not the analysis document's URI. */
 function diagnosticsOf(b: EdBuffer) {
@@ -2738,6 +2782,10 @@ function diagsChanged(s: Session, owner?: EdBuffer) {
     diagTimer = null;
     const dirty = new Set(diagDirty), owners = new Set(diagDirtyOwners);
     diagDirty.clear(); diagDirtyOwners.clear();
+    for (const b of owners) {
+      const told = Ed.localValue(b, 'eglot-diagnostics-function');
+      if (L.truthy(told) && Ed.bufferLive(b)) void Ed.callWithEditorIO(told, [b], 'background').catch(e => { if (!L.isQuietQuit(e)) Ed.reportError(e); });
+    }
     for (const [lb, { scope, session, stamp }] of diagLists) {
       const b = scope.buffer.deref(), s = session.deref();
       if (!diagReportBuffers.get(lb)?.current(lb) || !b || !s) { diagLists.delete(lb); continue; }

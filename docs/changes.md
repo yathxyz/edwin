@@ -6,6 +6,10 @@
   no longer stop at the edge of a code block.
 - In a shared note `o`, `cw` and the like are one undo step with what you type after them, as in any other file.
 - `C-u` goes on to the first line where the text cannot scroll further.
+- The prompt window marks faults of grammar and spelling with a quiet line, when `harper-ls` is installed; `M-s` goes to one
+  and offers what to put. Nothing leaves the machine. `M-x writing-mode` does the same in any Markdown file. harper now
+  takes British spelling as right, not American; `harper-dialect` sets it.
+- `M-?` in the prompt window goes to the agent's next question and quotes it. [More](agents.md#the-prompt-window)
 
 ## 0.27.0
 

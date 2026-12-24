@@ -136,7 +136,8 @@ test('the table: the servers of the owner\'s languages, their modes and their ar
   /* every mode the table names is one Edwin has, reached from a file name */
   const files: Record<string, string> = { 'a.nix': 'nix-mode', 'a.rs': 'rust-mode', 'a.go': 'go-mode', 'a.py': 'python-mode', 'a.tf': 'terraform-mode', 'a.c': 'c-mode', 'a.cpp': 'c++-mode', 'a.ts': 'typescript-mode', 'a.tsx': 'tsx-mode', 'a.js': 'js-mode', 'a.md': 'markdown-mode' };
   for (const [f, mode] of Object.entries(files)) assert.equal(Ed.modeFor(f), mode, f);
-  for (const s of SHIPPED) assert.equal(s.name === 'nixd' ? typeof s.settings : s.settings, s.name === 'nixd' ? 'function' : null, s.name);
+  for (const s of SHIPPED) assert.equal(typeof s.settings === 'function', s.name === 'nixd' || s.name === 'harper-ls', s.name);
+  assert.deepEqual(SHIPPED.find((s: { name: string }) => s.name === 'harper-ls').settings('/x'), { 'harper-ls': { dialect: 'British' } });
 });
 
 test('nixd\'s settings: ROOT\'s flake\'s nixpkgs when it has a flake.nix, else <nixpkgs>; the root a Nix string, escaped', () => {
