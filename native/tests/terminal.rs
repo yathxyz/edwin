@@ -3100,6 +3100,19 @@ fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
 }
 
 #[test]
+fn a_size_changed_there_and_back_draws_the_whole_screen_again() {
+    let d = workdir("resize-back");
+    std::fs::write(d.join("a.txt"), "first line of the text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["a.txt"], &[]);
+    t.ready();
+    t.wait_for(0, b"first line of the text");
+    // Both changes are over before edwin asks for the size, but the terminal has already cut its rows.
+    let from = t.out.len();
+    t.signal(libc::SIGWINCH);
+    t.wait_for(from, b"first line of the text");
+}
+
+#[test]
 fn suspend_is_silent_until_fg_and_then_redraws() {
     let d = workdir("suspend");
     std::fs::write(d.join("a.txt"), "first line\n").unwrap();
