@@ -597,6 +597,8 @@ lib.mapAttrs (name: check:
   # meanwhile giving its new environment; a visit not waiting for a slow direnv (eglot-mode on at once, one session
   # and one server for the root, C-g stopping neither), M-x eglot waiting and C-g quitting that wait only; a
   # shutdown or reconnect while direnv runs starting no server for that start; no environment failing the start.
+  # test/writing.test.mts, faults of grammar and spelling: which of harper-ls's findings get a mark; with harper-ls
+  # itself, marks that come quietly, a fault put right by key, a word kept, no mark on the word being typed.
   edwin-lsp =
     pkgs.runCommand "edwin-lsp"
       {
@@ -609,7 +611,7 @@ lib.mapAttrs (name: check:
       }
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules EDWIN_LSP_REAL=${lib.getExe pkgs.nil} EDWIN_LSP_SERVERS=1
-        node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
+        node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts ${edwin}/edwin/test/writing.test.mts
         EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/lsp-{rename,code-actions}.test.mts
         touch $out
       '';

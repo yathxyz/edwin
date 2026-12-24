@@ -114,6 +114,13 @@ test('10b: full-page Vim scrolling places point at the leading edge of the page'
   assert.equal(b.pt, start(), E.echo);
 });
 
+test('10c: C-u goes on to the first line where the text cannot scroll further', async () => {
+  const b = open(numbered, 0, 20, false, true), step = Math.max(1, Math.floor(E.sel.rows / 2));
+  b.pt = (step + 2) * 7; Ed.render(); assert.equal(start(), 0);
+  await keys('C-u'); assert.equal(b.pt, 2 * 7, E.echo); assert.equal(start(), 0);
+  await keys('C-u'); assert.equal(b.pt, 0, E.echo);
+});
+
 test('11: repeated C-a escapes the prompt field', async () => {
   const b = open('prompt: typing', 12, 20);
   ev("(put-text-property 1 9 'field 'prompt)");

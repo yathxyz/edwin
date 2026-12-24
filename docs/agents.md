@@ -100,11 +100,26 @@ These keys work in the prompt, also in Insert state, and in the pane. The bar `�
 | `C-↓` `C-↑` | next, previous paragraph; in the overview the next, previous prompt |
 | `M-PageDown` `M-PageUp` | a page on, back (`C-M-v` too) |
 | `M-q` | quote in the prompt what has the bar, or what is selected in the pane |
+| `M-?` | go to the next question the agent asks there and quote it; again: the one after |
 | `M-p` `M-n` | the answer before, after; `M-n` on the last one also looks for a newer one |
 | `M-i` | the overview: every prompt and what came of it; again: the answer to the prompt with the bar |
 | `M-/` | show only the prompts with some words in them or in what came of them; `M-/ RET` shows all again |
 | `M-r` | hide the pane, show it again |
 | `M-o` | go to the pane, where `RET` opens an entry into its steps and calls, `/` narrows, `T` shows the session in Workbench's tree (see above) and `q` goes back |
+
+Faults of grammar and spelling get a quiet line under them once you are past the word. harper finds them on this machine;
+nothing is sent anywhere, and without `harper-ls` on the PATH there are no lines. Code, paths, names, quotations, lines in
+another language and words the agent used are left alone.
+
+| Key | |
+|---|---|
+| `M-s` | go to the marked fault here or after this, and choose with `C-n` `C-p` `RET` what to put; `M-s` again passes over it. After the last one you are back where you were writing |
+| `]s` `[s` | next, previous fault, in Normal state |
+| `M-S` | take the lines away, show them again |
+| `z=` `zg` | in Normal state: what to put for this one; keep this word as one of yours |
+
+harper takes British spelling as right; `(set! harper-dialect "American")` in `init.scm` changes that, and
+`(set! prompt-window-writing? #f)` leaves out the lines. `M-x writing-mode` marks faults in any Markdown file.
 
 `:wq`, `ZZ` and `C-x C-c` give the prompt back to the agent, from the pane too; `:cq` gives back nothing changed. No
 completions come up by themselves; TAB completes a word, also from the answer. To leave the names of the keys out of the

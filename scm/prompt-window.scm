@@ -5,6 +5,9 @@
 
 (defvar prompt-window-keys? #t "Whether the mode line of the pane beside a prompt names its keys.")
 
+(defvar prompt-window-writing? #t "Whether faults of grammar and spelling in a prompt are marked (writing-mode).")
+(require 'writing)
+
 (define prompt-window--session #f)
 (define prompt-window--prompt #f)               ; the buffer the prompt is written in
 ;; A face of the pane: its buffer, the blocks it shows as (KEY . LINES), and the key of the one with the bar.
@@ -33,7 +36,7 @@
 (define (prompt-window--in-pane?) (eq? (selected-window) (prompt-window--window)))
 
 ;;;; Words
-(define (prompt-window--lines text) (string-split text #\newline))
+(define (prompt-window--lines text) (string-split (regexp-replace (regexp "\\r\\n?") text "\n") #\newline))
 (define prompt-window--months '#("" "January" "February" "March" "April" "May" "June" "July" "August" "September" "October" "November" "December"))
 (define (prompt-window--when ms) (decode-wall-time (/ ms 1000) 'local))
 (define (prompt-window--clock ms)
@@ -54,6 +57,10 @@
     (if line (string-trim (regexp-replace prompt-window--marks line "")) "")))
 (define (prompt-window--cut text width)
   (if (<= (string-length text) width) text (string-append (substring text 0 (max 0 (- width 1))) "…")))
+;; A line with the word looked for, cut so that the word is seen.
+(define (prompt-window--around line width)
+  (let* ((word (car (regexp-split (regexp "\\s+") (string-trim (string-downcase prompt-window--query))))) (at (or (string-search-forward word (string-downcase line) 0) 0)))
+    (prompt-window--cut (if (< (+ at (string-length word)) width) line (substring line (max 0 (- at (quotient width 3))) (string-length line))) width)))
 (define (prompt-window--take lines n)
   (if (<= (length lines) n) lines
       (append (take lines (- n 1)) (list (list (prompt-window--dim (string-append "… " (prompt-window--count (- (length lines) (- n 1)) "more line" "more lines"))))))))
@@ -161,7 +168,8 @@
           (when new? (with-current-buffer (prompt-face-buffer prompt-window--answer) (agent-surface-show! (prompt-face-bar prompt-window--answer))))
           (prompt-window--title! prompt-window--answer
                                  (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1)))
-                                 (append (if (prompt-window--in-pane?) '("q back") '())
+                                 (append (if (prompt-window--in-pane?) '("q back") (if (null? (buffer-local-value 'writing--marks prompt-window--prompt)) '() '("M-s put right")))
+                                         (if (null? (prompt-window--open-questions)) '() '("M-? answer a question"))
                                          (if (= after 0) '("C-↑↓ read" "M-q quote" "M-i prompts" "M-p older" "M-r hide" "M-n newer") '("M-n newer" "M-i prompts" "M-q quote" "M-p older" "C-↑↓ read" "M-r hide"))))))))
 (define (prompt-window--answer! key)
   (set! prompt-window--at key)
@@ -180,7 +188,7 @@
          (title (map (lambda (l) (map (lambda (p) (cons p 'markdown-bold)) l))
                      (cond (open? said) (whole? (prompt-window--take said 20)) ((<= (length said) 2) said)
                            (else (list (car said) (list (string-append (prompt-window--cut (caadr said) (- room 2)) " …")))))))
-         (came (prompt-window--gist (or (v 4) ""))) (hit (and hit (prompt-window--gist hit)))
+         (came (prompt-window--gist (or (v 4) ""))) (hit (and hit (prompt-window--around (prompt-window--gist hit) (- room 2))))
          (facts (append (if (> (v 5) 0) (list (cons (format #f "~a failed" (v 5)) 'scheme-error)) '())
                         (map prompt-window--dim
                              (append (if (> (v 6) 0) (list (prompt-window--count (v 6) "file changed" "files changed")) '())
@@ -192,7 +200,7 @@
             (list (cons (prompt-window--dim (string-append (prompt-window--clock (v 1)) " ")) (car title)))
             (prompt-window--under (cdr title))
             (if open? '() (prompt-window--under (list (if (v 4) (list (prompt-window--cut came room)) (list (prompt-window--dim "No answer"))))))
-            (if (and hit (not (string=? hit came))) (prompt-window--under (list (list (prompt-window--dim "… ") (prompt-window--cut hit (- room 2))))) '())
+            (if (and hit (not (string=? hit (prompt-window--cut came (- room 2))))) (prompt-window--under (list (list (prompt-window--dim "… ") hit))) '())
             (if (null? facts) '() (list (cons "      " (cons (car facts) (append-map (lambda (f) (list (prompt-window--dim ", ") f)) (cdr facts))))))
             (if open? '() '(())))))
 (define (prompt-window--step turn step width last?)
@@ -416,6 +424,8 @@
     (agent-tree-open agent (prompt-face-buffer prompt-window--face))
     (prompt-window-mode 1))
   #f)
+(define-command (prompt-window-marks) "Take the marks of faults in the prompt away, or show them again, from the pane too (M-S)." (interactive)
+  (with-current-buffer prompt-window--prompt (writing-toggle)) #f)
 (define-command (prompt-window-back) "Go back to the prompt (q)." (interactive) (prompt-window--to-prompt!) #f)
 
 ;;;; A quotation
@@ -430,20 +440,65 @@
                   (cond ((not (and ids (car ids))) #f)
                         ((pair? (cdr ids)) (vector-ref (find (lambda (s) (= (vector-ref s 0) (cadr ids))) (vector->list (prompt-session-steps prompt-window--session (car ids)))) 2))
                         (else (vector-ref (find (lambda (t) (= (vector-ref t 0) (car ids))) (vector->list (prompt-session-turns prompt-window--session))) 2))))))))
+;; Put TEXT in the prompt as a quotation, point below it.
+(define (prompt-window--quote! text)
+  (prompt-window--to-prompt!)
+  (define (blank? from to) (string=? (string-trim (buffer-substring from to)) ""))
+  (define full? (not (blank? (line-beginning-position) (line-end-position))))
+  (when full? (goto-char (line-end-position)))
+  ;; Below the last line break is no line for Normal state to stand on.
+  (when (eobp) (save-excursion (insert "\n")))
+  (cond (full? (insert "\n\n"))
+        ((and (> (line-beginning-position) (point-min)) (not (blank? (line-beginning-position 0) (- (line-beginning-position) 1)))) (insert "\n")))
+  (insert (string-join (map (lambda (l) (if (string=? l "") ">" (string-append "> " l))) (prompt-window--lines (string-trim-right text))) "\n") "\n\n"))
 (define-command (prompt-window-quote)
   "Quote in the prompt what the bar is on, or in the pane what is selected there (M-q). Point goes below it."
   (interactive)
   (let ((text (prompt-window--source)))
     (unless (and text (not (string=? (string-trim text) ""))) (user-error "Nothing to quote here"))
-    (prompt-window--to-prompt!)
-    (define (blank? from to) (string=? (string-trim (buffer-substring from to)) ""))
-    (define full? (not (blank? (line-beginning-position) (line-end-position))))
-    (when full? (goto-char (line-end-position)))
-    ;; Below the last line break is no line for Normal state to stand on.
-    (when (eobp) (save-excursion (insert "\n")))
-    (cond (full? (insert "\n\n"))
-          ((and (> (line-beginning-position) (point-min)) (not (blank? (line-beginning-position 0) (- (line-beginning-position) 1)))) (insert "\n")))
-    (insert (string-join (map (lambda (l) (if (string=? l "") ">" (string-append "> " l))) (prompt-window--lines (string-trim-right text))) "\n") "\n\n"))
+    (prompt-window--quote! text))
+  #f)
+
+;;;; The questions in an answer
+(define prompt-window--sentence (regexp "(?<=\\?)\\s+|(?<!^[0-9]+[.])(?<=[.!?][\"”’)*_]*)\\s+(?=[^\\p{Ll}\\s])" "u"))
+(define prompt-window--nested (regexp "^\\s*(?:(?:[-*+]|[0-9]+[.)])\\s+)*>"))
+(define prompt-window--question (regexp "\\?[\"”’)*_]*$"))
+;; The questions in the Markdown of one paragraph, each on one line and without its emphasis; those that follow each other are one.
+(define (prompt-window--questions text)
+  (define (of-item lines)                       ; as far as its own words go, before a quotation in it
+    (let loop ((ss (regexp-split prompt-window--sentence (string-join (map string-trim (take-while (lambda (l) (not (regexp-match prompt-window--nested l))) lines)) " "))) (now '()) (out '()))
+      (define (done) (if (null? now) out (cons (regexp-replace (regexp "\\*\\*|__") (string-join (reverse now) " ") "") out)))
+      (cond ((null? ss) (reverse (done)))
+            ((regexp-match prompt-window--question (car ss)) (loop (cdr ss) (cons (regexp-replace (regexp "^(?:[-*+]|#{1,6})\\s+") (car ss) "") now) out))
+            (else (loop (cdr ss) '() (done))))))
+  (if (regexp-match (regexp "^\\s*(?:```|~~~|[|>])") text) '()
+      (let loop ((ls (prompt-window--lines text)) (now '()) (out '()))
+        (cond ((null? ls) (append-map of-item (reverse (cons (reverse now) out))))
+              ((and (pair? now) (regexp-match prompt-window--item (string-trim (car ls)))) (loop (cdr ls) (list (car ls)) (cons (reverse now) out)))
+              (else (loop (cdr ls) (cons (car ls) now) out))))))
+;; The questions in what the prompt quotes.
+(define (prompt-window--quoted)
+  (let* ((lines (prompt-window--lines (with-current-buffer prompt-window--prompt (buffer-string))))
+         (text (string-join (map (lambda (l) (if (string-prefix? ">" l) (regexp-replace (regexp "^> ?") l "") "")) lines) "\n")))
+    (append-map (lambda (p) (prompt-window--questions (car p))) (prompt-window--paragraphs text))))
+;; The questions of the answer shown that are not quoted in the prompt, as (KEY . QUESTION).
+(define (prompt-window--open-questions)
+  (let ((quoted (prompt-window--quoted)))
+    (append-map (lambda (p)
+                  (map (lambda (q) (cons (car p) q))
+                       (remove (lambda (q) (member q quoted)) (prompt-window--questions (cdr p)))))
+                prompt-window--sources)))
+(define-command (prompt-window-question)
+  "Go to the next question in the answer that the prompt does not quote yet, and quote it there (M-?). Point goes below it."
+  (interactive)
+  (prompt-window--here)
+  (unless (prompt-window--on? prompt-window--answer) (prompt-window-overview))
+  (let* ((open (prompt-window--open-questions)) (rest (or (member (prompt-face-bar prompt-window--answer) (map car prompt-window--sources)) '()))
+         (q (or (find (lambda (q) (member (car q) rest)) open) (and (pair? open) (car open)))))
+    (unless q (user-error "No question is left in this answer"))
+    (prompt-window--go! prompt-window--answer (car q))
+    (prompt-window--quote! (cdr q))
+    (prompt-window--draw-answer!))
   #f)
 
 ;;;; Leaving
@@ -456,8 +511,8 @@
 
 (define prompt-window--keys
   '((prompt-window-next "C-<down>") (prompt-window-previous "C-<up>") (prompt-window-scroll-down "M-<next>" "C-M-v") (prompt-window-scroll-up "M-<prior>")
-    (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q")
-    (prompt-window-hide "M-r") (prompt-window-finish "C-x C-c")))
+    (prompt-window-older "M-p") (prompt-window-newer "M-n") (prompt-window-overview "M-i") (prompt-window-find "M-/") (prompt-window-quote "M-q") (prompt-window-question "M-?")
+    (prompt-window-hide "M-r") (prompt-window-marks "M-S") (prompt-window-finish "C-x C-c")))
 (define prompt-window-mode-map (make-sparse-keymap "prompt-window-mode-map"))
 (define-minor-mode prompt-window-mode
   "The keys of a prompt written for an agent, with what the agent answered beside it."
@@ -469,11 +524,24 @@
           prompt-window--keys)
 (evil-define-key 'normal 'prompt-pane-mode "RET" 'prompt-window-toggle "TAB" 'prompt-window-toggle "/" 'prompt-window-find "T" 'prompt-window-tree "q" 'prompt-window-back)
 
+;; A word the agent used needs no mark. Its words are gathered again when there are more answers.
+(define prompt-window--words #f)                ; (ANSWERS . WORDS)
+(define (prompt-window--said? word)
+  (let ((answers (prompt-window--answers)))
+    (unless (and prompt-window--words (= (car prompt-window--words) (length answers)))
+      (let ((words (make-equal-hash-table)))
+        (for-each (lambda (a) (for-each (lambda (w) (hash-table-set! words w #t)) (regexp-split (regexp "[^\\p{L}\\p{M}'’]+" "u") (vector-ref a 2)))) answers)
+        (set! prompt-window--words (cons (length answers) words))))
+    (hash-table-contains? (cdr prompt-window--words) word)))
+(define (prompt-window--marks-changed)
+  (when (and (prompt-window--window) (prompt-window--on? prompt-window--answer)) (prompt-window--draw-answer!)))
+
 (define (prompt-window--buffer name)
   (let ((b (agent-surface name 'prompt-pane-mode))) (with-current-buffer b (setq-local display-line-numbers #f) (prompt-window-mode 1)) b))
 (define (prompt-window-open)
   (if prompt-window--session (prompt-window--here)
       (let ((session (prompt-session)))
+        (when prompt-window-writing? (writing-mode 1))
         (when session
           (set! prompt-window--session session)
           (set! prompt-window--prompt (current-buffer))
@@ -482,6 +550,8 @@
           (set! prompt-window--face prompt-window--answer)
           (rename-buffer (generate-new-buffer-name "Prompt"))        ; not the long name of a temporary file
           (setq-local corfu-auto #f)                                 ; this is no code; TAB still completes a word
+          (setq-local writing-known? prompt-window--said?)
+          (add-hook! 'writing-changed-hook prompt-window--marks-changed)
           (prompt-window-mode 1)
           (prompt-window--place!)
           (add-hook! 'post-command-hook prompt-window--follow)

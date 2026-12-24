@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 /* native/js/term.ts, which this program loads untyped: the shape the suite uses. */
 interface TermEvent { type: string; key?: string; text?: string; focused?: boolean; kind?: string; value?: unknown; action?: string; x?: number; y?: number; dy?: number }
 interface Decoder { feed(text: string): TermEvent[]; pending(): boolean; flush(): TermEvent[] }
-interface Face { fg: string; bg: string; weight: number; italic?: boolean }
+interface Face { fg: string; bg: string; weight: number; italic?: boolean; underline?: boolean; underlineColor?: string }
 interface Model { cols: number; rows: number; faces: Face[]; lines: { x: number; w: number; text: string; f: number }[][]; cursor: { x: number; y: number; shape: string; color?: string } | null }
 interface Encoder { draw(m: Model): string; invalidate(): void; enter(): string; leave(): string; clipboard(text: string): string }
 interface Term {
@@ -92,6 +92,12 @@ type Run = [x: number, text: string, f: number];
 const model = (rows: Run[][], cursor: Model['cursor']): Model => ({
   cols: 10, rows: rows.length, faces: [{ fg: '#000000', bg: '#ffffff', weight: 400 }, { fg: '#ff0000', bg: '#ffffff', weight: 700, italic: true }],
   lines: rows.map(r => r.map(([x, text, f]) => ({ x, w: text.length, text, f }))), cursor,
+});
+
+test('an underline has its colour in truecolor, and is plain elsewhere', () => {
+  const m = { ...model([[[0, 'teh', 0]]], null), faces: [{ fg: '#000000', bg: '#ffffff', weight: 400, underline: true, underlineColor: '#ff5f59' }] };
+  assert.match(T.encoder({ color: 'truecolor' }).draw(m), /;4;58:2::255:95:89;/);
+  const plain = T.encoder({ color: '256' }).draw(m); assert.match(plain, /;4;/); assert.doesNotMatch(plain, /58:/);
 });
 
 test('the encoder draws only the rows that changed, then the cursor with its shape', () => {

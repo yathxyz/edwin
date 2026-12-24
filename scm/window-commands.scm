@@ -350,10 +350,11 @@
     (let* ((target (capture-buffer-edit-target)) (p (point))
            (plan (window--scroll-plan target count))
            (top (vector-ref plan 1)) (bottom (vector-ref plan 2)) (delta (vector-ref plan 3))
-           (place (and (not (zero? delta))
-                       (cond ((eq? style 'page) (if (positive? delta) top bottom))
-                             ((eq? style 'half) (motion--row target p delta 'screen 'edge))
-                             (else (window--outside-row p top bottom)))))
+           ;; Half a screen moves point also where the text cannot scroll as far.
+           (place (cond ((eq? style 'half) (motion--row target p count 'screen 'edge))
+                        ((zero? delta) #f)
+                        ((eq? style 'page) (if (positive? delta) top bottom))
+                        (else (window--outside-row p top bottom))))
            (landing (if place (window--row-first-ink place) p)))
       (window-text-start target (vector-ref plan 0))
       (goto-char landing)))
@@ -400,7 +401,8 @@
                     (read-clipboard 'clipboard #t))))
     (unless (and (= p (point)) (buffer-edit-target-live? target))
       (user-error "The scroll target changed"))
-    (if text (emacs--yank-clipboard-text text target)
+    ;; Dispatched anew, the yank goes into a code block as any edit there does; the scroll stays with the whole buffer.
+    (if text (%dispatch-selected-command 'system-clipboard-yank (lambda () #f))
         (window--evil-scroll (- (motion--count count)) 'line))))
 (set-command-cooperative! 'evil-scroll-line-up)
 

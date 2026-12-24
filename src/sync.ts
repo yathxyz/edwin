@@ -2551,8 +2551,12 @@ H.statusKey = () => (sync.started ? sync.state : '');
   H.postCommand = (def, b, failed) => {
     if (prev) prev(def, b, failed);
     if (!sync.started) { if (H.localAi) afterInlineCommand(def, b, failed); return; }
-    /* An insert session that ended closes its undo group: the next change in that buffer starts a new one. */
-    for (const sb of sync.buffers.values()) if (sb.sync.gSession && !(H.inSession && H.inSession(sb))) sb.sync.gSession = false;
+    /* What is typed belongs to the undo group of the command that began the insert session with an edit (o, cw). A
+       session that ended closes its group: the next change in that buffer starts a new one. */
+    for (const sb of sync.buffers.values()) {
+      if (!H.inSession?.(sb)) sb.sync.gSession = false;
+      else if (sb.sync.gCmd === E.cmdSeq) sb.sync.gSession = true;
+    }
     const f = E.frame, fb = f && f.sel ? f.sel.buffer : E.current;
     if (fb && fb.shared) maybeSendSel(fb as SyncBuffer);
     if (f && fb) { const k = fb.pt + ':' + fb.id; if (f._lastPoint !== k) { f._lastPoint = k; Ed.frameEvent('point', f, fb); } }
