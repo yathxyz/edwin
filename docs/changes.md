@@ -2,16 +2,17 @@
 
 ## Unreleased
 
+- The prompt window marks faults of grammar and spelling with a quiet line, when `harper-ls` is installed; `M-s` goes to one
+  and offers what to put. Nothing leaves the machine. `M-x writing-mode` does the same in any Markdown file. harper now
+  takes British spelling as right, not American; `harper-dialect` sets it.
+- `M-?` in the prompt window goes to the agent's next question and quotes it. [More](agents.md#the-prompt-window)
+
 ## 0.27.0
 
 - The prompt window: `edwin -f prompt-window FILE`, set as the editor of Claude Code or omp, opens the prompt you are writing
   there with the agent's last answer beside it, or above it in a narrow terminal. From the prompt, also while you type,
-  `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-?` the next question the
-  agent asks, `M-p` `M-n` show older and newer answers and `M-i` every prompt before this one with what came of it.
-  [More](agents.md#the-prompt-window)
-- The prompt window marks faults of grammar and spelling with a quiet line, when `harper-ls` is installed; `M-s` goes to one
-  and offers what to put. Nothing leaves the machine. `M-x writing-mode` does the same in any Markdown file. harper now
-  takes British spelling as right, not American; `harper-dialect` sets it.
+  `C-↑` `C-↓` go through the answer, `M-q` quotes the paragraph with the bar, `M-p` `M-n` show older and newer answers
+  and `M-i` every prompt before this one with what came of it. [More](agents.md#the-prompt-window)
 - Typing in a big file takes much less work: crash recovery writes the edits instead of the whole text five times a
   second, and the word list for completion is made again only every few seconds. In a 13 MB log a key costs about 7 ms of
   processor time instead of about 150.
