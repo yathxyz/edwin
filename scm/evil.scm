@@ -242,8 +242,9 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   "Move up COUNT displayed rows, keeping the display column (gk)."
   (evil--line-move (- (motion--count count)) #f 'screen))
 
-(for-each (lambda (motion) (set-procedure-property! motion 'keeps-row-goal #t))
-          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line))
+(for-each (lambda (command) (set-procedure-property! command 'keeps-row-goal #t))
+          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line
+                evil-visual-char evil-visual-line evil-visual-block))
 
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
