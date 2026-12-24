@@ -38,7 +38,7 @@
   (rows agent-tree--rows)                               ; id -> row
   (under agent-tree--under)                             ; id of a call -> ids of its results and helpers
   (folds agent-tree--folds)                             ; key of a node -> whether the reader opened or closed it
-  (texts agent-tree--texts)                             ; key of a row -> every word of it, once asked for
+  (texts agent-tree--texts)                             ; key of a row -> every word of it, once asked for; of a call (INPUT OUTPUT . IDS), IDS of the results in OUTPUT
   (drawn agent-tree--drawn)                             ; key of a node -> what its block was drawn from
   (tops agent-tree--tops agent-tree--tops!)             ; ids of the rows without a parent, ascending
   (ranges agent-tree--ranges agent-tree--ranges!)       ; (FIRST . LAST) ids held, ascending and apart
@@ -131,13 +131,10 @@
 ;; A revision is GENERATION:ROWS.TICK, and ids count within one GENERATION.
 (define agent-tree--revision-parts (regexp "^(.*):([0-9]+)[.]([0-9]+)$"))
 (define (agent-tree--generation revision) (cadr (regexp-match agent-tree--revision-parts revision)))
-;; The rows held of which every word was asked for, as (KEY GENERATION RESULT...): within one generation a row keeps its
-;; words, and a call only gets results.
-(define (agent-tree--worded t)
-  (filter-map (lambda (n)
-                (and (hash-table-contains? (agent-tree--texts t) (agent-entry-key n))
-                     (cons* (agent-entry-key n) (agent-tree--generation (agent-tree--revision t)) (map agent-entry-id (agent-tree--results t n)))))
-              (agent-tree--all-rows t)))
+;; Is every word of N held? Within one generation a row keeps its words, and a call only gets results.
+(define (agent-tree--worded? t n)
+  (let ((held (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)))
+    (and held (or (string? held) (equal? (cddr held) (map agent-entry-id (agent-tree--results t n)))))))
 ;; Start over from PAGE, the end of the transcript, keeping the folds and where the reader is. The rows held, their
 ;; revision and the lines that show them change together once all is read: until then, and when that fails, they are those
 ;; of the old reading, and polls begin again where that one ended.
@@ -161,13 +158,14 @@
           (more `((node . ,key)) #t (lambda (page) (show)))
           (show))))
   (define (show)
-    (let ((before (agent-tree--total t)) (worded (agent-tree--worded t)))
+    (let* ((before (agent-tree--total t)) (shown (agent-tree--revision t)) (texts (agent-tree--texts t))
+           (same? (and shown (string=? (agent-tree--generation shown) (agent-tree--generation revision)))))
       (agent-tree--drop! t) (agent-tree--total! t 0) (agent-tree--replaced! t #f)
       (hash-table-clear! (agent-tree--rows t)) (hash-table-clear! (agent-tree--under t))
       (agent-tree--tops! t '()) (agent-tree--ranges! t '())
       (for-each (lambda (p) (agent-tree--absorb! t (car p) (cdr p))) (reverse pages)) (agent-tree--seen! t revision)
-      (let ((same (filter (lambda (w) (member w worded)) (agent-tree--worded t))) (texts (agent-tree--texts t)))
-        (for-each (lambda (key) (unless (assoc key same) (hash-table-delete! texts key))) (hash-table-keys texts)))
+      (if same? (for-each (lambda (n) (unless (agent-tree--worded? t n) (hash-table-delete! texts (agent-entry-key n)))) (agent-tree--all-rows t))
+          (hash-table-clear! texts))
       (unless wait? (agent-tree--came! t before))
       (agent-tree--render! t)))
   (turns 0))
@@ -443,7 +441,7 @@
                                 (busy? (list (one (list (pad depth) '("● " . git-added)) name 'git-added tail)))
                                 ((agent-entry-state n) (list (one (list (pad depth) (sign fold)) name 'dired-dim tail)))
                                 (else (list (one (list (pad depth) (sign fold)) name 'dired-dim (list (dim "  no result"))))))
-                          (cond (details (append (excerpt (car details) (+ depth 1) #f 12) (excerpt (cdr details) (+ depth 1) (if failure 'ba-over 'dired-dim) 24)))
+                          (cond (details (append (excerpt (car details) (+ depth 1) #f 12) (excerpt (cadr details) (+ depth 1) (if failure 'ba-over 'dired-dim) 24)))
                                 (failure (list (one (list (pad (+ depth 1))) (agent-entry-text failure) 'ba-over '())))
                                 (else '()))))))
               (when (pair? crew) (helpers! n crew (+ depth 1)))))))
@@ -807,9 +805,11 @@
          (when (and gap (eq? (agent-item-kind gap) 'gap)) (agent-tree--load-end t gap))))
       ((row)
        (cond ((not (agent-entry-is? n 'tool)) (agent-tree--fill-words t n))
-             ((not (hash-table-contains? texts (agent-entry-key n)))
-              (hash-table-set! texts (agent-entry-key n)
-                               (cons (agent-tree--whole t n) (string-join (map (lambda (r) (agent-tree--whole t r)) (agent-tree--results t n)) "\n")))))
+             ((not (agent-tree--worded? t n))
+              ;; Its results first: one that comes while their words are read is not among them.
+              (let ((results (agent-tree--results t n)))
+                (hash-table-set! texts (agent-entry-key n)
+                                 (cons* (agent-tree--whole t n) (string-join (map (lambda (r) (agent-tree--whole t r)) results) "\n") (map agent-entry-id results))))))
        (agent-tree--fold! t i #t))
       (else (agent-tree--fold! t i #t)))))
 (define (agent-tree--fill-words t n)
