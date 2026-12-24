@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.26.1
+
+- Releases are for Linux only from this version on. The last Windows build is 0.26.0.
 - What you type while edwind restarts stays. When the answer to the edit before it was lost with the connection, the
   page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
   journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
