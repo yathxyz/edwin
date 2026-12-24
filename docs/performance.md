@@ -259,6 +259,22 @@ The binary grows from 90.4 to 111.7 MB. The desktop window was not measured atta
 against 35.5 M in main; with a snapshot it took 526.6 M (ten runs, medians). A unit test in `native/src/main.rs` holds which
 starts restore one.
 
+### Command palette and project files
+
+The picker ranks its whole list each time files arrive. They came in batches of 128, so the generated repository was
+ranked 41 times while it opened. A batch is now as long as the list so far, 128 to 1,024 files: 7 times. Names that
+trickle in from a slow source wait 100 ms at most. 0.24.0 against the change alone (d8ac8a63), six rounds, medians
+until the screen has been still for half a second:
+
+|Action|0.24.0, M instr / CPU ms|Fix|
+|---|---:|---:|
+|command palette, first|1,649 / 602|1,126 / 432|
+|command palette, again|1,222 / 360|610 / 209|
+|project files, first|495 / 188|457 / 165|
+|project files, again|466 / 155|386 / 121|
+
+Keys in the open picker did not clearly change. `test/palette.test.mts` counts the batches of 5,000 files (10 at most).
+
 ### Typing in a big file
 
 Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
