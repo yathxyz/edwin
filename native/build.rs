@@ -122,6 +122,11 @@ fn main() {
             .expect("read icudtl.dat")
             .into_boxed_slice(),
     );
+    // The snapshot takes no library, and keeps no path, from whoever builds it.
+    std::env::set_var("HOME", "/nonexistent");
+    for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "USERPROFILE"] {
+        std::env::remove_var(name);
+    }
     let blob = std::thread::Builder::new()
         .stack_size(96 << 20)
         .spawn(move || {

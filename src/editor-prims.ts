@@ -4535,8 +4535,9 @@ CMD('ignore', '', '', 'Do nothing.', () => false);
 D('frame-released-key', '', 'Key the frame releases to the containing application.', () => E.leaderKey);
 
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
-/* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
-   native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
+/* "lazy" keeps shipped config out of the buffer list. "after-snapshot" too, and a host that defers the
+   user's init loads it with Ed.loadDeferredConfig, once its own part is in place. Markdown loads its main
+   mode on first use. */
 const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'after-snapshot'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
@@ -4549,6 +4550,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'], ['save-place.scm', 'lazy'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['ai-commands.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
+const bootErrors: string[] = Ed.bootErrors = [];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
@@ -4620,7 +4622,7 @@ function loadDeferredConfig() {
   deferredConfig = undefined;
   for (const name of names) {
     const error = loadConfig(name, true);
-    if (error) Ed.message(error);
+    if (error) { bootErrors.push(error); Ed.message(error); }
   }
 }
 Ed.loadDeferredConfig = loadDeferredConfig;
@@ -4744,8 +4746,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const msgs = Ed.getBufferCreate('*Messages*'); msgs.readOnly = true;
   const scratch = Ed.getBufferCreate(SCRATCH_NAME);
   startupScratch = { buffer: scratch, ver: scratch.ver, mode: scratch.mode, pending: true };
-  const errors = [];
-  if (browserConfigError) errors.push(browserConfigError);
+  if (browserConfigError) bootErrors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) {
     if (host.bootIncludes && !host.bootIncludes(name)) continue;
     if (lazy === 'after-snapshot' && opts.deferUserInit) {
@@ -4759,22 +4760,22 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
         L.defvar('markdown-mode-hook', NIL, 'Procedures called when Markdown mode is turned on.');
         CMD(markdownMode, '', '', 'Switch the current buffer to Markdown mode.', () => switchMajorMode(cur(), markdownMode));
         try { for (const lib of markdownLibraries) L.call('require', [intern(lib)]); }
-        catch (e) { errors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
-      } else errors.push(missingConfig(name));
+        catch (e) { bootErrors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
+      } else bootErrors.push(missingConfig(name));
       continue;
     }
     const err = loadConfig(name, lazy || servedBoot);
-    if (err) errors.push(err);
+    if (err) bootErrors.push(err);
   }
   /* The host's own settings go between the shipped files and the user's init (the terminal's keys, DT1). */
-  if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { errors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
+  if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { bootErrors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
   /* deferUserInit: the host evaluates the user's init later, with Ed.loadUserInit() (the desktop shell boots
      into its startup snapshot first, DT1). */
-  const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) errors.push(userErr);
+  const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) bootErrors.push(userErr);
   Ed.resetBuffers([scratch, ...E.buffers.filter(b => b.shippedConfig !== undefined), msgs]);
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
-  if (errors.length) errors.forEach(e => Ed.message(e));
+  if (bootErrors.length) bootErrors.forEach(e => Ed.message(e));
   else Ed.message(savedConfig('init.scm') !== null ? 'Loaded your saved init.scm. :h shows the key reference.' : 'Welcome to Edwin. :h shows the key reference; C-z toggles Emacs keys.');
   applyInitialScratchOptions();
   if (!opts.deferUserInit && !deferScratchMode) prepareBuffer(scratch);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { after } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { EditClient, makeDir, startEdwind, stopEdwind, transport, type FakeSocket, type Msg } from './edit-client.mts';
@@ -99,11 +100,16 @@ function frame(device: string, dial: () => FakeSocket) {
 
 export type SharedFrame = ReturnType<typeof frame>;
 
+// A test that runs out of time during the setup never gets STOP; its frames would dial for ever.
+const frames = new Set<SharedFrame>();
+after(() => { for (const f of frames) f.sync.shutdown(); });
+
 export async function sharedFrames({ ssh = false, fault }: { ssh?: boolean; fault?: string } = {}) {
   const dir = makeDir();
   const direct = transport(dir.cfg.socket);
   const author = frame('excerpts-author', ssh ? () => sshTransport(dir.cfg.socket) : direct);
   const peer = frame('excerpts-peer', direct);
+  frames.add(author).add(peer);
   const oracle = new EditClient(dir.cfg.socket);
   let child: Awaited<ReturnType<typeof startEdwind>> | undefined;
   const stop = async () => {

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.26.1
+
+- Releases are for Linux only from this version on. The last Windows build is 0.26.0.
+- What you type while edwind restarts stays. When the answer to the edit before it was lost with the connection, the
+  page or frame took edwind's copy and moved the later keys to a buffer `NAME~offline-…`. edwind now goes on from its
+  journal, with the edits of others and your undo steps, whenever it can show that the history is the same one.
+- Text that edwind had not yet saved when it ended is saved after the restart, without another key.
+- Typed text that edwind had not confirmed is also kept in such a buffer when the shared buffer was killed or could not
+  be opened again, and typing stays when its file is renamed. Two texts kept in the same second no longer share one buffer.
+
+## 0.26.0
+
+- An agent's history shows the title of a closed prompt, step or helper on up to four lines instead of cutting it at
+  one, and what follows it (time, calls, errors) goes on a line of its own where it does not fit.
+- An agent's history that is replaced while you read it changes at once, when all of it is there; one that cannot be
+  read whole does not open half. `r` keeps the full texts you asked for.
+- A start takes about half the work: the editor's modules and Scheme files are in the startup snapshot. The first use of
+  a feature after it costs more than before.
+- The command palette and the project file picker rank a project's files about 7 times while they arrive, not 41.
+
 ## 0.25.0
 
 - `C-h` `C-j` `C-k` `C-l` go to the window on the left, below, above and on the right, in Normal, Visual and Motion
