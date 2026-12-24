@@ -671,13 +671,16 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (goto-char start))
   #f)
 
-;; Swap the two adjoining line blocks without rewriting the rest of the buffer.
-;; The block that was last determines whether the resulting span ends in a newline.
-(define (evil-ex--swap-lines start middle end)
-  (let ((left (buffer-substring start middle))
-        (right (buffer-substring middle end)))
-    (replace-region start end
-                    (string-append (evil-ex--line-body right) "\n" (evil-ex--line-body left) (evil-ex--line-ending right)))))
+;; Put the lines START to STOP at AT, outside them. The lines between are not
+;; rewritten, so the marks and :g targets in them stay.
+(define (evil-ex--move-lines start stop at)
+  (let* ((text (buffer-substring start stop)) (body (evil-ex--line-body text))
+         (from (if (string-suffix? "\n" text) start (- start 1))))
+    (apply-buffer-edits!
+     (cond ((= at from) (vector (vector at stop (string-append body "\n"))))
+           ((< at start) (vector (vector at at (string-append body "\n")) (vector from stop "")))
+           (else (vector (vector start stop "")
+                         (vector at at (if (eqv? (char-before at) #\newline) text (string-append "\n" body)))))))))
 
 (define (evil-ex--transfer-lines beg end address copy?)
   (let* ((lo (point-min)) (hi (point-max))
@@ -701,8 +704,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
                                 (string-append body "\n")
                                 (string-append "\n" body))))
                  (replace-region at at text)))
-              ((< at start) (evil-ex--swap-lines at start stop))
-              ((> at stop) (evil-ex--swap-lines start stop at)))))
+              ((or (< at start) (> at stop)) (evil-ex--move-lines start stop at)))))
     (let ((landing (if (and (not copy?) (>= target last)) target (+ target count))))
       (goto-char (%absolute-line-position (max top landing) #t))))
   #f)
