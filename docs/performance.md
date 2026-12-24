@@ -240,6 +240,21 @@ Part of this comes back at the first use of a feature: the first command palette
 830 to 1,190 M (six rounds). The start and two openings of that picker together fell from 4,440 to 3,160 M, less in all
 six rounds. The likely reason, not traced: the long start had already made V8 optimize the code that both share.
 
+### Attaching to the daemon
+
+A frame of the local edwind loaded all of Edwin's sources at every attach. It now restores a second startup snapshot
+(60920fd3, on top of the start fix); `ssh://` frames still load the sources. Main 92325209 against that branch, four
+rounds, medians, attaching a terminal with a 14,000-line Markdown file:
+
+|Attach|Main, M instr / CPU ms|Second snapshot|
+|---|---:|---:|
+|first|4,242 / 621|1,162 / 154|
+|again|4,225 / 590|1,160 / 156|
+
+The slowest attach with the snapshot took 1,165 M, the fastest without it 4,204 M. Memory of the attached client
+121 → 114 MiB. Starting the daemon, the daemon at rest and typing while attached did not clearly change in instructions.
+The binary grows from 90.4 to 111.7 MB. The desktop window was not measured attached.
+
 ### Typing in a big file
 
 Profile of 0.24.0 with 30 keys typed into a 13 MB log (160,000 lines): drawing took about 1% of the
