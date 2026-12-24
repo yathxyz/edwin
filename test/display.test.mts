@@ -1276,3 +1276,14 @@ test('the wheel leaves a point which stays on the screen beside folded text alon
   assert.equal(E.sel.start, b.text.indexOf('# H3\n'));
   assert.equal(b.pt, b.text.indexOf('# H9\n'));
 });
+
+test('the completion popup never covers the line it completes', async () => {
+  for (const pos of [0, 5, 7, 9, 14]) {
+    await show('popup-room.txt', 'text-mode', '\n'.repeat(pos) + 'al\n' + '\n'.repeat(20), pos + 2);
+    E.corfu = { start: pos, prefix: 'al', cands: Array.from({ length: 12 }, (_, i) => ({ text: 'alpha' + i, ann: '' })), index: 11, scroll: 0 };
+    const m = draw();
+    assert.match(row(m, m.cursor!.y), /^al +$/, `on row ${m.cursor!.y}`);
+    assert.match(rows(m).join('\n'), / alpha11 /, 'the selected candidate is shown');
+    E.corfu = null;
+  }
+});

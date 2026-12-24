@@ -1222,14 +1222,14 @@ function echoRows(look: EdLook, cols: number, max: number) {
 function drawCorfu(g: Grid, cur: { x: number; y: number } | null, topY: number, limitY: number) {
   const c = E.corfu;
   if (!c || E.mini || !cur) return;
-  const N = Math.min(limitY - topY, Math.max(3, Number(L.get('corfu-count')) || 10));
+  const below = limitY - cur.y - 1, N = Math.min(Math.max(below, cur.y - topY), Math.max(3, Number(L.get('corfu-count')) || 10));
   if (c.index < c.scroll) c.scroll = c.index; if (c.index >= c.scroll + N) c.scroll = c.index - N + 1;
   const items = c.cands.slice(c.scroll, c.scroll + N);
   if (!items.length) return;
   const labW = Math.max(...items.map(x => strWidth(x.text))), annW = Math.max(0, ...items.map(x => x.ann ? strWidth(x.ann) : 0));
   const w = Math.min(g.cols, Math.max(20, labW + (annW ? 2 + annW : 0) + 2), 60), h = items.length;
   const x = Math.max(0, Math.min(cur.x - strWidth(c.prefix), g.cols - w));
-  const y = cur.y + 1 + h <= limitY ? cur.y + 1 : Math.max(topY, cur.y - h);
+  const y = h <= below ? cur.y + 1 : cur.y - h;
   items.forEach((it, i) => {
     const sel = i + c.scroll === c.index ? ' cand sel' : '', k = 'corfu' + sel, lim = x + w;
     g.fill(x, y + i, w, k);
