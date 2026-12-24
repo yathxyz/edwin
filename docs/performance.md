@@ -432,6 +432,10 @@ busy one keys wait as long as the disk does. In the three-hour run one editor le
 while a full check ran on the machine. Delaying only the two waits after a search by two seconds each gives the same screens, in
 5341cf28 and in 0.24.0, and the editor goes on afterwards. So this is the likely cause; the moment itself was not recorded.
 
+A watch on every key looked for another cause: two editors of 5341cf28 and one of 0.24.0 did the same work faster for 40 minutes, 26,505 keys
+each. None hung. Eleven keys waited longer than 0.4 s, in both versions, the longest 1.2 s; in ten of them the key thread slept in the file
+system: in `fsync`, but also in opening, writing and renaming a file while the disk's journal was full. The eleventh (0.6 s) is not explained.
+
 ### Looked at and left alone
 
 - **Command palette, file and buffer pickers, opened again.** About half of the work is V8's helper threads compiling
