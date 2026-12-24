@@ -184,6 +184,21 @@ test('a whole new text keeps the edit a before-change hook made first, as the lo
   assert.equal(replayed, b.text);
 });
 
+test('a before-change hook that kills the buffer ends the edit, and the dead buffer is not current again', async () => {
+  await fresh();
+  ev('(switch-to-buffer (get-buffer-create "short-lived"))');
+  const b = ed.E.current;
+  assert.equal(b.name, 'short-lived');
+  ev(`(define (kill-it b e)
+        (remove-hook! 'before-change-functions kill-it)
+        (kill-buffer (current-buffer)))
+      (add-hook! 'before-change-functions kill-it)`);
+  assert.throws(() => ev('(insert "X")'), /change hook killed/);
+  assert.ok(!ed.E.buffers.includes(b));
+  assert.equal(b.text, '');
+  assert.ok(ed.E.buffers.includes(ed.E.current));
+});
+
 test('an edit whose place a before-change hook removed does not happen', async () => {
   await fresh('abc');
   const b = ed.E.current;

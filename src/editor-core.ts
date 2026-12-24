@@ -2946,7 +2946,7 @@ function changeHooks() {
   return (bf && bf !== NIL) || (af && af !== NIL) ? true : false;
 }
 function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked = false) {
-  const save = E.current;
+  const save = E.current, live = bufferLive(b);
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
@@ -2954,7 +2954,8 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
         signal('user-error', 'A checked change hook must be synchronous');
     } else runHookSafely(name, args);
   }
-  finally { inChangeHook = false; E.current = save; }
+  finally { inChangeHook = false; if (save !== b || !live || bufferLive(b)) E.current = save; }
+  if (live && !bufferLive(b)) signal('user-error', `A change hook killed the buffer ${b.name}`);
 }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
    buffer-local and its default value, so one broken function cannot break every later edit. */
