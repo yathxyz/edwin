@@ -27,7 +27,7 @@ Ed.onFrameEvent(ev => { if (ev.type === 'input-target-invalidated') insertOrigin
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number; toEol: boolean }
 const blockToEol = new WeakSet<EdBuffer>();
 /* The last change, for dot repeat (E.dotLast). */
-interface EvilDot { pre: string[]; keys: string[]; count: number | null; reg: string | null }
+interface EvilDot { vis: EvilVisShape | null; keys: string[]; count: number | null; reg: string | null }
 
 E.evil = true;
 E.registers = {}; E.search = { pattern: null, dir: 1 };
@@ -957,13 +957,31 @@ H.cursorPostPoint = (def, b) => {
   return true;
 };
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };
-function visualPrefix(v: EvilVisShape | null) {
-  if (!v) return [];
-  const digits = (n: number) => String(n).split('');
-  if (v.type === 'line') return ['V', ...(v.lines > 1 ? [...digits(v.lines - 1), 'j'] : [])];
-  if (v.type === 'block') return ['C-v', ...(v.lines > 1 ? [...digits(v.lines - 1), 'j'] : []), ...(v.toEol ? ['$'] : v.width > 1 ? [...digits(v.width - 1), 'l'] : [])];
-  if (v.lines === 1) return ['v', ...(v.chars > 1 ? [...digits(v.chars - 1), 'l'] : [])];
-  return ['v', ...digits(v.lines - 1), 'j', ...digits(v.endCol + 1), '|'];
+/* The keys that select V's shape again from point, or as much of it as the lines there hold. */
+function visualKeys(b: EdBuffer, v: EvilVisShape) {
+  const t = b.rope, first = lineNo(t, b.pt), last = lineNo(t, b.restriction?.e ?? lastLineStart(t));
+  let down = Math.min(v.lines - 1, last - first);
+  const move = (n: number, key: string) => n > 0 ? [...String(n).split(''), key] : [];
+  if (v.type === 'line') return ['V', ...move(down, 'j')];
+  const enter = v.type === 'block' ? 'C-v' : 'v';
+  if (v.toEol) return [enter, ...move(down, 'j'), '$'];
+  if (v.type === 'char' && v.lines > 1) return ['v', ...move(down, 'j'), ...move(v.endCol + 1, '|')];
+  const line = (n: number) => { const s = lineStartOf(t, n); return [s, Ed.physicalContentEnd(t, eol(t, s))] as const; };
+  /* The steps right from P on line N, at most MAX of them, up to the cell column RIGHT. */
+  const along = (n: number, p: number, max: number, right = Infinity) => {
+    const [s, e] = line(n), stop = right === Infinity ? e : scanCells(t, s, e, 0, right)[0];
+    let k = 0;
+    for (let q = graphemeEdge(b, p, true); k < max && q <= stop && q < e; q = graphemeEdge(b, q, true)) k++;
+    return k;
+  };
+  if (v.type === 'char') return ['v', ...move(along(first, b.pt, v.chars - 1), 'l')];
+  const left = cellColumn(t, b.pt), right = left + v.width - 1, cells = (n: number) => cellColumn(t, line(n)[1]);
+  // Lines that end before the block hold none of it, and a corner there would turn it round.
+  while (down && cells(first + down) <= left) down--;
+  const low = first + down, wide = cells(low);
+  if (wide > right || wide >= cells(first))
+    return ['C-v', ...move(down, 'j'), ...move(along(low, scanCells(t, ...line(low), 0, left)[0], Infinity, right), 'l')];
+  return ['C-v', ...move(along(first, b.pt, Infinity, right), 'l'), 'o', ...move(down, 'j')];
 }
 function finishDot(c: NonNullable<EdState['dotCand']>): EvilDot {
   const keys = c.keys; let i = 0, count = '', reg: string | null = null;
@@ -972,7 +990,7 @@ function finishDot(c: NonNullable<EdState['dotCand']>): EvilDot {
     if (/^[1-9]$/.test(keys[i]) || (count && /^[0-9]$/.test(keys[i]))) { count += keys[i++]; continue; }
     break;
   }
-  return { pre: c.startState === 'visual' ? visualPrefix(c.vis as EvilVisShape | null) : [], keys: keys.slice(i), count: count ? +count : null, reg };
+  return { vis: c.startState === 'visual' ? c.vis as EvilVisShape | null : null, keys: keys.slice(i), count: count ? +count : null, reg };
 }
 // Operators consume <R> before running, but a list write can still be
 // refused after the operator returns. Keep the prior selection until then.
@@ -1006,8 +1024,10 @@ H.preCommand = (def, b) => {
       let chars = 1;
       if (b.visual === 'char' && lines === 1)
         for (let p = s; p < e; p = graphemeEdge(owner, p, true)) chars++;
+      // Up to the far side of a wide character, not to its first cell.
+      const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
       E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
-        width: b.visual === 'block' ? Math.abs(cellColumn(t, pt) - cellColumn(t, mark!)) + 1 : 0, toEol: blockToEol.has(owner) };
+        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: b.visual === 'block' ? blockToEol.has(owner) : b.visual === 'char' && e >= Ed.physicalContentEnd(t, eol(t, e)) };
     }
   }
   // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
@@ -1063,7 +1083,7 @@ CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT re
   if (!d) signal('user-error', 'Nothing to repeat');
   const n = count === false ? d.count : count as number;
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
-  const keys = [...d.pre, ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
+  const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };
   Ed.unreadKeys(keys);
   return false;

@@ -141,6 +141,17 @@ test('v$ on the last line leaves the final newline', async () => {
   await check('a\nfoo\nb\n', [2, 1], 'v $ d', { text: 'a\nfb\n', reg: 'oo\n' });
 });
 
+test('. after a Visual change takes as much of the selection as the lines there hold', async () => {
+  await check('a\nb\nc\n', [1, 0], 'V j d .', { text: '' });
+  await check('abcdef\nabc\n', [1, 0], 'v l d j .', { text: 'cdef\nc\n' });
+  await check('abcdef\nabc\n', [1, 0], 'v l d j l .', { text: 'cdef\na\n' });
+  await check('ab\ncd\nef\n', [1, 0], 'v $ d .', { text: 'ef\n' });
+  await check('abcdef\nabcdef\nabcdef\nab\n', [2, 3], 'C-v j l d k k .', { text: 'abcf\nabc\nabcf\nab\n' });
+  // The last line ends before the block: its columns are not touched.
+  await check('abcdef\nabcdef\nabcdef\nab\n', [2, 4], 'C-v j c Z ESC j .', { text: 'abcdef\nabcdZf\nabcdZf\nab\n' });
+  await check('漢字ab\nabcdef\n', [1, 0], 'C-v l d j .', { text: 'ab\nef\n' });
+});
+
 test('entering Visual state keeps the column that j and k aim at', async () => {
   await check('abc\n\nabc\n', [1, 2], 'j v j d', { text: 'abc\n\n', reg: '\nabc' });
   await check('abc\n\nabc\n', [1, 2], 'j V j k k ESC', { at: [1, 2] });
