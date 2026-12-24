@@ -11,6 +11,10 @@
 - Attaching a terminal or window to the edwind of this machine takes about a quarter of the work. The program file is some
   20 MB larger for it.
 - Windows is no longer supported. 0.26.1 was the last version whose source had support for it.
+- Undo takes your newest text first, also when another writer had deleted it and brought it back.
+- A window in narrowed text keeps the wrapped row it starts on, instead of jumping back to the top of the line.
+- A `before-change-functions` hook that kills the buffer ends the edit with an error; the dead buffer no longer becomes
+  current.
 
 ## 0.26.1
 
