@@ -220,7 +220,8 @@ The median process high-water mark for the 16 MiB open fell from 418.8 to 373.6 
 `tools/feel-bench.py` starts the terminal program, does what a person does and counts user-space
 instructions and CPU time of the editor per action. The machine was busy with other builds, so wall
 times are not compared, except where a section says so; builds take turns within each round.
-The changes below are all in main since 5341cf28. That commit itself was not measured: each section names what was.
+The changes below are all in main since 5341cf28. Each section names the commits it compares. The window, the browser and the
+agent tree were measured on 5341cf28 itself, with scripts built on the bench that are not in the repository.
 
 ### Starting
 
@@ -340,6 +341,67 @@ paints. Lines with tabs or other characters are laid out as before.
 
 Typing and moving in code.ts did not change (157 and 8 M). The test compares the rows with the ordinary layout and
 allows 2,000 characters laid out one by one for a line of 90,000; before the change it was all of them.
+
+### The desktop window
+
+0.25.0 against main 5341cf28, five rounds, on a virtual screen with a software graphics driver. That driver's own drawing
+threads are left out of the CPU time but not out of the instructions, so CPU time is the better figure here. Medians, except typing: mean per key.
+
+|Action|0.25.0, CPU ms|5341cf28|
+|---|---:|---:|
+|start, empty|1,009|528|
+|start with code.ts|1,248|805|
+|start with Markdown, 14,000 lines|1,094|756|
+|type a key in a 13 MB log|147|17|
+|type a key in code.ts|35|20|
+|type a key in Markdown|35|29|
+|command palette, first|528|431|
+|command palette, again|280|204|
+|project files, first / again|151 / 109|153 / 67|
+
+The first picture of an empty start came after 649 and 430 ms, memory after it was 264 and 216 MiB. Moving by line and by half page
+did not clearly change, nor did keys in an open picker. At this pace the time until a key shows did not either (10–14 ms).
+A window at rest does almost nothing (0.3 M instructions in 5 s). Times on a real graphics card were not measured.
+
+### The browser version
+
+`edwin --web` with its own daemon and front, in a headless Chromium with a fresh profile; 0.25.0 against 5341cf28, four rounds,
+medians of all of the browser's processes:
+
+|Action|0.25.0, M instr / CPU ms|5341cf28|
+|---|---:|---:|
+|page opens, first visit|4,048 / 1,492|4,071 / 1,337|
+|page opens again|4,116 / 1,247|4,150 / 1,413|
+|line down in Markdown|50 / 22|50 / 20|
+|type a key in Markdown|137 / 36|89 / 33|
+|type a key in a long code block|85 / 36|84 / 28|
+|page at rest, 10 s|643 / 211|702 / 215|
+
+Nothing here clearly changed; the start fix is a snapshot of the native program and does not reach the page. The page opens in about half a
+second. The palette first seemed dearer (320 → 560 M when opened again), but twelve openings in a row cost the same in both (272 and 274 M).
+
+### The agent list and tree
+
+A made-up hub with 301 agents, one of them with a history of 7,500 entries; the terminal program, 0.25.0 against 5341cf28, four
+rounds, medians:
+
+|Action|0.25.0, M instr / CPU ms|5341cf28|
+|---|---:|---:|
+|list opens, first time|419 / 150|782 / 261|
+|history opens|5,029 / 1,447|5,819 / 1,753|
+|line up in the tree|8 / 4|7 / 5|
+|a step arrives, 5 s|500 / 144|491 / 132|
+|open tree at rest, 10 s|896 / 240|919 / 337|
+|a text file at rest, hub configured, 5 s|8 / 54|8 / 57|
+
+- Only the first opening of the list costs more; the second to fifth cost the same in both (three rounds of their own). As with the
+  palette, this is probably work that the start no longer does; not traced. The start saves more than four times as much.
+- The history varied from 2,899 to 6,208 M in 0.25.0, so its difference is not established.
+- **An open tree is drawn again at every poll.** `agent-tree--poll` runs every 2.5 s and ends in `agent-tree--render!`, which lays out the
+  whole history also when nothing came: some 225 M instructions each time in this history. A key at that moment waits for it: one line up in
+  twenty costs about 200 M / 55 ms instead of 7 M / 5 ms.
+- **A configured hub keeps Edwin awake.** `event()` in `native/js/ai-runtime.mts` asks for the next piece of the hub's stream every 8 ms:
+  about 1% of a core at rest, against almost nothing without a hub. Both were so in 0.25.0; neither is changed here.
 
 ### Memory over an hour
 
