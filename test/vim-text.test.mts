@@ -163,3 +163,10 @@ test('typing goes on after the text put by C-o p in Insert state', async () => {
   await check('foo bar\n', [1, 6], 'y l A C-o p Z ESC', { text: 'foo barrZ\n' });
   await check('foo\nx\n', [1, 0], 'y y i C-o p Z ESC', { text: 'foo\nZfoo\nx\n' });
 });
+
+test('J leaves no carriage return inside the joined line', async () => {
+  await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], 'J', { text: 'a b\r\n\r\n  c\r\nd\r\n', at: [1, 1] });
+  await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], '4 J', { text: 'a b c\r\nd\r\n' });
+  await check('a\r\n  b\r\n', [1, 0], 'g J', { text: 'a  b\r\n' });
+  await check('a\r\n)\r\n', [1, 0], 'J', { text: 'a)\r\n' });
+});
