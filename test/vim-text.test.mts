@@ -116,3 +116,12 @@ test('word motions at an empty line and at the last line', async () => {
   await check('a\r\n\r\n  foo\r\n', [2, 0], 'd w', { text: 'a\r\n  foo\r\n' });
   await check('foo\r\nbar\r\n', [1, 0], 'd w', { text: '\r\nbar\r\n', reg: 'foo' });
 });
+
+test('iw and aw on an empty line', async () => {
+  await check('a\n\nfoo bar\n', [2, 0], 'c i w Z ESC', { text: 'a\nZ\nfoo bar\n' });
+  await check('a\r\n\r\nfoo\r\n', [2, 0], 'c i w Z ESC', { text: 'a\r\nZ\r\nfoo\r\n' });
+  await check('a\n\nfoo bar\n', [2, 0], 'd i w', { text: 'a\n\nfoo bar\n' });
+  await check('a\n\nfoo bar\n', [2, 0], 'c a w Z ESC', { text: 'a\nZ bar\n', reg: '\nfoo' });
+  await check('a\n\n\n  foo bar\n', [2, 0], '2 d a w', { text: 'a\n bar\n', reg: '\n\n  foo' });
+  await check('a\n\n', [2, 0], 'd a w', { text: 'a\n\n' });
+});
