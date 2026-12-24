@@ -146,7 +146,8 @@ function queue(b: EdBuffer) {
 }
 
 function decode(path: string): Journal {
-  const bytes = Ed.host.files!.readRegularBytes!(path, MAX_RECORD_BYTES * 1.3); // The text, half as many characters of edits, the name.
+  // The text, half as many characters of edits, and the name.
+  const bytes = Ed.host.files!.readRegularBytes!(path, MAX_RECORD_BYTES * 1.25 + (1 << 20));
   // A crash can cut the last line short; the lines before it were on disk already.
   const end = bytes ? bytes.lastIndexOf(10) : -1, content = bytes && EdFileCodec.decode(end < 0 ? bytes : bytes.subarray(0, end));
   if (!content || content.binary) throw new Error('unreadable edit recovery record');
