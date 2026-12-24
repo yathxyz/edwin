@@ -93,7 +93,8 @@ interface SyncBufState extends EdBufferSync {
   histUnits: number;
   /* Includes groups with an acknowledged start but a pending continuation. */
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
-  pendingUndo?: SyncUndo | null;
+  /* The undo or redo being applied: its edits, and how many of them were made. */
+  pendingUndo?: { tag: SyncUndo; ops: number; made: number } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
   /* The visible version tracked by snap, local OT and sequenced edits, not by arbitrary text writers. */
@@ -702,8 +703,10 @@ H.applied = (b, ops, origin) => {
   }
   s.replicaVer = b.ver;
   const u = s.pendingUndo;
-  replica.sync.pendingUndo = null;
-  local(replica, ops, u);
+  s.pendingUndo = null;
+  if (!u) { local(replica, ops, null); return; }
+  u.made = ops.length;
+  local(replica, ops, u.made < u.ops ? { g: u.tag.g } : u.tag); // A part does not count as the undo of the group.
 };
 
 /* ---------- remote batches and acks (R6.9) ---------- */
@@ -1089,7 +1092,7 @@ const historyFloor = (b: SyncBuffer) => b.hist[0]?.ver ?? b.sver + 1;
 function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
   return !group || (group.from === null ? b.sync.pendingGroups.get(group.key) === group : group.from >= historyFloor(b));
 }
-function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo) {
+function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
   try { Ed.applyOps(b, ops, 'local'); } finally { b.sync.pendingUndo = null; }
   b.pt = Math.min(ops[0][0] + ops[0][2].length, b.rope.length);
@@ -1204,11 +1207,24 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
-  const previous = undo ? node.data.group : node.data.inverse;
+  const previous = undo ? node.data.group : node.data.inverse, was = { ...node.data }, saved = previous?.cursors;
   if (previous) previous.cursors = undefined;
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
-  if (tag) applyUndoBatch(b, ops, tag);
+  if (tag) {
+    const undoing = { tag, ops: ops.length, made: 0 };
+    try { applyUndoBatch(b, ops, undoing); }
+    catch (e) {
+      if (undoing.made < ops.length) {
+        /* A change hook stopped it. The group is as it was, and what was made of the undo is a change after it. */
+        Object.assign(node.data, was);
+        if (previous) previous.cursors = saved;
+        s.tree.move(undo ? node : node.parent!);
+        if (undoing.made) appendShared(b, group!); else s.pendingGroups.delete(tag.g);
+      }
+      throw e;
+    }
+  }
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
     globalThis.EdCursors?.restore(b, cursors.after);
