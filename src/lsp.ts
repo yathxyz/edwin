@@ -2413,11 +2413,12 @@ Ed.blockingEditorPrimitive('%eglot-replacements', 'START END', "Vector of #(STAR
     context: { diagnostics: diagnosticsIn(b, lo, hi), triggerKind: 1 } }, { timeout: timing.request });
   const reply = await Ed.jobs.waitFor(rpc, () => rpc.cancel());
   if (cur() !== b || b.ver !== ver || !Array.isArray(reply)) return [];
-  return reply.slice(0, 50).flatMap((a: { edit?: { changes?: Record<string, { range: LspRange; newText: string }[]> } } | null) => {
+  return reply.slice(0, 50).flatMap((a: { edit?: { changes?: Record<string, ({ range?: unknown; newText?: unknown } | null)[]> } } | null) => {
     const changes = a?.edit?.changes, own = changes && Object.keys(changes).length === 1 ? changes[d.uri] : undefined;
-    if (!Array.isArray(own) || own.length !== 1 || typeof own[0]?.newText !== 'string') return [];
-    const { start, end } = own[0].range, s = index.at(start.line, start.character), e = index.at(end.line, end.character);
-    return lo <= s && s <= e && e <= hi ? [[s + 1, e + 1, own[0].newText]] : [];
+    const x = Array.isArray(own) && own.length === 1 ? own[0] : null, r = rangeOf(x?.range);
+    if (!r || typeof x!.newText !== 'string') return [];
+    const s = index.at(r.start.line, r.start.character, true), e = index.at(r.end.line, r.end.character, true);
+    return lo <= s && s <= e && e <= hi ? [[s + 1, e + 1, x!.newText]] : [];
   });
 });
 Ed.blockingEditorPrimitive('%eglot-execute-command', 'COMMAND ARGUMENTS', "Have the current buffer's language server run its COMMAND with a vector of string ARGUMENTS, where DOCUMENT (a symbol) stands for the buffer's address.", async ([command, args]) => {

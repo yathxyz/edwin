@@ -36,7 +36,7 @@
 (define (prompt-window--in-pane?) (eq? (selected-window) (prompt-window--window)))
 
 ;;;; Words
-(define (prompt-window--lines text) (string-split text #\newline))
+(define (prompt-window--lines text) (string-split (regexp-replace (regexp "\\r\\n?") text "\n") #\newline))
 (define prompt-window--months '#("" "January" "February" "March" "April" "May" "June" "July" "August" "September" "October" "November" "December"))
 (define (prompt-window--when ms) (decode-wall-time (/ ms 1000) 'local))
 (define (prompt-window--clock ms)
@@ -461,11 +461,12 @@
 
 ;;;; The questions in an answer
 (define prompt-window--sentence (regexp "(?<=\\?)\\s+|(?<!^[0-9]+[.])(?<=[.!?][\"”’)*_]*)\\s+(?=[^\\p{Ll}\\s])" "u"))
+(define prompt-window--nested (regexp "^\\s*(?:(?:[-*+]|[0-9]+[.)])\\s+)*>"))
 (define prompt-window--question (regexp "\\?[\"”’)*_]*$"))
 ;; The questions in the Markdown of one paragraph, each on one line and without its emphasis; those that follow each other are one.
 (define (prompt-window--questions text)
-  (define (of-item lines)
-    (let loop ((ss (regexp-split prompt-window--sentence (string-join (map string-trim lines) " "))) (now '()) (out '()))
+  (define (of-item lines)                       ; as far as its own words go, before a quotation in it
+    (let loop ((ss (regexp-split prompt-window--sentence (string-join (map string-trim (take-while (lambda (l) (not (regexp-match prompt-window--nested l))) lines)) " "))) (now '()) (out '()))
       (define (done) (if (null? now) out (cons (regexp-replace (regexp "\\*\\*|__") (string-join (reverse now) " ") "") out)))
       (cond ((null? ss) (reverse (done)))
             ((regexp-match prompt-window--question (car ss)) (loop (cdr ss) (cons (regexp-replace (regexp "^(?:[-*+]|#{1,6})\\s+") (car ss) "") now) out))

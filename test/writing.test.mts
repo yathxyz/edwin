@@ -95,6 +95,31 @@ test('while a word waits for its mark, a key does not judge every fault again', 
   L.evalText('(writing-mode 0)'); L.set('real', real); L.evalText('(set! %eglot-diagnostics real)');
 });
 
+test('faults that touch, a face on one of them, and what is offered', async () => {
+  const b = Ed.getBufferCreate('touch'); Ed.setWindowBuffer(b); b.text = 'tehrecieves it';
+  const names = ['%eglot-diagnostics', '%eglot-replacements', '%eglot-execute-command'], real = names.map(n => L.evalText(n));
+  L.evalText(`(begin (define kept '()) (define puts '())
+    (set! %eglot-diagnostics (lambda () (if (string-prefix? "tehrec" (buffer-string)) (vector (vector 1 4 "SpellCheck" "" "teh" "tehrecieves it" 0) (vector 4 12 "SpellCheck" "" "recieves" "tehrecieves it" 3)) (vector))))
+    (set! %eglot-replacements (lambda (s e) (list->vector puts)))
+    (set! %eglot-execute-command (lambda (name args) (set! kept (cons (vector-ref args 0) kept)))))`);
+  L.evalText("(put-text-property 1 4 'face 'markdown-bold)"); await keys('ESC'); L.evalText('(writing-mode 1)');
+  assert.deepEqual((b.textProperties.get('face') as { s: number; e: number; value: { name: string } }[]).map(p => [p.s, p.e, p.value.name]), [[0, 3, 'markdown-bold'], [3, 11, 'writing-mark']]);
+  const kept = () => [...L.arr(L.evalText('kept'))].map(String);
+  b.pt = 3; await keys('z g'); assert.deepEqual(kept(), ['recieves']);
+  await keys('[ s'); assert.equal(b.pt, 0);
+  // The word that is named is the one kept, wherever the cursor is by then.
+  const choose = async (what: string) => { const i = E.corfu.cands.findIndex((c: { text: string }) => c.text.startsWith(what)); assert.ok(i >= 0, what); for (let k = 0; k < i; k++) await keys('C-n'); };
+  b.pt = 3; await keys('i M-s'); await choose('keep'); const named = E.corfu.cands[E.corfu.index].text; b.pt = 12; await keys('RET');
+  assert.equal(named, `keep “${kept()[0]}” as a word`);
+  // An offer that only puts something in is for the text it was made for.
+  L.evalText('(set! puts (list (vector 1 1 "x")))'); await keys('ESC'); b.pt = 0; await keys('z ='); await choose('xteh');
+  Ed.replaceText(b, 1, 2, 'E'); await keys('RET'); assert.equal(b.text, 'tEhrecieves it'); assert.match(E.echo, /The text here has changed/);
+  // Words of any length: harper's order for those that are none, and no wait.
+  const long = 'a'.repeat(2000); L.evalText(`(set! puts (list (vector 1 4 "${long}b") (vector 1 4 "${long}")))`);
+  const t = performance.now(); assert.equal(String(L.evalText(`(vector-ref (car (writing--replacements (vector 1 4 "SpellCheck" "" "${long}" "" 0))) 2)`)), long + 'b'); assert.ok(performance.now() - t < 500);
+  await keys('ESC'); L.evalText('(writing-mode 0)'); names.forEach((n, i) => { L.set('real', real[i]); L.evalText(`(set! ${n} real)`); });
+});
+
 const REAL = process.env.EDWIN_LSP_SERVERS === '1' ? false : 'EDWIN_LSP_SERVERS is not 1 (the check sets it, with harper-ls on PATH)';
 test('marks come by themselves and quietly, a fault is put right, and a word is kept', { skip: REAL }, async () => {
   const file = path.join(tmp, 'prompt.md'); fs.writeFileSync(file, 'Please chagne the the plan.\n\nMind the colour. Then ask nushell.\n');
