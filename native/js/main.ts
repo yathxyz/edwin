@@ -21,6 +21,7 @@
 (function () {
 'use strict';
 const N = globalThis.__n, H = globalThis.EdNativeHost, T = globalThis.EdTerm;
+globalThis.__native.thaw();   // before anything here sets a timer, which it would move with the snapshot's
 const client = N.client(), windows = N.windows(), NAME = client ? 'edwinclient' : 'edwin';
 /* The command line, as parseArgs reads it. line: +LINE (Infinity for + alone); col: +LINE:COL's COL, in characters
    from 1; files: with -e, the FORMs (every argument after it, and a FILE before it too, as emacsclient takes them);
@@ -93,7 +94,8 @@ const ESC_MS = Number(N.env('EDWIN_ESC_MS')) || 25;     // how long a lone ESC w
 const FENCE_MS = 60;                                     // how long the first draw waits for the terminal's replies
 const DRAIN_MS = 5000;                                   // how long quitting waits for edwind to confirm edits
 const WELCOME_MS = Number(N.env('EDWIN_TEST_WELCOME_MS')) || 30000;
-/* EDWIN_TRACE=1 logs how long each startup step took (in the log file, as console does). */
+/* EDWIN_TRACE=1 logs how long each startup step took (in the log file, as console does), and every shipped source
+   this start loads itself because the snapshot does not hold it. */
 const trace = N.env('EDWIN_TRACE') ? ((what: string) => console.log(`startup ${what} ${N.now().toFixed(1)} ms`)) : () => {};
 trace('main');
 
@@ -180,7 +182,6 @@ function parseArgs(argv: string[]) {
 const argv = N.args();
 if (!client && argv[0]?.startsWith('--module-')) {
   if (!globalThis.EdBooted) N.load('native/boot');
-  globalThis.EdFinishNativeBoot?.();
   N.load('native/module-manager');
   globalThis.EdNativeModules.cli(argv);
   return;
@@ -285,14 +286,17 @@ let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
 if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
-globalThis.EdFinishNativeBoot?.();
+if (N.env('EDWIN_TRACE')) {
+  const { load } = N, { config } = globalThis.EdHost;
+  N.load = name => { console.log(`startup loads ${name}`); load(name); };
+  globalThis.EdHost.config = name => { console.log(`startup reads ${name}`); return config(name); };
+}
 N.load('brain-status');
 N.load('native/module-manager');
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
 if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
 const host = globalThis.EdHost;
 host.init!();
-globalThis.__native.thaw();
 host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();

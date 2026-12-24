@@ -4125,7 +4125,7 @@ mod syntax_tests {
                 scope.perform_microtask_checkpoint();
             }
             // Use the driver's restore step rather than loading individual command dependencies.
-            let setup = v8::String::new(scope, "EdFinishNativeBoot(); Ed.finishStartup()").unwrap();
+            let setup = v8::String::new(scope, "Ed.finishStartup()").unwrap();
             v8::Script::compile(scope, setup, None).unwrap().run(scope).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             let code = v8::String::new(tc, &code).unwrap();

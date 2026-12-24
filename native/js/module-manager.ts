@@ -313,7 +313,6 @@ function cli([option, ...args]: string[]) {
     let declined = false, signal = 0;
     try {
       globalThis.EdHost.init!();
-      globalThis.__native.thaw();
       globalThis.__native.handlers.signal = name => {
         const code = ({ HUP: 1, INT: 130, QUIT: 131, TERM: 143 } as Record<string, number>)[name];
         if (code) { signal = code; cancel(); }
