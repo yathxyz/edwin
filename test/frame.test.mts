@@ -1913,6 +1913,14 @@ test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 
   }
 });
 
+test('a save does not say it wrote text that was set aside before it', { timeout: 60000 }, async () => {
+  const id = note('large-save.md', 'safe\n'), b = await sync.open(id); show(b);
+  Ed.applyOps(b, [[0, '', 'x'.repeat(5 << 20)]], 'local');
+  await assert.rejects(Ed.hooks.saveShared(b), /without the edits/);
+  assert.equal(setAside(b), 1); assert.equal(fs.readFileSync(path.join(dir.dirs.notes, id), 'utf8'), 'safe\n');
+  await settled(b); await Ed.hooks.saveShared(b);
+});
+
 test('a too large edit whose connection ends at once is set aside once, with what was typed meanwhile', { timeout: 60000 }, async () => {
   const id = note('large-offline.md', 'safe\n'), b = await sync.open(id), sock = sync.sock; show(b);
   Ed.applyOps(b, [[0, '', 'x'.repeat(5 << 20)]], 'local');

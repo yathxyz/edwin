@@ -24,12 +24,12 @@
   can be saved after a review.
 - A file deleted while edwind was not running is reported, and Save makes it again.
 - When edwind refuses an edit, or a paste is too large to share, your text is kept in an `~offline` buffer and the buffer goes on
-  working; nothing typed after it was saved before.
+  working; nothing typed after it was saved before. A save says so when it wrote the file without such text.
 - You can go on typing while the directory of an open file is away, as during a checkout of another branch, and save when it is
   back. A buffer whose path becomes a symbolic link to another file turns read-only and says why.
 - edwind keeps the kill history, trusted projects and bookmarks also when it is stopped or killed. `edwind --primitives` no longer
   overwrites them or removes the socket of an edwind that runs, and a settings file that cannot be read is kept as
-  `storage.json.unread`.
+  `storage.json.unread-…`.
 - In Dired, a directory copy that fails leaves nothing behind.
 - A notes search that ran out of time no longer answers the next search, and `edwind --export` no longer stops at a long path.
 

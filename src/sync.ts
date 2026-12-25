@@ -101,6 +101,7 @@ interface SyncBufState extends EdBufferSync {
   replicaVer?: number;
   awaitingSnap?: boolean;
   untrackedLocal?: boolean;
+  setAside?: number; // how often edits that edwind refused were set aside
   incarnation?: string;
   openedOn?: EdTransport;
   guarded?: GuardRequest;
@@ -893,7 +894,7 @@ function divergence(b: SyncBuffer, why: string) {
   b.sync.replicaVer = undefined;
   console.warn('edwin sync: divergence on', b.id, why);
   Ed.message(`${b.name}: ${why}; reloading it from edwind`);
-  offlineCopy(b, 'diverged', why);
+  if (offlineCopy(b, 'diverged', why)) b.sync.setAside = (b.sync.setAside ?? 0) + 1;
   discardPending(b);
   reopen(b, why, { snap: true });
 }
@@ -2531,8 +2532,10 @@ async function saveShared(b: SyncBuffer, issued?: () => boolean): Promise<boolea
   }
   if (!current()) return signal('user-error', `${b.name}: save target changed; save again`);
   b.saving = true; b.saveError = null;
+  const { setAside } = b.sync;
   try {
     const r = await save(b);
+    if (b.sync.setAside !== setAside) return signal('file-error', `${b.name}: saved without the edits that were set aside just now`);
     if (r.error) {
       b.modified = true; b.saveError = r.error.report;
       return signal('file-error', `${b.name}: ${r.error.report}`);
