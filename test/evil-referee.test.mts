@@ -194,6 +194,12 @@ const CAUSES: Record<string, Row[]> = {
     ['‸)', '3 > {', '‸)'],
     ['‸⏎a', '> a W', '‸⏎  a'],
   ],
+  'repeat of a visual change, of ~ and of a paste': [
+    ['‸a', 'v · > · 3 .', '    ‸a'],
+    ['‸ a', '~ · .', ' ‸A'],
+    ['‸ --', '~ · .', ' -‸-'],
+    ['‸aa', 'x · < i p · .', '‸a'],
+  ],
   'visual: iw, aw, ip and ap again take the next one along': [
     ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
     ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],

@@ -1175,7 +1175,9 @@ H.postCommand = (def, b, failed) => {
   if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
     const c = E.dotCand; E.dotCand = null;
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
-    if (!failed && !abort && (replay || c.keys.length) && Ed.changedSince(c.buf, c.startVer)) E.dotLast = replay ?? finishDot(c);
+    // An operator, or ~, is repeated also when it found nothing to change here.
+    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
+    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
   }
   // A refused command did not place point. In particular a layout restore that
   // lost its buffer during a prompt must not normalize the old window's point.
@@ -1186,10 +1188,10 @@ H.postCommand = (def, b, failed) => {
   E.blockCols = null;
   E.countStr = ''; E.register = null;
 };
-CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change.', ([count]: SchemeValue[]) => {
+CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change, unless it was made in Visual state.', ([count]: SchemeValue[]) => {
   const d = E.dotLast as EvilDot;
   if (!d) signal('user-error', 'Nothing to repeat');
-  const n = count === false ? d.count : count as number;
+  const n = count === false || d.vis ? d.count : count as number;
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
   const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };

@@ -551,5 +551,6 @@ On whole lines the first line and its indentation stay."
   (interactive "<c>")
   (let ((beg (point)) (end (evil--characters-end count)))
     (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
+(put 'evil-invert-char 'evil-operator #t)
 
 (provide 'evil-edit)
