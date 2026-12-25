@@ -6958,6 +6958,13 @@ function checkoutLinked(link: WorkspaceLink, undo: boolean, abort?: { readonly a
   publishWorkspace(members.map(m => m.plan), () => { for (const m of members) m.check(); }, undefined, replay,
     () => { for (const m of members) m.move(); movedHistory(); });
 }
+/* The first character that differs since OLD at S became NOW in the text R; text only put back or only taken out is where it was. */
+function firstChange(r: Rope, s: number, old: string, now: string) {
+  const grown = now.length - old.length, end = old && now ? Math.min(r.length, r.length - grown) : s;
+  let p = s;
+  while (p < end && (p < s + old.length ? old.charCodeAt(p - s) : r.charCodeAt(p + grown)) === r.charCodeAt(p)) p++;
+  return excerptGap(r, p) ? p : p - 1;
+}
 /* Where the undo of a change from S to E puts point: back at ORIGIN, where it was before the command, if that is on a
    line of the change or next to one; else at the change itself, so that one out of sight is shown. */
 function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number) {
@@ -7022,14 +7029,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
-    // Go to the first character that differs; text only put back or only taken out is where it was.
-    const len = r.length, end = oldMid && text ? Math.min(oldLen, len) : pre, oe = oldLen - suf;
-    while (point < end) {
-      const before = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
-      if (before !== r.charCodeAt(point)) break;
-      point++;
-    }
-    if (!excerptGap(r, point)) point--;
+    point = firstChange(r, pre, oldMid, text);
   }
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
@@ -9573,7 +9573,7 @@ globalThis.Ed = {
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, firstChange, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,

@@ -80,7 +80,7 @@ type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: 
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the change. */
+/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the first character that changes. */
 type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number; one?: boolean };
 /* A group's first sequenced version is unknown until its first ack. */
 type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors; epoch?: number }; // historyEpoch when it was begun
@@ -1297,10 +1297,11 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
     if (!cursors.one) globalThis.EdCursors?.restore(b, cursors.after);
-    else if (undo) {
+    else {
       let from = Infinity, to = 0;
       for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
-      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, Math.min(from, b.pt), from, to);
+      const now = b.rope.slice(from, to), old = OT.apply(now, OT.invert(ops).map(([pos, del, ins]): EdOTOp => [pos - from, del, ins]));
+      b.pt = Ed.undoPoint(b, undo ? cursors.after.positions[0].pt : undefined, Ed.firstChange(b.rope, from, String(old), now), from, to);
       H.clampPoint?.(b);
     }
   }

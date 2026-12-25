@@ -586,6 +586,29 @@ test('a page loaded again between the parts of a command keeps no step of the re
   assert.deepEqual(await reloaded(first), ['kept onetwothreefour', 'kept onetwo', ''], 'a command that waits whole is a step');
 });
 
+test('redo puts the cursor on the first character that changes, as in a buffer of one\'s own, also when others write meanwhile', async t => {
+  const { Ed, L, b, peer, ack } = await replica(t), text = 'ab cd ef\ngh ij kl\nmn op\n\nqr aab st\n';
+  peer([[0, '', text]]);
+  const own = Ed.getBufferCreate('own'); own.mode = 'fundamental-mode'; own.text = text;
+  const settle = () => { while (b.inflight) ack(); };
+  for (const [command, pt] of [['g U w', 0], ['w g U w', 3], ['J', 0], ['> >', 9], ['d w', 3], ['A z ESC', 0], ['O a RET b ESC', 9], ['C-v j j r q', 1], ['c w c x ESC', 3], ['x', 28],
+    [': % s / b / x / RET', 0], ['g ~ ~', 0], ['y y p', 0]] as const) {
+    const seen: string[] = [];
+    for (const x of [own, b]) {
+      Ed.setWindowBuffer(x); L.evalText('(evil-normal-state)');
+      const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); settle(); };
+      x.pt = pt; await keys(command); await keys('u G C-r');
+      seen.push(x.text.slice(0, x.pt) + '|' + x.text.slice(x.pt));
+      if (x === b) { // the same with a line of another writer's above, which goes again
+        await keys('u'); peer([[0, '', '漢字\n']]); await keys('G C-r');
+        seen.push(x.text.slice(3, x.pt) + '|' + x.text.slice(x.pt)); peer([[0, '漢字\n', '']]);
+      }
+      await keys('u'); assert.equal(x.text, text, command);
+    }
+    assert.equal(seen[1], seen[0], command); assert.equal(seen[2], seen[0], `${command}, with another writer`);
+  }
+});
+
 test('a macro is one step of a shared buffer, and its commands stay single undos for edwind', async t => {
   const { Ed, L, b, history, edits, peer, ack, append } = await replica(t);
   append('abcdefghijkl\n'); ack();
