@@ -249,14 +249,6 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });
 
-  await t.test('a literal null index row fails at startup on main, unlike a jid-only row', async () => {
-    const bad = makeDir();
-    try {
-      fs.writeFileSync(path.join(bad.dirs.state, 'index.json'), JSON.stringify({ format: 1, buffers: [null] }));
-      await expectStartupFailure(bad, /Cannot read properties of null \(reading 'jid'\)/);
-    } finally { fs.rmSync(bad.root, { recursive: true, force: true }); }
-  });
-
   await t.test('read-only stateDir cannot create main’s boot marker', { skip: rootBypassesMode }, async () => {
     const ro = makeDir();
     try {

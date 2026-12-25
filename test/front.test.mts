@@ -73,6 +73,9 @@ function open(headers: Record<string, string>, p = '/edit', at = port): Opened {
 }
 const until = async (f: () => boolean, ms = 3000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); } };
 
+/* As until, where the test holds the clock. */
+const untilSteps = async (f: () => boolean, steps = 500) => { for (let i = 0; !f(); i++) { if (i === steps) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); } };
+
 test.after(async () => { for (const f of fronts) await f.stop(); edwind.close(); for (const s of peers) s.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 test('edwin-web from memory: the page at /, Scheme as text, no dot files, no framing', async () => {
@@ -154,6 +157,30 @@ test('/edit: a line from edwind over MAX_LINE closes with 1009', async () => {
   await c.opened;
   c.ws.send('flood');
   assert.equal((await c.closed).code, CLOSE.TOO_BIG);
+});
+
+test('/edit: a slow browser that still takes data stays, one that takes none is closed with 1001', async t => {
+  let now = Date.now(), ping = () => {};
+  t.mock.method(Date, 'now', () => now);
+  const every = t.mock.method(globalThis, 'setInterval', ((fn: () => void) => { ping = fn; }) as unknown as typeof setInterval);
+  const o = open({ origin: ORIGIN, ...good }); await o.opened; await untilSteps(() => o.got.length === 1);
+  every.mock.restore();
+  o.ws.pause();
+  const far = [...peers].at(-1)!, line = 'x'.repeat(256 * 1024) + '\n';
+  let sent = 0;
+  const feed = () => { if (sent < 200) far.write(line, () => { sent++; feed(); }); };
+  const full = async () => { for (let was = -1; was !== sent;) { was = sent; await new Promise(r => setTimeout(r, 50)); } };
+  feed(); await full();
+  // Its answer to a ping waits behind more than a minute of data.
+  for (let minute = 0; minute < 4; minute++) for (const half of [0, 1]) {
+    now += 30_000;
+    const want = o.got.length + 4; o.ws.resume(); await untilSteps(() => o.got.length >= want); o.ws.pause();
+    await full(); ping();
+    assert.equal(o.ws.readyState, 1, `open after ${minute} min ${half * 30} s`);
+  }
+  assert.ok(sent < 200, 'data is still waiting');
+  now += 60_000; ping(); o.ws.resume();
+  assert.equal((await o.closed).code, CLOSE.GOING_AWAY);
 });
 
 test('/edit: a stop closes open relays with 1012', async () => {

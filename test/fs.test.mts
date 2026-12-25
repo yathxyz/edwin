@@ -644,5 +644,7 @@ test('a rename to another file system is refused before anything changes, and sa
     const listed = { parentIdentity: value.identity, entryRevision: value.entries.find((e: { name: string }) => e.name === 'a.md').revision };
     const reply = await client.call('fs-preflight', [{ op: 'rename', src, dst: path.join(far, 'a.md'), listed }]);
     assert.match(reply.msg, /another file system; copy it \(C\), then delete it here \(D\)/);
+    // Without a listing, as (file-rename! …) asks.
+    assert.equal((await client.call('rename-file', [{ src, dst: path.join(far, 'a.md') }])).msg, 'Cannot rename to another file system; copy it, then delete it');
     assert.deepEqual([fs.existsSync(src), fs.readdirSync(far)], [true, []]);
   });

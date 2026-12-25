@@ -243,6 +243,41 @@ test('R4.46 cancel-timer clears a pending repeat', t => {
   assert.equal(hits, 2, 'a cancelled timer does not fire on another interval');
 });
 
+test('a timer further away than setTimeout can wait fires at its time, and can be cancelled on the way', t => {
+  // As Node's: past the limit a timer fires after 1 ms. The mocked timers of node:test have no limit.
+  let now = Date.now(), timers: { at: number; fn: () => void; unref(): void }[] = [];
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms: number) => {
+    const h = { at: now + (ms > 2 ** 31 - 1 ? 1 : ms), fn, unref() {} }; timers.push(h); return h;
+  }) as unknown as typeof setTimeout);
+  t.mock.method(globalThis, 'clearTimeout', ((h: unknown) => { timers = timers.filter(x => x !== h); }) as typeof clearTimeout);
+  const pass = (ms: number) => {
+    const end = now + ms;
+    for (;;) {
+      const next = timers.sort((x, y) => x.at - y.at)[0];
+      if (!next || next.at > end) { now = end; return; }
+      timers.shift(); now = next.at; next.fn();
+    }
+  };
+  const S = loadSchemeIn(SCHEME_SOURCE) as any;
+  const log = { error() {}, warn() {}, info() {}, debug() {} };
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: schedulerEditor } as unknown as Server);
+  t.after(() => sched.lag.disable());
+  const hits: string[] = [], day = 86_400_000;
+  sched.fireTimer = tm => { hits.push(tm.label); };
+  sched.noteInput();
+  sched.makeTimer(() => {}, [], { at: 60 * day, repeat: 30 * 86_400, label: 'far' });
+  sched.makeTimer(() => {}, [], { at: 40 * 86_400, idle: true, repeat: null, label: 'idle' });
+  const gone = sched.makeTimer(() => {}, [], { at: 60 * day, repeat: null, label: 'gone' });
+  pass(30 * day); assert.deepEqual(hits, []);
+  sched.cancelTimer(gone);
+  pass(10 * day); assert.deepEqual(hits, ['idle']);
+  pass(20 * day - 1); assert.deepEqual(hits, ['idle']);
+  pass(1); assert.deepEqual(hits, ['idle', 'far']);
+  pass(30 * day - 1); assert.equal(hits.length, 2);
+  pass(1); assert.deepEqual(hits, ['idle', 'far', 'far']);
+});
+
 test('R4.27 a command declared :where server runs on the server; its interactive spec reads through ask', async () => {
   const f = await client({ kind: 'frame' });
   assert.equal(await value(f, '(define-command (greet) "Say hello from the server." (interactive) (:where (quote server)) (message "hello from the server") (quote greeted))'), 'greet');

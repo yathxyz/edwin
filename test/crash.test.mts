@@ -92,6 +92,55 @@ test('R16.5 the first ack survives SIGKILL before the index is written', async (
   }
 });
 
+for (const [damage, text] of [['empty', ''], ['cut', '{"format":1,"buffers":[{"jid":'], ['without rows', '{"format":1}'], ['with a null row', '{"format":1,"buffers":[null]}']])
+  test(`an index that is ${damage} is put aside, and every readable journal is loaded once`, async t => {
+    const dir = makeDir(), file = '~/kept.md', plain = 'name:plain', empty = 'name:empty', state = dir.dirs.state, index = path.join(state, 'index.json');
+    fs.writeFileSync(path.join(dir.dirs.home, 'kept.md'), 'start\n');
+    let child = await startEdwind(dir);
+    t.after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
+    const a = new EditClient(dir.cfg.socket, { kind: 'frame' }); await a.connect(); await a.hello();
+    await a.open(file); await a.edit(file, 0, [[0, '', 'edited ']]);
+    for (const id of [plain, empty, 'name:broken']) await a.open(id, { create: true });
+    await a.edit(plain, 0, [[0, '', 'only here']]); await a.edit('name:broken', 0, [[0, '', 'x']]);
+    await stopEdwind(child, 'SIGKILL');
+    const journals = path.join(state, 'buffers'), of = (id: string) => fs.readdirSync(journals).filter(f => f.endsWith('.jsonl') && fs.readFileSync(path.join(journals, f), 'utf8').includes(`"id":"${id}"`));
+    const [broken] = of('name:broken'); fs.writeFileSync(path.join(journals, broken), 'no journal\n');
+    // An older journal of the same buffer, as a failed removal leaves it.
+    const [current] = of(plain), old = 'a'.repeat(24);
+    fs.writeFileSync(path.join(journals, old + '.jsonl'), fs.readFileSync(path.join(journals, current), 'utf8').replaceAll(current.slice(0, 24), old).replace('only here', 'long gone'));
+    fs.utimesSync(path.join(journals, old + '.jsonl'), 1, 1);
+    fs.writeFileSync(index, text);
+
+    child = await startEdwind(dir);
+    const aside = fs.readdirSync(state).filter(f => f.startsWith('index.json.damaged-'));
+    assert.equal(aside.length, 1); assert.equal(fs.readFileSync(path.join(state, aside[0]), 'utf8'), text);
+    assert.match(child.logs, /error reload .*index\.json\.damaged-/);
+    assert.match(child.logs, new RegExp(`warn reload .*${old}.*not loaded`));
+    const b = new EditClient(dir.cfg.socket, { kind: 'frame' }); await b.connect(); await b.hello({ writer: a.cid, resume: a.resume });
+    assert.ok((await b.next(m => m.t === 'msg' && m.level === 'warn')).text.includes(aside[0]));
+    const o = await b.open(file, { since: 1 }); assert.equal(o.text, null, 'the same journal goes on'); assert.equal(o.ver, 1);
+    b.send({ t: 'edit', buf: file, base: 0, seq: 1, ops: [[0, '', 'edited ']] }); // its ack was lost
+    assert.equal((await b.next(m => m.t === 'ack' && m.seq === 1)).ver, 1);
+    assert.equal((await b.open(file)).text, 'edited start\n'); assert.equal((await b.open(plain)).text, 'only here');
+    assert.equal((await b.open(empty)).error, null);
+    assert.equal(fs.readFileSync(path.join(dir.dirs.home, 'kept.md'), 'utf8'), 'start\n');
+    assert.equal(fs.readFileSync(path.join(journals, broken), 'utf8'), 'no journal\n');
+    b.close(); await stopEdwind(child);
+
+    child = await startEdwind(dir);
+    const c = new EditClient(dir.cfg.socket); await c.connect(); await c.hello();
+    assert.equal((await c.open(plain)).text, 'only here'); c.close();
+    assert.deepEqual(fs.readdirSync(state).filter(f => f.startsWith('index.json.')), aside); assert.doesNotMatch(child.logs, /error reload .*index\.json/);
+  });
+
+test('an index of a newer edwind still refuses the start, and stays as it is', async t => {
+  const dir = makeDir(), index = path.join(dir.dirs.state, 'index.json'), newer = '{"format":99,"rows":{}}';
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  fs.writeFileSync(index, newer);
+  await assert.rejects(startEdwind(dir), /index format 99 is newer/);
+  assert.equal(fs.readFileSync(index, 'utf8'), newer);
+});
+
 test('R16.5 SIGKILL at random points under a three-client load: acked batches survive, resends apply once, versions are continuous', { timeout: 3600000 }, async () => {
   const dir = makeDir();
   const r = rng(SEED);
@@ -346,6 +395,20 @@ test('the settings file is replaced whole, and has what changed just before edwi
   a.close(); await stopEdwind(child);
   assert.match(fs.readFileSync(file, 'utf8'), /made-up.*last kill/);
   assert.equal(fs.readFileSync(before, 'utf8'), old);
+});
+
+test('a settings file that is a link stays a link, and the file it leads to is replaced', async t => {
+  const dir = makeDir(), link = path.join(dir.dirs.state, 'storage.json'), kept = path.join(dir.root, 'dotfiles'), file = path.join(kept, 'settings.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  fs.mkdirSync(kept); fs.writeFileSync(file, '{"project-trust:/made-up":"yes"}'); fs.symlinkSync('../dotfiles/settings.json', link);
+  assert.equal(fs.realpathSync(link), fs.realpathSync(file));
+  const child = await startEdwind(dir);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  assert.equal((await a.request({ t: 'call', form: '(kill-new "last kill")' })).t, 'result');
+  a.close(); await stopEdwind(child);
+  assert.equal(fs.readlinkSync(link), '../dotfiles/settings.json');
+  assert.match(fs.readFileSync(file, 'utf8'), /made-up.*last kill/);
+  assert.deepEqual(fs.readdirSync(kept), ['settings.json']);
 });
 
 test('--primitives leaves the settings and the socket of a running edwind alone', async t => {

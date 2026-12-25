@@ -1930,7 +1930,7 @@ L.D<SchemeProcedure>('future-wait', 'F [TIMEOUT]', 'Wait cooperatively for F and
   const wake = () => { if (f.status === 'done') wait.resolve(f.value); else wait.reject(copyError(f.error!)); };
   f.waiters.push(wake);
   const timer = seconds === undefined ? undefined : setTimeout(() => wait.reject(
-    new SchemeError('timeout', `future-wait: ${f.__print()} did not settle in time`, [f])), seconds * 1000);
+    new SchemeError('timeout', `future-wait: ${f.__print()} did not settle in time`, [f])), Math.min(seconds * 1000, 2 ** 31 - 1));
   try { return (yield new S.Block(wait.promise, f.__print())) as SchemeValue; }
   finally {
     clearTimeout(timer);

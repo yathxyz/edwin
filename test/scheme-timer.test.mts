@@ -50,6 +50,22 @@ test('a timer separates the edits before and after it in an Evil insert session'
   for (const expected of ['ab!', 'ab', '']) { Ed.undoStep(b); assert.equal(b.text, expected); }
 });
 
+test('a timer further away than setTimeout can wait does not fire at once', async t => {
+  const waits: { fn: () => void; ms: number }[] = [], set = globalThis.setTimeout;
+  t.after(() => { globalThis.setTimeout = set; });
+  ev('(define far-ticks 0)');
+  globalThis.setTimeout = ((fn: () => void, ms: number) => { waits.push({ fn, ms }); return waits.length; }) as unknown as typeof setTimeout;
+  ev('(define far (run-with-timer 2592000 2592000 (lambda () (set! far-ticks (+ far-ticks 1)))))'); // 30 days
+  const limit = 2 ** 31 - 1, rest = 2_592_000_000 - limit;
+  for (const round of [0, 1]) {
+    assert.deepEqual(waits.map(w => w.ms), [limit]); waits.pop()!.fn();
+    assert.deepEqual(waits.map(w => w.ms), [rest]); assert.equal(ev('far-ticks'), round);
+    waits.pop()!.fn(); await Ed.whenIdle(); assert.equal(ev('far-ticks'), round + 1);
+  }
+  waits.pop()!.fn(); globalThis.setTimeout = set;
+  const n = Ed.E.timers.size; ev('(cancel-timer far)'); assert.equal(Ed.E.timers.size, n - 1);
+});
+
 test('a due timer can be cancelled before delivery; missed repeats do not pile up', async t => {
   const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   L.D('test-wait-timer', '', '', () => false).gen = function* () {

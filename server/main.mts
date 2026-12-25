@@ -524,6 +524,8 @@ export class Server {
 /* Edwin's key-value store, kept as one JSON file in stateDir (settings and recentf; buffers are not in it). */
 function fileStorage(file: string, log: Log, agent?: AgentAuthority) {
   let map = new Map<string, string>();
+  // Through a symbolic link its target is written, as in an ordinary save. A link that leads nowhere is replaced.
+  try { file = canonicalFilePath(file); } catch { /* read and written under its own name */ }
   if (agent) {
     // Refuse the startup collision before constructing a store whose flush would overwrite it.
     try { agent.checkNamed(file); }
