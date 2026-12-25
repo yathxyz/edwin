@@ -655,7 +655,7 @@ let groupCount = 0;   // of every shared buffer: one closed and opened again mus
 function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
-  const isSelf = !Ed.timerActive && E.thisCommand === self;
+  const isSelf = Ed.inCommand && E.thisCommand === self;
   const inSession = !Ed.timerActive && !!(H.inSession && H.inSession(b));
   const w = E.sel, window = w?.buffer === b && (globalThis.EdCursors?.count(w) ?? 1) > 1 ? w.id : undefined;
   const selfRun = window === undefined && isSelf && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
@@ -668,14 +668,7 @@ const wireUndo = ({ g, of, re }: SyncUndo) => ({ g, of, re });
 function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
-  const line = JSON.stringify({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
-  if (editLineFits(line)) { send(line); return; }
-  // Answered here as edwind would, once the command that made the edit is over: of a line past its limit edwind
-  // reads neither the buffer nor the seq, and the browser's connection ends. Without a connection the edit waits,
-  // and is answered when it is sent again.
-  setTimeout(() => {
-    if (sync.state === 'online') onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' });
-  }, 0);
+  send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
 }
 function sendNextQueued(b: SyncBuffer) {
   const q = b.queue.shift();
@@ -688,9 +681,26 @@ function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
   clearTimeout(waiting.timer);
   waiting.resolve(sent);
 }
-/* A command that makes very many edits is sent in more than one batch, all of its one undo group: a line for edwind has
-   a limit (editLineFits). */
+/* A command that makes very many edits, or a large one, is sent in more than one batch, all of its one undo group: a line
+   for edwind has a limit (OT.editWireBytes), and a letter can take six bytes in it. */
 const BATCH_OPS = 16384, BATCH_UNITS = 256 * 1024;
+function* batchesOf(ops: EdOTOp[]): Generator<EdOTOp[]> {
+  let batch: EdOTOp[] = [], units = 0;
+  for (let [pos, del, ins] of ops) for (;;) {
+    const room = Math.max(0, BATCH_UNITS - units), whole = del.length + ins.length <= room;
+    const taken = OT.pieceEnd(del, 0, room), given = taken < del.length ? 0 : OT.pieceEnd(ins, 0, room - taken);
+    if (whole || taken || given) {
+      batch.push([pos, del.slice(0, taken), ins.slice(0, given)]);
+      units += 1 + taken + given;
+    }
+    if (whole && batch.length < BATCH_OPS) break;
+    yield batch;
+    batch = []; units = 0;
+    if (whole) break;
+    del = del.slice(taken); ins = ins.slice(given); pos += given;
+  }
+  if (batch.length) yield batch;
+}
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
   const u = undo || { g: inlineInsertion === b ? ++groupCount : groupFor(b) };
@@ -703,16 +713,19 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
       if (!s.pendingGroups.has(u.g)) (guard.deferred ??= []).push(pendingShared(b, u.g));
     } else recordShared(b, u.g);
   }
+  for (const batch of batchesOf(ops)) enqueue(b, batch, u);
+  for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
+}
+function enqueue(b: SyncBuffer, ops: EdOTOp[], u: SyncUndo) {
   const last = b.queue.at(-1);
-  if (!b.inflight) { b.inflight = { seq: nextSeq(), base: b.sver, ops: ops.slice(), undo: u }; sendEdit(b); }
+  if (!b.inflight) { b.inflight = { seq: nextSeq(), base: b.sver, ops, undo: u }; sendEdit(b); }
   else {
     const units = batchUnits(ops);
     if (last && last.undo.g === u.g && last.undo.of === u.of && last.ops.length < BATCH_OPS && last.units! + units < BATCH_UNITS) {
       for (const op of ops) last.ops.push(op);
       last.units! += units;
-    } else b.queue.push({ ops: ops.slice(), undo: u, units });
+    } else b.queue.push({ ops, undo: u, units });
   }
-  for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
 }
 H.applied = (b, ops, origin) => {
   inlineEdited(b, ops, origin);
@@ -1246,32 +1259,13 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
     },
   };
 }
-/* Whether OPS, made in B as one batch, fit in a line for edwind; the undo of them takes about as much. */
-function batchFits(b: SyncBuffer, ops: EdOTOp[]) {
-  if (6 * batchUnits(ops) + 24 * ops.length < OT.editWireBytes - 1024) return true;
-  // A position in the undo can have a digit more.
-  return editLineFits(JSON.stringify({ t: 'edit', buf: b.id, base: b.sver, seq: 0, ops, undo: { g: 0, of: 0 } }) + ' '.repeat(ops.length + 128));
-}
-function checkSharedStep(b: SyncBuffer, ops: EdOTOp[], undo: boolean) {
-  if (!batchFits(b, ops)) L.signal('user-error', `This change is too large to ${undo ? 'undo' : 'redo'} in a shared buffer`);
-}
 const priorCheckEdit = Ed.hooks.checkEdit;
 Ed.hooks.checkEdit = (b, pos, del, ins) => {
   priorCheckEdit?.(b, pos, del, ins);
-  if (sync.applying === b || E.editOrigin !== 'local') return;
-  if (sync.started && b.shared && !OT.keepsPairs(b.rope, pos, del, ins)) L.signal('user-error', 'A shared buffer takes only whole characters');
-  Ed.hooks.checkAtomicEdit!(b, [{ pos, del, ins }]);
-};
-Ed.hooks.checkAtomicEdit = (b, edits) => {
-  if (!sync.started || !b.shared) return;
-  let units = 0;
-  for (const { del, ins } of edits) units += del + ins.length;
-  if (6 * units + 30 * edits.length < OT.editWireBytes - 1024) return;
-  if (!batchFits(b as SyncBuffer, edits.map(({ pos, del, ins }): EdOTOp => [pos, b.rope.slice(pos, pos + del), ins])))
-    L.signal('user-error', 'This change is too large for a shared buffer; use a smaller range');
+  if (sync.started && b.shared && sync.applying !== b && E.editOrigin === 'local' && !OT.keepsPairs(b.rope, pos, del, ins))
+    L.signal('user-error', 'A shared buffer takes only whole characters');
 };
 function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
-  checkSharedStep(b, ops, undo);
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
@@ -1360,7 +1354,6 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   // A single large group is still atomic, just like a direct undo.
   const steps = await planSharedRoute(planShared(b, moves), moves.length, check);
   check();
-  for (const [i, { ops }] of steps.entries()) checkSharedStep(b, ops, moves[i].undo);
   for (let i = 0; i < moves.length; i++) {
     if (i) {
       await nextSharedTurn();

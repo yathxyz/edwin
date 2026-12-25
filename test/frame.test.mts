@@ -1899,13 +1899,11 @@ test('a change of one half of a character goes to edwind as one of the whole cha
   assert.equal(await serverText(id), 'a😁b!'); assert.equal(setAside(b), 0);
 });
 
-/* Text of MIB megabytes at the start. The page refuses it before it changes anything; a step edwind refuses all the same is
-   sent without that check. */
-function typeTooLarge(b: EdwinCore, mib = 5) {
-  const large = 'x'.repeat(mib << 20), { checkEdit } = Ed.hooks, { text } = b;
-  assert.throws(() => Ed.applyOps(b, [[0, '', large]], 'local'), /too large for a shared buffer/); assert.equal(b.text, text);
-  Ed.hooks.checkEdit = null;
-  try { Ed.applyOps(b, [[0, '', large]], 'local'); } finally { Ed.hooks.checkEdit = checkEdit; }
+/* An edit at the start that reaches edwind damaged, and so is refused. */
+function typeRefused(b: EdwinCore, ins = 'refused ') {
+  const sock: FakeSocket = sync.sock, { send } = sock;
+  sock.send = (raw: string) => { const m = JSON.parse(raw); send.call(sock, m.t === 'edit' ? JSON.stringify({ ...m, ops: [[0, 'nope', '']] }) : raw); };
+  try { Ed.applyOps(b, [[0, '', ins]], 'local'); } finally { sock.send = send; }
 }
 
 test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 60000 }, async t => {
@@ -1921,34 +1919,33 @@ test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 
   await until(() => !b.readOnly, 'writable again');
   Ed.applyOps(b, [[0, '', 'more ']], 'local'); await settled(b);
   assert.equal(await serverText(id), 'more safe\n');
+  typeRefused(b); Ed.applyOps(b, [[0, '', 'then ']], 'local');
+  await until(() => setAside(b) === 2, 'the damaged edit kept aside');
+  await settled(b); assert.equal(b.text, 'more safe\n');
   /* Longer than a batch may be, and longer than edwind reads a line. */
-  for (const mib of [5, 17]) {
-    id = note(`large-edit-${mib}.md`, 'safe\n'); b = await sync.open(id); show(b);
-    typeTooLarge(b, mib); Ed.applyOps(b, [[0, '', 'then ']], 'local');
-    await until(() => setAside(b) === 1, 'the large text kept aside', 15000);
-    await settled(b); assert.equal(b.text, 'safe\n');
-    Ed.applyOps(b, [[0, '', 'ok ']], 'local'); await settled(b);
-    assert.equal(await serverText(id), 'ok safe\n');
-  }
+  const long = 'x'.repeat(17 << 20);
+  Ed.applyOps(b, [[0, '', long]], 'local'); Ed.applyOps(b, [[0, '', 'then ']], 'local');
+  await until(() => !b.inflight && !b.queue.length, 'the large edit sent', 30000);
+  assert.ok(await serverText(id) === 'then ' + long + 'more safe\n'); assert.equal(setAside(b), 2);
 });
 
 test('a save does not say it wrote text that was set aside before it', { timeout: 60000 }, async () => {
   const id = note('large-save.md', 'safe\n'), b = await sync.open(id); show(b);
-  typeTooLarge(b);
+  typeRefused(b);
   await assert.rejects(Ed.hooks.saveShared(b), /without your last edits, which are in large-save\.md~offline-/);
   assert.equal(setAside(b), 1); assert.equal(fs.readFileSync(path.join(dir.dirs.notes, id), 'utf8'), 'safe\n');
   await settled(b); await Ed.hooks.saveShared(b);
   // A refusal of the save itself is what is told.
-  typeTooLarge(b);
+  typeRefused(b);
   const file = path.join(dir.dirs.notes, id); fs.rmSync(file); fs.mkdirSync(file);
   await assert.rejects(Ed.hooks.saveShared(b), (e: Error) => !/without your last edits/.test(e.message));
   fs.rmdirSync(file);
 });
 
-test('a too large edit whose connection ends at once is set aside once, with what was typed meanwhile', { timeout: 60000 }, async () => {
+test('a refused edit whose connection ended at once is set aside once, with what was typed meanwhile', { timeout: 60000 }, async () => {
   const id = note('large-offline.md', 'safe\n'), b = await sync.open(id), sock = sync.sock; show(b);
-  typeTooLarge(b);
   sock.onclose!(); sock.close();
+  Ed.applyOps(b, [[0, '', 'x']], 'local'); b.inflight.ops = [[0, 'nope', '']];
   await sleep(20); assert.equal(sync.state, 'offline');
   for (const key of 'abc') Ed.applyOps(b, [[0, '', key]], 'local');
   await until(() => sync.state === 'online' && b.text === 'safe\n', 'edwind\'s text again', 15000);

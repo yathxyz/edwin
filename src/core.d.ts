@@ -1660,8 +1660,6 @@ interface EdHooks {
   brainChanged?: (took?: Record<string, unknown>) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
-  /** Refuse edits made as one that a shared buffer could not send, or not undo, before they change anything. */
-  checkAtomicEdit?: (b: EdBuffer, edits: readonly { pos: number; del: number; ins: string }[]) => void;
   interruptEvaluation?: () => void;
   /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
   hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void, input?: string | null, outputFile?: string) =>
@@ -2218,6 +2216,8 @@ interface EdApi {
   deferCommand(fn: () => void | Promise<void>): void;
   runTimer(fn: () => void): boolean;
   readonly timerActive: boolean;
+  /** Whether the step that edits belong to now is that of a command, not of a timer or a callback. */
+  readonly inCommand: boolean;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
@@ -2894,6 +2894,7 @@ interface EdOTApi {
   transform(a: EdTextOperation, b: EdTextOperation): [EdTextOperation, EdTextOperation];
   rebase(inc: EdOTOp[], baseLen: number, later: { ops: EdOTOp[]; len: number }[]): EdTextOperation;
   shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: number, insLen: number): number;
+  pieceEnd(text: string, from: number, most: number): number;
   keepsPairs(text: EdText, pos: number, del: number, ins: string): boolean;
   hash(text: EdText): number;
   splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number): boolean;

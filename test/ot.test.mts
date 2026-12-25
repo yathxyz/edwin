@@ -166,6 +166,47 @@ test('R16.4 undo: undoing one writer restores the other writers’ text', () => 
   }), params);
 });
 
+/* One writer changes, undoes and redoes; the undo and redo are sent in several batches. The other writes capital letters
+   at any time, also between those batches, and only the first writer's letters may change. */
+test('an undo sent in several batches takes back its step and no other, whoever writes between them', () => {
+  fc.assert(fc.property(seeds, (seed: number) => {
+    const r = rng(seed), history: UndoBatch[] = [], own = (t: string) => t.replace(/[A-Z]/g, '');
+    let text = 'the quick brown fox', g = 0;
+    const push = (cid: string, ops: EditOp[], undo: UndoBatch['undo']) => { const len = text.length; text = OT.apply(text, ops); history.push({ ver: history.length + 1, ops, cid, undo, len }); };
+    const other = () => { if (r.next() < 0.4) push('B', [[r.int(0, text.length), '', r.pick(['A', 'BC', 'DEF'])]], { g: ++g }); };
+    const states = [text], groups: number[] = [];
+    let at = 0;
+    const move = (group: number, tag: 'of' | 're', want: string) => {
+      const first = history.findIndex(b => b.cid === 'A' && b.undo!.g === group), id = ++g;
+      const letters = (ops: EditOp[]) => ops.flatMap(([pos, del, ins]) => [...Array.from(del, (c): EditOp => [pos, c, '']), ...Array.from(ins, (c, i): EditOp => [pos + i, '', c])]);
+      const ops = OT.toOps(OT.undoOps({ cid: 'A', g: group }, history.slice(first), text).op, text);
+      for (let left = letters(ops); left.length;) {
+        push('A', left.splice(0, r.int(1, 4)), { g: id, [tag]: group });
+        const { length } = history, before = text.length;
+        other();
+        // What is still to come goes through the edit of the other, as in edwind.
+        if (history.length > length) left = letters(OT.toOps(OT.transform(OT.fromOps(history.at(-1)!.ops, before), OT.fromOps(left, before))[1], text));
+      }
+      assert.equal(own(text), want, `seed ${seed}: ${tag} of ${group}`);
+      return ops.length ? id : 0;
+    };
+    const redo: number[] = [];
+    for (let step = r.int(4, 14); step > 0; step--) {
+      const kind = r.next();
+      if (kind < 0.45 || !at) {
+        const id = ++g;
+        for (let n = r.int(1, 4); n > 0; n--) {
+          const pos = r.int(0, text.length), del = /^[^A-Z]{0,3}/.exec(text.slice(pos))![0].slice(0, r.int(0, 3));
+          push('A', [[pos, del, r.pick(['', 'x', 'yz', 'uvw'])]], { g: id }); other();
+        }
+        states.length = ++at; states[at] = own(text); groups.length = at - 1; groups[at - 1] = id; redo.length = 0;
+      } else if (kind < 0.75) { at--; redo[at] = move(groups[at], 'of', states[at]); }
+      else if (redo[at]) { groups[at] = move(redo[at], 're', states[at + 1]) || groups[at]; at++; }
+      other();
+    }
+  }), params);
+});
+
 test('R6.17 partial undo: text another writer removed is skipped and reported', () => {
   // A inserts "XYZ"; B deletes the "Y"; undoing A's insert removes "XZ" and is partial.
   const g: UndoBatch = { ver: 1, ops: [[1, '', 'XYZ']], cid: 'A', undo: { g: 1 } };

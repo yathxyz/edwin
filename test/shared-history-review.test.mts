@@ -240,6 +240,29 @@ test('undo and redo through several groups put text back inside text that was go
   assert.equal(b.text, '> aXbYcd');
 });
 
+test('what a callback or a timer writes in a shared buffer is a step of its own', async t => {
+  const { Ed, L, b, ack } = await replica(t), settle = () => { while (b.inflight) ack(); };
+  Ed.setWindowBuffer(b);
+  const type = async (ch: string) => { b.pt = b.rope.length; L.set('last-command-event', L.mkchar(ch)); await Ed.runCommand(L.intern('self-insert-command'), ch); settle(); };
+  const put = (text: string) => { b.pt = b.rope.length; Ed.insertText(b, text); };
+  await type('a'); await type('a');
+  Ed.runCallback(() => put('x')); Ed.runCallback(() => put('y')); settle();
+  await type('b'); await type('b');
+  Ed.runTimer(() => put('t')); settle();
+  let go = () => {};
+  L.D('wait-shared-act', '[INTERACTIVE]', 'Act.', () => { put('1'); return new Promise<false>(resolve => { go = () => { put('3'); resolve(false); }; }); });
+  L.evalText('(define-command (wait-shared) "Act." (interactive) (wait-shared-act))');
+  for (const timer of [() => {}, () => put('2')]) {
+    const done = Ed.runCommand(L.intern('wait-shared'));
+    await new Promise(r => setTimeout(r, 20));
+    Ed.runTimer(timer); go(); await done; settle();
+  }
+  assert.equal(b.text, 'aaxybbt13123');
+  const texts: string[] = [];
+  while (b.text) { Ed.E.cmdSeq++; Ed.undoStep(b); settle(); texts.push(b.text); }
+  assert.deepEqual(texts, ['aaxybbt1312', 'aaxybbt131', 'aaxybbt13', 'aaxybbt', 'aaxybb', 'aaxy', 'aax', 'aa', '']);
+});
+
 test('text replaced by the same text does not keep an earlier change from being undone', async t => {
   const { Ed, b, ack, append } = await replica(t);
   const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };

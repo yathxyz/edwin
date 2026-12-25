@@ -51,33 +51,46 @@ for (const [keys, lines] of [[':%norm Ax\n', 5000], ['ggVGJ', 20_000], [':%s/lin
   assert.ok(await stored(id) === b.text);
 });
 
-test('a change too large to send, or to undo, as one is refused with a message and nothing is lost', async () => {
-  const { b, text, settled } = await open('too-large.txt', 2000);
-  await ed.type('ione '); await ed.keys('ESC');
-  const before = b.text;
-  await ed.type(`:%s/line/${'あ'.repeat(900)}/\n`);
-  assert.match(ed.E.echo, /too large for a shared buffer/); assert.ok(b.text === before); await settled();
-  // Sent in more than one batch, but its undo has to be one.
-  ed.L.CMD('large-many', '', '', '', () => { for (let i = 0; i < 40; i++) ed.Ed.applyOps(b, [[0, '', 'many '.repeat(24 * 1024)]], 'local'); return false; });
-  await ed.Ed.runCommand(ed.L.intern('large-many')); await settled();
-  const many: string = b.text;
-  assert.ok(many.length > 4 * 1024 * 1024 && await stored('too-large.txt') === many);
-  // The undo deletes what the edits inserted, and says so.
-  await ed.keys('u'); assert.match(ed.E.echo, /too large to undo in a shared buffer/); assert.ok(b.text === many);
-  assert.ok(text.length < many.length);
-});
-
-test('one deletion or insertion too large to send is refused before it changes the text', async () => {
-  const { b, settled } = await open('too-large-one.txt', 2);
+const large: [string, () => Promise<unknown>][] = [
+  ['one edit that replaces much', () => ed.type(`:%s/line/${'あ'.repeat(900)}/\n`)],
+  ['the deletion of everything', () => ed.type('ggdG')],
+  ['one put of five million letters', () => { ed.eval('(kill-new (make-string 5000000 #\\a))'); return ed.type('p'); }],
+  ['many insertions in one command', () => {
+    ed.L.CMD('large-many', '', '', '', () => { for (let i = 0; i < 40; i++) ed.Ed.applyOps(b(), [[0, '', 'many '.repeat(24 * 1024)]], 'local'); return false; });
+    return ed.Ed.runCommand(ed.L.intern('large-many'));
+  }],
+];
+const b = () => ed.Ed.E.current;
+for (const [what, change] of large) test(`${what}, more than a line for edwind may hold, is one step`, async () => {
+  const id = `too-large-${files++}.txt`, { b, text, settled } = await open(id, 2000);
   const other = await client();
-  let { ver } = await other.open('too-large-one.txt');
-  for (let i = 0; i < 3; i++) ver = (await other.edit('too-large-one.txt', ver!, [[0, '', 'long\n'.repeat(400_000)]], { g: i })).ver;
-  other.close(); await until('text of the other', () => b.text.length > 6_000_000);
-  const { text } = b;
-  await ed.type('ggdG'); assert.match(ed.E.echo, /too large for a shared buffer/); assert.ok(b.text === text);
-  await ed.type('dd'); assert.ok(b.text === text.slice(5)); await settled();
-  ed.eval('(kill-new (make-string 5000000 #\\a))');
-  await ed.type('p'); assert.match(ed.E.echo, /too large for a shared buffer/); assert.ok(b.text === text.slice(5)); await settled();
+  if (what.startsWith('the deletion')) {
+    let { ver } = await other.open(id);
+    for (let i = 0; i < 3; i++) ver = (await other.edit(id, ver!, [[0, '', 'long 😀\n'.repeat(250_000)]], { g: i })).ver;
+    await until('text of the other', () => b.text.length > 6_000_000);
+  } else await other.open(id);
+  const first = b.text; assert.ok(first.endsWith(text));
+  await ed.type('ggione '); await ed.keys('ESC');
+  const before = b.text;
+  await change(); await settled();
+  const did = b.text;
+  assert.ok(did !== before && await stored(id) === did, 'done: ' + ed.E.echo);
+  await ed.keys('u'); assert.ok(b.text === before, 'undo: ' + ed.E.echo); await settled();
+  await ed.keys('C-r'); assert.ok(b.text === did, 'redo: ' + ed.E.echo); await settled();
+  await other.edit(id, b.sver, [[0, '', 'other\n']], { g: 'o' });
+  await until('edit of the other', () => b.text === 'other\n' + did);
+  // The other writes while the undo is on its way in parts.
+  await ed.keys('u'); assert.ok(b.text === 'other\n' + before, 'undo beside another: ' + ed.E.echo);
+  const at = b.sver;
+  await until('a part of the undo', () => b.sver > at);
+  await other.edit(id, at, [[0, '', 'and ']], { g: 'p' });
+  await settled(); await until('edit between', () => b.text === 'and other\n' + before);
+  await ed.keys('C-r'); assert.ok(b.text === 'and other\n' + did, 'redo after an edit between: ' + ed.E.echo); await settled();
+  await stopEdwind(child); await until('end', () => sync.state !== 'online'); other.close();
+  child = await startEdwind(dir); await settled();
+  await ed.keys('u'); assert.ok(b.text === 'and other\n' + before, 'undo after a restart: ' + ed.E.echo);
+  await ed.keys('u'); assert.ok(b.text === 'and other\n' + first, 'the step before: ' + ed.E.echo); await settled();
+  assert.ok(await stored(id) === b.text);
 });
 
 test(':normal xu is refused in a shared buffer, and no step is lost', async () => {

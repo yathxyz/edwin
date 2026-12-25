@@ -3079,6 +3079,10 @@ function* asAgentG<T>(body: Generator<SchemeValue, T, SchemeValue>): Generator<S
   } finally { if (!done) asAgent(() => body.return(undefined!)); }
 }
 const agentEnv = (env?: Record<string, string | null>) => agentAtWork ? { ...env, BRAIN_AGENT: '1' } : env;
+/* A command, a timer and what runs between two commands have a number each. In a shared buffer the edits with one number
+   are one undo step (sync.ts); a command that waits gets its number back after a timer. */
+let steps = 0, commandStep = 0;
+function nextStep() { return E.cmdSeq = steps = Math.max(steps, E.cmdSeq) + 1; }
 /* Before the first edit that a timer makes in B, that a command makes in a text beside its own, or that code makes outside
    any command (a process filter, an AI tool): where the undo step of it begins. Outside commands it ends with the callback,
    before the next command, or when the history is used. */
@@ -3778,7 +3782,6 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
     for (const edit of edits) units += edit.del + edit.ins.length + ENTRY_UNITS;
     checkAtomicUndo(b, units);
   }
-  hooks.checkAtomicEdit?.(b, edits);
   validate();
   const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
   for (let i = edits.length - 1; i >= 0; i--) {
@@ -7686,7 +7689,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   L.set('last-command-event', ch ? L.mkchar(ch) : (keys ? intern(keys) : false));
   E.thisCommand = L.cmdSym(def);
   E.thisKeys = keys || '';
-  if (!E.suppressUndo) E.cmdSeq++;
+  if (!E.suppressUndo) commandStep = nextStep();
   if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
   if (!E.running) finishSideEdits();
@@ -7823,6 +7826,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     replayRecipe = outerRecipe;
     endWriteCommand?.();
     lifecycle?.end?.();
+    if (!E.running) nextStep();
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
 }
@@ -7850,6 +7854,7 @@ function runCallback<T>(fn: () => T) {
   let failed = false;
   if (before.ver < b.pin) b.pin = before.ver;
   E.noUndo = false;
+  if (!E.running) nextStep();
   const wasOutside = excerptCallbackOutsideCommand;
   const excerpt = b.excerpt && !E.running && !excerptCommands.has(b) ? openExcerptCommand(b) : undefined;
   const list = b.excerptList && !E.running && !listCommands.has(b) ? openListCommand(b) : undefined;
@@ -7876,7 +7881,7 @@ function runCallback<T>(fn: () => T) {
     if (scoped) cursorUndoScope.delete(b);
     finishUndo(b, before, failed, false); b.pin = pin;
     if (b.ver !== before.ver) endTypeRun(b);
-    if (!E.running) finishSideEdits();
+    if (!E.running) { finishSideEdits(); nextStep(); }
     render();
   }
 }
@@ -7885,13 +7890,13 @@ function runCallback<T>(fn: () => T) {
    actually edits, including a buffer it selects with with-current-buffer. */
 let timerActive = false;
 function runTimer(fn: () => void) {
-  const noUndo = E.noUndo;
-  E.cmdSeq++; timerActive = true; E.noUndo = false;
+  const { noUndo, cmdSeq } = E;
+  nextStep(); timerActive = true; E.noUndo = false;
   try { L.resetOps(); fn(); return true; }
   catch (e) { reportError(e); return false; }
   finally {
     finishSideEdits();
-    timerActive = false; E.noUndo = noUndo;
+    timerActive = false; E.noUndo = noUndo; E.cmdSeq = cmdSeq;
     render();
   }
 }
@@ -8009,7 +8014,7 @@ async function commandLoop() {
       const k = await nextKey(opts);
       if (k === DEFERRED_COMMAND) {
         E.running++;
-        try { await deferredCommands.shift()!(); } finally { E.running--; if (!E.running) finishSideEdits(); }
+        try { await deferredCommands.shift()!(); } finally { E.running--; if (!E.running) { finishSideEdits(); nextStep(); } }
       } else if (k !== SENTINEL) {
         dispatchingParkedInput = opts.event?.resumed === undefined ? undefined : opts.event;
         try { await dispatch(k, undefined, opts.event); } finally { dispatchingParkedInput = undefined; }
@@ -9558,7 +9563,7 @@ globalThis.Ed = {
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
+  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; }, get inCommand() { return E.cmdSeq === commandStep; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();
