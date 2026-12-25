@@ -249,6 +249,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /needle-2/); assert.deepEqual(opened(), ['Prompt 1', 'Working 1', 'Prompt 2', 'Working 2', 'Prompt 3'], 'staying there kept it open');
   });
 
+  test(`${mode}: a hit that is read late does not take point away from a later choice`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you('First'); tree.tool('Read', 'needle-1.ts', 'x'); long(tree, 60, 6); tree.you('Last'); tree.says('Newest'); return tree;
+    });
+    const request = s.owner.request, start = s.here(), before = s.text(); let release: (() => void) | undefined;
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[1].includes('node=') && !release) await new Promise<void>(r => { release = r; }); return r; };
+    for (const k of ['/', ...'needle-1']) s.Ed.feedKey(k, true, undefined, true);
+    for (let i = 0; i < 400 && !release; i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(release, 'the hit is outside the part held'); s.Ed.feedKey('C-g', true, undefined, true); await new Promise(r => setTimeout(r, 50));
+    release(); await s.settle(); await s.settle();
+    assert.equal(s.here(), start); assert.equal(s.text(), before);
+  });
+
   test(`${mode}: J shows the stored records as they are, Y copies them byte for byte`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); tree.says('Reading.'); tree.tool('Read', 'a.ts', 'hi\nyo'); return tree; });
     s.go('Reading.'); await s.press('Y');

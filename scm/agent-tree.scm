@@ -1164,6 +1164,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 ;;; Search, in what is folded and what is not loaded too. A hit opens what it is in; going on to the next one closes
 ;;; that again, and doing anything else there keeps it open.
 (define (agent-tree--folds-back! t saved)
+  (agent-tree--drop! t) ; a hit still being read would open its folds and take point after this
   (hash-table-clear! (agent-tree--folds t))
   (for-each (lambda (e) (hash-table-set! (agent-tree--folds t) (car e) (cdr e))) saved))
 (define (agent-tree--saved-folds t) (hash-table->alist (agent-tree--folds t)))
