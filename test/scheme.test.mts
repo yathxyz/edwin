@@ -158,6 +158,9 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev('(let* ((v (vector 3 1 2)) (r (sort! v <))) (list v (eq? v r) (sort! (list 2 1) <)))'), '(#(1 2 3) #t (1 2))');
   });
 
+  test('format fills a number with zeros', () => {
+    assert.equal(ev('(string-format "%02d|%03d|%05.1f|%04x|%4d|%-4d|%d" 3 -3 2.5 255 7 7 0)'), '"03|-03|002.5|00ff|   7|7   |0"');
+  });
 
 
   test('exact-integer-sqrt ends for integers of any size', () => {

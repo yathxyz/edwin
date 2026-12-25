@@ -4363,7 +4363,7 @@ D('string-pad', 's n', 'S padded on the right to N characters.', ([s, n]) => str
 /* format: ~a ~s ~d ~% ~~ (Scheme) and %s %S %d %c %x %f %g %%. */
 function fmt(f: string, args: SchemeValue[]) {
   let k = 0;
-  return f.replace(/~([asd%~])|%(-?)(\d*)(?:\.(\d+))?([sSdcxXofg%])/g, (m: string, t: string | undefined, left: string, w: string, prec: string | undefined, c: string | undefined) => {
+  return f.replace(/~([asd%~])|%(-?)(0?)(\d*)(?:\.(\d+))?([sSdcxXofg%])/g, (m: string, t: string | undefined, left: string, zero: string, w: string, prec: string | undefined, c: string | undefined) => {
     if (t) { if (t === '%') return '\n'; if (t === '~') return '~'; const a = args[k++]; return t === 'a' ? display(a) : t === 's' ? write(a) : display(a); }
     if (c === '%') return '%';
     const a = args[k++]; let out!: string;
@@ -4375,7 +4375,11 @@ function fmt(f: string, args: SchemeValue[]) {
       case 'g': out = String(Number(num(a).toPrecision(prec === undefined ? 6 : Math.max(1, +prec)))); break;
     }
     if (prec && c === 's') out = out.slice(0, +prec);
-    if (w) out = left ? out.padEnd(+w) : out.padStart(+w);
+    if (w) {
+      if (left) out = out.padEnd(+w);
+      else if (zero && 'dxXofg'.includes(c!)) { const sign = out[0] === '-' ? '-' : ''; out = sign + out.slice(sign.length).padStart(+w - sign.length, '0'); }
+      else out = out.padStart(+w);
+    }
     return out;
   });
 }
