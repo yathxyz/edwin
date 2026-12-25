@@ -397,7 +397,7 @@ struct Papers {
     done: Vec<Done>,
     /// When the next whole parse may start.
     quiet: Option<Instant>,
-    /// Trees to free, which takes milliseconds for a big one.
+    /// Trees to free, with no lock held: up to 50 ms for a big one.
     dead: Vec<Tree>,
     closed: bool,
 }
@@ -428,7 +428,9 @@ impl Desk {
 impl Papers {
     /// Drop tree ID's job, waiting or running.
     fn cancel(&mut self, id: u32, stop: &AtomicBool) {
-        self.jobs.retain(|j| j.id != id);
+        if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
+            self.dead.push(self.jobs.remove(i).tree);
+        }
         if self.running.is_some_and(|(r, _)| r == id) {
             self.running = None;
             stop.store(true, Ordering::Relaxed);
@@ -482,6 +484,8 @@ fn work(desk: &Desk) {
             drop(text);
             p = desk.lock();
             if p.running.take().is_none() {
+                p.dead.push(job.tree);
+                p.dead.extend(tree);
                 continue;
             }
             if job.ticket.check && desk.stop.load(Ordering::Relaxed) {
@@ -497,6 +501,7 @@ fn work(desk: &Desk) {
             number: job.ticket.number,
             tree,
         });
+        p.dead.push(job.tree);
         if wake {
             crate::sys::wake_loop();
         }
@@ -602,8 +607,14 @@ impl State {
         let Some(desk) = &self.desk else { return };
         let done = std::mem::take(&mut desk.lock().done);
         for Done { id, number, tree } in done {
-            let Some(p) = self.trees.get_mut(&id) else { continue };
-            let Some(job) = p.job.take_if(|j| j.number == number) else { continue };
+            let p = self.trees.get_mut(&id);
+            let Some((p, job)) = p.and_then(|p| {
+                let job = p.job.take_if(|j| j.number == number)?;
+                Some((p, job))
+            }) else {
+                tree.into_iter().for_each(|t| self.bury(t));
+                continue;
+            };
             let edited = !p.since.is_empty();
             if let Some(mut tree) = tree {
                 p.since.iter().for_each(|e| tree.edit(e));
