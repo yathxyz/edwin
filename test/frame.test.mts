@@ -107,6 +107,18 @@ test('an epoch change halfway through boot rejects the obsolete frame without ap
   } finally { Ed.sync.shutdown(); }
 });
 
+test('a served init.scm that cannot be read tells which line', { timeout: 5000 }, async () => {
+  const { Ed } = freshFrame();
+  const socket: FakeSocket = { onopen: null, onmessage: null, onclose: null, onerror: null, close() {}, send() {} };
+  const receive = (msg: Msg) => socket.onmessage!({ data: JSON.stringify(msg) });
+  const boot = Ed.bootServed({ transport: () => socket });
+  socket.onopen!();
+  receive({ t: 'welcome', proto: 1, imageEpoch: 'init', boot: 'init', writer: 'init', resume: 'private', caps: { bootstrap: true } });
+  receive({ t: 'bootstrap-init', userInit: '(define a 1)\n(define (f x)\n  (car x)\n' });
+  try { assert.equal(Ed.E.echo, 'Error in ~/.config/edwin/init.scm: Unexpected end of input in the form at ~/.config/edwin/init.scm:2'); }
+  finally { receive({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null }); await boot; Ed.sync.shutdown(); }
+});
+
 test('edwind honors a bootstrap resume generation only in its own image epoch', async () => {
   const writer = await client();
   const first = '(define bootstrap-replay-first 1)', second = '(define bootstrap-replay-second 2)';

@@ -2809,7 +2809,7 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
   /* A served init is daemon-supplied like the image: it cannot start a local process (R16.15). */
   if (text?.trim()) {
     Ed.proc.replay(() => {
-      try { for (const f of L.readAll(text)) { L.resetOps(); L.ev(f); } }
+      try { for (const f of L.readAll(text, '~/.config/edwin/init.scm')) { L.resetOps(); L.ev(f); } }
       catch (e) { Ed.message(`Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`); }
     });
   }

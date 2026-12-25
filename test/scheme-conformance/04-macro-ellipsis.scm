@@ -66,3 +66,20 @@
                    ((_ ((label x :::) :::))
                     (list (list 'label (list 'x :::)) ::: (list 'x :::) :::)))))
     (rows ((a 1 2) (b) (c 3)))))
+
+(check "a literal ellipsis is a literal in the template also"
+  '(1 ...)
+  (let-syntax ((dots (syntax-rules (...) ((_ x ...) '(x ...)))))
+    (dots 1 ...)))
+
+(check "a literal that is the explicit ellipsis is a literal"
+  '(1 :::)
+  (let-syntax ((dots (syntax-rules ::: (:::) ((_ x :::) '(x :::)))))
+    (dots 1 :::)))
+
+(check "sequences of different lengths under one ellipsis are an error"
+  'syntax-error
+  (guard (e (#t (condition-type/name (condition/type e))))
+    (eval '(let-syntax ((pair-up (syntax-rules () ((_ (a ...) (b ...)) '((a b) ...)))))
+             (pair-up (1 2 3) (4 5)))
+          (interaction-environment))))

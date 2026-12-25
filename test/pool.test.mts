@@ -368,6 +368,7 @@ test('an error on a thread comes back as the condition, with its kind', async ()
   assert.equal(ed.eval('(future-failed? f4)'), true);
   assert.equal(ed.eval('(error-kind (future-error f4))').name, 'wrong-type-argument');
   assert.equal(await ed.eval('(guard (e (#t (error-kind e))) (future-value f4))'), ed.L.intern('wrong-type-argument'));
+  assert.equal(await ed.eval('(guard (e (#t (error-kind e))) (future-value f4))'), ed.L.intern('wrong-type-argument'), 'each read signals the failure afresh');
 });
 
 test('define: an exported name is accepted, a LOCAL_ONLY name runs on the main thread, any other raises (R15.3)', async () => {

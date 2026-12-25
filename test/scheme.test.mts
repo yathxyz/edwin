@@ -135,6 +135,63 @@ describe(`Edwin Scheme (${MODE})`, () => {
     throwsKind('(vector-ref (vector 1) (expt 2 80))', 'range-error');
   });
 
+  test('a size, radix or code that cannot be is a range-error, not a deep recursion', () => {
+    const kind = (text: string) => ev(`(guard (e (#t (list (condition-type/name (condition/type e)) (condition/report-string e)))) ${text})`);
+    assert.equal(kind('(make-vector -1)'), '(range-error "Invalid array length")');
+    assert.equal(kind('(make-list -1 0)'), '(range-error "Invalid array length")');
+    assert.equal(kind('(make-string -1 #\\a)'), '(range-error "Invalid count value: -1")');
+    assert.equal(kind('(make-string 10000000000 #\\a)'), '(range-error "Invalid string length")');
+    assert.match(kind('(number->string 10 1)'), /^\(range-error /);
+    assert.match(kind('(let ((n -1)) (list (make-vector n)))'), /^\(range-error /);
+    assert.throws(() => run('(make-vector -1)'), e => e instanceof S.SchemeError && e.kind === 'range-error');
+    assert.equal(kind('(integer->char #x110000)'), '(range-error "integer->char: no character has the code 1114112")');
+    assert.equal(kind('(integer->char -1)'), '(range-error "integer->char: no character has the code -1")');
+    assert.equal(ev('(list (digit->char 7) (digit->char 12 16) (digit->char 12) (digit->char -1) (digit->char 3 99))'), '(#\\7 #\\c #f #f #f)');
+  });
+
+  test('a character name that does not exist is a read-error', () => {
+    for (const text of ['#\\foo', '(list #\\newlin)', '#\\x110000']) assert.throws(() => S.readAll(text), e => e instanceof S.SchemeError && e.kind === 'read-error', text);
+    assert.equal(ev("'(#\\a #\\x41 #\\x #\\( #\\Space #\\λ)"), '(#\\a #\\A #\\x #\\( #\\space #\\λ)');
+  });
+
+  test('define-record-type takes #f for a constructor or predicate that is not wanted', () => {
+    assert.equal(ev('(define-record-type spot #f spot-is? (x spot-x)) (define-record-type dot (make-dot x) #f (x dot-x)) (list (spot-is? 1) (dot-x (make-dot 3)))'), '(#f 3)');
+  });
+
+  test('fold-left and fold-right take several lists, as fold does', () => {
+    assert.equal(ev("(list (fold-left cons 'z '(a b)) (fold-right cons 'z '(a b)))"), '(((z . a) . b) (a b . z))');
+    assert.equal(ev("(list (fold-left list 0 '(1 2 3) '(4 5)) (fold-right list 0 '(1 2 3) '(4 5)))"), '(((0 1 4) 2 5) (1 4 (2 5 0)))');
+  });
+
+  test('sort! sorts a vector in place', () => {
+    assert.equal(ev('(let* ((v (vector 3 1 2)) (r (sort! v <))) (list v (eq? v r) (sort! (list 2 1) <)))'), '(#(1 2 3) #t (1 2))');
+  });
+
+  test('format fills a number with zeros', () => {
+    assert.equal(ev('(string-format "%02d|%03d|%05.1f|%04x|%4d|%-4d|%d" 3 -3 2.5 255 7 7 0)'), '"03|-03|002.5|00ff|   7|7   |0"');
+  });
+
+  test('a circular list given for a proper one is an error, not endless', () => {
+    run('(define ring (list 1 2 3)) (set-cdr! (cddr ring) ring)');
+    for (const text of ['(length ring)', '(reverse ring)', '(append ring 1)', '(map 1+ ring)', '(last-pair ring)', '(apply + ring)'])
+      assert.throws(() => run(text), e => e instanceof S.SchemeError && e.kind === 'wrong-type-argument', text);
+    assert.equal(ev("(list (last-pair '(1 2 . 3)) (length (iota 1100000)))"), '((2 . 3) 1100000)');
+  });
+
+  test('exact-integer-sqrt ends for integers of any size', () => {
+    for (const n of ['0', '1', '15', '16', '17', '(- (expt 2 53) 1)', '(expt 10 101)', '(- (expt 10 400) 1)']) {
+      assert.equal(ev(`(let-values (((s r) (exact-integer-sqrt ${n})))
+                         (and (= ${n} (+ (* s s) r)) (<= 0 r (* 2 s))))`), '#t', n);
+    }
+  });
+
+  test('procedures take as many arguments and elements as a long list has', () => {
+    assert.equal(ev('(let ((l (iota 200000))) (list (apply max l) (apply min l)))'), '(199999 0)');
+    assert.equal(ev("(length (append-map (lambda (x) (iota 200000)) '(1 2)))"), '400000');
+    assert.equal(ev('(vector-length (apply vector-append (make-list 200000 (vector 1 (vector 2)))))'), '400000');
+    assert.equal(ev("(list (max 1 2.5 -3) (min 4 2 3) (vector-append #(1 #(2)) #() #(3)))"), '(2.5 2 #(1 #(2) 3))');
+  });
+
   test('sequence ranges reject bad indices instead of clamping, before mutating', () => {
     // R7RS says these are errors, but does not require implementations to signal them.
     for (const form of [
@@ -153,6 +210,26 @@ describe(`Edwin Scheme (${MODE})`, () => {
                        (guard (e (else #f)) (vector-copy! v 1 #(3 4)))
                        (guard (e (else #f)) (vector-fill! v 0 0 3))
                        v)`), '#(1 2)');
+  });
+
+  test('a binding of several values wants as many as it names', () => {
+    for (const form of ['(receive (a b) (values 1) a)', '(receive (a) (values 1 2) a)', '(receive (a b . c) 1 a)',
+      '(let-values (((a) 1) ((b c) (values 1 2 3))) a)', '(let () (define-values (a b) (values 1)) a)', '(define-values (dv1 dv2) 1)',
+    ]) throwsKind(form, 'wrong-number-of-arguments');
+    assert.equal(ev('(list (receive (a . b) 1 (list a b)) (receive a (values) a) (let-values ((() (values)) ((x) 2)) x))'), '((1 ()) () 2)');
+  });
+
+  test('string searches, padding and joining at their edges', () => {
+    const cases = [
+      ['(list (string-index "a😀b" #\\😀) (string-index "a😀b" #\\b) (string-rindex "😀a😀" #\\😀) (string-rindex "😀a" #\\😀))', '(1 3 3 0)'],
+      ['(string-index "ab😀" (lambda (c) (> (char->integer c) 65535)))', '2'],
+      ['(string-rindex "a😀b" (lambda (c) (char=? c (integer->char #xde00))))', '#f'],
+      ['(list (string-search-backward "abc" "abc" 1) (string-search-backward "abc" "abcabc" 5) (string-search-backward "abc" "abcabc" 6))', '(#f 3 6)'],
+      ['(list (string-search-all "" "abc") (string-search-all "" "") (string-search-all "aa" "aaa"))', '((0 1 2 3) (0) (0 1))'],
+      ['(list (string-pad-left "abc" 0) (string-pad-left "abc" 2) (string-pad-left "abc" 4) (string-pad-right "abc" 0))', '("" "bc" " abc" "")'],
+      ['(list (string-join \'("a" "b" "c") #\\,) (string-join \'("a" "b")) (string-join \'("a" "b") ", "))', '("a,b,c" "a b" "a, b")'],
+    ];
+    for (const [src, want] of cases) assert.equal(ev(src), want, src);
   });
 
   test('string iteration uses whole code points and permits returned strings in Edwin', () => {
@@ -220,6 +297,28 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(S.sourceLocation(S.gref('car')), null);
   });
 
+  test('an error in the text of a source tells where it is', () => {
+    const cases: [string, string, string][] = [
+      ['(define a 1)\n\n(define (f x)\n  (car x)\n\n(define b 2)\n', 'end-of-file', 'Unexpected end of input in the form at broken.scm:3'],
+      ['(define a 1)\n(define s "abc)\n', 'end-of-file', 'Unexpected end of input in the form at broken.scm:2'],
+      ['(define a 1)\n(define b 2))\n', 'read-error', 'Unexpected ) at broken.scm:2'],
+      ['(define (f x)\n  (car x))\n(f (list 1))\n(define (g x)\n  (if))\n', 'syntax-error', 'if: too few forms in (if) at broken.scm:5:2'],
+      ['(define (g x)\n  (let ((y 1))\n    (let (z 5) z)))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:3:4'],
+      ['(define-syntax one (syntax-rules () ((_ a) a)))\n(define (h)\n  (one 1 2))\n', 'syntax-error', 'No matching syntax rule for (one 1 2) at broken.scm:3:2'],
+      ['(begin 1\n  (set! 5 1))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:2:2'],
+    ];
+    for (const [text, kind, message] of cases) {
+      files.set('broken.scm', text);
+      assert.throws(() => run('(load "broken.scm")'), e => {
+        assert.ok(e instanceof S.SchemeError);
+        assert.equal(e.kind, kind); assert.equal(S.errorMessage(e), message);
+        return true;
+      });
+      // The call made last, here f's of car, did not fail and is not on the error's stack.
+      assert.equal(ev('(guard (e (#t (condition/report-string e))) (load "broken.scm"))'), JSON.stringify(message));
+    }
+  });
+
   test('R4.7 hash tables: chars are their own keys; weak tables', async () => {
     assert.equal(ev('(let ((h (make-hash-table))) (hash-table-set! h #\\a 1) (hash-table-set! h "c97" 2) (list (hash-table-ref/default h #\\a #f) (hash-table-ref/default h "c97" #f) (hash-table-count h) (char? (car (hash-table-keys h)))))'), '(1 2 2 #t)');
     assert.equal(ev('(let ((h (make-weak-hash-table)) (k (list 1))) (hash-table-set! h k \'obj) (hash-table-set! h 7 \'num) (hash-table-set! h "s" \'str) (list (hash-table-ref/default h k #f) (hash-table-ref/default h 7 #f) (hash-table-count h) (weak-hash-table? h) (hash-table? h) (begin (hash-table-delete! h k) (hash-table-count h))))'), '(obj num 3 #t #t 2)');
@@ -231,6 +330,19 @@ describe(`Edwin Scheme (${MODE})`, () => {
     for (let i = 0; i < 5 && t.size > 1; i++) { await new Promise(r => setTimeout(r, 0)); gc(); }
     assert.equal(t.size, 1, 'the dead key is gone');
     assert.equal(ev('(hash-table->alist wt)'), '((1 . one))');
+  });
+
+  test('a hash table walk visits the entries there were when it began', () => {
+    for (const walk of ['(hash-table-walk h f)', '(hash-for-each f h)', '(hash-map->list f h)']) {
+      assert.equal(ev(`(let* ((h (make-equal-hash-table)) (seen '())
+                              (f (lambda (k v)
+                                   (set! seen (cons k seen))
+                                   (if (> k 9) (error "visits a new entry"))
+                                   (hash-table-set! h (+ k 2) v))))
+                         (hash-table-set! h 0 'a) (hash-table-set! h 1 'b)
+                         ${walk}
+                         (list (reverse seen) (hash-table-count h)))`), '((0 1) 4)', walk);
+    }
   });
 
   test('equal hash tables use structural keys, including through updates and copies', () => {

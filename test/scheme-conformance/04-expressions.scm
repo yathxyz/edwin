@@ -31,3 +31,11 @@
          (suite-set! alias 3) (list (suite-cell? a) (suite-cell? 'x) (suite-value a) (suite-value b))))
 (check "case-insensitive include reads in lexical context" '(12 "AbC" #\A)
        (let ((input 12) (answer #f)) (include-ci "fixtures/folded.scm") answer))
+(check "the result expressions of do are in tail position" 'done
+  (let loop ((n 100000))
+    (do ((i 0 (+ i 1))) ((= i 1) (if (= n 0) 'done (loop (- n 1)))))))
+(check "a nested unquote-splicing closes one level of quasiquotation"
+  '((1 `(2 ,@(3 4))) (1 `(2 ,@(3 4 5))) (1 `(2 ,@(list ,@(list 4 5)))))
+  (list `(1 `(2 ,@(3 ,(+ 1 3))))
+        `(1 `(2 ,@(3 ,@(list 4 5))))
+        `(1 `(2 ,@(list ,(cons 'unquote-splicing '((list 4 5))))))))
