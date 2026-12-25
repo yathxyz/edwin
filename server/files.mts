@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { canonicalFilePath, decodePathName, PathError } from './paths.mts';
-import { tryExclusiveRename } from './exclusive-rename.mts';
+import { keepAccessList, tryExclusiveRename } from './exclusive-rename.mts';
 import { textBlocks } from './save-blocks.mts';
 import { runSaveAsync, runSaveSync, type SaveSteps } from './save-io.mts';
 import '../src/file-codec.ts';
@@ -550,6 +550,7 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
           checkStageDir();
           if (owner.uid !== uid || owner.gid !== gid) fs.fchownSync(fd, Number(uid), Number(gid));
           fs.fchmodSync(fd, mode);
+          if (existing) keepAccessList(target, fd);
           yield { op: 'sync', fd };
           const staged = fs.fstatSync(fd, { bigint: true });
           if (staged.uid !== uid || staged.gid !== gid || Number(staged.mode & 0o7777n) !== mode)

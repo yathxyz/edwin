@@ -884,7 +884,10 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
             // A file whose owner or group a new one could not have is written in place, as Vim and Emacs do.
             let in_place = link || accepted.links > 1 || !for_export && !target.owner_can_stay(&accepted)?;
             let (written, written_content) = if in_place {
-                let mut file = writable.ok_or_else(denied)?;
+                let mut file = writable.ok_or_else(|| if link || accepted.links > 1 { denied() } else {
+                    Error::new(ErrorKind::PermissionDenied,
+                        "Permission denied: existing file is read-only, and a new one could not keep its owner or group")
+                })?;
                 if !allow_in_place { return Err(Error::other(InPlace)) }
                 // Finish hashing before the final check; keep the in-place mutation window short.
                 let mut hash = Sha256::new();

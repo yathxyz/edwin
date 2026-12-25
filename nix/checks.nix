@@ -88,7 +88,7 @@ let
       touch $out
     '';
   excerptLists = mode: pkgs.runCommand "edwin-excerpt-lists-${mode}" {
-    nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep ];
+    nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
   } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
