@@ -1,5 +1,16 @@
 # Edwin release highlights
 
+## 0.33.0
+
+**Vim keys**
+
+- New: `it` and `at` take the text between two tags, or the element with its tags; `(` and `)` go by sentences, and `is` and `as`
+  take one.
+- `}` and `{` stop at a line with only blanks.
+- `:1,2p` goes to the last line it shows, also after `:g`.
+- `yk` and other copies of whole lines leave the cursor where it was.
+- `j` and `k` into the middle of a tab land after it.
+
 ## 0.32.0
 
 **Vim keys**
