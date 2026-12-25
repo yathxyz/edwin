@@ -1553,6 +1553,22 @@ D('evil--unmatched-delimiter', 'OPEN CLOSE COUNT', 'Position of the COUNTth OPEN
   scan(run ? step > 0 ? run[1] : run[0] - 1 : p + step, min, max, real);
   return found < 0 ? false : found + 1;
 });
+/* An opening tag as (NAME, ATTRIBUTES), where a quoted value may hold any character, or a closing tag as (, , NAME). */
+const TAG = /<([^/\s<>!?"=][^/\s<>"=]*)((?:"[^"]*"|='[^']*'|=(?!')>?|[^<>"=])*?)>|<\/([^\s<>]+)\s*>/g;
+D('evil--tags-around', 'POSITION', 'The elements around POSITION, the innermost first, each #(BEG INNER-BEG INNER-END END). A tag that nothing closes, or that closes nothing, is no element. O(accessible text).', ([position]: SchemeValue[]) => {
+  const b = cur(), lo = b.restriction?.s ?? 0, text = b.rope.slice(lo, b.restriction?.e ?? b.rope.length), p = num(position) - 1 - lo;
+  const opened: { name: string; beg: number; end: number }[] = [], out: SchemeValue[] = [];
+  for (const m of text.matchAll(TAG)) {
+    const end = m.index + m[0].length;
+    if (m[3] === undefined) { if (!m[2].endsWith('/')) opened.push({ name: m[1].toLowerCase(), beg: m.index, end }); continue; }
+    const name = m[3].toLowerCase(), k = opened.findLastIndex(o => o.name === name);
+    if (k < 0) continue;
+    const o = opened[k];
+    opened.length = k;
+    if (o.beg <= p && p < end) out.push([o.beg, o.end, m.index, end].map(x => x + lo + 1));
+  }
+  return L.list(...out);
+});
 /* Whether the character at K is escaped: an odd run of backslashes before it. */
 function escaped(t: EdText, k: number) { let n = 0; while (k - n > 0 && t.at(k - n - 1) === '\\') n++; return n % 2 === 1; }
 /* The positions of the two quotes of the string QUOTE delimits around or after point. In a Lisp buffer, for ",

@@ -707,6 +707,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-curly count) "The text with its { and } (a{ or aB)." (evil--pair-text-object #\{ #\} count #t))
 (evil-define-text-object (evil-inner-angle count) "The text inside < and > (i<)." (evil--pair-text-object #\< #\> count #f))
 (evil-define-text-object (evil-an-angle count) "The text with its < and > (a<)." (evil--pair-text-object #\< #\> count #t))
+(evil-define-text-object (evil-inner-tag count) "The text between an opening tag and its closing tag (it)." (evil--tag-text-object count #f))
+(evil-define-text-object (evil-a-tag count) "An element, the text with its two tags (at)." (evil--tag-text-object count #t))
 (evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes (i\"): in Lisp the string point is in, else the next on this line." (evil--quote-text-object #\" #f))
 (evil-define-text-object (evil-a-double-quote count) "A double-quoted string and the blanks after it (a\")." (evil--quote-text-object #\" #t))
 (evil-define-text-object (evil-inner-single-quote count) "The text inside single quotes on this line (i')." (evil--quote-text-object #\' #f))
@@ -1846,7 +1848,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "(" 'evil-inner-paren ")" 'evil-inner-paren "b" 'evil-inner-paren
   "[" 'evil-inner-bracket "]" 'evil-inner-bracket
   "{" 'evil-inner-curly "}" 'evil-inner-curly "B" 'evil-inner-curly
-  "<" 'evil-inner-angle ">" 'evil-inner-angle
+  "<" 'evil-inner-angle ">" 'evil-inner-angle "t" 'evil-inner-tag
   "\"" 'evil-inner-double-quote "'" 'evil-inner-single-quote "`" 'evil-inner-back-quote)
 
 (evil--bind evil-outer-text-objects-map
@@ -1854,7 +1856,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "(" 'evil-a-paren ")" 'evil-a-paren "b" 'evil-a-paren
   "[" 'evil-a-bracket "]" 'evil-a-bracket
   "{" 'evil-a-curly "}" 'evil-a-curly "B" 'evil-a-curly
-  "<" 'evil-an-angle ">" 'evil-an-angle
+  "<" 'evil-an-angle ">" 'evil-an-angle "t" 'evil-a-tag
   "\"" 'evil-a-double-quote "'" 'evil-a-single-quote "`" 'evil-a-back-quote)
 
 (evil--bind evil-normal-state-map

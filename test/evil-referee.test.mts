@@ -1,6 +1,6 @@
 // Edwin's Vim keys against real Evil and real Neovim: the shortest cases of the differences the key referee found
 // (random texts and keys typed into all three editors). Every expected result is what Evil (28 July 2026) on Emacs 31 and Neovim
-// 0.13 both gave, except where the name says Neovim. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
+// 0.13 both gave, except where the name says whose it is. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startEdwin, type Edwin } from './headless.mts';
@@ -430,6 +430,43 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ab⏎cd⏎', '9 9 g o', 'ab⏎c‸d⏎'],
     ['‸ab⏎⏎', '9 9 g o', 'ab⏎‸⏎'],
     ['‸ab⏎cd⏎', 'v 9 9 g o · y', '‸ab⏎cd⏎', { register: ['"', ['ab\ncd', 'char']] }],
+  ],
+  'it and at take the text between two tags': [
+    ['<a>x‸y</a>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x‸y</a>', 'd a t', '‸', { register: ['"', ['<a>xy</a>', 'char']] }],
+    ['<a>x‸y</a>', 'c i t z ESC', '<a>‸z</a>', { register: ['"', ['xy', 'char']] }],
+    ['‸<a>xy</a>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>xy</a‸>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['q ‸ <a>xy</a>', 'd i t', 'q ‸ <a>xy</a>'],
+    ['<a>xy</a> q‸q', 'd a t', '<a>xy</a> q‸q'],
+    ['<a>x<b>y‸z</b>w</a>', 'd 2 i t', '<a>‸</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a>x</a>‸b<a>y</a>', 'd i t', '<a>x</a>‸b<a>y</a>'],
+    ['<a><a>x</a>y‸z<a>w</a></a>', 'd i t', '<a>‸</a>', { register: ['"', ['<a>x</a>yz<a>w</a>', 'char']] }],
+    ['<a>⏎x‸y⏎</a>⏎', 'y i t', '<a‸>⏎xy⏎</a>⏎', { register: ['"', ['\nxy\n', 'char']] }],
+    ['<a>⏎<b>⏎x‸y⏎</b>⏎</a>⏎', 'd a t', '<a>⏎‸</a>⏎', { register: ['"', ['<b>\nxy\n</b>\n', 'line']] }],
+    ['<a h="x>y">z‸w</a>', 'd i t', '<a h="x>y">‸</a>', { register: ['"', ['zw', 'char']] }],
+    ['<a⏎ h="u">x‸y</a>', 'd i t', '<a⏎ h="u">‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x<br/>y‸z<br></b></A>', 'd i t', '<a>‸</A>', { register: ['"', ['x<br/>yz<br></b>', 'char']] }],
+    ['a < b‸c > d', 'd i t', 'a < b‸c > d'],
+    ['<a>x‸y</a> <a>pq</a>', 'd i t · 8 l · .', '<a></a> <a>‸</a>', { register: ['"', ['pq', 'char']] }],
+    ['<a>x‸y</a>', 'V i t · y', '<a>‸xy</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x<b>y‸zq</b>w</a>', 'v l l i t · y', '<a>x<b>‸yzq</b>w</a>', { register: ['"', ['yzq', 'char']] }],
+    ['<a>x<b>y‸zq</b>w</a>', 'v h h a t · y', '<a>x‸<b>yzq</b>w</a>', { register: ['"', ['<b>yzq</b>', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t i t · y', '<a>x‸<b>yz</b>w</a>', { register: ['"', ['<b>yz</b>', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v a t a t · y', '‸<a>x<b>yz</b>w</a>', { register: ['"', ['<a>x<b>yz</b>w</a>', 'char']] }],
+  ],
+  'it and at take the text between two tags (Neovim; Evil differs)': [
+    ['<‸a></a>', 'd i t', '<a>‸</a>'],
+    ['<‸a></a>', 'c i t z ESC', '<a>‸z</a>'],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t i t i t · y', '<a>‸x<b>yz</b>w</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t 2 i t · y', '<a>‸x<b>yz</b>w</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a><b>x</a>‸y</b>', 'd i t', '<a><b>x</a>‸y</b>'],
+    ["<a h='>'>x‸y</a>", 'd i t', "<a h='>'>‸</a>", { register: ['"', ['xy', 'char']] }],
+    ['<a h=u/v>x‸y</a>', 'd i t', '<a h=u/v>‸</a>', { register: ['"', ['xy', 'char']] }],
+  ],
+  'it and at take the text between two tags (Evil; Neovim differs)': [
+    ['⏎‸  <a>xy</a>⏎', 'd i t', '⏎‸  <a>xy</a>⏎'],
+    ['<a >x‸y</a >', 'd i t', '<a >‸</a >', { register: ['"', ['xy', 'char']] }],
   ],
 };
 
