@@ -3108,11 +3108,11 @@ fn syn_nodes(
 }
 
 /// synEdit(tree, pos, del, ins): the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed
-/// again from itself (syntax::edit). Returns false if it timed out and freed the tree; ordinary errors throw.
+/// again from itself, here or in the parser thread (syntax::edit).
 fn syn_edit(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
+    _: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let mut count = |i: i32| {
@@ -3132,11 +3132,23 @@ fn syn_edit(
     };
     let mut ins = vec![0u16; s.length()];
     s.write(scope, &mut ins, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-    match syntax::edit(id, pos, del, &ins) {
-        Ok(true) => {}
-        Ok(false) => rv.set(v8::Boolean::new(scope, false).into()),
-        Err(e) => throw(scope, &e),
+    if let Err(e) = syntax::edit(id, pos, del, &ins) {
+        throw(scope, &e);
     }
+}
+
+/// Tell __native.syntax which trees the parser thread has replaced.
+pub fn pump_syntax(scope: &mut v8::HandleScope, receive: v8::Local<v8::Function>, this: v8::Local<v8::Value>) {
+    let trees = syntax::settled();
+    if trees.is_empty() {
+        return;
+    }
+    let scope = &mut v8::HandleScope::new(scope);
+    let trees: Vec<_> = trees.into_iter().map(|id| v8::Integer::new_from_unsigned(scope, id).into()).collect();
+    let trees = v8::Array::new_with_elements(scope, &trees);
+    let tc = &mut v8::TryCatch::new(scope);
+    receive.call(tc, this, &[trees.into()]);
+    tc.perform_microtask_checkpoint();
 }
 
 /// synFree(tree): the tree forgotten; false when there was none.
@@ -3884,6 +3896,37 @@ mod syntax_tests {
 
     /// The tree-sitter natives as JS calls them, on an isolate of its own: the string's indices come back, the
     /// errors are JS errors.
+    /// A tree the parser thread finished reaches JavaScript with a turn of the loop.
+    #[test]
+    fn a_tree_from_the_parser_thread_is_told_to_javascript() {
+        use std::time::{Duration, Instant};
+        let dir = crate::syntax::tests::bundle();
+        let result = on_v8(move || {
+            crate::syntax::use_dir(&dir);
+            crate::syntax::tests::timing(Duration::ZERO, Duration::from_secs(3600));
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let code = "let told; const t = __n.synParse('json', '[1]'); __n.synEdit(t, 1, 0, '2,'); trees => { told = trees.join() === String(t); }";
+            let code = v8::String::new(scope, code).unwrap();
+            let receive = v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap();
+            let receive = v8::Local::<v8::Function>::try_from(receive).unwrap();
+            let this = v8::undefined(scope).into();
+            let told = v8::String::new(scope, "told").unwrap();
+            let told = v8::Script::compile(scope, told, None).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while told.run(scope).unwrap().is_undefined() {
+                assert!(Instant::now() < deadline, "the tree did not come");
+                super::pump_syntax(scope, receive, this);
+                std::thread::yield_now();
+            }
+            told.run(scope).unwrap().is_true()
+        });
+        assert!(result);
+    }
+
     #[test]
     fn the_syntax_natives_from_javascript() {
         let dir = crate::syntax::tests::bundle();

@@ -587,6 +587,7 @@ const syntax: EdHostSyntax = {
   nodes: (tree, start, end) => N.synNodes!(tree, start, end),
   free: tree => N.synFree!(tree),
 };
+globalThis.__native.handlers.syntax = trees => globalThis.Ed.syntax!.changed(trees);
 
 function makeWorkerSource(source: string): EdPoolThread | null {
   const thread: EdPoolThread = {

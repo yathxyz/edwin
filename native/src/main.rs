@@ -624,6 +624,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
     let signal = global_fn(scope, nat, "signal");
     let sock = global_fn(scope, nat, "sock");
     let child = global_fn(scope, nat, "proc");
+    let syntax = global_fn(scope, nat, "syntax");
     let recv: v8::Local<v8::Value> = nat.into();
     let mut next_ms: f64 = 0.0;
     loop {
@@ -678,6 +679,7 @@ fn event_loop(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) -> i
         }
         workers::pump(scope);
         natives::pump_file_io(scope);
+        natives::pump_syntax(scope, syntax, recv);
         if natives::exit_code().is_some() {
             continue;
         }
@@ -713,6 +715,7 @@ fn gui_loop(
         global_fn(scope, nat, "sock"),
     );
     let child = global_fn(scope, nat, "proc");
+    let syntax = global_fn(scope, nat, "syntax");
     let k = v8::String::new(scope, "gui").unwrap();
     let on_event = nat
         .get(scope, k.into())
@@ -776,6 +779,7 @@ fn gui_loop(
         }
         workers::pump(scope);
         natives::pump_file_io(scope);
+        natives::pump_syntax(scope, syntax, recv);
         if natives::exit_code().is_some() {
             continue;
         }
