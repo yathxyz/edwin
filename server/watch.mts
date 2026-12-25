@@ -67,7 +67,7 @@ export class Watcher {
     try { st = fs.statSync(sb.file); } catch (e) { if (e.code !== 'ENOENT') return; }
     const accepted = sb.fileState?.disk.revision;
     if (!st) {
-      if (sb.disk !== null || force && sb.diskChanged !== 'deleted') { sb.disk = null; sb.setDiskChanged('deleted'); this.log.info('disk', { buf: sb.id, change: 'deleted' }); }
+      if (sb.disk !== null || sb.diskChanged !== 'deleted' && (force || accepted?.entry)) { sb.disk = null; sb.setDiskChanged('deleted'); this.log.info('disk', { buf: sb.id, change: 'deleted' }); }
       return;
     }
     /* A chmod, a new link or a chmod of the directory changes no byte, but the next save must know what it

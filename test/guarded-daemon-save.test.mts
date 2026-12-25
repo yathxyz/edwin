@@ -70,6 +70,15 @@ test('a new file whose directory was replaced can be created after a review', ch
   assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
 });
 
+test('a file deleted while edwind was down is reported, and a review recreates it', checked, async t => {
+  const { sb: { owner }, sb, file, edit, restart } = fixture(t); await edit(); await owner.save(sb);
+  const back = await restart(() => fs.unlinkSync(file));
+  assert.equal(back.diskChanged, 'deleted'); assert.equal(back.text, 'edited\n');
+  await back.owner.replaceText(back, 'again\n', { kind: 'server' });
+  await overwrite(back);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'again\n');
+});
+
 test('unsaved text over a file changed while edwind was down can be saved after a review', checked, async t => {
   const { file, edit, restart } = fixture(t); await edit();
   const sb = await restart(() => fs.writeFileSync(file, 'outside\n'));
