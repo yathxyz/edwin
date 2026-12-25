@@ -210,3 +210,16 @@ test('indenting a selection leaves its blank lines empty', async () => {
   pageAt('|- a\n\n- b\n', 'normal'); await ed.keys('V 2 j TAB');
   assert.equal(ed.text(), '  - a\n\n  - b\n');
 });
+
+test('edits at the end of a narrowed region of whole lines keep the line outside it apart', async () => {
+  for (const [command, point, result] of [
+    ['M-j', 1, '# B\nb\n# A\na\n# C\nc\n'],
+    ['M-RET', 7, '# A\na\n# B\nb\n# \n# C\nc\n'],
+  ] as const) {
+    pageAt('|# A\na\n# B\nb\n# C\nc\n', 'normal');
+    ev(`(narrow-to-region 1 13) (goto-char ${point})`);
+    await ed.keys(command); ev('(widen)');
+    assert.equal(ed.text(), result, command);
+    await ed.keys('ESC u'); assert.equal(ed.text(), '# A\na\n# B\nb\n# C\nc\n', command);
+  }
+});

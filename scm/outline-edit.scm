@@ -98,9 +98,11 @@
   (md-shift beg end type count -1))
 
 ;; A newline terminating the file stays at EOF. A newline immediately before
-;; the end of a restriction is ordinary entry text, unless it also ends the file.
+;; the end of a restriction is ordinary entry text if another one follows it, as
+;; after a subtree. Otherwise it ends the last line, and stays before the text
+;; outside the restriction.
 (define (md-before-final-newline end)
-  (if (and (eqv? (char-before end) #\newline) (= end (+ 1 (buffer-size #f #t)))) (- end 1) end))
+  (if (and (eqv? (char-before end) #\newline) (not (%markdown-line-end? end))) (- end 1) end))
 
 (define (md-move-subtree down?)
   (let* ((hs (md-require-heading)) (level (md-level hs)) (offset (- (point) hs))
