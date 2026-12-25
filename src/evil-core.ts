@@ -1154,7 +1154,10 @@ H.postCommand = (def, b, failed) => {
     if (def === intern('evil-end-of-line')) visualToEol.add(owner);
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
   }
-  if (E.depth > 0) return;
+  if (E.depth > 0) {
+    if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
+    return;
+  }
   settleVisual(b, failed);
   const publication = operatorMotionPublication; operatorMotionPublication = false;
   if (!failed && publication) L.apply(publication);

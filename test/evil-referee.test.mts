@@ -614,6 +614,17 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸b⏎cd⏎', ': n o r m SPC A z RET · A y ESC · u', 'ab‸z⏎cd⏎'],
     ['a‸b⏎cd⏎', 'q a : n o r m SPC A z RET q · x · @ a · u', 'a‸b⏎cd⏎', { register: ['"', ['z', 'char']] }],
   ],
+  ":normal puts the cursor back on the line's last letter between its commands": [
+    ['abc‸d⏎cd⏎', ': n o r m SPC $ x x RET', 'a‸b⏎cd⏎', { register: ['"', ['c', 'char']] }],
+    ['abc‸d⏎cd⏎', ': n o r m SPC $ x x x RET', '‸a⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸bcd⏎cd⏎', ': n o r m SPC j $ a x RET', 'abcd⏎cd‸x⏎'],
+  ],
+  ":normal puts the cursor back on the line's last letter between its commands (Neovim; Evil differs)": [
+    ['abc‸d⏎cd⏎', ': n o r m SPC x x RET', 'a‸b⏎cd⏎', { register: ['"', ['c', 'char']] }],
+    ['abc‸d⏎cd⏎', ': n o r m SPC D x RET', 'a‸b⏎cd⏎', { register: ['"', ['c', 'char']] }],
+    ['abc‸d⏎cd⏎', ': n o r m SPC x i z RET', 'ab‸zc⏎cd⏎', { register: ['"', ['d', 'char']] }],
+    ['abc‸d⏎cd⏎', ': n o r m SPC x p RET', 'abc‸d⏎cd⏎', { register: ['"', ['d', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
