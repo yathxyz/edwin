@@ -12,7 +12,7 @@ export type EditOp = [pos: number, del: string, ins: string];
 /* A TextOperation: retain (positive), delete (negative) and insert (string) components. */
 export interface TextOperation { c: (number | string)[]; baseLen: number; targetLen: number }
 /* The undo field of an edit (R6.16-R6.19): the batch's group, and the group it undoes. */
-export interface UndoTag { g?: string | number; of?: string | number; ofCid?: string }
+export interface UndoTag { g?: string | number; of?: string | number; ofCid?: string; re?: string | number }
 /* A sequenced batch as undoOps and textBefore read it. */
 export interface UndoBatch { ver?: number; ops: EditOp[]; cid: string; undo?: UndoTag | null; len?: number }
 export type MarkerType = 'before' | 'after';
@@ -37,6 +37,7 @@ export interface OTModule {
   hash(text: string | { ch: string[] }): number;
   splitsPair(text: string, pos: number): boolean;
   undoOps(group: { cid: string; g?: string | number }, history: UndoBatch[], text: string): { op: TextOperation; partial: boolean };
+  undoSteps(group: { cid: string; g?: string | number }, history: UndoBatch[], text: string, first: number, sliced?: boolean, rebased?: (batches: UndoBatch[]) => void): Generator<void, { op: TextOperation; partial: boolean }>;
   textBefore(text: string, batches: { ops: EditOp[] }[]): string;
   Op(): TextOperation;
   retain(o: TextOperation, n: number): TextOperation;

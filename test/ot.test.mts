@@ -269,3 +269,64 @@ test('the undo of a replacement at many places takes no longer than the places n
   assert.ok(performance.now() - start < 4000, 'about 0.2 s here; 10 s when each place is composed with all before it');
   assert.equal(OT.applyOperation(text, u.op), 'aX'.repeat(n));
 });
+
+type Row = [name: string, text: string, left: string, ...batches: [cid: string, g: number, ops: EditOp[], undo?: { of?: number; re?: number; ofCid?: string }][]];
+/* The undo of A's group 1 in the history of a row, in one go and in slices, with what the others wrote carried along. */
+function checkUndo([name, start, left, ...batches]: Row) {
+  const history: UndoBatch[] = batches.map(([cid, g, ops, undo], i) => ({ ver: i + 1, cid, ops, undo: { g, ...undo } }));
+  const text = history.reduce((t, b) => OT.apply(t, b.ops), start), group = { cid: 'A', g: 1 };
+  assert.equal(OT.applyOperation(text, OT.undoOps(group, history, text).op), left, name);
+  for (const sliced of [false, true]) {
+    let rebased: UndoBatch[] = [];
+    const steps = OT.undoSteps(group, history, text, 0, sliced, b => { rebased = b; });
+    let r = steps.next();
+    while (!r.done) r = steps.next();
+    assert.equal(OT.applyOperation(text, r.value.op), left, `${name}, sliced: ${sliced}`);
+    // Cursors go back through these: without A's group they lead to the same text, each still under its writer's name.
+    assert.equal(rebased.reduce((t, b) => OT.apply(t, b.ops), start), left, `${name}, the others alone`);
+    const by = (batches: UndoBatch[], b: UndoBatch) => batches.filter(x => x.cid === b.cid && x.undo!.g === b.undo!.g).length;
+    for (const b of rebased) assert.ok(by(rebased, b) <= by(history, b), name);
+  }
+}
+test('an undo after others undid, redid or retyped the same letters', () => {
+  const rows: Row[] = [
+    ['another undoes a third writer’s deletion', '', '', ['A', 1, [[0, '', 'x']]], ['C', 2, [[0, 'x', '']]], ['B', 3, [[0, '', 'x']], { of: 2, ofCid: 'C' }]],
+    ['another’s undo comes first', 'a', 'a', ['A', 1, [[0, 'a', 'b']]], ['B', 2, [[0, 'b', 'a']], { of: 1, ofCid: 'A' }]],
+    ['the same letter typed over it, among other edits', 'ya', 'y', ['A', 1, [[2, '', 'a']]], ['C', 2, [[2, 'a', 'a'], [1, 'a', '']]]],
+    ['an undo that happens to leave the same text', 'ya', 'a', ['A', 1, [[1, '', 'ya']]], ['C', 2, [[0, 'y', '']]], ['C', 3, [[3, '', 'ay'], [0, 'ya', 'y']]], ['B', 4, [[3, 'y', ''], [1, 'a', 'a']]],
+      ['B', 5, [[0, 'y', 'ya'], [3, 'a', '']], { of: 3, ofCid: 'C' }]],
+    ['a redo that happens to leave the same text', 'b', 'aa', ['A', 1, [[1, '', 'a']]], ['B', 2, [[0, '', 'a'], [2, 'a', '']]], ['B', 3, [[0, 'a', ''], [1, '', 'a']], { of: 2 }], ['C', 1, [[0, 'b', 'a']]],
+      ['B', 4, [[1, '', 'a'], [2, 'a', '']], { re: 3 }]],
+    ['a step of two batches that takes the letter out and types its own', 'b', 'a', ['A', 1, [[0, '', 'a']]], ['C', 2, [[1, 'b', '']]], ['C', 2, [[1, '', 'a'], [0, 'a', '']]]],
+    ['a step of two batches around another’s', 'ba', 'aba', ['A', 1, [[2, '', 'a']]], ['C', 3, [[2, 'a', 'xa']]], ['B', 2, [[1, 'a', 'ab']]], ['C', 3, [[4, 'a', 'a'], [3, 'x', 'b'], [0, 'b', '']]], ['B', 4, [[0, 'ab', 'a']], { of: 2 }]],
+    ['a step of three batches that takes the letter out and puts it back', 'a', 'by12', ['A', 1, [[1, '', 'y']]], ['C', 2, [[0, 'a', 'b']]], ['B', 1, [[2, '', '1']]], ['C', 2, [[1, 'y', '']]], ['B', 2, [[2, '', '2']]], ['C', 2, [[1, '', 'y']]]],
+  ];
+  rows.push(['a step of four batches around another’s', 'xyz', 'xxz', ['A', 1, [[1, 'y', '']]], ['A', 1, [[1, '', 'y']]], ['C', 2, [[2, '', 'yx'], [1, 'yy', '']]], ['A', 1, [[1, 'x', '']]], ['A', 1, [[1, '', 'b']]]]);
+  rows.push(['70 batches between a change and its undo', 'z', 'z' + 'p'.repeat(70), ['A', 1, [[0, '', 'w']]], ['B', 1, [[0, '', 'Q']]],
+    ...Array.from({ length: 70 }, (_, i): Row[3] => ['C', i + 1, [[3 + i, '', 'p']]]), ['B', 2, [[0, 'Q', '']], { of: 1 }]]);
+  for (const row of rows) checkUndo(row);
+});
+for (const roped of [false, true]) test(`an undo through steps of any number of edits, in slices as at once${roped ? ', with a rope' : ''}`, t => {
+  // As a frame and edwind load the module: there, many edits are applied to a rope.
+  if (roped) { require('../src/text.ts'); t.after(() => { delete (globalThis as { Rope?: unknown }).Rope; }); }
+  for (const n of [1, 2, 63, 64, 65, 66, 128, 129, 191, 200, 260]) {
+    // Every place has a text and a length of its own, so an edit left out, doubled or displaced shows.
+    const word = (i: number) => 'abcdefg'.slice(0, 1 + i % 7) + i, lines = (f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i) + '\n').join('');
+    const step = (from: (i: number) => string, to: (i: number) => string, up: boolean, before = 0): EditOp[] => {
+      const ops: EditOp[] = []; let at = before;
+      for (let i = 0; i < n; i++) { ops.push([at, from(i), to(i)]); at += (up ? to(i) : from(i)).length + 1; }
+      return up ? ops : ops.reverse();
+    };
+    const old = (i: number) => `<${word(i)}>`, mine = (i: number) => `[${word(n - i)}]`, theirs = (i: number) => `(${i * i})`;
+    for (const up of [true, false]) {
+      const rows: Row[] = [
+        ['one step', lines(old), lines(old), ['A', 1, step(old, mine, up)]],
+        ['a letter, then another’s step', lines(old), lines(theirs), ['A', 1, [[0, '', 'X']]], ['B', 1, step(old, theirs, up, 1)]],
+        ['a step in two batches', lines(old), lines(old), ['A', 1, step(old, mine, up)], ['A', 1, step(mine, theirs, !up)]],
+        ['a letter, then another’s step and its undo', lines(old), lines(old), ['A', 1, [[0, '', 'X']]], ['B', 1, step(old, theirs, up, 1)], ['B', 2, step(theirs, old, !up, 1), { of: 1 }]],
+        ['a step that another took out and brought back', lines(old), lines(old), ['A', 1, step(old, mine, up)], ['B', 1, step(mine, theirs, !up)], ['B', 2, step(theirs, mine, up), { of: 1 }]],
+      ];
+      for (const [name, ...rest] of rows) checkUndo([`${name}, ${n} edits, ${up ? 'downwards' : 'upwards'}`, ...rest] as Row);
+    }
+  }
+});
