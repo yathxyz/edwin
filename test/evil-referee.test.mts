@@ -625,6 +625,29 @@ const CAUSES: Record<string, Row[]> = {
     ['abc‸d⏎cd⏎', ': n o r m SPC x i z RET', 'ab‸zc⏎cd⏎', { register: ['"', ['d', 'char']] }],
     ['abc‸d⏎cd⏎', ': n o r m SPC x p RET', 'abc‸d⏎cd⏎', { register: ['"', ['d', 'char']] }],
   ],
+  ':g with :normal shifts, puts, joins, selects and repeats': [
+    ['a‸b⏎cd⏎', 'A z ESC · : g / . / n o r m SPC . RET · u', 'ab‸z⏎cd⏎'],
+    ['a‸b⏎cd⏎', 'q a A z ESC q · : g / . / n o r m SPC @ a RET · u', 'ab‸z⏎cd⏎'],
+  ],
+  ':g with :normal shifts, puts, joins, selects and repeats (Neovim; Evil differs)': [
+    ['a‸b⏎cd⏎', 'A z ESC · : g / . / n o r m SPC . RET', 'abzz⏎cd‸z⏎'],
+    ['a‸b⏎cd⏎', 'q a A z ESC q · : g / . / n o r m SPC 2 @ a RET', 'abzzz⏎cdz‸z⏎'],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC > > RET', '  ab⏎  ‸cd⏎'],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC > > RET · u', 'a‸b⏎cd⏎'],
+    ['  ab⏎  c‸d⏎', ': g / . / n o r m SPC < < RET', 'ab⏎‸cd⏎'],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC y l p RET', 'aab⏎c‸cd⏎', { register: ['"', ['c', 'char']] }],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC y y P RET', 'ab⏎ab⏎‸cd⏎cd⏎', { register: ['"', ['cd\n', 'line']] }],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC d d p RET', 'ab⏎‸cd⏎', { register: ['"', ['cd\n', 'line']] }],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC v U RET', 'Ab⏎‸Cd⏎'],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC V r x RET', 'xx⏎‸xx⏎'],
+    ['a‸b⏎cd⏎', ': g / . / n o r m SPC g U U RET', 'AB⏎‸CD⏎'],
+    ['a‸b⏎cd⏎ef⏎gh⏎', ': g / [ a e ] / n o r m SPC J RET', 'ab cd⏎ef‸ gh⏎'],
+    ['f(a,b)⏎g(‸c)⏎', ': g / ( / n o r m SPC f ( d i ( RET', 'f()⏎g(‸)⏎', { register: ['"', ['c', 'char']] }],
+    ['f(a,b)⏎g(‸c)⏎', ': g / ( / n o r m SPC f ( l v i ( r x RET', 'f(xxx)⏎g(‸x)⏎'],
+    ['a‸b cd ef⏎gh ij kl⏎', ': g / . / n o r m SPC w v e c X RET', 'ab X ef⏎gh ‸X kl⏎', { register: ['"', ['ij', 'char']] }],
+    ['a‸b cd ef⏎gh ij kl⏎', ': g / . / n o r m SPC f SPC ; r _ RET', 'ab cd_ef⏎gh ij‸_kl⏎'],
+    ['a‸b cd⏎gh ij⏎', ': g / . / n o r m SPC W y w 0 P RET', 'cdab cd⏎i‸jgh ij⏎', { register: ['"', ['ij', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
@@ -688,5 +711,16 @@ test('is and as take the same of a text with CR LF line ends', async () => {
   for (const [text, typed] of [['‸A.⏎B.⏎', 'd i s'], ['‸A.⏎B.⏎', 'v i s d'], ['x. ‸A.⏎B.⏎', 'd i s'], ['a⏎‸⏎⏎⏎b.⏎', 'd i s'], ['‸A. B.⏎C.⏎', 'd a s'], ['a‸.  ⏎⏎b.⏎', 'd 2 i s']] as const) {
     const [lf] = await run([text, typed, '']), [crlf] = await run([text.replaceAll('⏎', '\r\n'), typed, '']);
     assert.equal(crlf.replaceAll('\r', ''), lf, `${text}  ${typed}`);
+  }
+});
+
+test(':g with :normal changes nothing and names the command when one may not run there', async () => {
+  for (const [typed, name] of [
+    [': g / . / n o r m SPC x u RET', 'evil-undo'],
+    ['q a x : d RET q · : g / . / n o r m SPC @ a RET', 'evil-ex'],
+  ]) {
+    const [seen] = await run(['‸ab⏎cd⏎ef⏎', typed, '']);
+    assert.equal(seen, typed.startsWith(':') ? '‸ab⏎cd⏎ef⏎' : '‸cd⏎ef⏎', typed);
+    assert.match(E.echo, new RegExp(`^${name} is not available`));
   }
 });

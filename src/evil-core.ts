@@ -303,7 +303,7 @@ function putRegisterData(r: SchemeValue, readDefault: SchemeValue, suspend: bool
   const row = (entry: EdRegister | null): SchemeValue => entry ? [entry.text, intern(entry.type)] : false;
   const stored = readDefault === intern('stored'), implicit = !stored && truthy(readDefault) && L.absent(r);
   const clipboard = E.frame?.backend?.clipboard;
-  if (stored || (implicit && (globalThis.EdCursors?.replaying() || Ed.yankState() !== E)) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
+  if (stored || (implicit && (globalThis.EdCursors?.replaying() || Ed.yankState() !== E || Ed.inBufferEditPlan())) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
   if (!suspend) return signal('cannot-block', 'Reading a desktop register requires a cooperative command');
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
     if (!text || (implicit && text === Ed.host.clipboard)) return row(implicit ? local : null);
