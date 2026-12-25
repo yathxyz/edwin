@@ -731,6 +731,15 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abcdef⏎', ': n o r m SPC R x y RET · l .', 'xyx‸yef⏎'],
     ['‸abcdefgh⏎', 'x · 3 . · .', '‸h⏎', { register: ['"', ['efg', 'char']] }],
   ],
+  'a Visual block goes to the far side of the tab or wide letter at its corner': [
+    ['a‸bcd⏎a⇥xy⏎', 'C-v j I z ESC', 'a‸zbcd⏎az⇥xy⏎'],
+    ['a‸bcd⏎a⇥xy⏎', 'C-v j U', 'a‸BCD⏎a⇥xy⏎'],
+    ['a‸bcd⏎a漢y⏎', 'C-v j d', 'a‸d⏎ay⏎', { register: ['"', ['bc\n漢', 'block']] }],
+  ],
+  'a Visual block goes to the far side of the tab or wide letter at its corner (Neovim; Evil differs)': [
+    ['a‸bcd⏎a⇥xy⏎', 'C-v j c z ESC', 'a‸z⏎azxy⏎', { register: ['"', ['bcd\n\t', 'block']] }],
+    ['a‸bcd⏎a⇥xy⏎', 'C-v j o d', '‸a⏎axy⏎', { register: ['"', ['bcd\n\t', 'block']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

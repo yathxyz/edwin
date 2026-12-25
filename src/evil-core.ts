@@ -685,6 +685,14 @@ function blockSpan(t: EdText, ls: number, le: number, c1: number, c2: number): [
   const [a, col] = scanCells(t, ls, le, 0, c1);
   return [a, scanCells(t, a, le, col, c2 + 1, le, true)[0]];
 }
+/* The first and last column of the block with the corners MARK and POINT. It goes to the far side of the character in its
+   right corner, a tab for example; where both are in one column, of the lower one. */
+function blockColumns(b: EdBuffer, mark: number, point: number): [number, number] {
+  const t = b.rope, cm = cellColumn(t, mark), cp = cellColumn(t, point);
+  if (visualToEol.has(b)) return [cm, Infinity];
+  const right = cm === cp ? Math.max(mark, point) : cm > cp ? mark : point;
+  return [Math.min(cm, cp), Math.max(cm, cp, cellColumn(t, graphemeEdge(b, right, true)) - 1)];
+}
 function visualBounds(b: EdBuffer): EdRange {
   const t = b.rope, a = b.mark ?? b.pt, p = b.pt, s = Math.min(a, p), e = Math.max(a, p);
   if (b.visual === 'line')
@@ -692,8 +700,7 @@ function visualBounds(b: EdBuffer): EdRange {
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
-    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = visualToEol.has(b);
-    const c1 = eolEdge ? ca : Math.min(ca, cp), c2 = eolEdge ? Infinity : Math.max(ca, cp);
+    const [c1, c2] = blockColumns(b, a, p);
     const l1 = bol(t, s), l2 = bol(t, e);
     const beg = scanCells(t, l1, Ed.physicalContentEnd(t, eol(t, l1)), 0, c1)[0];
     const le = Ed.physicalContentEnd(t, eol(t, l2)), end = scanCells(t, l2, le, 0, c2 + 1, le, true)[0];
@@ -707,8 +714,7 @@ function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number):
   const outside = () => signal('user-error', 'The displayed block crosses the logical fence body');
   const x = Ed.excerptSourcePoint(b, a), y = Ed.excerptSourcePoint(b, p), t = source.rope;
   if (x === null || y === null) return outside();
-  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = visualToEol.has(source);
-  const c1 = eolEdge ? cx : Math.min(cx, cy), c2 = eolEdge ? Infinity : Math.max(cx, cy);
+  const [c1, c2] = blockColumns(source, x, y);
   const l1 = bol(t, Math.min(x, y)), l2 = bol(t, Math.max(x, y)), rows: [number, number][] = [];
   for (let ls = l1; ls <= l2; ls = eol(t, ls) + 1) {
     const le = Ed.physicalContentEnd(t, eol(t, ls));
