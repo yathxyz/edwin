@@ -807,6 +807,10 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
 D('evil-visual-range', '[KEEP]', 'Selection as (BEG END TYPE). Leave Visual state unless KEEP is true.', ([keep]: SchemeValue[]) => {
   const [s, e, t] = visualRange(cur(), !truthy(keep)); return L.list(s + 1, e + 1, intern(t));
 });
+D('evil--left-selection-start', '', 'Start of the selection this command took from Visual state, or #f.', () => {
+  const b = cur();
+  return leftVisual?.b === b && b.marks['<']! + 1;
+});
 D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE. Return RANGE.', ([r]: SchemeValue[]) => {
   const b = cur(), a = arr(r);
   if (stateOf(b) !== 'visual' || a.length < 2) return r;

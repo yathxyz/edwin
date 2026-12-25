@@ -160,6 +160,11 @@ const CAUSES: Record<string, Row[]> = {
     ['‸   a', 'I C-d ESC', ' ‸ a'],
     ['‸', 'o C-t x ESC', '⏎  ‸x'],
   ],
+  'visual: cursor after y and gv': [
+    ['‸aa', 'V · E · y', '‸aa'],
+    ['‸aa', 'v · i p · y', '‸aa'],
+    ['‸\'a', 'v · e · Y', '‸\'a'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

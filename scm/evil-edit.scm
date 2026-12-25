@@ -241,12 +241,12 @@
   #:no-repeat
   (interactive "<R><x>")
   (evil--yank beg end type register)
-  (if (eq? type 'line)
-      (when (< beg (line-beginning-position))
-        (let ((col (current-column)))
-          (goto-char beg)
-          (move-to-column col)))
-      (goto-char beg)))
+  (cond ((not (eq? type 'line)) (goto-char beg))
+        ((evil--left-selection-start) => goto-char)
+        ((< beg (line-beginning-position))
+         (let ((col (current-column)))
+           (goto-char beg)
+           (move-to-column col)))))
 
 (evil-define-operator (evil-delete beg end type register)
   "Delete the text from BEG to END, saving it in REGISTER (d)."
