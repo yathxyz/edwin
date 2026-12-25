@@ -3161,7 +3161,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // Off-current formatters and background edits can record undo immediately
   // after this call, without an enclosing command pin. Soft trimming must
   // not discard the head of the very batch we are still applying.
-  const before = b.ver, pin = b.pin, live = bufferLive(b);
+  const before = b.ver, pin = b.pin, live = bufferLive(b), tail = b.pt === b.rope.length;
   b.pin = Math.min(before, pin);
   try {
     withOrigin(eff, () => {
@@ -3172,11 +3172,11 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
       }
     });
   }
-  catch (e) { publishEdits(b, out, eff); throw e; }   // what was applied before a hook ended the batch
+  catch (e) { publishEdits(b, out, eff, tail); throw e; }   // what was applied before a hook ended the batch
   finally { b.pin = pin; }
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
-  publishEdits(b, out, eff);
+  publishEdits(b, out, eff, tail);
   if (live) checkHookLeft(b);   // after the edit is handed on: what the command writes next would go to another buffer
   return out;
 }
@@ -3719,9 +3719,10 @@ function publishWorkspace(plans: WorkspacePlan[], validate?: () => void, beforeP
 }
 /* An edit from elsewhere can take the character that Normal state's point was on; a command puts point right as it ends. */
 function settlePoint(b: EdBuffer) { if (!E.running && !b.visual) hooks.clampPoint?.(b); }
-function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
+/* TAIL: point was at the end of the text before, and goes on following it. */
+function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string, tail = false) {
   if (!out.length) return;
-  if (origin !== 'local') settlePoint(b);
+  if (origin !== 'local' && !tail) settlePoint(b);
   hooks.excerptChanged?.(b, out);
   globalThis.EdCursors?.edited(b);
   hooks.applied?.(b, out, origin);
