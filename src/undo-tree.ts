@@ -7,7 +7,6 @@ interface UndoNode<T> {
   at: number;
   data: T;
   units: number;
-  edits: number;
   /** Position in retained preorder, depth and number of branching ancestors. */
   ordinal: number;
   depth: number;
@@ -35,7 +34,8 @@ interface UndoTree<T> {
   insert(node: UndoNode<T>, data: T): void;
   move(node: UndoNode<T>): void;
   path(to: UndoNode<T>): { up: UndoNode<T>[]; down: UndoNode<T>[] };
-  addWeight(edits: number, units: number): void;
+  /** Count UNITS characters to the current step. Over the limit the oldest steps go, never the current one. */
+  addWeight(units: number): void;
 }
 interface HistoryAccess {
   nodes(b: EdBuffer): UndoNodeInfo[];
@@ -52,7 +52,7 @@ declare var EdUndoTree: new <T>(data: T, forgetEdge: (data: T) => void) => UndoT
 (function () {
 'use strict';
 let next = 0;
-const STATES = 501, EDITS = 4096, UNITS = 4 * 1024 * 1024;
+const STATES = 501, UNITS = 32 * 1024 * 1024;
 const info = (n: UndoNode<unknown>): UndoNodeInfo => ({ id: n.id, parent: n.parent?.id ?? null, preferred: n.preferred?.id ?? null, at: n.at });
 class Tree<T> implements UndoTree<T> {
   root: UndoNode<T>;
@@ -61,7 +61,6 @@ class Tree<T> implements UndoTree<T> {
   private order: UndoNode<T>[] = [];
   private base = 0;
   private generation = 0;
-  private edits = 0;
   private units = 0;
   private forgetEdge: (data: T) => void;
   constructor(data: T, forgetEdge: (data: T) => void) {
@@ -70,7 +69,7 @@ class Tree<T> implements UndoTree<T> {
     this.order.push(this.root);
   }
   private make(parent: UndoNode<T> | null, data: T) {
-    const n: UndoNode<T> = { id: ++next, parent, children: [], preferred: null, at: Date.now(), data, units: 0, edits: 0,
+    const n: UndoNode<T> = { id: ++next, parent, children: [], preferred: null, at: Date.now(), data, units: 0,
       ordinal: this.base + this.order.length, depth: parent ? parent.depth + 1 : 0, lane: parent?.lane ?? 0 };
     this.index.set(n.id, n);
     return n;
@@ -150,14 +149,13 @@ class Tree<T> implements UndoTree<T> {
     down.reverse();
     return { up, down };
   }
-  addWeight(edits: number, units: number) {
-    this.current.edits += edits; this.edits += edits;
+  addWeight(units: number) {
     this.current.units += units; this.units += units;
     this.limit();
   }
   private release(n: UndoNode<T>) {
-    this.edits -= n.edits; this.units -= n.units;
-    n.edits = n.units = 0;
+    this.units -= n.units;
+    n.units = 0;
     this.forgetEdge(n.data);
   }
   private drop(n: UndoNode<T>) {
@@ -166,8 +164,9 @@ class Tree<T> implements UndoTree<T> {
     this.index.delete(n.id);
   }
   private limit() {
-    while (this.index.size > STATES || this.edits > EDITS || this.units > UNITS) {
-      const old = this.root, keep = old.preferred!;
+    while (this.index.size > STATES || this.units > UNITS) {
+      const old = this.root, keep = old.preferred;
+      if (!keep || keep === this.current && old.children.length === 1) return;
       const other = old.children.find(child => child !== keep);
       if (other) {
         old.children.splice(old.children.indexOf(other), 1);

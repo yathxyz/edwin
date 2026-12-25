@@ -1069,7 +1069,7 @@ function recordLateGuard(b: SyncBuffer, { guard, after }: SyncBufState['late'][n
   const { tree } = b.sync;
   let next = tree.current;
   while (next.parent && next.parent !== after) next = next.parent;
-  if (next.parent) { tree.insert(next, { group: { key: guard.tag.g, from }, inverse: null }); tree.addWeight(0, 0); }
+  if (next.parent) { tree.insert(next, { group: { key: guard.tag.g, from }, inverse: null }); tree.addWeight(0); }
   else applyGuardHistory(guard, from);
 }
 H.guardShared = b => guardShared(b as SyncBuffer);
@@ -1101,7 +1101,7 @@ function recordShared(b: SyncBuffer, key: SharedGroup['key'], from?: number) {
 function appendShared(b: SyncBuffer, group: SharedGroup) {
   const tree = b.sync.tree;
   tree.append({ group, inverse: null });
-  tree.addWeight(0, 0);
+  tree.addWeight(0);
 }
 H.finishCursorUndo = (buffer, command) => {
   const b = buffer as SyncBuffer, s = b.sync, one = !command.cursors;

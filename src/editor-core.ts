@@ -2670,8 +2670,10 @@ function checkRO(b: EdBuffer) {
 /* ---------- the edit log ----------
    Each change appends { v, pos, del, ins, len, o }: at POS, DEL was replaced by INS, leaving a text of
    LEN characters at version V; O is the edit's origin. Caches and the worker mirrors use this log;
-   the undo tree owns its own references to recorded deltas. */
-const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096;
+   the undo tree owns its own references to recorded deltas. The log is cut to LOG_UNITS characters and LOG_EDITS
+   edits, but not where a running command or an Insert session began (b.pin, b.pendingUndo): its undo step is made
+   from the log. LOG_KEPT, with ENTRY_UNITS for each edit, is the most kept for one step. */
+const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096, LOG_KEPT = 64 * 1024 * 1024, ENTRY_UNITS = 32;
 const cursorUndoScope = new WeakMap<EdBuffer, EdSnap>();
 function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
@@ -2681,22 +2683,19 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
   if (!deferPending) globalThis.EdExcerptLists?.pending(b);
   const units = del.length + ins.length;
-  const capture = checkedTransaction ? undefined : cursorUndoScope.get(b) ?? timerUndo.get(b)?.[0];
-  if (capture?.cursorEdits) {
-    capture.cursorEdits.push(entry);
-    capture.cursorUnits = (capture.cursorUnits ?? 0) + units + 32;
-  }
-  if (units > LOG_UNITS) clearEditLog(b);
+  const total = b._logUnits + units, kept = total + (log.length + 1) * ENTRY_UNITS <= LOG_KEPT ? undoFloor(b) : Infinity;
+  if (units > LOG_UNITS && kept >= entry.v) clearEditLog(b);
   else {
     log.push(entry);
-    b._logUnits += units;
-    if (b._logUnits > LOG_UNITS || log.length > LOG_EDITS) {
+    b._logUnits = total;
+    if ((total > LOG_UNITS || log.length > LOG_EDITS) && log[0].v <= kept) {
       checkedTransaction?.sources.get(b)?.preserveLog();
       // Keep a contiguous suffix; caches with an older revision already rebuild on a log gap.
-      const target = Math.max(units, LOG_UNITS * 3 / 4);
-      let k = log.length > LOG_EDITS ? log.length - LOG_EDITS * 3 / 4 : 0;
-      for (let i = 0; i < k; i++) b._logUnits -= log[i].del.length + log[i].ins.length;
-      while (b._logUnits > target) { const e = log[k++]; b._logUnits -= e.del.length + e.ins.length; }
+      const target = Math.max(units, LOG_UNITS * 3 / 4), count = log.length - LOG_EDITS * 3 / 4;
+      let k = 0;
+      while (k < log.length - 1 && log[k].v <= kept && (k < count && log.length > LOG_EDITS || b._logUnits > target)) {
+        const e = log[k++]; b._logUnits -= e.del.length + e.ins.length;
+      }
       log.splice(0, k);
     } else if (!silent && log.length > 512 && (log.length & 127) === 0) trimLog(b);
   }
@@ -2709,6 +2708,8 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
   if (!silent) hooks.edited?.(b, entry);
   return entry;
 }
+/* The version from which the log is needed to undo what is being done now. */
+function undoFloor(b: EdBuffer) { return Math.min(b.pin, b.pendingUndo?.ver ?? Infinity); }
 function moveRestriction(b: EdBuffer, pos: number, del: number, ins: number) {
   const q = b.restriction;
   if (!q) return;
@@ -2717,9 +2718,7 @@ function moveRestriction(b: EdBuffer, pos: number, del: number, ins: number) {
   q.e = q.e < pos ? q.e : q.e >= end ? q.e + d : pos + ins;
 }
 function trimLog(b: Buffer) {
-  let min = b.ver;
-  if (b.pendingUndo && b.ver - b.pendingUndo.ver <= 4096 && b.pendingUndo.ver < min) min = b.pendingUndo.ver;
-  if (b.pin < min) min = b.pin;
+  let min = Math.min(b.ver, undoFloor(b));
   if (b._lv! >= 0 && b._lv! < min && b.ver - b._lv! < 4096) min = b._lv!;
   if (hooks.logFloor) min = Math.min(min, hooks.logFloor(b));
   const log = b.log;
@@ -3532,7 +3531,7 @@ class LocalTextTransaction {
   }
   splice(b: EdBuffer, op: EdAppliedOp, replay?: LocalMove) {
     const [p, del, ins] = op;
-    this.units += del.length + ins.length + 32;
+    this.units += del.length + ins.length + ENTRY_UNITS;
     if (++this.count > LOG_EDITS / 2 || this.units > LOG_UNITS)
       this.refuse('Checked edit and hook changes exceed the undo budget');
     const s = this.source(b);
@@ -3599,12 +3598,12 @@ class LocalTextTransaction {
       if (earlier) recordUndo(b, earlier, false, undefined, before);
       else if (b.pendingUndo || scope) advanceNeutralHistory(b, (b.pendingUndo ?? scope)!, before.ver);
       b.pendingUndo = null;
-      recordUndo(b, before, false, edge, undefined, before.cursorEdits!.length);
+      recordUndo(b, before, false, edge);
       if (link) {
         const node = (b as Buffer)._history!.tree!.current;
         node.data.link = link; link.push({ buffer: new WeakRef(b), name: b.name, node: node.id });
       }
-      if (scope) Object.assign(scope, snap(b), { cursorEdits: scope.cursorEdits && [], cursorUnits: 0,
+      if (scope) Object.assign(scope, snap(b), {
         cursors: before.cursors && globalThis.EdCursors?.snapshot(b, before.cursors.window) });
     }
     for (const { b, before, ops } of this.sources.values()) {
@@ -3702,17 +3701,13 @@ function undoEntries(b: EdBuffer, from: number, to: number) {
     return signal('user-error', 'Earlier changes exceed the undo budget for this edit');
   return b.log.slice(start, end);
 }
-const undoEntryUnits = (total: number, entry: EdLogEntry) => total + entry.del.length + entry.ins.length + 32;
-function prepareAtomicUndo(b: EdBuffer, units: number) {
-  const capture = cursorUndoScope.get(b) ?? timerUndo.get(b)?.[0], pending = capture && b.pendingUndo;
-  const prior = capture && !capture.cursorEdits ? undoEntries(b, capture.ver, b.ver) : undefined;
-  const earlier = pending && !pending.cursorEdits ? undoEntries(b, pending.ver, capture!.ver) : undefined;
-  const priorUnits = prior?.reduce(undoEntryUnits, 0) ?? capture?.cursorUnits ?? 0;
-  const earlierUnits = earlier?.reduce(undoEntryUnits, 0) ?? (pending && pending.cursorUnits) ?? 0;
-  if (units + priorUnits + earlierUnits > LOG_UNITS)
-    return signal('user-error', 'Atomic edit exceeds the undo budget');
-  if (capture && prior) { capture.cursorEdits = prior; capture.cursorUnits = priorUnits; }
-  if (pending && earlier) { pending.cursorEdits = earlier; pending.cursorUnits = earlierUnits; }
+const undoEntryUnits = (total: number, entry: EdLogEntry) => total + entry.del.length + entry.ins.length + ENTRY_UNITS;
+/* Refuse an atomic edit of UNITS that would make the step it belongs to too large, before it changes anything. */
+function checkAtomicUndo(b: EdBuffer, units: number) {
+  const capture = cursorUndoScope.get(b) ?? timerUndo.get(b)?.[0], from = capture && (b.pendingUndo ?? capture).ver;
+  const most = (b as Buffer)._logUnits + b.log.length * ENTRY_UNITS;
+  if (from !== undefined && units + most > LOG_UNITS) units = undoEntries(b, from, b.ver).reduce(undoEntryUnits, units);
+  if (units > LOG_UNITS) signal('user-error', 'Atomic edit exceeds the undo budget');
 }
 /* Patches are disjoint in the original revision. Apply right-to-left so their
    offsets stay valid, then sweep the sorted markers once in that same space. */
@@ -3739,10 +3734,10 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
   checkRO(b);
   for (const { pos, del } of edits) { checkRestriction(b, pos, pos + del); checkWritableText(b, pos, pos + del); }
   if (preflight) beginTimerEdit(b);
-  if (preflight || cursorUndoScope.get(b)?.cursorEdits) {
+  if (preflight || cursorUndoScope.get(b)?.cursors) {
     let units = 0;
-    for (const edit of edits) units += edit.del + edit.ins.length + 32;
-    prepareAtomicUndo(b, units);
+    for (const edit of edits) units += edit.del + edit.ins.length + ENTRY_UNITS;
+    checkAtomicUndo(b, units);
   }
   validate();
   const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
@@ -6729,14 +6724,17 @@ function historyAt(b: Buffer, base: EdSnap) {
   });
   return h;
 }
-function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap, capturedWeight = 1) {
+function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap) {
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   const at = end ?? b, n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
   const prior = (b as Buffer)._history;
   if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
   const captured = before.cursorEdits;
-  if (!captured && (n > LOG_EDITS || n > last || b.log[last - n].v !== before.ver + 1)) { clearUndo(b); return; }
+  if (!captured && (n > last || b.log[last - n].v !== before.ver + 1)) {
+    clearUndo(b);
+    return message(`${b.name}: this change was too large to keep for undo; earlier changes cannot be undone either`);
+  }
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
@@ -6756,12 +6754,9 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
       cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
   }
-  if (captured) tree.addWeight(capturedWeight, before.cursorUnits ?? 0);
-  else {
-    let units = 0;
-    for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units += e.del.length + e.ins.length; }
-    tree.addWeight(n, units);
-  }
+  let units = before.cursorUnits ?? 0;
+  if (!captured) for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units = undoEntryUnits(units, e); }
+  tree.addWeight(units);
   h.ver = at.ver;
   if (h.savedVer === at.ver) h.saved = tree.current.id;
 }
@@ -7428,12 +7423,6 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false) {
   if ((failed || before.checkedWorkspace) && b.ver === before.ver) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
   if (b.ver === before.ver && !b.pendingUndo) return;
-  if (b.pendingUndo && before.cursorEdits) {
-    const pending = b.pendingUndo;
-    pending.cursorEdits ??= b.log.filter(e => e.v > pending.ver && e.v <= before.ver);
-    for (const entry of before.cursorEdits) pending.cursorEdits.push(entry);
-    pending.cursorUnits = (pending.cursorUnits ?? 0) + (before.cursorUnits ?? 0);
-  }
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
@@ -7648,10 +7637,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   const list = b.excerptList ? outerList ?? openListCommand(b, E.thisCommand) : undefined;
   before.cursors = globalThis.EdCursors?.snapshot(b);
   const priorCapture = cursorUndoScope.get(b);
-  if (!b.shared) {
-    if (before.cursors || b.pendingUndo?.cursorEdits) before.cursorEdits = [];
-    cursorUndoScope.set(b, before);
-  }
+  if (!b.shared) cursorUndoScope.set(b, before);
   if (before.ver < b.pin) b.pin = before.ver;
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
