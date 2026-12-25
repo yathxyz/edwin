@@ -114,7 +114,23 @@
     (goto-char (vector-ref put 1))
     (evil--publish-range-markers! (vector-ref put 1) (max (vector-ref put 1) (- (vector-ref put 2) 1)))))
 
-(define (evil--visual-paste-block beg end type text rtype count target)
+(define (evil--block-line-put-plan text gaps count)
+  "Delete GAPS and put the lines TEXT below the last of them."
+  (let* ((at (save-excursion (goto-char (cdar (last-pair gaps)))
+                             (evil--end-of-line-or-fold)
+                             (min (point) (point-max))))
+         (final? (= at (point-max)))
+         (body (evil--put-line-body text count))
+         (break (if final? (%line-terminator at) ""))
+         (inserted (if final? (string-append break (evil--without-final-line-break body)) body))
+         (start (if final? at (+ at 1)))
+         (moved (- start (apply + (map (lambda (r) (- (cdr r) (car r))) gaps)))))
+    (vector (list->vector (append (map (lambda (r) (vector (car r) (cdr r) "")) gaps)
+                                  (list (vector start start inserted))))
+            (+ moved (string-length break))
+            (+ moved (string-length inserted)))))
+
+(define (evil--visual-paste-block beg end type text rtype count target save)
   (let* ((block? (eq? type 'block))
          (gaps (if block? (evil--block-ranges beg end)
                    (list (cons (max beg (point-min)) (min end (point-max))))))
@@ -123,22 +139,25 @@
          (old (if block? (evil--block-text gaps) (buffer-substring start (cdar gaps))))
          (block-put? (and (eq? rtype 'block) (not (string=? text ""))))
          (column (and block-put? (if block? (evil--block-left-column beg end) (displayed-column-at start))))
-         (body (if block-put? ""
-                   (evil--repeat-text (if (eq? rtype 'line) (string-append (%line-terminator start) text) text)
-                                      (evil--put-count count))))
-         (put (if block-put? (evil--block-put-plan text top column gaps (evil--put-count count))
-                  (vector (list->vector
-                           (cons (vector start (cdar gaps) body)
-                                 (map (lambda (r) (vector (car r) (cdr r) "")) (cdr gaps))))
-                          start (+ start (string-length body)))))
-         (publish (evil--prepare-delete-yank old (if block? 'block 'char) #f)))
+         (body (if block-put? "" (evil--repeat-text text (evil--put-count count))))
+         (every-row? (and (eq? rtype 'char) (not (string-contains text "\n"))))
+         (line-put? (eq? rtype 'line))
+         (put (cond (block-put? (evil--block-put-plan text top column gaps (evil--put-count count)))
+                    (line-put? (evil--block-line-put-plan text gaps (evil--put-count count)))
+                    (else
+                     (vector (list->vector
+                              (cons (vector start (cdar gaps) body)
+                                    (map (lambda (r) (vector (car r) (cdr r) (if every-row? body "")))
+                                         (cdr gaps))))
+                             start (+ start (string-length body))))))
+         (publish (evil--prepare-delete-yank old (if block? 'block 'char) save)))
     (apply-buffer-edits! (vector-ref put 0) target)
     (publish)
     (evil-exit-visual-state)
     (let ((from (vector-ref put 1)) (to (vector-ref put 2)))
       (unless (= from to) (evil--publish-range-markers! from (max from (- to 1))))
-      (cond (block-put? (goto-char from))
-            ((eq? rtype 'line) (goto-char start) (forward-line 1) (evil--first-non-blank))
+      (cond ((or block-put? every-row?) (goto-char from))
+            (line-put? (evil--put-line-point from))
             (else (evil--put-char-point start body)))))
   #f)
 
@@ -193,7 +212,7 @@
   (interactive "<c><x>")
   (evil--put count register #f))
 
-(define (evil--visual-put-ordinary beg end type text rtype count target)
+(define (evil--visual-put-ordinary beg end type text rtype count target save)
   (let* ((old (buffer-substring beg end))
          (line? (eq? type 'line))
          (line-register? (eq? rtype 'line))
@@ -208,7 +227,7 @@
                     (- beg (if (and (> (- beg 1) (point-min)) (eqv? (char-before (- beg 1)) #\return)) 2 1))
                     beg))
          (inserted (if (and unterminated? (not empty?)) (evil--without-final-line-break body) body))
-         (publish (evil--prepare-delete-yank old (if line? 'line 'char) #f)))
+         (publish (evil--prepare-delete-yank old (if line? 'line 'char) save)))
     (apply-buffer-edits! (vector (vector start end inserted)) target)
     (publish)
     (evil-exit-visual-state)
@@ -224,19 +243,29 @@
            (evil--put-line-point (point)))
           (else (evil--put-char-point start body)))))
 
-(define-command (evil-visual-paste count register)
-  "Replace the selection with the text of REGISTER, saving the replaced text in the unnamed register."
-  (interactive "<c><x>")
+(define (evil--visual-put count register save)
+  "Replace the selection with the text of REGISTER; the replaced text goes to the register SAVE."
   (let* ((target (capture-buffer-edit-target))
          (row (evil--read-put register #t))
          (text (vector-ref row 0)) (rtype (vector-ref row 1))
          (range (evil-visual-range #t))
          (beg (car range)) (end (cadr range)) (type (caddr range)))
     (if (or (eq? type 'block) (and (eq? rtype 'block) (not (eq? type 'line))))
-        (evil--visual-paste-block beg end type text rtype count target)
-        (evil--visual-put-ordinary beg end type text rtype count target))))
+        (evil--visual-paste-block beg end type text rtype count target save)
+        (evil--visual-put-ordinary beg end type text rtype count target save))))
 
-(put 'evil-visual-paste 'evil-keep-visual-on-error #t)
+(define-command (evil-visual-paste count register)
+  "Replace the selection with the text of REGISTER, saving the replaced text in the unnamed register (p)."
+  (interactive "<c><x>")
+  (evil--visual-put count register #f))
+
+(define-command (evil-visual-paste-keep count register)
+  "Replace the selection with the text of REGISTER, leaving the registers as they are (P)."
+  (interactive "<c><x>")
+  (evil--visual-put count register #\_))
+
+(for-each (lambda (command) (put command 'evil-keep-visual-on-error #t))
+          '(evil-visual-paste evil-visual-paste-keep))
 
 (define-command (evil-paste-from-register register)
   "Insert the text of REGISTER (C-r in Insert state)."
@@ -247,7 +276,7 @@
     (unless (string=? text "")
       (apply-buffer-edits! (vector (vector at at text)) target))))
 
-(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-visual-paste evil-paste-from-register))
+(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-visual-paste evil-visual-paste-keep evil-paste-from-register))
 
 (defvar-local evil--report-kind #f)
 

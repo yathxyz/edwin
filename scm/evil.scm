@@ -184,7 +184,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   "Move right COUNT characters, staying on this line (l)."
   (let* ((eol (min (point-max) (text--content-end (line-end-position))))
          (bol (max (point-min) (line-beginning-position)))
-         (limit (if (or (evil-operator-state?) (evil-insert-state?)) eol
+         (limit (if (or (evil-operator-state?) (evil-insert-state?) (evil-visual-state?)) eol
                     (grapheme-offset-position eol -1 bol))))
     (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
@@ -211,8 +211,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                    (beg (vector-ref row 0))
                    (last-char (and (= p end) (> end beg)
                                    (or (equal? end (vector-ref row 2))
-                                       (evil-normal-state?) (evil-motion-state?)
-                                       (and (evil-visual-state?) (not (eq? goal 'end)))))))
+                                       (evil-normal-state?) (evil-motion-state?)))))
               (goto-char (if last-char (grapheme-offset-position end -1 beg) p))
               (unless (evil-operator-state?)
                 (window-goal-column kind (if (eq? goal 'end) 'end (vector-ref row 3))))
@@ -1782,9 +1781,9 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "s" 'evil-change
   "D" 'evil-delete-whole-lines  "X" 'evil-delete-whole-lines
   "Y" 'evil-yank-whole-lines
-  "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-change-whole-lines
-  "p" 'evil-visual-paste    "P" 'evil-visual-paste
-  "r" 'evil-replace-region  "J" 'evil-join-lines
+  "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-visual-change-line
+  "p" 'evil-visual-paste    "P" 'evil-visual-paste-keep
+  "r" 'evil-replace-region  "J" 'evil-join-lines      "g J" 'evil-join-lines-whitespace
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)
 (define-key evil-visual-state-map "g n" 'evil-select-next-match)
