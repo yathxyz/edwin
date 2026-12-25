@@ -27,7 +27,9 @@
   working; nothing typed after it was saved before.
 - You can go on typing while the directory of an open file is away, as during a checkout of another branch, and save when it is
   back. A buffer whose path becomes a symbolic link to another file turns read-only and says why.
-- edwind keeps the kill history, trusted projects and bookmarks also when it is stopped or killed.
+- edwind keeps the kill history, trusted projects and bookmarks also when it is stopped or killed. `edwind --primitives` no longer
+  overwrites them or removes the socket of an edwind that runs, and a settings file that cannot be read is kept as
+  `storage.json.unread`.
 - In Dired, a directory copy that fails leaves nothing behind.
 - A notes search that ran out of time no longer answers the next search, and `edwind --export` no longer stops at a long path.
 
