@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+Two changes of habit:
+
+- **Closing a window** selects the one beside it, not the first window.
+- **`:5,10w`** without a file name is refused, as in Vim: it would replace your file by a part of it. `:5,10w FILE` writes only those
+  lines; it wrote the whole text.
+
+The rest:
+
 - **Unsaved edits** that an interrupted Edwin left are offered when you open their file, not over whatever file you opened first.
 - Escape cancels in help, lists and Git buffers. New from Vim: `:w !command`, `:e #`, `C-^`, `gf`, `g;`, `g,`, `gn`, `cgn`, `dgn`,
-  `:pwd` and `:make`. `:5,10w FILE` writes only those lines; it wrote the whole text.
+  `:pwd` and `:make`.
 - In Git status, staging and unstaging a hunk ask nothing (discarding still does), and `?` shows the keys.
 - A function taken from completion goes in with empty parentheses, not with the names of its parameters.
 - A bad line in `init.scm` costs only itself, and the message names the line. `:so` of your `init.scm` no longer freezes its
@@ -41,7 +49,8 @@
 - The completion popup no longer covers the line you complete, and keeps its place over tabs and wide characters.
 - The terminal is repainted after every size change, and its cursor stays on its character after flags and joined emoji.
 - The mode line's All, Top, Bot and percentage count only text that folds and narrowing leave visible.
-- Closing a window selects its neighbour, not the first window. Saving a buffer clears its modified mark in every frame.
+- Saving a buffer clears its modified mark in every frame.
+- Invisible characters that turn the text around them are drawn as a mark, so a line reads as it is stored.
 
 **Notes and Org**
 
