@@ -6895,7 +6895,8 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
-    const len = r.length, end = Math.min(oldLen, len), oe = oldLen - suf;
+    // Go to the first character that differs; text only put back or only taken out is where it was.
+    const len = r.length, end = oldMid && text ? Math.min(oldLen, len) : pre, oe = oldLen - suf;
     while (point < end) {
       const before = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
       if (before !== r.charCodeAt(point)) break;

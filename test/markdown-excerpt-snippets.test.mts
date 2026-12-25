@@ -206,3 +206,12 @@ test('an accepted snippet cannot act on a different excerpt with the same name',
   assert.equal(source.text, initial);
   assert.match(E.echo, /changed|cancelled/i);
 });
+
+test('a Lisp snippet indents only the rows that start in the narrowed text', () => {
+  const b = Ed.getBufferCreate('snippet-narrowed');
+  Ed.setWindowBuffer(b);
+  ed.eval('(scheme-mode)');
+  Ed.insertText(b, '  (let ()   x)\n');
+  ed.eval('(narrow-to-region 11 15) (goto-char 13) (snippet--replace 13 14 "(begin\\ny)" #t)');
+  assert.equal(b.text, '  (let ()   (begin\n              y))\n');
+});

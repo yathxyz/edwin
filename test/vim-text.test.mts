@@ -1,0 +1,347 @@
+// Vim's keys and Ex commands against what Vim 9.2 does with the same text, position and keys.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { startEdwin } from './headless.mts';
+
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
+const { Ed, E } = ed;
+await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.ready;
+
+interface Outcome { text?: string; at?: [number, number]; reg?: string }
+let buffers = 0;
+/* KEYS typed on TEXT with point at [line, column]; a KEYS that starts with : is one Ex line. */
+async function check(text: string, at: readonly [number, number], keys: string, want: Outcome) {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b);
+  Ed.insertText(b, text);
+  ed.eval('(evil-normal-state)');
+  Ed.clearUndo(b);
+  E.registers = { '"': { text: 'before', type: 'char' } };
+  E.dotLast = null;
+  b.pt = Ed.lineStartOf(b.rope, at[0]) + at[1];
+  if (keys[0] === ':') { await ed.type(keys); await ed.keys('RET'); } else await ed.keys(keys);
+  const line = b.text.slice(0, b.pt).split('\n');
+  const got: Outcome = {};
+  if (want.text !== undefined) got.text = b.text;
+  if (want.at) got.at = [line.length, line.at(-1)!.length];
+  if (want.reg !== undefined) got.reg = E.registers['"'].text;
+  assert.deepEqual(got, want, `${JSON.stringify(text)} at ${at}: ${keys}`);
+  return b;
+}
+
+test(':m leaves the marks and the :g targets of the lines it passes', async () => {
+  await check('a1\nb\na2\nc\na3\nd\n', [1, 0], ':g/a/m$', { text: 'b\nc\nd\na1\na2\na3\n', at: [6, 0] });
+  await check('a1\nb\na2\nc', [1, 0], ':g/a/m$', { text: 'b\nc\na1\na2', at: [4, 0] });
+  await check('a1\na2\na3\na4\n', [1, 0], ':g/a/m2', { text: 'a1\na2\na4\na3\n', at: [3, 0] });
+  await check('\nb', [2, 0], ':m0', { text: 'b\n', at: [1, 0] });
+  await check('one\ntwo\nthree\n', [2, 1], "m a : 1 m $ RET ' a", { text: 'two\nthree\none\n', at: [1, 0] });
+});
+
+test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
+  await check('ax^2 $HOME b\n', [1, 0], ':s/x^2/-/', { text: 'a- $HOME b\n' });
+  await check('ax^2 $HOME b\n', [1, 0], ':s/$HOME/-/', { text: 'ax^2 - b\n' });
+  await check('ax^2 $HOME b\n', [1, 0], '/ $ H O RET', { at: [1, 5] });
+  await check('a *p\n* q\n', [1, 0], ':%s/*/-/', { text: 'a -p\n- q\n' });
+  await check('a *p\n* q\n', [1, 0], ':%s/^*/-/', { text: 'a *p\n- q\n' });
+  await check('a *p b\n', [1, 0], ':s/b\\|*p/-/g', { text: 'a - -\n' });
+  await check('a[1] = b\n', [1, 0], ':s/]/)/', { text: 'a[1) = b\n' });
+  // As anchors and repeats they stay what they were.
+  await check('ab\nbb\n', [1, 0], ':%s/\\(^a\\|b$\\)/-/g', { text: '--\nb-\n' });
+  await check('ab\ncd\n', [1, 0], ':%s/b$\\n^c/-/', { text: 'a-d\n' });
+  await check('aab\n', [1, 0], ':s/\\v^a*(b$)/-/', { text: '-\n' });
+});
+
+test('\\V and \\M in a Vim pattern make . * [ plain', async () => {
+  const text = 'axb a.b\nc[0]* d\n';
+  await check(text, [1, 0], ':%s/\\Va.b/-/g', { text: 'axb -\nc[0]* d\n' });
+  await check(text, [1, 0], ':%s/\\Va\\.b/-/g', { text: '- -\nc[0]* d\n' });
+  await check(text, [1, 0], ':%s/\\V[0]*/-/', { text: 'axb a.b\nc- d\n' });
+  await check(text, [1, 0], ':%s/\\Ma.b$/-/', { text: 'axb -\nc[0]* d\n' });
+  await check('a^b$c\n', [1, 0], ':s/\\V^b$/-/', { text: 'a-c\n' });
+  await check('ab ab\n', [1, 0], ':s/\\Vab\\$/-/', { text: 'ab -\n' });
+});
+
+test('\\u \\l and [[:upper:]] look at the case of the text in a search that ignores case', async () => {
+  await check('one Two\nthree\n', [1, 0], ':%s/\\u/-/g', { text: 'one -wo\nthree\n' });
+  await check('one Two\n', [1, 0], ':s/\\L/-/g', { text: 'one--wo\n' });
+  await check('ONe Two\n', [1, 0], ':s/\\l/-/g', { text: 'ON- T--\n' });
+  await check('one Two\n', [1, 0], ':s/[[:upper:]]/-/', { text: 'one -wo\n' });
+  await check('one oNE\n', [1, 0], ':s/n\\u/-/', { text: 'one o-\n' });
+  await check('one\n Two\n', [1, 0], '/ \\ u RET', { at: [2, 1] });
+  // The S of \_S is no capital of the pattern.
+  await check('xFoo\n', [1, 0], ':s/\\_Sfo/-/', { text: '-o\n' });
+});
+
+test('\\v takes {-} and {,2}, and \\v} is a brace', async () => {
+  await check('aabab\n', [1, 0], ':s/\\v.{-}b/-/', { text: '-ab\n' });
+  await check('aaab\n', [1, 0], ':s/\\va{,2}/-/', { text: '-ab\n' });
+  await check('{a}\n', [1, 0], ':s/\\v\\{a}/-/', { text: '-\n' });
+});
+
+test('x X r R p take a whole character: an emoji, or a letter with its combining accents', async () => {
+  await check('a😀b\n', [1, 1], 'x', { text: 'ab\n', reg: '😀' });
+  await check('a😀b\n', [1, 0], '2 x', { text: 'b\n', reg: 'a😀' });
+  await check('a😀b\n', [1, 3], 'X', { text: 'ab\n', reg: '😀' });
+  await check('éé\n', [1, 2], 'x', { text: 'é\n', reg: 'é' });
+  await check('a😀b\n', [1, 1], 'x p', { text: 'ab😀\n' });
+  await check('a😀b\n', [1, 0], 'x p', { text: '😀ab\n' });
+  await check('a😀b\n', [1, 1], 'r Z', { text: 'aZb\n', at: [1, 1] });
+  await check('a😀b\n', [1, 1], '2 r Z', { text: 'aZZ\n' });
+  await check('a😀\nb\n', [1, 1], '2 r Z', { text: 'a😀\nb\n' });
+  await check('é!\n', [1, 0], 'r Z', { text: 'Z!\n' });
+  await check('a😀b\n', [1, 1], 'R Z Y ESC', { text: 'aZY\n' });
+  await check('a😀b\n', [1, 1], 'R Z Y DEL DEL ESC', { text: 'a😀b\n', at: [1, 0] });
+  await check('ab\n', [1, 0], 'R 😀 DEL ESC', { text: 'ab\n' });
+  await check('e\u0301e\u0301\n', [1, 0], 'v l r Z', { text: 'ZZ\n' });
+  await check('e\u0301e\u0301\nab\n', [1, 0], 'C-v j r Z', { text: 'Ze\u0301\nZb\n' });
+  await check('ab\r\nc\r\n', [1, 0], 'V j r Z', { text: 'ZZ\r\nZ\r\n' });
+});
+
+test('a deletion of nothing keeps the registers, a yank of nothing does not', async () => {
+  for (const [text, at, keys] of [
+    ['foo bar\n', [1, 0], 'd 0'], ['  foo\n', [1, 2], 'd ^'], ['a\n\nb\n', [2, 0], 'D'], ['a\n\nb\n', [2, 0], 'd $'],
+    ['f() x\n', [1, 1], 'd i ('], ['foo\n', [1, 0], 'c 0 ESC'], ['foo\n', [1, 1], 'm a d ` a'], ['a\n\nb\n', [2, 0], 'C-v d'],
+  ] as const) await check(text, at, 'y y ' + keys, { text, reg: text.split('\n')[at[0] - 1] + '\n' });
+  await check('foo bar\n', [1, 0], 'y w y 0', { reg: '' });
+});
+
+test('word motions at an empty line and at the last line', async () => {
+  await check('a\nfoo\n', [2, 1], 'w', { at: [2, 2] });
+  await check('a\nfoo\n', [2, 0], 'v w d', { text: 'a\n\n', reg: 'foo' });
+  await check('a\nfoo\n', [2, 0], '2 d w', { text: 'a\n\n', reg: 'foo' });
+  await check('foo\n\nbar\n', [2, 0], 'g e', { at: [1, 2] });
+  await check('foo\n\nbar\n', [3, 0], '2 g e', { at: [1, 2] });
+  // An operator from an empty line takes the line, not the next line's indentation.
+  await check('a\n\n  foo\n', [2, 0], 'd w', { text: 'a\n  foo\n', at: [2, 2], reg: '\n' });
+  await check('a\r\n\r\n  foo\r\n', [2, 0], 'd w', { text: 'a\r\n  foo\r\n' });
+  await check('foo\r\nbar\r\n', [1, 0], 'd w', { text: '\r\nbar\r\n', reg: 'foo' });
+});
+
+test('iw and aw on an empty line', async () => {
+  await check('a\n\nfoo bar\n', [2, 0], 'c i w Z ESC', { text: 'a\nZ\nfoo bar\n' });
+  await check('a\r\n\r\nfoo\r\n', [2, 0], 'c i w Z ESC', { text: 'a\r\nZ\r\nfoo\r\n' });
+  await check('a\n\nfoo bar\n', [2, 0], 'd i w', { text: 'a\n\nfoo bar\n' });
+  await check('a\n\nfoo bar\n', [2, 0], 'c a w Z ESC', { text: 'a\nZ bar\n', reg: '\nfoo' });
+  await check('a\n\n\n  foo bar\n', [2, 0], '2 d a w', { text: 'a\n bar\n', reg: '\n\n  foo' });
+  await check('a\n\n', [2, 0], 'd a w', { text: 'a\n\n' });
+});
+
+test('d takes whole lines when only blanks are left around several lines', async () => {
+  await check('  foo\n  bar\nx\n', [1, 2], 'd 2 e', { text: 'x\n', reg: '  foo\n  bar\n' });
+  await check('a\n\nfoo\nx\n', [2, 0], 'd e', { text: 'a\nx\n' });
+  await check('  foo\n  bar\nx\n', [1, 2], 'c 2 e Z ESC', { text: '  Z\nx\n' });
+  await check('  foo\n  bar\nx\n', [1, 2], 'v 2 e d', { text: '  \nx\n' });
+  await check('  foo\n  bar baz\nx\n', [1, 2], 'd 2 e', { text: '   baz\nx\n' });
+});
+
+test('v$ on the last line leaves the final newline', async () => {
+  await check('a\nfoo\n', [2, 1], 'v $ d', { text: 'a\nf\n', reg: 'oo' });
+  await check('a\nfoo\n', [2, 1], 'v $ y', { reg: 'oo' });
+  await check('a\r\nfoo\r\n', [2, 1], 'v $ c Z ESC', { text: 'a\r\nfZ\r\n', reg: 'oo' });
+  await check('a\nfoo\nb\n', [2, 1], 'v $ d', { text: 'a\nfb\n', reg: 'oo\n' });
+});
+
+test('. after a Visual change takes as much of the selection as the lines there hold', async () => {
+  await check('a\nb\nc\n', [1, 0], 'V j d .', { text: '' });
+  await check('abcdef\nabc\n', [1, 0], 'v l d j .', { text: 'cdef\nc\n' });
+  await check('abcdef\nabc\n', [1, 0], 'v l d j l .', { text: 'cdef\na\n' });
+  await check('ab\ncd\nef\n', [1, 0], 'v $ d .', { text: 'ef\n' });
+  await check('abcdef\nabcdef\nabcdef\nab\n', [2, 3], 'C-v j l d k k .', { text: 'abcf\nabc\nabcf\nab\n' });
+  // The last line ends before the block: its columns are not touched.
+  await check('abcdef\nabcdef\nabcdef\nab\n', [2, 4], 'C-v j c Z ESC j .', { text: 'abcdef\nabcdZf\nabcdZf\nab\n' });
+  await check('漢字ab\nabcdef\n', [1, 0], 'C-v l d j .', { text: 'ab\nef\n' });
+});
+
+test('entering Visual state keeps the column that j and k aim at', async () => {
+  await check('abc\n\nabc\n', [1, 2], 'j v j d', { text: 'abc\n\n', reg: '\nabc' });
+  await check('abc\n\nabc\n', [1, 2], 'j V j k k ESC', { at: [1, 2] });
+});
+
+test('RET within the indentation does not double it', async () => {
+  await check('  foo\n', [1, 0], 'i RET Z ESC', { text: '\nZ  foo\n' });
+  await check('    foo\n', [1, 2], 'i RET ESC', { text: '  \n    foo\n' });
+  await check('  foo bar\n', [1, 5], 'a RET ESC', { text: '  foo \n  bar\n' });
+});
+
+test('C-t in Insert state indents an empty line', async () => {
+  await check('x\n\ny\n', [2, 0], 'i C-t Z ESC', { text: 'x\n  Z\ny\n', at: [2, 2] });
+  await check('x\r\n\r\ny\r\n', [2, 0], 'i C-t Z ESC', { text: 'x\r\n  Z\r\ny\r\n' });
+});
+
+test('typing goes on after the text put by C-o p in Insert state', async () => {
+  await check('foo bar\n', [1, 0], 'd w i C-o p Z ESC', { text: 'bfoo Zar\n' });
+  await check('foo bar\n', [1, 4], 'y w i C-o P Z ESC', { text: 'foo barZbar\n' });
+  await check('foo bar\n', [1, 6], 'y l A C-o p Z ESC', { text: 'foo barrZ\n' });
+  await check('foo\nx\n', [1, 0], 'y y i C-o p Z ESC', { text: 'foo\nZfoo\nx\n' });
+});
+
+test('a count after :d :y :> :j takes that many lines from the last line of the range', async () => {
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':d 3', { text: 'd\ne\n', reg: 'a\nb\nc\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':2,3d2', { text: 'a\nb\ne\n', reg: 'c\nd\n' });
+  await check('a\nb\nc\nd\ne\n', [4, 0], ':d 9', { text: 'a\nb\nc\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':y 2', { text: 'a\nb\nc\nd\ne\n', reg: 'a\nb\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':j3', { text: 'a b c\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':g/b/d 2', { text: 'a\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':1,3>2', { text: 'a\nb\n  c\n  d\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':2>>', { text: 'a\n    b\nc\nd\ne\n' });
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':d a 2', { text: 'c\nd\ne\n', reg: 'a\nb\n' });
+});
+
+test('an Ex range without a first line starts at the current line', async () => {
+  await check('a\nb\nc\nd\n', [2, 0], ':,3d', { text: 'a\nd\n' });
+  await check('a\nb\n\nc\nd\n\n', [1, 0], ':g/./,/^$/-1j', { text: 'a b\n\nc d\n\n' });
+});
+
+test(':g leaves out a line that an earlier :j joined to another', async () => {
+  await check('a\nb\nc\nd\ne\n', [1, 0], ':g/^/j', { text: 'a b\nc d\ne\n' });
+  await check('a\nb\nc\nd\n', [1, 0], ':g/[ab]/j!', { text: 'ab\nc\nd\n' });
+  await check('a\nb\nc\n', [1, 0], ':g/[ab]/+1s/^/-/', { text: 'a\n-b\n-c\n' });
+  await check('a\nb\nc\n', [1, 0], ':g/[bc]/-1d', { text: 'c\n' });
+});
+
+test('J leaves no carriage return inside the joined line', async () => {
+  await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], 'J', { text: 'a b\r\n\r\n  c\r\nd\r\n', at: [1, 1] });
+  await check('a\r\n  b\r\n\r\n  c\r\nd\r\n', [1, 0], '4 J', { text: 'a b c\r\nd\r\n' });
+  await check('a\r\n  b\r\n', [1, 0], 'g J', { text: 'a  b\r\n' });
+  await check('a\r\n)\r\n', [1, 0], 'J', { text: 'a)\r\n' });
+});
+
+test(':pu puts the register at the addressed line', async () => {
+  await check('a\nb\nc\n', [1, 0], ':$pu', { text: 'a\nb\nc\nbefore\n', at: [4, 0] });
+  await check('a\nb\nc\n', [2, 0], ':0pu', { text: 'before\na\nb\nc\n', at: [1, 0] });
+  await check('a\nb\nc\n', [1, 0], ':2pu!', { text: 'a\nbefore\nb\nc\n', at: [2, 0] });
+  await check('a\nb\nc', [1, 0], ':1,3pu', { text: 'a\nb\nc\nbefore', at: [4, 0] });
+});
+
+test('cl and ch change nothing but start to insert where l and h cannot move', async () => {
+  await check('a\n\nb\n', [2, 0], 'c l Z ESC', { text: 'a\nZ\nb\n' });
+  await check('a\nb\n', [2, 0], 'c h Z ESC', { text: 'a\nZb\n' });
+  await check('a\n\nb\n', [2, 0], 'd l', { text: 'a\n\nb\n', at: [2, 0], reg: 'before' });
+});
+
+test('an empty line that ends with a carriage return and a newline is an empty line', async () => {
+  // A buffer holds a carriage return only where the file's line ends are mixed.
+  const text = 'a\nb c\r\n\r\nd\r\n';
+  await check(text, [2, 2], 'w', { at: [3, 0] });
+  await check(text, [4, 0], 'b', { at: [3, 0] });
+  await check(text, [4, 0], 'g e', { at: [3, 0] });
+  await check(text, [2, 0], '}', { at: [3, 0] });
+  await check(text, [4, 0], '{', { at: [3, 0] });
+  await check(text, [2, 0], 'd }', { text: 'a\n\r\nd\r\n' });
+  await check(text, [3, 0], 'a Z ESC', { text: 'a\nb c\r\nZ\r\nd\r\n' });
+});
+
+test('cc, D, Visual p and surround keep the carriage return at the end of the line', async () => {
+  const text = 'a\nb c\r\nd\r\n';
+  await check(text, [2, 0], 'c c Z ESC', { text: 'a\nZ\r\nd\r\n' });
+  await check(text, [2, 0], 'D', { text: 'a\n\r\nd\r\n', reg: 'b c' });
+  await check(text, [2, 0], 'V p', { text: 'a\nbefore\r\nd\r\n' });
+  await check(text, [2, 0], 'y s s )', { text: 'a\n(b c)\r\nd\r\n' });
+  await check(text, [2, 0], 'V S )', { text: 'a\n(\r\nb c\r\n)\r\nd\r\n' });
+});
+
+test('undo and redo go to the changed place among equal characters and lines', async () => {
+  await check('}\n}\n}\nx\n', [1, 0], 'd d u', { text: '}\n}\n}\nx\n', at: [1, 0] });
+  await check('}\n}\n}\nx\n', [2, 0], 'd d u C-r', { text: '}\n}\nx\n', at: [2, 0] });
+  await check('aaab\n', [1, 1], 'x u', { text: 'aaab\n', at: [1, 1] });
+  await check('aaab\n', [1, 0], '2 x u C-r', { text: 'ab\n', at: [1, 0] });
+});
+
+test('C-a keeps leading zeros, counts in hexadecimal and binary, and takes no number behind the cursor', async () => {
+  await check('IMG_007\n', [1, 0], 'C-a', { text: 'IMG_008\n', at: [1, 6] });
+  await check('099 -01\n', [1, 1], 'C-a', { text: '100 -01\n' });
+  await check('099 -01\n', [1, 5], '3 C-a', { text: '099 02\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 0], 'C-a', { text: '0x10 0xFF 0b011\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 8], 'C-a', { text: '0x0f 0x100 0b011\n' });
+  await check('0x0f 0xFE 0b011\n', [1, 6], 'C-a', { text: '0x0f 0xFF 0b011\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 9], 'C-a', { text: '0x0f 0xFF 0b100\n' });
+  await check('007\n', [1, 0], '8 g -', { text: '-001\n' });
+  await check('5 a 7\n', [1, 1], 'C-a', { text: '5 a 8\n', at: [1, 4] });
+});
+
+test('` . goes to the first change of a buffer', async () => {
+  await check('one\ntwo\nsix\n', [1, 1], 'x G ` . x', { text: 'o\ntwo\nsix\n' });
+});
+
+test('ap takes the blank lines before the last paragraph', async () => {
+  await check('a\n\n\nb\nc\n', [4, 0], 'd a p', { text: 'a\n', at: [1, 0] });
+  await check('a\n\nb\n', [1, 0], 'd a p', { text: 'b\n', at: [1, 0] });
+  await check('\nb\n\n', [2, 0], 'd a p', { text: '\n' });
+  await check('a\n\nb', [3, 0], 'd a p', { text: 'a' });
+});
+
+/* KEYS typed where only SHOWN of BEFORE + SHOWN + AFTER is accessible, with point at its start. */
+async function narrowed(before: string, shown: string, after: string, keys: string, want: string) {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b);
+  Ed.insertText(b, before + shown + after);
+  ed.eval(`(narrow-to-region ${before.length + 1} ${(before + shown).length + 1}) (evil-normal-state)`);
+  E.registers = { '"': { text: 'before', type: 'char' } };
+  b.pt = before.length;
+  await ed.keys(keys);
+  assert.equal(b.text, before + want + after, `${JSON.stringify(shown)} narrowed: ${keys}`);
+}
+
+test('line commands work where the narrowed text begins and ends within a line', async () => {
+  const on = (keys: string, want: string) => narrowed('pre ', 'a b\nc d', ' post\n', keys, want);
+  await on('d d', 'c d');
+  await on('V d', 'c d');
+  await on('V G d', '');
+  await on('V J', 'a b c d');
+  await on('c c Z ESC', 'Z\nc d');
+  await on('y y P', 'a b\na b\nc d');
+  await on('Y P', 'a b\na b\nc d');
+  await on('G D', 'a b\n');
+  await on('G C Z ESC', 'a b\nZ');
+  await on('G o Z ESC', 'a b\nc d\nZ');
+  await on('v G $ d', '');
+});
+
+test('a narrowed text that ends in a newline has no line after it', async () => {
+  const on = (keys: string, want: string) => narrowed('pre\n', 'a\nb\n', 'post\n', keys, want);
+  await on('G x', 'a\n\n');
+  await on('V G d', '');
+  await on('v } d', '\n');
+  // An empty line may follow what is shown: point can be there.
+  await narrowed('pre\n', 'a\n', '\npost\n', 'G i Z ESC', 'a\nZ');
+});
+
+test('a line whose start or end narrowing hides is not trimmed, transposed or indented', () => {
+  const page = (text: string, start: number, end: number) => {
+    const b = Ed.getBufferCreate(`vim-${++buffers}`);
+    Ed.setWindowBuffer(b);
+    Ed.insertText(b, text);
+    ed.eval(`(narrow-to-region ${start} ${end})`);
+    return b;
+  };
+  const b = page('one  two\nthree  \n', 1, 6);
+  ed.eval("(delete-trailing-blanks '((1 . 1)))");
+  assert.equal(b.text, 'one  two\nthree  \n');
+  const c = page('one two\nthree four\n', 5, 14);
+  ed.eval('(goto-char 10)');
+  assert.throws(() => ed.eval('(transpose-lines 1)'), /crosses the accessible range/);
+  assert.equal(c.text, 'one two\nthree four\n');
+  const d = page('one two\nthree\n', 5, 14);
+  ed.eval('(indent-rigidly (point-min) (point-max) 2)');
+  assert.equal(d.text, 'one two\n  three\n');
+});
+
+test('line-end-position, line-beginning-position, bolp and eolp stay in the narrowed text', () => {
+  ed.eval('(switch-to-buffer "narrow positions") (insert "abcdef\nghi") (narrow-to-region 3 5) (goto-char 4)');
+  assert.deepEqual(ed.L.arr(ed.eval('(list (line-beginning-position) (line-end-position) (bolp) (eolp))')), [3, 5, false, false]);
+  assert.deepEqual(ed.L.arr(ed.eval('(goto-char 3) (list (bolp) (eolp) (begin (goto-char 5) (bolp)) (eolp))')), [true, false, false, true]);
+});
+
+test('gv selects the same lines again after they were changed or moved', async () => {
+  await check('a\nb\nc\n', [1, 0], 'V j > g v >', { text: '    a\n    b\nc\n' });
+  await check('a\nb\nc\n', [1, 0], 'V j ~ g v ~', { text: 'a\nb\nc\n' });
+  await check('abc\ndef ghi\nx\n', [2, 4], 'v e ESC g g O n ESC g v d', { text: 'n\nabc\ndef \nx\n', reg: 'ghi' });
+  await check('abc\ndef ghi\nx\n', [2, 0], 'V ESC g g d d g v d', { text: 'x\n', reg: 'def ghi\n' });
+  await check('abc\ndef\n', [2, 2], 'v h ESC g g x g v d', { text: 'bc\nd\n', reg: 'ef' });
+});
+
+test('V p over every line puts no empty line above and keeps the final newline', async () => {
+  await check('one\n', [1, 0], 'V p', { text: 'before\n', at: [1, 0], reg: 'one\n' });
+  await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
+  await check('one', [1, 0], 'V p', { text: 'before' });
+});
