@@ -494,7 +494,8 @@ globalThis.__native.handlers.gui = json => {
 globalThis.__native.handlers.signal = name => {
   if (exiting) return;
   if (name === 'WINCH' || name === 'CONT') {
-    if (terminalActive) { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
+    // The terminal may have cut or cleared its text even when the size is the drawn one again.
+    if (terminalActive) { enc!.invalidate(); size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
   } else if (name === 'TSTP') Ed.hooks.suspendFrame!();
   else if (name === 'HUP' || name === 'TERM' || name === 'INT' || name === 'QUIT') {
     globalThis.EdNativeRecovery?.flush();
@@ -620,7 +621,7 @@ async function start() {
     } }).EdNativeAi;
     const configDir = nativeAi.install();
     N.load('native/recovery');
-    nativeAi.installImage(configDir, () => Ed.loadUserInit(), restartImage);
+    nativeAi.installImage(configDir, () => { E.startError = Ed.loadUserInit(); }, restartImage);
   }
   screen?.restoreFont(host);
   trace('booted');
@@ -702,7 +703,7 @@ async function start() {
   const recovery = globalThis.EdNativeRecovery;
   // A recovery prompt must read keys inside the command loop, not race its top-level waiter.
   if (recovery) Ed.deferCommand(async () => {
-    await recovery.offer(true);
+    await recovery.start(noFiles ? undefined : opts.files);
     if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
   });
   else if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);

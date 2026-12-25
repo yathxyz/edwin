@@ -18,30 +18,6 @@ L.defvar('edwin-start-screen-sections', L.listOf(['files', 'projects', 'project'
 Ed.MODE_NAMES[MODE] = 'Start Screen';
 Ed.modeParents.set(MODE, 'special-mode');
 
-function recentProjects(files: readonly string[]): string[] {
-  const fs = Ed.host.files, root = L.get('project-root'), roots = new Set<string>();
-  const configured = typeof root === 'string' && root ? (fs && !H.remoteFiles?.isPath(root) ? fs.resolve(root) : root).replace(/\/?$/, '/') : '';
-  const repos = new Map<string, VcRepo | null>();
-  for (const f of files) {
-    const remote = H.remoteFiles?.isPath(f), path = fs && !remote ? fs.resolve(f) : f;
-    const slash = f.indexOf('/');
-    if (configured && path.startsWith(configured) && typeof root === 'string') roots.add(root);
-    else {
-      const dir = path.slice(0, path.lastIndexOf('/')) || '/';
-      let repo = repos.get(dir);
-      if (fs && !remote && repo === undefined) {
-        repo = Vc.repo(dir);
-        repos.set(dir, repo);
-      }
-      if (repo) {
-        const label = fs!.label(repo.root);
-        roots.add((label === '.' ? repo.root : label).replace(/\/?$/, '/'));
-      } else if (!remote && slash > 0 && !(fs && f.startsWith('~/'))) roots.add(f.slice(0, slash + 1));
-    }
-    if (roots.size === 3) break;
-  }
-  return [...roots];
-}
 function section(title: string, rows: Row[], empty?: string) {
   return [line(''), line(title), ...(rows.length || !empty ? rows : [line('  ' + empty)])];
 }
@@ -101,7 +77,7 @@ function build() {
   for (const entry of values(L.get('edwin-start-screen-sections') ?? false)) {
     let rows: Row[] | undefined;
     if (entry === intern('files')) rows = section('Recent files', files.slice(0, 4).map(f => numbered(view, 'file', f, f)), '(none yet)');
-    else if (entry === intern('projects')) rows = section('Recent projects', recentProjects(files).map(p => numbered(view, 'project', p, p)), '(none yet)');
+    else if (entry === intern('projects')) rows = section('Recent projects', H.recentProjects!(files, 3).map(p => numbered(view, 'project', p, p)), '(none yet)');
     else if (entry === intern('project') && root) rows = section(`Project: ${root}`, [
       line('  Find project file', command('project-find-file')),
       line('  Search project', command('project-find-regexp')),

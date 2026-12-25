@@ -55,7 +55,7 @@ SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-a
 
 SSH saves check the path and file again after authorization, and Dired renames never replace an existing destination. Other programs need not honor Edwin’s lock, and POSIX cannot make either a replacing save or a no-clobber rename conditional on the old file’s identity. A program that changes a name in the final syscall window can still cause the wrong file to be moved or overwritten. Edwin reports detectable races as unconfirmed rather than trying to roll them back. Verify the remote file (and both paths for a rename) before retrying.
 
-Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`; `notes-directory` in `init.scm` can override it). Modified buffers overlay saved files; saves and external file changes update the index. `M-x notes-backlinks`, `notes-tasks`, `notes-grep`, `notes-rebuild`, `markdown-unlinked-mentions`, wiki completion and unopened-note lookup use the local corpus. Attached frames still use their owner's index.
+Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`; `notes-directory` in `init.scm` can override it). Modified buffers overlay saved files; saves and external file changes update the index. `M-x notes-backlinks`, `notes-tasks`, `notes-grep`, `notes-rebuild`, `markdown-unlinked-mentions`, wiki completion and unopened-note lookup use the local corpus. `notes-tasks` lists the board's tasks: list items and headings that begin with a task word, as in `- [ ] TODO Buy milk`; a plain `- [ ]` box is not one. Attached frames still use their owner's index.
 
 Standalone board requests use the same local notes index and mutation rules as
 attached frames. `(notes-board-request COMMAND JSON-ARGUMENTS)` accepts the
@@ -85,8 +85,9 @@ another process can still change the source name between the final check and
 the move. A directory or an alias in the path can be redirected after a check;
 pinning the parent keeps the operation in that directory, which may no longer be
 reachable at the same path.
-Saving through symbolic or hard links writes the open file in place, not a
-replacement entry. The write still reaches that file if its name changes, and
+A replacing save keeps the file's owner, group, mode and (on Linux) access list.
+Saving through symbolic or hard links, or a file whose owner or group you may not
+give to a new file, writes the open file in place, not a replacement entry. The write still reaches that file if its name changes, and
 concurrent writers to the same inode are not locked out.
 
 Edwin checks the resulting bindings and reports changes it can detect without
@@ -132,7 +133,9 @@ and groups chat, GPTel and infill usage by model, caller and backend.
 
 Standalone has its own Scheme image journal and checkpoints under
 `$XDG_STATE_HOME/edwin/scheme-image`. Definitions evaluated interactively
-replay after `init.scm`. `image-log`, `image-problems`, `image-compact`,
+replay after `init.scm`, except those run from a file in the configuration
+folder, which is its own record: of such a file only what the journal already
+has a value of is recorded. `image-log`, `image-problems`, `image-compact`,
 `image-reset`, `image-save-to-init`, `image-revert-entry`, `image-checkpoint`,
 `image-generations`, `image-rollback` and `image-restart` manage that image.
 Rollback and restart relaunch Edwin after you save or discard any modified

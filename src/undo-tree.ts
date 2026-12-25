@@ -31,6 +31,8 @@ interface UndoTree<T> {
   nodes(): UndoNodeInfo[];
   entries(attached: () => boolean): UndoMetadataCursor;
   append(data: T): UndoNode<T>;
+  /** Put a step with DATA between NODE, the current state or one before it, and its parent. */
+  insert(node: UndoNode<T>, data: T): void;
   move(node: UndoNode<T>): void;
   path(to: UndoNode<T>): { up: UndoNode<T>[]; down: UndoNode<T>[] };
   addWeight(edits: number, units: number): void;
@@ -117,6 +119,19 @@ class Tree<T> implements UndoTree<T> {
     }
     this.move(n);
     return n;
+  }
+  insert(node: UndoNode<T>, data: T) {
+    const parent = node.parent!, n = this.make(parent, data);
+    n.at = node.at;
+    parent.children[parent.children.indexOf(node)] = n;
+    parent.preferred = n;
+    n.children.push(node); n.preferred = node; node.parent = n;
+    const start = node.ordinal - this.base;
+    this.order.splice(start, 0, n);
+    let i = start + 1;
+    do this.order[i].depth++; while (++i < this.order.length && this.order[i].depth > n.depth);
+    this.reindex(start);
+    this.generation++;
   }
   /* Preferred edges above current always point towards it. Undo makes the departed child the default redo. */
   move(node: UndoNode<T>) {

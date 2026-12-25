@@ -170,9 +170,31 @@ export function installStandaloneImage(configDir: string, loadInit: () => void, 
     report('local log unavailable', e);
     loadInit();
   }
-  EdSchemeDev.recordDefinitions = forms => {
+  /* What every start runs by itself needs no entry, which would win over the file from then on: a buffer that
+     visits a file of the configuration folder, and the whole of a shipped file. */
+  const roots = [H.resolve(configDir), configRoot];
+  function runsAtStart({ buf, text }: EdSchemeRequest) {
+    if (!buf) return false;
+    if (buf.shippedConfig !== undefined) return text.length === buf.rope.length;
+    if (!buf.file) return false;
+    const dir = H.resolve(H.dirname(buf.file)), real = configuredDirectory(dir);
+    return roots.some(root => [dir, real].some(d => d === root || d.startsWith(root + '/')));
+  }
+  /* The name a definition gives a value, or what else it is about (a keymap, a hook). */
+  function subject(form: SchemeValue) {
+    const what = form instanceof S.Pair && form.cdr instanceof S.Pair ? form.cdr.car : form;
+    return S.write(what instanceof S.Pair ? what.car : what);
+  }
+  EdSchemeDev.recordDefinitions = (forms, req) => {
     if (!usable || replaying) return;
-    try { record(forms); }
+    try {
+      /* But an entry the image has already runs after the file: what was just evaluated has to follow it. */
+      if (runsAtStart(req)) {
+        const kept = new Set(store.entries.map(e => subject(L.read(e.form))));
+        forms = forms.filter(form => kept.has(subject(form)));
+      }
+      record(forms);
+    }
     catch (e) { report('definitions were not recorded', e); }
   };
 }

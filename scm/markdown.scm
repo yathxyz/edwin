@@ -23,18 +23,23 @@ Markup stays editable and headings and fences fold. Also supports [[wiki links]]
 
 (define-command (markdown-outline-enter)
   "RET in a list: a new sibling bullet (a numbered one counts up, a task bullet keeps its [ ]), or on an
-empty item outdent it or end the list; elsewhere a plain newline."
+empty item outdent it or end the list; before an item's marker, and elsewhere, a plain newline."
   (interactive)
   (let* ((item (and (or (not (region-active-p)) (= (point) (mark)))
-                    (markdown-list-continuation)))
-         (start (and item (vector-ref item 2) (md-bol (point))))
+                    (md-edit--item #f)))
+         (start (and item (vector-ref item 5) (md-bol (point))))
          (end (and start (md-edit--eol start))))
     (cond ((not item) (if (evil-insert-state?) (evil-newline-and-indent) (newline)))
           ((and end (>= (point) end))
-           (if (>= (vector-ref item 1) 2)
+           (if (>= (string-length (vector-ref item 0)) 2)
                (delete-region start (+ start 2))
                (replace-region start end "")))
-          (else (%insert-line-break) (insert (vector-ref item 0))))))
+          ((< (point) (vector-ref item 4))
+           ;; The indentation left of point is written again, or the item would leave its parent.
+           (let* ((indent (vector-ref item 0)) (n (min (string-length indent) (- (point) (md-bol (point))))))
+             (%insert-line-break) (insert (substring indent 0 n))))
+          ((= (point) (vector-ref item 4)) (md-edit--item-before! item #f))
+          (else (%insert-line-break) (insert (md-edit--sibling-prefix item))))))
 
 (define-command (markdown-insert-tab)
   "Align a table, indent a list item, or use ordinary indentation."
@@ -78,6 +83,7 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless lk (user-error "No link at point"))
+    (evil-set-jump)
     (let ((kind (vector-ref lk 0)) (target (vector-ref lk 1)))
       (cond ((eq? kind 'ref) (markdown-follow-ref))
             ((eq? kind 'wiki)
@@ -91,6 +97,7 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless (and lk (eq? (vector-ref lk 0) 'ref)) (user-error "No block reference at point"))
+    (evil-set-jump)
     (let ((hit (markdown-resolve-ref-position (vector-ref lk 1))))
       (if hit
           (begin (switch-to-buffer (car hit)) (goto-char (cdr hit)))

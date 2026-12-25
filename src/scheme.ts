@@ -307,7 +307,10 @@ function mkchar(code: number) { let c = chars.get(code); if (!c) { c = new Char(
 function cons(a: SchemeValue, b: SchemeValue) { return new Pair(a, b); }
 function list(...xs: SchemeValue[]) { let r: Pair | Nil = NIL; for (let i = xs.length - 1; i >= 0; i--) r = new Pair(xs[i], r); return r; }
 function listOf(arr: readonly SchemeValue[], tail?: SchemeValue): SchemeValue { let r: SchemeValue = tail === undefined ? NIL : tail; for (let i = arr.length - 1; i >= 0; i--) r = new Pair(arr[i], r); return r; }
-function arr(x: SchemeValue) { const out: SchemeValue[] = []; while (x instanceof Pair) { out.push(x.car); x = x.cdr; } if (x !== NIL) throw new SchemeError('wrong-type-argument', 'Expected a proper list', x); return out; }
+function arr(x: SchemeValue) { const out: SchemeValue[] = []; let left = LONG_LIST; while (x instanceof Pair) { out.push(x.car); x = x.cdr; if (--left === 0) finite(x); } if (x !== NIL) throw new SchemeError('wrong-type-argument', 'Expected a proper list', x); return out; }
+/* A list this long is looked at once for a cycle, which would otherwise fill the memory. */
+const LONG_LIST = 1 << 20;
+function finite(x: SchemeValue) { if (properLength(x) === Infinity) throw new SchemeError('wrong-type-argument', 'Expected a proper list, got a circular one'); }
 /* Infinity for a circular spine, -1 for an improper one. Advance the tortoise every other pair. */
 function properLength(x: SchemeValue) {
   let slow = x, n = 0;
@@ -537,16 +540,18 @@ function unboundSet(box: Box, name: string, v: SchemeValue) {
 
 /* ---------- reader ---------- */
 const DELIM = /[\s()\[\]"';`,]/;
+const LINE_JOIN = /[ \t]*\r?\n[ \t]*/y;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
 /* Every pair gets a location relative to the selected text's origin. */
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
-  let i = 0;
+  let i = 0, comment = -1;   // where the outermost comment that is being read begins, or -1
   const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col, opts?.binding);
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
       if (src[i] === ';') { while (i < src.length && src[i] !== '\n') i++; continue; }
       if (src[i] === '#' && src[i + 1] === '|') {
+        const outer = comment; if (outer < 0) comment = i;
         let d = 1; i += 2;
         while (i < src.length && d) {
           if (src[i] === '|' && src[i + 1] === '#') { d--; i += 2; }
@@ -554,9 +559,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
           else i++;
         }
         if (d) eof();
-        continue;
+        comment = outer; continue;
       }
-      if (src[i] === '#' && src[i + 1] === ';') { i += 2; form(); continue; }
+      if (src[i] === '#' && src[i + 1] === ';') { const outer = comment; if (outer < 0) comment = i; i += 2; form(); comment = outer; continue; }
       if (src[i] === '#' && src[i + 1] === '!') {
         const directive = src.startsWith('#!fold-case', i) ? '#!fold-case' : '#!no-fold-case';
         const end = i + directive.length;
@@ -587,8 +592,11 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
           s += String.fromCodePoint(code);
           i = src[j] === ';' ? j + 1 : j;
         }
-        else if (e === '\n') { while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++; }
-        else s += e;
+        else {
+          // A backslash, blanks, a line end and the next line's indentation stand for nothing.
+          LINE_JOIN.lastIndex = i - 1;
+          if (LINE_JOIN.test(src)) i = LINE_JOIN.lastIndex; else s += e;
+        }
         start = i;
       } else i++;
     }
@@ -602,10 +610,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (j === i) { const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp); }
     const tok = src.slice(i, j);
     if ([...tok].length === 1) { i = j; return mkchar(tok.codePointAt(0)!); }
-    if (tok[0] === 'x' && /^x[0-9a-fA-F]+$/.test(tok)) { i = j; return mkchar(parseInt(tok.slice(1), 16)); }
-    const lc = tok.toLowerCase();
-    if (NAMED_CHARS[lc] !== undefined) { i = j; return mkchar(NAMED_CHARS[lc]); }
-    const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp);
+    const code = /^x[0-9a-fA-F]+$/.test(tok) ? parseInt(tok.slice(1), 16) : NAMED_CHARS[tok.toLowerCase()];
+    if (!(code <= 0x10ffff)) throw new SchemeError('read-error', 'Unknown character #\\' + tok);
+    i = j; return mkchar(code);
   }
   function located(items: SchemeValue[], offs: number[], start: number, tail: SchemeValue) {
     let p = tail;
@@ -619,12 +626,12 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       skip();
       if (i >= src.length) eof();
       if (src[i] === close) { i++; return located(items, offs, start, NIL); }
-      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i]}`);
+      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i++]}`);
       if (src[i] === '.' && (i + 1 >= src.length || DELIM.test(src[i + 1])) && items.length) {
         i++; const tail = form(); skip();
         if (i >= src.length) eof();
-        if (src[i] !== close) throw new SchemeError('read-error', 'Bad dotted list');
-        i++; return located(items, offs, start, tail);
+        if (src[i++] !== close) throw new SchemeError('read-error', 'Bad dotted list');
+        return located(items, offs, start, tail);
       }
       offs.push(i);
       items.push(form());
@@ -652,31 +659,42 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       if (d === '\\') return readChar();
       if (d === 't' || d === 'f') { let j = i + 1; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 1, j); i = j; if (tok === 't' || tok === 'true') return true; if (tok === 'f' || tok === 'false') return false; throw new SchemeError('read-error', 'Bad # syntax: #' + tok); }
       if (d === ':') { i += 2; let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const name = src.slice(i, j); i = j; return intern(':' + name); }
-      if (d === 'x' || d === 'b' || d === 'o' || d === 'd' || d === 'e' || d === 'i') {
+      if (/[xbodei]/i.test(d)) {
         let j = i + 2; while (j < src.length && !DELIM.test(src[j])) j++;
-        const tok = src.slice(i + 2, j); i = j;
-        const n = d === 'x' || d === 'b' || d === 'o' ? parseRadix(tok, d === 'x' ? 16 : d === 'b' ? 2 : 8) : d === 'i' ? ((v: SchemeNumber | false) => v === false ? false : inexact(v))(parseNumber(tok)) : parseNumber(tok);
-        if (n === false) throw new SchemeError('read-error', 'Bad number: #' + d + tok);
-        return d === 'e' ? exactOf(n) : n;
+        const tok = src.slice(i, j); i = j;
+        const n = parseNumber(tok);
+        if (n === false) throw new SchemeError('read-error', 'Bad number: ' + tok);
+        return n;
       }
       if (d === '!') { let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 2, j); i = j; if (tok === 'eof') return EOF; if (tok === 'unspecific' || tok === 'void') return UNSPEC; if (tok === 'default' || tok === 'optional' || tok === 'rest' || tok === 'key') return intern('#!' + tok); return form(); }
-      throw new SchemeError('read-error', 'Bad # syntax');
+      i++; throw new SchemeError('read-error', 'Bad # syntax');
     }
     let j = i;
     if (src[i] === '|') return intern(readString('|'));
     while (j < src.length && !DELIM.test(src[j])) j++;
     const raw = src.slice(i, j), tok = foldCase ? foldString(raw) : raw; i = j;
-    if (/^[+-]?\d+$/.test(tok)) { const n = Number(tok); return n <= MAXS && n >= -MAXS ? n : BigInt(tok); }
-    if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(tok)) return Number(tok);
-    if (/^[+-]?\d+\/\d+$/.test(tok)) { const [a, b] = tok.split('/'); return Number(a) / Number(b); }
-    if (tok === '+inf.0') return Infinity; if (tok === '-inf.0') return -Infinity; if (tok === '+nan.0') return NaN;
+    const n = parseNumber(tok);
+    if (n !== false) return n;
+    if (tok === '.') throw new SchemeError('read-error', 'Unexpected .');
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
-  return { form, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
+  return { form, location: (off: number) => new SrcLoc(info, off), get comment() { return comment; }, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) { const r = reader(src, opts, foldCase), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
+/* Every datum in SRC. An error in a named source tells the line: that of the unfinished comment or form
+   if SRC ends too early, else where the reader stopped. */
+function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
+  const r = reader(src, opts, foldCase), out: SchemeValue[] = [];
+  let start = 0;
+  try { while (!r.done) { start = r.pos; out.push(r.form()); } }
+  catch (e) {
+    if (!(e instanceof SchemeError)) throw e;
+    const early = e.kind === 'end-of-file', loc = r.location(!early ? r.pos - 1 : r.comment < 0 ? start : r.comment);
+    throw loc.file ? new SchemeError(e.kind, `${e.message}${!early ? '' : r.comment < 0 ? ' in the form' : ' in the comment'} at ${loc.file}:${loc.line}`, e.irritants) : e;
+  }
+  return out;
+}
 function readInput(src: string): SchemeInputStatus {
   const r = reader(src);
   try {
@@ -1134,10 +1152,14 @@ function depthExceeded() {
   depthLimit = MAX_DEPTH + DEPTH_SLACK;
   try { return signal(e, false); } finally { depthLimit = MAX_DEPTH; }
 }
+/* JavaScript throws a RangeError for a length, count, radix or code point it cannot use, and also when
+   its stack runs out. The former is a condition like any other; the latter is left as it is. */
+const hostCondition = (e: any) => e instanceof RangeError && !e.message.includes('call stack') ? new SchemeError('range-error', e.message, []) : e; // any: whatever was thrown
 /* What every catch site does with an exception passing through: a condition no handler has seen yet
    goes to the handlers now (before anything unwinds further), the stack is snapshotted onto it, and
    the stack pointer goes back to S. */
 function unwound(e: unknown, s: number): never {
+  e = hostCondition(e);
   if (e instanceof SchemeError) {
     if (handlers === null) e.signalled = false;   // past every handler: if it is thrown again, they see it afresh
     else if (!e.signalled) signal(e, false);
@@ -1220,9 +1242,9 @@ class Scope {
   constructor(parent: Scope | null, names: Iterable<SchemeValue>) {
     this.parent = parent; if (parent) parent.frameMayEscape = true;
     this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null;
-    let k = 1; for (const n of names) this.names.set(n, k++); this.size = k; if (scan) scan.scopes.add(this);
+    let k = 1; for (const n of names) this.names.set(checkId(n), k++); this.size = k; if (scan) scan.scopes.add(this);
   }
-  add(name: SchemeValue) { const k = this.size++; this.names.set(name, k); return k; }
+  add(name: SchemeValue) { checkId(name); const k = this.size++; this.names.set(name, k); return k; }
 }
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
@@ -1250,6 +1272,7 @@ function strip(x: SchemeValue): SchemeValue {
   return x;
 }
 function isId(x: SchemeValue): x is SchId { return x instanceof Sym || x instanceof Alias; }
+function checkId(x: SchemeValue) { if (!isId(x)) throw new SchemeError('syntax-error', 'Expected a variable name, got ' + write(strip(x))); return x; }
 function auxiliary(id: SchemeValue, scope: Scope | null, keyword: Sym) {
   return isId(id) && globalId(id) === keyword && !lookup(scope, id);
 }
@@ -1316,7 +1339,7 @@ function expandRules(m: SchRulesMacro, form: Pair, useScope: Scope | null) {
 function isEllipsis(x: SchemeValue, m: SchRulesMacro) {
   // An explicit marker is a declaration in this transformer, just like a literal:
   // a caller-supplied marker and an introduced identifier can have the same spelling.
-  return m.marker ? x === m.marker : isId(x) && baseName(x) === S['...'];
+  return !m.literals.has(x) && (m.marker ? x === m.marker : isId(x) && baseName(x) === S['...']);
 }
 function match(p: SchemeValue, f: SchemeValue, b: SchBindings, m: SchRulesMacro, repeats: SchRepeats | undefined, useScope: Scope | null): boolean {
   if (isId(p)) {
@@ -1325,7 +1348,7 @@ function match(p: SchemeValue, f: SchemeValue, b: SchBindings, m: SchRulesMacro,
     b.set(p, f); return true;
   }
   if (p instanceof Pair) {
-    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car, m) && !m.literals.has(p.cdr.car)) {
+    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car, m)) {
       const after = p.cdr.cdr;
       let n = 0;
       for (let c = f; c instanceof Pair; c = c.cdr) n++;
@@ -1364,14 +1387,15 @@ function instantiate(t: SchemeValue, b: SchBindings, renames: Map<SchId, Alias>,
       let n = 0;
       for (const v of repeats?.get(t.car) ?? []) {
         const seq = b.get(v);
-        if (seq instanceof SchEllipsis) { active.push([v, seq]); n = Math.max(n, seq.items.length); }
+        if (seq instanceof SchEllipsis) { active.push([v, seq]); n = seq.items.length; }
       }
+      if (active.some(([, seq]) => seq.items.length !== n)) throw new SchemeError('syntax-error', 'Sequences of different lengths under one ellipsis: ' + active.map(([v, seq]) => `${v.name} has ${seq.items.length}`).join(', '));
       if (!active.length) throw new SchemeError('syntax-error', 'Ellipsis without a sequence variable in template');
       const out: SchemeValue[] = [];
       // Only advance sequences used here. Inner repetitions restore their bindings
       // before returning; the fixed bindings never move.
       for (let i = 0; i < n; i++) {
-        for (const [v, seq] of active) { if (i < seq.items.length) b.set(v, seq.items[i]); else b.delete(v); }
+        for (const [v, seq] of active) b.set(v, seq.items[i]);
         out.push(instantiate(t.car, b, renames, m, repeats));
       }
       for (const [v, seq] of active) b.set(v, seq);
@@ -1395,7 +1419,7 @@ function prepareRule(pattern: SchemeValue, template: SchemeValue, m: SchRulesMac
       if (inTemplate && ellipses && isEllipsis(item, m) && x instanceof Pair) {
         visit(x.car, true, collect, false); return;
       }
-      if (ellipses && x instanceof Pair && isEllipsis(x.car, m) && (inTemplate || !m.literals.has(x.car))) {
+      if (ellipses && x instanceof Pair && isEllipsis(x.car, m)) {
         const vars = new Set<SchId>();
         visit(item, inTemplate, vars);
         (repeats ??= new Map()).set(item, [...vars]);
@@ -1464,7 +1488,9 @@ function compiledExpansion(x: Pair, scope: Scope | null): SchExpansion | undefin
     const m = macroFor(scope, x.car);
     if (!m) return undefined;
     if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
+    const outer = compiling; if (x instanceof ReadPair) compiling = x;
     const exp = expandMacro(m, x, scope);
+    compiling = outer;
     if (exp instanceof Pair && !(exp instanceof ReadPair) && !expandedLocations.has(exp)) {
       const l = pairLocation(x); if (l) expandedLocations.set(exp, l);
     }
@@ -1493,8 +1519,13 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
 function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
   const recipe = livePass?.recipe;
   if (livePass?.replay && recipe?.included?.has(x)) return recipe.included.get(x);
-  const forms = [];
-  for (const f of paths) { const file = str(strip(f), foldCase ? 'include-ci' : 'include'); forms.push(...readAll(readFileText(file), file, foldCase)); }
+  const forms = [], form = compiling;
+  for (const f of paths) {
+    const file = str(strip(f), foldCase ? 'include-ci' : 'include'), text = readFileText(file);
+    compiling = null;   // an error in TEXT tells its own place
+    forms.push(...readAll(text, file, foldCase));
+    compiling = form;
+  }
   const body = listOf(forms);
   if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
   return body;
@@ -1555,7 +1586,7 @@ function declareForm(f: Pair, scope: Scope | null, kind: string) {
       declareVariable(scope, id); break;
     }
     case 'define-values':
-      for (const id of arr((f.cdr as Pair).car)) declareVariable(scope, id);
+      for (const id of formalIds(parseParams((f.cdr as Pair).car))) declareVariable(scope, id);
       break;
     case 'define-syntax': {
       // Like internal variables, internal rules are visible in earlier procedure bodies.
@@ -1753,7 +1784,7 @@ function compRef(id: SchemeValue, scope: Scope | null): SchNode {
 }
 /* The store of a value into ID (a define or a set!): (env, value) -> the form's value. */
 function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: string | null = null): (env: SchFrame | null, v: SchemeValue) => SchemeValue {
-  const r = lookup(scope, id);
+  const r = lookup(scope, checkId(id));
   if (scan) scan.refs.push([id, r]);
   if (r && r.macro) throw new SchemeError('syntax-error', 'Cannot assign to a macro: ' + (baseName(id) as Sym).name);
   if (r) {
@@ -1787,11 +1818,26 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
   return (env, v) => { if (box.value === undefined) return unboundSet(box, name, v); box.value = v; return UNSPEC; };
 }
 function compSet(id: SchemeValue, valc: SchNode, scope: Scope | null, define: boolean, doc: string | null = null): SchNode { const st = compStore(id, scope, define, doc); return env => st(env, valc(env)); }
-function compValuesStore(ids: SchemeValue[], scope: Scope | null) {
-  const setters = ids.map(id => compStore(id, scope, true));
-  return (env: SchFrame | null, v: SchemeValue) => {
-    const vals = v instanceof Values ? v.vals : null;
-    for (let i = 0; i < setters.length; i++) setters[i](env, vals ? vals[i] : i === 0 ? v : undefined);
+type Formals = ReturnType<typeof parseParams>;
+const formalIds = ({ names, rest }: Formals) => rest ? [...names, rest] : names;
+/* What FORMALS name when V is delivered to them: one value for each of formalIds, or null when their number is wrong. */
+function takeValues(v: SchemeValue, { names, rest }: Formals): SchemeValue[] | null {
+  const vals = v instanceof Values ? v.vals : [v], n = names.length;
+  if (rest ? vals.length < n : vals.length !== n) return null;
+  return rest ? [...vals.slice(0, n), listOf(vals.slice(n))] : vals;
+}
+function valuesError(v: SchemeValue, { names, rest }: Formals, who: string) {
+  const n = names.length;
+  siteProc = null;
+  return new SchemeError('wrong-number-of-arguments', `${who}: expected ${rest ? 'at least ' : ''}${n} value${n === 1 ? '' : 's'}, got ${v instanceof Values ? v.vals.length : 1}`);
+}
+function takenValues(v: SchemeValue, formals: Formals, who: string) {
+  return takeValues(v, formals) ?? (signal(valuesError(v, formals, who), false), []);
+}
+function compValuesStore(formals: Formals, scope: Scope | null) {
+  const setters = formalIds(formals).map(id => compStore(id, scope, true));
+  return (env: SchFrame | null, vals: SchemeValue[]) => {
+    for (let i = 0; i < setters.length; i++) setters[i](env, vals[i]);
     return UNSPEC;
   };
 }
@@ -1815,15 +1861,17 @@ function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
 }
 function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
   if (x instanceof Pair) {
-    if (isId(x.car) && baseName(x.car) === S.unquote) {
-      if (depth === 1) return comp((x.cdr as Pair).car, scope, false);
-      const inner = qq((x.cdr as Pair).car, scope, depth - 1); return env => list(S.unquote, inner(env));
+    const head = isId(x.car) && x.cdr instanceof Pair ? baseName(x.car) : null;
+    if (head === S.unquote && depth === 1) return comp((x.cdr as Pair).car, scope, false);
+    // The rest is a list of its own: ``(1 ,,@x) splices into the inner unquote.
+    if (head === S.quasiquote || head === S.unquote || head === S['unquote-splicing'] && depth > 1) {
+      const rest = qq(x.cdr, scope, head === S.quasiquote ? depth + 1 : depth - 1);
+      return env => new Pair(head, rest(env));
     }
-    if (isId(x.car) && baseName(x.car) === S.quasiquote) { const inner = qq((x.cdr as Pair).car, scope, depth + 1); return env => list(S.quasiquote, inner(env)); }
     // Build the list, splicing where needed.
     const parts: { splice?: SchNode; one?: SchNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
-      if (isId(c.car) && baseName(c.car) === S.unquote) break; // dotted unquote: `(a . ,b)
+      if (isId(c.car) && c.cdr instanceof Pair && baseName(c.car) === S.unquote) break; // dotted unquote: `(a . ,b)
       const item = c.car;
       if (item instanceof Pair && isId(item.car) && baseName(item.car) === S['unquote-splicing'] && depth === 1) parts.push({ splice: comp((item.cdr as Pair).car, scope, false) });
       else parts.push({ one: qq(item, scope, depth) });
@@ -1846,11 +1894,12 @@ function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
 function comp(x: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return K(baseName(x)); return compRef(x, scope); }
   if (!(x instanceof Pair)) return K(constantValue(x));
+  const outer = compiling; if (x instanceof ReadPair) compiling = x;
   const exp = compiledExpansion(x, scope);
-  if (exp) return comp(exp.form, scope, tail);
-  const sf = special(scope, x.car);
-  if (sf) return compSpecial(sf, x, scope, tail);
-  return compCall(x, scope, tail);
+  const sf = exp ? null : special(scope, x.car);
+  const c = exp ? comp(exp.form, scope, tail) : sf ? compSpecial(sf, x, scope, tail) : compCall(x, scope, tail);
+  compiling = outer;
+  return c;
 }
 function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean): SchNode {
   const a = arr(x.cdr);
@@ -1970,7 +2019,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const inits = specs.map(s => comp(s.init, scope, false));
       const steps = specs.map(s => s.step === null ? null : comp(s.step, inner, false));
       const endSpec = arr(a[1]);
-      const test = comp(endSpec[0], inner, false), result = body((a[1] as Pair).cdr, inner, false);
+      const test = comp(endSpec[0], inner, false), result = body((a[1] as Pair).cdr, inner, tail);
       const cmds = body(((x.cdr as Pair).cdr as Pair).cdr, inner, false);
       return env => {
         let frame = new Array(inner.size); frame[0] = env;
@@ -2016,9 +2065,9 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const bs = arr(a[0]).map(b => { const bb = arr(b); return [comp(bb[0], scope, false), comp(bb[1], scope, false)]; });
       const run = body((x.cdr as Pair).cdr, scope, false);
       return env => {
-        const ps = bs.map(([pc, vc]): [Param, SchemeValue] => { const p = pc(env); if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize'); return [p, vc(env)]; });
+        const ps = bs.map(([pc, vc]): [Param, SchemeValue] => { const p = pc(env); if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize'); const v = vc(env); return [p, p.converter ? callProc(p.converter, [v]) : v]; });
         const old = ps.map(([p]) => p.value);
-        for (const [p, v] of ps) p.value = p.converter ? callProc(p.converter, [v]) : v;
+        for (const [p, v] of ps) p.value = v;
         try { return run(env); } finally { ps.forEach(([p], i) => { p.value = old[i]; }); }
       };
     }
@@ -2049,7 +2098,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         handlers = { h: obj => { const c = choose(obj); if (!c) return DECLINE; throw new Unwind(tag, obj, c); }, js: true, next: saved };
         let obj: SchemeValue, c: SchemeValue[] | null;
         try { return run(env); }
-        catch (e) {
+        catch (thrown) {
+          const e = hostCondition(thrown);
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
           else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
@@ -2093,7 +2143,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
         defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
       } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
-      defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
+      if (predName !== false) defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
         if (f[2]) defs.push([f[2], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[2] as SchId).name); args[0].fields[k] = args[1]; return UNSPEC; }, 2), baseName(f[2] as SchId).name)))]);
@@ -2104,27 +2154,24 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
     case 'let-values': case 'receive': case 'define-values': {
       if (name === 'receive') {
         need(2);
-        const formals = a[0], prodc = comp(a[1], scope, false);
-        const { names, rest } = parseParams(formals);
-        const all = rest ? [...names, rest] : names;
-        const inner = new Scope(scope, all);
+        const formals = parseParams(a[0]), prodc = comp(a[1], scope, false);
+        const inner = new Scope(scope, formalIds(formals));
         const run = body(((x.cdr as Pair).cdr as Pair).cdr, inner, tail);
-        return env => { const v = prodc(env); const vals = v instanceof Values ? v.vals : [v]; const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < names.length; i++) frame[i + 1] = vals[i]; if (rest) frame[names.length + 1] = listOf(vals.slice(names.length)); return run(frame); };
+        return env => { const vals = takenValues(prodc(env), formals, name); const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < vals.length; i++) frame[i + 1] = vals[i]; return run(frame); };
       }
       if (name === 'define-values') {
         need(2);
-        const formals = arr(a[0]), prodc = comp(a[1], scope, false);
+        const formals = parseParams(a[0]), prodc = comp(a[1], scope, false);
         const store = compValuesStore(formals, scope);
-        return env => store(env, prodc(env));
+        return env => store(env, takenValues(prodc(env), formals, name));
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: comp(bb[1], scope, false) }; });
-      const all: SchemeValue[] = []; bs.forEach(b => { all.push(...b.formals.names); if (b.formals.rest) all.push(b.formals.rest); });
-      const inner = new Scope(scope, all);
+      const inner = new Scope(scope, bs.flatMap(b => formalIds(b.formals)));
       const run = body((x.cdr as Pair).cdr, inner, tail);
       return env => {
         const frame = new Array(inner.size); frame[0] = env; let k = 1;
-        for (const b of bs) { const v = b.prod(env); const vals = v instanceof Values ? v.vals : [v]; for (let i = 0; i < b.formals.names.length; i++) frame[k++] = vals[i]; if (b.formals.rest) frame[k++] = listOf(vals.slice(b.formals.names.length)); }
+        for (const b of bs) for (const v of takenValues(b.prod(env), b.formals, name)) frame[k++] = v;
         return run(frame);
       };
     }
@@ -2537,6 +2584,7 @@ function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ valu
   return yield* hooks.debugG(r, continuable);
 }
 function* unwoundG(e: unknown, s: number): SchemeGen<never> {
+  e = hostCondition(e);
   if (e instanceof SchemeError) {
     if (!e.signalled) yield* signalG(e, false);
     rememberConditionStack(e);
@@ -2604,10 +2652,12 @@ function* unboundRefG(box: Box, name: string): SchemeGen {
 function compG(x: SchemeValue, scope: Scope | null, tail: boolean): SchGNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return D1(K(baseName(x))); return compRefG(x, scope); }
   if (!(x instanceof Pair)) return D1(K(constantValue(x)));
+  const outer = compiling; if (x instanceof ReadPair) compiling = x;
   const loc = livePass?.instrument ? pairLocation(x) : undefined;
   const exp = compiledExpansion(x, scope);
   const sf = exp ? null : special(scope, x.car);
   const c = exp ? compG(exp.form, scope, tail) : sf ? compSpecialG(sf, x, scope, tail) : compCallG(x, scope, tail);
+  compiling = outer;
   return loc && sf !== 'break' ? stepNode(c, loc, scope) : c;
 }
 function compRefG(id: SchemeValue, scope: Scope | null): SchGNode {
@@ -2736,14 +2786,13 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
 function mapG(c: SchGNode, f: (v: SchemeValue) => SchemeValue): SchGNode { if (c.d) return D1(env => f(c(env))); return function* (env) { return f(yield* c(env)); }; }
 function qqG(x: SchemeValue, scope: Scope | null, depth: number): SchGNode {
   if (x instanceof Pair) {
-    if (isId(x.car) && baseName(x.car) === S.unquote) {
-      if (depth === 1) return compG((x.cdr as Pair).car, scope, false);
-      return mapG(qqG((x.cdr as Pair).car, scope, depth - 1), v => list(S.unquote, v));
-    }
-    if (isId(x.car) && baseName(x.car) === S.quasiquote) return mapG(qqG((x.cdr as Pair).car, scope, depth + 1), v => list(S.quasiquote, v));
+    const head = isId(x.car) && x.cdr instanceof Pair ? baseName(x.car) : null;
+    if (head === S.unquote && depth === 1) return compG((x.cdr as Pair).car, scope, false);
+    if (head === S.quasiquote || head === S.unquote || head === S['unquote-splicing'] && depth > 1)
+      return mapG(qqG(x.cdr, scope, head === S.quasiquote ? depth + 1 : depth - 1), v => new Pair(head, v));
     const parts: { splice: boolean; c: SchGNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
-      if (isId(c.car) && baseName(c.car) === S.unquote) break;
+      if (isId(c.car) && c.cdr instanceof Pair && baseName(c.car) === S.unquote) break;
       const item = c.car;
       if (item instanceof Pair && isId(item.car) && baseName(item.car) === S['unquote-splicing'] && depth === 1) parts.push({ splice: true, c: compG((item.cdr as Pair).car, scope, false) });
       else parts.push({ splice: false, c: qqG(item, scope, depth) });
@@ -2951,18 +3000,18 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const inits = specs.map(s => compG(s.init, scope, false));
       const steps = specs.map(s => s.step === null ? null : compG(s.step, inner, false));
       const endSpec = arr(a[1]);
-      const test = compG(endSpec[0], inner, false), result = bodyG((a[1] as Pair).cdr, inner, false);
+      const test = compG(endSpec[0], inner, false), result = bodyG((a[1] as Pair).cdr, inner, tail);
       const cmds = bodyG(((x.cdr as Pair).cdr as Pair).cdr, inner, false);
       if (test.d && result.d && cmds.d && steps.every(c => c === null || c.d)) {
         /* Every part is direct: the loop runs in a plain function until it ends or the slice is over. */
         const loop = (frame: SchFrame, env: SchFrame | null, out: SchemeValue[]): SchFrame | null => {
           for (;;) {
             if (test(frame) !== false) { out[0] = result(frame); return null; }
-            if (checkpoint()) return frame;
             cmds(frame);
             const next = new Array(inner.size); next[0] = env;
             for (let i = 0; i < steps.length; i++) next[i + 1] = steps[i] ? steps[i]!(frame) : frame[i + 1];
             frame = next;
+            if (checkpoint()) return frame;   // here, so that no test runs twice
           }
         };
         return function* (env) {
@@ -3023,11 +3072,12 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         for (const [pc, vc] of bs) {
           const p = pc.d ? pc(env) : yield* pc(env);
           if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize');
-          ps.push([p, vc.d ? vc(env) : yield* vc(env)]);
+          const v = vc.d ? vc(env) : yield* vc(env);
+          ps.push([p, p.converter ? yield* applyG(p.converter, [v]) : v]);
         }
         const dyn = TS.dyn, base = dyn.length;
         try {
-          for (const [p, v] of ps) { const nv = p.converter ? yield* applyG(p.converter, [v]) : v; dyn.push(p, p.value, nv); p.value = nv; }
+          for (const [p, v] of ps) { dyn.push(p, p.value, v); p.value = v; }
           return run.d ? run(env) : yield* run(env);
         }
         finally { for (let i = dyn.length - 3; i >= base; i -= 3) (dyn[i] as Param).value = dyn[i + 1]; dyn.length = base; }
@@ -3057,7 +3107,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         handlers = { h: obj => { const c = choose(obj); if (!c) return DECLINE; throw new Unwind(tag, obj, c); }, js: true, next: saved };
         let obj: SchemeValue, c: SchemeValue[] | null;
         try { return run.d ? run(env) : yield* run(env); }
-        catch (e) {
+        catch (thrown) {
+          const e = hostCondition(thrown);
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
           else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
@@ -3097,7 +3148,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
         defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
       } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
-      defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
+      if (predName !== false) defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
         if (f[2]) defs.push([f[2], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[2] as SchId).name); args[0].fields[k] = args[1]; return UNSPEC; }, 2), baseName(f[2] as SchId).name)))]);
@@ -3108,38 +3159,35 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     case 'let-values': case 'receive': case 'define-values': {
       if (name === 'receive') {
         need(2);
-        const formals = a[0], prodc = compG(a[1], scope, false);
-        const { names, rest } = parseParams(formals);
-        const all = rest ? [...names, rest] : names;
-        const inner = new Scope(scope, all);
+        const formals = parseParams(a[0]), prodc = compG(a[1], scope, false);
+        const inner = new Scope(scope, formalIds(formals));
         const run = bodyG(((x.cdr as Pair).cdr as Pair).cdr, inner, tail);
         return function* (env) {
           const v = prodc.d ? prodc(env) : yield* prodc(env);
-          const vals = v instanceof Values ? v.vals : [v];
+          const vals = takeValues(v, formals) ?? (yield* signalG(valuesError(v, formals, name), false), []);
           const frame = new Array(inner.size); frame[0] = env;
-          for (let i = 0; i < names.length; i++) frame[i + 1] = vals[i];
-          if (rest) frame[names.length + 1] = listOf(vals.slice(names.length));
+          for (let i = 0; i < vals.length; i++) frame[i + 1] = vals[i];
           return run.d ? run(frame) : yield* run(frame);
         };
       }
       if (name === 'define-values') {
         need(2);
-        const formals = arr(a[0]), prodc = compG(a[1], scope, false);
+        const formals = parseParams(a[0]), prodc = compG(a[1], scope, false);
         const store = compValuesStore(formals, scope);
-        return function* (env) { return store(env, prodc.d ? prodc(env) : yield* prodc(env)); };
+        return function* (env) {
+          const v = prodc.d ? prodc(env) : yield* prodc(env);
+          return store(env, takeValues(v, formals) ?? (yield* signalG(valuesError(v, formals, name), false), []));
+        };
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: compG(bb[1], scope, false) }; });
-      const all: SchemeValue[] = []; bs.forEach(b => { all.push(...b.formals.names); if (b.formals.rest) all.push(b.formals.rest); });
-      const inner = new Scope(scope, all);
+      const inner = new Scope(scope, bs.flatMap(b => formalIds(b.formals)));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
       return function* (env) {
         const frame = new Array(inner.size); frame[0] = env; let k = 1;
         for (const b of bs) {
           const v = b.prod.d ? b.prod(env) : yield* b.prod(env);
-          const vals = v instanceof Values ? v.vals : [v];
-          for (let i = 0; i < b.formals.names.length; i++) frame[k++] = vals[i];
-          if (b.formals.rest) frame[k++] = listOf(vals.slice(b.formals.names.length));
+          for (const x of takeValues(v, b.formals) ?? (yield* signalG(valuesError(v, b.formals, name), false), [])) frame[k++] = x;
         }
         return run.d ? run(frame) : yield* run(frame);
       };
@@ -3186,10 +3234,26 @@ const hooks: SchHooks = { isQuit: null, output: null, errorOutput: null, readFil
 
 /* ---------- evaluation entry points ---------- */
 let steps = 0;
+/* The innermost form read from a source that is being compiled. */
+let compiling: ReadPair | null = null;
+/* Run BUILD, which compiles a form. An error in the form itself tells where that is; it is no failure of
+   the call noted last, unless that is the eval which was given a form without a place. An error a macro's
+   procedure raised has the stack of its call already. */
+function compiled<T>(build: () => T): T {
+  const outer = compiling, by = siteProc, at = site;
+  compiling = null;
+  try { return build(); }
+  catch (e) {
+    if (!(e instanceof SchemeError) || conditionData.get(e)!.shadow) throw e;
+    const loc = (compiling as ReadPair | null)?.location();
+    site = at; siteProc = loc?.file || by !== globals.get('eval')!.value ? null : by;
+    throw loc?.file ? new SchemeError(e.kind, `${e.message} at ${loc.file}:${loc.line}:${loc.col}`, e.irritants) : e;
+  } finally { compiling = outer; }
+}
 function evalForm(form: SchemeValue): SchemeValue {
   if (GEN || tracedNames.size) return driveSync(evalFormG(form));
   const s = sp;
-  try { const c = comp(form, null, false); return c(null); } catch (e) { return unwound(e, s); }
+  try { const c = compiled(() => comp(form, null, false)); return c(null); } catch (e) { return unwound(e, s); }
 }
 /* Evaluate FORM in ENV (an Environment): definitions bind in ENV's own frame. */
 function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
@@ -3197,13 +3261,13 @@ function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
   if (env === undefined || env === null || env === GLOBAL_ENV) return evalForm(form);
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'eval');
   const s = sp;
-  try { const c = body(new Pair(form, NIL), env.scope, false); return c(env.frame); } catch (e) { return unwound(e, s); }
+  try { const c = compiled(() => body(new Pair(form, NIL), env.scope, false)); return c(env.frame); } catch (e) { return unwound(e, s); }
 }
 /* The same as generators, for a thread (generator mode). */
 function compileEvalG(form: SchemeValue, env?: Environment) {
   const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0 || !GEN && TS.canSuspend;
   const instrument = !!stepper && stepper.mode !== 'continue';
-  const build = () => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
+  const build = () => compiled(() => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false));
   if (!cooperative) return build();
   const pass: LivePass = { recipe: {}, replay: false, cooperative, instrument };
   const run = withLivePass(pass, build);
@@ -3359,19 +3423,37 @@ function exactOf(x: SchemeValue): SchemeNumber {
 }
 const inexact = (x: SchemeValue) => typeof x === 'bigint' ? Number(x) : numx(x, 'inexact') as number;
 const isNumber = (x: SchemeValue): x is SchemeNumber => typeof x === 'number' || typeof x === 'bigint';
-function parseNumber(t: string): SchemeNumber | false {
-  if (/^[+-]?\d+$/.test(t)) { const n = Number(t); return n <= MAXS && n >= -MAXS ? n : BigInt(t[0] === '+' ? t.slice(1) : t); }
-  if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t)) return Number(t);
-  if (/^[+-]?\d+\/\d+$/.test(t)) { const [p, q] = t.split('/'); return div(parseNumber(p), parseNumber(q)); }
-  if (t === '+inf.0') return Infinity; if (t === '-inf.0') return -Infinity; if (t === '+nan.0' || t === '-nan.0') return NaN;
-  return false;
+const RADIX: { [prefix: string]: number } = { b: 2, o: 8, d: 10, x: 16 };
+function parseNumber(t: string, radix = 10): SchemeNumber | false {
+  if (t[0] === '#') {
+    // One radix and one exactness prefix, in either order.
+    const m = /^#(?:([bodx])(?:#([ei]))?|([ei])(?:#([bodx]))?)([^#]+)$/i.exec(t);
+    if (!m) return false;
+    const r = m[1] || m[4], e = m[2] || m[3];
+    const n = parseNumber(m[5], r ? RADIX[r.toLowerCase()] : radix);
+    return n === false || !e ? n : /e/i.test(e) ? exactOf(n) : inexact(n);
+  }
+  if (radix === 10 && !/^[-+.\d]/.test(t)) return false;
+  const n = parseInteger(t, radix);
+  if (n !== false) return n;
+  const ratio = /^([^/]+)\/([^/+-]+)$/.exec(t);
+  if (ratio) {
+    const p = parseInteger(ratio[1], radix), q = parseInteger(ratio[2], radix);
+    return p !== false && !!q && div(p, q);
+  }
+  if (/^[+-]inf\.0$/i.test(t)) return t[0] === '-' ? -Infinity : Infinity;
+  if (/^[+-]nan\.0$/i.test(t)) return NaN;
+  return radix === 10 && /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) && Number(t);
 }
-function parseRadix(t: string, r: number): SchemeNumber | false {
-  if (r === 10) return parseNumber(t);
+function parseInteger(t: string, radix: number): SchemeNumber | false {
+  if (radix === 10) {
+    if (!/^[+-]?\d+$/.test(t)) return false;
+    const n = Number(t); return n <= MAXS && n >= -MAXS ? n : BigInt(t);
+  }
   const m = /^([+-]?)([0-9a-z]+)$/i.exec(t);
   if (!m) return false;
-  let b = 0n; const R = BigInt(r);
-  for (const ch of m[2].toLowerCase()) { const d = parseInt(ch, 36); if (d >= r) return false; b = b * R + BigInt(d); }
+  let b = 0n; const R = BigInt(radix);
+  for (const ch of m[2]) { const d = parseInt(ch, 36); if (d >= radix) return false; b = b * R + BigInt(d); }
   return norm(m[1] === '-' ? -b : b);
 }
 const roundEven = (x: number) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r; };
@@ -3413,9 +3495,8 @@ function minmax(a: SchemeValue[], who: string, isMax: boolean) {
   }
   return inexactSeen && typeof m === 'bigint' ? Number(m) : m;
 }
-const allNumbers = (a: SchemeValue[]): a is number[] => { for (let i = 0; i < a.length; i++) if (typeof a[i] !== 'number') return false; return true; };
-D('min', 'x . xs', 'Smallest argument.', a => allNumbers(a) && a.length ? Math.min(...a) : minmax(a, 'min', false));
-D('max', 'x . xs', 'Largest argument.', a => allNumbers(a) && a.length ? Math.max(...a) : minmax(a, 'max', true));
+D('min', 'x . xs', 'Smallest argument.', a => minmax(a, 'min', false));
+D('max', 'x . xs', 'Largest argument.', a => minmax(a, 'max', true));
 D('gcd', '. ns', 'Greatest common divisor.', a => a.reduce<SchemeNumber>((g, v) => gcd2(g, intx(v, 'gcd')), 0));
 D('lcm', '. ns', 'Least common multiple.', a => a.reduce<SchemeNumber>((l, v) => { intx(v, 'lcm'); if (l === 0 || v === 0) return 0; return absx(mul(quotient(l, gcd2(l, v as SchemeNumber), 'lcm'), v, 'lcm')); }, 1));
 for (const [n, f] of [['floor', Math.floor], ['ceiling', Math.ceil], ['round', roundEven], ['truncate', Math.trunc]] as [string, (x: number) => number][])
@@ -3424,10 +3505,10 @@ for (const [n, f] of [['sqrt', Math.sqrt], ['exp', Math.exp], ['sin', Math.sin],
   D(n, 'x', `${n[0].toUpperCase() + n.slice(1)} of X.`, ([x]) => f(num(x, n)));
 D('exact-integer-sqrt', 'n', 'Two values: the integer square root S of N and N - S^2.', ([n]) => {
   intx(n, 'exact-integer-sqrt'); if ((n as SchemeNumber) < 0) throw typeErr('non-negative integer', n, 'exact-integer-sqrt');
-  let s = BigInt(Math.floor(Math.sqrt(Number(n))));
+  // Newton's steps from a power of two at or above the root come down to it.
   const N = big(n);
-  while (s * s > N) s--;
-  while ((s + 1n) * (s + 1n) <= N) s++;
+  let s = 1n << BigInt(N.toString(16).length * 2);
+  for (let next: bigint; s && (next = (s + N / s) / 2n) < s;) s = next;
   return new Values([norm(s), norm(N - s * s)]);
 });
 D('log', 'x [base]', 'Natural logarithm, or the logarithm in BASE.', ([x, b]) => b === undefined ? Math.log(num(x, 'log')) : Math.log(num(x, 'log')) / Math.log(num(b, 'log')));
@@ -3442,7 +3523,7 @@ D('inexact->exact', 'x', 'X as an exact integer when it is an integer.', ([x]) =
 D('exact', 'x', 'X as an exact integer when it is an integer.', ([x]) => exactOf(x));
 D('inexact', 'x', 'X as a float.', ([x]) => inexact(x));
 D('number->string', 'n [radix]', 'Printed form of N.', ([n, r]) => r === undefined || r === 10 ? write(numx(n, 'number->string')) : numx(n, 'number->string').toString(int(r, 'number->string')));
-D('string->number', 's [radix]', 'The number S names, or #f.', ([s, r]) => { const t = str(s, 'string->number').trim(); return r !== undefined && r !== 10 ? parseRadix(t, int(r, 'string->number')) : parseNumber(t); });
+D('string->number', 's [radix]', 'The number S names, or #f.', ([s, r]) => { return parseNumber(str(s, 'string->number').trim(), r === undefined ? 10 : int(r, 'string->number') as number); });
 D('random', '[n]', 'Random integer below N, or a float in [0,1).', ([n]) => {
   if (n === undefined) return Math.random();
   if (typeof n === 'bigint') { let b = 0n; const words = n.toString(16).length / 8 + 2; for (let i = 0; i < words; i++) b = (b << 32n) | BigInt(Math.floor(Math.random() * 2 ** 32)); return norm(b % n); }
@@ -3560,7 +3641,7 @@ D('list-copy', 'obj', 'Copy the pairs along the spine of OBJ, sharing its final 
   return first;
 });
 D('last', 'list', 'The last element.', ([l]) => { const a = arr(l); if (!a.length) throw err('last: empty list'); return a[a.length - 1]; });
-D('last-pair', 'list', 'The last pair.', ([l]) => { let c = l; while (c instanceof Pair && c.cdr instanceof Pair) c = c.cdr; return c; });
+D('last-pair', 'list', 'The last pair.', ([l]) => { finite(l); let c = l; while (c instanceof Pair && c.cdr instanceof Pair) c = c.cdr; return c; });
 D('first', 'list', 'The first element.', ([l]) => car(l));
 D('second', 'list', 'The second element.', ([l]) => car(cdr(l)));
 D('third', 'list', 'The third element.', ([l]) => car(cdr(cdr(l))));
@@ -3605,26 +3686,32 @@ D('for-each', 'f list . lists', 'Apply F to each element for effect.', ([f, ...l
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) callProc(f, nextListRow(ls)); }
   return UNSPEC;
 });
-D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(callProc(f, [x]))); return listOf(out); });
+D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(callProc(f, [x]))) out.push(y); return listOf(out); });
 D('filter-map', 'f list', 'Results of F that are not #f.', ([f, l]) => listOf(arr(l).map(x => callProc(f, [x])).filter(v => v !== false)));
 D('filter', 'pred list', 'Elements satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) !== false)));
 D('remove', 'pred list', 'Elements not satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) === false)));
 D('partition', 'pred list', 'Two values: elements satisfying PRED and the rest.', ([p, l]) => { const a: SchemeValue[] = [], b: SchemeValue[] = []; for (const x of arr(l)) (callProc(p, [x]) !== false ? a : b).push(x); return new Values([listOf(a), listOf(b)]); });
 D('reduce', 'f init list', 'Combine the elements of LIST with F from the left; INIT for an empty list.', ([f, init, l]) => { const a = arr(l); if (!a.length) return init; let acc = a[0]; for (let i = 1; i < a.length; i++) acc = callProc(f, [a[i], acc]); return acc; });
-D('fold', 'f init list . lists', 'Left fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
-D('fold-left', 'f init list', 'Left fold: (f acc elem).', ([f, init, l]) => { let acc = init; for (const x of arr(l)) acc = callProc(f, [acc, x]); return acc; });
-D('fold-right', 'f init list', 'Right fold: (f elem acc).', ([f, init, l]) => { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = callProc(f, [a[i], acc]); return acc; });
+const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
+D('fold', 'f init list . lists', 'Left fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
+D('fold-left', 'f init list . lists', 'Left fold: (f acc elem).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)), n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [acc, ...as.map(a => a[i])]); return acc; });
+D('fold-right', 'f init list . lists', 'Right fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); let acc = init; for (let i = minLen(as) - 1; i >= 0; i--) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
 D('find', 'pred list', 'First element satisfying PRED, or #f.', ([p, l]) => { for (const x of arr(l)) if (callProc(p, [x]) !== false) return x; return false; });
 D('find-tail', 'pred list', 'First tail whose car satisfies PRED, or #f.', ([p, l]) => { let c = l; while (c instanceof Pair) { if (callProc(p, [c.car]) !== false) return c; c = c.cdr; } return false; });
-D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
-D('every', 'pred list . lists', '#f if any element fails PRED, else the last result.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = callProc(p, as.map(a => a[i])); if (v === false) return false; } return v; });
+D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
+D('every', 'pred list . lists', '#f if any element fails PRED, else the last result.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = callProc(p, as.map(a => a[i])); if (v === false) return false; } return v; });
 D('count', 'pred list', 'Number of elements satisfying PRED.', ([p, l]) => arr(l).filter(x => callProc(p, [x]) !== false).length);
 D('take', 'list k', 'The first K elements.', ([l, k]) => listOf(arr(l).slice(0, int(k, 'take'))));
 D('drop', 'list k', 'LIST without the first K elements.', ([l, k]) => { let c = l; for (let i = 0; i < int(k, 'drop'); i++) c = cdr(c); return c; });
 D('take-while', 'pred list', 'Leading elements satisfying PRED.', ([p, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) { if (callProc(p, [x]) === false) break; out.push(x); } return listOf(out); });
 D('drop-while', 'pred list', 'LIST after the leading elements satisfying PRED.', ([p, l]) => { let c = l; while (c instanceof Pair && callProc(p, [c.car]) !== false) c = c.cdr; return c; });
 D('sort', 'seq less', 'SEQ (a list or vector) sorted stably by LESS.', ([l, p]) => { const a = (Array.isArray(l) ? l.slice() : arr(l)).sort((x, y) => callProc(p, [x, y]) !== false ? -1 : callProc(p, [y, x]) !== false ? 1 : 0); return Array.isArray(l) ? a : listOf(a); });
-D('sort!', 'seq less', 'Like sort.', a => (gref('sort') as SchemeProcedure)(a));
+D('sort!', 'seq less', 'Like sort; a vector is sorted in place.', ([l, p]) => {
+  const sorted = (gref('sort') as SchemeProcedure)([l, p]) as SchemeValue;
+  if (!Array.isArray(l)) return sorted;
+  (sorted as SchemeValue[]).forEach((x, i) => { l[i] = x; });
+  return l;
+});
 D('list-set!', 'list k v', 'Set element K of LIST.', ([l, k, v]) => { listCell(l, k, 'list-set!').car = v; return UNSPEC; });
 D('apply', 'f . args', 'Call F with the arguments; the last argument is a list of more.', ([f, ...a]) => { const args = a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []; return new TailCall(f, args); });
 
@@ -3648,14 +3735,21 @@ D('symbol<?', 'a b', 'Alphabetic order of symbol names.', ([a, b]) => sym(a).nam
 /* chars */
 pred('char?', x => x instanceof Char);
 D('char->integer', 'c', 'Code point of C.', ([c]) => chr(c, 'char->integer').code);
-D('integer->char', 'n', 'Character with code N.', ([n]) => mkchar(int(n, 'integer->char')));
+D('integer->char', 'n', 'Character with code N.', ([n]) => {
+  const code = int(n, 'integer->char');
+  if (code < 0 || code > 0x10ffff) throw new SchemeError('range-error', `integer->char: no character has the code ${code}`, [n]);
+  return mkchar(code);
+});
 D('char-upcase', 'c', 'Upper-case C.', ([c]) => mkchar(String.fromCodePoint(chr(c, 'char-upcase').code).toUpperCase().codePointAt(0)!));
 D('char-downcase', 'c', 'Lower-case C.', ([c]) => mkchar(String.fromCodePoint(chr(c, 'char-downcase').code).toLowerCase().codePointAt(0)!));
 const cs = (c: SchemeValue) => String.fromCodePoint(chr(c).code);
 pred('char-alphabetic?', c => /\p{L}/u.test(cs(c))); pred('char-numeric?', c => /\p{N}/u.test(cs(c))); pred('char-whitespace?', c => /\s/u.test(cs(c)));
 pred('char-upper-case?', c => /\p{Lu}/u.test(cs(c))); pred('char-lower-case?', c => /\p{Ll}/u.test(cs(c)));
 D('char->digit', 'c [radix]', 'Digit value of C, or #f.', ([c, r]) => { const v = parseInt(cs(c), opt(r, 10) as number); return isNaN(v) ? false : v; });
-D('digit->char', 'n [radix]', 'Character for digit N.', ([n, r]) => mkchar(int(n).toString(opt(r, 10) as number).codePointAt(0)!));
+D('digit->char', 'n [radix]', 'Character for digit N, or #f if RADIX has no such digit.', ([n, r]) => {
+  const d = int(n, 'digit->char'), radix = opt(r, 10) as number;
+  return d >= 0 && d < radix && radix <= 36 ? mkchar(d.toString(36).charCodeAt(0)) : false;
+});
 D('digit-value', 'c', 'Digit value of C, or #f.', ([c]) => { const v = parseInt(cs(c), 10); return isNaN(v) ? false : v; });
 /* Default Unicode folding is per scalar, not locale-sensitive lowercasing of a word.
    Upper then lower unifies variants like final sigma; Unicode keeps dotless i, folds
@@ -3723,21 +3817,41 @@ D('string-upcase', 's', 'S in upper case.', ([s]) => str(s, 'string-upcase').toU
 D('string-downcase', 's', 'S in lower case.', ([s]) => str(s, 'string-downcase').toLowerCase());
 D('string-titlecase', 's', 'S with each word capitalized.', ([s]) => str(s).toLowerCase().replace(/(^|[^\p{L}\p{N}])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()));
 D('string-null?', 's', '#t if S is empty.', ([s]) => str(s, 'string-null?') === '');
-D('string-index', 's pred-or-char [start]', 'Index of the first character matching, or #f.', ([s, p, st]) => { str(s, 'string-index'); for (let i = opt(st, 0) as number; i < (s as string).length; i++) { const c = mkchar((s as string).charCodeAt(i)); if (p instanceof Char ? p.code === c.code : callProc(p, [c]) !== false) return i; } return false; });
-D('string-rindex', 's pred-or-char', 'Index of the last character matching, or #f.', ([s, p]) => { for (let i = str(s).length - 1; i >= 0; i--) { const c = mkchar((s as string).charCodeAt(i)); if (p instanceof Char ? p.code === c.code : callProc(p, [c]) !== false) return i; } return false; });
+D('string-index', 's pred-or-char [start]', 'Index of the first character matching, or #f.', ([s, p, st]) => {
+  const text = str(s, 'string-index');
+  for (let i = opt(st, 0) as number; i < text.length; i++) {
+    const code = text.codePointAt(i)!;
+    if (p instanceof Char ? p.code === code : callProc(p, [mkchar(code)]) !== false) return i;
+    if (code > 0xffff) i++;
+  }
+  return false;
+});
+D('string-rindex', 's pred-or-char', 'Index of the last character matching, or #f.', ([s, p]) => {
+  const text = str(s, 'string-rindex');
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (i > 0 && text.codePointAt(i - 1)! > 0xffff) i--;
+    const code = text.codePointAt(i)!;
+    if (p instanceof Char ? p.code === code : callProc(p, [mkchar(code)]) !== false) return i;
+  }
+  return false;
+});
 D('string-search-forward', 'pattern s start', 'Index of PATTERN in S at or after START, or #f.', ([p, s, st]) => { const i = str(s).indexOf(str(p), opt(st, 0) as number); return i < 0 ? false : i; });
-D('string-search-backward', 'pattern s end', 'End index of the last PATTERN in S before END, or #f.', ([p, s, e]) => { const i = str(s).lastIndexOf(str(p), (opt(e, (s as string).length) as number) - str(p).length); return i < 0 ? false : i + (p as string).length; });
-D('string-search-all', 'pattern s', 'Indices of every PATTERN in S.', ([p, s]) => { const out: SchemeValue[] = []; let i = -1; while ((i = str(s).indexOf(str(p), i + 1)) >= 0) out.push(i); return listOf(out); });
+D('string-search-backward', 'pattern s end', 'End index of the last PATTERN in S before END, or #f.', ([p, s, e]) => {
+  const from = (opt(e, str(s).length) as number) - str(p).length;
+  const i = from < 0 ? -1 : (s as string).lastIndexOf(p as string, from);
+  return i < 0 ? false : i + (p as string).length;
+});
+D('string-search-all', 'pattern s', 'Indices of every PATTERN in S.', ([p, s]) => { const out: SchemeValue[] = []; let i = -1; while (i < str(s).length && (i = (s as string).indexOf(str(p), i + 1)) >= 0) out.push(i); return listOf(out); });
 D('string-contains', 's pattern', 'Index of PATTERN in S, or #f.', ([s, p]) => { const i = str(s).indexOf(str(p)); return i < 0 ? false : i; });
 D('string-prefix?', 'prefix s', '#t if S starts with PREFIX.', ([p, s]) => str(s, 'string-prefix?').startsWith(str(p)));
 D('string-suffix?', 'suffix s', '#t if S ends with SUFFIX.', ([p, s]) => str(s, 'string-suffix?').endsWith(str(p)));
 D('string-prefix-ci?', 'prefix s', '#t if S starts with PREFIX, ignoring case.', ([p, s]) => str(s).toLowerCase().startsWith(str(p).toLowerCase()));
-D('string-join', 'strings [delimiter]', 'The strings joined by DELIMITER.', ([l, d]) => arr(l).map(s => str(s, 'string-join')).join(opt(d, ' ') as string));
+D('string-join', 'strings [delimiter]', 'The strings joined by DELIMITER (a char or string; a space by default).', ([l, d]) => arr(l).map(s => str(s, 'string-join')).join(d instanceof Char ? cs(d) : str(opt(d, ' '), 'string-join')));
 D('string-split', 's delimiter', 'Split S at every DELIMITER (a char or string).', ([s, d]) => listOf(str(s, 'string-split').split(d instanceof Char ? cs(d) : str(d))));
 D('string-trim', 's', 'S without leading and trailing whitespace.', ([s]) => str(s, 'string-trim').trim());
 D('string-trim-left', 's', 'S without leading whitespace.', ([s]) => str(s).trimStart());
 D('string-trim-right', 's', 'S without trailing whitespace.', ([s]) => str(s).trimEnd());
-D('string-pad-left', 's n [char]', 'S padded on the left to N characters.', ([s, n, c]) => str(s).padStart(int(n), c ? cs(c) : ' ').slice(-(n as number)));
+D('string-pad-left', 's n [char]', 'S padded on the left to N characters.', ([s, n, c]) => { const t = str(s).padStart(int(n), c ? cs(c) : ' '); return t.slice(t.length - (n as number)); });
 D('string-pad-right', 's n [char]', 'S padded on the right to N characters.', ([s, n, c]) => str(s).padEnd(int(n), c ? cs(c) : ' ').slice(0, n as number));
 D('string-reverse', 's', 'S reversed.', ([s]) => [...str(s)].reverse().join(''));
 D('string-replace', 's from to', 'S with every FROM replaced by TO.', ([s, f, t]) => str(s).split(str(f)).join(str(t)));
@@ -3810,7 +3924,7 @@ D('vector-copy!', 'to at from [start end]', 'Copy elements of FROM into TO, star
   else for (let i = start; i < end; i++) dest[k + (i - start)] = src[i];
   return UNSPEC;
 });
-D('vector-append', '. vs', 'The vectors joined.', a => ([] as SchemeValue[]).concat(...a.map(v => vec(v))));
+D('vector-append', '. vs', 'The vectors joined.', a => a.flatMap(v => vec(v)));
 D('vector-grow', 'v n', 'A copy of V with room for N elements.', ([v, n]) => { const c = vec(v).slice(); c.length = n as number; return c; });
 D('subvector', 'v start end', 'Part of V.', ([v, a, b]) => vec(v).slice(a as number, b as number));
 D('vector-binary-search', 'v key compare', 'Element matching KEY by COMPARE, or #f.', ([v, k, c]) => { let lo = 0, hi = vec(v).length - 1; while (lo <= hi) { const m = (lo + hi) >> 1, r = callProc(c, [k, (v as SchemeValue[])[m]]); if (r === 0) return (v as SchemeValue[])[m]; if ((r as number) < 0) hi = m - 1; else lo = m + 1; } return false; });
@@ -3853,8 +3967,8 @@ D('hash-table-size', 'table', 'Number of entries.', ([t]) => ht(t).size);
 D('hash-table-keys', 'table', 'List of the keys.', ([t]) => listOf([...ht(t).keys()]));
 D('hash-table-values', 'table', 'List of the values.', ([t]) => listOf([...ht(t).values()]));
 D('hash-table->alist', 'table', 'The entries as an alist.', ([t]) => listOf([...ht(t)].map(([k, v]) => new Pair(k, v))));
-D('hash-table-walk', 'table f', 'Call F with each key and value.', ([t, f]) => { for (const [k, v] of ht(t)) callProc(f, [k, v]); return UNSPEC; });
-D('hash-for-each', 'f table', 'Call F with each key and value.', ([f, t]) => { for (const [k, v] of ht(t)) callProc(f, [k, v]); return UNSPEC; });
+D('hash-table-walk', 'table f', 'Call F with each key and value.', ([t, f]) => { for (const [k, v] of [...ht(t)]) callProc(f, [k, v]); return UNSPEC; });
+D('hash-for-each', 'f table', 'Call F with each key and value.', ([f, t]) => { for (const [k, v] of [...ht(t)]) callProc(f, [k, v]); return UNSPEC; });
 D('hash-map->list', 'f table', 'List of F applied to each key and value.', ([f, t]) => listOf([...ht(t)].map(([k, v]) => callProc(f, [k, v]))));
 D('hash-table-update!', 'table key f [default]', 'Replace the value under KEY with (f value).', ([t, k, f, d]) => { const cur = ht(t).get(k); const base = cur === undefined ? (d === undefined ? (() => { throw err('hash-table-update!: no value for key', k); })() : callProc(d, [])) : cur; (t as Map<SchemeValue, SchemeValue>).set(k, callProc(f, [base])); return UNSPEC; });
 D('hash-table-update!/default', 'table key f default', 'Replace the value under KEY with (f value), starting from DEFAULT.', ([t, k, f, d]) => { const cur = ht(t).get(k); (t as Map<SchemeValue, SchemeValue>).set(k, callProc(f, [cur === undefined ? d : cur])); return UNSPEC; });
@@ -3872,10 +3986,19 @@ D('hash-table-copy', 'table', 'A copy with the same key comparison.', ([t]) => {
 pred('procedure?', x => typeof x === 'function' || x instanceof Param);
 D('values', '. xs', 'Return several values.', a => a.length === 1 ? a[0] : new Values(a));
 D('call-with-values', 'producer consumer', 'Call CONSUMER with the values PRODUCER returns.', ([p, c]) => { const v = callProc(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
+interface EscapeTag { ended: boolean }
+/* A procedure that returns from the call/ec that owns TAG. That call can wait in another thread for a
+   command of this one, whose failure it then sees, so only its end makes the escape an error. */
+const escapeProcedure = (tag: EscapeTag) => named(args => {
+  if (tag.ended) throw new SchemeError('control-error', 'The call this escape returns from has ended');
+  throw new Escape(tag, args);
+}, 'escape');
 D('call/ec', 'f', 'Call F with an escape procedure that returns from this call.', ([f]) => {
-  const tag = {}; const k = named(args => { throw new Escape(tag, args); }, 'escape');
+  const tag: EscapeTag = { ended: false };
   const s = sp;
-  try { return callProc(f, [k]); } catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  try { return callProc(f, [escapeProcedure(tag)]); }
+  catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  finally { tag.ended = true; }
 });
 gdef('call-with-escape-continuation', gref('call/ec'));
 gdef('call-with-current-continuation', gref('call/ec'));
@@ -4263,7 +4386,7 @@ D('string-pad', 's n', 'S padded on the right to N characters.', ([s, n]) => str
 /* format: ~a ~s ~d ~% ~~ (Scheme) and %s %S %d %c %x %f %g %%. */
 function fmt(f: string, args: SchemeValue[]) {
   let k = 0;
-  return f.replace(/~([asd%~])|%(-?)(\d*)(?:\.(\d+))?([sSdcxXofg%])/g, (m: string, t: string | undefined, left: string, w: string, prec: string | undefined, c: string | undefined) => {
+  return f.replace(/~([asd%~])|%(-?)(0?)(\d*)(?:\.(\d+))?([sSdcxXofg%])/g, (m: string, t: string | undefined, left: string, zero: string, w: string, prec: string | undefined, c: string | undefined) => {
     if (t) { if (t === '%') return '\n'; if (t === '~') return '~'; const a = args[k++]; return t === 'a' ? display(a) : t === 's' ? write(a) : display(a); }
     if (c === '%') return '%';
     const a = args[k++]; let out!: string;
@@ -4275,7 +4398,11 @@ function fmt(f: string, args: SchemeValue[]) {
       case 'g': out = String(Number(num(a).toPrecision(prec === undefined ? 6 : Math.max(1, +prec)))); break;
     }
     if (prec && c === 's') out = out.slice(0, +prec);
-    if (w) out = left ? out.padEnd(+w) : out.padStart(+w);
+    if (w) {
+      if (left) out = out.padEnd(+w);
+      else if (zero && 'dxXofg'.includes(c!)) { const sign = out[0] === '-' ? '-' : ''; out = sign + out.slice(sign.length).padStart(+w - sign.length, '0'); }
+      else out = out.padStart(+w);
+    }
     return out;
   });
 }
@@ -4333,7 +4460,6 @@ D('regexp-quote', 's', 'S with regexp metacharacters escaped.', ([s]) => str(s).
 const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => {
   const p = gref(name) as SchemeProcedure; p.gen = gen; p.slicesCalls = true;
 };
-const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
 G('map', function* ([f, ...ls]) {
   if (ls.length === 1) {
     const out = arr(ls[0]);
@@ -4349,7 +4475,7 @@ G('for-each', function* ([f, ...ls]) {
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) yield* applyG(f, nextListRow(ls)); }
   return UNSPEC;
 });
-G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(yield* applyG(f, [x]))); return listOf(out); });
+G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(yield* applyG(f, [x]))) out.push(y); return listOf(out); });
 G('filter-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { const v = yield* applyG(f, [x]); if (v !== false) out.push(v); } return listOf(out); });
 for (const name of ['filter', 'remove']) {
   const keepTrue = name === 'filter';
@@ -4376,8 +4502,8 @@ G('fold', function* ([f, init, ...ls]) {
   }
   return acc;
 });
-G('fold-left', function* ([f, init, l]) { let acc = init; for (const x of arr(l)) acc = yield* applyG(f, [acc, x]); return acc; });
-G('fold-right', function* ([f, init, l]) { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = yield* applyG(f, [a[i], acc]); return acc; });
+G('fold-left', function* ([f, init, ...ls]) { const as = ls.map(l => arr(l)), n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = yield* applyG(f, [acc, ...as.map(a => a[i])]); return acc; });
+G('fold-right', function* ([f, init, ...ls]) { const as = ls.map(l => arr(l)); let acc = init; for (let i = minLen(as) - 1; i >= 0; i--) acc = yield* applyG(f, [...as.map(a => a[i]), acc]); return acc; });
 G('find', function* ([p, l]) { for (const x of arr(l)) if ((yield* applyG(p, [x])) !== false) return x; return false; });
 G('find-tail', function* ([p, l]) { let c = l; while (c instanceof Pair) { if ((yield* applyG(p, [c.car])) !== false) return c; c = c.cdr; } return false; });
 G('any', function* ([p, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = yield* applyG(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
@@ -4397,9 +4523,11 @@ G('hash-table-update!', function* ([t, k, f, d]) { const cur = ht(t).get(k); if 
 G('hash-table-update!/default', function* ([t, k, f, d]) { const cur = ht(t).get(k); (t as Map<SchemeValue, SchemeValue>).set(k, yield* applyG(f, [cur === undefined ? d : cur])); return UNSPEC; });
 G('call-with-values', function* ([p, c]) { const v = yield* applyG(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
 G('call/ec', function* ([f]) {
-  const tag = {}; const k = named(args => { throw new Escape(tag, args); }, 'escape');
+  const tag: EscapeTag = { ended: false };
   const s = sp;
-  try { return yield* applyG(f, [k]); } catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  try { return yield* applyG(f, [escapeProcedure(tag)]); }
+  catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  finally { tag.ended = true; }
 });
 G('dynamic-wind', function* ([b, t, a]) {
   yield* applyG(b, []);

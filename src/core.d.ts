@@ -914,7 +914,7 @@ interface EdBufferBatch {
   seq?: number;
   base?: number;
   ops: EdAppliedOp[];
-  undo: { g: unknown; of?: unknown; ofCid?: unknown; redo?: boolean } & Record<string, unknown>;
+  undo: { g: unknown; of?: unknown; ofCid?: unknown; re?: unknown } & Record<string, unknown>;
 }
 /* Another writer's cursor in a shared buffer (sync.ts). */
 interface EdPresence {
@@ -994,7 +994,7 @@ interface EdBuffer extends SchemeForeign {
   /* the window start it was last shown at (setWindowBuffer) */
   lastStart?: number;
   /* evil-core.ts */
-  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; valid?: () => boolean };
+  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; toEol?: boolean; valid?: () => boolean };
   _lastVer?: number;
   /* sync.ts: a buffer edwind shares */
   shared?: boolean;
@@ -1521,6 +1521,8 @@ interface EdState {
   thisCommand: SchemeValue;
   thisKeys: string;
   cmdSeq: number;
+  /** What went wrong in the user's init.scm: the start's other messages stand below it until the first command. */
+  startError: string | null;
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
@@ -1734,6 +1736,8 @@ interface EdHooks {
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
   recentVisits?: ((verify?: boolean) => string[]) | null;
+  /* the projects FILES belong to, in their order, at most MAX */
+  recentProjects?: ((files: readonly string[], max: number) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean, displayed?: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
@@ -1815,6 +1819,7 @@ interface EdApi {
   allMinibufs(): EdBuffer[];
   renderFrame(f: EdFrame): void;
   rectAt(w: EdWindow, p: number, len: number): { left: number; top: number; width: number; height: number } | null;
+  drawn(s: string): string;
   scheduleRender(): void;
   FRAME_CSS: string;
   /* Replace all closed folds (both offsets must be newlines); read a detached snapshot. */
@@ -1940,7 +1945,7 @@ interface EdApi {
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
-  /** The device key that started this cooperative command, taken once; undefined after any other start or a change of input target. */
+  /** The device key that started this command, taken once; undefined after any other start or a change of input target. */
   takeFreshKey(): EdFreshKey | undefined;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
@@ -2405,7 +2410,7 @@ interface EdSchemeDevelopment {
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
-  recordDefinitions?: (forms: SchemeValue[]) => void;
+  recordDefinitions?: (forms: SchemeValue[], req: EdSchemeRequest) => void;
   highlight(loc: EdSchemeLocation | null): void;
   sourceOrigin(buf: EdBuffer, offset: number, text: string): EdSchemeLocation;
   visitDebugSource(loc: EdSchemeLocation | null, check?: () => void): Promise<boolean>;
@@ -2849,7 +2854,7 @@ interface EdOTBatch {
   len?: number;
   ver?: number;
   cid?: unknown;
-  undo?: { g: unknown; of?: unknown; ofCid?: unknown; redo?: boolean } | null;
+  undo?: { g: unknown; of?: unknown; ofCid?: unknown; re?: unknown } | null;
 }
 interface EdOTError extends Error {
   code: string;

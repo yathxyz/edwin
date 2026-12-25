@@ -94,8 +94,9 @@ atomic with those checks. If another process moves or links a parent during
 creation, directories can be left behind. Pre-create the directories when
 their location must be fixed in advance.
 
-At the start of a heading, `M-RET` inserts a sibling before it; at its physical
-line end it inserts after the entry. In between, it splits the title. Narrowing
+At the start of a heading, or inside its `#` marker, `M-RET` inserts a sibling
+before it; at its physical line end it inserts after the entry. In between, it
+splits the title. Narrowing
 cannot turn a partial title into a complete one: a split is refused if its
 suffix is inaccessible. Evil Normal moves to line end first and enters Insert.
 
@@ -104,6 +105,9 @@ In Insert or Emacs state, `RET` continues a list item outside fenced code using
 of an empty item, it removes two characters of indentation or ends the list.
 `M-RET` instead recognizes a literal Markdown bullet even in a fence, and always
 creates a sibling. Both preserve indentation and count up an ordered marker.
+Before or inside an item's marker, `RET` is a plain line break and `M-RET` inserts
+an empty item above. Where the item's text starts, both put the empty item above,
+so a checkbox stays with its text.
 
 `(markdown-list-continuation [literal?])` reads the physical line at point
 without editing or moving point. It returns `#(sibling-prefix indent-length empty?)`
@@ -161,7 +165,8 @@ virtual name never opens a file. Signature help follows the typing caret.
 In the note or a focused excerpt, `completion-at-point` can apply a server's
 replacement, additional edits (for example an import), and snippet fields.
 Numbered snippet fields are prompted before any text is inserted; `$0` sets
-the final caret inside the expansion.
+the final caret inside the expansion. A function goes in with empty parentheses
+and asks for none of its parameters.
 Use `eglot-rename` for a rename confined to this block and `eglot-code-actions`
 for edit-only actions. Use `eglot-code-action-organize-imports` to request
 import organization from servers that offer it only when asked explicitly.

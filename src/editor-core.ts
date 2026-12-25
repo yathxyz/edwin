@@ -323,7 +323,7 @@ const E = {
   history: [], pendingKeys: '',
   prefixArg: null, keepPrefix: false, uArg: false, uDigits: null, depth: 0,
   lastCommand: false, thisCommand: false, thisKeys: '', killRing: [], killIdx: 0,
-  isearch: null, cursorGoal: null, cmdSeq: 0,
+  isearch: null, cursorGoal: null, cmdSeq: 0, startError: null,
   inhibitRO: false, pasteText: '', timers: new Map(), suppressUndo: false, noUndo: false, running: 0,
 } as Partial<EdState> as EdState;
 
@@ -1112,9 +1112,10 @@ function deleteWindow(w: EdWindow | null, checkpoint = true) {
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
+  const beside = w.parent!.children, i = beside.indexOf(w), next = leaves(beside[i + 1] ?? beside[i - 1])[0];
   detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
-  if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  if (E.sel === w) { E.sel = null; selectWindow(next); }
   Ed.layouts?.changed();
   return true;
 }
@@ -5428,7 +5429,7 @@ function message(s: string) {
     if (s) d.messages.push(s);
     return;
   }
-  E.echo = s;
+  E.echo = E.startError && s !== E.startError ? `${E.startError}\n${s}` : s;
   if (s) appendMessages(s + '\n');
 }
 function appendMessages(text: string, linePrefix = '') {
@@ -5737,7 +5738,7 @@ function changedConfirmation(token: Confirmation): never {
   token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
   return signal('user-error', 'Confirmation target changed');
 }
-/* The device key that started a cooperative command, with the selected buffer as it was then. Only that
+/* The device key that started a command, with the selected buffer as it was then. Only that
    command's own thread can take it, once, and only while nothing changed the input target since. Scheme,
    macros, repeats, timers and injected keys never carry one. */
 let commandKey: EdFreshKey | undefined;
@@ -6437,6 +6438,11 @@ async function specArgs(spec: string, typed?: (text: string) => void, selected?:
    command's synchronous return into a generator or make all commands blocking-I/O contexts. */
 function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue, key?: EdFreshKey) {
   if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle, key, 'owner');
+  if (key) {
+    const state = L.S.threadState!;
+    freshKeys.set(state, key);
+    try { return commandProcedure(f, args, canWait, lifecycle); } finally { freshKeys.delete(state); }
+  }
   if (lifecycle) {
     const leave = lifecycle.bind(L.S.threadState!);
     try { return globalThis.Ed.callDirectCommand(f, args); } finally { leave(); }
@@ -6450,7 +6456,7 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     key?: EdFreshKey, cls?: ThreadClass): Promise<SchemeValue> {
   const state = new L.S.ThreadState(L.cmdName(f));
   if (cls) threadClass.set(state, cls);
-  if (key && canWait) freshKeys.set(state, key);
+  if (key) freshKeys.set(state, key);
   try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
   finally { globalThis.Ed.finishLifecycleTask(state); }
 }
@@ -6889,12 +6895,14 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
-    const len = r.length, end = Math.min(oldLen, len), oe = oldLen - suf;
+    // Go to the first character that differs; text only put back or only taken out is where it was.
+    const len = r.length, end = oldMid && text ? Math.min(oldLen, len) : pre, oe = oldLen - suf;
     while (point < end) {
       const before = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
       if (before !== r.charCodeAt(point)) break;
       point++;
     }
+    if (!excerptGap(r, point)) point--;
   }
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
@@ -7569,7 +7577,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   E.thisCommand = L.cmdSym(def);
   E.thisKeys = keys || '';
   E.cmdSeq++;
-  if (!E.mini && E.depth === 0) E.echo = '';
+  if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
   const before = snap(b), wasActive = b.markActive, pin = b.pin;
   const excerpt = b.excerpt ? outerExcerpt ?? openExcerptCommand(b, E.thisCommand) : undefined;
@@ -7933,7 +7941,10 @@ const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();
 const searchPreviewPaint = new WeakMap<EdWindow, EdSearchPaint>();
 
 /* ---------- redisplay ---------- */
-const esc = (s: string) => s.replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
+/* S as it is drawn. A character that turns the text around it, or breaks its line, would let the screen show another text
+   than the buffer holds: it is drawn as a mark in the one cell it counts for. */
+const drawn = (s: string) => s.replace(/[\u061c\u2028-\u202e\u2066-\u2069]/g, '\ufffd');
+const esc = (s: string) => drawn(s).replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
 const CLS_NAMES = ['', 'cm', 'st', 'pa', 'nu', 'kw', 'fn', 'co', 'qu', 'dc'];
 const FLAG = { REGION: 1, MATCH: 2, LAZY: 4, PAREN: 8, MISMATCH: 16 };
 E.avy = null; E.pulse = null;
@@ -8617,12 +8628,16 @@ function scrollWindow(w: EdWindow, lines: number) {
   w._wrapStart = undefined;
 }
 function onScroll(w: EdWindow) { void w; }
+/* The place of W's text between the first and the last line which narrowing and folds leave to show. */
 function percent(w: EdWindow) {
-  const b = w.buffer, total = lineCountB(b), first = lineNoB(b, w.start), lastShown = w.lastLine || first;
-  if (first <= 1 && lastShown >= total) return 'All';
-  if (first <= 1) return 'Top';
-  if (lastShown >= total) return 'Bot';
-  return Math.round((first - 1) / Math.max(1, total - 1) * 100) + '%';
+  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), e = b.restriction?.e ?? b.rope.length;
+  // A newline ends the last line, it does not begin another.
+  const top = line(1), end = line(vLineNo(b, e > (b.restriction?.s ?? 0) && b.rope.charCodeAt(e - 1) === 10 ? e - 1 : e));
+  const first = lineNoB(b, w.start), lastShown = w.lastLine || first;
+  if (first <= top && lastShown >= end) return 'All';
+  if (first <= top) return 'Top';
+  if (lastShown >= end) return 'Bot';
+  return Math.round((first - top) / Math.max(1, end - top) * 100) + '%';
 }
 function lineHeight() { return metrics(E.sel!).lh; }
 /* Geometry of a window's text view. The style-derived parts (line height, character width,
@@ -9077,7 +9092,7 @@ function modelineElement(w: EdWindow, c: string) {
   const mq = (w._mq || (w._mq = {})) as Record<string, EcTextEl>;
   return mq[c] || (mq[c] = w.ml!.querySelector<EcTextEl>('.' + c)!);
 }
-function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = s; el._t = s; } }
+function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = drawn(s); el._t = s; } }
 const jobMarks = new WeakMap<EdWindow, { layer: HTMLElement; marks: EcTextEl[] }>();
 const paintedJobActivity = new WeakSet<EdWindow>();
 function renderJobActivity(w: EdWindow) {
@@ -9150,7 +9165,7 @@ function putStyle(el: HTMLElement, key: string, value: string) {
    (isearch, ex and minibuffer typing) keep it. The resize observer redraws in between. */
 function setEcho(echo: EcEcho, s: string, html: boolean) {
   if (echo._e === s && echo._eh === html) return false;
-  if (html) echo.innerHTML = s; else echo.textContent = s;
+  if (html) echo.innerHTML = s; else echo.textContent = drawn(s);
   echo._e = s; echo._eh = html; echo._dirty = true;
   return true;
 }
@@ -9222,7 +9237,7 @@ function frameKey(f: EdFrame) {
     const b = w.buffer;
     // A visible occurrence's source faces or lexer can change without changing the layout revision.
     if (b.excerptList) return null;
-    k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
+    k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
@@ -9392,7 +9407,7 @@ globalThis.Ed = {
   clampPoint, restrictBuffer, bufferHandle, frameContext: FS, withCommandFrame,
   trackBufferRow: (b, win, start, end) => (b as Buffer).trackRow(win, start, end),
   isolateYanks, yankState,
-  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, drawn, scheduleRender, FRAME_CSS,
   onSelectedBufferChange, notifySelectedBufferChange,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,

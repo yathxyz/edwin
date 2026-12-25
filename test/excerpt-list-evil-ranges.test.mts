@@ -127,10 +127,10 @@ test('a later refused macro command preserves earlier history and stops the rema
   const source = open('macro-first', 'abc'), other = open('macro-refusal', '😀Y');
   const list = Ed.makeExcerptList('Refused macro', [piece(source, 0, 3), '|', piece(other, 0, 3)]);
   show(list);
-  ev('(evil-set-register #\\q "xlllx2x")');
+  ev('(evil-set-register #\\q "xllrZlx")');
   const before = [groups(source), groups(other)];
   await ed.keys('@ q');
-  assert.match(E.echo, /Unicode scalar/);
+  assert.match(E.echo, /Not enough characters to replace/);
   assert.equal(list.text, 'bc|😀Y');
   assert.deepEqual([groups(source), groups(other)], [before[0] + 1, before[1]]);
   list.pt = 0;
@@ -150,9 +150,9 @@ test('a counted replay of the last Ex command produces one undo step per invocat
   assert.equal(source.text, 'abc\ndef\nghi\n');
 });
 
-for (const kind of ['split scalar', 'late validation', 'ordinary late validation', 'kill-line late validation'] as const) {
+for (const kind of ['late validation', 'ordinary late validation', 'kill-line late validation'] as const) {
   test(`refused deletion (${kind}) preserves registers, kill ring and clipboard`, async () => {
-    const text = kind === 'split scalar' ? '😀x' : 'abc';
+    const text = 'abc';
     const { source, list } = hit('refused-delete', text, 0, text.length);
     const priorWrite = ed.host.setClipboard, priorCheck = Ed.hooks.checkEdit;
     const writes: string[] = [];
@@ -167,16 +167,14 @@ for (const kind of ['split scalar', 'late validation', 'ordinary late validation
         ring: [...E.killRing], clipboard: ed.host.clipboard, writes: [...writes],
       });
       const before = state(), count = groups(source);
-      if (kind !== 'split scalar') {
-        Ed.hooks.checkEdit = (b: Edwin, p: number, n: number, s: string) => {
-          if (b === source) throw new Error('test late refusal');
-          priorCheck?.(b, p, n, s);
-        };
-      }
+      Ed.hooks.checkEdit = (b: Edwin, p: number, n: number, s: string) => {
+        if (b === source) throw new Error('test late refusal');
+        priorCheck?.(b, p, n, s);
+      };
       await ed.keys(kind === 'kill-line late validation' ? 'C-k' : 'x');
       assert.equal(source.text, text);
       assert.equal(groups(source), count);
-      assert.match(E.echo, kind === 'split scalar' ? /Unicode scalar/ : /test late refusal/);
+      assert.match(E.echo, /test late refusal/);
       assert.deepEqual(state(), before);
     } finally {
       Ed.hooks.checkEdit = priorCheck;
@@ -200,6 +198,7 @@ test('a successful Evil delete publishes the same text in a list and its real so
 
 for (const [label, keys, result] of [
   ['delete', 'C-v j d', 'bc\nde\n'],
+  ['delete to the line ends', 'l C-v j D', 'a\na\n'],
   ['case', 'C-v j g U', 'Abc\nAde\n'],
   ['replace', 'C-v j r X', 'Xbc\nXde\n'],
   ['put', '" a p', 'aKbc\naLde\n'],
@@ -221,6 +220,15 @@ for (const [label, keys, result] of [
     assert.equal(other.text, 'XYZ');
   });
 }
+
+for (const key of ['c', 'C']) test(`Visual block ${key} in a list is refused and changes nothing`, async () => {
+  const text = 'abc\nade\n', { source, list } = hit('block-change', text, 0, text.length);
+  show(list);
+  await ed.keys(`l C-v j ${key}`);
+  assert.match(E.echo, /Visit the source/);
+  assert.equal(source.text, text);
+  await ed.keys('ESC');
+});
 
 for (const refusal of ['seam', 'source hook', 'read-only text'] as const) {
   test(`refused visual block delete (${refusal}) publishes neither text nor yank`, async () => {

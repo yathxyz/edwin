@@ -2,7 +2,8 @@
    atomically, and for a big text a line for each later checkpoint with the edits since the one
    before. A session's lock prevents another Edwin from offering a live buffer as a crash recovery. */
 interface NativeRecovery {
-  offer(quiet?: boolean): Promise<number>;
+  offer(): Promise<number>;
+  start(files?: readonly string[]): Promise<void>;
   flush(): void;
   close(): void;
 }
@@ -30,6 +31,18 @@ const pending = new Map<EdBuffer, boolean>();
 const writing = new WeakMap<EdBuffer, Set<() => boolean>>();
 let owner: { id: string; lock: number } | null = null;
 let timer: number | undefined, offering = false, lastError = '';
+/* NAME by its true name, that of its directory when the file itself is gone. */
+function trueFile(name: string) {
+  const file = H.truename(name), dir = H.dirname(file);
+  return H.join(H.truename(dir), file.slice(dir.length).replace(/^\//, ''));
+}
+/* The file of each record that another session left; such a record does not change. */
+const leftFor = new Map<string, string>();
+/* Records asked about at the start or at a visit: that is done once, while recover-unsaved-edits always asks. */
+const asked = new Set<string>();
+let started = false, toldOthers = false;
+/* Buffers visited while no window showed them: they are asked about when one does. */
+const unseen = new WeakSet<EdBuffer>();
 
 function report(error: unknown) {
   const message = Ed.errorText(error);
@@ -176,7 +189,8 @@ async function recover(journal: Journal) {
     try { b = await Ed.openLocalFile(file, false); }
     catch (e) { if (L.isQuit(e)) throw e; }
   }
-  if (b && !b.modified && b.rope.length === text.length && b.text === text) return;
+  // Text that is still what the file holds needs no recovery; the file can have changed under the buffer.
+  if (b && !b.modified && b.disk?.stamp === N.fileStamp(file) && b.rope.length === text.length && b.text === text) return;
   const separate = !b || !current() || !!b.fileFormat?.binary;
   if (separate) {
     const name = `*Recovered ${H.label(file)}*`;
@@ -186,7 +200,7 @@ async function recover(journal: Journal) {
   if (!b) throw new Error(`could not recover ${H.label(file)}`);
   const base = { file, stamp };
   bases.set(b, base);
-  Ed.setWindowBuffer(b);
+  if (!Ed.windowList().some(w => w.buffer === b)) Ed.setWindowBuffer(b);
   Ed.replaceText(b, 0, b.rope.length, text);
   b.pt = 0; b.modified = true;
   snapshot(b, base);
@@ -195,10 +209,11 @@ async function recover(journal: Journal) {
   Ed.scheduleRender();
 }
 
-async function offer(quiet = false) {
+/* Offer the records other sessions left. With FILES (true names) ask only about these, and once. */
+async function offer(files?: readonly string[], quiet = files !== undefined) {
   if (offering || !enabled() || N.lstat(root)?.kind !== 'dir') return 0;
   offering = true;
-  let recovered = 0, offered = false;
+  let recovered = 0, offered = false, others = false;
   try {
     const sessions = new Map<string, string[]>();
     for (const [name] of N.readDir(root)) {
@@ -217,9 +232,18 @@ async function offer(quiet = false) {
         for (const name of records.sort()) {
           const path = H.join(root, name);
           if (!N.lstat(path)) { kept--; continue; }
+          if (quiet && asked.has(path)) continue;
           try {
+            if (files) {
+              if (!leftFor.has(path)) {
+                leftFor.set(path, ''); // an unreadable record is reported once
+                leftFor.set(path, trueFile(decode(path).file));
+              }
+              if (!files.includes(leftFor.get(path)!)) { others = true; continue; }
+            }
             const journal = decode(path);
             offered = true;
+            asked.add(path);
             if (!await Ed.yesOrNo(`Recover unsaved edits for ${H.label(journal.file)}?`)) continue;
             await recover(journal);
             N.remove(path);
@@ -235,6 +259,11 @@ async function offer(quiet = false) {
       }
     }
     if (!offered && !quiet) Ed.message('No unsaved edits to recover');
+    if (others && !toldOthers) {
+      toldOthers = true;
+      Ed.message('An interrupted session left unsaved edits to other files: M-x recover-unsaved-edits');
+      Ed.scheduleRender();
+    }
   } catch (e) { report(e); }
   finally { offering = false; }
   return recovered;
@@ -243,7 +272,7 @@ async function offer(quiet = false) {
 L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved local file edits for crash recovery.');
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
-const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled, logFloor = hooks.logFloor;
+const { edited, visited, wrote, bufferKilled: killed, logFloor, postCommand } = hooks;
 hooks.localSavePending = (b, exact, result) => {
   let active = writing.get(b);
   if (!active) writing.set(b, active = new Set());
@@ -255,12 +284,29 @@ hooks.localSavePending = (b, exact, result) => {
   };
   void result.then(settled, settled);
 };
+hooks.localWriteInPlace = (b, name, stamp) => {
+  if (!enabled() || b.shared || b.directory || !Ed.bufferLive(b)) return;
+  dropPending(b);
+  const base = { file: H.truename(name), stamp };
+  bases.set(b, base);
+  try { snapshot(b, base); } catch (e) { report(e); }
+};
 hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); queue(b); };
 hooks.visited = (b, name, fresh) => {
   visited?.(b, name, fresh);
-  if (!fresh || !enabled() || !fileOf(b)) return;
-  const file = H.truename(name);
-  bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
+  if (!enabled() || !fileOf(b)) return;
+  if (fresh) {
+    const file = H.truename(name);
+    bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
+  }
+  if (started) Ed.deferCommand(async () => {
+    if (Ed.windowList().some(w => w.buffer === b)) await offer([trueFile(name)]); else unseen.add(b);
+  });
+};
+hooks.postCommand = (def, b, failed) => {
+  postCommand?.(def, b, failed);
+  for (const { buffer } of Ed.windowList()) if (unseen.delete(buffer) && fileOf(buffer))
+    Ed.deferCommand(() => offer([trueFile(fileOf(buffer)!)]).then(() => {}));
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
@@ -274,11 +320,11 @@ hooks.wrote = (b, name) => {
     if (!clean) queue(b); // Keep the journal until a snapshot with the new disk baseline is published.
   } else bases.delete(b);
 };
-hooks.localFileRenamed = (b, file, receipt) => {
+hooks.localFileRenamed = (b, file, stamp) => {
   const active = enabled();
   if (!fileOf(b) || (!active && !bases.has(b))) return;
-  // Use the checked destination and receipt, not a second resolution of the name after the move.
-  const base = { file, stamp: receipt.stamp };
+  // Use the checked destination and stamp, not a second resolution of the name after the move.
+  const base = { file, stamp };
   bases.set(b, base);
   if (!active) return;
   try {
@@ -299,7 +345,13 @@ hooks.logFloor = b => Math.min(logFloor?.(b) ?? Infinity, drafts.get(b)?.ver ?? 
 // Suspend and catchable termination need not wait for the debounce timer.
 Ed.host.onSuspend?.(checkpoint);
 globalThis.EdNativeRecovery = {
-  offer, flush: checkpoint,
+  offer: () => offer(), flush: checkpoint,
+  /* At the start ask about FILES, those given to open, or about all when none was. The others are asked about when
+     they are visited. */
+  async start(files) {
+    started = true;
+    await offer(files?.map(trueFile), true);
+  },
   close() {
     clearTimeout(timer);
     timer = undefined;

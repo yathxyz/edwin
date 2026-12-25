@@ -35,7 +35,7 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
   };
   beforeRecovery?.();
   const recovery = vm.createContext({ Ed, L, EdFileCodec, Rope: image.Rope, setTimeout, clearTimeout, crypto: { randomUUID },
-    EdNativeHost: { STATE_DIR: root, join: path.join, truename: files.truename, label: path.basename, resolve: files.resolve },
+    EdNativeHost: { STATE_DIR: root, join: path.join, dirname: path.dirname, truename: files.truename, label: path.basename, resolve: files.resolve },
     __n: native,
   });
   vm.runInContext(coreSource('recovery', fileURLToPath(new URL('../native/js', import.meta.url))).text, recovery);
@@ -108,6 +108,32 @@ for (const mode of ['direct', 'gen'] as const) test(`native edit journal follows
   assert.equal(journal().text, 'shutting down', 'forced flush does not wait for a save');
   recovery.close(); assert.equal(journal().text, 'shutting down');
   stalled.reject(new Error('interrupted')); await assert.rejects(stopped, /interrupted/);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a text is in its recovery record before its file is written in place (${mode})`, async t => {
+  const { root, journal } = fixture(t), local = await localEditor(mode, root), { Ed, L, files, recovery } = local;
+  t.after(() => recovery.close());
+  const file = files.resolve('linked.txt'), other = files.resolve('other.txt');
+  writeFileSync(file, 'original'); writeFileSync(other, 'other');
+  const b = L.call('find-file', [file]), inImage = vm.runInContext('p => Promise.resolve(p())', local.image);
+  let fail = true;
+  Ed.host.files = { ...Ed.host.files, writeCheckedAsync: (name: string, rope: { toString(): string }, format: EdFileFormat | undefined,
+    expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace: () => void) => inImage(async () => {
+    const stamp = files.stamp(name);
+    check(); beforeInPlace();
+    assert.deepEqual(journal(), { file: name, stamp, v: 1, text: rope.toString() });
+    if (fail) throw new Error('no space');
+    return files.writeChecked(name, rope.toString(), format, expected, allowReadOnly);
+  }) };
+  Ed.replaceText(b, 0, b.rope.length, 'the whole text');
+  await assert.rejects(Ed.saveLocalFile(b, false), /no space/);
+  assert.equal(journal().text, 'the whole text', 'a failed write leaves the record');
+  fail = false;
+  Ed.yesOrNo = async () => true;
+  await Ed.saveLocalFile(b, false);
+  assert.equal(files.read(file), 'the whole text'); assert.equal(journal(), null);
+  await L.call('write-file', [other]);
+  assert.equal(files.read(other), 'the whole text'); assert.equal(journal(), null);
 });
 
 test('a checkpoint of a big text writes the edits, not the text', async t => {
@@ -321,3 +347,149 @@ for (const mode of ['direct', 'gen'] as const) {
     });
   }
 }
+
+for (const mode of ['direct', 'gen'] as const) test(`the unsaved edits of files that Dired renames move with them (${mode})`, async t => {
+  const { root } = fixture(t), { Ed, L, files, recovery } = await localEditor(mode, root);
+  t.after(() => recovery.close());
+  Ed.host.files = { ...Ed.host.files, tree: {
+    entry(p: string) {
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      return st ? { kind: st.isDirectory() ? 'dir' : 'file', size: st.size, mtime: 0, mode: 0o644, revision: '' } : null;
+    },
+    rename: renameSync,
+  } };
+  const left = () => readdirSync(path.join(root, 'recovery')).filter(n => n.endsWith('.json'))
+    .map(n => JSON.parse(readFileSync(path.join(root, 'recovery', n), 'utf8'))).map(j => [j.file, j.stamp, j.text]).sort();
+  mkdirSync(path.join(root, 'old')); writeFileSync(path.join(root, 'old/note.txt'), 'disk');
+  for (const name of ['old/fresh.txt', 'old/note.txt']) {
+    const b = L.call('find-file', [path.join(root, name)]);
+    Ed.replaceText(b, 0, b.rope.length, 'draft of ' + name);
+  }
+  recovery.flush();
+  await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), path.join(root, 'old'), path.join(root, 'new')]);
+  const note = path.join(root, 'new/note.txt');
+  assert.deepEqual(left(), [[path.join(root, 'new/fresh.txt'), null, 'draft of old/fresh.txt'], [note, files.stamp(note), 'draft of old/note.txt']]);
+});
+
+for (const [mode, alias] of [['direct', false], ['gen', false], ['direct', true]] as const) test(`a buffer and its unsaved edits stay with their file when Dired moves a relative link to it (${mode}${alias ? ', visited through a linked folder' : ''})`, async t => {
+  const { root, journal } = fixture(t), { Ed, L, files, recovery } = await localEditor(mode, root);
+  t.after(() => recovery.close());
+  Ed.host.files = { ...Ed.host.files, tree: {
+    entry(p: string) {
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      return st ? { kind: st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'file', size: st.size, mtime: 0, mode: 0o644, revision: '' } : null;
+    },
+    rename: renameSync,
+  } };
+  const at = (name: string) => path.join(root, name);
+  mkdirSync(at('sub')); symlinkSync('.', at('alias')); writeFileSync(at('note.txt'), 'disk'); writeFileSync(at('sub/note.txt'), 'another'); symlinkSync('note.txt', at('link.txt'));
+  const b = L.call('find-file', [at(alias ? 'alias/link.txt' : 'link.txt')]);
+  Ed.replaceText(b, 0, b.rope.length, 'draft');
+  recovery.flush();
+  await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), at('link.txt'), at('sub/link.txt')]);
+  assert.deepEqual(journal(), { file: at('note.txt'), stamp: files.stamp(at('note.txt')), v: 1, text: 'draft' });
+  assert.equal(b.file, at('note.txt'));
+  Ed.yesOrNo = async () => assert.fail('the file did not change');
+  await Ed.saveLocalFile(b, false);
+  assert.equal(files.read(at('note.txt')), 'draft'); assert.equal(files.read(at('sub/note.txt')), 'another');
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered for the files given at the start, for others when they are visited, once (${mode})`, async t => {
+  const { root } = fixture(t);
+  const names = ['a.txt', 'b.txt', 'c.txt'].map(n => path.join(root, n)), [a, b, c] = names;
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, L, recovery, files } = await localEditor(mode, root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  for (const file of names) {
+    writeFileSync(file, 'saved\n');
+    const id = randomUUID();
+    writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+    writeFileSync(path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: files.stamp(file), text: 'unsaved ' + path.basename(file) }) + '\n');
+  }
+  const asked: string[] = [];
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  const visit = async (file: string) => { Ed.setWindowBuffer(L.call('find-file', [file])); await Ed.whenIdle(); };
+  await visit(a);
+  await recovery.start([a]); await Ed.whenIdle();
+  assert.deepEqual(asked, ['Recover unsaved edits for a.txt?']);
+  assert.match(Ed.getBuffer('*Messages*').text, /unsaved edits to other files: M-x recover-unsaved-edits/);
+  writeFileSync(path.join(root, 'other.txt'), '');
+  await visit(path.join(root, 'other.txt')); assert.equal(asked.length, 1, 'another file asks nothing');
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return true; };
+  await visit(b);
+  assert.deepEqual(asked.slice(1), ['Recover unsaved edits for b.txt?']);
+  assert.equal(Ed.E.current.file, b); assert.equal(Ed.E.current.text, 'unsaved b.txt');
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  L.call('kill-buffer', [Ed.E.buffers.find((x: { file: string }) => x.file === a)]); await visit(a);
+  assert.equal(asked.length, 2, 'a question answered once is not asked at every visit');
+  await recovery.offer();
+  assert.deepEqual(asked.slice(2).sort(), ['Recover unsaved edits for a.txt?', 'Recover unsaved edits for c.txt?'], 'the command always asks');
+  assert.equal(readFileSync(c, 'utf8'), 'saved\n');
+});
+
+test('a draft that the visited file no longer holds is recovered beside it', async t => {
+  const { root, journal } = fixture(t), file = path.join(root, 'a.txt');
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, L, recovery, files } = await localEditor('direct', root);
+  t.after(() => recovery.close());
+  const left = () => {
+    const id = randomUUID();
+    writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+    writeFileSync(path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: 'older', text: 'draft' }) + '\n');
+  };
+  writeFileSync(file, 'draft'); Ed.setWindowBuffer(L.call('find-file', [file]));
+  Ed.yesOrNo = async () => true;
+  left(); await recovery.offer();
+  assert.equal(journal(), null, 'the file holds the draft'); assert.equal(Ed.getBuffer('*Recovered a.txt*'), null);
+  Ed.yesOrNo = async () => { writeFileSync(file, 'newer text'); return true; };
+  left(); await recovery.offer();
+  assert.equal(Ed.getBuffer('*Recovered a.txt*')?.text, 'draft');
+  assert.equal(journal().text, 'draft'); assert.equal(files.read(file), 'newer text');
+});
+
+test('unsaved edits are offered when a buffer opened unseen is shown, for a deleted file through a link, and stay in its window', async t => {
+  const { root } = fixture(t), at = (n: string) => path.join(root, n);
+  mkdirSync(at('recovery')); mkdirSync(at('dir'));
+  const { Ed, L, recovery, files } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  symlinkSync(at('dir'), at('link'));
+  writeFileSync(at('unseen.txt'), 'saved\n'); writeFileSync(at('list.txt'), 'list\n');
+  for (const file of [at('unseen.txt'), at('dir/gone.txt')]) {
+    const id = randomUUID();
+    writeFileSync(at(`recovery/${id}.lock`), '');
+    writeFileSync(at(`recovery/${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: files.stamp(file), text: 'unsaved' }) + '\n');
+  }
+  const asked: string[] = [];
+  let answer = false;
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return answer; };
+  await recovery.start([]);
+  Ed.visit(at('link/gone.txt')); await Ed.whenIdle();
+  assert.deepEqual(asked.splice(0), ['Recover unsaved edits for gone.txt?']);
+
+  Ed.visit(at('unseen.txt'), false); Ed.visit(at('list.txt')); await Ed.whenIdle();
+  assert.deepEqual(asked, []);
+  answer = true;
+  L.evalText(`(let ((w (selected-window))) (split-window-below) (other-window 1) (find-file "${at('unseen.txt')}") (select-window w))`);
+  await Ed.whenIdle();
+  assert.deepEqual(asked, ['Recover unsaved edits for unseen.txt?']);
+  assert.deepEqual([...Ed.windowList()].map((w: { buffer: { text: string } }) => w.buffer.text), ['list\n', 'unsaved']);
+});
+
+test('unsaved edits are offered when a buffer opened unseen is first switched to', async t => {
+  const { root } = fixture(t), at = (n: string) => path.join(root, n), id = randomUUID();
+  const { Ed, L, recovery, files } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  mkdirSync(at('recovery')); writeFileSync(at('unseen.txt'), 'saved\n');
+  writeFileSync(at(`recovery/${id}.lock`), '');
+  writeFileSync(at(`recovery/${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file: at('unseen.txt'), stamp: files.stamp(at('unseen.txt')), text: 'unsaved' }) + '\n');
+  const asked: string[] = [];
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  await recovery.start([]);
+  const b = Ed.visit(at('unseen.txt'), false); await Ed.whenIdle();
+  assert.deepEqual(asked, []);
+  for (let i = 0; i < 2; i++) {
+    L.evalText(`(define-command (show-unseen) (interactive) (switch-to-buffer "${b.name}"))`);
+    await Ed.runCommand(L.intern('show-unseen')); await Ed.whenIdle();
+    assert.deepEqual(asked, ['Recover unsaved edits for unseen.txt?']);
+  }
+});

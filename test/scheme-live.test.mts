@@ -389,3 +389,15 @@ test('preview handles cycles, depth, and long values without executing record pr
   assert.match(S.writePreview(S.evalString('(make-sample)')), /sample/);
   assert.equal(S.evalString('printer-calls'), 0);
 });
+
+test('a do loop runs its test once for each step, also when its time slice ends', () => {
+  const S = setup();
+  const live = session(S, `(let ((tests 0))
+    (do ((n 0 (+ n 1))) ((begin (set! tests (+ tests 1)) (= n 20000)) tests)))`);
+  live.ts.liveEvaluation = false;
+  live.ts.sliceEnd = 0;
+  let r = live.next(), slices = 0;
+  for (; !r.done; r = live.next()) { assert.equal(r.value, S.PREEMPT); slices++; }
+  assert.ok(slices > 1);
+  assert.equal(r.value, 20001);
+});

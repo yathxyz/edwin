@@ -454,9 +454,33 @@ pub fn mkdirs(p: &Path, mode: u32) -> std::io::Result<()> {
         .create(p)
 }
 
-/// Copy a file, a symbolic link (as a link) or a directory with everything in it. Every name is made new,
-/// so nothing is overwritten; a socket, a device or a pipe is refused.
+/// Copy a file, a symbolic link (as a link) or a directory with everything in it; a socket, a device or a pipe
+/// is refused.
 pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
+    publish_copy(dst, |part| copy_entry(src, part))
+}
+
+/// Copy an open file to the new name `dst`.
+pub(super) fn copy_bytes(from: &mut std::fs::File, dst: &Path, mode: u32) -> std::io::Result<()> {
+    publish_copy(dst, |part| copy_file(from, part, mode))
+}
+
+/// Make a copy under a name of its own beside `dst`, which it takes only once it is whole and never from another
+/// entry. A copy that fails leaves nothing behind, and nothing of another program's can be in what is removed.
+fn publish_copy(dst: &Path, make: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    // Said before the work; take_name has the last word.
+    if std::fs::symlink_metadata(dst).is_ok() { return Err(Error::from_raw_os_error(libc::EEXIST)) }
+    let random = getrandom::u64().map_err(|e| Error::other(e.to_string()))?;
+    let part = dst.with_file_name(super::checked::stage_name(random));
+    let copied = make(&part).and_then(|()| match rename_new(&part, dst) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => take_name(&part, dst),
+        renamed => renamed,
+    });
+    if copied.is_err() { let _ = remove_copy(&part); }
+    copied
+}
+
+fn copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(src)?;
     let t = m.file_type();
     if t.is_symlink() {
@@ -466,20 +490,50 @@ pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
         std::fs::DirBuilder::new().mode(0o700).create(dst)?;
         for ent in std::fs::read_dir(src)? {
             let ent = ent?;
-            copy_into(&ent.path(), &dst.join(ent.file_name()))?;
+            copy_entry(&ent.path(), &dst.join(ent.file_name()))?;
         }
         std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
     } else if t.is_file() {
-        let mut from = std::fs::File::open(src)?;
-        let mut to = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(m.mode() & 0o777)
-            .open(dst)?;
-        std::io::copy(&mut from, &mut to).map(|_| ())
+        copy_file(&mut std::fs::File::open(src)?, dst, m.mode() & 0o777)
     } else {
-        Err(std::io::Error::other("Not a file, a link or a directory"))
+        Err(Error::other("Not a file, a link or a directory"))
     }
+}
+
+fn copy_file(from: &mut std::fs::File, dst: &Path, mode: u32) -> std::io::Result<()> {
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(dst)?;
+    std::io::copy(from, &mut to).map(drop)
+}
+
+/// Remove part of a copy, whose directories can have their source's permissions already.
+fn remove_copy(path: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_dir() { return std::fs::remove_file(path) }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    for ent in std::fs::read_dir(path)? { remove_copy(&ent?.path())?; }
+    std::fs::remove_dir(path)
+}
+
+/// Rename, but never over another entry.
+fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both names are NUL terminated.
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) };
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// The same on a file system without such a rename (NFS): take the name with an empty entry and replace that.
+fn take_name(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(src)?.is_dir() {
+        std::fs::create_dir(dst)?; // A directory is never renamed over one that has entries.
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    }
+    std::fs::rename(src, dst)
 }
 
 // Linux exposes a pinned directory as a path, so Rust's no-follow recursive removal can use
@@ -513,14 +567,8 @@ pub fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str, copy:
     let (_parent, src) = listed_source(path, parent, entry)?;
     // POSIX rename/unlink commit by name, not inode: the pinned parent cannot be
     // redirected, but a concurrent exchange after the final lstat cannot be ruled out.
-    if !copy {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let src = CString::new(src.as_os_str().as_bytes())?;
-        let dst = CString::new(dst.as_os_str().as_bytes())?;
-        // Never replace a destination that appeared since Dired chose the name.
-        let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) };
-        return if r == 0 { Ok(()) } else { Err(Error::last_os_error()) };
-    }
+    // Never replace a destination that appeared since Dired chose the name.
+    if !copy { return rename_new(&src, dst) }
     let m = std::fs::symlink_metadata(&src)?;
     if m.is_symlink() {
         let link = std::fs::read_link(&src)?;
@@ -532,8 +580,7 @@ pub fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str, copy:
     if listed_revision(&m) != entry { return Err(Error::other("Listed directory changed")); }
     if m.is_dir() { return copy_into(&PathBuf::from(format!("/proc/self/fd/{}/.", fd.as_raw_fd())), dst); }
     if !m.is_file() { return Err(Error::other("Not a regular file")); }
-    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(dst)?;
-    std::io::copy(&mut fd, &mut out).map(|_| ())
+    copy_bytes(&mut fd, dst, m.mode() & 0o777)
 }
 
 #[cfg(target_os = "linux")]
@@ -1285,6 +1332,59 @@ pub fn wait(timeout: i32) -> Ready {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_copy_that_fails_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("edwin-failed-copy-{}", std::process::id()));
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a"), "a").unwrap();
+        std::fs::write(src.join("sub/b"), "b").unwrap();
+        let _socket = UnixListener::bind(src.join("sub/socket")).unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        assert!(!dst.exists(), "part of a tree was left");
+        // Reading a directory fails once the new file is made, as a full disk does.
+        assert!(copy_bytes(&mut std::fs::File::open(&src).unwrap(), &dst, 0o600).is_err());
+        assert!(!dst.exists(), "part of a file was left");
+        // What was there before is not the copy's to remove.
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(dst.join("kept"), "").unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        assert!(copy_into(&src.join("a"), &dst.join("kept")).is_err());
+        assert!(dst.join("kept").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_removes_read_only_directories_and_nothing_of_another_program() {
+        let dir = std::env::temp_dir().join(format!("edwin-failed-copy-private-{}", std::process::id()));
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        let mode = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::create_dir_all(src.join("locked")).unwrap();
+        std::fs::write(src.join("locked/a"), "a").unwrap();
+        mode(&src.join("locked"), 0o555);
+        // Another program takes the name while the copy is made.
+        let copied = publish_copy(&dst, |part| {
+            copy_entry(&src, part)?;
+            assert!(!dst.exists(), "part of a copy had the name");
+            std::fs::create_dir(&dst)?;
+            std::fs::write(dst.join("other"), "kept")
+        });
+        assert!(copied.is_err());
+        assert_eq!(std::fs::read(dst.join("other")).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "part of a tree was left");
+        assert!(take_name(&src.join("locked/a"), &dst.join("other")).is_err());
+        assert_eq!(std::fs::read(dst.join("other")).unwrap(), b"kept");
+        std::fs::remove_dir_all(&dst).unwrap();
+
+        copy_into(&src, &dst).unwrap();
+        assert_eq!(std::fs::metadata(dst.join("locked")).unwrap().mode() & 0o777, 0o555);
+        take_name(&dst, &dir.join("moved")).unwrap();
+        assert!(dir.join("moved/locked/a").exists() && !dst.exists());
+        mode(&dir.join("moved/locked"), 0o755);
+        mode(&src.join("locked"), 0o755);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn terminal_input_is_delivered_while_compile_offer_is_pending() {

@@ -4021,6 +4021,8 @@ Ed.blockingEditorPrimitive('%symbol-completing-read', 'PROMPT HISTORY QUERY ANNO
 const COMPLETION_MAX = 5000, COMPLETION_SHOWN = 200, COMPLETION_TEXT_MAX = 10_000, COMPLETION_EDITS_MAX = 100, LABEL_MAX = 200, ANN_MAX = 80, WORD_MAX = 256;
 /* LSP's CompletionItemKind, the annotation of an item with no detail. */
 const KINDS = ['', 'text', 'method', 'function', 'constructor', 'field', 'variable', 'class', 'interface', 'module', 'property', 'unit', 'value', 'enum', 'keyword', 'snippet', 'color', 'file', 'reference', 'folder', 'enum member', 'constant', 'struct', 'event', 'operator', 'type parameter'];
+/* The kinds whose snippet may be a call. */
+const CALLED = ['method', 'function', 'constructor', 'class', 'enum member', 'struct'];
 type LspPos = { line: number; character: number };
 type LspRange = { start: LspPos; end: LspPos };
 /* An item as kept: its label (made fit for the popup), what it is matched by (its filterText, else label, in lower
@@ -4028,7 +4030,7 @@ type LspRange = { start: LspPos; end: LspPos };
    word before point), its other edits (e.g. an import) and its annotation. */
 interface CompletionItem {
   label: string; key: string; sort: string; text: string; range: LspRange | null; replace?: LspRange;
-  extra: { range: LspRange; newText: string }[]; ann: string; snippet?: boolean; readOnly?: boolean;
+  extra: { range: LspRange; newText: string }[]; ann: string; snippet?: boolean; called?: boolean; readOnly?: boolean;
 }
 /* A server's answer: the buffer, point when it was asked (REQ), the word's start there (START) and the word up to
    point then (HEAD); the text the server held (TEXT), its items in order and whether the server says typing more
@@ -4131,6 +4133,25 @@ function renderSnippet(parts: SnippetParts, fields: Snippet['fields'], answers?:
 
 function completionSnippet(it: CompletionItem) {
   return it.snippet ? parseSnippet(it.text) ?? refuseItem('read-only (unsupported snippet syntax)') : null;
+}
+
+/* A call goes in with its parentheses empty: the server's parameters are for reading (the popup and signature
+   help show them), not text to delete. Point stands between them when it takes something, else after them; only
+   the name goes in when NEXT, the text after it, opens a call already. Null: IT is not a call. */
+const CALL = /^([^\s()$<\\]+)(<\$[^()]*>)?\(([^]*)\)([;,]?)(?:\$0|\$\{0\})?$/;
+function callText(it: CompletionItem, next: string) {
+  const m = it.called ? CALL.exec(it.text) : null;
+  if (!m) return null;
+  const [, name, types, args, end] = m;
+  if (next === '(') return { text: name, caret: name.length };
+  const text = name + (types ? '<>()' : '()') + end;
+  return { text, caret: types || args ? name.length + 1 : text.length };
+}
+function completionText(it: CompletionItem, next: string) {
+  const call = callText(it, next);
+  if (call) return call;
+  const snippet = completionSnippet(it);
+  return snippet ? renderSnippet(snippet.parts, snippet.fields) : { text: it.text, caret: it.text.length };
 }
 
 /* A mirror can reach a default outside its original branch. Follow each shared default once, even
@@ -4255,7 +4276,7 @@ function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): Completi
       extra.push({ range, newText });
     }
   }
-  return { label, key, sort, text, range, replace, extra, ann, snippet: o.insertTextFormat === 2 };
+  return { label, key, sort, text, range, replace, extra, ann, snippet: o.insertTextFormat === 2, called: CALLED.includes(kind) };
 }
 /* The answer RES (a list of items, or a CompletionList) to a request about B at REQ, the word from START, the
    server holding TEXT: its items by sortText, then label. */
@@ -4359,8 +4380,7 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
     ms = at(r.start.line, r.start.character, true); me = at(r.end.line, r.end.character, true);
     if (ms < 0 || me < 0) refuseItem('its edit has an invalid UTF-16 position');
   }
-  const snippet = completionSnippet(it);
-  const { text, caret } = snippet ? renderSnippet(snippet.parts, snippet.fields) : { text: it.text, caret: it.text.length };
+  const { text, caret } = completionText(it, b.rope.charAt(me + typed));
   if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
   /* in the text as it is now: before the item's range as the server had it, after it moved on by what was typed */
   /* RANK: 0 an other edit before the item's text, 1 the item's, 2 one after it; I the server's order */
@@ -4422,15 +4442,15 @@ function completionRanges(t: BodyEdit | ListEdit, prefix: number, it: Completion
     }
     if (e <= start) point += newText.length + s - e;
   }
-  return { range, point };
+  return { range, point, next: documentBuffer(t.target).rope.charAt(end) };
 }
 async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, view: EdBuffer) {
   checkBodyEdit(t, view);
   Ed.checkRO(view);
   if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
-  const { range, point } = completionRanges(t, prefix, it);
-  const snippet = completionSnippet(it);
-  const { text, caret } = snippet ? await readCompletionSnippet(t, view, snippet) : { text: it.text, caret: it.text.length };
+  const { range, point, next } = completionRanges(t, prefix, it);
+  const call = callText(it, next), snippet = call ? null : completionSnippet(it);
+  const { text, caret } = call ?? (snippet ? await readCompletionSnippet(t, view, snippet) : { text: it.text, caret: it.text.length });
   if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
   applyBodyEdits(t, [...it.extra, { range, newText: text }], view);
   Ed.afterTextPublication(view, () => { view.pt = point + caret; });
@@ -4506,8 +4526,7 @@ async function askListCandidates(c: ListCompletion, pending?: CompletionAsk) {
     return showAnswer({ ...a, start: displayStart }, b, !!pending, async (it, view) => {
       if (view !== b) return refuseItem('its excerpt or window changed');
       checkListEdit(t);
-      const { range, point } = completionRanges(t, start, it), snippet = completionSnippet(it);
-      const { text, caret } = snippet ? renderSnippet(snippet.parts, snippet.fields) : { text: it.text, caret: it.text.length };
+      const { range, point, next } = completionRanges(t, start, it), { text, caret } = completionText(it, next);
       if (!textGap(text, caret)) return refuseItem('its final tabstop splits a Unicode character or CRLF');
       applyListWorkspaceEdit(t, { changes: { [t.doc.uri]: [...it.extra, { range, newText: text }] } }, point + caret);
     });

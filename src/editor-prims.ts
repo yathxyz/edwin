@@ -112,10 +112,19 @@ D('following-char', '', 'Character after point, or #f.', () => { const b = cur()
 D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > (b.restriction?.s ?? 0) ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
 D('bobp', '', 'Non-nil at the beginning of the buffer.', () => bool(cur().pt === (cur().restriction?.s ?? 0)));
 D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur().restriction?.e ?? cur().rope.length)));
-D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === 0 || b.rope.at(b.pt - 1) === '\n'); });
-D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === b.rope.length || b.rope.at(b.pt) === '\n'); });
-D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.bol(b.rope, b.pt) + 1; b.pt = save; return r; });
-D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.eol(b.rope, b.pt) + 1; b.pt = save; return r; });
+D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.s ?? 0) || b.rope.at(b.pt - 1) === '\n'); });
+D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.e ?? b.rope.length) || b.rope.at(b.pt) === '\n'); });
+function physicalLineEdge(n: SchemeValue, edge: typeof Ed.bol) {
+  const b = cur(), save = b.pt;
+  forwardLine(b, optNum(n, 1) - 1);
+  const at = edge(b.rope, b.pt) + 1;
+  b.pt = save;
+  return at;
+}
+D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => Ed.clampPoint(cur(), physicalLineEdge(n, Ed.bol) - 1) + 1);
+D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => Ed.clampPoint(cur(), physicalLineEdge(n, Ed.eol) - 1) + 1);
+D('%physical-line-start', '&optional N', 'Position of the start of the line (N-1 lines away), even where narrowing hides it.', ([n]) => physicalLineEdge(n, Ed.bol));
+D('%physical-line-end', '&optional N', 'Position of the end of the line (N-1 lines away), even where narrowing hides it.', ([n]) => physicalLineEdge(n, Ed.eol));
 alias('pos-bol', 'line-beginning-position'); alias('pos-eol', 'line-end-position');
 D('line-number-at-pos', '&optional POS ABSOLUTE?', 'Line number of POS. ABSOLUTE? permits positions outside the restriction.', ([p, absolute]) => {
   const b = cur(), at = L.absent(p) ? b.pt : truthy(absolute) ? num(p) - 1 : pos(b, p);
@@ -911,6 +920,10 @@ D('get-buffer-create', 'NAME', 'The buffer named NAME, created if needed.', ([n]
 D('bufferp', 'OBJECT', 'Non-nil if OBJECT is a buffer.', ([b]) => bool(b instanceof Ed.Buffer));
 D('buffer-list', '', 'List of all live buffers.', () => listOf(E.buffers.slice()));
 D('other-buffer', '', 'The buffer the selected window would switch to by default.', () => Ed.otherBuffer());
+D('%last-file-buffer', '', 'The file or page the selected window showed before this one, else the one the frame did, or #f.', () => {
+  const named = (b: EdBuffer) => b !== E.win && Ed.bufferLive(b) && (!!b.file || !/^[ *]/.test(b.name));
+  return E.sel!.prev.find(named) ?? E.buffers.find(named) ?? false;
+});
 D('buffer-completion-names', '', 'Names of live, non-internal buffers, in buffer-list order.', () => Ed.bufferNames());
 D('command-completion-names', '', 'Names of commands in completion order.', () => Ed.commandNames());
 D('buffer-completion-annotation', 'NAME', 'Minibuffer annotation for a buffer name.', ([name]) => Ed.annotateBuffer(str(name)));
@@ -1329,7 +1342,7 @@ Ed.lifecycleOps.rename = (b, options, ctx) => {
     const next = fileLabel(dst);
     if (b.name === label && (label === src || label === fileLabel(src)) && !Ed.getBuffer(next)) b.name = next;
     let warning = durabilityWarning;
-    try { Ed.hooks.localFileRenamed?.(b, dst, receipt); }
+    try { Ed.hooks.localFileRenamed?.(b, dst, receipt.stamp); }
     catch (e) {
       const recovery = `File moved, but edit recovery could not be updated: ${e instanceof Error ? e.message : Ed.errorText(e)}`;
       warning = warning ? `${warning}. ${recovery}` : recovery;
@@ -2981,7 +2994,8 @@ function writeLocalFile(b: EdBuffer, file: string, permit: LocalSavePermit, allo
   let result: Promise<void> | undefined;
   if (files.writeCheckedAsync) {
     const rope = b.rope.fork();
-    result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
+    const beforeInPlace = () => Ed.hooks.localWriteInPlace?.(b, file, expected.kind === 'file' ? expected.stamp : null);
+    result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch, beforeInPlace)
       .then(saved => install(saved, rope), e => checkedWriteError(file, e));
   } else {
     dispatch();
@@ -4616,6 +4630,12 @@ Ed.prepareBrowserConfig = async () => {
 };
 const savedConfig = (name: string) => host.asyncFiles ? browserConfig.get(name)?.text ?? null
   : host.files ? null : Ed.Store.get(name);
+D('%own-init-file', '', "The name of the user's init.scm when the current buffer shows a shipped file that cannot be saved, else #f. Its directory is made when missing, as a file is visited only in one that exists.", () => {
+  const { dirs, files } = host;
+  if (cur().shippedConfig === undefined || cur().file || !dirs || !files) return false;
+  if (!files.exists(dirs.config)) files.tree?.mkdir(dirs.config);
+  return files.label(`${dirs.config}/init.scm`);
+});
 const missingConfig = (name: string) => `Missing shipped Scheme file: ${name}`;
 function loadConfig(name: string, lazy?: string | boolean) {
   const saved = savedConfig(name), orig = shipped(name);
@@ -4653,7 +4673,20 @@ Ed.loadDeferredConfig = loadDeferredConfig;
 function loadUserInit() {
   const text = host.userConfig('init.scm');
   if (text === null || text === undefined) return null;
-  try { evalText(text, '~/.config/edwin/init.scm'); return null; } catch (e) { return `Error in ~/.config/edwin/init.scm: ${Ed.errorText(e)}`; }
+  const file = '~/.config/edwin/init.scm', forms = L.S.reader(text, file), errors: string[] = [];
+  /* A form that fails does not stop those after it; one that cannot be read ends the file. */
+  for (let more = true; more;) {
+    let at = forms.pos;
+    more = false;
+    try {
+      if (forms.done) break;
+      at = forms.pos;
+      const form = forms.form();
+      more = true;
+      L.resetOps(); L.ev(form);
+    } catch (e) { errors.push(`Error in ${file}, line ${text.slice(0, at).split('\n').length}: ${Ed.errorText(e)}`); }
+  }
+  return errors.join('\n') || null;
 }
 function resetConfig() {
   for (const [name] of CONFIG) {
@@ -4799,7 +4832,12 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
   if (bootErrors.length) bootErrors.forEach(e => Ed.message(e));
-  else Ed.message(savedConfig('init.scm') !== null ? 'Loaded your saved init.scm. :h shows the key reference.' : 'Welcome to Edwin. :h shows the key reference; C-z toggles Emacs keys.');
+  else if (savedConfig('init.scm') !== null) Ed.message('Loaded your saved init.scm. :h shows the key reference.');
+  else {
+    /* In a terminal C-z suspends (Ed.hooks.beforeUserInit). */
+    const key = Ed.whereIs(intern('evil-emacs-state'), ['evil-normal-state-map', 'evil-motion-state-map'].map(m => L.get(m) as EdKeymap))[0] ?? 'M-x evil-toggle-emacs-state';
+    Ed.message(`Welcome to Edwin. :h shows the key reference; ${key} toggles Emacs keys.`);
+  }
   applyInitialScratchOptions();
   if (!opts.deferUserInit && !deferScratchMode) prepareBuffer(scratch);
   if (opts.frame) wire(opts.frame);

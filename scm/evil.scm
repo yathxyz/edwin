@@ -13,6 +13,7 @@
 ;;   <r>  BEG END only               <C>  a character typed next
 ;;   <L>  BEG END of the ex range, by default the current line
 ;;   <%>  the same, by default the whole buffer
+;;   <%?> the same, by default #f and #f
 ;;   <a>  the ex argument            <!>  #t after a !
 ;;
 ;; TYPE is exclusive, inclusive, line or block.  BEG and END are
@@ -103,7 +104,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 
 (define (evil--empty-line?)
   "#t if point is on an empty line."
-  (save-excursion (beginning-of-line) (or (eobp) (eqv? (char-after) #\newline))))
+  (save-excursion (beginning-of-line) (= (point) (text--content-end (line-end-position)))))
 
 (define (evil--blank-line?)
   "#t if the line at point holds only blanks."
@@ -176,16 +177,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 (evil-define-motion (evil-backward-char count)
   "Move left COUNT characters, staying on this line (h)."
   (let ((bol (max (point-min) (line-beginning-position))))
-    (when (<= (point) bol) (signal 'beginning-of-line))
+    (when (and (<= (point) bol) (not (evil-operator-state?))) (signal 'beginning-of-line))
     (goto-char (grapheme-offset-position (point) (- (or count 1)) bol))))
 
 (evil-define-motion (evil-forward-char count)
   "Move right COUNT characters, staying on this line (l)."
   (let* ((eol (min (point-max) (text--content-end (line-end-position))))
          (bol (max (point-min) (line-beginning-position)))
-         (limit (if (or (evil-operator-state?) (evil-insert-state?)) eol
+         (limit (if (or (evil-operator-state?) (evil-insert-state?) (evil-visual-state?)) eol
                     (grapheme-offset-position eol -1 bol))))
-    (when (>= (point) limit) (signal 'end-of-line))
+    (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
 (define (evil--line-move count #!optional noerror kind)
@@ -210,8 +211,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                    (beg (vector-ref row 0))
                    (last-char (and (= p end) (> end beg)
                                    (or (equal? end (vector-ref row 2))
-                                       (evil-normal-state?) (evil-motion-state?)
-                                       (and (evil-visual-state?) (not (eq? goal 'end)))))))
+                                       (evil-normal-state?) (evil-motion-state?)))))
               (goto-char (if last-char (grapheme-offset-position end -1 beg) p))
               (unless (evil-operator-state?)
                 (window-goal-column kind (if (eq? goal 'end) 'end (vector-ref row 3))))
@@ -242,8 +242,9 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   "Move up COUNT displayed rows, keeping the display column (gk)."
   (evil--line-move (- (motion--count count)) #f 'screen))
 
-(for-each (lambda (motion) (set-procedure-property! motion 'keeps-row-goal #t))
-          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line))
+(for-each (lambda (command) (set-procedure-property! command 'keeps-row-goal #t))
+          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line
+                evil-visual-char evil-visual-line evil-visual-block))
 
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
@@ -313,13 +314,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 ;; characters.  A WORD is any run of non-blank characters.  An empty line
 ;; counts as a word too.
 
+(define (evil--word-gap? big)
+  "#t on a blank or a line end that is not an empty line."
+  (and (memv (evil--cls #f big) '(0 3)) (not (and (bolp) (evil--empty-line?)))))
+
 (define (evil--forward-word-begin-1 big)
   (let ((c (evil--cls #f big)))
     (cond ((memv c '(1 2))
            (while (and (not (eobp)) (= (evil--cls #f big) c)) (forward-char 1)))
-          ((= c 3) (forward-char 1)))
-    (while (and (not (eobp))
-                (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+          ((and (bolp) (evil--empty-line?)) (forward-line 1)))
+    (while (and (not (eobp)) (evil--word-gap? big))
       (forward-char 1))))
 
 (define (evil--forward-word-end-1 big)
@@ -331,39 +335,45 @@ never runs past the last word's end onto the final newline."
     (if (eobp)
         (goto-char start)
         (let ((c (evil--cls #f big)))
-          (while (and (< (+ (point) 1) (point-max)) (= (evil--cls (+ (point) 1) big) c))
-            (forward-char 1))))))
+          (let loop ((last (point)))
+            (forward-char 1)
+            (if (and (not (eobp)) (= (evil--cls #f big) c)) (loop (point)) (goto-char last)))))))
 
 (define (evil--backward-word-begin-1 big)
   (unless (bobp) (backward-char 1))
-  (while (and (not (bobp))
-              (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+  (while (and (not (bobp)) (evil--word-gap? big))
     (backward-char 1))
   (let ((c (evil--cls #f big)))
     (when (memv c '(1 2))
       (while (and (not (bobp)) (= (evil--cls (- (point) 1) big) c)) (backward-char 1)))))
 
 (define (evil--backward-word-end-1 big)
-  (let ((c (evil--cls #f big)))
+  (let ((c (evil--cls #f big)) (empty? (and (bolp) (evil--empty-line?))))
     (when (memv c '(1 2))
-      (while (and (not (bobp)) (= (evil--cls #f big) c)) (backward-char 1))))
-  (while (and (not (bobp))
-              (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+      (while (and (not (bobp)) (= (evil--cls #f big) c)) (backward-char 1)))
+    ;; Leave an empty line, which is a word of its own.
+    (when (and empty? (not (bobp))) (backward-char 1)))
+  (while (and (not (bobp)) (evil--word-gap? big))
     (backward-char 1)))
 
 (evil-define-motion (evil-forward-word-begin count #!optional big)
   "Move to the start of the COUNTth next word (w).
-After an operator, a word at the end of a line stops at the line end, as in Vim."
+After an operator, a word at the end of a line stops at the line end, and an empty line
+at the start of the next one, as in Vim."
   (when (eobp) (signal 'end-of-buffer))
   (let ((n (or count 1)))
     (dotimes (i n)
       (let ((start (point)) (line (line-number-at-pos)))
         (evil--forward-word-begin-1 big)
         (when (and (= i (- n 1)) (evil-operator-state?)
-                   (> (line-number-at-pos) line)
-                   (< start (save-excursion (goto-char start) (line-end-position))))
+                   (> (line-number-at-pos) line))
           (goto-char start)
-          (end-of-line))))))
+          (goto-char (text--content-end (line-end-position)))
+          (when (= (point) start) (forward-line 1)))))
+    ;; The place after a final newline is not a Vim line: stay on the last character, or after it for an operator.
+    (when (and (eobp) (bolp) (not (bobp)))
+      (goto-char (text--content-end (- (point) 1)))
+      (unless (or (bolp) (evil-operator-state?)) (backward-char 1)))))
 
 (evil-define-motion (evil-forward-WORD-begin count)
   "Move to the start of the COUNTth next WORD (W)."
@@ -554,6 +564,16 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (interactive "<C>")
   (evil-set-marker char))
 
+(evil-define-command (evil-goto-last-change count)
+  "Go to an older place in this buffer's list of changes (g;)."
+  (interactive "<c>")
+  (goto-char (%change-position (- (or count 1)))))
+
+(evil-define-command (evil-goto-last-change-reverse count)
+  "Go to a newer place in this buffer's list of changes (g,)."
+  (interactive "<c>")
+  (goto-char (%change-position (or count 1))))
+
 (evil-define-motion (evil-goto-mark char)
   "Move to mark CHAR (`).  `` goes back to where the last jump started."
   (interactive "<C>") #:jump
@@ -576,8 +596,15 @@ With COUNT, move to COUNT percent of the way through the buffer."
       (while (and (not (bobp))
                   (eq? (save-excursion (forward-line -1) (evil--blank-line?)) blank))
         (forward-line -1))
-      (let ((beg (point)))
-        (dotimes (_ (if outer (* 2 n) n))
+      (let ((beg (point)) (runs (if outer (* 2 n) n)))
+        (dotimes (i runs)
+          ;; No blank lines after the last paragraph: take the ones before it.
+          (when (and outer (not blank) (eobp) (= i (- runs 1)))
+            (goto-char beg)
+            (while (and (not (bobp)) (save-excursion (forward-line -1) (evil--blank-line?)))
+              (forward-line -1))
+            (set! beg (point))
+            (goto-char (point-max)))
           (let ((b2 (evil--blank-line?)))
             (while (and (not (eobp)) (eq? (evil--blank-line?) b2))
               (forward-line 1))))
@@ -588,7 +615,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-inner-WORD count) "A WORD (iW)." (evil--word-object count #t #f))
 (evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-object count #t #t))
 (evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph count #f))
-(evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it (ap)." (evil--paragraph count #t))
+(evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it, or before it at the end of the text (ap)." (evil--paragraph count #t))
 (evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-text-object #\( #\) count #f))
 (evil-define-text-object (evil-a-paren count) "The text with its ( and ) (a( or ab)." (evil--pair-text-object #\( #\) count #t))
 (evil-define-text-object (evil-inner-bracket count) "The text inside [ and ] (i[)." (evil--pair-text-object #\[ #\] count #f))
@@ -609,13 +636,13 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (goto-char beg)
   (let loop ((left (- (max 2 (or count 2)) 1)))
     (when (> left 0)
-      (let* ((eol (line-end-position)) (after (+ eol 1)))
+      (let* ((after (+ (line-end-position) 1)) (eol (text--content-end (- after 1))))
         (when (< after (point-max))
           (let* ((next (if raw after
                            (save-excursion (goto-char after) (skip-chars-forward " \t") (point))))
                  (first (char-after next))
                  (last (char-before eol))
-                 (space? (and (not raw) first (not (eqv? first #\newline)) (not (eqv? first #\)))
+                 (space? (and (not raw) first (not (memv first '(#\newline #\return #\))))
                               (not (= eol (line-beginning-position))) (not (memv last '(#\space #\tab))))))
             (replace-region eol next (if space? " " ""))
             (goto-char eol)
@@ -631,6 +658,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (evil--join start count bang)))
 
 (put 'evil-ex-join 'evil-repeat 'abort)
+(put 'evil-ex-join 'evil-ex-count #t)
 
 (define evil-ex--signed-integer (regexp "-?\\d+"))
 
@@ -671,13 +699,32 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (goto-char start))
   #f)
 
-;; Swap the two adjoining line blocks without rewriting the rest of the buffer.
-;; The block that was last determines whether the resulting span ends in a newline.
-(define (evil-ex--swap-lines start middle end)
-  (let ((left (buffer-substring start middle))
-        (right (buffer-substring middle end)))
-    (replace-region start end
-                    (string-append (evil-ex--line-body right) "\n" (evil-ex--line-body left) (evil-ex--line-ending right)))))
+;; The text from START to STOP without its last line break, and that break: the
+;; one before START when the last line of the buffer has none.
+(define (evil-ex--lines start stop)
+  (let* ((text (buffer-substring start stop)) (ended? (string-suffix? "\n" text))
+         (break (%line-terminator (max (point-min) (- (if ended? stop start) 1)))))
+    (values (if ended? (substring text 0 (- (string-length text) (string-length break))) text) break)))
+
+;; Put the lines START to STOP at AT, outside them. The lines between are not
+;; rewritten, so the :g targets in them stay. Every mark stays on its line.
+(define (evil-ex--move-lines start stop at)
+  (let-values (((body break) (evil-ex--lines start stop)))
+    (let* ((size (+ (string-length body) (string-length break)))
+           (from (- stop size))
+           (gap (if (eqv? (char-before at) #\newline) 0 (string-length break)))
+           (marks (evil--marks))
+           (moved (lambda (pos)
+                    (cond ((and (<= start pos) (< pos (+ start size))) (if (< at start) (- pos (- start at)) (+ pos (- at stop) gap)))
+                          ((and (< at start) (<= at pos) (< pos start)) (+ pos size))
+                          ((and (> at stop) (<= stop pos) (< pos (+ at gap))) (- pos size))
+                          (else pos)))))
+      (apply-buffer-edits!
+       (cond ((= at from) (vector (vector at stop (string-append body break))))
+             ((< at start) (vector (vector at at (string-append body break)) (vector from stop "")))
+             (else (vector (vector start stop "")
+                           (vector at at (if (zero? gap) (string-append body break) (string-append break body)))))))
+      (for-each (lambda (mark) (evil-set-marker (car mark) (moved (cadr mark)))) marks))))
 
 (define (evil-ex--transfer-lines beg end address copy?)
   (let* ((lo (point-min)) (hi (point-max))
@@ -696,13 +743,11 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (when (> count 0)
       (let ((at (if (= target bottom) hi (max lo (%absolute-line-position (+ target 1))))))
         (cond (copy?
-               (let* ((body (evil-ex--line-body (buffer-substring start stop)))
-                      (text (if (or (= at lo) (< at hi) (eqv? (char-before at) #\newline))
-                                (string-append body "\n")
-                                (string-append "\n" body))))
-                 (replace-region at at text)))
-              ((< at start) (evil-ex--swap-lines at start stop))
-              ((> at stop) (evil-ex--swap-lines start stop at)))))
+               (let-values (((body break) (evil-ex--lines start stop)))
+                 (replace-region at at (if (or (= at lo) (< at hi) (eqv? (char-before at) #\newline))
+                                           (string-append body break)
+                                           (string-append break body)))))
+              ((or (< at start) (> at stop)) (evil-ex--move-lines start stop at)))))
     (let ((landing (if (and (not copy?) (>= target last)) target (+ target count))))
       (goto-char (%absolute-line-position (max top landing) #t))))
   #f)
@@ -732,17 +777,37 @@ With COUNT, move to COUNT percent of the way through the buffer."
 
 ;;;; Numbers
 
+(define (evil--pad-number digits width)
+  (string-append (make-string (max 0 (- width (string-length digits))) #\0) digits))
+
+(define (evil--number-plus text n)
+  "The number TEXT with N added, as wide as it was where zeros lead it: decimal, or 0x and 0b, which have no sign."
+  (let ((radix (cond ((string-match? "\\`0[xX]" text) 16) ((string-match? "\\`0[bB]" text) 2) (else #f))))
+    (if radix
+        (let* ((old (substring text 2))
+               (new (number->string (modulo (+ (string->number old radix) n) (expt 2 64)) radix)))
+          (string-append (substring text 0 2)
+                         (evil--pad-number (if (string=? old (string-downcase old)) new (string-upcase new))
+                                           (string-length old))))
+        (let* ((old (if (string-prefix? "-" text) (substring text 1) text)) (value (+ (string->number text) n)))
+          (string-append (if (negative? value) "-" "")
+                         (evil--pad-number (number->string (abs value))
+                                           (if (string-prefix? "0" old) (string-length old) 0)))))))
+
 (define (evil--add-to-number n)
   "Add N to the number at or after point on this line; leave point on its last digit."
   (let ((eol (line-end-position)) (start (point)))
-    (skip-chars-backward "0-9")
-    (when (eqv? (char-before) #\-) (backward-char 1))
-    (if (re-search-forward "-?[0-9]+" eol #t)
-        (let* ((b (match-beginning 0))
-               (new (number->string (+ (string->number (match-string 0)) n))))
-          (replace-match new)
-          (goto-char (+ b (string-length new) -1)))
-        (begin (goto-char start) (user-error "No number on this line")))))
+    (beginning-of-line)
+    (let loop ()
+      (cond ((not (re-search-forward "-?\\(0[xX][0-9a-fA-F]+\\|0[bB][01]+\\)\\|-?[0-9]+" eol #t))
+             (goto-char start)
+             (user-error "No number on this line"))
+            ((<= (point) start) (loop))
+            (else
+             ;; A minus before 0x or 0b is not a part of the number.
+             (let* ((group (if (match-beginning 1) 1 0)) (b (match-beginning group)) (new (evil--number-plus (match-string group) n)))
+               (replace-region b (match-end group) new)
+               (goto-char (+ b (string-length new) -1))))))))
 
 (evil-define-command (evil-increment count)
   "Add COUNT to the number at or after point (C-a and g =)."
@@ -768,7 +833,9 @@ the buffer's tree where its grammar has indent rules, the blanks before point ta
 brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, and on a line the rules leave alone
 (inside a string or a block comment), like the line above."
   (interactive "*")
-  (let ((indent (evil--line-indentation))
+  (let ((indent (let ((blanks (evil--line-indentation)) (column (- (point) (line-beginning-position))))
+                  ;; Within the indentation, what follows point goes to the new line by itself.
+                  (if (< column (string-length blanks)) (substring blanks 0 column) blanks)))
         (prefix (lisp-newline-prefix))
         (pair (evil--between-pair?)))
     (cond ((lisp-buffer?) (%insert-line-break) (insert prefix) (lisp-indent-line))
@@ -792,7 +859,7 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
 (evil-define-command (evil-append count)
   "Insert after point (a)."
   (interactive "<c>")
-  (unless (eolp) (forward-char 1))
+  (unless (= (point) (text--content-end (line-end-position))) (forward-char 1))
   (evil-insert-state count))
 
 (evil-define-command (evil-insert-line count)
@@ -862,7 +929,9 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
   "Indent this line while typing (C-t in Insert state)."
   (interactive "<c>")
   (let ((from-end (- (line-end-position) (point))))
-    (evil--shift (line-beginning-position) (line-end-position) count #t)
+    (if (= (line-beginning-position) (text--content-end (line-end-position)))
+        (insert (indent--padding 0 (* (or count 1) evil-shift-width)))
+        (evil--shift (line-beginning-position) (line-end-position) count #t))
     (goto-char (- (line-end-position) from-end))))
 
 (evil-define-command (evil-shift-left-line count)
@@ -905,7 +974,7 @@ unknown characters surround with themselves."
                   (string-trim-left close)
                   close))
       (goto-char beg)
-      (insert (if (and (eqv? (char-after beg) #\newline) (string-suffix? " " open))
+      (insert (if (and (memv (char-after beg) '(#\newline #\return)) (string-suffix? " " open))
                   (string-trim-right open)
                   open)))))
 
@@ -916,16 +985,17 @@ OWN-LINES, puts the pair on lines of their own at the first line's indentation i
   (let ((pair (evil--surround-strings char fname)))
     (if (not (eq? type 'line))
         (begin (evil--surround-wrap beg end pair) (goto-char beg))
-        (let* ((last (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end))
+        (let* ((last (if (and (> end beg) (eqv? (char-before end) #\newline)) (text--content-end (- end 1)) end))
+               (break (%line-terminator beg))
                (text-beg (save-excursion (goto-char beg) (skip-chars-forward " \t" last) (point)))
                (indent (buffer-substring beg text-beg)))
           (if (or own-lines (save-excursion (goto-char beg) (search-forward "\n" last #t)))
               (begin
                 (save-excursion
                   (goto-char last)
-                  (insert "\n" indent (string-trim-left (cdr pair)))
+                  (insert break indent (string-trim-left (cdr pair)))
                   (goto-char beg)
-                  (insert indent (string-trim-right (car pair)) "\n"))
+                  (insert indent (string-trim-right (car pair)) break))
                 (goto-char text-beg))
               (let ((text-end (save-excursion (goto-char last) (skip-chars-backward " \t" text-beg) (point))))
                 (evil--surround-wrap text-beg text-end pair)
@@ -1190,12 +1260,30 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 
 ;;;; Buffers, files and help
 
-(evil-define-command (evil-write file force)
-  "Save the buffer, or write a copy to FILE (:w)."
+(define (evil--write-to-command beg end command)
+  "Give the text from BEG to END to the shell line COMMAND, where the word %, also in quotes, is this buffer's file, and show its output."
+  (shell-command-on-region
+   beg end
+   (regexp-replace (regexp "(^|\\s)(?:%|\"%\"|'%')(?=\\s|$)") command
+                   (lambda (word before)
+                     (let ((name (or (buffer-file-name) (user-error "E499: No file name for %"))))
+                       (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
+
+(evil-define-command (evil-write file force #!optional beg end)
+  "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
+With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
-  (interactive "<f><!>")
-  (cond (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
+  (interactive "<f><!><%?>")
+  (cond ((and file (string-prefix? "!" file))
+         (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+        ((and beg end (not (and (= beg 1) (= end (+ (buffer-size (current-buffer) #t) 1)))))
+         (if file (write-region beg end file) (user-error "E140: Only a part of the buffer: name a file for it")))
+        (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
         ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))
+        ((%own-init-file)
+         => (lambda (init)
+              (user-error "~a is Edwin's own; put your settings in ~a (:e ~a), which runs after it"
+                          (buffer-name) init init)))
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
@@ -1222,6 +1310,10 @@ Type :q! to explicitly discard unsaved changes."
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
         (else (kill-buffer))))
+
+(define-command (evil-switch-to-last-file)
+  "Go to the file shown here before this one (C-^ and :e #)."
+  (switch-to-buffer (or (%last-file-buffer) (user-error "E23: No alternate file"))))
 
 (define-command (evil-window-prev)
   "Select the previous window (C-w W)."
@@ -1313,10 +1405,11 @@ Nothing is saved: git and other callers read the status as \"abort\"."
       (message "Edwin lives in this page; close the tab to leave")))
 
 (evil-define-command (evil-edit file force)
-  "Visit FILE (:e).  With no FILE, reload this buffer's file; :e! drops changes."
+  "Visit FILE (:e), or with # the last file.  With no FILE, reload this buffer's file; :e! drops changes."
   #:no-repeat
   (interactive "<f><!>")
-  (cond (file (find-file file))
+  (cond ((equal? file "#") (evil-switch-to-last-file))
+        (file (find-file file))
         ((not (buffer-file-name)) (user-error "E32: No file name"))
         ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
@@ -1389,10 +1482,13 @@ Nothing is saved: git and other callers read the status as \"abort\"."
              lines (if (= lines 1) "" "s")
              (quotient (* 100 (line-number-at-pos)) (max 1 lines)))))
 
-(evil-define-command (evil-ex-put register)
-  "Paste the text of REGISTER on a new line below this one (:pu)."
-  (interactive "<x>")
-  (evil--paste (evil-get-register register) 'line 1 #t))
+(evil-define-command (evil-ex-put beg end register bang)
+  "Paste the text of REGISTER on a new line below the last addressed line; with a bang above it (:pu)."
+  (interactive "<L><x><!>")
+  (goto-char (max beg (min (- end 1) (point-max))))
+  (evil--paste (evil-get-register register) 'line 1 (not bang)))
+
+(put 'evil-ex-put 'evil-ex-line-0 #t)
 
 (evil-define-command (evil-lookup)
   "Describe the symbol at point (K). In a code fence with a language server, ask for hover documentation."
@@ -1418,14 +1514,16 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 
 STATES   Normal: keys are commands.  i a I A o O: Insert state; ESC back.
          v V C-v: Visual (characters, lines, block).  R: Replace.
-         C-z: Emacs state, plain Emacs keys; C-z again returns.
+         C-z: Emacs state, plain Emacs keys; C-z again returns.  Where C-z
+         suspends (a terminal), M-x evil-emacs-state goes there.
 
 MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          gg G :N   f F t T ; ,   %   { }   H M L   + - RET _
          C-d C-u C-f C-b  C-e C-y  zz zt zb    `a 'a ``  C-o TAB
+         g; g, places of changes   gf file named at point   C-^ last file
          A number first repeats a motion: 3w, 5j, 2fx.
 
-SEARCH   /re ?re n N * #     Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
+SEARCH   /re ?re n N * # gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
          :noh hides the highlight.  Smart case unless you :set noic.
 
 OPERATORS take a motion or text object, or act on a selection:
@@ -1457,7 +1555,8 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
          :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
          :tabrename [name]  :tabundo
 
-EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
+EX       :w [file]  :w !cmd  :q[!]  :wq  :x  :e file  :e!  :e #  :sav file
+         :r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :sort :normal :noh
@@ -1539,7 +1638,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("wa[ll]" . evil-write-all) ("qa[ll]" . evil-quit-all) ("wqa[ll]" . evil-save-and-quit-all) ("xa[ll]" . evil-save-and-quit-all)
    ("cq[uit]" . evil-quit-all-with-error-code) ("quita[ll]" . evil-quit-all)
    ("e[dit]" . evil-edit) ("ene[w]" . evil-new-buffer) ("sav[eas]" . evil-save-as) ("r[ead]" . evil-read)
-   ("so[urce]" . evil-source) ("f[ile]" . evil-file-info)
+   ("so[urce]" . evil-source) ("f[ile]" . evil-file-info) ("pw[d]" . evil-ex-print-directory) ("mak[e]" . evil-ex-make)
    ("b[uffer]" . evil-buffer) ("bn[ext]" . evil-next-buffer) ("bp[revious]" . evil-prev-buffer) ("bN[ext]" . evil-prev-buffer)
    ("bd[elete]" . evil-delete-buffer) ("ls" . list-buffers) ("buffers" . list-buffers) ("files" . list-buffers)
    ("s[ubstitute]" . evil-ex-substitute) ("&" . evil-ex-repeat-substitute) ("&&" . evil-ex-repeat-substitute)
@@ -1599,6 +1698,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "v" 'evil-visual-char         "V" 'evil-visual-line          "C-v" 'evil-visual-block
   "K" 'evil-lookup
   "] b" 'evil-next-buffer       "[ b" 'evil-prev-buffer
+  "C-^" 'evil-switch-to-last-file  "C-6" 'evil-switch-to-last-file
+  "g f" 'evil-find-file-at-point
   "C-w s" 'split-window-below   "C-w v" 'split-window-right
   "C-w c" 'delete-window        "C-w q" 'evil-quit
   "C-w o" 'delete-other-windows "C-w n" 'evil-window-new
@@ -1616,9 +1717,11 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-w >" 'evil-window-increase-width   "C-w <" 'evil-window-decrease-width
   "C-w =" 'balance-windows
   "C-w u" 'winner-undo          "C-w C-r" 'winner-redo
-  "C-z" 'evil-emacs-state)
+  "C-z" 'evil-emacs-state
+  "ESC" 'evil-force-normal-state)
 
 (define-key evil-operator-state-map "i" evil-inner-text-objects-map)
+(define-key evil-operator-state-map "g n" 'evil-next-match)
 (define-key evil-operator-state-map "z" 'evil-snipe-s)
 (define-key evil-operator-state-map "Z" 'evil-snipe-S)
 (define-key evil-operator-state-map "a" evil-outer-text-objects-map)
@@ -1643,6 +1746,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "i" 'evil-insert          "a" 'evil-append
   "I" 'evil-insert-line     "A" 'evil-append-line
   "o" 'evil-open-below      "O" 'evil-open-above
+  "g ;" 'evil-goto-last-change "g ," 'evil-goto-last-change-reverse
+  "g n" 'evil-select-next-match
   "g i" 'evil-insert-resume "R" 'evil-enter-replace-state
   "g t" 'evil-tab-next      "g T" 'tab-previous
   "d" 'evil-delete          "c" 'evil-change          "y" 'evil-yank
@@ -1666,8 +1771,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "g v" 'evil-visual-restore
   "g a" 'what-cursor-position
   "C-a" 'evil-increment       "g =" 'evil-increment       "g -" 'evil-decrement
-  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving
-  "ESC" 'evil-force-normal-state)
+  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving)
 
 (evil--bind evil-visual-state-map
   "ESC" 'evil-exit-visual-state  "C-g" 'evil-exit-visual-state
@@ -1677,11 +1781,12 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "s" 'evil-change
   "D" 'evil-delete-whole-lines  "X" 'evil-delete-whole-lines
   "Y" 'evil-yank-whole-lines
-  "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-change-whole-lines
-  "p" 'evil-visual-paste    "P" 'evil-visual-paste
-  "r" 'evil-replace-region  "J" 'evil-join-lines
+  "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-visual-change-line
+  "p" 'evil-visual-paste    "P" 'evil-visual-paste-keep
+  "r" 'evil-replace-region  "J" 'evil-join-lines      "g J" 'evil-join-lines-whitespace
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)
+(define-key evil-visual-state-map "g n" 'evil-select-next-match)
 (define-key evil-visual-state-map "a" evil-outer-text-objects-map)
 
 (evil--bind evil-insert-state-map
@@ -1737,6 +1842,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-k" 'git-status-previous-section
   "g j" 'git-status-next-sibling
   "g k" 'git-status-previous-sibling
+  "?" 'git-status-help
   "q" 'quit-window)
 ;; s, u and x stage, unstage and discard the file, hunk or part at point, and
 ;; in Visual state the lines selected within one hunk: bound in Visual state

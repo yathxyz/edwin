@@ -448,7 +448,7 @@ async function sweepAll(run: Run, key: string) {
 function swept(run: Run, where: 's' | 'w'): string[] {
   const all = sweeps(run), first = all.findIndex(r => r.index < 0), rows = where === 's' ? all.slice(0, first) : all.slice(first + 1);
   return rows.filter(r => r.index >= 0).flatMap(({ index, name, text }) => {
-    const [gone, there, lost] = strings(text, 3).map(answer => answer.replace(/(gone|here|lost)\.txt/g, '').replace(/#<([a-z][a-z -]*) \d+[^>]*>/g, '$1'));
+    const [gone, there, lost] = strings(text, 3).map(answer => answer.replace(/(gone|here|lost)\.txt/g, '').replace(/#<([a-z][a-z -]*) \d+[^>]*>/gi, '$1'));
     const found = [...evidence(run, `${where}${index}`, text), ...gone === lost && there !== gone ? ['told whether a file is there'] : []];
     return found.length ? [`${name}: ${found.join(', ')}`.replace(/\b[sw](\d+)-/g, (_, i) => `${rows[Number(i)]?.name}/`)] : [];
   });

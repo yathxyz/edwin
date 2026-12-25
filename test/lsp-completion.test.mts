@@ -351,6 +351,35 @@ test('an error answer while typing: the words instead', async () => {
   assert.deepEqual(popup(), ['zebra', 'zebu']);
 });
 
+test('a function goes in with empty parentheses, point between them when it takes something', async () => {
+  const f = fake();
+  const a = await open(project('call', { 'a.fake': '\n' })['a.fake']);
+  const cases: [string, string, string, number?][] = [
+    ['price_total(${1:const struct item *it}, ${2:void (*done)(int)})', '', 'price_total(|)'],
+    ['price_total()', '', 'price_total()|'],
+    ['price_total($0)', '', 'price_total(|)'],
+    ['price_total(${1:a})$0', '', 'price_total(|)'],
+    ['price_total();$0', '', 'price_total();|'],
+    ['price_total(${1:a}),$0', '', 'price_total(|),'], // in a match arm of Rust
+    ['price_total(${1:a})', '(x)', 'price_total|(x)'],
+    ['price_total()', '()', 'price_total|()'],
+    ['price_total<${1:class T}>(${2:T x})', '', 'price_total<|>()'],
+    ['price_total', '', 'price_total|'],
+    ['price_total(${1:x}) { $0 }', '', 'price_total(x) { | }'],
+    ['price_total(${1:x})', '', 'price_total(x)|', 15],
+  ];
+  for (const [snippet, after, want, kind = 3] of cases) {
+    f.answer(items([{ label: 'price_total', kind, insertText: snippet, insertTextFormat: 2 }]));
+    a.text = after + '\n'; a.pt = 0;
+    await keys('i');
+    await type('pri');
+    await until(() => popup(), 'the popup');
+    await keys('RET');
+    assert.equal(a.text.slice(0, a.pt) + '|' + a.text.slice(a.pt), want + '\n', snippet);
+    await keys('ESC');
+  }
+});
+
 test('real files expand snippet defaults; labels are made fit for the popup', async () => {
   const f = fake();
   const a = await open(project('snip', { 'a.fake': '\n' })['a.fake']);

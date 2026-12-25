@@ -1638,7 +1638,7 @@ function ownDraft() {
 }
 const DRAFT = TEXT * 256, HEAD = '---\ntitle: ';
 L.D('%brain-task-fields', 'ROW', 'The task ROW showed, as the agenda shows it now: #(FIELDS BODY), FIELDS an alist of its fields\' texts (internal).', ([x]: SchemeValue[]) => {
-  const t = shownRow(x).task, body = typeof t.body === 'string' ? t.body.trim() : '';
+  const t = shownRow(x).task, body = typeof t.body === 'string' ? t.body.trimEnd().replace(/^(?:[ \t]*\n)+/, '') : ''; // as brain-task--body reads it
   const fields: [string, string][] = [['title', oneLine(t.title)], ['tags', t.tags.join(' ')],
     ...['state', 'priority', 'scheduled', 'due', 'recur', 'waiting_on'].map((k): [string, string] => [k, prop(t, k)])];
   if (body.length > DRAFT / 2 || fields.some(([, v]) => v.length > TEXT)) signal('user-error', `${refOfTask(t)} is too long to change here`);

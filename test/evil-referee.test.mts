@@ -1,0 +1,90 @@
+// Edwin's Vim keys against real Evil and real Neovim: the shortest cases of the differences the key referee found
+// (random texts and keys typed into all three editors). Every expected result is what Evil (28 July 2026) on Emacs 31 and Neovim
+// 0.13 both gave. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { startEdwin, type Edwin } from './headless.mts';
+
+interface More { state?: string; mark?: number; register?: [string, [string, string] | null]; marks?: Record<string, number> }
+type Row = [text: string, keys: string, expected: string, more?: More];
+
+const CAUSES: Record<string, Row[]> = {
+  'visual block: D, X, C and Y take the block': [
+    ['a‸a', 'C-v · " A C ESC', '‸a'],
+    ['a‸]', 'C-v · " a D', '‸a'],
+    ['a‸a', 'C-v · " A X', '‸a'],
+    ['‸a', 'C-v · Y', '‸a', { register: ['"', ['a', 'block']] }],
+    ['‸⏎', 'C-v · X', '‸⏎'],
+    ['a‸bcd⏎efg⏎hij⏎', 'C-v · j · D', '‸a⏎e⏎hij⏎'],
+    ['a‸bcd⏎efg⏎hij⏎', 'C-v · j · C ESC', '‸a⏎e⏎hij⏎'],
+    ['a‸bcd⏎efg⏎hij⏎', 'C-v · j · l · Y', 'a‸bcd⏎efg⏎hij⏎', { register: ['"', ['bc\nfg', 'block']] }],
+  ],
+  'visual block: ESC after a change steps back as always': [
+    ['a‸bcd⏎efg⏎', 'C-v · j · c ESC', '‸acd⏎eg⏎'],
+    ["‸'", 'C-v · " A c j x ESC', 'j‸x'],
+    ['‸⏎', 'C-v · I RET ESC', '⏎‸⏎'],
+  ],
+  'visual block: text put over it goes on every row, lines below it': [
+    ['x‸ya⏎cd⏎', 'y l · C-v · j · p', 'x‸ya⏎cy⏎', { register: ['"', ['y\nd', 'block']] }],
+    ['x‸ya⏎cde⏎', 'y l · C-v · j · l · p', 'x‸y⏎cy⏎'],
+    ['x‸y⏎cd⏎ef⏎', 'y y · C-v · j · p', 'x⏎c⏎‸xy⏎ef⏎'],
+    ['x‸y⏎cd', 'y y · C-v · j · p', 'x⏎c⏎‸xy'],
+    ['x‸y⏎cd⏎  ef⏎', 'y y · C-v · j · 2 p', 'x⏎c⏎‸xy⏎xy⏎  ef⏎'],
+    ['x‸ya⏎cd⏎', 'y l · C-v · j · P', 'x‸ya⏎cy⏎', { register: ['"', ['y', 'char']] }],
+  ],
+  'visual P leaves the registers': [
+    ['‸a', 'v · d · v · P', '‸a', { register: ['"', ['a', 'char']] }],
+    ['‸a', 'C-v · " _ P', '‸', { register: ['"', null] }],
+    ['x y a‸b⏎cd⏎', 'y y · V · P', '‸x y ab⏎cd⏎', { register: ['"', ['x y ab\n', 'line']] }],
+  ],
+  'visual g J joins without blanks': [
+    ['‸a⏎b⏎', 'V · j · g J', 'a‸b⏎'],
+    ['‸a⏎ b⏎', 'v · j · g J', 'a‸ b⏎'],
+    ['‸a⏎  b⏎c⏎d⏎', 'v · 2 j · g J · .', 'a  bc‸d⏎'],
+  ],
+  'visual: h, j, k and l may stand on the end of the line': [
+    ['‸a', 'v · l', 'a‸', { state: 'visual-char', mark: 0 }],
+    ['a⏎a‸ ', 'v · k', 'a‸⏎a ', { state: 'visual-char', mark: 3 }],
+    ['ab⏎e‸fgh⏎', 'l · l · v · k · d', 'a‸b⏎'],
+    ['a‸b⏎cd⏎', 'v · 9 l · y', 'a‸b⏎cd⏎', { register: ['"', ['b\n', 'char']] }],
+    ['a‸bcd⏎e⏎efg⏎', 'C-v · j · d', 'a‸cd⏎e⏎efg⏎'],
+    ['a‸bcd⏎e⏎efg⏎', 'C-v · j · c Z ESC', 'a‸Zcd⏎eZ⏎efg⏎'],
+  ],
+};
+
+const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
+const stateOf: (b: Edwin) => string = (globalThis as unknown as { EvilCore: Edwin }).EvilCore.stateOf;
+ev('(set! electric-pair-enabled #f) (set! corfu-auto #f)');
+const raw = (s: string) => s.replace(/⏎/g, '\n').replace(/⇥/g, '\t');
+const shown = (text: string, pt: number) => (text.slice(0, pt) + '‸' + text.slice(pt)).replace(/\n/g, '⏎').replace(/\t/g, '⇥');
+
+let n = 0;
+async function run([text, typed, , more = {}]: Row): Promise<[string, More]> {
+  const old = E.current, b = Ed.getBufferCreate(`referee-${++n}`), t = raw(text);
+  b.mode = 'fundamental-mode';
+  Ed.setWindowBuffer(b);
+  if (old.name.startsWith('referee-')) { Ed.markSaved(old); L.call('kill-buffer', [old]); }
+  b.text = t.replace('‸', ''); b.pt = t.indexOf('‸');
+  Ed.clearUndo(b); Ed.markSaved(b);
+  E.registers = {}; E.killRing.length = 0; E.search = { pattern: null, dir: 1 }; E.dotLast = null; E.lastMacro = null;
+  ev('(set! evil-last-find #f) (set! evil--last-substitution #f)');
+  for (const command of typed.split(' · ')) await keys(command);
+  const state = stateOf(b), end: More = {};
+  if (state !== 'normal') { end.state = state === 'visual' ? `visual-${b.visual}` : state; if (state === 'visual') end.mark = b.mark; }
+  if (more.register) { const r = E.registers[more.register[0]]; end.register = [more.register[0], r ? [r.text, r.type] : null]; }
+  if (more.marks) end.marks = Object.fromEntries(Object.keys(more.marks).map(m => [m, b.marks[m]]));
+  const seen = shown(b.text, b.pt);
+  if (state !== 'normal') await keys('ESC ESC'); // the next row begins in Normal state
+  return [seen, end];
+}
+
+for (const [cause, rows] of Object.entries(CAUSES)) {
+  test(cause, async () => {
+    const wrong: string[] = [];
+    for (const row of rows) {
+      const [seen, end] = await run(row), [text, typed, expected, more = {}] = row;
+      try { assert.deepEqual([seen, end], [expected, more]); } catch { wrong.push(`${text}  ${typed}\n    Edwin ${seen} ${JSON.stringify(end)}\n    Evil  ${expected} ${JSON.stringify(more)}`); }
+    }
+    assert.equal(wrong.length, 0, `${wrong.length} of ${rows.length} rows differ\n${wrong.join('\n')}`);
+  });
+}

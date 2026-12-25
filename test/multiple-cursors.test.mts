@@ -349,3 +349,10 @@ test('removing the last secondary separates ordinary typing from multicursor und
   assert.equal(ed.text(), 'XYab\nXcd\n');
   assert.equal(points().length, 1);
 });
+
+test('v $ selects through the line break at every cursor', async () => {
+  show('one two\nabcd efg\n', 5);
+  ed.eval('(add-cursor 14)');
+  await ed.keys('v $ h d');
+  assert.equal(ed.text(), 'one \nabcd \n');
+});

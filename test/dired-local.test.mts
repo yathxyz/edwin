@@ -837,6 +837,29 @@ test('Dired starts on the first name, filters by typing and keeps raw paths for 
   assert.equal(cur().text.split('\n')[Ed.lineNoB(cur(), cur().pt) - 1].slice(NAME), 'filter ');
 });
 
+test('names given in a folder called ~ stay in that folder', async () => {
+  put('other/~/old.txt', 'old\n');
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  await keys('+'); await type('made'); await keys('RET');
+  assert.equal(fs.existsSync(at('made')), false, 'not in the home directory');
+  assert.equal(fs.statSync(at('other/~/made')).isDirectory(), true);
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  goTo('old.txt'); await keys('R'); await type('moved.txt'); await keys('RET');
+  assert.equal(fs.existsSync(at('moved.txt')), false, 'not in the home directory');
+  assert.equal(fs.readFileSync(at('other/~/moved.txt'), 'utf8'), 'old\n');
+  await keys('SPC f f'); await type('~/proj/a.txt'); await keys('RET');
+  assert.equal(cur().file, at('proj/a.txt'), 'a typed ~/ still leads home');
+  // Erased back into the offered directory, what is left of it is still the path it was.
+  put('other/~/sub/in.txt'); put('other/~/up.txt', 'up\n');
+  await L.call('find-file', [at('other/~/sub')]); await Ed.whenIdle();
+  await keys('SPC f f DEL DEL DEL DEL'); assert.equal(E.minibuf.text, '~/other/~/');
+  await type('up.txt'); await keys('RET');
+  assert.equal(cur().file, at('other/~/up.txt'));
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  await keys('SPC f f DEL'); assert.equal(E.minibuf.text, '~/other/~'); await keys('RET');
+  assert.equal(cur().name, '~/other/~/');
+});
+
 test('the palette and project grep use the selected Dired directory, not the working tree', async t => {
   put('proj/outside-scope.txt', 'needle-project-scope\n');
   const dir = 'other/scope';
@@ -868,4 +891,17 @@ test('the palette and project grep use the selected Dired directory, not the wor
   assert.deepEqual(Ed.miniCandidates(), [`${JSON.stringify(file)}:1: needle-project-scope`]);
   await keys('RET');
   assert.equal(cur().file, file);
+});
+
+test('journal-today makes the journal directory when it is missing, and keeps one that is there', async () => {
+  ev(`(set! notes-directory "${at('other/roam')}")`);
+  try {
+    assert.equal(fs.existsSync(at('other/roam')), false);
+    await keys('<cmd:journal-today>');
+    const file = path.join(at('other/roam/journal'), ev('(journal-day-string)') + '.md');
+    assert.equal(cur().file, file);
+    assert.equal(fs.statSync(path.dirname(file)).isDirectory(), true);
+    await keys('<cmd:journal-today>');
+    assert.equal(cur().file, file);
+  } finally { ev('(set! notes-directory "")'); }
 });

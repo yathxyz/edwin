@@ -13,8 +13,9 @@ interface Address { authority: string; dest: string; port: string; path: string 
 interface State {
   name: string; authority: string; receipt: Receipt; backedUp: boolean;
   readCoding?: EdFileCoding;
-  timer?: number; auto?: string; autoToken?: Version; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
+  timer?: number; auto?: string; autoToken?: Version; autoSent?: Partial<CopySent>; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
 }
+interface CopySent { rope: Rope; format: EdFileFormat | undefined }
 interface RemoteStat { token: Version; dir: boolean }
 interface Receipt {
   route: string; token: Version; identity: string | null; digest: string | null; links: number;
@@ -434,6 +435,23 @@ async function open(name: string, display: boolean, background: boolean,
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
 L.defvar('auto-save-default', true, 'Write a private recovery sibling for changed SSH buffers after idle edits.');
 L.defvar('remote-auto-save-delay', 5, 'Seconds after the last edit before auto-saving an SSH buffer.');
+/** The version of our recovery copy. The host is asked for it while autoSent says that a write (of that text) or a
+    removal may or may not have happened. A copy that holds anything else is somebody's who went on in it. */
+async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
+  if (!s.autoSent) return s.autoToken;
+  const { meta: { receipt: { token } }, data } = await request<ReadHeader>(ctx, path, 'read');
+  if (token !== null && token !== s.autoToken) {
+    const { rope, format } = s.autoSent, check = () => ctx.throwIfCancelled();
+    let at = 0;
+    const ours = rope && (await EdNativeHost.encodeFile(rope, format, check)).every(part => part.every(byte => byte === data![at++]));
+    if (!ours || at !== data!.length) {
+      s.auto = s.autoSent = undefined; // The next copy gets a name of its own.
+      return signal('file-error', `${printable(path)}: SSH recovery file changed on disk`);
+    }
+  }
+  s.autoSent = undefined;
+  return s.autoToken = token;
+}
 function armAutoSave(b: EdBuffer, s: State) {
   clearTimeout(s.timer);
   s.timer = undefined;
@@ -447,14 +465,19 @@ function armAutoSave(b: EdBuffer, s: State) {
     if (!s.auto) {
       const a = address(s.name), suffix = crypto.randomUUID();
       s.auto = `${parent(s.name).replace(/\/$/, '')}/#${a.path.split('/').pop()}.${suffix}#`;
+      s.autoToken = null;
     }
     const path = s.auto;
     const job = s.autoJob = remoteJob(`Recovering ${printable(s.name)}`, b, false, async ctx => {
       let input: number | undefined;
+      const sent: CopySent = { rope: b.rope.fork(), format: b.fileFormat };
       try {
         input = await prepare(ctx, b, 0, b.rope.length, b.fileFormat);
-        const { meta } = await request<{ token: string }>(ctx, path, 'auto-save', [s.autoToken ?? null], input);
+        const { meta } = await request<{ token: string }>(ctx, path, 'auto-save', [await recoveryToken(ctx, s, path)], input);
         s.autoToken = meta.token;
+      } catch (e) {
+        if (e instanceof L.SchemeError && e.kind === 'file-outcome-unknown') s.autoSent = sent;
+        throw e;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
     });
     try { await job.promise; }
@@ -475,10 +498,12 @@ async function removeRecovery(ctx: EdJobContext, s?: State) {
   try { await s.autoJob?.promise; } catch (e) { /* already reported */ }
   ctx.throwIfCancelled();
   const path = s.auto;
-  if (!path || !s.autoToken) return;
+  if (!path || s.autoToken === null && !s.autoSent) return;
   try {
-    await request(ctx, path, 'remove-recovery', [s.autoToken]);
-    s.auto = undefined; s.autoToken = undefined;
+    const token = await recoveryToken(ctx, s, path);
+    s.autoSent = {};
+    await request(ctx, path, 'remove-recovery', [token]);
+    s.auto = undefined; s.autoToken = undefined; s.autoSent = undefined;
   } catch (e) { if (!ctx.cancelled) Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
 }
 function pinnedRoute(name: string) {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
@@ -138,6 +139,24 @@ test('shared-mode replacement remains inaccessible to other users throughout sta
       assert.equal(st.mode & 0o077, 0, 'public permission bits on exposed stage');
     }
   });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+});
+
+test('a replaced file keeps its access list, and gets none from its directory', { skip: !exclusiveRename || process.platform !== 'linux' }, t => {
+  const { file } = fixture(t), disk = () => readText(file).disk;
+  const tool = (name: string, ...args: string[]) => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  try { tool('setfacl', '-m', 'u:12345:r,g::---', file); }
+  catch { return t.skip('no setfacl, or no access lists on this file system'); }
+  const list = tool('getfacl', '-cn', file);
+  assert.match(list, /user:12345:r--/);
+  saveAtomic(file, 'new', disk().format, disk());
+  assert.equal(tool('getfacl', '-cn', file), list);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'new\n');
+  tool('setfacl', '-b', file);
+  fs.chmodSync(file, 0o640);
+  tool('setfacl', '-dm', 'u:12345:rw', path.dirname(file));
+  saveAtomic(file, 'newer', disk().format, disk());
+  assert.doesNotMatch(tool('getfacl', '-cn', file), /12345/);
   assert.equal(fs.statSync(file).mode & 0o777, 0o640);
 });
 

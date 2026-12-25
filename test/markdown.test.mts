@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { startEdwin, FILES } from './headless.mts';
 import type { Edwin } from './headless.mts';
+import { parseFile } from '../src/notes-parse.mts';
 
 type Globals = typeof globalThis & { L: Edwin; Ed: Edwin; EvilCore: Edwin; Markdown: Edwin };
 const ed = await startEdwin();
@@ -847,6 +848,49 @@ test('Tab aligns a Markdown table without rewriting alignment markers or escaped
   const expected = '| Name      | Count |\n| :-------- | ----: |\n| A\\|B      |     2 |\n| Long name |   100 |\n';
   assert.equal(ed.text(), expected);
   await ed.keys('TAB'); assert.equal(ed.text(), expected);
+});
+
+test('an inserted link can be followed whatever its label and its file name hold', async () => {
+  for (const name of ['Shot 1 2 (a).md', 'wide　blank.md', '100%.md', '5%-off.md', '100%ab (é)b.md']) {
+    ed.Ed.Store.set('nested/' + name, 'found ' + name);
+    await page('see \n', 'nested/from ' + name.length);
+    ev(`(goto-char 5) (markdown-insert-link ${JSON.stringify(name)} "a [b] c\\\\d")`);
+    const text = ed.text();
+    ed.E.current.pt = 6; await ed.keys('C-c C-o');
+    assert.equal(ed.text(), 'found ' + name, text);
+  }
+  await page('[by hand\\](100%.md)', 'nested/by-hand');
+  ed.E.current.pt = 3; await ed.keys('C-c C-o');
+  assert.equal(ed.text(), 'found 100%.md');
+  await page('[by hand](100%ab%20(%c3%a9%29b.md)', 'nested/by-hand 2');
+  ed.E.current.pt = 3; await ed.keys('C-c C-o');
+  assert.equal(ed.text(), 'found 100%ab (é)b.md', 'the bytes beside a stray % are still decoded');
+});
+
+test('a link to a file chosen from the list opens that file, whatever its name looks like', async () => {
+  for (const [name, other, link] of [['report%20final.md', 'report final.md', 'report%2520final.md'],
+    ['plan#2.md', 'plan', 'plan%232.md'], ['100%25.md', '100%.md', '100%2525.md']]) {
+    ed.Ed.Store.set(name, 'right'); ed.Ed.Store.set(other, 'wrong');
+    await page('', 'from ' + name); ev('(evil-emacs-state)');
+    await ed.keys('C-c C-l'); await ed.type(name + '\n'); await ed.type('\n');
+    assert.equal(ed.text(), `[${name}](${link})`);
+    ed.E.current.pt = 2; await ed.keys('C-c C-o');
+    assert.equal(ed.text(), 'right', name);
+  }
+  await page('', 'from a URL'); ev('(evil-emacs-state)');
+  await ed.keys('C-c C-l'); await ed.type('https://a.example/b%20c#d\n'); await ed.type('x\n');
+  assert.equal(ed.text(), '[x](https://a.example/b%20c#d)', 'a typed URL stays as it is');
+  ev('(evil-normal-state)');
+});
+
+const grammar = JSON.parse(readFileSync(new URL('./fixtures/notes/golden/grammar.json', import.meta.url), 'utf8'));
+test('an escaped bracket before a link does not take the link from the line', async () => {
+  for (const before of ['\\[note\\] see ', '`[a\\]` ', '\\[ x \\] ', '[C:\\dir\\](c.md) ']) {
+    const text = before + '[b](two.md)';
+    await page(text, 'nested/escaped ' + before.length);
+    assert.equal(ev(`(vector-ref (or (markdown-link-at ${text.lastIndexOf('b') + 1}) #(#f #f)) 1)`), 'two.md', text);
+    assert.deepEqual(parseFile('n.md', text, grammar).links.map(l => l.dst).slice(-1), ['two.md'], text);
+  }
 });
 
 test('Markdown follows relative file links to explicit and slugged headings', async () => {

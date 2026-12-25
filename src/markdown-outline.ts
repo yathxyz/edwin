@@ -166,6 +166,9 @@ function queryOffset(b: EdBuffer, pos: SchemeValue) {
     signal('args-out-of-range', 'Fold position outside accessible buffer', pos);
   return p;
 }
+D('%markdown-line-end?', 'POS', 'Whether a line break is at POS, even outside the restriction.', ([p]: SchemeValue[]) => {
+  const c = cur().rope.charCodeAt(offset(p)); return c === 10 || c === 13;
+});
 /* Mode folds can end at EOF, or at the accessible end in a narrowed buffer. */
 function checkModeRange(b: EdBuffer, s: number, e: number) {
   if (s >= e || b.rope.charCodeAt(s) !== 10 ||

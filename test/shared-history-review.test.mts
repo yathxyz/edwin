@@ -7,7 +7,7 @@ import type { FakeSocket, Msg } from './edit-client.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
 
 const OT = createRequire(import.meta.url)('../src/ot.ts') as OTModule;
-type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number } };
+type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number; re?: string | number } };
 
 /* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
 async function replica(t: TestContext, clock: { now(): number } = performance) {
@@ -24,7 +24,7 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     const { text, filename } = coreSource(name);
     vm.runInContext(text, ctx, { filename });
   }
-  const { Ed, EdHistory: history } = ctx as { Ed: Edwin; EdHistory: Edwin };
+  const { Ed, L, EdHistory: history } = ctx as { Ed: Edwin; L: Edwin; EdHistory: Edwin };
   Ed.boot({ host, served: true });
   const id = 'replica.txt';
   const edits: Edit[] = [], calls: string[] = [];
@@ -58,8 +58,8 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     shadow = OT.apply(shadow, ops);
     return entries.length;
   }
-  function peer(ops: EditOp[]) {
-    deliver({ t: 'edits', buf: id, ver: sequence(ops), ops, by: { kind: 'cli', cid: 'peer' } });
+  function peer(ops: EditOp[], undo?: Edit['undo']) {
+    deliver({ t: 'edits', buf: id, ver: sequence(ops), ops, by: { kind: 'cli', cid: 'peer' }, undo });
   }
   function ack() {
     const edit = edits[acked++];
@@ -76,7 +76,7 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
   function advance(ver: number) {
     while (entries.length < ver) peer([]);
   }
-  return { Ed, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
+  return { Ed, L, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
 }
 
 test('the first acknowledged version survives OT and rejects a partially trimmed group', async t => {
@@ -212,4 +212,143 @@ test('canceling a staged checkout prevents further groups from being applied', a
   await assert.rejects(history.checkout(b, root, abort), /Checkout canceled after applying part of the route/);
   assert.equal(b.text, 'xy');
   assert.equal(edits.length, 4);
+});
+
+test('undo and redo through several groups put text back inside text that was gone', async t => {
+  const { Ed, b, root, history, edits, peer, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); ack(); return b.text; };
+  append('abc'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[1, '', 'X'], [3, '', 'Y']], 'local'); ack();
+  append('d'); ack();
+  const tip = history.current(b);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([step(false), step(false), step(false)], ['aXbYc', 'abc', '']);
+    assert.deepEqual([step(true), step(true), step(true)], ['abc', 'aXbYc', 'aXbYcd']);
+  }
+  assert.equal(edits.at(-1)!.undo.of, undefined, 'edwind takes a redo for a change like any other');
+  step(false); step(false); step(false);
+  peer([[0, '', '> ']]);
+  assert.deepEqual([step(true), step(true), step(true)], ['> abc', '> aXbYc', '> aXbYcd']);
+  await history.checkout(b, root);
+  while (b.inflight) ack();
+  assert.equal(b.text, '> ');
+  await history.checkout(b, tip);
+  while (b.inflight) ack();
+  assert.equal(b.text, '> aXbYcd');
+});
+
+test('text replaced by the same text does not keep an earlier change from being undone', async t => {
+  const { Ed, b, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };
+  append('one '); ack(); append('two'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[4, 'two', 'two']], 'local'); ack();
+  assert.deepEqual([step(false), step(false)], ['one ', ''], 'undo passes over the edit that changed nothing');
+  assert.deepEqual([step(true), step(true)], ['one ', 'one two']);
+});
+
+test('a change is redone however often the one before it was undone and redone', async t => {
+  const { Ed, b, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };
+  append('m'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'm', '']], 'local'); ack();
+  assert.deepEqual([step(false), step(false)], ['m', '']);
+  for (let i = 0; i < 3; i++) assert.deepEqual([step(true), step(false)], ['m', '']);
+  assert.deepEqual([step(true), step(true)], ['m', '']);
+});
+
+/* A change hook that quits at its Nth call from now. */
+const stopAt = (L: Edwin, hook: string, n: number) => L.evalText(`(define left ${n})
+  (define (stop . _) (set! left (- left 1)) (when (= left 0) (remove-hook! '${hook} stop) (keyboard-quit)))
+  (add-hook! '${hook} stop)`);
+
+test('undo and redo that a change hook stops between two places still reach the second one', async t => {
+  for (const [name, start, first, second, text] of [
+    ['text put in', 'ab', [1, '', 'X'], [3, '', 'Y'], 'aXbY'],
+    ['text taken out', 'aXbY', [3, 'Y', ''], [1, 'X', ''], 'ab'],
+  ] as [string, string, EditOp, EditOp, string][]) for (const hook of ['before-change-functions', 'after-change-functions']) await t.test(`${name}, ${hook}`, async st => {
+    const { Ed, L, b, root, history, edits, ack, append } = await replica(st);
+    append(start); ack();
+    const base = history.current(b);
+    Ed.E.cmdSeq++; Ed.applyOps(b, [first, second], 'local'); ack();
+    const tip = history.current(b);
+    assert.equal(b.text, text);
+    const made = edits.length;
+
+    stopAt(L, hook, hook[0] === 'b' ? 2 : 1);
+    assert.throws(() => Ed.undoStep(b));
+    ack();
+    assert.ok(b.text !== start && b.text !== text, 'one of the two places is undone');
+    assert.equal(edits[made].undo.of, undefined, 'edwind does not count the group as undone');
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, text);
+    assert.equal(history.current(b), tip);
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, start, 'both places are undone, neither twice');
+    assert.equal(history.current(b), base);
+
+    stopAt(L, hook, hook[0] === 'b' ? 2 : 1);
+    assert.throws(() => Ed.redoStep(b));
+    ack();
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, start);
+    assert.equal(history.current(b), base);
+    Ed.redoStep(b, 1); ack();
+    assert.equal(b.text, text, 'the whole redo is still there');
+    Ed.undoStep(b); ack(); Ed.undoStep(b); ack();
+    assert.equal(b.text, '');
+    assert.equal(history.current(b), root);
+  });
+});
+
+test('what a before-change hook edits during an undo is part of the step, not the undo of the group', async t => {
+  for (const [quits, second] of [[false, false], [false, true], [true, false], [true, true]]) await t.test(`${quits ? 'then it quits' : 'and lets it go on'}, ${second ? 'two places' : 'one place'}`, async st => {
+    const { Ed, L, b, root, history, edits, ack, append } = await replica(st);
+    const acks = () => { while (b.inflight) ack(); }, step = (redo = false) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); acks(); return b.text; };
+    append('abc'); acks();
+    const text = second ? 'aXbYc' : 'aXbc';
+    Ed.E.cmdSeq++; Ed.applyOps(b, second ? [[1, '', 'X'], [3, '', 'Y']] : [[1, '', 'X']], 'local');
+    const { g } = b.inflight.undo; // Not acknowledged yet: what the undo changes waits behind it.
+    L.evalText(`(define (mark . _) (remove-hook! 'before-change-functions mark) (save-excursion (goto-char (point-max)) (insert "!")) ${quits ? '(keyboard-quit)' : ''})
+      (add-hook! 'before-change-functions mark)`);
+    Ed.E.cmdSeq++;
+    if (quits) assert.throws(() => Ed.undoStep(b)); else Ed.undoStep(b);
+    acks();
+    assert.deepEqual(edits.slice(2).map(e => [e.ops, e.undo.of]), quits ? [[[[b.text.length - 1, '', '!']], undefined]] :
+      [[[[text.length, '', '!']], undefined], [second ? [[1, 'X', ''], [2, 'Y', '']] : [[1, 'X', '']], g]]);
+    if (quits) {
+      assert.equal(b.text, text + '!');
+      assert.deepEqual([step(), step(), step()], [text, 'abc', '']);
+      assert.equal(history.current(b), root);
+    } else {
+      assert.equal(b.text, 'abc!');
+      assert.equal(step(true), text);
+      assert.deepEqual([step(), step()], ['abc!', '!']);
+    }
+  });
+});
+
+test('an undo that a change hook refuses, or quits only at its end, is not lost and not half counted', async t => {
+  const { Ed, L, b, root, history, edits, ack, append } = await replica(t);
+  append('x'); ack();
+  const tip = history.current(b);
+  stopAt(L, 'before-change-functions', 1);
+  assert.throws(() => Ed.undoStep(b));
+  assert.equal(b.text, 'x'); assert.equal(history.current(b), tip); assert.equal(edits.length, 1);
+  stopAt(L, 'after-change-functions', 1);
+  assert.throws(() => Ed.undoStep(b));
+  assert.equal(b.text, ''); assert.equal(history.current(b), root); assert.equal(edits[1].undo.of, edits[0].undo.g);
+  ack();
+  Ed.redoStep(b); ack();
+  assert.equal(b.text, 'x'); assert.equal(history.current(b), tip);
+});
+
+test('text comes back in its place inside what another writer undid and redid since', async t => {
+  const { Ed, b, edits, ack, peer } = await replica(t);
+  const step = (ops?: EditOp[]) => { Ed.E.cmdSeq++; if (ops) Ed.applyOps(b, ops, 'local'); else Ed.undoStep(b); while (b.inflight) ack(); };
+  peer([[0, '', 'ab']], { g: 1 });
+  step([[1, '', 'X']]); step([[1, 'X', '']]);
+  peer([[0, 'ab', '']], { g: 2, of: 1 }); peer([[0, '', 'ab']], { g: 3, re: 2 });
+  step(); assert.equal(b.text, 'aXb');
+  Ed.E.cmdSeq++; Ed.redoStep(b); ack(); assert.equal(b.text, 'ab');
+  assert.deepEqual(edits.slice(2).map(e => e.undo), [{ g: edits[2].undo.g, of: edits[1].undo.g }, { g: edits[3].undo.g, re: edits[2].undo.g }]);
 });

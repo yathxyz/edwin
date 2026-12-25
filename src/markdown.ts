@@ -46,7 +46,7 @@ const FENCE_NAME = 'notes-fence-regexp';
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
-  'notes-inline-link-regexp': '(?<!!)\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\)',
+  'notes-inline-link-regexp': '(?<!!)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)',
   'notes-anchor-regexp': '(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$',
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
@@ -1268,12 +1268,17 @@ function gotoHeading(b: EdBuffer, id: string) {
   if (pos >= 0) { b.pt = pos; Ed.revealFold(b, pos); return; }
   signal('user-error', 'No heading with anchor #' + id);
 }
+/* A link's target: blanks and parentheses would end it, and a % that starts no byte could not be decoded. */
+D('%markdown-encode-link', 'TARGET [FILE]', 'TARGET as an inline link holds it, percent-encoded where it must be. With FILE, TARGET is a file name: no %20 or #heading in it is read as one.', ([target, file]: SchemeValue[]) =>
+  str(target).replace(file === true ? /[\s()%#]/g : /[\s()]|%(?![\da-f]{2})/gi, c => c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
+/* A link can hold a % that encodes nothing, beside others that do. */
+const decodeLink = (s: string) => s.replace(/%[0-7][\da-f]|%[c-f][\da-f](?:%[89ab][\da-f]){1,3}/gi, c => { try { return decodeURIComponent(c); } catch { return c; } });
 async function openLink(target: string) {
-  if (/^brain:/i.test(target)) { await Brain.open(decodeURIComponent(target.slice(6))); return; }
+  if (/^brain:/i.test(target)) { await Brain.open(decodeLink(target.slice(6))); return; }
   if (/^(?:https?|mailto|ftp):/i.test(target)) { Ed.message(Ed.openUrl(target) || 'Opened ' + target); return; }
   const hash = target.indexOf('#'), b = cur();
-  const anchor = hash < 0 ? null : decodeURIComponent(target.slice(hash + 1));
-  const dest = decodeURIComponent(hash < 0 ? target : target.slice(0, hash));
+  const anchor = hash < 0 ? null : decodeLink(target.slice(hash + 1));
+  const dest = decodeLink(hash < 0 ? target : target.slice(0, hash));
   let visited: unknown = b;
   if (dest) {
     const file = b.file, remote = H.remoteFiles;
@@ -1330,9 +1335,9 @@ D('%markdown-follow-index-ref', 'address', 'Visit the local indexed note and lin
 D('%install-local-note-commands', '', 'Make local notes queries available interactively.', () => {
   const interactive = L.S.gensym('notes-interactive');
   const field = (row: SchemeValue, key: string) => arr(row).find(p => p instanceof L.Pair && p.car === intern(key)) as SchemePair | undefined;
-  const show = (name: string, rows: string[]) => {
+  const show = (name: string, rows: string[], none = 'No matches') => {
     const b = Ed.getBufferCreate(name);
-    b.text = rows.length ? rows.join('\n') + '\n' : 'No matches\n';
+    b.text = rows.length ? rows.join('\n') + '\n' : none + '\n';
     b.pt = 0; b.modified = false;
     Ed.popToBuffer(b, true);
   };
@@ -1350,7 +1355,8 @@ D('%install-local-note-commands', '', 'Make local notes queries available intera
   bind('notes-grep', async () => [await Ed.readMini('Notes grep regexp: ')],
     value => show('*Notes Grep*', arr(value).map(row => { const [path, line, , text] = row as SchemeValue[]; return `${path}:${line}: ${text}`; })));
   bind('notes-tasks', () => [], value => show('*Notes Tasks*',
-    arr(value).map(row => `${field(row, 'path')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'kw')?.cdr} ${field(row, 'title')?.cdr}`)));
+    arr(value).map(row => `${field(row, 'path')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'kw')?.cdr} ${field(row, 'title')?.cdr}`),
+    'No tasks.  A task is a list item or heading that begins with a word such as TODO: "- [ ] TODO Buy milk".'));
   bind('notes-rebuild', () => [], () => Ed.message('Notes index rebuilt'));
   return false;
 });

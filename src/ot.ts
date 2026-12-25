@@ -329,12 +329,13 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
       real = after; continue;
     }
     let cancelled = false, undo = b.undo;
-    /* An undo of a group whose batches all lie in out cancels with them: the real text after it is the
-       reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
+    /* An undo of a group whose batches all lie in out cancels with them, and so does a redo (re) with the undo it
+       takes back: the real text after it is the reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
        The tag alone proves nothing: another writer chose it, the group may have begun before the walk, and an
        insertion can come back on the other side of its neighbour. So the batch must be that very undo. */
-    if (!pending && b.undo && b.undo.of !== undefined) {
-      const g = { cid: b.undo.ofCid === undefined ? b.cid : b.undo.ofCid, g: b.undo.of };
+    const undoes = b.undo?.of ?? b.undo?.re;
+    if (!pending && undoes !== undefined) {
+      const g = { cid: b.undo!.ofCid === undefined ? b.cid : b.undo!.ofCid, g: undoes };
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {
         const r = yield* reduceSeq(out, texts[j], g, j, sliced);
@@ -346,7 +347,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
           }
           red = r.text;
           cancelled = true;
-        } else undo = { g: b.undo.g };   // an ordinary batch from here on: each nested walk would try it again
+        } else undo = { g: b.undo!.g };   // an ordinary batch from here on: each nested walk would try it again
       }
     }
     if (!cancelled) {
@@ -366,11 +367,15 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
   return { out, texts, text: red, pending: pending || retain(Op(), real.length), partial };
 }
 
+const isSame = ([, del, ins]: EdOTOp) => del === ins;
 /* The undo of GROUP ({cid, g}) given HISTORY, the sequential batches [{ver, ops, cid, undo}] from the
    group's first batch to the newest one, and TEXT, the text after them: {op, partial} with op the operation
    on TEXT that undoes the group through everything sequenced after it (R6.17, R6.19). */
 function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: number, sliced = true,
                     rebased?: (batches: EdOTBatch[]) => void): Generator<void, OTUndo> {
+  /* Text replaced by the same text is no edit: its undo changes nothing and is not recorded, so nothing would cancel
+     the deletion in it, and the undo of the group which put the text there would find it gone. */
+  if (history.some(b => b.ops.some(isSame))) history = history.map(b => b.ops.some(isSame) ? { ...b, ops: b.ops.filter(op => !isSame(op)) } : b);
   let before = String(text);
   for (let i = history.length - 1; i >= first; i--) {
     if (sliced) yield;

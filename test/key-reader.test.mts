@@ -852,3 +852,27 @@ test('a question that still waits when another frame is selected is not asked th
     assert.equal(out.result, 'quit', form);
   }
 });
+
+test('an escape called by a command that the evaluation waits for returns from its call', async () => {
+  await Ed.whenIdle();
+  ev(`(define key-reader-escape #f)
+      (define-command (key-reader-escapes name) (interactive "sName: ") (key-reader-escape (list 'escaped name)))`);
+  const out = evaluate(`(list 'got (call/cc (lambda (k)
+    (set! key-reader-escape k) (call-interactively 'key-reader-escapes) 'returned)))`);
+  await turn(20);
+  await feed('a');
+  await feed('RET');
+  await turn(20);
+  assert.equal(out.result, '(got (escaped "a"))');
+  await loopFree();
+});
+
+test('an escape that a change function calls is reported in words', async () => {
+  await Ed.whenIdle();
+  show('key-reader-change');
+  const value = ev(`(call/cc (lambda (k)
+    (add-hook! 'after-change-functions (lambda (beg end old) (k 'escaped)))
+    (insert "x") 'inserted))`);
+  assert.equal(value, L.intern('inserted'));
+  assert.match(E.echo, /^Error in after-change-functions .*: Escape procedure called outside its extent; removed it from the hook$/);
+});

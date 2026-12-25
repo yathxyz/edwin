@@ -149,8 +149,8 @@
                       (%record-completion! "grep-match" key))))))))
 
 (define (project-grep--read editable?)
-  (let* ((root (%project-grep-root-label))
-         (pattern (read-minibuffer-string (if root (string-append "Find regexp in " root ": ") "Find regexp: ")
+  (let* ((root (%project-searched-root))
+         (pattern (read-minibuffer-string (if root (string-append "Find regexp in " (%project-grep-field root) ": ") "Find regexp: ")
                                           #f #f "grep"))
          (stream (view-stream-open (current-buffer)
                                    (if editable? (vector 'project-grep pattern 'editable)

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
+import { merge3 } from '../src/disk-merge.mts';
 
 const require = createRequire(import.meta.url);
 // fast-check is a dev dependency pinned in tools/package-lock.json (R15.1); NODE_PATH names its node_modules.
@@ -128,4 +129,16 @@ test('a large file with two changed lines costs two small ops; a diff past eithe
   const limited = diff(big, changed, 1000);
   assert.equal(limited.length, 1, 'a long run of matching lines can exhaust the work limit at low edit distance');
   assert.equal(apply(big, limited), changed);
+});
+
+test('a three-way merge never joins a last line that lost its newline to what the other side added', () => {
+  for (const [base, ours, theirs] of [
+    ['a\nb\n', 'a\nbX', 'a\nb\nc\n'],
+    ['a\nb\n', 'a\nb', 'a\nb\nc\n'],
+    ['a\n', 'a\nour', 'a\n'],
+  ]) {
+    const kept = theirs === base ? ours : null;
+    assert.equal(merge3(base, ours, theirs).text, kept, JSON.stringify([base, ours, theirs]));
+    assert.equal(merge3(base, theirs, ours).text, kept, JSON.stringify([base, theirs, ours]));
+  }
 });

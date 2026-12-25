@@ -5,7 +5,8 @@
 (define md-edit--box (regexp "^\\[[ xX-]\\](?:[ \\t]+|$)"))
 (define md-edit--literal-box (regexp "^\\[[ xX-]\\]\\s+"))
 (define md-edit--nonblank (regexp "\\S"))
-(define md-edit--list-box (regexp "^([ \\t]*)(?:[-+*]|\\d+[.)])[ \\t]+(?:(\\[[ xX]\\])(?:[ \\t]+|$))?"))
+(define md-edit--list-box (regexp "^([ \\t]*)(?:[-+*]|\\d+[.)])[ \\t]+(?:(\\[[ xX-]\\])(?:[ \\t]+|$))?"))
+(define (md-edit--checked? box) (and (member box '("[x]" "[X]")) #t))
 (define md-edit--counter (regexp " \\(\\d+/\\d+\\)(?=[ \\t]*$)"))
 
 (define (md-edit--eol p)
@@ -17,44 +18,64 @@
 (define (md-edit--line p) (buffer-substring p (md-edit--eol p)))
 (define (md-edit--ordinary? p) (eq? (markdown-line-context p) 'text))
 
-(define (markdown-list-continuation . literal)
-  "Return #(SIBLING-PREFIX INDENT EMPTY?) at point, or #f. A true argument uses literal Markdown markers even inside a fence."
-  (let* ((p (md-bol (point))) (line (md-edit--line p)) (prefix-only (and (pair? literal) (car literal)))
-         (item (if prefix-only (regexp-match md-edit--literal-item line)
+;; The item at point as #(INDENT MARKER NEXT-MARKER BOX? TEXT-START EMPTY?), or #f.
+(define (md-edit--item literal?)
+  (let* ((p (md-bol (point))) (line (md-edit--line p))
+         (item (if literal? (regexp-match md-edit--literal-item line)
                    (and (not (eq? (markdown-line-context p) 'code)) (markdown-list-match line)))))
     (and item
-         (let* ((indent (cadr item)) (marker (caddr item))
-                (text (if prefix-only (substring line (string-length (car item))) (cadddr item)))
-                (box (regexp-match (if prefix-only md-edit--literal-box md-edit--box) text))
+         (let* ((marker (caddr item))
+                (text (if literal? (substring line (string-length (car item))) (cadddr item)))
+                (box (regexp-match (if literal? md-edit--literal-box md-edit--box) text))
+                (text (if box (substring text (string-length (car box))) text))
                 (number (regexp-match md-edit--numbered marker))
                 (next (if number
                           (format #f "%d~a" (+ (inexact (string->number (cadr number))) 1)
                                   (substring marker (- (string-length marker) 1)))
                           marker)))
-           (vector (string-append indent next (if box " [ ] " " ")) (string-length indent)
-                   (not (regexp-match md-edit--nonblank (if box (substring text (string-length (car box))) text))))))))
+           (vector (cadr item) marker next (and box #t) (+ p (- (string-length line) (string-length text)))
+                   (not (regexp-match md-edit--nonblank text)))))))
+
+(define (md-edit--sibling-prefix item)
+  (string-append (vector-ref item 0) (vector-ref item 2) (if (vector-ref item 3) " [ ] " " ")))
+
+(define (markdown-list-continuation . literal)
+  "Return #(SIBLING-PREFIX INDENT EMPTY?) at point, or #f. A true argument uses literal Markdown markers even inside a fence."
+  (let ((item (md-edit--item (and (pair? literal) (car literal)))))
+    (and item (vector (md-edit--sibling-prefix item) (string-length (vector-ref item 0)) (vector-ref item 5)))))
+
+;; Put an empty sibling above ITEM, which keeps its text and its checkbox. Point goes to the new item if ON-NEW?,
+;; otherwise to the text of the old one.
+(define (md-edit--item-before! item on-new?)
+  (let* ((indent (vector-ref item 0)) (marker (vector-ref item 1)) (next (vector-ref item 2))
+         (from (+ (md-bol (point)) (string-length indent))) (to (+ from (string-length marker)))
+         (tail (- (vector-ref item 4) to))
+         (new (string-append marker (if (vector-ref item 3) " [ ] " " ")))
+         (text (string-append new (%line-terminator) indent next)))
+    (replace-region from to text)
+    (goto-char (+ from (if on-new? (string-length new) (+ (string-length text) tail))))))
+
+;; A blank line does not end a list; text at the left margin does.
+(define (md-edit--list-continues? line)
+  (or (not (regexp-match md-edit--nonblank line)) (memv (string-ref line 0) '(#\space #\tab))))
 
 (define (md-edit--checkbox-parent p indent)
-  (and (> p (point-min))
-       (let* ((prev (md-bol (- p 1))) (line (md-edit--line prev)) (item (regexp-match md-edit--list-box line)))
-         (and (regexp-match md-edit--nonblank line)
-              (or item (memv (string-ref line 0) '(#\space #\tab)))
-              (not (eq? (markdown-line-context prev) 'code))
-              (if (and item (< (string-length (cadr item)) indent))
-                  (cons prev (string-length (cadr item)))
-                  (md-edit--checkbox-parent prev indent))))))
+  (and (> indent 0) (> p (point-min))
+       (let* ((prev (md-bol (- p 1))) (line (md-edit--line prev))
+              (item (and (not (eq? (markdown-line-context prev) 'code)) (regexp-match md-edit--list-box line))))
+         (cond ((and item (< (string-length (cadr item)) indent)) (cons prev (string-length (cadr item))))
+               ((or item (md-edit--list-continues? line)) (md-edit--checkbox-parent prev indent))
+               (else #f)))))
 
 (define (md-edit--count-children parent indent)
   (let loop ((p (+ 1 (md-eol parent))) (depth +inf.0) (done 0) (total 0))
     (if (>= p (point-max)) (cons done total)
         (let* ((line (md-edit--line p)) (child (regexp-match md-edit--list-box line)) (next (+ 1 (md-eol p))))
-          (cond ((not child)
-                 (if (and (regexp-match md-edit--nonblank line) (memv (string-ref line 0) '(#\space #\tab)))
-                     (loop next depth done total) (cons done total)))
+          (cond ((not child) (if (md-edit--list-continues? line) (loop next depth done total) (cons done total)))
                 (else (let ((n (string-length (cadr child))) (box (caddr child)))
                         (cond ((<= n indent) (cons done total))
                               ((or (> n depth) (eq? (markdown-line-context p) 'code)) (loop next depth done total))
-                              (else (loop next n (+ (if (< n depth) 0 done) (if (and box (not (string=? box "[ ]"))) 1 0))
+                              (else (loop next n (+ (if (< n depth) 0 done) (if (md-edit--checked? box) 1 0))
                                           (+ (if (< n depth) 0 total) (if box 1 0))))))))))))
 
 (define (md-edit--toggle-checkbox p add?)
@@ -63,7 +84,7 @@
          (let* ((box (caddr item)) (prefix (car item))
                 (at (+ p (if box (string-index prefix #\[) (string-length prefix))))
                 (parent (md-edit--checkbox-parent p (string-length (cadr item)))))
-           (replace-region at (+ at (if box 3 0)) (cond ((not box) "[ ] ") ((string=? box "[ ]") "[x]") (else "[ ]")))
+           (replace-region at (+ at (if box 3 0)) (cond ((not box) "[ ] ") ((md-edit--checked? box) "[ ]") (else "[x]")))
            (when parent
              (let* ((pos (car parent)) (counts (md-edit--count-children pos (cdr parent)))
                     (line (md-edit--line pos)) (existing (regexp-match md-edit--counter line))
@@ -97,7 +118,7 @@
     (and (or range (and (not (eq? (markdown-line-context first) 'code)) (markdown-list-match (md-edit--line first))))
          (begin
            (let shift ((p last))
-             (if (> dir 0) (replace-region p p "  ")
+             (if (> dir 0) (when (regexp-match md-edit--nonblank (md-edit--line p)) (replace-region p p "  "))
                  (let ((n (cond ((not (eqv? (char-after p) #\space)) 0) ((eqv? (char-after (+ p 1)) #\space) 2) (else 1))))
                    (unless (zero? n) (delete-region p (+ p n)))))
              (when (> p first) (shift (md-bol (- p 1)))))
@@ -137,11 +158,6 @@
       next)))
 
 (define md-edit--link-label-chars (regexp "[\\[\\]\\\\]"))
-(define md-edit--link-target-chars (regexp "[\\s()]"))
-
-(define (md-edit--escape-link-target match)
-  (let* ((code (char->integer (string-ref match 0))) (hex (number->string code 16)))
-    (string-append (if (< code 16) "%0" "%") hex)))
 
 (define (md-edit--link-arguments)
   (let* ((buffer (current-buffer))
@@ -149,11 +165,15 @@
                       ((region-active?) (list (region-beginning) (region-end)))
                       (else (list (point) (point)))))
          (beg (car range)) (end (cadr range))
-         (target (completing-read "Link: " (saved-file-names) #f #f #f
+         (files (saved-file-names))
+         (target (completing-read "Link: " files #f #f #f
                                   '((kind . "markdown-link") (order . ranked) (include-history . #t))))
          (initial (with-current-buffer buffer (buffer-substring beg end)))
          (label (read-minibuffer-string "Description: " initial #f "markdown-link-label")))
-    (list target label beg end)))
+    ;; A name from the list is a file's; what is typed may be a URL, or a file and its #heading.
+    (if (member target (vector->list files))
+        (list (%markdown-encode-link target #t) (if (equal? label "") target label) beg end)
+        (list target label beg end))))
 
 (define-command (markdown-insert-link target label #!optional beg end)
   "Insert a Markdown link, replacing the selected text when given."
@@ -164,7 +184,7 @@
                      ((string? label) label)
                      (else (format #f "~a" label))))
          (link (string-append "[" (regexp-replace md-edit--link-label-chars text "\\$&")
-                              "](" (regexp-replace md-edit--link-target-chars target md-edit--escape-link-target) ")")))
+                              "](" (%markdown-encode-link target) ")")))
     (when (evil-visual-state?) (evil-exit-visual-state))
     (replace-region beg end link)
     (goto-char (+ (min beg end) (string-length link)))

@@ -9,8 +9,9 @@ const EdVimRegexAtoms = (() => {
   const lineStart = '(?:^|(?<=\\n))', lineEnd = '(?:$|(?=\\r\\n)|(?<!\\r)(?=\\n))';
   const newline = '(?:\\r\\n|(?<!\\r)\\n)', guard = '(?!\\r?\\n)';
   const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const guarded = new RegExp(escape('(?:') + '(?:' + escape(newline + '|') + ')?' + escape(guard) +
-    String.raw`\[(?:\\[\s\S]|[^\]\\])*\]\)`, 'y');
+  // One character class, by itself or with the case of the text.
+  const charClass = String.raw`\[(?:\\[\s\S]|[^\]\\])*\]`, exact = String.raw`\(\?-i:${charClass}\)`;
+  const guarded = new RegExp(`${exact}|${escape('(?:')}(?:${escape(newline + '|')})?${escape(guard)}(?:${charClass}|${exact})\\)`, 'y');
   const assertions = [lineStart, lineEnd, wordStart, wordEnd];
   return {
     keyword, wordStart, wordEnd, lineStart, lineEnd, newline,
@@ -35,8 +36,10 @@ const bool = (b: unknown) => !!b, T = true;
 const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
 const { bol, eol, lineNo, lineStartOf } = Ed;
 const cur = () => E.current;
-/* The flags \v and \c set as a pattern is converted. */
-interface EvilReState { very: boolean; icase: boolean | null }
+/* How a pattern is read: the last of \v \m \M \V, whether it ignores case, which of \c and \C it holds (\c
+   counts when it holds both), and what stands before the place reached: a * after "start" or "caret" is a
+   plain star, and only after "start" or "newline" is ^ the start of a line. */
+interface EvilReState { magic: 'v' | 'm' | 'M' | 'V'; icase: boolean; flag: '' | 'c' | 'C'; before: 'start' | 'newline' | 'caret' | 'atom' }
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
 
@@ -47,13 +50,13 @@ const CLASSES: Record<string, string | undefined> = { s: '[ \\t]', S: '[^ \\t]',
   l: '[a-z]', L: '[^a-z]', u: '[A-Z]', U: '[^A-Z]', x: '[0-9A-Fa-f]', X: '[^0-9A-Fa-f]', h: '[A-Za-z_]', H: '[^A-Za-z_]',
   k: keyword, i: keyword, o: '[0-7]', O: '[^0-7]', t: '[\\t]', e: '[\\x1b]', r: '[\\r]' };
 const SYNTAX = /[\^$\\.*+?()[\]{}|\/]/;
-function bracket(p: string, i: number, multiline = false): [string, number] | null {
-  let out = '[', j = i + 1;
+function bracket(p: string, i: number, icase: boolean, multiline = false): [string, number] | null {
+  let out = '[', j = i + 1, cased = false;
   const negated = p[j] === '^';
   if (negated) { out += '^'; j++; }
   if (p[j] === ']') { out += '\\]'; j++; }
   for (; j < p.length && p[j] !== ']'; j++) {
-    if (p.startsWith('[:', j)) { const e = p.indexOf(':]', j); if (e > 0) { out += POSIX[p.slice(j + 2, e)] || ''; j = e + 1; continue; } }
+    if (p.startsWith('[:', j)) { const e = p.indexOf(':]', j); if (e > 0) { const name = p.slice(j + 2, e); out += POSIX[name] || ''; cased ||= name === 'upper' || name === 'lower'; j = e + 1; continue; } }
     if (p[j] === '\\' && j + 1 < p.length) {
       const d = p[++j];
       if (d === 'n' && !negated) multiline = true;
@@ -63,83 +66,94 @@ function bracket(p: string, i: number, multiline = false): [string, number] | nu
     out += p[j] === '[' ? '\\[' : p[j];
   }
   if (j >= p.length) return null;
-  return [lineAtom(out + ']', multiline), j + 1];
+  return [lineAtom(cased && icase ? `(?-i:${out}])` : out + ']', multiline), j + 1];
 }
-function specialAtom(code: string, multiline: boolean): string | undefined {
+function specialAtom(code: string, icase: boolean, multiline: boolean): string | undefined {
   if (code === '^') return lineStart;
   if (code === '$') return lineEnd;
   if (code === 'n') return newline;
   if (code === '.') return lineAtom('[\\s\\S]', multiline);
   const atom = CLASSES[code];
-  if (atom) return multiline || code === 'r' || atom.startsWith('[^') ? lineAtom(atom, multiline) : atom;
+  if (!atom) return undefined;
+  // Vim's \l \u \L \U look at the case of the text even when the search ignores it.
+  const exact = icase && 'luLU'.includes(code) ? `(?-i:${atom})` : atom;
+  return multiline || code === 'r' || atom.startsWith('[^') ? lineAtom(exact, multiline) : exact;
 }
 function convert(p: string, st: EvilReState) {
   let out = '', i = 0;
+  const interval = () => {
+    let j = p.indexOf('}', i); if (j < 0) j = p.length;
+    let body = p.slice(i, j).replace(/\\$/, ''); i = j + 1;
+    const lazy = body.startsWith('-'); if (lazy) body = body.slice(1);
+    return (body === '' ? '*' : `{${body.startsWith(',') ? '0' + body : body}}`) + (lazy ? '?' : '');
+  };
   while (i < p.length) {
-    const c = p[i];
+    let c = p[i];
+    const before = st.before;
+    st.before = 'atom';
+    if (st.magic === 'M' || st.magic === 'V') {
+      // Here . * [ (and ^ $ after \V) are special with a backslash and plain without one.
+      const swapped = st.magic === 'V' ? '.*[^$' : '.*[';
+      if (swapped.includes(c)) { out += '\\' + c; i++; continue; }
+      if (c === '\\' && i + 1 < p.length && swapped.includes(p[i + 1])) c = p[++i];
+    }
     if (c === '\\') {
       const d = p[i + 1]; i += 2;
       if (d === undefined) { out += '\\\\'; break; }
-      if (d === 'v') { st.very = true; continue; }
-      if (d === 'm' || d === 'M' || d === 'V') { st.very = false; continue; }
-      if (d === 'c') { st.icase = true; continue; }
-      if (d === 'C') { st.icase = false; continue; }
+      if (d === 'v' || d === 'm' || d === 'M' || d === 'V') { st.magic = d; st.before = before; continue; }
+      if (d === 'c' || d === 'C') { if (st.flag !== 'c') st.flag = d; st.before = before; continue; }
       if (d === '_') {
         const code = p[i++];
-        const r = code === '[' ? bracket(p, i - 1, true) : null;
+        const r = code === '[' ? bracket(p, i - 1, st.icase, true) : null;
         if (r) { out += r[0]; i = r[1]; }
         else {
-          const atom = specialAtom(code, true);
+          const atom = specialAtom(code, st.icase, true);
           if (!atom) return signal('invalid-regexp', 'Invalid Vim multiline atom');
           out += atom;
         }
         continue;
       }
       if (d !== '^' && d !== '$' && d !== '.') {
-        const atom = specialAtom(d, false);
-        if (atom) { out += atom; continue; }
+        const atom = specialAtom(d, st.icase, false);
+        if (atom) { out += atom; if (d === 'n') st.before = 'newline'; continue; }
       }
-      if (st.very) {
+      if (st.magic === 'v') {
         out += /[0-9]/.test(d) || SYNTAX.test(d) ? '\\' + d : d;
         continue;
       }
-      if (d === '(') { out += '('; continue; }
+      if (d === '(' || d === '|') { out += d; st.before = 'start'; continue; }
       if (d === ')') { out += ')'; continue; }
-      if (d === '|') { out += '|'; continue; }
       if (d === '+') { out += '+'; continue; }
       if (d === '?' || d === '=') { out += '?'; continue; }
       if (d === '<' || d === '>') { out += d === '<' ? wordStart : wordEnd; continue; }
-      if (d === '{') {
-        let j = p.indexOf('}', i); if (j < 0) j = p.length;
-        let body = p.slice(i, j).replace(/\\$/, ''); i = j + 1;
-        const lazy = body.startsWith('-'); if (lazy) body = body.slice(1);
-        const q = body === '' ? '*' : `{${body.startsWith(',') ? '0' + body : body}}`;
-        out += q + (lazy ? '?' : ''); continue;
-      }
+      if (d === '{') { out += interval(); continue; }
       if (/[0-9]/.test(d)) { out += '\\' + d; continue; }
       out += SYNTAX.test(d) ? '\\' + d : d;
       continue;
     }
-    if (c === '[') { const r = bracket(p, i); if (r) { out += r[0]; i = r[1]; continue; } out += '\\['; i++; continue; }
+    if (c === '[') { const r = bracket(p, i, st.icase); if (r) { out += r[0]; i = r[1]; continue; } out += '\\['; i++; continue; }
     if (c === '\n' || c === '\r' && p[i + 1] === '\n') { out += newline; i += c === '\r' ? 2 : 1; continue; }
-    if (c === '\r') { out += specialAtom('r', false); i++; continue; }
-    if (c === '^' || c === '$' || c === '.') { out += specialAtom(c, false); i++; continue; }
-    if (st.very) {
-      if (c === '<' || c === '>') { out += c === '<' ? wordStart : wordEnd; i++; continue; }
-      if (c === '=') { out += '?'; i++; continue; }
-      if (c === '/') { out += '\\/'; i++; continue; }
-      out += c; i++; continue;
+    if (c === '\r') { out += specialAtom('r', false, false); i++; continue; }
+    i++;
+    if (c === '^' && (before === 'start' || before === 'newline' || st.magic === 'v' || st.magic === 'V')) { out += lineStart; st.before = 'caret'; continue; }
+    // A $ inside a pattern is a plain dollar: only one at the end, or before \| \& \) or \n, is the end of the line.
+    if (c === '$' && (st.magic === 'v' || st.magic === 'V' || /^(\\[cCmMvV])*($|\\[|&)n])/.test(p.slice(i)))) { out += lineEnd; continue; }
+    if (c === '.') { out += specialAtom('.', false, false); continue; }
+    if (c === '^' || c === '$' || c === '*' && (before === 'start' || before === 'caret')) { out += '\\' + c; continue; }
+    if (st.magic === 'v') {
+      if (c === '<' || c === '>') out += c === '<' ? wordStart : wordEnd;
+      else if (c === '=') out += '?';
+      else if (c === '{') out += interval();
+      else if ('/}]'.includes(c)) out += '\\' + c;
+      else { out += c; if (c === '(' || c === '|') st.before = 'start'; }
+      continue;
     }
-    if ('()|+?{}/'.includes(c)) { out += '\\' + c; i++; continue; }
-    out += c; i++;
+    out += '()|+?{}/]'.includes(c) ? '\\' + c : c;
   }
   return out;
 }
-const reCache = new Map<string, RegExp>();
-function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 'user-error') {
-  const key = pat + '\u0000' + pr(mode);
-  if (reCache.has(key)) return reCache.get(key)!;
-  const st: EvilReState = { very: false, icase: null };
+function convertWhole(pat: string, icase: boolean): [string, EvilReState['flag']] {
+  const st: EvilReState = { magic: 'm', icase, flag: '', before: 'start' };
   let source;
   const zs = pat.indexOf('\\zs'), ze = pat.indexOf('\\ze');
   if (zs >= 0 || ze >= 0) {
@@ -147,10 +161,15 @@ function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 
     const pre = zs >= 0 ? pat.slice(0, zs) : '', main = pat.slice(zs >= 0 ? a + 3 : 0, z), post = ze >= 0 ? pat.slice(z + 3) : '';
     source = (pre ? `(?<=${convert(pre, st)})` : '') + convert(main, st) + (post ? `(?=${convert(post, st)})` : '');
   } else source = convert(pat, st);
-  let icase = st.icase;
-  if (icase === null) {
-    icase = mode === intern('insensitive') ? true : mode === intern('sensitive') ? false : !/[A-Z]/.test(pat.replace(/\\./g, ''));
-  }
+  return [source, st.flag];
+}
+const reCache = new Map<string, RegExp>();
+function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 'user-error') {
+  const key = pat + '\u0000' + pr(mode);
+  if (reCache.has(key)) return reCache.get(key)!;
+  let icase = mode === intern('insensitive') || mode !== intern('sensitive') && !/[A-Z]/.test(pat.replace(/\\(?:[_%][\s\S]|[\s\S])/g, ''));
+  let [source, flag] = convertWhole(pat, icase);
+  if (flag && icase !== (flag === 'c')) { icase = !icase; [source] = convertWhole(pat, icase); }
   let re!: RegExp;
   try { re = new RegExp(source, 'gu' + (icase ? 'i' : '')); }
   catch (e) { signal(condition, `E383: Invalid search string: ${pat}`); }
@@ -223,8 +242,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const m = commandName.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
   let name = m![1], rest = command.slice(name.length);
-  let bang = false;
-  if (/^[<>]+$/.test(name) && name.length > 1) { rest = name.slice(1) + rest; name = name[0]; }
+  let bang = false, shifts: number | null = null;
+  if (/^(<+|>+)$/.test(name)) { shifts = name.length; name = name[0]; }
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
   let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
@@ -238,10 +257,22 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       arg = number;
       lines = null;
     } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
-    else lines = checked(lines);
+    else {
+      // Above the first line, where the command can put text there.
+      if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
+      lines = checked(lines);
+    }
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   Ed.requireLocalReplay(e!.cmd);
+  // :d 3 and :2,4y a 3 take that many lines from the last line of the range.
+  const counted = L.prop(e!.cmd, 'evil-ex-count') && /^([a-zA-Z"\-_+*]?)\s*(\d+)\s*$/.exec(arg);
+  if (counted) {
+    if (!+counted[2]) signal('user-error', 'E939: Positive count required');
+    const from = lines ? lines[1] : Ed.lineNo(b.rope, b.pt);
+    lines = [from, Math.max(from, Math.min(from + Number(counted[2]) - 1, Ed.lineNo(b.rope, Ed.lastLineStart(b.rope))))];
+    arg = counted[1];
+  }
   if (discard && !range && s === line) {
     if (e!.full === 'quit' && e!.cmd === intern('evil-quit') && bang && !arg) {
       await discard(); return;
@@ -255,10 +286,11 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       await discard(typeof code === 'number' ? code & 255 : 1); return;
     }
   }
-  const saved = E.ex;
+  const saved = E.ex, prefix = E.prefixArg;
+  if (shifts) E.prefixArg = shifts;
   E.ex = { owner: b, lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
   try { await ((truthy(L.prop(e!.cmd, 'ex-project')) && Ed.runInlineCommand(e!.cmd)) || Ed.callInteractively(e!.cmd)); }
-  finally { E.ex = saved; }
+  finally { E.ex = saved; E.prefixArg = prefix; }
 }
 EC.exExecute = exExecute;
 const runEx = D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) =>
@@ -275,6 +307,22 @@ D('evil-ex-command', 'NAME [INVOCATION?]', 'Look up Ex NAME. With INVOCATION?, r
 D('evil-ex-name', '', 'The active Ex invocation name or #f.', () => E.ex?.name ?? false);
 D('evil-ex-argument', '', 'Argument of the active Ex invocation or #f.', () => E.ex?.arg ?? false);
 D('evil-ex-bang?', '', 'Does the active Ex invocation have a bang?', () => !!E.ex?.bang);
+CMD('evil-ex-print-directory', '', '', 'Show the directory relative file names start from (:pwd).', () => {
+  Ed.message(Ed.host.files?.cwd ?? signal('user-error', 'No working directory here'));
+});
+/* As Vim's path of "." and "": beside this file, then in the working directory. A dot or comma that ends a
+   sentence is not in the name when no such file exists. */
+CMD('evil-find-file-at-point', '', '', 'Visit the file whose name is at point or next on this line (gf).', async () => {
+  const b = cur(), start = bol(b.rope, b.pt), line = b.rope.slice(start, eol(b.rope, b.pt));
+  const name = [...line.matchAll(/[\p{L}\p{N}/.\-_+,#$%~=@]+/gu)].find(m => start + m.index + m[0].length > b.pt)?.[0];
+  if (!name) return signal('user-error', 'E446: No file name under cursor');
+  const beside = L.call('buffer-directory', [b]);
+  const dirs = /^(\/|~\/)/.test(name) || typeof beside !== 'string' ? [''] : [beside.replace(/\/*$/, '/'), ''];
+  for (const n of new Set([name, name.replace(/[.,]+$/, '')])) for (const dir of dirs)
+    if (n && truthy(await L.call('file-exists-p', [dir + n]))) return await Ed.callWithEditorIO(intern('find-file'), [dir + n]);
+  return signal('user-error', `E447: Can't find file "${name}" in path`);
+});
+put('evil-find-file-at-point', 'evil-jump', true);
 function exCompleter(text: string) {
   const m = /^(\s*(?:%|'<,'>|[.$\d,;+\-]*)\s*)([a-zA-Z]*)(!?)(\s+(.*))?$/.exec(text);
   if (!m) return [];

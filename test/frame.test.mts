@@ -59,10 +59,16 @@ test('a legacy welcome rejects boot instead of leaving an online, unready frame'
 
 test('only a frame that booted as one may connect without booting', { timeout: 20000 }, async t => {
   const transport = () => { throw new Error('offline'); };
-  const standalone = freshFrame().Ed, frame = freshFrame().Ed;
+  const { Ed: standalone, L } = freshFrame(), frame = freshFrame().Ed;
   t.after(() => { standalone.sync.shutdown(); frame.sync.shutdown(); });
   standalone.boot();
-  await assert.rejects(standalone.bootServed({ transport }), /already booted/);
+  const { host } = standalone, { config } = host;
+  Object.assign(host, { kind: 'browser' });
+  const { storage } = host;
+  await assert.rejects(standalone.bootServed({ sources: {}, transport }), /already booted/);
+  assert.equal(host.storage, storage, 'the refused call changed nothing');
+  assert.equal(host.config, config);
+  assert.equal(L.evalText("(bound? '%image-server?)"), false);
   frame.bootFrame();
   await assert.rejects(frame.bootServed({ sources: {}, transport }), /already booted from other sources/);
 });
@@ -99,6 +105,18 @@ test('an epoch change halfway through boot rejects the obsolete frame without ap
     assert.equal(L.get('image-probe'), 'A');
     assert.equal(Ed.sync.ready, false);
   } finally { Ed.sync.shutdown(); }
+});
+
+test('a served init.scm that cannot be read tells which line', { timeout: 5000 }, async () => {
+  const { Ed } = freshFrame();
+  const socket: FakeSocket = { onopen: null, onmessage: null, onclose: null, onerror: null, close() {}, send() {} };
+  const receive = (msg: Msg) => socket.onmessage!({ data: JSON.stringify(msg) });
+  const boot = Ed.bootServed({ transport: () => socket });
+  socket.onopen!();
+  receive({ t: 'welcome', proto: 1, imageEpoch: 'init', boot: 'init', writer: 'init', resume: 'private', caps: { bootstrap: true } });
+  receive({ t: 'bootstrap-init', userInit: '(define a 1)\n(define (f x)\n  (car x)\n' });
+  try { assert.equal(Ed.E.echo, 'Error in ~/.config/edwin/init.scm: Unexpected end of input in the form at ~/.config/edwin/init.scm:2'); }
+  finally { receive({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null }); await boot; Ed.sync.shutdown(); }
 });
 
 test('edwind honors a bootstrap resume generation only in its own image epoch', async () => {

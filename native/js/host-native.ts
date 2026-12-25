@@ -243,18 +243,24 @@ async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, regis
     error === null ? done(value) : fail(error), agentCredential, baseline, strict), register);
 }
 async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
-  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {
+  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace?: () => void) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
-  const bytes = await encodeFile(immutable, format, check);
-  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
-  check();
-  // No cancellation handler past this point: publication (including partial failure) is authoritative.
-  return fileIo<EdDiskFileRevision>((done, fail) => N.writeCheckedDiskAsync(path, bytes.length === 1 ? bytes[0] : bytes,
-    expected, allowReadOnly, (...[value, error]) => {
-      if (error === null || error.published) listCache = null;
-      if (error === null) done(value); else fail(error);
-    }, agentCredential));
+  const write = async (inPlace: boolean, current: () => void) => {
+    const bytes = await encodeFile(immutable, format, current);
+    if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+    current();
+    // No cancellation handler past this point: publication (including partial failure) is authoritative.
+    return fileIo<EdDiskFileRevision>((done, fail) => N.writeCheckedDiskAsync(path, bytes.length === 1 ? bytes[0] : bytes,
+      expected, allowReadOnly, (...[value, error]) => {
+        if (error === null || error.published) listCache = null;
+        if (error === null) done(value); else fail(error);
+      }, agentCredential, inPlace));
+  };
+  try { return await write(false, check); }
+  catch (e) { if (!(e as { inPlace?: boolean }).inPlace) throw e; }
+  beforeInPlace?.();
+  return write(true, () => {});
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
@@ -409,25 +415,28 @@ const files: EdHostFiles = {
 
 /* ---------- storage ---------- */
 type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null; update: NonNullable<EdHostStorage['update']>; flush(): void };
-type Update = { key: string; apply: (value: string | null) => string; done: () => void };
+type Update = { key: string; apply: (value: string | null) => string; done: () => void; fail: (e: unknown) => void };
 /* The disk may take seconds, so another thread writes, one write at a time. What is set meanwhile goes with the next. */
 function jsonStorage(file: string): NativeJsonStorage {
+  const broken = (why: string) => new Error(`repair or remove ${file}, which cannot be read: ${why}`);
   const parse = (text: string | null): Map<string, string> => {
     if (!text) return new Map();
-    const raw: unknown = JSON.parse(text);
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a table of settings`);
+    let raw: unknown;
+    try { raw = JSON.parse(text); } catch (e) { throw broken((e as Error).message); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw broken('not a table of settings');
     return new Map(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
   };
-  const failed = (e: unknown) => console.error('storage: ' + (e instanceof Error ? e.message : e));
+  const load = () => {
+    const bytes = N.readFileBytes(file), text = bytes && N.decodeUtf8(bytes);
+    if (bytes && text === null) throw broken('not UTF-8 text');
+    return parse(text);
+  };
+  const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
+  const failed = (e: unknown) => console.error('storage: ' + reason(e));
   /* The file as last seen, its stamp taken before its text: a write in between is then noticed by the next commit.
      An unreadable file has a stamp no file has, so it is read again then, and never replaced. */
-  let disk = new Map<string, string>(), stamp: string | null = '', unreadable = false, told = false;
-  const read = (text: string | null) => {
-    unreadable = true;
-    disk = parse(text);
-    unreadable = told = false;
-  };
-  try { const seen = N.fileStamp(file); read(N.readFile(file)); stamp = seen; } catch (e) { unreadable = true; failed(e); }
+  let disk = new Map<string, string>(), stamp: string | null = '', told = '';
+  try { const seen = N.fileStamp(file); disk = load(); stamp = seen; } catch (e) { failed(e); }
   /* What this editor sees: the file and its own changes. */
   let map = new Map(disk), timer: number | null = null, writing: number | null = null, again = false;
   let dirty = new Map<string, string | null>(), updates: Update[] = [];
@@ -442,21 +451,23 @@ function jsonStorage(file: string): NativeJsonStorage {
     if (!dirty.size && !updates.length) return;
     const changes = dirty, due = updates;
     dirty = new Map(); updates = [];
-    const finish = () => {
+    const finish = (settle: (u: Update) => void) => {
       writing = null;
       map = merge(new Map(disk), dirty, updates);
-      for (const u of due) u.done();
+      due.forEach(settle);
       if (again) { again = false; commit(); }
     };
     const fail = (e: unknown) => {
-      failed(e);
-      if (unreadable && !told) {
-        told = true;
-        globalThis.Ed.message(`Settings are not saved: repair or remove ${file}, which cannot be read`);
+      const why = reason(e);
+      if (why !== told) failed(e);
+      if (!told) {
+        globalThis.Ed.message(`Settings are not saved: ${why}`);
         globalThis.Ed.scheduleRender();
       }
-      dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller looks for it in the file.
-      finish();
+      told = why;
+      dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller is told.
+      finish(u => u.fail(e));
+      if (writing === null && dirty.size) later(10_000); // The file may be repaired by then.
     };
     const write = () => {
       const latest = merge(new Map(disk), changes, due);
@@ -464,28 +475,29 @@ function jsonStorage(file: string): NativeJsonStorage {
         try {
           if (error !== null) throw new Error(error);
           /* Another editor has written since. Apply only this editor's changes to its text. */
-          if (newer !== undefined) { read(newer); stamp = now; write(); return; }
+          if (newer !== undefined) { disk = parse(newer); stamp = now; write(); return; }
         } catch (e) { fail(e); return; }
-        disk = latest; stamp = now;
-        finish();
+        disk = latest; stamp = now; told = '';
+        finish(u => u.done());
       });
     };
     try { write(); } catch (e) { fail(e); }
   };
-  const later = () => { if (timer === null) timer = setTimeout(commit, 2000); };
+  const later = (ms = 2000) => { timer ??= setTimeout(commit, ms); };
   return {
     get: k => map.get(k) ?? null,
     getFresh(k) {
-      try { return parse(N.readFile(file)).get(k) ?? null; } catch { return null; }
+      try { return load().get(k) ?? null; } catch { return null; }
     },
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
-    /* Resolves when the write is over. Until then APPLY may run again, on what another editor wrote. APPLY must not
-       flush, and a key that is updated must never be set: updates are applied after what was set. */
+    /* Resolves when the change is in the file, and rejects when the write failed. Until then APPLY may run again, on
+       what another editor wrote. APPLY must not flush, and a key that is updated must never be set: updates are
+       applied after what was set. */
     update(key, apply) {
       map.set(key, apply(map.get(key) ?? null));
-      return new Promise<void>(done => { updates.push({ key, apply, done }); commit(); });
+      return new Promise<void>((done, fail) => { updates.push({ key, apply, done, fail }); commit(); });
     },
     flush() {
       commit();
@@ -865,8 +877,8 @@ const handedFiles: Decided<EdHostFiles> = {
   preview: async (name, register) => files.preview(reach(name), register),
   write: (name, text, format) => write(reach(name), text, format),
   writeChecked: (name, text, format, expected, allowReadOnly, forExport) => writeChecked(reach(name), text, format, expected, allowReadOnly, forExport),
-  writeCheckedAsync: async (name, rope, format, expected, allowReadOnly, check) =>
-    writeCheckedAsync(reach(name), rope, format, expected, allowReadOnly, () => { reach(name); check(); }),
+  writeCheckedAsync: async (name, rope, format, expected, allowReadOnly, check, beforeInPlace) =>
+    writeCheckedAsync(reach(name), rope, format, expected, allowReadOnly, () => { reach(name); check(); }, beforeInPlace),
   diskState: (name, forExport, reviewed) => files.diskState!(reach(name), forExport, reviewed),
   diskStateAsync: async (name, baseline, register, strict) => diskStateAsync(reach(name), baseline, register, strict),
   stamp(name) { try { return N.fileStamp(reach(name)); } catch { return null; } },

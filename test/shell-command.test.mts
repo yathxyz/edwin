@@ -27,7 +27,7 @@ const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.fee
 const type = async (s: string) => { for (const ch of s) Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch); await Ed.whenIdle(); };
 L.evalText('(set! corfu-auto #f)');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-shell-'));
-host.files = { cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p) };
+host.files = { cwd: root, list: () => fs.readdirSync(root), exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p) };
 after(() => { for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 10)); } };
@@ -195,6 +195,23 @@ test(':{range}!, the ! operator and ! in Visual state filter whole lines', async
   await keys(':'); await type('!~/no-such-program\n'); await settled();
   assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\n~/no-such-program']);
   assert.match(E.echo, /exited abnormally with code 127/);
+});
+
+test(':w !COMMAND gives the text, or the lines of its range, to the command and writes no file', async () => {
+  const b = fresh('3\n1\n2\n'), before = fs.readdirSync(root);
+  await keys(':'); await type('w !sort | tr "\\n" ,\n'); await settled();
+  assert.equal(E.echo, '1,2,3,');
+  assert.equal(b.text, '3\n1\n2\n'); assert.equal(E.current, b);
+  await keys(':'); await type('2,3w !sort -r\n'); await settled();
+  assert.equal(output().text, '2\n1\n');
+  /* % alone or in quotes is the file's name, as one word for the shell. */
+  await keys(':'); await type('w !tee %\n'); await settled();
+  assert.match(E.echo, /^E499/);
+  b.file = path.join(root, "a file's name");
+  try { await keys(':'); await type('w !printf "%s|" % "%" \'%\' %%\n'); await settled(); }
+  finally { b.file = null; }
+  assert.equal(E.echo, `${path.join(root, "a file's name")}|`.repeat(3) + '%%|');
+  assert.deepEqual(fs.readdirSync(root), before);
 });
 
 test('M-! shows one line in the echo area and more in *Shell Command Output*; C-u M-! inserts it at point', async () => {

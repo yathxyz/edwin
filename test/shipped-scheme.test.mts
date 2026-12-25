@@ -50,6 +50,35 @@ for (const mode of ['direct', 'gen']) {
     for (const file of missing) assert.ok(Ed.bootErrors.includes(`Missing shipped Scheme file: ${file}`), Ed.bootErrors.join('\n'));
   });
 
+  test(`${mode}: a bad line in init.scm costs only itself and is named; the start's messages do not cover it`, async () => {
+    const host = createHost({ workers: false });
+    host.userConfig = () => `(define before 1)
+; a comment
+
+(define broken
+  (no-such-procedure 1))
+(car 1) (define between 2)
+(define after 3)
+(define (unfinished
+`;
+    const { Ed, L } = editor(mode, host), { E } = Ed;
+    Ed.boot({ deferUserInit: true, deferScratchMode: true });
+    E.startError = Ed.loadUserInit();
+    assert.deepEqual(['before', 'between', 'after'].map(name => L.get(name)), [1, 2, 3]);
+    const lines = E.echo.split('\n');
+    assert.equal(lines.length, 3, E.echo);
+    assert.match(lines[0], /^Error in ~\/\.config\/edwin\/init\.scm, line 4: .*no-such-procedure/);
+    assert.match(lines[1], /init\.scm, line 6: /);
+    assert.match(lines[2], /init\.scm, line 8: .*end of input/);
+    Ed.message('"notes.md" 12L');
+    assert.equal(E.echo, [...lines, '"notes.md" 12L'].join('\n'));
+    Ed.feedKey('<right>');
+    await Ed.whenIdle();
+    Ed.message('Later');
+    assert.equal(E.echo, 'Later');
+    assert.equal(Ed.getBuffer('*Messages*').text.split('line 4: ').length, 2, 'logged once');
+  });
+
   test(`${mode}: the build of the startup snapshot hears of every shipped file that fails`, () => {
     const boot = (broken: string[]) => {
       const host = createHost({ workers: false }), { config, readFile } = host;

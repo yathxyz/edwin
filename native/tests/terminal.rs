@@ -305,9 +305,8 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: TIOCSWINSZ on our pty master.
+        // SAFETY: TIOCSWINSZ on our pty master. The kernel sends the program its SIGWINCH.
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
-        self.signal(libc::SIGWINCH);
     }
     fn hangup(&mut self) {
         let fd = std::mem::replace(&mut self.fd, -1);
@@ -2940,13 +2939,13 @@ fn project_file_finder_previews_regular_files_and_skips_unsafe_descendants() {
     std::fs::write(project.join(OsStr::from_bytes(b"raw-probe-\xff.txt")), "RAW PATH EXCERPT\n").unwrap();
     let mut t = Pty::spawn(&project, &["origin.txt"], &[("HOME", d.to_str().unwrap())]);
     t.ready().wait_for(0, b"ORIGIN TEXT");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("alpha", b"ALPHA EXCERPT");
     t.keys_until("\x07", b"Quit");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("beta", b"BETA EXCERPT");
     t.keys_until("\x07", b"Quit");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("raw-probe", b"RAW PATH EXCERPT");
     assert!(!contains(&t.out, b"again/"));
     if unreadable {
@@ -2973,7 +2972,7 @@ fn project_file_finder_falls_back_to_the_current_directory_not_home_or_its_paren
     std::fs::write(d.join("parent-sentinel.txt"), "MUST NOT READ PARENT\n").unwrap();
     let mut t = Pty::spawn(&cwd, &[], &[("HOME", home.to_str().unwrap())]);
     t.ready();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("work", b"FALLBACK EXCERPT");
     t.keys_until("\x7f\x7f\x7f\x7fsentinel\r", b"No match");
     assert!(!contains(&t.out, b"home-sentinel.txt"));
@@ -3001,13 +3000,13 @@ fn project_file_finder_limits_a_flat_200k_entry_directory_and_keeps_keys_respons
     }
     let mut t = Pty::spawn(&project, &[], &[("HOME", d.0.to_str().unwrap())]);
     t.ready();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.wait_for(0, b"bulk-"); // The picker is on screen and has received a batch.
     project_picker_key(&mut t, "%", b"%");
     project_picker_key(&mut t, "\x07", b"Quit");
 
     let reopened = t.out.len();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.wait_for(reopened, b"Showing first 5000 files");
     t.keys_until("\x07", b"Quit");
     t.keys(":q!\r");
@@ -3097,6 +3096,19 @@ fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
     t.drain_output();
     assert!(!contains(&t.out[from..], warning), "second malformed paste warned again");
     assert_eq!(read(d.join("paste.txt")), "\u{fffd}\u{fffd}x\u{fffd}\u{fffd}\n");
+}
+
+#[test]
+fn a_size_changed_there_and_back_draws_the_whole_screen_again() {
+    let d = workdir("resize-back");
+    std::fs::write(d.join("a.txt"), "first line of the text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["a.txt"], &[]);
+    t.ready();
+    t.wait_for(0, b"first line of the text");
+    // Both changes are over before edwin asks for the size, but the terminal has already cut its rows.
+    let from = t.out.len();
+    t.signal(libc::SIGWINCH);
+    t.wait_for(from, b"first line of the text");
 }
 
 #[test]

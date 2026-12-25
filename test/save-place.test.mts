@@ -235,6 +235,56 @@ test('the stores keep their format: edwin:places maps a file to its 0-based poin
   assert.deepEqual(L.arr(ev('(recentf-list)')).slice(0, 2), ['fmt.txt', 'kept.txt']);
 });
 
+test('what another Edwin wrote to the stores stays there, but for the files forgotten here', async () => {
+  await fresh();
+  write('mine.txt', LINES); write('forgotten.txt', LINES); write('theirs.txt', LINES);
+  await visit('forgotten.txt');
+  await fresh();
+  host.storage.set('edwin:places', JSON.stringify({ ...places(), [abs('theirs.txt')]: 4 }));
+  host.storage.set('edwin:recentf', JSON.stringify([abs('theirs.txt'), ...recent()]));
+  await visit('mine.txt');
+  await keys('j');
+  await fresh();
+  assert.deepEqual(recent().slice(0, 3), [abs('mine.txt'), abs('theirs.txt'), abs('forgotten.txt')]);
+  assert.equal(places()[abs('theirs.txt')], 4); assert.equal(places()[abs('mine.txt')], 4);
+  assert.deepEqual(L.arr(ev('(recentf-list)')).slice(0, 2), ['mine.txt', 'theirs.txt']);
+  await visit('theirs.txt');
+  assert.equal(E.current.pt, 4, 'their place is known here');
+  fs.rmSync(abs('forgotten.txt'));
+  await keys('<cmd:recentf-cleanup>');
+  await fresh();
+  assert.equal(recent().includes(abs('forgotten.txt')), false);
+  assert.deepEqual(recent().slice(0, 2), [abs('theirs.txt'), abs('mine.txt')]);
+  host.storage.set('edwin:recentf', JSON.stringify([abs('mine.txt')])); // Another Edwin forgot theirs.txt.
+  await visit('mine.txt');
+  await fresh();
+  assert.deepEqual(recent(), [abs('mine.txt')]);
+});
+
+test('a visit and a point that could not be written are written later, the newest point last', async () => {
+  await fresh();
+  write('locked.txt', LINES);
+  const { storage } = host, held: ((ok: boolean) => void)[] = [];
+  storage.update = (key: string, update: (text: string | null) => string) => {
+    update(storage.get(key));
+    return new Promise<void>((done, fail) => held.push(ok => {
+      if (!ok) return fail(new Error('locked'));
+      storage.set(key, update(storage.get(key))); done();
+    }));
+  };
+  const answer = async (ok: boolean) => { for (const f of held.splice(0)) { f(ok); await Ed.whenIdle(); } };
+  try {
+    await visit('locked.txt'); await keys('j'); host.suspend();
+    await keys('j'); host.suspend();
+    assert.ok(held.length >= 3, String(held.length));
+    await answer(false);
+    assert.equal(recent().includes(abs('locked.txt')), false);
+    host.suspend(); await answer(true);
+    assert.equal(recent()[0], abs('locked.txt')); assert.equal(places()[abs('locked.txt')], 8);
+    host.suspend(); assert.equal(held.length, 0, 'nothing is left to write');
+  } finally { delete storage.update; }
+});
+
 test('kill-emacs after file visits flushes the stores', async () => {
   await fresh();
   write('quit.txt', LINES);

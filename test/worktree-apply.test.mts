@@ -50,7 +50,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   const make = (buffer: Edwin) => Ed.makeFrame(null, { buffer, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
   const owner = make(origin), elsewhere = make(Ed.getBufferCreate('other frame'));
   Ed.selectFrame(owner); t.after(() => { elsewhere.destroy(); owner.destroy(); });
-  const keys = async (k: string) => { for (const key of Ed.kbd(k).split(' ')) Ed.feedKey(key, true); await Ed.whenIdle(); };
+  const keys = async (k: string) => { for (const key of Ed.kbd(k).split(' ')) Ed.feedKey(key, true, undefined, true); await Ed.whenIdle(); };
   const ready = () => Ed.vcDisplayCheck(Ed.E.current);
   await keys('SPC g g');
   await ready();
@@ -232,13 +232,13 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   await keys('g r');
   await ready();
   await pick('stage'); await keys('s');
-  assert.match(owner.prompt, /^Stage this hunk of a\?/); await keys('y'); await ready();
+  assert.equal(owner.prompt, null); await ready();
   assert.equal(git('show', ':a'), 'after\n');
   const unfoldOther = async () => {
     if (!b.text.split('\n').includes('+three')) { go('modified   other…'); await keys('TAB'); }
     go('+three');
   };
-  await unfoldOther(); await keys('s'); assert.match(owner.prompt, /^Stage this hunk of other\?/); await keys('y'); await ready();
+  await unfoldOther(); await keys('s'); assert.equal(owner.prompt, null); await ready();
   assert.equal(git('show', ':other'), 'three\n');
   // A third-party writer immediately after the final rename is not our
   // successor receipt. The (unchanged) other row must still reject globally.
@@ -247,7 +247,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
     if (args[0] === 'install') { fs.writeFileSync(path.join(repo, 'third'), 'raced\n'); git('add', '--', 'third'); }
     return receipt;
   };
-  await pick('unstage'); await keys('u'); assert.match(owner.prompt, /^Unstage this hunk of a\?/); await keys('y');
+  await pick('unstage'); await keys('u'); assert.equal(owner.prompt, null);
   proc.gitIndex = real;
   assert.equal(git('show', ':a'), 'before\n');
   await unfoldOther();
@@ -257,7 +257,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   assert.equal(git('show', ':other'), 'three\n');
   await keys('g r'); await ready();
   await pick('stage'); await keys('V s');
-  assert.match(owner.prompt, /^Stage the selected lines of a/); await keys('y'); await ready();
+  assert.equal(owner.prompt, null); await ready();
   assert.equal(b.evilState, 'motion');
   assert.equal(git('show', ':a'), 'before\nafter\n', 'only the Visual addition was staged');
   assert.equal(fs.readFileSync(a, 'utf8'), 'after\n');

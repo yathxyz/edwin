@@ -11,7 +11,7 @@ In a lexical body, `syntax-rules` resolves free identifiers in the transformer's
 | In a first-class Edwin environment, a later `eval` or `load` that introduces a local binding can change which binding an earlier `syntax-rules` transformer sees. | The environment can acquire new names between definition and expansion. | Define the names before installing the transformer; use `set!` to change the value of an existing binding. |
 | A traced procedure can get a different expansion if a macro substitutes the same input form under two different local syntax bindings. | Live recompilation can reuse the last expansion of that form for both occurrences. | Pass distinct input forms, or avoid tracing that procedure. |
 | After `global-unbind!`, some previously compiled generator-mode calls to a primitive signal `wrong-type-argument` instead of `unbound-variable`, with or without a macro. | The optimized call reads the now-empty global cell as its operator. | Keep the binding while compiled callers may still use it. |
-| `call/cc` and `call-with-current-continuation` escape only while the call is active. | Edwin unwinds the stack; it does not save it for re-entry. | Use them for an early return. Represent resumable work explicitly. |
+| `call/cc` and `call-with-current-continuation` escape only while the call is active; used later they signal `control-error`. | Edwin unwinds the stack; it does not save it for re-entry. | Use them for an early return. Represent resumable work explicitly. |
 | Exact integers, including large ones; inexact binary reals, but no exact fractions or non-real complex numbers. A safe whole-valued real is exact even if entered as `2.0`; `write` prints `100.0` as `100`. | Exactness is not a separate tag on a small whole number. Division need not preserve exactness. | Keep an integer numerator and denominator when exact ratios matter. Do not infer input notation from output. |
 | Strings are immutable and have value identity. Length, indexing and slice bounds count UTF-16 code units; iteration and character ports consume code points. | Editor positions are code-unit offsets. A supplementary character occupies two offsets. | Iterate over characters; do not use an iteration count as a slice offset. Mutate a vector of characters, then convert it to a string. |
 | Some Unicode character predicates approximate the standard properties. `digit-value` recognizes ASCII digits; `char-upcase` can take the first character of an expansion. | Character operations and whole-string operations do not all use the same Unicode tables. | Use ASCII for syntax; use string operations when case mappings can change length. |
@@ -28,6 +28,7 @@ Compared with [the library export lists](https://standards.scheme.org/corrected-
 - **`(scheme base)`**: `cond-expand`, `rationalize`; `string-set!`, `string-copy!`, `string-fill!`; `bytevector`, `bytevector?`, `make-bytevector`, `bytevector-length`, `bytevector-u8-ref`, `bytevector-u8-set!`, `bytevector-copy`, `bytevector-copy!`, `bytevector-append`, `utf8->string`, `string->utf8`; `open-input-bytevector`, `open-output-bytevector`, `get-output-bytevector`, `read-bytevector`, `read-bytevector!`, `write-bytevector`, `read-u8`, `peek-u8`, `u8-ready?`. `write-u8` is bound but always signals an error. `binary-port?` is always false.
 - **`(scheme lazy)`**: `delay-force`.
 - **`(scheme char)`, `(scheme cxr)`, `(scheme inexact)`, `(scheme case-lambda)`, `(scheme write)`, `(scheme read)`**: no absent names. These names are available directly, not via `import`.
+- **`(scheme file)`**, **`(scheme process-context)`** and **`(scheme time)`**: the core has only `load`, `file-error?` and `exit`. `exit` always signals an error in the editor. `current-time` gives epoch seconds; the editor adds file commands such as `delete-file`, whose result can be asynchronous.
 - `define-library` and `import` are program/library syntax, not missing `(scheme base)` procedures. The other standard libraries are not promised as libraries. In particular `eval` and `interaction-environment` exist, but there is no R7RS `environment` built from import sets.
 
 ## Edwin additions
@@ -416,9 +417,11 @@ revision. Point, file and frame are checked again before the tab is shown.
 the current status row, a one-element vector (`stage` or `unstage`), and a
 single-use consent receipt from `%worktree-confirm-apply!` for that exact
 selection and operation. `#t`, typeahead and input from another frame do not
-count. It rechecks the file, patch, repository and index; consent cannot
-bypass replay or project policy. Git builds a candidate index
-under its normal writer lock and only publishes it if verification succeeds.
+count. The device key that ran `git-status-stage` or `git-status-unstage` on
+that row is itself the consent, and no question is asked. The call
+rechecks the file, patch, repository and index; consent cannot bypass
+replay or project policy. Git builds a candidate index under its normal
+writer lock and only publishes it if verification succeeds.
 No procedure accepts argv, an arbitrary patch, or an alternate index path.
 
 `(visit-buffer-location buffer line [column [unit]])` places point in an

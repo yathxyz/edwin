@@ -1,30 +1,43 @@
 ;;; Evil selection and editing policy over bounded scans.
 
+;; An empty line is a word: iw is the nothing on it; aw and each further word go on past its line break.
+(define (evil--word-object-from-empty-line p count big)
+  (let loop ((left count) (stop p))
+    (if (<= left 0)
+        (list p stop 'exclusive)
+        (let* ((run (lambda (p) (evil--class-run-boundary p (point-max) big)))
+               (break (if (eqv? (char-after stop) #\return) (+ stop 1) stop))
+               (start (if (eqv? (char-after break) #\newline) (+ break 1) stop))
+               (word (if (= (evil--cls start big) 0) (run start) start)))
+          (and (< start (point-max))
+               (loop (- left 1) (if (memv (evil--cls word big) '(1 2)) (run word) word)))))))
+
 (define (evil--word-object count big outer)
   (let ((p (point)) (lo (max (point-min) (line-beginning-position)))
-        (hi (min (point-max) (line-end-position))) (count (or count 1)))
-    (and (< p hi)
-         (letrec ((end-of-run (lambda (p) (evil--class-run-boundary p hi big)))
-                  (start-of-run (lambda (p) (evil--class-run-boundary p lo big)))
-                  (blank? (lambda (p) (and (< p hi) (= (evil--cls p big) 0))))
-                  (skip-blank (lambda (p) (if (blank? p) (end-of-run p) p))))
-           (let* ((beg (start-of-run (+ p 1))) (end (end-of-run p)))
-             (cond
-              ((not outer)
-               (let loop ((left (- count 1)) (stop end))
-                 (if (and (> left 0) (< stop hi)) (loop (- left 1) (end-of-run stop))
-                     (list beg stop 'exclusive))))
-              ((blank? p)
-               (let loop ((left count) (stop end))
-                 (if (and (> left 0) (< stop hi))
-                     (let ((next (end-of-run stop))) (loop (- left 1) (if (> left 1) (skip-blank next) next)))
-                     (list beg stop 'exclusive))))
-              (else
-               (let loop ((left (- count 1)) (stop end))
-                 (cond ((and (> left 0) (< stop hi)) (loop (- left 1) (end-of-run (skip-blank stop))))
-                       ((blank? stop) (list beg (end-of-run stop) 'exclusive))
-                       (else (let ((before (and (> beg lo) (blank? (- beg 1)) (start-of-run beg))))
-                               (list (if (and before (> before lo)) before beg) stop 'exclusive))))))))))))
+        (hi (min (point-max) (text--content-end (line-end-position)))) (count (or count 1)))
+    (if (= p lo hi)
+        (evil--word-object-from-empty-line p (if outer count (- count 1)) big)
+        (letrec ((end-of-run (lambda (p) (evil--class-run-boundary p hi big)))
+                 (start-of-run (lambda (p) (evil--class-run-boundary p lo big)))
+                 (blank? (lambda (p) (and (< p hi) (= (evil--cls p big) 0))))
+                 (skip-blank (lambda (p) (if (blank? p) (end-of-run p) p))))
+          (let* ((beg (start-of-run (+ p 1))) (end (end-of-run p)))
+            (cond
+             ((not outer)
+              (let loop ((left (- count 1)) (stop end))
+                (if (and (> left 0) (< stop hi)) (loop (- left 1) (end-of-run stop))
+                    (list beg stop 'exclusive))))
+             ((blank? p)
+              (let loop ((left count) (stop end))
+                (if (and (> left 0) (< stop hi))
+                    (let ((next (end-of-run stop))) (loop (- left 1) (if (> left 1) (skip-blank next) next)))
+                    (list beg stop 'exclusive))))
+             (else
+              (let loop ((left (- count 1)) (stop end))
+                (cond ((and (> left 0) (< stop hi)) (loop (- left 1) (end-of-run (skip-blank stop))))
+                      ((blank? stop) (list beg (end-of-run stop) 'exclusive))
+                      (else (let ((before (and (> beg lo) (blank? (- beg 1)) (start-of-run beg))))
+                              (list (if (and before (> before lo)) before beg) stop 'exclusive))))))))))))
 
 (define (evil--block-text rows)
   (string-join (map (lambda (r) (buffer-substring (car r) (cdr r))) rows) "\n"))
@@ -43,24 +56,22 @@
        (dynamic-wind
            (lambda () #f)
            (lambda ()
-             (and finish?
-                  (begin
-                    (let* ((start (marker-position first))
-                           (text (and (not (marker-deleted? first)) (< start (point))
-                                      (buffer-substring start (point)))))
-                      (when (and text (not (string-contains text "\n")) (pair? others))
-                        (let ((target (capture-buffer-edit-target)))
-                          (let loop ((rows others) (previous start) (plan '()))
-                            (if (null? rows)
-                                (apply-buffer-edits! (list->vector (reverse plan)) target)
-                                (let* ((row (car rows)) (marker (car row)) (p (marker-position marker)))
-                                  (if (or (marker-deleted? marker) (<= p previous))
-                                      (loop (cdr rows) previous plan)
-                                      (loop (cdr rows) p
-                                            (cons (vector p p (string-append (make-string (cdr row) #\space) text))
-                                                  plan))))))))
-                      (goto-char start))
-                    #t)))
+             (when finish?
+               (let* ((start (marker-position first))
+                      (text (and (not (marker-deleted? first)) (< start (point))
+                                 (buffer-substring start (point)))))
+                 (when (and text (not (string-contains text "\n")) (pair? others))
+                   (let ((target (capture-buffer-edit-target)))
+                     (let loop ((rows others) (previous start) (plan '()))
+                       (if (null? rows)
+                           (apply-buffer-edits! (list->vector (reverse plan)) target)
+                           (let* ((row (car rows)) (marker (car row)) (p (marker-position marker)))
+                             (if (or (marker-deleted? marker) (<= p previous))
+                                 (loop (cdr rows) previous plan)
+                                 (loop (cdr rows) p
+                                       (cons (vector p p (string-append (make-string (cdr row) #\space) text))
+                                             plan))))))))))
+             #f) ; the cursor stays after the typed text and goes back one, as at every end of Insert state
            (lambda () (for-each (lambda (m) (set-marker m #f)) markers))))
      (list->vector markers))))
 
@@ -69,10 +80,22 @@
     (call-with-checked-text-write
      (lambda () (user-error "Visit the source to insert or change a visual block")))))
 
-(define (evil--block-delete-or-change beg end register change?)
+(define (evil--block-rows beg end to-eol?)
+  "The pieces of the block from BEG to END; with TO-EOL?, each goes on to the end of its line."
+  (let ((rows (evil--block-ranges beg end)))
+    (if to-eol?
+        (map (lambda (r)
+               (cons (car r)
+                     (save-excursion
+                       (goto-char (car r))
+                       (max (cdr r) (min (point-max) (text--content-end (line-end-position)))))))
+             rows)
+        rows)))
+
+(define (evil--block-delete-or-change beg end register change? #!optional to-eol?)
   (when change? (evil--check-block-insert!))
   (let* ((target (capture-buffer-edit-target))
-         (rows (evil--block-ranges beg end))
+         (rows (evil--block-rows beg end to-eol?))
          (text (evil--block-text rows))
          (column (and change? (evil--block-left-column beg end)))
          (mark-end (max beg (- end 1))))
@@ -227,7 +250,7 @@ On whole lines the first line and its indentation stay."
     ((line)
      (evil--yank beg end type register
                  (lambda ()
-                   (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
+                   (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (text--content-end (- end 1)) end)))
                      (goto-char beg)
                      (skip-chars-forward " \t")
                      (delete-region (point) (max (point) stop)))
@@ -278,6 +301,9 @@ On whole lines the first line and its indentation stay."
 
 (for-each (lambda (command) (put command 'input-at-origin #t))
           '(evil-shift-right evil-shift-left evil-indent))
+
+(for-each (lambda (command) (put command 'evil-ex-count #t))
+          '(evil-delete evil-yank evil-shift-right evil-shift-left))
 
 (define (evil--fill beg end save-place?)
   (call-with-checked-text-write
@@ -331,7 +357,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
   (interactive "<R><edit-char>")
-  (let ((replace (lambda (s) (string-map (lambda (c) (if (eqv? c #\newline) c char)) s))))
+  (let ((replace (lambda (s) (evil--overwrite-characters s char))))
     (if (eq? type 'block) (evil--transform-block beg end replace target)
         (begin (apply-buffer-edits! (vector (vector beg end (replace (buffer-substring beg end))))
                                     (or target (capture-buffer-edit-target)))
@@ -339,44 +365,70 @@ On whole lines the first line and its indentation stay."
 
 (put 'evil-replace-region 'input-at-origin #t)
 
+(define (evil--joined-lines beg end type)
+  "How many lines J takes from BEG to END: a block may end on an empty line, which counts too."
+  (max 2 (+ (count-lines beg end)
+            (if (and (eq? type 'block) (> end beg)
+                     (= end (save-excursion (goto-char end) (line-beginning-position))))
+                1 0))))
+
 (evil-define-operator (evil-join-lines beg end type)
   "Join the lines from BEG to END with single spaces (J in Visual state)."
-  (evil--join beg (max 2 (count-lines beg end)) #f))
+  (evil--join beg (evil--joined-lines beg end type) #f))
+
+(evil-define-operator (evil-join-lines-whitespace beg end type)
+  "Join the lines from BEG to END, keeping their blanks (gJ in Visual state)."
+  (evil--join beg (evil--joined-lines beg end type) #t))
 
 (evil-define-operator (evil-delete-whole-lines beg end type register)
-  "Delete the whole lines of the range (D and X in Visual state)."
+  "Delete the whole lines of the range, or a block to the ends of its lines (D and X in Visual state)."
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end #t)))
+  (if (eq? type 'block)
+      (evil--block-delete-or-change beg end register #f #t)
+      (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end #t))))
 
 (evil-define-operator (evil-yank-whole-lines beg end type register)
-  "Yank the whole lines of the range (Y in Visual state)."
+  "Yank the whole lines of the range, or a block as it is (Y in Visual state)."
   #:no-repeat
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-yank b e 'line register)) (evil--whole-lines beg end)))
+  (if (eq? type 'block)
+      (evil-yank beg end type register)
+      (apply (lambda (b e) (evil-yank b e 'line register)) (evil--whole-lines beg end))))
 
 (evil-define-operator (evil-change-whole-lines beg end type register)
-  "Change the whole lines of the range (S, R and C in Visual state)."
+  "Change the whole lines of the range (S and R in Visual state)."
   (interactive "<R><x>")
   (apply (lambda (b e) (evil-change b e 'line register)) (evil--whole-lines beg end #t)))
 
+(evil-define-operator (evil-visual-change-line beg end type register)
+  "Change the whole lines of the range, or a block to the ends of its lines (C in Visual state)."
+  (interactive "<R><x>")
+  (if (eq? type 'block)
+      (evil--block-delete-or-change beg end register #t #t)
+      (evil-change-whole-lines beg end type register)))
+
 ;;;; Commands that act on a fixed range
+
+(define (evil--characters-end count #!optional exact?)
+  "The position COUNT characters after point on this line, or its end; with EXACT?, #f when they run out."
+  (grapheme-offset-position (point) (or count 1) (min (point-max) (text--content-end (line-end-position))) exact?))
 
 (evil-define-command (evil-delete-char count register)
   "Delete COUNT characters under and after point (x)."
   (interactive "<c><x>")
-  (let ((end (min (+ (point) (or count 1)) (line-end-position))))
+  (let ((end (evil--characters-end count)))
     (if (= end (point)) (ding) (evil-delete (point) end 'exclusive register))))
 
 (evil-define-command (evil-delete-backward-char count register)
   "Delete COUNT characters before point (X)."
   (interactive "<c><x>")
-  (let ((beg (max (- (point) (or count 1)) (line-beginning-position))))
+  (let ((beg (grapheme-offset-position (point) (- (or count 1)) (max (point-min) (line-beginning-position)))))
     (if (= beg (point)) (ding) (evil-delete beg (point) 'exclusive register))))
 
 (evil-define-command (evil-substitute count register)
   "Delete COUNT characters and enter Insert state (s)."
   (interactive "<c><x>")
-  (evil-change (point) (min (+ (point) (or count 1)) (line-end-position)) 'exclusive register))
+  (evil-change (point) (evil--characters-end count) 'exclusive register))
 
 (evil-define-command (evil-change-whole-line count register)
   "Change COUNT whole lines, keeping the indentation (S and cc)."
@@ -387,13 +439,13 @@ On whole lines the first line and its indentation stay."
   "Change to the end of the line, COUNT - 1 lines down (C)."
   (interactive "<c><x>")
   (let ((n (or count 1)))
-    (evil-change (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
+    (evil-change (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
 
 (evil-define-command (evil-delete-line count register)
   "Delete to the end of the line, COUNT - 1 lines down (D)."
   (interactive "<c><x>")
   (let ((n (or count 1)))
-    (evil-delete (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
+    (evil-delete (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
 
 (evil-define-command (evil-yank-line count register)
   "Yank COUNT whole lines (Y)."
@@ -404,9 +456,8 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-replace-char count char)
   "Replace COUNT characters with CHAR (r).  r RET splits the line."
   (interactive "<c><C>")
-  (let* ((n (or count 1)) (end (+ (point) n)))
-    (when (> end (line-end-position)) (user-error "Not enough characters to replace"))
-    (delete-region (point) end)
+  (let ((n (or count 1)))
+    (delete-region (point) (or (evil--characters-end n #t) (user-error "Not enough characters to replace")))
     (if (eqv? char #\newline)
         (evil-newline-and-indent)
         (begin (insert (make-string n char)) (backward-char 1)))))
@@ -414,8 +465,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
-  (let* ((beg (point))
-         (end (grapheme-offset-position beg (or count 1) (min (point-max) (text--content-end (line-end-position))))))
+  (let ((beg (point)) (end (evil--characters-end count)))
     (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
 
 (provide 'evil-edit)

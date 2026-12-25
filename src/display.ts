@@ -319,6 +319,10 @@ function charWidth(cp: number) {
 }
 function strWidth(s: string) { let n = 0; for (const ch of s) n += charWidth(ch.codePointAt(0)!); return n; }
 
+/* Text which a terminal may draw in fewer cells than are counted here: flags, emoji joined to one or with a skin
+   tone, emoji shown as text, and Hangul in separate letters. */
+const NARROWER = /[\u1160-\u11ff\u200d\u{1f1e6}-\u{1f1ff}\u{1f3fb}-\u{1f3ff}]|(?!\p{Emoji_Presentation})[\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}]/u;
+
 /* A grid of cells: CH holds each cell's text ('' in the right half of a wide character), FC its classes. */
 class Grid {
   declare cols: number;
@@ -340,21 +344,31 @@ class Grid {
       }
       return x;
     }
-    if (x < 0 || x + w > lim) { for (let i = 0; i < w; i++) if (x + i >= 0 && x + i < lim) this.cell(x + i, y, ' ', k); return x + w; }
-    this.cell(x, y, t, k);
-    for (let i = 1; i < w; i++) this.cell(x + i, y, '', k);
+    if (x < 0 || x + w > lim) { this.fill(x, y, Math.min(w, lim - x), k); return x + w; }
+    this.fill(x, y, w, k);
+    this.ch[y][x] = t; this.ch[y].fill('', x + 1, x + w);
     return x + w;
   }
-  cell(x: number, y: number, t: string, k: string) {
+  /* A tab or a wide character which starts before X and goes on past it becomes spaces. */
+  split(x: number, y: number) {
     const row = this.ch[y];
-    if (row[x] === '' && x > 0 && t !== '') row[x - 1] = ' ';        // over the right half of a wide character
-    if (x + 1 < this.cols && row[x + 1] === '' && t !== '' && strWidth(row[x]) === 2) row[x + 1] = ' ';  // over its left half
-    row[x] = t; this.fc[y][x] = k;
+    if (row[x] !== '') return;
+    let a = x, z = x;
+    while (a > 0 && row[a] === '') a--;
+    while (z < this.cols && row[z] === '') z++;
+    row.fill(' ', a, z);
   }
-  text(x: number, y: number, s: string, k: string, lim = this.cols) { for (const ch of s) { if (x >= lim) break; x = this.put(x, y, ch, charWidth(ch.codePointAt(0)!), k, lim); } return x; }
-  fill(x: number, y: number, n: number, k: string) { for (let i = 0; i < n; i++) if (x + i >= 0 && x + i < this.cols && y >= 0 && y < this.rows) this.cell(x + i, y, ' ', k); }
+  /* Write S from X, Y on. A tab is one blank here: only buffer text has tab stops. */
+  text(x: number, y: number, s: string, k: string, lim = this.cols) { for (const ch of s) { if (x >= lim) break; x = this.put(x, y, ch === '\t' ? ' ' : ch, charWidth(ch.codePointAt(0)!), k, lim); } return x; }
+  fill(x: number, y: number, n: number, k: string) {
+    const a = Math.max(0, x), z = Math.min(this.cols, x + n);
+    if (y < 0 || y >= this.rows || a >= z) return;
+    this.split(a, y); this.split(z, y);
+    this.ch[y].fill(' ', a, z); this.fc[y].fill(k, a, z);
+  }
   addClass(x: number, y: number, c: string) { if (y >= 0 && y < this.rows && x >= 0 && x < this.cols) this.fc[y][x] += ' ' + c; }
-  /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). */
+  /* Row Y as segments {x, w, text, f}: runs of equal classes, F from FACE (classes -> face index). Without CUTS
+     (a terminal) a NARROWER character ends its segment, so that the encoder places what follows. */
   segments(y: number, face: (k: string) => number, cuts?: ReadonlySet<number>) {
     const row = this.ch[y], fr = this.fc[y], out: EdSegment[] = [];
     let x = 0;
@@ -364,9 +378,12 @@ class Grid {
       if (cuts) {
         while (e < this.cols && (row[e] === '' || (fr[e] === k && !cuts.has(e)))) e++;
       } else {
-        while (e < this.cols && (fr[e] === k || row[e] === '')) e++;
+        for (let lead = row[x]; e < this.cols; e++) if (row[e] !== '') {
+          if (fr[e] !== k || lead > '~' && NARROWER.test(lead)) break;
+          lead = row[e];
+        }
       }
-      out.push({ x, w: e - x, text: row.slice(x, e).join(''), f: face(k) });
+      out.push({ x, w: e - x, text: Ed.drawn(row.slice(x, e).join('')), f: face(k) });
       x = e;
     }
     return out;
@@ -517,6 +534,14 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
     first = end;
   }
   return rows;
+}
+
+/* How many rows of the wrapped line which starts window W are above the window's first row. */
+function hiddenRows(w: EdWindow, first: Pick<DispLaid, 'line' | 'long' | 'rows'> | undefined) {
+  const anchor = w._wrapStart;
+  if (!first || anchor?.line !== w.start || anchor.version !== w.buffer.ver) return 0;
+  const gap = anchor.gap - first.line.o;
+  return first.long?.at(gap) ?? lastAtMost(first.rows.length, i => first.rows[i][0]?.p ?? 0, gap);
 }
 
 /* A long line of printable ASCII doesn't need one glyph object per character: every cell is one
@@ -964,11 +989,12 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const controlFrame = selected ? f : undefined;
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
   if (selected && E.recenter) w._wrapStart = undefined;
+  const center = !diff && selected && E.recenter && E.recenter !== 'top' && E.recenter !== 'bottom';
   // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
   const cellAspect = 2.5;
   const linePx = hasImages || (drawing && gui) ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
   let startLine = diff ? Ed.lineNoB(b, diff.from) : Ed.scrollStart(w, b, ptLine, Math.max(1, textRows), selected);
-  let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1;
+  let lines!: EdRenderedLines, laid!: DispLaid[], curRow = -1, hidden = 0;
   const showJobEnd = jobs?.placeholders.some(mark => mark.pos === b.rope.length);
   if (diff) {
     w.start = diff.from;
@@ -1025,10 +1051,12 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       }
       row += x.height;
     }
-    if (curRow < textRows || ptLine <= startLine) break;
-    let need = curRow - textRows + 1, k = 0, acc = 0;
-    while (k < laid.length - 1 && acc < need) { acc += laid[k].height; k++; }
-    startLine += Math.max(1, k);
+    hidden = !diff && !nowrap && !ghost ? hiddenRows(w, laid[0]) : 0;
+    const over = curRow - hidden - (center ? Math.floor(textRows / 2) : textRows - 1);
+    if (over <= 0 || ptLine <= startLine) break;
+    let k = 0, acc = -hidden;
+    while (startLine + k < ptLine && acc < over) { acc += laid[k].height; k++; }
+    startLine += k;
   }
   /* Truncated lines scroll sideways to keep the cursor in view. */
   let hs = 0;
@@ -1046,17 +1074,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   /* A wrapped line taller than the window (or one the scroll loop could not bring up) keeps the cursor's row in
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
-  const anchor = w._wrapStart, first = laid[0];
-  if (!diff && !nowrap && !ghost && first && anchor?.line === w.start && anchor.version === b.ver) {
-    let a = 0, z = (first.long?.count ?? first.rows.length) - 1;
-    const gap = anchor.gap - first.line.o;
-    if (first.long) a = first.long.at(gap);
-    else while (a < z) {
-      const m = (a + z + 1) >>> 1;
-      if ((first.rows[m][0]?.p ?? 0) <= gap) a = m; else z = m - 1;
-    }
-    skip = Math.max(skip, curRow < 0 ? a : Math.min(a, curRow));
-  }
+  const first = laid[0];
+  if (hidden) skip = Math.max(skip, curRow < 0 ? hidden : Math.min(hidden, curRow));
   w._wrapStart = undefined;
   r.start = w.start; r.horizontal = w._hs;
   // Preview rows do not have stable scroll keys across updates.
@@ -1221,14 +1240,14 @@ function echoRows(look: EdLook, cols: number, max: number) {
 function drawCorfu(g: Grid, cur: { x: number; y: number } | null, topY: number, limitY: number) {
   const c = E.corfu;
   if (!c || E.mini || !cur) return;
-  const N = Math.min(limitY - topY, Math.max(3, Number(L.get('corfu-count')) || 10));
+  const below = limitY - cur.y - 1, N = Math.min(Math.max(below, cur.y - topY), Math.max(3, Number(L.get('corfu-count')) || 10));
   if (c.index < c.scroll) c.scroll = c.index; if (c.index >= c.scroll + N) c.scroll = c.index - N + 1;
   const items = c.cands.slice(c.scroll, c.scroll + N);
   if (!items.length) return;
   const labW = Math.max(...items.map(x => strWidth(x.text))), annW = Math.max(0, ...items.map(x => x.ann ? strWidth(x.ann) : 0));
   const w = Math.min(g.cols, Math.max(20, labW + (annW ? 2 + annW : 0) + 2), 60), h = items.length;
   const x = Math.max(0, Math.min(cur.x - strWidth(c.prefix), g.cols - w));
-  const y = cur.y + 1 + h <= limitY ? cur.y + 1 : Math.max(topY, cur.y - h);
+  const y = h <= below ? cur.y + 1 : cur.y - h;
   items.forEach((it, i) => {
     const sel = i + c.scroll === c.index ? ' cand sel' : '', k = 'corfu' + sel, lim = x + w;
     g.fill(x, y + i, w, k);
@@ -1363,7 +1382,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   f._layout = { tab: f.tab, root, rects, tabs, echoY, cols, rows, popup };
   const sb = E.sel && E.sel.buffer;
   const model: EdDisplayModel = {
-    cols, rows, theme, focused: !!f.focused, title: sb ? sb.name : '',
+    cols, rows, theme, focused: !!f.focused, title: sb ? Ed.drawn(sb.name) : '',
     faces, lines, cursor, ghosts, presence,
     windows: rects.map(r => {
       const w: EdDisplayModel['windows'][number] = { id: r.win.id, x: r.x, y: r.y, w: r.w, h: r.h, selected: r.win === E.sel, buffer: r.win.buffer.name, start: r.win.start, lastLine: r.win.lastLine };
@@ -1592,6 +1611,45 @@ function moveGesture(f: EdFrame, drag: DispGesture, ev: DispMouseEvent) {
     globalThis.EdWidgets.use(f, r.win, drag.widget, 'activate');
   }
 }
+/* COUNT visible lines of window W from FROM, wrapped to COLS cells as the window shows its text. */
+function wrappedLines(w: EdWindow, st: EdWindowState, cols: number, from: number, count: number) {
+  return Ed.renderBuffer(w.buffer, { ...st.opts, runs: true, html: false, from, count, excerptCols: cols, cache: w._mcache }).map(line => {
+    const long = st.nowrap ? undefined : longWrap(line, cols), rows = long ? [] : wrap(glyphsOf(line), cols, st.nowrap);
+    return { line, long, rows, count: long?.count ?? rows.length, at: (i: number) => line.o + ((long?.row(i) ?? rows[i])[0]?.p ?? 0) };
+  });
+}
+/* The wheel moves window W by N rows of the screen: a wrapped line may start above the window. W's point goes to the
+   nearest row when it is left outside, so that the next draw need not scroll back. */
+function wheel(f: EdFrame, w: EdWindow, n: number) {
+  const b = w.buffer, st = Ed.windowState(w), r = (f._layout as DispLayout).rects.find(r => r.win === w)!;
+  const cols = textWidth(r.w, st), room = r.h - 1;
+  if (st.nowrap) Ed.scrollWindow(w, n);
+  else {
+    const top = Ed.vLineNo(b, w.start), from = Math.max(1, top + Math.min(0, n));
+    const lines = wrappedLines(w, st, cols, Ed.vLineStart(b, from), Math.abs(n) + 1);
+    let k = top - from, row = hiddenRows(w, lines[k]) + n;
+    while (row < 0 && k > 0) row += lines[--k].count;
+    while (row >= lines[k].count && k + 1 < lines.length) row -= lines[k++].count;
+    row = Math.max(0, Math.min(row, lines[k].count - 1));
+    w.start = Ed.vLineStart(b, from + k);
+    w._wrapStart = row ? { line: w.start, gap: lines[k].at(row), version: b.ver } : undefined;
+  }
+  const selected = f.sel === w, pt = selected ? b.pt : w.pt;
+  if (selected && E.mini) return;
+  let to = -1, row = 0;
+  for (const l of wrappedLines(w, st, cols, w.start, room)) {
+    if (!row && to < 0) row = -hiddenRows(w, l);
+    const cursor = !l.line.cl ? -1 : l.long?.cursor ?? l.rows.findIndex(gl => gl.some(x => x.cur));
+    if (cursor >= 0 && row + cursor >= 0 && row + cursor < room) return;
+    if (to < 0) to = l.at(-row);
+    if (pt < to) break;
+    row += l.count;
+    if (row >= room) { to = l.at(l.count - 1 - (row - room)); break; }
+    to = l.line.o;
+  }
+  to = Math.max(to, 0);
+  if (selected) { b.pt = to; H.clampPoint?.(b); } else w.pt = to;
+}
 function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const st = f._mouse || (f._mouse = { from: null, win: null, dragged: false });
   const clipboard = f.backend!.clipboard, button = ev.button ?? 0;
@@ -1613,9 +1671,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   if (ev.action === 'wheel') {
     const w = at && at.window; if (!w || !ev.dy) return;
     if (globalThis.EdSideDiff?.scroll(w, ev.dy * WHEEL_LINES)) { Ed.frameRender(); return; }
-    Ed.scrollWindow(w, ev.dy * WHEEL_LINES);
-    const sel = f.sel === w, b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (H.clampPoint) H.clampPoint(b); }
+    wheel(f, w, ev.dy * WHEEL_LINES);
     Ed.frameRender(); return;
   }
   if (ev.action === 'drag') {

@@ -4,7 +4,7 @@ import { freshFrame } from './frame-runtime.mts';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import type { Edwin } from './headless.mts';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkedLocalFiles } from './checked-local-files.mts';
@@ -386,4 +386,36 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
     assert.equal(readFileSync(name, 'utf8'), original, 'editing a live buffer does not save it');
     assert.equal(out.readOnly, true);
   });
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`SPC p g and SPC p f name the project that is searched, not the folder of the file (${mode})`, async t => {
+  const { Ed, EdHost, EdFileCodec } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'edwin-project-name-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, 'elsewhere'), root = join(base, 'project'), dir = join(root, 'src/deep');
+  for (const d of [cwd, join(root, '.git'), dir]) mkdirSync(d, { recursive: true });
+  const files = checkedLocalFiles(cwd, EdFileCodec);
+  Ed.host.files = {
+    ...files, resolve: (n: string) => n === '~' ? join(base, 'home') : files.resolve(n),
+    tree: { probe: async (d: string, name: string) => ({ entry: existsSync(join(d, name)) ? { kind: statSync(join(d, name)).isDirectory() ? 'dir' : 'file' } : null }) },
+    projectFiles: async () => ({}),
+  };
+  const b = Ed.getBufferCreate('main.c');
+  Ed.setWindowBuffer(b);
+  const prompt = async (command: string) => {
+    Ed.feedKey(`<cmd:${command}>`, true); await Ed.whenIdle();
+    const shown = Ed.E.mini?.prompt;
+    Ed.feedKey('C-g', true); await Ed.whenIdle();
+    return shown;
+  };
+  b.file = join(dir, 'main.c');
+  assert.equal(await prompt('project-find-regexp'), `Find regexp in "${root}": `);
+  assert.equal(await prompt('project-find-file'), `Find file in ${root}: `);
+  b.file = join(cwd, 'main.c');
+  assert.equal(await prompt('project-find-regexp'), `Find regexp in "${cwd}": `);
+  mkdirSync(join(base, 'home/work'), { recursive: true });
+  b.file = join(base, 'home/work/main.c');
+  assert.equal(await prompt('project-find-file'), 'Find file in ~/work: ', 'short, so that what is typed has room');
+  b.file = null;
 });

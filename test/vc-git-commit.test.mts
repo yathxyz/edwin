@@ -278,6 +278,11 @@ test('the message is only what the host\'s buffer held at a fresh C-c C-c: a mac
   b.text = 'Subject\n\nA body no question would show\n'; b.pt = 0;
   await ed.keys('<f17>'); await Ed.whenIdle();
   refused('a command finishing');
+  /* the same, by a call in a command that does not wait */
+  ed.eval(`(define-command (test-finish-directly) (interactive) (vc-message-finish))
+    (global-set-key "<f18>" 'test-finish-directly)`);
+  await ed.keys('<f18>'); await Ed.whenIdle();
+  refused('a command calling it');
   await finish('Pressed\n\nWith its body\n');
   assert.equal(messages(dir)[0], 'Pressed\n\nWith its body\n');
 });

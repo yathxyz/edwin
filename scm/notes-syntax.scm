@@ -38,7 +38,7 @@
 ;; ((address)): a block reference by address (`Name#^anchor`, `Name › Heading`, or a bare `^anchor`).
 (define notes-block-ref-regexp "\\(\\(([^()\\n]+?)\\)\\)")
 ;; Markdown inline links [label](target); the parser keeps URLs, note files and Brain links, not images.
-(define notes-inline-link-regexp "(?<!!)\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\)")
+(define notes-inline-link-regexp "(?<!!)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)")
 ;; A block anchor: `^name` at the end of a line.
 (define notes-anchor-regexp "(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$")
 ;; key:: value fields (Logseq properties), optionally behind a bullet. Group 1 the key, group 2 the value.

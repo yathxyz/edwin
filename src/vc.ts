@@ -113,7 +113,7 @@ CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what
     if (b.vcMessage !== p || b.ver !== ver)
       signal('user-error', 'The commit message changed while asking; nothing committed');
   };
-  const pressed = !!key && key.buffer === b && key.ver === ver;
+  const pressed = key?.command === intern('vc-message-finish') && key.buffer === b && key.ver === ver;
   if (!pressed && p.fresh)
     signal('user-error', 'Only C-c C-c pressed in this buffer finishes its message, not a macro\'s nor a command that changed it first: press C-c C-c here (a fresh C-c C-c); nothing done');
   if (!pressed &&

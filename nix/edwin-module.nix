@@ -46,7 +46,7 @@ in
       description = "The edwin package.";
     };
     daemon = {
-      enable = mkEnableOption "edwind as a systemd user service for every user, on $XDG_RUNTIME_DIR/edwin/edit.sock";
+      enable = mkEnableOption "edwind as a systemd user service for every user but system accounts, on $XDG_RUNTIME_DIR/edwin/edit.sock";
       notesDir = mkOption {
         type = types.str;
         default = "%h/notes";
@@ -149,6 +149,8 @@ in
     systemd.user.services.edwind = mkIf cfg.daemon.enable {
       description = "edwind, Edwin's text daemon";
       wantedBy = [ "default.target" ];
+      # A system account (a login screen's, one for administration) edits nothing, and may have no home to start in.
+      unitConfig.ConditionUser = "!@system";
       inherit (cfg.daemon) path;
       environment = {
         EDWIN_NOTES_DIR = cfg.daemon.notesDir;

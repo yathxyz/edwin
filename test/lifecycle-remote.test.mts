@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, rename, chmod, lstat } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, readdir, rm, symlink, rename, chmod, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
@@ -16,7 +16,7 @@ const native = fileURLToPath(new URL('../native/js/', import.meta.url));
 function transport(image: vm.Context) {
   const inputs = new Map<number, Buffer[]>();
   let next = 0;
-  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, server: '127.0.0.1',
+  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, loseRemoval: false, server: '127.0.0.1',
     fault: '' as '' | 'replace-race' | 'no-xattrs' };
   image.crypto = crypto;
   image.__n = {
@@ -76,7 +76,7 @@ if __name__ == '__main__':`), image);
       register(() => { child.stdin.destroy(); child.kill(); }, () => { trace.authorized++; sent = true; child.stdin.end('!'); });
       if (data) { trace.writes++; child.stdin.write(data); } else child.stdin.end();
       const code = await exited;
-      if (data && sent && trace.loseAck) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: true };
+      if (data ? sent && trace.loseAck : trace.loseRemoval && command.includes('"remove-recovery"')) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: sent };
       return { status: 'exited', code, stderr: err, stdoutChunks: chunks, stdoutBytes: size, sshCommitSent: sent };
     },
   };
@@ -279,5 +279,52 @@ for (const mode of ['direct', 'gen'] as const) {
     finally { trace.loseAck = false; }
     assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants + 1);
     assert.equal(await readFile(file, 'utf8'), 'later send initial'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: a lost acknowledgement of a recovery copy does not stop the later copies`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const settled = async (what: string, done: () => unknown) => {
+      for (let i = 0; i < 400; i++) { if (await done()) return; await new Promise(r => setTimeout(r, 10)); }
+      assert.fail(`${what}: ${Ed.getBuffer('*Messages*').text}`);
+    };
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.loseAck = false; });
+    trace.loseAck = true; Ed.insertText(b, 'one ');
+    await settled('first copy', async () => /outcome unknown/.test(Ed.getBuffer('*Messages*').text.split('SSH save').at(-1)) && (await copies()).length);
+    trace.loseAck = false; Ed.insertText(b, 'two ');
+    await settled('second copy', async () => await readFile(path.join(root, (await copies())[0]), 'utf8') === 'one two ');
+    assert.equal((await copies()).length, 1);
+    // The removal of the copy after a save can lose its answer too.
+    trace.loseRemoval = true; await save(); trace.loseRemoval = false;
+    assert.equal(await readFile(file, 'utf8'), 'one two '); assert.deepEqual(await copies(), []);
+    Ed.insertText(b, 'three ');
+    await settled('copy after the removal', async () => (await copies()).length);
+    await save();
+    assert.equal(await readFile(file, 'utf8'), 'one two three '); assert.deepEqual(await copies(), []);
+  });
+
+  test(`${mode}: a recovery copy that another program went on with after a lost acknowledgement is left alone`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const until = async (done: () => unknown) => { for (let i = 0; i < 400 && !await done(); i++) await new Promise(r => setTimeout(r, 10)); };
+    const told = (what: string) => Ed.getBuffer('*Messages*').text.split('\n').some((line: string) => line.includes(root) && line.includes(what));
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.loseAck = false; });
+    trace.loseAck = true; Ed.insertText(b, 'one ');
+    await until(() => told('outcome unknown'));
+    const copy = path.join(root, (await copies())[0]); await writeFile(copy, 'recovered elsewhere');
+    trace.loseAck = false; Ed.insertText(b, 'two ');
+    await until(async () => told('recovery file changed') || await readFile(copy, 'utf8') !== 'recovered elsewhere');
+    assert.equal(await readFile(copy, 'utf8'), 'recovered elsewhere');
+    Ed.insertText(b, 'three ');
+    await until(async () => (await copies()).length === 2);
+    assert.equal((await copies()).length, 2);
+    await save();
+    assert.equal(await readFile(file, 'utf8'), 'one two three ');
+    assert.deepEqual(await copies(), [path.basename(copy)]);
+    assert.equal(await readFile(copy, 'utf8'), 'recovered elsewhere');
   });
 }

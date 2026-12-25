@@ -88,7 +88,7 @@ let
       touch $out
     '';
   excerptLists = mode: pkgs.runCommand "edwin-excerpt-lists-${mode}" {
-    nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep ];
+    nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
   } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
@@ -135,6 +135,7 @@ lib.mapAttrs (name: check:
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [
     "headless.test.mts"
+    "evil-referee.test.mts"
     "ai-commands-scheme.test.mts"
     "shipped-scheme.test.mts"
     "search-matches.test.mts"
@@ -201,7 +202,7 @@ lib.mapAttrs (name: check:
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
-      ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts \
+      ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/save-place-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts \
       ${edwin}/edwin/test/job-activity-browser.test.mts
     touch $out
   '';
@@ -311,9 +312,10 @@ lib.mapAttrs (name: check:
     "lifecycle-save.test.mts" "lifecycle-revert.test.mts" "lifecycle-exit.test.mts"
     "server-save-as.test.mts" "evil-discard.test.mts"
   ];
+  edwin-everyday-keys = suite "everyday-keys" [ "everyday-keys.test.mts" ];
   edwin-buffer-lifecycle-save-gen = pkgs.runCommand "edwin-buffer-lifecycle-save-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
+    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard,everyday-keys}.test.mts
     touch $out
   '';
 
@@ -486,6 +488,7 @@ lib.mapAttrs (name: check:
     "native-save-recovery.test.mts"
     "native-history-order.test.mts"
     "native-history-record.test.mts"
+    "native-image.test.mts"
   ];
 
   # Ed.proc (src/proc.ts): child processes for the core's TypeScript in a served frame against a real edwind, with
@@ -1038,6 +1041,7 @@ lib.mapAttrs (name: check:
         lines = unitLines;
         notes = unit.environment.EDWIN_NOTES_DIR;
         wanted = unit.wantedBy;
+        users = unit.unitConfig.ConditionUser;
         editor = sys.config.environment.variables.EDITOR;
         system = builtins.seq sys.config.system.build.toplevel.drvPath true;
       };
@@ -1051,6 +1055,7 @@ lib.mapAttrs (name: check:
         ];
         notes = "%h/notes";
         wanted = [ "default.target" ];
+        users = "!@system";
         editor = "edwin";
         system = true;
       };

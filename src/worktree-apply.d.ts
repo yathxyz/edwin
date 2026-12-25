@@ -15,6 +15,7 @@ interface EdIndexPick {
   operation: EdIndexOperation; repo: VcRepo; origin: EdBuffer; frame: EdFrameState; win: EdWindow;
   path: string; revision: string; diffRevision: string; file: VcDiffFile; hunk?: number;
   question: string; check(): void; verify(repo?: VcRepo): Promise<void>; patch(): string | null;
+  pressed?: boolean; // the device key that ran the command was pressed on this row: its own consent
   installed?(fileRevision: string | null): Promise<void>;
   review?(): Promise<void>;
 }

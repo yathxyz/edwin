@@ -133,6 +133,15 @@ test('the encoder places text after wide characters explicitly, and masks contro
   assert.ok(out.includes('38;5;16;48;5;231'));
 });
 
+test('the encoder clears the cells of a character which the terminal may draw narrower', () => {
+  const e = T.encoder({ color: 'truecolor', defaultColors: true });
+  e.draw(model([[[0, 'abcdefgh', 0]]], null));
+  const out = e.draw(model([[[0, 'a👩‍💻', 0], [6, 'gh', 0]]], null));
+  assert.ok(out.includes('\x1b[1;1H\x1b[0;39;49m      \x1b[1;1Ha👩‍💻\x1b[1;7H'), JSON.stringify(out));
+  const jamo = e.draw(model([[[0, '\u1112\u1161\u11ab', 0], [4, 'efgh', 0]]], null));
+  assert.ok(jamo.includes('\u11ab\x1b[1;5H'), JSON.stringify(jamo));
+});
+
 test('defaultColors draws the default face in the terminal\'s own colours', () => {
   const e = T.encoder({ color: 'truecolor', defaultColors: true });
   const out = e.draw(model([[[0, 'a', 0], [1, 'b', 1]]], null));
