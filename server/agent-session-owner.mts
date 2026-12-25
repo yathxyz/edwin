@@ -648,7 +648,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   async open(sid: string, epoch?: number): Promise<string> {
     sidOf(sid);
     if (this.observed.has(sid) && !this.sessions.has(sid)) throw new Error('This session is only reported to the hub; open its history from M-x agent-sessions or agent-find');
-    const registered = this.sessions.has(sid), revision = this.registryRevision;
+    const registered = this.known().sessions.has(sid), revision = this.registryRevision;
     const name = `*Agent: ${sid}*`, id = 'name:' + name;
     // Object identity is the kill/reopen generation. Each racing open owns one reservation,
     // and a successful publication keeps the view alive independently of pending callers.
@@ -659,7 +659,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     try {
       let s = await this.request('GET', 'sessions/' + sid);
       if (!valid()) throw new Error('Agent view was closed; reopen it');
-      const current = this.sessions.get(sid);
+      const current = this.known().sessions.get(sid);
       if (registered && !current && revision !== this.registryRevision) throw new Error('Agent session was removed; refresh the sessions list');
       // A detail reply begun before a stream update cannot undo its state, removal, incarnation or head.
       if (current && (this.streamActive && revision !== this.registryRevision || current.createdAt > s.createdAt ||

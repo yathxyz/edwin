@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { MAX_LINE, ProtoError } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, decodePathName, expandHome, home, realPath, relativeFileId, under } from './paths.mts';
+import { tryExclusiveRename } from './exclusive-rename.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { FileError, fsyncDir, listedStamp, pinListed, readText } from './files.mts';
 import { ProtectedFileError, checkProtected } from './agent-files.mts';
@@ -63,7 +64,7 @@ async function copyDirectory(src: string, dst: string, mode: number): Promise<vo
   try {
     await fs.promises.cp(src, tmp, { recursive: true, force: false, verbatimSymlinks: true });
     await fs.promises.chmod(tmp, mode);
-    await fs.promises.rename(tmp, dst);
+    if (!tryExclusiveRename(tmp, dst)) await fs.promises.rename(tmp, dst);
   } catch (e) {
     await emptyCopy(anchoredDirectories ? anchorOf(fd) : tmp).then(() => fs.promises.rmdir(tmp))
       .catch(left => { throw new ProtoError('bad_request', `${osMessage(e)}; part of the copy is still in ${tmp} (${osMessage(left)})`); });

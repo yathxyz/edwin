@@ -520,12 +520,13 @@ for (const target of ['state', 'markdown', 'receipt'] as const) {
 test('stored settings that edwind cannot read are kept beside the new ones', async t => {
   const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const kept = () => fs.readdirSync(dir.dirs.state).filter(name => name.startsWith('storage.json.unread')).map(name => path.join(dir.dirs.state, name)), all: string[] = [];
   for (const [text, mode] of [['{"project-trust:/a":"yes",}', 0o600], ['{"project-trust:/a":"yes"}', 0o000]] as const) {
-    fs.rmSync(file, { force: true });
+    fs.rmSync(file, { force: true }); all.push(text);
     fs.writeFileSync(file, text); fs.chmodSync(file, mode);
     await stopEdwind(await startEdwind(dir));
-    fs.chmodSync(file + '.unread', 0o600);
-    assert.equal(fs.readFileSync(file + '.unread', 'utf8'), text);
+    for (const name of kept()) fs.chmodSync(name, 0o600);
+    assert.deepEqual(kept().map(name => fs.readFileSync(name, 'utf8')).sort(), [...all].sort());
     assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')));
   }
 });

@@ -532,7 +532,7 @@ function fileStorage(file: string, log: Log, agent?: AgentAuthority) {
   let unread = false; // a file that could not be read is kept beside the new one
   try { map = new Map(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch (e) { if (e.code !== 'ENOENT') { unread = true; log.warn('storage', { error: e.message }); } }
   let timer: NodeJS.Timeout | null = null;
-  const flush = () => { timer = null; try { if (unread && fs.existsSync(file)) fs.renameSync(file, file + '.unread'); unread = false; writeAtomic(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { log.warn('storage', { error: e.message }); } };
+  const flush = () => { timer = null; try { if (unread && fs.existsSync(file)) fs.renameSync(file, `${file}.unread-${Date.now()}`); unread = false; writeAtomic(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { log.warn('storage', { error: e.message }); } };
   const schedule = () => { if (!timer) timer = setTimeout(flush, 500); };
   return { get: (k: string) => (map.has(k) ? map.get(k) : null), set: (k: string, v: unknown) => { map.set(k, String(v)); schedule(); return true; }, remove: (k: string) => { map.delete(k); schedule(); }, keys: () => [...map.keys()], flush };
 }

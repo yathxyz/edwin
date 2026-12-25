@@ -75,6 +75,11 @@ test('a buffer whose path a symlink leads elsewhere is read-only while it does',
   fs.renameSync(file, real); fs.symlinkSync(real, file);
   B.watcher.check(sb); await sb.drainFileOps();
   assert.match(String(sb.readOnly), /visit the file again/); assert.equal(sb.ed.readOnly, true);
+  // With the whole directory away, text may be typed, as before the link was there.
+  const parent = path.dirname(file); fs.renameSync(parent, parent + '.away');
+  B.watcher.check(sb); assert.equal(sb.readOnly, false);
+  fs.renameSync(parent + '.away', parent);
+  B.watcher.check(sb); assert.match(String(sb.readOnly), /visit the file again/);
   fs.unlinkSync(file); fs.renameSync(real, file);
   B.watcher.check(sb); await sb.drainFileOps();
   assert.equal(sb.readOnly, false);

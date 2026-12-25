@@ -623,8 +623,10 @@ test('a stream that comes back keeps the list and an open transcript as they wer
   const { hub, c } = await reviewFixture(t, stub => { stub.add('stays'); stub.add('ends'); });
   await c.call('agent-sessions'); await untilRows(c, 'connected');
   const id = (await c.call('agent-session-open', ['stays'])).value as string, seen = async () => [(await rowsOf(c)).rows.map(r => r.sid).sort().join(), (await c.open(id)).meta!.locals.agentState.state];
-  const streams: http.ServerResponse[] = [], handle = hub.handle.bind(hub);
+  const streams: http.ServerResponse[] = [], handle = hub.handle.bind(hub), ends = JSON.stringify(hub.sessions.get('ends')), late = Promise.withResolvers<void>();
+  let asked = false;
   hub.handle = async (req, res) => {
+    if (req.url === '/v1/sessions/ends') { asked = true; await late.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(ends); return; }
     if (req.url !== '/v1/stream') return handle(req, res);
     res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
     res.write('event: hub\ndata: {"status":"up"}\n\n'); streams.push(res);
@@ -635,8 +637,11 @@ test('a stream that comes back keeps the list and an open transcript as they wer
   await c.call('agent-sessions'); assert.deepEqual(await seen(), ['ends,stays', 'idle'], 'also when it is asked for meanwhile');
   // Nor does one that is cut off before its end leave less than was known.
   cut(); await until(() => streams.length === 2); assert.deepEqual(await seen(), ['ends,stays', 'idle']);
+  const opening = c.call('agent-session-open', ['ends']); await until(() => asked);
   streams[1].write(`event: session\ndata: ${JSON.stringify(hub.sessions.get('stays'))}\n\nevent: ready\ndata: {}\n\n`);
   await untilRows(c, 'connected'); assert.deepEqual(await seen(), ['stays', 'idle']);
+  // Nor does its record, read before that end, bring back an agent that is gone.
+  late.resolve(); assert.match(JSON.stringify(await opening), /was removed/); assert.deepEqual(await seen(), ['stays', 'idle']);
 });
 
 test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old transcript and model reads', async t => {

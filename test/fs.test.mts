@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentAuthority } from '../server/agent-files.mts';
 import { Fs } from '../server/fs.mts';
+import { exclusiveRename } from '../server/exclusive-rename.mts';
 import { Authority } from '../server/paths.mts';
 import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
@@ -263,6 +264,14 @@ test('fs-copy: a directory copy that fails removes only what it made', async t =
   await assert.rejects(direct.copy(at('cprace/tree'), at('cprace/copy')), /no space left/);
   assert.equal(fs.readFileSync(at('cprace/copy/own.md'), 'utf8'), 'written meanwhile');
   assert.deepEqual(fs.readdirSync(at('cprace')).sort(), ['copy', 'tree']);
+});
+
+test('fs-copy: of two copies to one new name one is refused, also when both are empty', { skip: !exclusiveRename && 'the helper is not built' }, async () => {
+  for (const name of ['one', 'two']) fs.mkdirSync(at(`ctwo/${name}`), { recursive: true });
+  const direct = new Fs({ log: { info() {} }, buffers: { auth: new Authority(dir.cfg), all: () => [] } } as unknown as Server);
+  const done = await Promise.allSettled(['one', 'two'].map(name => direct.copy(at(`ctwo/${name}`), at('ctwo/copy'))));
+  assert.deepEqual(done.map(r => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.deepEqual(fs.readdirSync(at('ctwo')).sort(), ['copy', 'one', 'two']);
 });
 
 test('fs-copy: serves a second command before an ordinary recursive copy finishes', async () => {

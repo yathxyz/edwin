@@ -799,7 +799,10 @@ export class Buffers {
   pathElsewhere(sb: SBuf): boolean {
     let elsewhere: boolean;
     try { const p = this.auth.parseId(sb.file); elsewhere = p.kind === 'file' && p.real !== sb.file; }
-    catch { return false; } // its directory is away
+    catch (e) {
+      if (!(e instanceof PathError && e.code === 'no_buffer')) return false;
+      elsewhere = false; // its directory is away
+    }
     if (elsewhere && !sb.readOnly) sb.setReadOnly(PATH_ELSEWHERE);
     else if (!elsewhere && sb.readOnly === PATH_ELSEWHERE) { sb.setReadOnly(false); this.markOutsideWriteRoots(sb); }
     return elsewhere;
