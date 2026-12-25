@@ -324,6 +324,44 @@ and less than 100 bytes per key after it (`test/native-save-recovery.test.mts`),
 Seen and left alone: in that Markdown file about a third of a key is the search for runnable blocks,
 which reads the whole text (`scan` in `src/widgets.ts`): some 8 ms there, under 1 ms in a note of ordinary length.
 
+### Keys that make the syntax tree costly
+
+The colours come from a tree-sitter tree that each key updates. Most keys take a few milliseconds of it, but one
+that leaves the text broken to its end (a lone `}`, a backtick) makes the parser read most of the file again.
+Until 0.32.0 the key waited for that, up to one second. Now a key tries the reparse for 5 ms; what takes longer
+goes on in one thread, the line is drawn with the colours of the old tree at their new places, and only the cells
+whose colour changed are drawn again when the new tree comes. Commands that must be exact (structural selection,
+indentation, the list of definitions) still wait for it, for at most one second.
+
+Time from the key to the end of its redraw in a pseudo-terminal, median of 10 in ms, 0.31.0 and this change taking
+turns case by case (December 2026; 20 processors at a load of 14 to 32, so read the medians to a few milliseconds
+only):
+
+|File, line|Key|As plain text|0.31.0: key / deleting it|Now|
+|---|---|---:|---:|---:|
+|all-packages.nix (nixpkgs), 941|`}`|2.5|405 / 64|9.6 / 10.1|
+|all-packages.nix, 9000|`x`|2.7|11.8 / 13.5|9.7 / 9.8|
+|lodash.js, 1|backtick|2.3|114 / 48|8.3 / 3.4|
+|lodash.js, 8000|`x`|2.2|6.9 / 7.2|6.6 / 7.8|
+|test_typing.py (CPython), 633|`#`|4|111 / 110|9.9 / 10.0|
+|parser.ts (TypeScript), 1|backtick|2.3|25 / 64|8.0 / 9.2|
+|btree.c (SQLite), 151|`*` after `/`|1.7|30 / 18|8.6 / 9.5|
+|validation.go (Kubernetes), 5369|backtick|2.7|39 / 28|9.5 / 9.6|
+|acme.sh, 1|`x`|3.6|82 / 83|9.2 / 9.1|
+
+The new colours follow after what the parse takes: about 0.4 s for the first line of the table, 0.1 s or less for the
+others.
+
+5 ms, because over 80% of the letters typed inside a word are then parsed on the key in 6 of 11 files of 10,000 to
+63,000 lines (with 3 ms in 4 of them; in all-packages.nix and btree.c a letter takes 8 to 16 ms, so none is). The
+edit with its try took 5.1 to 6.7 ms (median of 10) in 12 such worst cases. Freeing a big old tree takes 8 to 50 ms,
+so the thread does that too.
+
+An incremental parse can also give another tree than a whole parse of the same correct text; in Go a letter typed and
+taken back left wrong colours. So once nothing was edited for half a second the thread parses the text whole, and
+that tree is taken where it differs. A key stops that parse. It costs one whole parse per pause (0.05 to
+0.7 s of one processor for the files above) and, while it runs, the memory of a second tree.
+
 ### One very long line
 
 A wrapped line was laid out as one object per character of the whole line at every draw, to show a few rows.
