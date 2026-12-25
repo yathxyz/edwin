@@ -327,13 +327,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
       (forward-char 1))))
 
 (define (evil--forward-word-end-1 big)
-  "Move to the end of the next word. With no word before the end of the buffer, stay, so e (and cw, ysw)
-never runs past the last word's end onto the final newline."
+  "Move to the end of the next word. With no word before the end of the buffer, go to its last character, so e
+(and cw, ysw) never runs onto the final newline; in Visual state after it, as at any line end there."
   (let ((start (point)))
     (unless (eobp) (forward-char 1))
     (while (and (not (eobp)) (memv (evil--cls #f big) '(0 3))) (forward-char 1))
     (if (eobp)
-        (goto-char start)
+        (begin
+          (when (and (bolp) (not (bobp))) (goto-char (text--content-end (- (point) 1))))
+          (unless (or (bolp) (evil-visual-state?)) (backward-char 1))
+          (when (< (point) start) (goto-char start)))
         (let ((c (evil--cls #f big)))
           (let loop ((last (point)))
             (forward-char 1)

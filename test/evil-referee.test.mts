@@ -172,6 +172,21 @@ const CAUSES: Record<string, Row[]> = {
     ['‸aa', 'v · i p · y', '‸aa'],
     ['‸\'a', 'v · e · Y', '‸\'a'],
   ],
+  'visual: motions at the end of the line': [
+    ['‸a', 'v · l', 'a‸', { state: 'visual-char', mark: 0 }],
+    ['‸a', 'C-v · l', 'a‸', { state: 'visual-block', mark: 0 }],
+    ['‸ ⏎', 'v · e', ' ‸⏎', { state: 'visual-char', mark: 0 }],
+    ['a⏎a‸ ', 'v · k', 'a‸⏎a ', { state: 'visual-char', mark: 3 }],
+  ],
+  'e and E at the end, ge and gE at an empty first line': [
+    ['‸  ', 'e', ' ‸ '],
+    ['‸⏎⏎', 'e', '⏎‸⏎'],
+    ['‸ ⇥', 'E', ' ‸⇥'],
+    ['‸a⏎', 'C-v · E', 'a‸⏎', { state: 'visual-block', mark: 0 }],
+    ['⏎‸⏎', 'g e', '‸⏎⏎'],
+    ['⏎‸⏎', 'g E', '‸⏎⏎'],
+    ['‸⏎⏎', 'd E', '‸'],
+  ],
   'visual: iw, aw, ip and ap again take the next one along': [
     ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
     ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],
