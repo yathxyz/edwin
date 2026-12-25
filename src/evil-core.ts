@@ -733,17 +733,24 @@ function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
   b.lastVisual = selection;
-  leftVisual = { b, ver: b.ver, rows: lineNo(b.rope, b.rope.length), ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
+  changedVisual = null;
+  leftVisual = { b, ver: b.ver, length: b.rope.length, rows: lineNo(b.rope, b.rope.length), ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
 }
+/* The marks < and > as [NAME, LINE, COLUMN], and the version, length and last line of the text they are in. */
+interface EvilLeftVisual { b: EdBuffer; ver: number; length: number; rows: number; ends: [string, number, number][] }
 /* A command that leaves Visual state and changes the text keeps the lines and columns that were selected, as in Vim:
    after V j > the marks < and > are on both lines. Where it adds or takes lines they go along with the text, and
    only the columns stay. From then on they move with the text. */
-let leftVisual: { b: EdBuffer; ver: number; rows: number; ends: [string, number, number][] } | null = null;
+let leftVisual: EvilLeftVisual | null = null;
+/* The same after such a change, with the version the change made, for an undo that comes next. */
+let changedVisual: EvilLeftVisual | null = null;
 function settleVisual(b: EdBuffer, failed: unknown) {
   if (leftVisual?.b !== b) return;
-  const { ver, rows, ends } = leftVisual, t = b.rope;
+  const left = leftVisual, { ver, rows, ends } = left, t = b.rope;
   leftVisual = null;
-  if (!failed && b.ver !== ver) for (const [k, line, col] of ends) {
+  if (failed || b.ver === ver) return;
+  changedVisual = { ...left, ver: b.ver };
+  for (const [k, line, col] of ends) {
     const s = lineNo(t, t.length) === rows ? lineStartOf(t, line) : bol(t, b.marks[k]!);
     b.marks[k] = graphemeEdge(b, Math.min(s + col, eol(t, s)), false);
   }
@@ -1181,8 +1188,10 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
 
 /* ---------- undo, marks and jumps ---------- */
 CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
-  const b = cur();
+  const b = cur(), visual = changedVisual;
+  const undone = visual?.b === b && visual.ver === b.ver;
   for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b);
+  if (undone && b.rope.length === visual.length) for (const [k, line, col] of visual.ends) b.marks[k] = lineStartOf(b.rope, line) + col;
   if (!b.excerptList) clampNormal(b);
   return false;
 });
