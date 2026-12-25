@@ -46,7 +46,7 @@ const FENCE_NAME = 'notes-fence-regexp';
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
-  'notes-inline-link-regexp': '(?<!!)\\[((?:\\\\.|[^\\\\\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)',
+  'notes-inline-link-regexp': '(?<!!)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)',
   'notes-anchor-regexp': '(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$',
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
@@ -1269,10 +1269,10 @@ function gotoHeading(b: EdBuffer, id: string) {
   signal('user-error', 'No heading with anchor #' + id);
 }
 /* A link's target: blanks and parentheses would end it, and a % that starts no byte could not be decoded. */
-D('%markdown-encode-link', 'TARGET', 'TARGET as an inline link holds it, percent-encoded where it must be.', ([target]: SchemeValue[]) =>
-  str(target).replace(/[\s()]|%(?![\da-f]{2})/gi, c => c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
-/* A link written by hand can hold a % that encodes nothing. */
-const decodeLink = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+D('%markdown-encode-link', 'TARGET [FILE]', 'TARGET as an inline link holds it, percent-encoded where it must be. With FILE, TARGET is a file name: no %20 or #heading in it is read as one.', ([target, file]: SchemeValue[]) =>
+  str(target).replace(file === true ? /[\s()%#]/g : /[\s()]|%(?![\da-f]{2})/gi, c => c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
+/* A link can hold a % that encodes nothing, beside others that do. */
+const decodeLink = (s: string) => s.replace(/%[0-7][\da-f]|%[c-f][\da-f](?:%[89ab][\da-f]){1,3}/gi, c => { try { return decodeURIComponent(c); } catch { return c; } });
 async function openLink(target: string) {
   if (/^brain:/i.test(target)) { await Brain.open(decodeLink(target.slice(6))); return; }
   if (/^(?:https?|mailto|ftp):/i.test(target)) { Ed.message(Ed.openUrl(target) || 'Opened ' + target); return; }

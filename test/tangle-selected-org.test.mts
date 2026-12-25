@@ -60,6 +60,14 @@ test('bounded selected planning also charges references that expand to nothing',
   assert.equal(index.project('b')?.text, '\n', 'a later selection gets its own budget');
 });
 
+test('A heading ends an Org source block that has no closer, and the block below it stays its own', () => {
+  const plan = (text: string) => EdBabelCore.babelTanglePlan({ text, base: 'n', sourceName: 'n.org' }) as { files?: [string, string][]; error?: string };
+  const next = '* Next\n#+begin_src sh :tangle two.sh\necho two\n#+end_src\n';
+  assert.deepEqual(plan('#+begin_src sh\necho one\n' + next).files, [['two.sh', 'echo two\n']]);
+  const open = plan('#+begin_src sh :tangle one.sh\necho one\n' + next);
+  assert.match(open.error ?? '', /Unclosed Org source block/); assert.equal(open.files, undefined);
+});
+
 test('Org :tangle preview discovers named text; CRLF, repeated prefixes and separators have exact origins', () => {
   const b = Ed.getBufferCreate('literal.org'); b.text = org;
   assert.equal(L.S.write(L.call('tangle-target-names', [b, 'literal'])), '("words.txt")');
@@ -159,6 +167,30 @@ test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named tex
   for (const title of ['Comment old', 'COMMENTS', 'old COMMENT', 'ARCHIVE', 'old :ARCHIVED:'])
     assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('in')}`), { 'o.txt': 'in\n' }, title);
   assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
+});
+
+test('Org indentation is removed by columns, so a tab beside spaces stays', () => {
+  const text = '  #+begin_src makefile :tangle o.txt\n  all: x\n\tcc\n\t  ,* dd\n  \tee\n \n  #+end_src\n';
+  assert.deepEqual(orgFiles(text), { 'o.txt': 'all: x\n\tcc\n\t  * dd\n\tee\n' });
+  const b = Ed.getBufferCreate('tabs.org'); b.text = text;
+  const v = Ed.makeTanglePreview(b, 'tabs', 'o.txt');
+  for (const s of ['all', '\tcc', '* dd', '\tee']) assert.equal(Ed.tangleOrigin(v, v.text.indexOf(s))?.pos, text.indexOf(s), s);
+});
+
+test('An Org #+header: row counts more than the arguments of the block below it, and the last row most', () => {
+  assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+header: :tangle b.txt\n${orgBlock('in')}`), { 'b.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+header: :tangle no\n${orgBlock('in')}`), {});
+});
+
+test('Org headings are read as Org reads them, or a block in use would be left out', () => {
+  const titles = (todo: string, words: string[], expected: Record<string, string>) => {
+    for (const title of words) assert.deepEqual(orgFiles(`${title}\n${orgBlock('in')}${todo}`), expected, title);
+  };
+  titles('', ['* a :b-c:ARCHIVE:', '*\tCOMMENT a', '* COMMENT\ta', '* NEXT COMMENT a'], { 'o.txt': 'in\n' });
+  titles('', ['* a :b::ARCHIVE:', '* a :é:ARCHIVE:', '* TODO [#12] COMMENT a'], {});
+  const own = '#+TODO: NEXT(n) WAIT(w@/!) | OK\n#+seq_todo: LATER\n';
+  titles(own, ['* NEXT COMMENT a', '* WAIT [#A] COMMENT a', '* OK COMMENT', '* LATER COMMENT a'], {});
+  titles(own, ['* TODO COMMENT a'], { 'o.txt': 'in\n' });
 });
 
 test('Org names may hold spaces, for the block and for the reference', () => {

@@ -158,6 +158,7 @@ test('RET before a list marker opens a line above the item; at its text, the ite
   for (const [before, after] of [
     ['|- foo\n', '\n|- foo\n'],
     ['- foo\n|  - bar\n', '- foo\n\n|  - bar\n'],
+    ['- foo\n  |- bar\n', '- foo\n  \n  |- bar\n'],
     ['-| foo\n', '-\n| foo\n'],
     ['- [| ] foo\n', '- [\n| ] foo\n'],
     ['- |foo\n', '- \n- |foo\n'],
@@ -168,6 +169,14 @@ test('RET before a list marker opens a line above the item; at its text, the ite
     pageAt(before); await ed.keys('RET');
     assert.equal(marked(), after, before);
     await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
+  }
+});
+
+test('a new item above leaves point alone in a read-only buffer and takes the line ending of its line', async () => {
+  for (const key of ['RET', 'M-RET']) {
+    pageAt('1. |foo\r\n'); await ed.keys(key); assert.equal(marked(), '1. \r\n2. |foo\r\n');
+    pageAt('- |foo\n'); ev('(set-buffer-read-only! #t)');
+    await ed.keys(key); assert.equal(marked(), '- |foo\n', key);
   }
 });
 
@@ -204,6 +213,12 @@ test('checkboxes are counted past blank lines and code between the items of one 
   ]) {
     pageAt(before, 'normal'); await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), after);
   }
+});
+
+test('checking the items of a long list at the left margin does not search for a parent', () => {
+  pageAt('|' + '- [ ] a\n\n'.repeat(3000), 'normal');
+  ev('(evil-visual-line) (goto-char (point-max)) (markdown-toggle-checkbox)');
+  assert.equal(ed.text(), '- [x] a\n\n'.repeat(3000));
 });
 
 test('indenting a selection leaves its blank lines empty', async () => {
