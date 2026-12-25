@@ -518,16 +518,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
         (goto-char pos))))
 
 (define (evil--unmatched open close count)
-  "Go to the COUNTth OPEN before point that is not closed before it, or with a negative COUNT to the CLOSE after it."
-  (let* ((close? (negative? count)) (end (if close? cdr car))
-         ;; A bracket at point is not its own.
-         (here (delimiter-pair-at open close (point) 1))
-         (skip (if (and here (= (end here) (point))) 1 0)))
-    (let loop ((n (abs count)))
-      (let ((pair (and (positive? n) (delimiter-pair-at open close (point) (+ n skip)))))
-        (cond (pair (goto-char (end pair)))
-              ((> n 1) (loop (- n 1))) ; as far out as there are pairs
-              (else (user-error "No unmatched ~a" (if close? close open))))))))
+  (goto-char (or (evil--unmatched-delimiter open close count)
+                 (user-error "No unmatched ~a" (if (negative? count) close open)))))
 
 (evil-define-motion (evil-previous-open-paren count)
   "Move to the COUNTth ( before point that is not closed ([()."

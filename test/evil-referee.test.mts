@@ -388,6 +388,19 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸ab⏎cc⏎dd⏎', ': g / c / p RET', 'aab⏎‸cc⏎dd⏎'],
     ['a‸ab⏎cc⏎dd', ': 9 RET', 'aab⏎cc⏎‸dd'],
   ],
+  '[ ( ] ) [ { ] } find a bracket that has no partner': [
+    ['f(a‸b', '[ (', 'f‸(ab'],
+    ['f(a, g(b)‸, c', '[ (', 'f‸(a, g(b), c'],
+    ['a‸b) c', '] )', 'ab‸) c'],
+    ['‸(a) b) c', '] )', '(a‸) b) c'],
+    ['if (x) {⏎  ‸a⏎', '[ {', 'if (x) ‸{⏎  a⏎'],
+    ['‸a⏎} b⏎', '] }', 'a⏎‸} b⏎'],
+    ['f(a‸b', 'd [ (', 'f‸b', { register: ['"', ['(a', 'char']] }],
+    ['‸ab) c', 'd ] )', '‸) c', { register: ['"', ['ab', 'char']] }],
+    ['‸ab) c', 'c ] ) x ESC', '‸x) c', { register: ['"', ['ab', 'char']] }],
+    ['((a‸b', '2 [ (', '‸((ab'],
+    ['(a) ‸b', '[ (', '(a) ‸b'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
