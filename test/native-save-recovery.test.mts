@@ -321,3 +321,36 @@ for (const mode of ['direct', 'gen'] as const) {
     });
   }
 }
+
+for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered for the files given at the start, for others when they are visited, once (${mode})`, async t => {
+  const { root } = fixture(t);
+  const names = ['a.txt', 'b.txt', 'c.txt'].map(n => path.join(root, n)), [a, b, c] = names;
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, L, recovery, files } = await localEditor(mode, root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  for (const file of names) {
+    writeFileSync(file, 'saved\n');
+    const id = randomUUID();
+    writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+    writeFileSync(path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: files.stamp(file), text: 'unsaved ' + path.basename(file) }) + '\n');
+  }
+  const asked: string[] = [];
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  const visit = async (file: string) => { Ed.setWindowBuffer(L.call('find-file', [file])); await Ed.whenIdle(); };
+  await visit(a);
+  await recovery.start([a]); await Ed.whenIdle();
+  assert.deepEqual(asked, ['Recover unsaved edits for a.txt?']);
+  assert.match(Ed.getBuffer('*Messages*').text, /unsaved edits to other files: M-x recover-unsaved-edits/);
+  writeFileSync(path.join(root, 'other.txt'), '');
+  await visit(path.join(root, 'other.txt')); assert.equal(asked.length, 1, 'another file asks nothing');
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return true; };
+  await visit(b);
+  assert.deepEqual(asked.slice(1), ['Recover unsaved edits for b.txt?']);
+  assert.equal(Ed.E.current.file, b); assert.equal(Ed.E.current.text, 'unsaved b.txt');
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  L.call('kill-buffer', [Ed.E.buffers.find((x: { file: string }) => x.file === a)]); await visit(a);
+  assert.equal(asked.length, 2, 'a question answered once is not asked at every visit');
+  await recovery.offer();
+  assert.deepEqual(asked.slice(2).sort(), ['Recover unsaved edits for a.txt?', 'Recover unsaved edits for c.txt?'], 'the command always asks');
+  assert.equal(readFileSync(c, 'utf8'), 'saved\n');
+});
