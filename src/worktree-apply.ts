@@ -180,7 +180,7 @@ Ed.confirmWorktreeApply = async (value, operation) => {
     if (!patch) { Ed.message('No change selected'); return false; }
     if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
     const check = () => atPoint(s);
-    if (!await Ed.yesOrNo(p.question, check, true)) { Ed.message('Git index left unchanged'); return false; }
+    if (!p.pressed && !await Ed.yesOrNo(p.question, check, true)) { Ed.message('Git index left unchanged'); return false; }
     check();
     const receipt = new Consent();
     s.approval = { receipt, patch };

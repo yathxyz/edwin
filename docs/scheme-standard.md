@@ -416,9 +416,11 @@ revision. Point, file and frame are checked again before the tab is shown.
 the current status row, a one-element vector (`stage` or `unstage`), and a
 single-use consent receipt from `%worktree-confirm-apply!` for that exact
 selection and operation. `#t`, typeahead and input from another frame do not
-count. It rechecks the file, patch, repository and index; consent cannot
-bypass replay or project policy. Git builds a candidate index
-under its normal writer lock and only publishes it if verification succeeds.
+count. The device key that ran `git-status-stage` or `git-status-unstage` on
+that row is itself the consent, and no question is asked. The call
+rechecks the file, patch, repository and index; consent cannot bypass
+replay or project policy. Git builds a candidate index under its normal
+writer lock and only publishes it if verification succeeds.
 No procedure accepts argv, an arbitrary patch, or an alternate index path.
 
 `(visit-buffer-location buffer line [column [unit]])` places point in an

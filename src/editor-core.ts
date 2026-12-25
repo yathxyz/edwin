@@ -5734,7 +5734,7 @@ function changedConfirmation(token: Confirmation): never {
   token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
   return signal('user-error', 'Confirmation target changed');
 }
-/* The device key that started a cooperative command, with the selected buffer as it was then. Only that
+/* The device key that started a command, with the selected buffer as it was then. Only that
    command's own thread can take it, once, and only while nothing changed the input target since. Scheme,
    macros, repeats, timers and injected keys never carry one. */
 let commandKey: EdFreshKey | undefined;
@@ -6434,6 +6434,11 @@ async function specArgs(spec: string, typed?: (text: string) => void, selected?:
    command's synchronous return into a generator or make all commands blocking-I/O contexts. */
 function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue, key?: EdFreshKey) {
   if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle, key, 'owner');
+  if (key) {
+    const state = L.S.threadState!;
+    freshKeys.set(state, key);
+    try { return commandProcedure(f, args, canWait, lifecycle); } finally { freshKeys.delete(state); }
+  }
   if (lifecycle) {
     const leave = lifecycle.bind(L.S.threadState!);
     try { return globalThis.Ed.callDirectCommand(f, args); } finally { leave(); }
@@ -6447,7 +6452,7 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     key?: EdFreshKey, cls?: ThreadClass): Promise<SchemeValue> {
   const state = new L.S.ThreadState(L.cmdName(f));
   if (cls) threadClass.set(state, cls);
-  if (key && canWait) freshKeys.set(state, key);
+  if (key) freshKeys.set(state, key);
   try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
   finally { globalThis.Ed.finishLifecycleTask(state); }
 }

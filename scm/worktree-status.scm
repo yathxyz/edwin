@@ -142,10 +142,35 @@
            (unless (%git-apply-files! target op) (message (if (eq? op 'stage) "Already staged" "Not staged"))))
           (else (user-error "Invalid status selection"))))) #f)
 (define-command (git-status-stage)
-  "Stage the file or section at point. For a hunk or its selected lines, confirm the index edit."
+  "Stage the file, section, hunk or selected lines at point. A hunk or lines are asked about unless the command's own key was pressed there."
   (%call-with-editor-io-or-defer worktree--index-edit (%git-index-request 'stage) 'stage))
 (define-command (git-status-unstage)
-  "Unstage the file or section at point. For a hunk or its selected lines, confirm the index edit."
+  "Unstage the file, section, hunk or selected lines at point. A hunk or lines are asked about unless the command's own key was pressed there."
   (%call-with-editor-io-or-defer worktree--index-edit (%git-index-request 'unstage) 'unstage))
-(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(git-status-stage git-status-unstage))
+(define git--status-keys
+  "Git status keys                                        q to go back
+
+AT POINT   s stage   u unstage   x discard (asks first): a file, a hunk, a
+           whole part, or the lines selected with V
+           TAB fold or show   RET visit   + show more   D compare side by side
+MOVE       C-j C-k next, previous section   g j g k at the same depth
+           g r read the repository again   l l log   q close
+
+COMMIT c   c commit   a amend   w reword   f fixup
+BRANCH b   b check out   c create   n create, stay here   m rename   x delete
+STASH z    z stash   i staged changes only   a apply   p pop   k drop
+TAG t      t create   x delete
+RESET O    s soft   m mixed   h hard
+REMOTE     f u fetch   f a fetch from all   F u pull   p u push   p f force push
+
+MERGE m    m merge, go on   a abort
+PICK A     A cherry-pick, go on   s skip   a abort
+REVERT _   _ revert, go on   s skip   a abort
+REBASE r   e onto a revision   u onto the upstream   i interactively
+           r go on   s skip   a abort
+")
+(define-command (git-status-help)
+  "Show the keys of the Git status buffer (?)."
+  (evil--show-help-text git--status-keys))
+(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(git-status-stage git-status-unstage git-status-help))
 (provide 'worktree-status)

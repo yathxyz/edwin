@@ -70,7 +70,7 @@ const inIndex = (cwd: string) => git(cwd, 'ls-files', '--cached').split('\n').fi
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-stage test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
 const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const editHunk = async (k: string) => {
-  await keys(k); assert.match(E.prompt, /^(Unstage|Stage) (this hunk|the selected lines) of /); await keys('y');
+  await keys(k); assert.equal(E.prompt, null, 'the key itself is the consent');
 };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
@@ -671,4 +671,28 @@ test('refused: a name that is not UTF-8, under the image\'s replay', async () =>
   await Promise.all(ps);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');
+});
+
+test('a hunk staged by a command of Scheme or a replayed key is asked about', async () => {
+  const dir = mkdir('pressed');
+  git(dir, 'init', '-q'); write(path.join(dir, 'a.txt'), 'one\ntwo\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base');
+  write(path.join(dir, 'a.txt'), 'ONE\nTWO\n');
+  from(path.join(dir, 'a.txt'));
+  await keys('SPC g G'); await unfold('modified   a.txt'); goTo('+ONE');
+  ed.eval('(define-command (stage-by-scheme) (git-status-stage)) (set-command-cooperative! (quote stage-by-scheme)) (define-key evil-motion-state-map "Z s" (quote stage-by-scheme))');
+  for (const staging of [() => keys('Z s'), async () => { Ed.feedKey('s', false); await Ed.whenIdle(); }]) {
+    await staging();
+    assert.match(E.prompt ?? '', /^Stage this hunk of a\.txt\?/);
+    await keys('n'); assert.equal(indexed(dir, 'a.txt'), 'one\ntwo\n');
+  }
+});
+
+test('? shows the keys of the status buffer, and q goes back', async () => {
+  const status = E.current;
+  assert.equal(status.mode, 'git-status-mode');
+  await keys('?');
+  assert.match(E.current.text, /^Git status keys/); assert.match(E.current.text, /s stage/);
+  await keys('q');
+  assert.equal(E.current, status);
 });

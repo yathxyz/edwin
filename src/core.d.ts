@@ -1944,7 +1944,7 @@ interface EdApi {
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
-  /** The device key that started this cooperative command, taken once; undefined after any other start or a change of input target. */
+  /** The device key that started this command, taken once; undefined after any other start or a change of input target. */
   takeFreshKey(): EdFreshKey | undefined;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;

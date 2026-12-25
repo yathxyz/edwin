@@ -1777,6 +1777,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-k" 'git-status-previous-section
   "g j" 'git-status-next-sibling
   "g k" 'git-status-previous-sibling
+  "?" 'git-status-help
   "q" 'quit-window)
 ;; s, u and x stage, unstage and discard the file, hunk or part at point, and
 ;; in Visual state the lines selected within one hunk: bound in Visual state
