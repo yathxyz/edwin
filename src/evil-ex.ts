@@ -566,7 +566,9 @@ function prefixBindings(seq: string) {
     if (!(km instanceof Ed.Keymap)) continue;
     for (let k: EdKeymap | null = km; k; k = k.parent) for (const [key, d] of k.map) if (!seen.has(key) && d !== false) seen.set(key, d);
   }
-  return [...seen].sort((a, b) => a[0].localeCompare(b[0]));
+  // Letters first: a long list is cut off at its end.
+  const letter = (key: string) => +/^\p{L}/u.test(key);
+  return [...seen].sort(([a], [b]) => letter(b) - letter(a) || a.localeCompare(b));
 }
 H.look = b => {
   const st = stateOf(b), o: EdLook = {};
