@@ -331,3 +331,11 @@ test('line-end-position, line-beginning-position, bolp and eolp stay in the narr
   assert.deepEqual(ed.L.arr(ed.eval('(list (line-beginning-position) (line-end-position) (bolp) (eolp))')), [3, 5, false, false]);
   assert.deepEqual(ed.L.arr(ed.eval('(goto-char 3) (list (bolp) (eolp) (begin (goto-char 5) (bolp)) (eolp))')), [true, false, false, true]);
 });
+
+test('gv selects the same lines again after they were changed or moved', async () => {
+  await check('a\nb\nc\n', [1, 0], 'V j > g v >', { text: '    a\n    b\nc\n' });
+  await check('a\nb\nc\n', [1, 0], 'V j ~ g v ~', { text: 'a\nb\nc\n' });
+  await check('abc\ndef ghi\nx\n', [2, 4], 'v e ESC g g O n ESC g v d', { text: 'n\nabc\ndef \nx\n', reg: 'ghi' });
+  await check('abc\ndef ghi\nx\n', [2, 0], 'V ESC g g d d g v d', { text: 'x\n', reg: 'def ghi\n' });
+  await check('abc\ndef\n', [2, 2], 'v h ESC g g x g v d', { text: 'bc\nd\n', reg: 'ef' });
+});

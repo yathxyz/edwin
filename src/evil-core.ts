@@ -733,6 +733,19 @@ function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
   b.lastVisual = selection;
+  leftVisual = { b, ver: b.ver, ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
+}
+/* A command that leaves Visual state and changes the text keeps the lines and columns that were selected, as in Vim:
+   after V j > the marks < and > are on both lines. From then on they move with the text. */
+let leftVisual: { b: EdBuffer; ver: number; ends: [string, number, number][] } | null = null;
+function settleVisual(b: EdBuffer, failed: unknown) {
+  if (leftVisual?.b !== b) return;
+  const { ver, ends } = leftVisual, t = b.rope;
+  leftVisual = null;
+  if (!failed && b.ver !== ver) for (const [k, line, col] of ends) {
+    const s = lineStartOf(t, Math.min(line, lineNo(t, t.length)));
+    b.marks[k] = graphemeEdge(b, Math.min(s + col, eol(t, s)), false);
+  }
 }
 function exitVisual(b: EdBuffer) {
   if (!b.visual) return;
@@ -769,7 +782,11 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
     return signal('user-error', 'The previous fence selection is no longer here');
   }
   if (stateOf(b) === 'visual') exitVisual(b);
-  b.mark = Math.min(v.mark, b.rope.length); b.pt = Math.min(v.pt, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
+  // The marks < and > moved with the text since; those of the other cursors are not kept.
+  let lo = Math.min(v.mark, v.pt), hi = Math.max(v.mark, v.pt);
+  if (!globalThis.EdCursors?.replaying()) { lo = b.marks['<'] ?? lo; hi = b.marks['>'] ?? hi; }
+  if (v.pt < v.mark) [lo, hi] = [hi, lo];
+  b.mark = Math.min(lo, b.rope.length); b.pt = Math.min(hi, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
 });
 D('evil-visual-range', '[KEEP]', 'Selection as (BEG END TYPE). Leave Visual state unless KEEP is true.', ([keep]: SchemeValue[]) => {
@@ -1052,6 +1069,7 @@ H.postCommand = (def, b, failed) => {
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
   }
   if (E.depth > 0) return;
+  settleVisual(b, failed);
   const publication = operatorMotionPublication; operatorMotionPublication = false;
   if (!failed && publication) L.apply(publication);
   finishVisual?.(failed); finishVisual = undefined;
