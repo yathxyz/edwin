@@ -428,6 +428,7 @@ minibuffer aside."
          (item (or list-marker (and explicit? (regexp-match fill--item tail))))
          (leader (if item (string-append prefix (car item)) prefix)))
     (and (not (string-null? (string-trim (if item (substring tail (string-length (car item))) tail))))
+         (not (markdown-verbatim-line? start))
          (not (and configured (string=? (string-trim-right text) (string-trim-right configured))))
          (or (not rules)
              (let ((kind (syntax-text-class-at (+ start (string-length (cadr m))))))

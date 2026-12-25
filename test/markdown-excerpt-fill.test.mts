@@ -122,3 +122,25 @@ test('fill-region in one visible occurrence publishes one source undo group', as
     await command('undo'); assert.equal(a.text, 'aa bb cc dd ee\nhidden\n');
   } finally { ev('(set! fill-column 70)'); }
 });
+
+test('gq leaves tables, fenced code and front matter of a Markdown buffer alone', async () => {
+  const kept = {
+    front: '---\ntitle: a b\ntags: c d\n---\n',
+    code: '```js\nlet a = 1;\nlet b = 2; // a long comment\n\nf();\n```\n',
+    table: 'a|b|c d e f g h i\n---|---|---\none|two|three and four\n',
+    piped: '| a | b |\n| c | d |\n',
+  };
+  const prose = (s: string) => `${s} aa bb cc dd\n`, filled = (s: string) => `${s} aa bb cc\ndd\n`;
+  // Prose touches the table and the code, and holds a | of its own.
+  const text = (p: (s: string) => string) => kept.front + p('x') + kept.code + p('y') + '\n' + kept.table + '\n' + p('q|r') + '\n' + kept.piped;
+  const b = buffer(text(prose)); b.name = 'fill.md';
+  ev('(markdown-mode) (evil-normal-state) (setq-local fill-column 12)');
+  await keys('g g g q G');
+  assert.equal(b.text, text(filled), E.echo);
+  for (const at of ['let a', '```js', 'title', 'one|two', '---|', '| c']) {
+    b.pt = b.text.indexOf(at); await keys('g q a p'); assert.equal(b.text, text(filled), at);
+    b.pt = b.text.indexOf(at); await command('fill-paragraph'); assert.equal(b.text, text(filled), at);
+  }
+  b.pt = b.text.indexOf('three and four') + 14; ev('(evil-emacs-state) (auto-fill-mode 1)');
+  await type(' x'); assert.match(b.text, /one\|two\|three and four x\n/);
+});
