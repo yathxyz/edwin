@@ -54,6 +54,13 @@ const CAUSES: Record<string, Row[]> = {
     ['f {‸⏎}⏎', 'd i {', 'f {⏎‸}⏎'],
     ['(‸⏎)', 'd i (', '(⏎‸)'],
   ],
+  'a closing bracket alone on its line stays there': [
+    ['f { ‸a⏎  b⏎  }⏎', 'd i {', 'f ‸{⏎  }⏎', { register: ['"', [' a\n  b', 'char']] }],
+    ['f { ‸a⏎  b⏎  }⏎', 'c i { x ESC', 'f {‸x⏎  }⏎'],
+    ['f {⏎  ‸a⏎  b }⏎', 'd i {', 'f {⏎‸}⏎'],
+    ['f (‸a,⏎  b⏎)', 'd i (', 'f ‸(⏎)'],
+    ['f {⏎  ‸a⏎  b⏎  }⏎', 'v i { · y', 'f {⏎‸  a⏎  b⏎  }⏎', { register: ['"', ['  a\n  b\n', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

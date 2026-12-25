@@ -170,13 +170,18 @@
     (and pair
          (let ((a (car pair)) (z (cdr pair)))
            (if outer (list a (+ z 1) 'exclusive)
-               (let* ((beg (+ a 1))
-                      (line (save-excursion (goto-char z) (line-beginning-position))))
-                 (if (and (eqv? (char-after beg) #\newline) (> line beg)
-                          (save-excursion (goto-char line) (skip-chars-forward " \t" z) (= (point) z)))
-                     ;; Between brackets on neighbouring lines there is no line to take.
-                     (list (+ beg 1) line (if (= line (+ beg 1)) 'exclusive 'line))
-                     (list beg z 'exclusive))))))))
+               ;; A line break right after OPEN is not inside, nor is one before CLOSE alone on its line.
+               (let* ((line (save-excursion (goto-char z) (line-beginning-position)))
+                      (after (save-excursion (goto-char (+ a 1)) (line-end-position)))
+                      (open-ends? (and (< after z) (= (text--content-end after) (+ a 1))))
+                      (beg (if open-ends? (+ after 1) (+ a 1)))
+                      (alone? (and (> line a)
+                                   (save-excursion (goto-char line) (skip-chars-forward " \t" z) (= (point) z)))))
+                 (cond ((not alone?) (list beg z 'exclusive))
+                       ((not open-ends?) (list beg (text--content-end (- line 1)) 'exclusive))
+                       ((= beg line) (list beg beg 'exclusive))
+                       ;; Visual state selects the characters of whole lines.
+                       (else (list beg line (if (evil-visual-state?) 'exclusive 'line))))))))))
 
 (define (evil--pair-text-object open close count outer)
   (let* ((count (or count 1)) (r (evil--pair-object open close count outer)) (mark (mark)))
