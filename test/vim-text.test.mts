@@ -10,7 +10,7 @@ await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.
 interface Outcome { text?: string; at?: [number, number]; reg?: string }
 let buffers = 0;
 /* KEYS typed on TEXT with point at [line, column]; a KEYS that starts with : is one Ex line. */
-async function check(text: string, at: [number, number], keys: string, want: Outcome) {
+async function check(text: string, at: readonly [number, number], keys: string, want: Outcome) {
   const b = Ed.getBufferCreate(`vim-${++buffers}`);
   Ed.setWindowBuffer(b);
   Ed.insertText(b, text);
