@@ -9,6 +9,9 @@
 - Outside a pair, `ci(`, `da[` and the other bracket objects act on the next pair, as in Vim.
 - `cw` and `ce` on an empty line at the end or on the last letter of the text start inserting; they did nothing. `D` and `C` with
   a count larger than the lines left keep the last line break, and `A` in Visual state on an empty last line inserts there.
+- `v i w i w`, `v i p i p` and the like take the next word or paragraph along each time, backward too.
+- After copying from Visual state the cursor is at the start of the selection. `;` repeats a find also when it found nothing, and
+  `.` an operator that found nothing to change. RET, `+` and `-` set the column that `j` and `k` keep.
 - In Replace state DEL, `C-w` and `C-u` put back what you typed over, and `C-o` comes back to Replace state.
 - `C-t` and `C-d` go to whole indentation steps, `C-u` at the start of a line joins it to the line above, and `C-o` at the end of a
   line goes on typing there.
