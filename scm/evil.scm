@@ -1620,7 +1620,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-w >" 'evil-window-increase-width   "C-w <" 'evil-window-decrease-width
   "C-w =" 'balance-windows
   "C-w u" 'winner-undo          "C-w C-r" 'winner-redo
-  "C-z" 'evil-emacs-state)
+  "C-z" 'evil-emacs-state
+  "ESC" 'evil-force-normal-state)
 
 (define-key evil-operator-state-map "i" evil-inner-text-objects-map)
 (define-key evil-operator-state-map "z" 'evil-snipe-s)
@@ -1670,8 +1671,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "g v" 'evil-visual-restore
   "g a" 'what-cursor-position
   "C-a" 'evil-increment       "g =" 'evil-increment       "g -" 'evil-decrement
-  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving
-  "ESC" 'evil-force-normal-state)
+  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving)
 
 (evil--bind evil-visual-state-map
   "ESC" 'evil-exit-visual-state  "C-g" 'evil-exit-visual-state

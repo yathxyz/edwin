@@ -311,9 +311,10 @@ lib.mapAttrs (name: check:
     "lifecycle-save.test.mts" "lifecycle-revert.test.mts" "lifecycle-exit.test.mts"
     "server-save-as.test.mts" "evil-discard.test.mts"
   ];
+  edwin-everyday-keys = suite "everyday-keys" [ "everyday-keys.test.mts" ];
   edwin-buffer-lifecycle-save-gen = pkgs.runCommand "edwin-buffer-lifecycle-save-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
+    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard,everyday-keys}.test.mts
     touch $out
   '';
 
