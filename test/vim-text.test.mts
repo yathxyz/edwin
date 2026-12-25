@@ -135,6 +135,13 @@ test('word motions at an empty line and at the last line', async () => {
   await check('foo\r\nbar\r\n', [1, 0], 'd w', { text: '\r\nbar\r\n', reg: 'foo' });
 });
 
+test('e stops on the last character of a word of emoji', async () => {
+  await check('a 😀😀 b\n', [1, 0], 'e', { at: [1, 4] });
+  await check('a 😀 b\n', [1, 1], 'd e', { text: 'a b\n', reg: ' 😀' });
+  await check('a 😀 b\n', [1, 2], 'c w Z ESC', { text: 'a Z b\n' });
+  await check('😀', [1, 0], 'd e', { text: '', reg: '😀' });
+});
+
 test('iw and aw on an empty line', async () => {
   await check('a\n\nfoo bar\n', [2, 0], 'c i w Z ESC', { text: 'a\nZ\nfoo bar\n' });
   await check('a\r\n\r\nfoo\r\n', [2, 0], 'c i w Z ESC', { text: 'a\r\nZ\r\nfoo\r\n' });

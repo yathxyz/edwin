@@ -335,8 +335,9 @@ never runs past the last word's end onto the final newline."
     (if (eobp)
         (goto-char start)
         (let ((c (evil--cls #f big)))
-          (while (and (< (+ (point) 1) (point-max)) (= (evil--cls (+ (point) 1) big) c))
-            (forward-char 1))))))
+          (let loop ((last (point)))
+            (forward-char 1)
+            (if (and (not (eobp)) (= (evil--cls #f big) c)) (loop (point)) (goto-char last)))))))
 
 (define (evil--backward-word-begin-1 big)
   (unless (bobp) (backward-char 1))
