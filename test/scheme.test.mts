@@ -306,6 +306,13 @@ describe(`Edwin Scheme (${MODE})`, () => {
       ['(define (g x)\n  (let ((y 1))\n    (let (z 5) z)))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:3:4'],
       ['(define-syntax one (syntax-rules () ((_ a) a)))\n(define (h)\n  (one 1 2))\n', 'syntax-error', 'No matching syntax rule for (one 1 2) at broken.scm:3:2'],
       ['(begin 1\n  (set! 5 1))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:2:2'],
+      // The reader stops at the first character of a line.
+      ['(define (f x)\n  (car x)\n]\n', 'read-error', 'Unexpected ] at broken.scm:3'],
+      ["'(a . b\n(c))\n", 'read-error', 'Bad dotted list at broken.scm:2'],
+      ['(define a 1)\n#<procedure>\n', 'read-error', 'Bad # syntax at broken.scm:2'],
+      ['(define a 1)\n\n#| one #| two |#\n(define b 2)\n', 'end-of-file', 'Unexpected end of input in the comment at broken.scm:3'],
+      ['(define a 1)\n#;(define b\n  2\n(define c 3)\n', 'end-of-file', 'Unexpected end of input in the comment at broken.scm:2'],
+      ['(define (f x) #;(g x) #| h |#\n  (car x)\n', 'end-of-file', 'Unexpected end of input in the form at broken.scm:1'],
     ];
     for (const [text, kind, message] of cases) {
       files.set('broken.scm', text);

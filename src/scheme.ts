@@ -544,13 +544,14 @@ const LINE_JOIN = /[ \t]*\r?\n[ \t]*/y;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
 /* Every pair gets a location relative to the selected text's origin. */
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
-  let i = 0;
+  let i = 0, comment = -1;   // where the outermost comment that is being read begins, or -1
   const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col, opts?.binding);
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
       if (src[i] === ';') { while (i < src.length && src[i] !== '\n') i++; continue; }
       if (src[i] === '#' && src[i + 1] === '|') {
+        const outer = comment; if (outer < 0) comment = i;
         let d = 1; i += 2;
         while (i < src.length && d) {
           if (src[i] === '|' && src[i + 1] === '#') { d--; i += 2; }
@@ -558,9 +559,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
           else i++;
         }
         if (d) eof();
-        continue;
+        comment = outer; continue;
       }
-      if (src[i] === '#' && src[i + 1] === ';') { i += 2; form(); continue; }
+      if (src[i] === '#' && src[i + 1] === ';') { const outer = comment; if (outer < 0) comment = i; i += 2; form(); comment = outer; continue; }
       if (src[i] === '#' && src[i + 1] === '!') {
         const directive = src.startsWith('#!fold-case', i) ? '#!fold-case' : '#!no-fold-case';
         const end = i + directive.length;
@@ -625,12 +626,12 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       skip();
       if (i >= src.length) eof();
       if (src[i] === close) { i++; return located(items, offs, start, NIL); }
-      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i]}`);
+      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i++]}`);
       if (src[i] === '.' && (i + 1 >= src.length || DELIM.test(src[i + 1])) && items.length) {
         i++; const tail = form(); skip();
         if (i >= src.length) eof();
-        if (src[i] !== close) throw new SchemeError('read-error', 'Bad dotted list');
-        i++; return located(items, offs, start, tail);
+        if (src[i++] !== close) throw new SchemeError('read-error', 'Bad dotted list');
+        return located(items, offs, start, tail);
       }
       offs.push(i);
       items.push(form());
@@ -666,7 +667,7 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
         return n;
       }
       if (d === '!') { let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 2, j); i = j; if (tok === 'eof') return EOF; if (tok === 'unspecific' || tok === 'void') return UNSPEC; if (tok === 'default' || tok === 'optional' || tok === 'rest' || tok === 'key') return intern('#!' + tok); return form(); }
-      throw new SchemeError('read-error', 'Bad # syntax');
+      i++; throw new SchemeError('read-error', 'Bad # syntax');
     }
     let j = i;
     if (src[i] === '|') return intern(readString('|'));
@@ -678,19 +679,19 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
-  return { form, location: (off: number) => new SrcLoc(info, off), get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
+  return { form, location: (off: number) => new SrcLoc(info, off), get comment() { return comment; }, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-/* Every datum in SRC. An error in a named source tells the line: that of the unfinished form if SRC
-   ends too early, else where the reader stopped. */
+/* Every datum in SRC. An error in a named source tells the line: that of the unfinished comment or form
+   if SRC ends too early, else where the reader stopped. */
 function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
   const r = reader(src, opts, foldCase), out: SchemeValue[] = [];
   let start = 0;
   try { while (!r.done) { start = r.pos; out.push(r.form()); } }
   catch (e) {
     if (!(e instanceof SchemeError)) throw e;
-    const early = e.kind === 'end-of-file', loc = r.location(early ? start : r.pos - 1);
-    throw loc.file ? new SchemeError(e.kind, `${e.message}${early ? ' in the form' : ''} at ${loc.file}:${loc.line}`, e.irritants) : e;
+    const early = e.kind === 'end-of-file', loc = r.location(!early ? r.pos - 1 : r.comment < 0 ? start : r.comment);
+    throw loc.file ? new SchemeError(e.kind, `${e.message}${!early ? '' : r.comment < 0 ? ' in the form' : ' in the comment'} at ${loc.file}:${loc.line}`, e.irritants) : e;
   }
   return out;
 }
