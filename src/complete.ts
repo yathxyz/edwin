@@ -45,6 +45,13 @@ function wordPrefixAt(b: EdBuffer): CompletePrefix | null {
   }
   return s < b.pt ? { start: s, text: t.slice(s, b.pt) } : null;
 }
+/* What follows point in the word it stands in. */
+function wordRest(b: EdBuffer, re: RegExp) {
+  const text = b.rope.slice(b.pt, Math.min(b.restriction?.e ?? b.rope.length, b.pt + 256));
+  let n = 0;
+  for (const c of text) { if (!re.test(c)) break; n += c.length; }
+  return text.slice(0, n);
+}
 function prefixAt(b: EdBuffer) { return pathPrefixAt(b) || wordPrefixAt(b); }
 /* The prefix and its candidates, as the capfs run on the desktop: cape-file first, and when it has
    nothing (no saved file under that folder, as with call/c or foo/ba) cape-dabbrev and the global
@@ -99,25 +106,26 @@ function globalNames() {
 const P = globalThis.EdPool;
 function candidates(b: EdBuffer, prefix: string) {
   const lower = prefix.toLowerCase(), out: CompleteCand[] = [], re = symbolChar(b);
-  const seen = new Map<string, number>();
+  /* The word point is in is no completion of itself: taken, it would stand before its own end. */
+  const own = [prefix, prefix + wordRest(b, re)], seen = new Map<string, number>();
   for (const w of nearWords(b, re)) seen.set(w, 0);
   for (const buf of E.buffers) {
     if (buf.name.startsWith(' ') || buf.excerptList) continue;
     const d = buf === b ? 1 : 1e9;
     P.wordsWithPrefix(P.wordsIn(buf, symbolChar(buf).source), lower, (w: string) => { if (!seen.has(w)) seen.set(w, d); });
   }
-  for (const [w, d] of seen) if (w !== prefix && w.toLowerCase().startsWith(lower)) out.push({ text: w, score: d, ann: '' });
+  for (const [w, d] of seen) if (!own.includes(w) && w.toLowerCase().startsWith(lower)) out.push({ text: w, score: d, ann: '' });
   /* Edwin's own Scheme (not another Lisp, Racket's Scheme included) completes Edwin's global names too. */
   if (Ed.modeChain(b.mode).some(m => m === 'scheme-mode' || m === 'scheme-interaction-mode' || m === 'minibuffer-mode')) {
     for (const [n, nl, box] of globalNames()) {
-      if (n === prefix || !nl.startsWith(lower)) continue;
+      if (own.includes(n) || !nl.startsWith(lower)) continue;
       let v: SchemeValue; try { v = box.value; } catch (e) { continue; }
       if (v === undefined) continue;
       const ann = typeof v === 'function' ? ((v as SchemeProcedure).interactive !== undefined ? 'command ' : 'proc ') + ((v as SchemeProcedure).doc ? (v as SchemeProcedure).doc!.split('\n')[0] : '') : 'var ' + (L.S.gdoc.get(n) ? L.S.gdoc.get(n)!.split('\n')[0] : '');
       const k = out.findIndex(c => c.text === n);
       if (k >= 0) out[k].ann = ann; else out.push({ text: n, score: 5e8, ann });
     }
-    for (const n of L.S.macros.keys()) if (n.toLowerCase().startsWith(lower) && n !== prefix && !out.some(c => c.text === n)) out.push({ text: n, score: 5e8, ann: 'macro' });
+    for (const n of L.S.macros.keys()) if (n.toLowerCase().startsWith(lower) && !own.includes(n) && !out.some(c => c.text === n)) out.push({ text: n, score: 5e8, ann: 'macro' });
   }
   out.sort((a, b) => a.score - b.score || (a.text < b.text ? -1 : 1));
   return out.slice(0, 200);

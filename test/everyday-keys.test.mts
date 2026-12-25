@@ -121,3 +121,15 @@ test(':w with a range writes those lines to the file named, and never the whole 
   await type(':1,4w\n');
   assert.equal(b.modified, false, E.echo); assert.equal(readFileSync(b.file, 'utf8'), 'ne\ntwo\nthree\nfour\n');
 });
+
+test('completion inside a word does not offer that word, whose end it would double', async () => {
+  open('inside.txt', 'last\nlaaster\n');
+  ev('(set! corfu-auto #t)');
+  await keys('l l i a');
+  assert.deepEqual(E.corfu?.cands.map(c => c.text), ['laaster']);
+  await keys('ESC ESC');
+  const b = open('alone.txt', 'qzst\n');
+  await keys('l l i x'); assert.equal(E.corfu, null);
+  await keys('RET b ESC'); assert.equal(b.text, 'qzx\nbst\n');
+  ev('(set! corfu-auto #f)');
+});
