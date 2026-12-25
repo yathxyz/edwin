@@ -3078,12 +3078,14 @@ function* asAgentG<T>(body: Generator<SchemeValue, T, SchemeValue>): Generator<S
   } finally { if (!done) asAgent(() => body.return(undefined!)); }
 }
 const agentEnv = (env?: Record<string, string | null>) => agentAtWork ? { ...env, BRAIN_AGENT: '1' } : env;
-/* Before the first edit that a timer makes in B, or that a command makes in a text beside its own: where the undo step
-   of it begins. */
+/* Before the first edit that a timer makes in B, that a command makes in a text beside its own, or that code makes outside
+   any command (a process filter, an AI tool): where the undo step of it begins. Outside commands it ends with the callback,
+   before the next command, or when the history is used. */
 function beginSideEdit(b: EdBuffer) {
   if (b.shared || sideUndo.get(b)?.timer === timerActive) return;
   if (timerActive) { if (E.suppressUndo) return; }
-  else if (!E.running || E.editOrigin !== 'local' || cursorUndoScope.has(b) || !b.file && !(b as Buffer)._history?.tree) return;
+  else if (E.editOrigin !== 'local' || cursorUndoScope.has(b) || !b.file && !(b as Buffer)._history?.tree) return;
+  else if (!E.running && b.pendingUndo) return; // a part of the insertion
   // Close any pending Insert group before this first edit, not on a read-only tick.
   flushPendingUndo(b);
   finishSideEdit(b);
@@ -6758,9 +6760,16 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   finishSideEdit(b, before);
-  const at = end ?? b, n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
-  const prior = (b as Buffer)._history;
-  if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
+  let prior = (b as Buffer)._history;
+  if (prior?.tree && prior.ver < before.ver && undoFloor(b) <= prior.ver) { // what the running command changed before this step
+    recordUndo(b, { ...before, ver: prior.ver }, false, undefined, before);
+    prior = (b as Buffer)._history;
+  }
+  const at = end ?? b, whole = before;
+  // A reset, a save or a timer in the middle of the command made a step up to there: this is the rest.
+  if (prior && prior.ver > before.ver) before = { ...before, ver: prior.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
+  const n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
+  if (n <= 0) return;
   const captured = before.cursorEdits;
   if (!captured && (n > last || b.log[last - n].v !== before.ver + 1)) {
     clearUndo(b);
@@ -6778,8 +6787,10 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     node.data.modified = b.modified;
   } else {
     h.typeRun = timerActive || excerpt ? SELF_INSERT_LIMIT : 0;
-    node.data.mark = before.mark;
-    node.data.modified = before.modified;
+    if (before === whole) {
+      node.data.mark = before.mark;
+      node.data.modified = before.modified;
+    }
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
     tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
@@ -7004,7 +7015,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
   if (cursors) globalThis.EdCursors?.restore(b, cursors);
-  E.noUndo = true;
+  if (!timerActive) E.noUndo = true; // of the command; a timer's other edits have their own steps
   // The replay is already represented by the tree move. Any edits from its
   // notifications are a new change at the destination, not part of that move.
   const before = snap(b), pin = b.pin;
@@ -7665,7 +7676,8 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   if (!E.suppressUndo) E.cmdSeq++;
   if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
-  if (!E.suppressUndo) finishSideEdit(b); // of a command that waits, for an answer say
+  if (!E.running) finishSideEdits();
+  else if (!E.suppressUndo) finishSideEdit(b); // of a command that waits, for an answer say
   const before = snap(b), wasActive = b.markActive, pin = b.pin;
   const excerpt = b.excerpt ? outerExcerpt ?? openExcerptCommand(b, E.thisCommand) : undefined;
   const outerList = listCommands.get(b);
@@ -7849,7 +7861,9 @@ function runCallback<T>(fn: () => T) {
     if (list) { discardListDraft(list); listCommands.delete(b); }
     if (excerpt) { discardExcerptDraft(excerpt); excerptCommands.delete(b); }
     if (scoped) cursorUndoScope.delete(b);
-    finishUndo(b, before, failed); b.pin = pin; render();
+    finishUndo(b, before, failed); b.pin = pin;
+    if (!E.running) finishSideEdits();
+    render();
   }
 }
 

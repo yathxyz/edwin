@@ -87,7 +87,7 @@ test('the edit log is let go by size, but not while a command may still need it 
   await ed.type(':e tree-large-log.txt\n');
   const b = ed.E.current, cap = 4 * 1024 * 1024, units = () => b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0);
   t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
-  for (const ch of ['a', 'b', 'c', 'd']) { b.text = ch.repeat(cap / 2 - 1); assert.ok(units() <= cap); }
+  for (const ch of ['a', 'b', 'c', 'd']) { b.text = ch.repeat(cap / 2 - 1); ed.Ed.captureSaveRevision(b); assert.ok(units() <= cap); }
   ed.Ed.clearEditLog(b); b.text = '';
   await insert('ione');
   const run = async (...texts: string[]) => {
@@ -378,4 +378,57 @@ test('edits in another text keep their steps beside a step made in the backgroun
   Ed.setWindowBuffer(a);
   await ed.keys('u'); assert.equal(a.text, '#one 2 3 4 5'); assert.equal(a.modified, false, 'the saved text');
   await ed.keys('u'); assert.equal(a.text, '#one 2 3 4'); assert.equal(a.modified, true);
+});
+
+test('a timer that edits the text of a waiting command keeps its steps and those of the command', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e waiting.txt\n'); await insert('ione'); await ed.keys('C-x C-s');
+  const b = E.current; assert.equal(b.modified, false, E.echo);
+  let go = () => {};
+  L.D('wait-test-act', '[INTERACTIVE]', 'Act.', () => {
+    Ed.insertText(b, ' 1');
+    return new Promise<false>(resolve => { go = () => { Ed.insertText(b, ' 3'); resolve(false); }; });
+  });
+  ed.eval('(define-command (wait-test) "Act." (interactive) (goto-char (point-max)) (wait-test-act))');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(b.text, 'one 1');
+  Ed.runTimer(() => Ed.insertText(b, ' 2'));
+  go(); await done;
+  assert.equal(b.text, 'one 1 2 3');
+  const texts: [string, boolean][] = [];
+  for (let i = 0; i < 4; i++) { await ed.keys('u'); texts.push([b.text, b.modified]); }
+  assert.deepEqual(texts, [['one 1 2', true], ['one 1', true], ['one', false], ['', true]]);
+});
+
+test('an undo by a timer in one text keeps what the timer changed in another', async () => {
+  const { Ed, E } = ed;
+  await ed.type(':e timer-a.txt\n'); await insert('ione'); const a = E.current;
+  await ed.type(':e timer-b.txt\n'); await insert('itwo'); const b = E.current;
+  Ed.runTimer(() => { ed.eval('(with-current-buffer "timer-a.txt" (goto-char (point-max)) (insert " more"))'); Ed.undoStep(b); });
+  assert.equal(b.text, ''); assert.equal(a.text, 'one more');
+  Ed.setWindowBuffer(a);
+  await ed.keys('u'); assert.equal(a.text, 'one'); await ed.keys('u'); assert.equal(a.text, '');
+});
+
+for (const n of [1, 9000]) test(`${n} edits by code outside any command, or by a callback, are a step and keep the steps before`, async () => {
+  const { Ed, E } = ed;
+  await ed.type(`:e outside-${n}.txt\n`); await insert('ione'); const b = E.current;
+  const code = `(with-current-buffer "outside-${n}.txt" (goto-char (point-max)) (do ((i 0 (+ i 1))) ((= i ${n})) (insert "x")))`;
+  const more = 'x'.repeat(n);
+  ed.eval(code); // as an AI tool's or edwinctl's
+  assert.equal(b.text, 'one' + more);
+  await insert('A!');
+  await ed.keys('u'); assert.ok(b.text === 'one' + more); await ed.keys('u'); assert.equal(b.text, 'one', E.echo);
+  ed.eval(code);
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo);
+  await ed.type(`:e outside-other-${n}.txt\n`); await insert('itwo'); const other = E.current;
+  Ed.runCallback(() => ed.eval(code)); // as a process filter's
+  Ed.setWindowBuffer(b); assert.equal(b.text, 'one' + more);
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo); await ed.keys('u'); assert.equal(b.text, '');
+  await ed.keys('C-r');
+  // In the middle of an insertion it is a part of that.
+  await ed.type('Aab'); ed.eval(code); await ed.type('c'); await ed.keys('ESC');
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo); await ed.keys('u'); assert.equal(b.text, '');
+  Ed.setWindowBuffer(other); await ed.keys('u'); assert.equal(other.text, '');
 });
