@@ -3666,6 +3666,8 @@ function publishWorkspace(plans: WorkspacePlan[], validate?: () => void, beforeP
 }
 function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
   if (!out.length) return;
+  // A command puts point right itself as it ends; an edit from elsewhere can take the character it was on.
+  if (origin !== 'local' && !E.running && !b.visual) hooks.clampPoint?.(b);
   hooks.excerptChanged?.(b, out);
   globalThis.EdCursors?.edited(b);
   hooks.applied?.(b, out, origin);
