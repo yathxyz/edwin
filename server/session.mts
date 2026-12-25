@@ -268,6 +268,8 @@ export class Client {
       const gen = resume.gen;
       this.bootstrap(resume.epoch === imageEpoch && typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 0 ? gen : 0);
     }
+    const { damaged } = this.server.buffers.index;
+    if (damaged && kind !== 'cli') this.send({ t: 'msg', level: 'warn', text: `edwind's list of buffers was damaged and is kept as ${damaged}; the buffers were read from their journals` });
   }
   /* One hello exchange, with image replay still streamed in its normal bounded batches. */
   private bootstrap(from: number): void {

@@ -310,15 +310,24 @@ export class Index {
   declare buffers: Map<string, IndexEntry>;
   declare moved: Map<string, MovedRecord>;
   declare timer: NodeJS.Timeout | null;
+  /* Where a damaged index was put aside at this start: what it knew must come from the journals. */
+  damaged?: string;
   private readonly persist: boolean;
   constructor(file: string, persist = true) { this.file = file; this.persist = persist; this.buffers = new Map(); this.moved = new Map(); this.timer = null; this.load(); }
   load(): void {
-    try {
-      const o = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (o.format !== undefined && o.format > FORMAT) throw new Error(`index format ${o.format} is newer than this edwind (${FORMAT})`);
-      for (const b of o.buffers || []) this.buffers.set(b.jid, b);
-      for (const m of o.moved || []) if (m && typeof m.from === 'string' && typeof m.to === 'string' && Number.isFinite(m.at)) this.moved.set(m.from, { to: m.to, at: m.at, dir: !!m.dir });
-    } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    let text: string, o: any; // any: the index as parsed, checked here
+    try { text = fs.readFileSync(this.file, 'utf8'); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; return; }
+    try { o = JSON.parse(text); } catch { /* damaged */ }
+    if (o?.format > FORMAT) throw new Error(`index format ${o.format} is newer than this edwind (${FORMAT})`);
+    if (!o || !Array.isArray(o.buffers) || !o.buffers.every((b: any) => typeof b?.jid === 'string') || !Array.isArray(o.moved ?? [])) {
+      this.damaged = this.file;
+      // One rename: after a crash here the next start finds no index and reads the journals too.
+      if (this.persist) fs.renameSync(this.file, this.damaged = `${this.file}.damaged-${Date.now()}`);
+      return;
+    }
+    for (const b of o.buffers) this.buffers.set(b.jid, b);
+    for (const m of o.moved ?? []) if (m && typeof m.from === 'string' && typeof m.to === 'string' && Number.isFinite(m.at)) this.moved.set(m.from, { to: m.to, at: m.at, dir: !!m.dir });
   }
   set(entry: IndexEntry): void { this.buffers.set(entry.jid, entry); this.schedule(); }
   delete(jid: string): void { this.buffers.delete(jid); this.schedule(); }

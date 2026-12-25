@@ -424,17 +424,22 @@ export class Buffers {
 
   /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
   async reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<void> {
+    if (this.index.damaged) this.log.error('reload', { index: this.index.damaged, error: 'the index is damaged; the journals are read without it' });
     for (const e of [...this.index.buffers.values()]) {
       if (skip?.(e)) continue;
       try { await this.reloadOne(e.jid, e); }
       catch (err) { this.log.error('reload', { jid: e.jid, id: e.id, error: err.message }); }
     }
     /* A new journal can already contain acknowledged edits before the first index flush. Load those
-       journals too, without letting an old orphan replace a buffer recovered from the index. */
+       journals too, without letting an old orphan replace a buffer recovered from the index. Of two orphans for
+       one buffer the one written last is loaded. */
+    const orphans: { jid: string; at: number }[] = [];
     for (const f of fs.readdirSync(path.join(this.stateDir, 'buffers'), { withFileTypes: true })) {
       if (!f.isFile() || !/^[a-f0-9]{24}\.jsonl$/.test(f.name)) continue;
       const jid = f.name.slice(0, -6);
-      if (this.index.buffers.has(jid)) continue;
+      if (!this.index.buffers.has(jid)) orphans.push({ jid, at: fs.statSync(jidPath(this.stateDir, jid, '.jsonl')).mtimeMs });
+    }
+    for (const { jid } of orphans.sort((a, b) => b.at - a.at)) {
       try {
         const sb = await this.reloadOne(jid, undefined, skip);
         if (sb) this.index.set(sb.indexEntry());
@@ -447,7 +452,7 @@ export class Buffers {
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
     const read = readJournal(jfile, !this.writer), { header, batches, mv, anchors, fileState, torn, count, interrupted } = read;
     let recovery = read.recovery;
-    if (!e && (header.jid !== jid || (!recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
+    if (!e && (header.jid !== jid || (!this.index.damaged && !recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
@@ -460,7 +465,11 @@ export class Buffers {
     const id = last ? last.id : header.id;
     let base: string | null = null, baseWhy = '';
     const file = last && last.file !== undefined ? last.file : header.file;
-    if (!e && (skip?.({ id, file }) || this.byId.has(id) || (file && this.byFile(file)))) return;
+    if (!e) {
+      if (skip?.({ id, file })) return;
+      const other = this.byId.get(id) ?? (file && this.byFile(file));
+      if (other) { this.log.warn('reload', { jid, id, error: `not loaded: journal ${other.jid} holds this buffer` }); return; }
+    }
     const saved = jidPath(this.stateDir, jid, '.saved'), snap = jidPath(this.stateDir, jid, '.snap'), next = jidPath(this.stateDir, jid, SNAP_NEW);
     const stagedSaved = jidPath(this.stateDir, jid, MIXED_SAVED);
     let baseSnapshot = false;
