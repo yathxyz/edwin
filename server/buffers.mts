@@ -169,7 +169,7 @@ export class SBuf {
   lastGuardedSaveVersion = -1;
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
-  conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
+  conflictDisk?: DiskFormat; // the observed, reported file that an approved save may replace
   diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
   readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
   readonly saveAsReviews = new WeakMap<EditorFrame, SaveAsReview>();
@@ -626,8 +626,10 @@ export class Buffers {
           (sb.requiresExplicitSave ? checkSaveRevision : checkOrdinarySaveRevision)(this.checkSavePath(sb), expected);
           sb.disk = state.disk.identity;
         } catch { sb.setDiskChanged('conflict'); }
-      } else if (!expected || JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision))
+      } else if (!expected || JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision)) {
+        sb.conflictDisk = disk?.disk;
         sb.setDiskChanged(unread === 'missing' && expected?.entry ? 'deleted' : 'conflict');
+      }
     } else if (file && !state && normalized === undefined && sb.modified) {
       // Older dirty journals may have no receipt at all. Only the explicit
       // mixed-ending migration above establishes a new, journaled disk base.
@@ -1081,8 +1083,9 @@ export class Buffers {
           throw new ProtoError('stale_base', `${file}: the reviewed target changed; review again`);
       };
       check();
-      const disk: DiskFormat | undefined = deleted && state.disk.revision?.entry ? { ...state.disk, revision: { parent: state.disk.revision.parent, entry: null } }
-        : sb.diskChanged === 'conflict' ? conflict : undefined;
+      let disk = conflict;
+      if (deleted) try { disk = { ...state.disk, revision: missingSaveRevision(file!) }; }
+      catch (e) { throw new ProtoError('refused_path', `${file}: ${osMessage(e)}`); }
       if (!disk?.revision || sb.requiresExplicitSave || sb.scopedWriter)
         throw new ProtoError('refused_path', `${file}: no safely replaceable disk conflict; compare with diff-buffer-with-file or revert`);
       const permit = randomId();
@@ -1376,7 +1379,7 @@ export class Buffers {
         const previous = sb.fileState!.disk;
         const differentFileOrCoding = previous.fileIdentity !== r.disk.fileIdentity || previous.revision?.content !== r.disk.revision?.content;
         if (!compatibleSaveAccess(previous.revision, r.disk.revision) || (hash === sb.savedHash && differentFileOrCoding)) {
-          sb.conflictDisk = undefined;
+          sb.conflictDisk = r.disk;
           sb.setDiskChanged('conflict');
           return;
         }
