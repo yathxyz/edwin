@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { startEdwin, FILES } from './headless.mts';
 import type { Edwin } from './headless.mts';
+import { parseFile } from '../src/notes-parse.mts';
 
 type Globals = typeof globalThis & { L: Edwin; Ed: Edwin; EvilCore: Edwin; Markdown: Edwin };
 const ed = await startEdwin();
@@ -850,7 +851,7 @@ test('Tab aligns a Markdown table without rewriting alignment markers or escaped
 });
 
 test('an inserted link can be followed whatever its label and its file name hold', async () => {
-  for (const name of ['Shot 1 2 (a).md', 'wide　blank.md', '100%.md', '5%-off.md']) {
+  for (const name of ['Shot 1 2 (a).md', 'wide　blank.md', '100%.md', '5%-off.md', '100%ab (é)b.md']) {
     ed.Ed.Store.set('nested/' + name, 'found ' + name);
     await page('see \n', 'nested/from ' + name.length);
     ev(`(goto-char 5) (markdown-insert-link ${JSON.stringify(name)} "a [b] c\\\\d")`);
@@ -861,6 +862,19 @@ test('an inserted link can be followed whatever its label and its file name hold
   await page('[by hand\\](100%.md)', 'nested/by-hand');
   ed.E.current.pt = 3; await ed.keys('C-c C-o');
   assert.equal(ed.text(), 'found 100%.md');
+  await page('[by hand](100%ab%20(%c3%a9%29b.md)', 'nested/by-hand 2');
+  ed.E.current.pt = 3; await ed.keys('C-c C-o');
+  assert.equal(ed.text(), 'found 100%ab (é)b.md', 'the bytes beside a stray % are still decoded');
+});
+
+const grammar = JSON.parse(readFileSync(new URL('./fixtures/notes/golden/grammar.json', import.meta.url), 'utf8'));
+test('an escaped bracket before a link does not take the link from the line', async () => {
+  for (const before of ['\\[note\\] see ', '`[a\\]` ', '\\[ x \\] ', '[C:\\dir\\](c.md) ']) {
+    const text = before + '[b](two.md)';
+    await page(text, 'nested/escaped ' + before.length);
+    assert.equal(ev(`(vector-ref (or (markdown-link-at ${text.lastIndexOf('b') + 1}) #(#f #f)) 1)`), 'two.md', text);
+    assert.deepEqual(parseFile('n.md', text, grammar).links.map(l => l.dst).slice(-1), ['two.md'], text);
+  }
 });
 
 test('Markdown follows relative file links to explicit and slugged headings', async () => {
