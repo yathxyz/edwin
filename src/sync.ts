@@ -93,6 +93,8 @@ interface SyncBufState extends EdBufferSync {
   histUnits: number;
   /* Includes groups with an acknowledged start but a pending continuation. */
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
+  /* Which undo each redo in the retained history took back. On the wire a redo is a change like any other. */
+  redone: Map<SharedGroup['key'], SharedGroup['key']>;
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; changed: boolean } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
@@ -480,7 +482,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), redone: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -879,7 +881,7 @@ function pushHist(b: SyncBuffer, entry: SyncHist) {
   hist.push(entry); s.histUnits += batchUnits(entry.ops);
   let drop = 0;
   while (hist.length - drop > HIST_MAX || s.histUnits > HIST_UNITS) s.histUnits -= batchUnits(hist[drop++].ops);
-  if (drop) hist.splice(0, drop);
+  if (drop) for (const { cid, undo } of hist.splice(0, drop)) if (undo && cid === sync.cid) s.redone.delete(undo.g);
 }
 /* R7.14, R7.18: the replica is discarded; unsent edits go to an offline buffer; the buffer is reopened fresh. */
 function divergence(b: SyncBuffer, why: string) {
@@ -891,7 +893,7 @@ function divergence(b: SyncBuffer, why: string) {
   reopen(b, why, { snap: true });
 }
 function discardPending(b: SyncBuffer) {
-  b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
+  b.inflight = null; b.queue = []; b.sync.pendingGroups.clear(); b.sync.redone.clear();
   finishQueuedEdits(b, false);
 }
 /* CODE says for a page why B's text is set aside, REASON says it to the reader. */
@@ -1173,11 +1175,9 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   }
   if (b.inflight) addPending(b.inflight);
   for (const q of b.queue) addPending(q);
-  // On the wire a redo is a change like any other. Here OT must know which undo it takes back, to cancel the two:
-  // through a deletion and its return the text would lose its place.
-  const redone = new Map<SharedGroup['key'], SharedGroup['key']>();
-  for (let n: UndoNode<SharedEdge> | null = b.sync.tree.current; n; n = n.parent)
-    if (n.data.group && n.data.inverse) redone.set(n.data.group.key, n.data.inverse.key);
+  // OT must know which undo a redo takes back, to cancel the two: through a deletion and its return the text would
+  // lose its place.
+  const { redone } = b.sync;
   items.forEach(({ ops, cid: by, undo }, i) => {
     if (undo && by === cid && undo.of === undefined && redone.has(undo.g)) items[i] = { ops, cid, undo: { g: undo.g, of: redone.get(undo.g) } };
   });
@@ -1236,6 +1236,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
   if (tag) {
+    if (!undo) s.redone.set(tag.g, previous!.key);
     const undoing = { tag, ops, made: 0, changed: false };
     try { applyUndoBatch(b, ops, undoing); }
     catch (e) {
@@ -1243,6 +1244,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
         /* A change hook stopped it. The group is as it was, and what was changed until then is a change after it. */
         Object.assign(node.data, was);
         if (previous) previous.cursors = saved;
+        s.redone.delete(tag.g);
         s.tree.move(undo ? node : node.parent!);
         if (undoing.changed) appendShared(b, group!); else s.pendingGroups.delete(tag.g);
       }

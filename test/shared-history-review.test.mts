@@ -237,6 +237,25 @@ test('undo and redo through several groups put text back inside text that was go
   assert.equal(b.text, '> aXbYcd');
 });
 
+test('text replaced by the same text does not keep an earlier change from being undone', async t => {
+  const { Ed, b, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };
+  append('one '); ack(); append('two'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[4, 'two', 'two']], 'local'); ack();
+  assert.deepEqual([step(false), step(false)], ['one ', ''], 'undo passes over the edit that changed nothing');
+  assert.deepEqual([step(true), step(true)], ['one ', 'one two']);
+});
+
+test('a change is redone however often the one before it was undone and redone', async t => {
+  const { Ed, b, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };
+  append('m'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'm', '']], 'local'); ack();
+  assert.deepEqual([step(false), step(false)], ['m', '']);
+  for (let i = 0; i < 3; i++) assert.deepEqual([step(true), step(false)], ['m', '']);
+  assert.deepEqual([step(true), step(true)], ['m', '']);
+});
+
 /* A change hook that quits at its Nth call from now. */
 const stopAt = (L: Edwin, hook: string, n: number) => L.evalText(`(define left ${n})
   (define (stop . _) (set! left (- left 1)) (when (= left 0) (remove-hook! '${hook} stop) (keyboard-quit)))
