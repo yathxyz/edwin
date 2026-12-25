@@ -1201,10 +1201,10 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 ;;;; Buffers, files and help
 
 (define (evil--write-to-command beg end command)
-  "Give the text from BEG to END to the shell line COMMAND, where the word % is this buffer's file, and show its output."
+  "Give the text from BEG to END to the shell line COMMAND, where the word %, also in quotes, is this buffer's file, and show its output."
   (shell-command-on-region
    beg end
-   (regexp-replace (regexp "(^|\\s)%(?=\\s|$)") command
+   (regexp-replace (regexp "(^|\\s)(?:%|\"%\"|'%')(?=\\s|$)") command
                    (lambda (word before)
                      (let ((name (or (buffer-file-name) (user-error "E499: No file name for %"))))
                        (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
@@ -1721,7 +1721,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "r" 'evil-replace-region  "J" 'evil-join-lines
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)
-(define-key evil-visual-state-map "g n" 'evil-next-match)
+(define-key evil-visual-state-map "g n" 'evil-select-next-match)
 (define-key evil-visual-state-map "a" evil-outer-text-objects-map)
 
 (evil--bind evil-insert-state-map

@@ -204,13 +204,13 @@ test(':w !COMMAND gives the text, or the lines of its range, to the command and 
   assert.equal(b.text, '3\n1\n2\n'); assert.equal(E.current, b);
   await keys(':'); await type('2,3w !sort -r\n'); await settled();
   assert.equal(output().text, '2\n1\n');
-  /* % alone is the file's name, as one word for the shell. */
+  /* % alone or in quotes is the file's name, as one word for the shell. */
   await keys(':'); await type('w !tee %\n'); await settled();
   assert.match(E.echo, /^E499/);
   b.file = path.join(root, "a file's name");
-  try { await keys(':'); await type('w !printf "%s|" % %%\n'); await settled(); }
+  try { await keys(':'); await type('w !printf "%s|" % "%" \'%\' %%\n'); await settled(); }
   finally { b.file = null; }
-  assert.equal(E.echo, `${path.join(root, "a file's name")}|%%|`);
+  assert.equal(E.echo, `${path.join(root, "a file's name")}|`.repeat(3) + '%%|');
   assert.deepEqual(fs.readdirSync(root), before);
 });
 

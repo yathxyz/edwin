@@ -68,6 +68,15 @@ test('g; and g, walk the places of the changes, one for changes near each other'
   await keys('g ;'); assert.match(E.echo, /^E662/);
   await keys('2 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
   await keys('g ,'); assert.match(E.echo, /^E663/);
+  await keys('9 g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1, 'a count past the oldest goes to it');
+  await keys('9 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+});
+
+test('g; takes the lines typed in one insertion for one change', async () => {
+  const b = open('insertion.txt', 'a\nb\nc\nd\n');
+  await keys('x 3 G o'); await type('one\ntwo\nthree\n'); await keys('ESC G');
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 7);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1);
 });
 
 test('cgn changes the match at point or the next one, . the one after; dgn deletes it, gn selects it', async () => {
@@ -80,6 +89,14 @@ test('cgn changes the match at point or the next one, . the one after; dgn delet
   await keys('g n'); assert.equal(ev('(evil-visual-state?)'), true);
   await keys('d'); assert.equal(b.text, 'cat  cat  cat\n');
   await keys('g n'); assert.match(E.echo, /^E486/);
+});
+
+test('gn in Visual state extends the selection to the end of the next match', async () => {
+  const b = open('extend.txt', 'a cat b cat c\n');
+  await type('/cat\n');
+  await keys('0 v g n'); assert.deepEqual([b.mark, b.pt], [0, 4]);
+  await keys('g n'); assert.deepEqual([b.mark, b.pt], [0, 10]);
+  await keys('d'); assert.equal(b.text, ' c\n');
 });
 
 test('C-o comes back from a note link and from a block reference', async () => {
