@@ -9,6 +9,33 @@
 - Outside a pair, `ci(`, `da[` and the other bracket objects act on the next pair, as in Vim.
 - `cw` and `ce` on an empty line at the end or on the last letter of the text start inserting; they did nothing. `D` and `C` with
   a count larger than the lines left keep the last line break, and `A` in Visual state on an empty last line inserts there.
+- In Replace state DEL, `C-w` and `C-u` put back what you typed over, and `C-o` comes back to Replace state.
+- `C-t` and `C-d` go to whole indentation steps, `C-u` at the start of a line joins it to the line above, and `C-o` at the end of a
+  line goes on typing there.
+- A line opened with `o`, `O`, `cc` or RET keeps no blanks if you type nothing on it. A counted insert no longer leaves you in Insert
+  state when one of its keys fails.
+
+**Files and edwind**
+
+- Saving works again after a `chmod` of the open file or its directory, and unsaved text over a file that something else changed
+  can be saved after a review.
+- A file deleted while edwind was not running is reported, and Save makes it again.
+- When edwind refuses an edit, or a paste is too large to share, your text is kept in an `~offline` buffer and the buffer goes on
+  working; nothing typed after it was saved before.
+- You can go on typing while the directory of an open file is away, as during a checkout of another branch, and save when it is
+  back. A buffer whose path becomes a symbolic link to another file turns read-only and says why.
+- edwind keeps the kill history, trusted projects and bookmarks also when it is stopped or killed.
+- In Dired, a directory copy that fails leaves nothing behind.
+- A notes search that ran out of time no longer answers the next search, and `edwind --export` no longer stops at a long path.
+
+**Agents and AI chats**
+
+- The agents and open transcripts stay in view while the connection to the hub comes back, and the list keeps your column.
+- What became of a message to an agent is still told after Workbench was away.
+- Answering an agent's form puts your windows back as they were, and `q` closes an agent's diffs, a prompt's preview and the list of
+  named prompts.
+- An AI chat keeps your place when an answer is complete, and a request in a note says when it was answered or why it failed.
+- A search in an agent's history that you gave up no longer moves the cursor later.
 
 ## 0.30.0
 
