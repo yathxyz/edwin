@@ -1112,9 +1112,10 @@ function deleteWindow(w: EdWindow | null, checkpoint = true) {
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
+  const beside = w.parent!.children, i = beside.indexOf(w), next = leaves(beside[i + 1] ?? beside[i - 1])[0];
   detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
-  if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  if (E.sel === w) { E.sel = null; selectWindow(next); }
   Ed.layouts?.changed();
   return true;
 }
@@ -8617,12 +8618,14 @@ function scrollWindow(w: EdWindow, lines: number) {
   w._wrapStart = undefined;
 }
 function onScroll(w: EdWindow) { void w; }
+/* The place of W's text between the first and the last line which narrowing and folds leave to show. */
 function percent(w: EdWindow) {
-  const b = w.buffer, total = lineCountB(b), first = lineNoB(b, w.start), lastShown = w.lastLine || first;
-  if (first <= 1 && lastShown >= total) return 'All';
-  if (first <= 1) return 'Top';
-  if (lastShown >= total) return 'Bot';
-  return Math.round((first - 1) / Math.max(1, total - 1) * 100) + '%';
+  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), top = line(1), end = line(vLineCount(b));
+  const first = lineNoB(b, w.start), lastShown = w.lastLine || first;
+  if (first <= top && lastShown >= end) return 'All';
+  if (first <= top) return 'Top';
+  if (lastShown >= end) return 'Bot';
+  return Math.round((first - top) / Math.max(1, end - top) * 100) + '%';
 }
 function lineHeight() { return metrics(E.sel!).lh; }
 /* Geometry of a window's text view. The style-derived parts (line height, character width,
@@ -9222,7 +9225,7 @@ function frameKey(f: EdFrame) {
     const b = w.buffer;
     // A visible occurrence's source faces or lexer can change without changing the layout revision.
     if (b.excerptList) return null;
-    k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
+    k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);

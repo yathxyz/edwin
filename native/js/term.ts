@@ -75,7 +75,7 @@ function b64(s: string) {
 }
 /* Text a terminal may draw at another width than display.ts counted (wide, combining or emoji characters):
    after a segment holding any, the next one is placed with an explicit cursor move. */
-const RISKY = /[^\x20-\x7e -˿Ͱ-῿‐-‧‰-⁞←-⏿─-◿]/;
+const RISKY = /[^\x20-\x7e\xa0-\u02ff\u0370-\u10ff\u1200-\u1fff\u2010-\u2027\u2030-\u205e\u2190-\u23ff\u2500-\u25ff]/;
 const SAFE_TEXT = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
 
 function encoder(opts: { color?: EdColorMode; defaultColors?: boolean } = {}): EdTermEncoder {
@@ -124,9 +124,13 @@ function encoder(opts: { color?: EdColorMode; defaultColors?: boolean } = {}): E
             while (old < prev.length && prev[old].x < s.x) old++;
             if (old < prev.length && same(s, prev[old])) continue;
           }
-          if (s.x !== x) out += CSI + (y + 1) + ';' + (s.x + 1) + 'H';
-          out += sgr[s.f] + SAFE_TEXT(s.text);
-          x = RISKY.test(s.text) ? -1 : s.x + s.w;
+          const at = CSI + (y + 1) + ';' + (s.x + 1) + 'H', risky = RISKY.test(s.text);
+          if (s.x !== x) out += at;
+          out += sgr[s.f];
+          // The terminal may draw fewer cells than were counted: clear them all first.
+          if (risky) out += ' '.repeat(s.w) + at;
+          out += SAFE_TEXT(s.text);
+          x = risky ? -1 : s.x + s.w;
         }
       }
       screen = m.lines;

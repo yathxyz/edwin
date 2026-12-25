@@ -305,9 +305,8 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: TIOCSWINSZ on our pty master.
+        // SAFETY: TIOCSWINSZ on our pty master. The kernel sends the program its SIGWINCH.
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
-        self.signal(libc::SIGWINCH);
     }
     fn hangup(&mut self) {
         let fd = std::mem::replace(&mut self.fd, -1);
@@ -3097,6 +3096,19 @@ fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
     t.drain_output();
     assert!(!contains(&t.out[from..], warning), "second malformed paste warned again");
     assert_eq!(read(d.join("paste.txt")), "\u{fffd}\u{fffd}x\u{fffd}\u{fffd}\n");
+}
+
+#[test]
+fn a_size_changed_there_and_back_draws_the_whole_screen_again() {
+    let d = workdir("resize-back");
+    std::fs::write(d.join("a.txt"), "first line of the text\n").unwrap();
+    let mut t = Pty::spawn(&d, &["a.txt"], &[]);
+    t.ready();
+    t.wait_for(0, b"first line of the text");
+    // Both changes are over before edwin asks for the size, but the terminal has already cut its rows.
+    let from = t.out.len();
+    t.signal(libc::SIGWINCH);
+    t.wait_for(from, b"first line of the text");
 }
 
 #[test]
