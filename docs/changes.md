@@ -1,5 +1,43 @@
 # Edwin release highlights
 
+## 0.32.0
+
+**Vim keys**
+
+- New: `gp` and `gP` leave the cursor after the text they put; `g*` and `g#` search the word also within words; `gI` inserts in the
+  first column; `g0`, `g^` and `g$` move on the displayed row; `gM` goes to the middle of the line and `go` to a character of the
+  buffer; `[(`, `])`, `[{` and `]}` go to the bracket that is open around the cursor; `[[` and `]]` go to top-level forms.
+- A number before `/` or `?` counts matches. It went to the first key typed in the prompt.
+- `n` and `N` go on from a match at the end of a line.
+- A jump that ends where it began is remembered, so `` `` `` and `C-o` come back to it.
+- `:99` goes to the last line when there are fewer, and `:20p` goes to the line it shows.
+- The list of keys after a prefix has letters first.
+
+**Files and edwind**
+
+- When edwind's list of buffers is damaged, edwind starts all the same: it puts the file aside, says where, and reads your buffers from
+  their journals. It refused to start.
+- After a full disk, a buffer without a file takes edits again by itself, and a failed autosave is tried again, both within half a
+  minute.
+- A `storage.json` that is a symbolic link stays one.
+- In a shared buffer a change hook that calls `undo` during an undo is refused, as in a local one. A letter could be lost.
+- Renaming to another file system says what to do instead.
+
+**Agents and AI chats**
+
+- A wrong value in an agent's form is asked again, with the reason; what you answered before is kept. It ended the whole form.
+- When an AI answer ends, the cursor stays where you are if you went elsewhere meanwhile.
+- Lines with Chinese, Japanese or Korean characters or emoji fit the window of the agent tree.
+- A note that stays unsaved no longer makes the notes refresh every ten seconds.
+
+**Everyday**
+
+- Typing in a big source file no longer stops for up to half a second when a bracket or quote changes the colours of all that follows:
+  the letter shows at once and the colours follow. Wrong colours after such an edit put themselves right when you pause.
+- `edwin-front --local` stops cleanly also when it is stopped right after it has printed its link.
+- A browser on a slow connection is no longer closed while data still arrives.
+- Timers more than 24 days ahead no longer go off at once.
+
 ## 0.31.0
 
 **Vim keys**

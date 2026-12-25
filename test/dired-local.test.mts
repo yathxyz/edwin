@@ -504,6 +504,22 @@ test('rename takes the open buffer along and never overwrites; copy, mkdir', asy
   assert.match(messages(), /exists/);
 });
 
+const far = fs.statSync('/dev/shm', { throwIfNoEntry: false });
+test('file-rename! to another file system says what to do and changes nothing',
+  { skip: !far || far.dev === fs.statSync(HOME).dev && 'needs a second file system' }, async t => {
+    const dir = fs.mkdtempSync('/dev/shm/edwin-far-'); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    put('proj/far.txt', 'far\n');
+    const b = L.call('find-file', [at('proj/far.txt')]), rename = files.tree.rename;
+    // The native host's words for EXDEV.
+    files.tree.rename = (src, dst, listed) => {
+      try { rename(src, dst, listed); } catch (e) { throw e.code === 'EXDEV' ? new Error(`${src}: Invalid cross-device link`) : e; }
+    };
+    t.after(() => { files.tree.rename = rename; });
+    await assert.rejects(Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [HOME]), at('proj/far.txt'), path.join(dir, 'far.txt')]),
+      /Cannot rename to another file system; copy it, then delete it/);
+    assert.equal(b.file, at('proj/far.txt')); assert.equal(fs.readFileSync(at('proj/far.txt'), 'utf8'), 'far\n'); assert.deepEqual(fs.readdirSync(dir), []);
+  });
+
 test('a Dired rename carries the visited revision but does not accept disk changes at the destination', async () => {
   const checked = checkedLocalFiles(CWD, globalThis.EdFileCodec), oldHostFiles = Ed.host.files;
   const guarded = { ...files, ...checked, resolve, truename, label: files.label, tree: {

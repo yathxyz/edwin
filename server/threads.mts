@@ -96,6 +96,12 @@ const LIVE_OUTPUT_TRUNCATED = '\n[Scheme output truncated]\n';
 const clip = (s: string, limit: number) => s.length > limit ? s.slice(0, limit - 1) + '…' : s;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'threads.scm');
+/* setTimeout fires at once past 2^31 - 1 ms (24.8 days): a longer wait goes in parts. KEEP takes each part's handle. */
+function after(ms: number, fn: () => void, keep?: (h: NodeJS.Timeout) => void): void {
+  const part = Math.min(ms, 2 ** 31 - 1);
+  const h = setTimeout(() => { if (ms > part) after(ms - part, fn, keep); else fn(); }, part);
+  h.unref(); keep?.(h);
+}
 const ABORTED = { toString() { return '#<aborted>'; } };
 
 let nextId = 1;
@@ -700,10 +706,10 @@ export class Scheduler {
     else {
       const fire = () => {
         this.fireTimer(tm);
-        if (typeof repeat === 'number' && repeat > 0 && this.timers.has(id)) { tm.handle = setTimeout(fire, repeat * 1000); tm.handle.unref(); }
+        if (typeof repeat === 'number' && repeat > 0 && this.timers.has(id)) after(repeat * 1000, fire, h => { tm.handle = h; });
         else this.timers.delete(id);
       };
-      tm.handle = setTimeout(fire, Math.max(0, at)); tm.handle.unref();
+      after(Math.max(0, at), fire, h => { tm.handle = h; });
     }
     return obj;
   }
@@ -711,13 +717,12 @@ export class Scheduler {
     if (tm.handle) clearTimeout(tm.handle);
     if (tm.fired && !tm.repeat) return;
     const wait = Math.max(0, tm.secs! * 1000 - (Date.now() - this.lastInputAt));
-    tm.handle = setTimeout(() => {
+    after(wait, () => {
       if (!this.timers.has(tm.id)) return;
       if (Date.now() - this.lastInputAt < tm.secs! * 1000) { this.armIdle(tm); return; }
       tm.fired = true; this.fireTimer(tm);
       if (!tm.repeat) { this.timers.delete(tm.id); this.idleTimers.delete(tm); }
-    }, wait);
-    tm.handle.unref();
+    }, h => { tm.handle = h; });
   }
   fireTimer(tm: Timer): void {
     const S = this.S;
@@ -820,7 +825,7 @@ export async function install(server: Server): Promise<void> {
   const blocking = (nm: string, args: string, doc: string, gen: (args: SchemeValue[]) => SchemeGen) => D(nm, args, doc, () => { throw new S.SchemeError('cannot-block', `${nm}: cannot wait here`, []); }, gen);
   const thr = (x: SchemeValue, who: string): Thread => { if (!(x instanceof Thread)) throw S.typeErr('thread', x, who); return x; };
   const secs = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!(n >= 0)) throw new S.SchemeError('range-error', `${who}: seconds must be non-negative`, [x]); return n; };
-  const sleep = (ms: number) => new Promise(r => { const h = setTimeout(r, ms); h.unref(); });
+  const sleep = (ms: number) => new Promise<void>(r => after(ms, r));
   const cur = () => sched.current;
   Ed.hooks.captureLifecycleReview = () => {
     const issuing = cur();
@@ -967,7 +972,8 @@ export async function install(server: Server): Promise<void> {
     const t = cur(), ms = secs(s, 'with-timeout') * 1000;
     const cond = new S.SchemeError('timeout', `Timed out after ${s} s`, [s]);
     let fired = false;
-    const h = setTimeout(() => { fired = true; if (t && t.alive) t.interrupt(cond); }, ms); h.unref();
+    let h: NodeJS.Timeout | undefined;
+    after(ms, () => { fired = true; if (t && t.alive) t.interrupt(cond); }, x => { h = x; });
     try { return yield* S.applyG(f, []); } finally { clearTimeout(h); }
   });
   /* Blocking from JS: a module's generator primitive yields (S.Block promise). This helper is for Scheme code. */

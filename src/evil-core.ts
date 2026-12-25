@@ -1149,7 +1149,7 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
 H.postCommand = (def, b, failed) => {
-  if (!failed && b.visual && truthy(get(def, 'evil-motion-type'))) {
+  if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
     const owner = Ed.inlineSource(b) ?? b;
     if (def === intern('evil-end-of-line')) visualToEol.add(owner);
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
@@ -1162,7 +1162,7 @@ H.postCommand = (def, b, failed) => {
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';
   const origin = jumpFrom; jumpFrom = null;
-  if (!failed && origin && origin.window === E.sel && (origin.b !== E.current || origin.pt !== E.current.pt))
+  if (!failed && origin && origin.window === E.sel)
     commitJump(origin.window, origin.place, false, false);
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
@@ -1499,37 +1499,59 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
   }
   return null;
 }
-/* In programming buffers only code delimiters count (in Lisp, ( ) [ ] must be of class PAR). With point in a
-   string or comment, pairs inside it count first, so di( still works in a commented-out form; a count beyond
-   them goes on among the pairs around it. */
+/* Which positions hold a delimiter for a search from P: in programming buffers only code delimiters count (in Lisp,
+   ( ) [ ] must be of class PAR). RUN is the string or comment P is in: what is inside it counts first, so di( still
+   works in a commented-out form. */
+function delimiterScope(b: EdBuffer, open: string, close: string, p: number, min: number, max: number): { real: (k: number) => boolean; run: [number, number] | null } {
+  const lisp = Ed.isLisp(b), cls = lisp ? Ed.lexOf(b)! : codeClasses(b), C = Ed.C;
+  if (!cls) return { real: () => true, run: null };
+  const kind = (k: number) => (cls[k] === C.DOC ? C.STR : cls[k]), pk = kind(p);
+  let run: [number, number] | null = null;
+  if (pk === C.STR || pk === C.CMT) {
+    let lo = p, hi = Math.min(max, p + 1);
+    while (lo > min && kind(lo - 1) === pk) lo--;
+    while (hi < max && kind(hi) === pk) hi++;
+    run = [lo, hi];
+  }
+  const brackets = lisp && '()[]'.includes(open) && '()[]'.includes(close);
+  return { run, real: brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; } };
+}
 D('delimiter-pair-at', 'OPEN CLOSE POSITION [COUNT]', 'Bounded delimiter positions as (OPEN . CLOSE) for the COUNTth enclosing pair. Use the programming syntax cache when available.', ([a, z, position, n]: SchemeValue[]) => {
   const b = cur(), open = chr(a), close = chr(z), count = optNum(n, 1), p = num(position) - 1;
   const t = b.rope, min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length;
   if (open === null || close === null || p < min || p > max) return false;
-  const lisp = Ed.isLisp(b), cls = lisp ? Ed.lexOf(b)! : codeClasses(b);
-  let pair: [number, number] | null;
-  if (cls) {
-    const C = Ed.C;
-    const kind = (k: number) => (cls[k] === C.DOC ? C.STR : cls[k]), pk = kind(p);
-    let owed = count, from = p;
-    pair = null;
-    if (pk === C.STR || pk === C.CMT) {
-      let lo = p, hi = Math.min(max, p + 1);
-      while (lo > min && kind(lo - 1) === pk) lo--;
-      while (hi < max && kind(hi) === pk) hi++;
-      /* One pair out at a time: the 2nd pair from an open delimiter is the one around its own. */
-      for (; owed > 0; owed--) {
-        const q = scanPair(t, open, close, pair ? 2 : 1, pair ? pair[0] : p, lo, hi, () => true);
-        if (!q) break;
-        pair = q;
-      }
-      if (pair) from = lo;
+  const { real, run } = delimiterScope(b, open, close, p, min, max);
+  let pair: [number, number] | null = null, owed = count, from = p;
+  if (run) {
+    /* One pair out at a time: the 2nd pair from an open delimiter is the one around its own. */
+    for (; owed > 0; owed--) {
+      const q = scanPair(t, open, close, pair ? 2 : 1, pair ? pair[0] : p, run[0], run[1], () => true);
+      if (!q) break;
+      pair = q;
     }
-    const brackets = lisp && '()[]'.includes(open) && '()[]'.includes(close);
-    if (owed > 0) pair = scanPair(t, open, close, owed, from, min, max,
-      brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; });
-  } else pair = scanPair(t, open, close, count, p, min, max, () => true);
+    if (pair) from = run[0];
+  }
+  if (owed > 0) pair = scanPair(t, open, close, owed, from, min, max, real);
   return pair ? new L.Pair(pair[0] + 1, pair[1] + 1) : false;
+});
+D('evil--unmatched-delimiter', 'OPEN CLOSE COUNT', 'Position of the COUNTth OPEN before point that nothing before point closes, or with a negative COUNT of the CLOSE after point that nothing after it opens; the furthest there is when there are fewer, #f for none.', ([a, z, n]: SchemeValue[]) => {
+  const b = cur(), t = b.rope, open = chr(a)!, close = chr(z)!, p = b.pt, step = num(n) < 0 ? 1 : -1;
+  const min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length, { real, run } = delimiterScope(b, open, close, p, min, max);
+  const [target, other] = step > 0 ? [close, open] : [open, close];
+  let owed = Math.abs(num(n)), found = -1;
+  const scan = (from: number, lo: number, hi: number, counts: (k: number) => boolean) => {
+    let depth = 0;
+    for (let k = from; k >= lo && k < hi && owed > 0; k += step) {
+      const c = t.at(k);
+      if (c !== target && c !== other || !counts(k)) continue;
+      if (c === other) depth++;
+      else if (depth) depth--;
+      else { found = k; owed--; }
+    }
+  };
+  if (run) scan(p + step, run[0], run[1], () => true);
+  scan(run ? step > 0 ? run[1] : run[0] - 1 : p + step, min, max, real);
+  return found < 0 ? false : found + 1;
 });
 /* Whether the character at K is escaped: an odd run of backslashes before it. */
 function escaped(t: EdText, k: number) { let n = 0; while (k - n > 0 && t.at(k - n - 1) === '\\') n++; return n % 2 === 1; }

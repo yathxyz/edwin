@@ -272,6 +272,26 @@ test('R11.4 a burst replaces the pending parse and indexes only the last buffer 
   assert.deepEqual(parsed, ['edit 5'], 'the burst submitted only one parse');
 });
 
+test('R11.4 the sweep reads an unsaved buffer again only when its text changed', async () => {
+  const notes = Object.create(Notes.prototype) as Notes, parsed: string[] = [];
+  let changes = 0;
+  const sb = { text: '# One\n', ver: 1, modified: true, ed: {} } as SBuf;
+  Object.assign(notes, {
+    files: new Map(), indexed: new WeakMap(), root: '/made-up', ignorePatterns: () => [], bufferFor: () => sb, changed: () => { changes++; },
+    job: async (msg: Msg) => {
+      if (msg.t === 'scan') return { files: [{ id: 'tasks.md', mtimeMs: 1, size: 1 }] };
+      for (const item of msg.items) parsed.push(item.text);
+      notes.apply(msg.items.map((item: Msg) => ({ id: item.id, mtimeMs: -1, size: item.text.length, rec: {}, fromBuffer: true })));
+      return [];
+    },
+  });
+  for (let i = 0; i < 3; i++) await notes.sweep();
+  assert.deepEqual(parsed, ['# One\n']); assert.equal(changes, 1, 'nobody is told of a change that is none');
+  Object.assign(sb, { text: '# Two\n', ver: 2 });
+  for (let i = 0; i < 3; i++) await notes.sweep();
+  assert.deepEqual(parsed, ['# One\n', '# Two\n']); assert.equal(changes, 2);
+});
+
 test('R11.4 files written, changed and removed outside edwind reach the index (fs.watch or the sweep)', async () => {
   const c = await client();
   const gen0 = (await info(c)).gen;

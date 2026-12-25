@@ -1002,6 +1002,13 @@ function region(b: EdBuffer, s: number, e?: number) {
     release() { b.temps.delete(start); b.temps.delete(end); },
   };
 }
+/* Whether point of B is still on the line where it is now: a person who goes elsewhere while an answer comes is not
+   taken away from there when it ends. */
+function waiting(b: EdBuffer) {
+  const sent: EdTempMarker = { pos: b.pt };
+  b.temps.add(sent);
+  return { get here() { return bol(b.rope, b.pt) === bol(b.rope, sent.pos); }, release() { b.temps.delete(sent); } };
+}
 function fail(e: unknown, wasCancelled: boolean) {
   if (wasCancelled || e instanceof AIError && e.code === 'cancelled') Ed.message('gptel: aborted');
   else if (e instanceof AIError) Ed.message('gptel: ' + e.message);
@@ -1026,6 +1033,7 @@ function sendChat(b: EdBuffer) {
   startAnswer(b, buildRequest(preset, messages), chatDestination(b));
 }
 function chatDestination(b: EdBuffer): AnswerDestination {
+  const person = waiting(b);
   let reg: AIRegion | null = null, last = '';
   const keepPartial = (text: string) => { if (alive(b) && reg && text) reg.set(chatMarkdown(text, true)); };
   return {
@@ -1050,28 +1058,29 @@ function chatDestination(b: EdBuffer): AnswerDestination {
     text(text) { last = text; reg!.set(chatMarkdown(text, false)); },
     finish(res) {
       reg!.set(chatMarkdown(res.text, true) || (res.rounds ? `[no answer: stopped after ${res.rounds} tool rounds]` : ''));
-      resume.set(b, describe(res));
+      resume.set(b, { why: describe(res), pt: person.here ? b.pt : null });
       Ed.deferCommand(() => Ed.runCommand(intern('gptel-resume')));
     },
     failed(e) { if (e instanceof AIError) keepPartial(e.text && reg?.e === reg?.s ? e.text : last); },
     cancelled() { keepPartial(last); },
-    release() { reg?.release(); },
+    release() { person.release(); reg?.release(); },
   };
 }
-/* After an answer: a fresh prompt at the end, point there in insert state, the file saved. */
-const resume = new Map<EdBuffer, string>();
+/* After an answer: a fresh prompt at the end, point there in insert state if it is still at PT, the file saved. */
+const resume = new Map<EdBuffer, { why: string; pt: number | null }>();
 CMD('gptel-resume', '', '', 'Continue a chat after its answer (used by gptel-send; not for M-x).', () => {
   const next = resume.entries().next();
   if (next.done) return false;
-  const [b, why] = next.value;
+  const [b, { why, pt }] = next.value;
   resume.delete(b);
   if (!alive(b)) return false;
   const tail = b.rope.length ? b.rope.slice(Math.max(0, b.rope.length - 2)) : '\n\n';
+  const from = b.pt, follow = from === pt;
   b.pt = b.rope.length;
   Ed.insertText(b, (tail.endsWith('\n\n') ? '' : tail.endsWith('\n') ? '\n' : '\n\n') + NEW_PROMPT);
-  b.pt = b.rope.length;
+  b.pt = follow ? b.rope.length : from;
   if (b.file) { Ed.Store.set(b.file, b.text, b.fileFormat); Ed.markSaved(b); }
-  if (b === cur() && !E.mini && E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
+  if (follow && b === cur() && !E.mini && E.evil && EC.stateOf(b) && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   Ed.message(why);
   return false;
 });
@@ -1103,7 +1112,7 @@ function sendOneShot(b: EdBuffer) {
   startAnswer(b, req, insertionDestination(b, at));
 }
 function insertionDestination(b: EdBuffer, at: number): AnswerDestination {
-  const reg = region(b, at);
+  const reg = region(b, at), person = waiting(b);
   const prefix = at > 0 && b.rope.at(at - 1) !== '\n' ? '\n' : '';
   const suffix = at < b.rope.length && b.rope.at(at) !== '\n' ? '\n' : ''; // the rest of the line goes below the answer
   return {
@@ -1111,10 +1120,11 @@ function insertionDestination(b: EdBuffer, at: number): AnswerDestination {
     start() { reg.set(''); },
     text(text) { reg.set(prefix + text + suffix); },
     finish(res) {
-      reg.set(prefix + res.text + suffix); b.pt = reg.e - suffix.length;
+      const follow = person.here;
+      reg.set(prefix + res.text + suffix); if (follow) b.pt = reg.e - suffix.length;
       Ed.message(describe(res));
     },
-    release: reg.release,
+    release() { person.release(); reg.release(); },
   };
 }
 function checkRewriteTarget({ b, ver }: AIRewriteTarget) {

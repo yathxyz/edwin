@@ -318,6 +318,17 @@ function charWidth(cp: number) {
   return w;
 }
 function strWidth(s: string) { let n = 0; for (const ch of s) n += charWidth(ch.codePointAt(0)!); return n; }
+/* S at most COLS cells wide, cut with an ellipsis. */
+function clip(s: string, cols: number) {
+  let width = 0, at = 0, keep = 0;
+  for (const ch of s) {
+    width += charWidth(ch.codePointAt(0)!);
+    if (width > cols) return s.slice(0, keep) + '…';
+    at += ch.length;
+    if (width < cols) keep = at;
+  }
+  return s;
+}
 
 /* Text which a terminal may draw in fewer cells than are counted here: flags, emoji joined to one or with a skin
    tone, emoji shown as text, and Hangul in separate letters. */
@@ -1732,5 +1743,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, clip, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

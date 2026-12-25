@@ -198,7 +198,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         lispy-slurp lispy-barf lispy-raise-sexp lispy-raise-list lispy-splice lispy-split lispy-join
                         lispy-convolute-sexp lispy-clone lispy-wrap-round
                         evil-newline-and-indent evil-open-below evil-open-above evil-jump-item
-                        evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state
+                        evil-insert evil-append evil-insert-line evil-insert-0-line evil-append-line evil-enter-replace-state
                         evil-normal-state evil-emacs-state evil-visual-insert evil-visual-append
                         evil-delete evil-change evil-yank evil-delete-char evil-delete-backward-char evil-substitute
                         evil-delete-line evil-change-line evil-change-whole-line evil-yank-line
@@ -207,20 +207,23 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-replace-char evil-replace-region evil-replace-backspace evil-delete-backward-word evil-delete-back-to-indentation
                         evil-upcase evil-downcase evil-invert-char evil-invert-case evil-rot13 evil-increment evil-decrement
                         evil-join evil-join-whitespace evil-join-lines evil-join-lines-whitespace
-                        evil-paste-before evil-paste-after evil-visual-paste evil-visual-paste-keep
+                        evil-paste-before evil-paste-after evil-paste-before-cursor-after evil-paste-after-cursor-after
+                        evil-visual-paste evil-visual-paste-keep
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
                         query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
                         evil-ex-global evil-ex-vglobal evil-ex-print
                         evil-search-forward evil-search-backward evil-search-next evil-search-previous
                         evil-search-word-forward evil-search-word-backward
+                        evil-search-unbounded-word-forward evil-search-unbounded-word-backward
                         occur highlight-all
                         completion-at-point corfu-next corfu-previous corfu-insert corfu-quit yas-expand yas-insert-snippet))
 
 (define (excerpt-list-block-commands)
   "Visual block plans that need both displayed corners in a raw excerpt list."
   '(evil-delete evil-change evil-delete-whole-lines evil-visual-change-line evil-upcase evil-downcase evil-invert-case evil-rot13
-                evil-replace-region evil-visual-paste evil-visual-paste-keep))
+                evil-replace-region evil-visual-paste evil-visual-paste-keep
+                evil-paste-before-cursor-after evil-paste-after-cursor-after))
 
 ;;;; Formatters: format-buffer (SPC b f) runs the buffer's mode's formatter. The host (src/format.ts) keeps
 ;;;; the argv, the launch and the line diff; the commands, format-on-save-mode and what is said are here.

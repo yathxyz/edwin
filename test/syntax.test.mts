@@ -36,7 +36,7 @@ type Tree = { grammar: string; text: string };
 const trees = new Map<number, Tree>();
 let next = 0;
 /* SPANS: the range of each indents query, in order. */
-const calls = { parse: 0, edit: 0, inserted: 0, query: 0, highlighted: 0, refuse: false, timeOut: false, spans: [] as [number, number][] };
+const calls = { parse: 0, edit: 0, inserted: 0, query: 0, highlighted: 0, refuse: false, spans: [] as [number, number][] };
 /* What the stand-in's highlights query gives: the capture names and, for a tree's text and a segment, the
    captures as synQuery gives them (four numbers each: the name's index, start, end, pattern). */
 let hl: { names: string[]; of: (text: string, start: number, end: number) => number[] } | null = null;
@@ -56,7 +56,6 @@ const syntax = {
     if (!t) throw new Error(`no syntax tree ${id}`);
     if (pos < 0 || del < 0 || pos + del > t.text.length) throw new Error('synEdit: past the text');
     if (calls.refuse) throw new Error('edit refused');
-    if (calls.timeOut) { trees.delete(id); return false; }
     calls.edit++; calls.inserted += ins.length;
     t.text = t.text.slice(0, pos) + ins + t.text.slice(pos + del);
   },
@@ -89,7 +88,7 @@ const host = createHost({ workers: false }) as NodeHost & { syntax?: typeof synt
 const Ed: Edwin = loadEdwin(host);
 const E = Ed.E;
 
-const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = calls.highlighted = 0; calls.refuse = calls.timeOut = false; calls.spans = []; };
+const reset = () => { calls.parse = calls.edit = calls.inserted = calls.query = calls.highlighted = 0; calls.refuse = false; calls.spans = []; };
 const fresh = (name: string, text: string) => {
   const b = Ed.getBufferCreate(name);
   Ed.replaceText(b, 0, b.rope.length, text);
@@ -167,12 +166,12 @@ test('killing a buffer immediately frees its tree, even if the host syntax handl
   assert.equal(calls.parse, 1);
 });
 
-test('fast-check: edits, undo, whole-text replacement and forgotten logs keep the tree\'s text the buffer\'s', () => {
+test('fast-check: edits, undo, another writer\'s edits, trees replaced by the host, whole-text replacement and forgotten logs keep the tree\'s text the buffer\'s', () => {
   host.syntax = syntax; reset();
   const pieces = fc.constantFrom('', 'a', 'é', '𝔸', '\n', '    ', 'def f():\n', '"', '𝔸'.charAt(0), '𝔸'.charAt(1), 'xyz');
   const step = fc.oneof(
-    fc.record({ t: fc.constant('edit'), at: fc.nat(), del: fc.nat({ max: 8 }), ins: fc.array(pieces, { maxLength: 4 }) }),
-    fc.record({ t: fc.constantFrom('tree', 'undo', 'whole', 'forget') }),
+    fc.record({ t: fc.constantFrom('edit', 'edit', 'remote'), at: fc.nat(), del: fc.nat({ max: 8 }), ins: fc.array(pieces, { maxLength: 4 }) }),
+    fc.record({ t: fc.constantFrom('tree', 'undo', 'changed', 'whole', 'forget') }),
   );
   fc.assert(fc.property(fc.array(step, { maxLength: 60 }), fc.string({ maxLength: 40 }), (steps: Edwin[], start: string) => {
     const b = fresh('prop', start);
@@ -189,6 +188,12 @@ test('fast-check: edits, undo, whole-text replacement and forgotten logs keep th
           Ed.recordUndo(b, before, false);
           undo++;
         }
+      } else if (s.t === 'remote') {
+        const at = s.at % (len + 1), del = b.rope.slice(at, Math.min(len, at + s.del));
+        Ed.applyOps(b, [[at, del, s.ins.join('')]], 'remote');
+        undo = 0; // this ends a local buffer's undo
+      } else if (s.t === 'changed') {
+        Ed.syntax.changed([...trees.keys()]);
       } else if (s.t === 'undo' && undo > 0) {
         Ed.undoStep(b); undo--;
       } else if (s.t === 'whole') {
@@ -293,23 +298,28 @@ test('the classes of a segment are kept until the buffer or the segment changes;
   hl = null;
 });
 
-test('an incremental timeout leaves the revision unparsed until it changes, without stale highlighting', () => {
+test('a tree the host replaced by itself is asked again and the frame drawn, without an edit', () => {
   host.syntax = syntax; reset();
-  hl = { names: ['number'], of: (t) => { const i = t.search(/\d/); return i < 0 ? [] : [0, i, i + 1, 0]; } };
-  const b = inMode('python-mode', 'x = 1\n');
+  let face = 0;
+  hl = { names: ['number', 'string'], of: t => [face, t.indexOf('1'), t.indexOf('1') + 1, 0] };
+  const b = inMode('python-mode', 'x = 1\n'), other = inMode('python-mode', 'y = 1\n'), md = inMode('markdown-mode', '```python\n1\n```\n');
+  const block = () => Ed.hooks.lexSeg(md, 0, md.rope.length, md.rope.toString());
   const id = tree(b);
-  assert.deepEqual(faces(b), [['nu', '1']]);
-  Ed.replaceText(b, 4, 5, '2');
-  calls.timeOut = true;
-  assert.equal(faces(b), null);
-  assert.equal(trees.has(id), false);
-  calls.timeOut = false;
-  assert.equal(Ed.syntax.tree(b, 'python'), null);
-  assert.equal(faces(b), null);
-  assert.deepEqual([calls.parse, calls.query], [1, 1], 'no second parse or stale query on this revision');
-  Ed.replaceText(b, 4, 5, '3');
-  assert.deepEqual(faces(b), [['nu', '3']]);
-  assert.equal(calls.parse, 2);
+  assert.deepEqual([faces(b), faces(other)], [[['nu', '1']], [['nu', '1']]]);
+  const plain = block();
+  face = 1;
+  const render = Ed.scheduleRender;
+  let drawn = 0;
+  Ed.scheduleRender = () => { drawn++; };
+  try {
+    Ed.syntax.changed([id]);
+    assert.deepEqual([faces(b), faces(other)], [[['st', '1']], [['nu', '1']]], 'only what the tree colours is out of date');
+    assert.equal(block(), plain);
+    Ed.syntax.changed([...trees.keys()]);
+    assert.notDeepEqual(block().cls, plain.cls, 'a block of code too');
+    assert.equal(drawn, 2);
+  } finally { Ed.scheduleRender = render; }
+  assert.equal(calls.parse, 3);
   hl = null;
 });
 
@@ -329,6 +339,10 @@ test('without host.syntax, in a mode with no grammar, after a failure and past t
   // Another buffer in the mode is highlighted.
   hl = { names: ['number'], of: (t, s, e) => { const i = t.indexOf('1'); return i >= s && i < e ? [0, i, i + 1, 0] : []; } };
   assert.deepEqual(faces(inMode('python-mode', 'x = 1\n')), [['nu', '1']]);
+  // The failure may have been the old tree's: a new one is asked.
+  assert.equal(faces(b), null);
+  Ed.syntax.changed([...trees.keys()]);
+  assert.deepEqual(faces(b), [['nu', '1']]);
   // Past 4 Mi characters no tree is made.
   const big = inMode('python-mode', 'x = 1\n'.repeat(700000)), before = calls.parse;
   assert.equal(faces(big, 0, 6), null); assert.equal(calls.parse, before);
@@ -511,7 +525,7 @@ test('Markdown fences: an edit in a block crosses to its tree; a block moved or 
   hl = null;
 });
 
-test('Markdown fences: timed-out edits stay plain; killing the owner clears live and failed entries', () => {
+test('Markdown fences: killing the owner frees its live tree', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def']);
   const b = inMode('markdown-mode', '```python\ndef retirement_test(): pass\n```\n');
@@ -519,23 +533,8 @@ test('Markdown fences: timed-out edits stay plain; killing the owner clears live
   assert.deepEqual(blockFaces(b), [[KW, 'def']]);
   const id = [...trees.keys()].find(id => !before.has(id))!;
   assert.ok(id);
-  const at = b.rope.indexOf('retirement_test');
-  Ed.replaceText(b, at, at, 'a_');
-  const failed = b.rope.toString();
-  calls.timeOut = true;
-  assert.deepEqual(blockFaces(b), []);
-  assert.equal(trees.has(id), false);
-  calls.timeOut = false;
-  assert.equal(calls.parse, 1, 'the timed-out edit did not retry as a whole parse');
-  assert.deepEqual(blockFaces(b, b.rope.indexOf('def ')), []);
-  assert.equal(calls.parse, 1, 'a second view of the same body did not retry either');
-  Ed.replaceText(b, at, at, 'b_');
-  assert.deepEqual(blockFaces(b), [[KW, 'def']]);
-  const live = [...trees.keys()].find(id => !before.has(id))!;
-  assert.ok(live);
   Ed.closeServerBuffer(b);
-  assert.equal(trees.has(live), false, 'the live block tree was retired without a later parse');
-  assert.deepEqual(blockFaces(inMode('markdown-mode', failed)), [[KW, 'def']], 'the failed entry was retired as well');
+  assert.equal(trees.has(id), false, 'the live block tree was retired without a later parse');
   hl = null;
 });
 

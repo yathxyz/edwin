@@ -32,6 +32,8 @@ const require = createRequire(import.meta.url);
 const OT = require('../src/ot.ts');
 
 export const AUTOSAVE_MS = 2000;
+/* The wait before a failed autosave, or a journal that could not be written, is tried again. */
+export const RETRY_MS = 30_000;
 export const MOVED_TTL_MS = 24 * 3600 * 1000;
 export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
@@ -244,16 +246,21 @@ export class SBuf {
   /* After every batch: modified may have changed, autosave may be due. */
   touched(): void {
     this.owner.index.set(this.indexEntry());
-    if (this.owner.autosaves(this)) {
-      if (this.autosave) clearTimeout(this.autosave);
-      this.autosave = setTimeout(() => {
-        this.autosave = null;
-        if (this.modified && !this.readOnly && !this.diskChanged && !this.requiresExplicitSave)
-          this.owner.save(this, undefined, { automatic: true }).catch(e => {
-            if (e.code !== 'stale_base') this.owner.log.warn('autosave', { buf: this.id, error: e.code || e.message });
-          });
-      }, AUTOSAVE_MS);
-    }
+    if (this.owner.autosaves(this)) this.autosaveIn(AUTOSAVE_MS);
+  }
+  private autosaveIn(ms: number): void {
+    if (this.owner.stopping) return;
+    if (this.autosave) clearTimeout(this.autosave);
+    this.autosave = setTimeout(() => {
+      this.autosave = null;
+      if (this.modified && !this.readOnly && !this.diskChanged && !this.requiresExplicitSave && this.owner.autosaves(this))
+        this.owner.save(this, undefined, { automatic: true }).catch(e => {
+          if (e.code === 'stale_base') return;
+          this.owner.log.warn('autosave', { buf: this.id, error: e.code || e.message });
+          // A file already written waits for an explicit Save or revert; an edit made meanwhile has its own timer.
+          if (!this.saveCheckpoint && !this.autosave) this.autosaveIn(RETRY_MS);
+        });
+    }, ms);
   }
   indexEntry(): IndexEntry { return { jid: this.jid, id: this.id, name: this.name, file: this.file, mode: this.ed.mode, ver: this.ver, modified: this.modified, lastOpen: this.lastOpen, pendingMove: this.pendingMove }; }
   /* meta (§7.3). */
@@ -301,7 +308,7 @@ export class Buffers {
   private compacting = new Map<SBuf, CompactionJob>();
   private readonly syncHandles = new SaveDirectoryHandles();
   private compactionQueue = Promise.resolve();
-  private stoppingCompaction = false;
+  stopping = false;
   declare hooks: BufferHooks; declare listeners: Map<keyof BufferEvents, Listener[]>;
   private writer: ReturnType<typeof claimJournalWriter>;
   checkWriter(): void { if (!this.writer) throw new ProtoError('read_only', 'Buffer journals belong to another writer'); }
@@ -424,22 +431,28 @@ export class Buffers {
 
   /* ---------- start: reload journals; use the index for metadata (R8.4, R8.6) ---------- */
   async reload(skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<void> {
+    if (this.index.damaged) this.log.error('reload', { index: this.index.damaged, error: 'the index is damaged; the journals are read without it' });
     for (const e of [...this.index.buffers.values()]) {
       if (skip?.(e)) continue;
       try { await this.reloadOne(e.jid, e); }
       catch (err) { this.log.error('reload', { jid: e.jid, id: e.id, error: err.message }); }
     }
     /* A new journal can already contain acknowledged edits before the first index flush. Load those
-       journals too, without letting an old orphan replace a buffer recovered from the index. */
+       journals too, without letting an old orphan replace a buffer recovered from the index. Of two orphans for
+       one buffer the one written last is loaded. */
+    const orphans: { jid: string; at: number }[] = [];
     for (const f of fs.readdirSync(path.join(this.stateDir, 'buffers'), { withFileTypes: true })) {
       if (!f.isFile() || !/^[a-f0-9]{24}\.jsonl$/.test(f.name)) continue;
       const jid = f.name.slice(0, -6);
-      if (this.index.buffers.has(jid)) continue;
+      if (!this.index.buffers.has(jid)) orphans.push({ jid, at: fs.statSync(jidPath(this.stateDir, jid, '.jsonl')).mtimeMs });
+    }
+    for (const { jid } of orphans.sort((a, b) => b.at - a.at)) {
       try {
         const sb = await this.reloadOne(jid, undefined, skip);
         if (sb) this.index.set(sb.indexEntry());
       } catch (err) { this.log.error('reload', { jid, error: err.message }); }
     }
+    this.index.rebuilt();
   }
   private async reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<SBuf | undefined> {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');
@@ -447,7 +460,7 @@ export class Buffers {
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
     const read = readJournal(jfile, !this.writer), { header, batches, mv, anchors, fileState, torn, count, interrupted } = read;
     let recovery = read.recovery;
-    if (!e && (header.jid !== jid || (!recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
+    if (!e && (header.jid !== jid || (!this.index.damaged && !recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
@@ -460,7 +473,11 @@ export class Buffers {
     const id = last ? last.id : header.id;
     let base: string | null = null, baseWhy = '';
     const file = last && last.file !== undefined ? last.file : header.file;
-    if (!e && (skip?.({ id, file }) || this.byId.has(id) || (file && this.byFile(file)))) return;
+    if (!e) {
+      if (skip?.({ id, file })) return;
+      const other = this.byId.get(id) ?? (file && this.byFile(file));
+      if (other) { this.log.warn('reload', { jid, id, error: `not loaded: journal ${other.jid} holds this buffer` }); return; }
+    }
     const saved = jidPath(this.stateDir, jid, '.saved'), snap = jidPath(this.stateDir, jid, '.snap'), next = jidPath(this.stateDir, jid, SNAP_NEW);
     const stagedSaved = jidPath(this.stateDir, jid, MIXED_SAVED);
     let baseSnapshot = false;
@@ -1521,7 +1538,7 @@ export class Buffers {
     try { if (dir) fs.mkdirSync(dstReal, 0o700); else fs.closeSync(fs.openSync(dstReal, 'wx', 0o600)); }
     catch (e) { pin?.close(); throw new ProtoError('bad_request', e.code === 'EEXIST' ? 'destination exists' : osMessage(e)); }
     try { pin?.recheck(); fs.renameSync(pin?.entry ?? srcReal, dstReal); }
-    catch (e) { try { if (dir) fs.rmdirSync(dstReal); else fs.unlinkSync(dstReal); } catch (x) { /* gone */ } throw new ProtoError('bad_request', osMessage(e)); }
+    catch (e) { try { if (dir) fs.rmdirSync(dstReal); else fs.unlinkSync(dstReal); } catch (x) { /* gone */ } throw new ProtoError('bad_request', e.code === 'EXDEV' ? 'Cannot rename to another file system; copy it, then delete it' : osMessage(e)); }
     finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     if (path.dirname(srcReal) !== path.dirname(dstReal)) fsyncDir(path.dirname(srcReal));
@@ -1602,14 +1619,14 @@ export class Buffers {
 
   /* ---------- journal compaction (R8.5) ---------- */
   compact(sb: SBuf, recover = true): Promise<void> {
-    if (this.stoppingCompaction) return Promise.resolve();
+    if (this.stopping) return Promise.resolve();
     const current = this.compacting.get(sb);
     if (current) { current.recover ||= recover; return current.done; }
     // Deduplicate saves and automatic attempts on the same buffer, and stage only one buffer at once.
     const job: CompactionJob = {
       recover,
       done: this.compactionQueue.then(async () => {
-        if (this.stoppingCompaction) return;
+        if (this.stopping) return;
         await nextTurn();
         await this.compactNow(sb, job);
       })
@@ -1620,11 +1637,22 @@ export class Buffers {
     return job.done;
   }
 
+  /* A buffer without a file has no save that would recover its journal: write a new one as soon as the disk takes it.
+     The refused edits were rolled back; none of them comes back here. */
+  recoverJournal(sb: SBuf): void {
+    if (sb.file) return;
+    setTimeout(() => {
+      if (sb.file || this.stopping || this.byJid.get(sb.jid) !== sb) return;
+      this.compact(sb).catch(e => this.log.warn('journal', { buf: sb.id, error: e.code || e.message }))
+        .then(() => { if (sb.journal?.failed && !(sb.journal.failed instanceof JournalRecovery)) this.recoverJournal(sb); });
+    }, RETRY_MS).unref();
+  }
+
   private async compactNow(sb: SBuf, job: CompactionJob): Promise<void> {
     const journal = sb.journal;
     if (!journal || !sb.history.available || (journal.failed && !job.recover)) return;
     if (typeof sb.readOnly === 'string' && (sb.readOnly.startsWith('journal replay failed:') || sb.readOnly.startsWith(MIXED_MIGRATION))) return;
-    const live = () => !this.stoppingCompaction && !journal.closed && !(journal.failed instanceof JournalRecovery) && sb.journal === journal && this.byJid.get(sb.jid) === sb;
+    const live = () => !this.stopping && !journal.closed && !(journal.failed instanceof JournalRecovery) && sb.journal === journal && this.byJid.get(sb.jid) === sb;
     if (!live()) return;
     // No drain is needed: the retained base is durable and journal.bytes stops at a synced line
     // boundary. The pending group stays with its writer throughout compaction.
@@ -1724,7 +1752,7 @@ export class Buffers {
 
   async shutdown(): Promise<void> {
     this.watcher.close();
-    this.stoppingCompaction = true;
+    this.stopping = true;
     for (const sb of this.all()) if (sb.autosave) { clearTimeout(sb.autosave); sb.autosave = null; }
     await Promise.all(this.all().map(sb => sb.drainFileOps()));
     this.syncHandles.close();

@@ -2611,10 +2611,11 @@ interface EdHostProc {
 /* tree-sitter in the desktop program (host-native.ts over native/src/syntax.rs), trees by number: parse TEXT with
    the bundle's GRAMMAR, an edit of a tree's text (DEL code units at POS replaced by INS) and its reparse, the
    captures of the grammar's KIND query between two string indices (as synQuery gives them, MATCHES asking for
-   the match of each), the nodes holding a range (expreg), free */
+   the match of each), the nodes holding a range (expreg), free. The highlights captures may be those of before the
+   last edits, at their places now; Ed.syntax.changed is told when they are to be asked for again */
 interface EdHostSyntax {
   parse(grammar: string, text: string): number;
-  edit(tree: number, pos: number, del: number, ins: string): boolean | void;
+  edit(tree: number, pos: number, del: number, ins: string): void;
   query(tree: number, kind: string, start: number, end: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   /* the named nodes holding START..END, innermost first, out to the root, each extent once: [start, end, ...] */
   nodes(tree: number, start: number, end: number): number[];
@@ -2624,6 +2625,8 @@ interface EdSyntaxApi {
   /* B's syntax tree with GRAMMAR, kept in step with its text by its edit log: the tree's number, null when the
      host has no tree-sitter (a web frame, edwind) */
   tree(b: EdBuffer, grammar: string): number | null;
+  /* the host has these trees anew: draw what was drawn from them again */
+  changed(trees: number[]): void;
   /* Discard facts about B's current text when its reader changed without its version or edit log. */
   invalidate(b: EdBuffer): void;
   retire(b: EdBuffer): void;
@@ -3138,6 +3141,7 @@ interface EdDisplayApi {
   parseColor(s: string): [number, number, number, number] | null;
   charWidth(cp: number): number;
   strWidth(s: string): number;
+  clip(s: string, cols: number): string;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
   wrapBreak(first: number, overflow: number, lastSpace: number): number;
@@ -3737,16 +3741,17 @@ interface EdNatives extends EdNativeFileDecoder {
      true also matches, a number per capture its match's captures share); synNodes gives the extents of the
      named nodes holding START..END, innermost first, two numbers each. Each throws
      why it cannot (no such grammar, a library that does not load, an ABI version tree-sitter does not read, a
-     parse or query past 1 s) */
+     parse or query past 1 s). The highlights may come from a tree not yet parsed from the last edits; the rest
+     waits for that parse */
   synLoad?(name: string): string[];
   synParse?(name: string, text: string): number;
   synQuery?(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   synNodes?(tree: number, start: number, end?: number): number[];
   synFree?(tree: number): boolean;
-  /* the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed again from itself (an edit
-     beside a surrogate pair's half is widened to the whole character); throws when the edit is not in the tree's
-     text, or when the reparse fails, which frees the tree */
-  synEdit?(tree: number, pos: number, del: number, ins: string): boolean | void;
+  /* the tree's text changed, DEL code units at POS replaced by INS, and the tree parsed again from itself, in a
+     thread when that takes longer than a key may (an edit beside a surrogate pair's half is widened to the whole
+     character); throws when the edit is not in the tree's text */
+  synEdit?(tree: number, pos: number, del: number, ins: string): void;
 }
 type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
 interface EdProcSpawnOptions {
@@ -3794,6 +3799,7 @@ interface EdNativeLoop {
   signal(name: string): void;
   sock(id: number, line: string | null): void;
   proc: EdNativeProcHandler;
+  syntax(trees: number[]): void;
   gui(json: string): void;
 }
 type EdNativeProcHandler = (id: number, ...event: Parameters<EdHostProcHandler>) => void;

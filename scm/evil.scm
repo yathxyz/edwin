@@ -277,6 +277,44 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   "Move to the first non-blank character of the line (^)."
   (evil--first-non-blank))
 
+(define (evil--screen-row)
+  (motion--row (capture-buffer-edit-target) (point) 0 'screen 'edge))
+
+(evil-define-motion (evil-beginning-of-visual-line count)
+  "Move to the first character of the displayed row (g0)."
+  (goto-char (vector-ref (evil--screen-row) 0)))
+
+(evil-define-motion (evil-first-non-blank-of-visual-line count)
+  "Move to the first non-blank character of the displayed row (g^)."
+  (let ((row (evil--screen-row)))
+    (goto-char (vector-ref row 0))
+    (skip-chars-forward " \t" (vector-ref row 1))))
+
+(evil-define-motion (evil-end-of-visual-line count)
+  "Move to the last character of the displayed row, COUNT - 1 rows down (g$)."
+  #:type inclusive
+  (when (and count (> count 1))
+    (evil--line-move (- count 1) #t 'screen)
+    (set! evil-this-type 'inclusive))
+  (let* ((row (evil--screen-row)) (beg (vector-ref row 0)) (end (vector-ref row 1)))
+    (goto-char (if (> end beg) (grapheme-offset-position end -1 beg) beg))))
+
+(evil-define-motion (evil-percentage-of-line count)
+  "Move to the character COUNT percent of the way through the line, or to the middle (gM)."
+  (let ((beg (line-beginning-position)))
+    (goto-char (grapheme-start-position
+                (+ beg (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100))))))
+
+(evil-define-motion (evil-goto-char count)
+  "Move to the COUNTth character of the buffer; Vim counts bytes (go)."
+  #:jump
+  (goto-char (min (point-max) (+ (point-min) (or count 1) -1)))
+  ;; Past the end is the last character; the row after the final line break is not a line.
+  (when (and (eobp) (not (evil-operator-state?)))
+    (when (and (bolp) (not (bobp))) (backward-char 1))
+    (unless (or (bolp) (evil-visual-state?)) (backward-char 1)))
+  (goto-char (grapheme-start-position (point))))
+
 (evil-define-motion (evil-end-of-line count)
   "Move to the last character of the line, COUNT - 1 lines down ($)."
   #:type inclusive
@@ -485,6 +523,40 @@ With COUNT, move to COUNT percent of the way through the buffer."
       (let ((pos (evil--jump-item)))
         (unless pos (user-error "No matching bracket on this line"))
         (goto-char pos))))
+
+(define (evil--unmatched open close count)
+  (goto-char (or (evil--unmatched-delimiter open close count)
+                 (user-error "No unmatched ~a" (if (negative? count) close open)))))
+
+(evil-define-motion (evil-previous-open-paren count)
+  "Move to the COUNTth ( before point that is not closed ([()."
+  #:jump
+  (evil--unmatched #\( #\) (or count 1)))
+
+(evil-define-motion (evil-next-close-paren count)
+  "Move to the COUNTth ) after point that is not opened (])."
+  #:jump
+  (evil--unmatched #\( #\) (- (or count 1))))
+
+(evil-define-motion (evil-previous-open-brace count)
+  "Move to the COUNTth { before point that is not closed ([{)."
+  #:jump
+  (evil--unmatched #\{ #\} (or count 1)))
+
+(evil-define-motion (evil-next-close-brace count)
+  "Move to the COUNTth } after point that is not opened (]})."
+  #:jump
+  (evil--unmatched #\{ #\} (- (or count 1))))
+
+(evil-define-motion (evil-backward-section-begin count)
+  "Move back to the start of the COUNTth top-level form ([[)."
+  #:jump
+  (beginning-of-defun (or count 1)))
+
+(evil-define-motion (evil-forward-section-begin count)
+  "Move to the start of the COUNTth next top-level form (]])."
+  #:jump
+  (beginning-of-defun (- (or count 1))))
 
 (evil-define-motion (evil-forward-paragraph count)
   "Move past the end of the COUNTth paragraph (})."
@@ -882,6 +954,12 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
   (interactive "<c>")
   (evil--first-non-blank)
   (evil-insert-state count))
+
+(evil-define-command (evil-insert-0-line count)
+  "Insert at column 0 (gI). In Visual state, move there."
+  (interactive "<c>")
+  (beginning-of-line)
+  (unless (evil-visual-state?) (evil-insert-state count)))
 
 (evil-define-command (evil-append-line count)
   "Insert at the end of the line (A)."
@@ -1549,11 +1627,12 @@ STATES   Normal: keys are commands.  i a I A o O: Insert state; ESC back.
 
 MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          gg G :N   f F t T ; ,   %   { }   H M L   + - RET _
+         [( ]) [{ ]} brackets around point   [[ ]] top-level forms
          C-d C-u C-f C-b  C-e C-y  zz zt zb    `a 'a ``  C-o TAB
          g; g, places of changes   gf file named at point   C-^ last file
          A number first repeats a motion: 3w, 5j, 2fx.
 
-SEARCH   /re ?re n N * # gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
+SEARCH   /re ?re n N * # g* g# gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
          :noh hides the highlight.  Smart case unless you :set noic.
 
 OPERATORS take a motion or text object, or act on a selection:
@@ -1563,7 +1642,7 @@ OPERATORS take a motion or text object, or act on a selection:
 TEXT OBJECTS  iw aw iW aW ip ap  i( a( ib  i[ a[  i{ a{ iB  i< a<
          i\" a\" i' a' i` a`         e.g. ciw, da(, yap, >ip, gUiw
 
-EDITING  x X s S C D Y   p P   r R   J gJ   ~   u C-r   .   C-a g- numbers
+EDITING  x X s S C D Y   p P gp gP   r R   J gJ   ~   u C-r   .   C-a g- numbers
          \"a before a command uses register a; \"A appends to it.
          qa ... q records a macro into a; @a plays it; @@ again.
          ma sets mark a.  gv reselects.  gi inserts where you left off.
@@ -1701,6 +1780,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "e" 'evil-forward-word-end    "E" 'evil-forward-WORD-end
   "g e" 'evil-backward-word-end "g E" 'evil-backward-WORD-end
   "0" 'evil-beginning-of-line   "<home>" 'evil-beginning-of-line
+  "g 0" 'evil-beginning-of-visual-line  "g ^" 'evil-first-non-blank-of-visual-line
+  "g $" 'evil-end-of-visual-line        "g M" 'evil-percentage-of-line  "g o" 'evil-goto-char
   "^" 'evil-first-non-blank     "$" 'evil-end-of-line          "<end>" 'evil-end-of-line
   "g _" 'evil-last-non-blank    "|" 'evil-goto-column
   "g g" 'evil-goto-first-line   "G" 'evil-goto-line
@@ -1709,6 +1790,9 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   ";" 'evil-repeat-find-char    "," 'evil-repeat-find-char-reverse
   "%" 'evil-jump-item
   "}" 'evil-forward-paragraph   "{" 'evil-backward-paragraph
+  "[ (" 'evil-previous-open-paren  "] )" 'evil-next-close-paren
+  "[ {" 'evil-previous-open-brace  "] }" 'evil-next-close-brace
+  "[ [" 'evil-backward-section-begin  "] ]" 'evil-forward-section-begin
   "H" 'evil-window-top          "M" 'evil-window-middle        "L" 'evil-window-bottom
   "+" 'evil-next-line-first-non-blank  "RET" 'evil-next-line-first-non-blank
   "-" 'evil-previous-line-first-non-blank  "_" 'evil-next-line-1-first-non-blank
@@ -1716,6 +1800,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "/" 'evil-search-forward      "?" 'evil-search-backward
   "n" 'evil-search-next         "N" 'evil-search-previous
   "*" 'evil-search-word-forward "#" 'evil-search-word-backward
+  "g *" 'evil-search-unbounded-word-forward  "g #" 'evil-search-unbounded-word-backward
   ":" 'evil-ex
   "g z" 'undo-tree-visualize     "g H" 'buffer-history
   "C-o" 'evil-jump-backward     "TAB" 'evil-jump-forward
@@ -1774,7 +1859,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 
 (evil--bind evil-normal-state-map
   "i" 'evil-insert          "a" 'evil-append
-  "I" 'evil-insert-line     "A" 'evil-append-line
+  "I" 'evil-insert-line     "A" 'evil-append-line      "g I" 'evil-insert-0-line
   "o" 'evil-open-below      "O" 'evil-open-above
   "g ;" 'evil-goto-last-change "g ," 'evil-goto-last-change-reverse
   "g n" 'evil-select-next-match
@@ -1786,6 +1871,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "s" 'evil-substitute      "S" 'evil-change-whole-line
   "C" 'evil-change-line     "D" 'evil-delete-line     "Y" 'evil-yank-line
   "p" 'evil-paste-after     "P" 'evil-paste-before
+  "g p" 'evil-paste-after-cursor-after  "g P" 'evil-paste-before-cursor-after
   "r" 'evil-replace-char    "~" 'evil-invert-char
   "J" 'evil-join            "g J" 'evil-join-whitespace
   "u" 'evil-undo            "C-r" 'evil-redo

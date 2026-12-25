@@ -56,30 +56,38 @@ H.bufferMeta = (b, locals, ver) => {
 }
 
 if (steer) {
+const FIELD_TYPES = ['string', 'boolean', 'array', 'number', 'integer'];
+/* A value the field does not take is asked again, with the reason before the field's name. */
 async function fieldValue(name: string, schema: Json, required: boolean): Promise<unknown> {
   const label = `${schema.title || name}${required ? '' : ' (optional, blank skips)'} [${schema.type || 'string'}]: `;
   if (schema.type === 'boolean') {
     const choices = required ? ['true', 'false'] : ['true', 'false', 'skip'];
     const v = await Ed.readMini(label, '', () => choices, { require: true }); return v === 'skip' ? undefined : v === 'true';
   }
+  const parse = (v: string) => {
+    if (schema.type === 'array') {
+      let a: unknown; try { a = JSON.parse(v); } catch { return undefined; }
+      return Array.isArray(a) && a.every(s => typeof s === 'string') ? a : undefined;
+    }
+    if (schema.type !== 'number' && schema.type !== 'integer') return v;
+    const n = Number(v);
+    return v.trim() && Number.isFinite(n) && (schema.type === 'number' || Number.isInteger(n)) ? n : undefined;
+  };
   const choices = Array.isArray(schema.enum) ? schema.enum.map(String) : null;
-  let v: string;
-  if (choices && !required) {
-    const selected = await Ed.readMini(label, 'Skip field', () => ['Skip field', ...choices.map((v: string) => 'Use: ' + v)], { require: true });
-    if (selected === 'Skip field') return undefined;
-    v = selected.slice(5);
-  } else v = await Ed.readMini(label, schema.default === undefined ? '' : typeof schema.default === 'string' ? schema.default : JSON.stringify(schema.default), choices ? () => choices : null, { require: !!choices });
-  if (!required && !v) return undefined;
-  if (schema.type === 'array') {
-    let a: unknown; try { a = JSON.parse(v); } catch (e) { signal('user-error', `${name} needs a JSON string array`); }
-    if (!Array.isArray(a) || !a.every(s => typeof s === 'string')) signal('user-error', `${name} needs a JSON string array`);
-    return a;
+  let v = schema.default === undefined ? '' : typeof schema.default === 'string' ? schema.default : JSON.stringify(schema.default);
+  for (let why = '';;) {
+    if (choices && !required) {
+      const selected = await Ed.readMini(why + label, 'Skip field', () => ['Skip field', ...choices.map(v => 'Use: ' + v)], { require: true });
+      if (selected === 'Skip field') return undefined;
+      v = selected.slice(5);
+    } else {
+      v = await Ed.readMini(why + label, v, choices ? () => choices : null, { require: !!choices });
+      if (!required && !v) return undefined;
+    }
+    const value = parse(v);
+    if (value !== undefined) return value;
+    why = `${name} needs ${schema.type === 'array' ? 'a JSON string array' : schema.type === 'integer' ? 'an integer' : 'a number'}: `;
   }
-  if (schema.type === 'number' || schema.type === 'integer') {
-    const n = Number(v); if (!v.trim() || !Number.isFinite(n) || (schema.type === 'integer' && !Number.isInteger(n))) signal('user-error', `${name} needs a ${schema.type}`); return n;
-  }
-  if (schema.type && schema.type !== 'string') signal('user-error', `Unsupported elicitation field type: ${schema.type}`);
-  return v;
 }
 /* An answer is one fresh device key, or a trusted click on its echo-area button, read while the host
    shows the request (Ed.readChar's freshInputOnly). Scheme, unread keys and keyboard macros carry no
@@ -124,9 +132,10 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       const action = (['accept', 'decline', 'cancel'] as const)[await freshChoice(q.message || 'Elicitation', [['a', 'Accept'], ['d', 'Decline'], ['c', 'Cancel']], check)];
       const response: Json = { action };
       if (action === 'accept' && !q.url) {
-        const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], content: Json = {};
-        for (const [name, field] of Object.entries(schema.properties || {})) {
-          const value = await fieldValue(name, field as Json, required.includes(name)); if (value !== undefined) content[name] = value;
+        const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], fields = Object.entries(schema.properties || {}) as [string, Json][], content: Json = {};
+        for (const [, { type }] of fields) if (type && !FIELD_TYPES.includes(type)) signal('user-error', `Unsupported elicitation field type: ${type}`);
+        for (const [name, field] of fields) {
+          const value = await fieldValue(name, field, required.includes(name)); if (value !== undefined) content[name] = value;
         }
         response.content = content;
         // Typed field values are not fresh input: the user confirms the displayed content with a key.
