@@ -42,9 +42,10 @@
 ;; In Visual state an object that is selected already is followed by the next one, on the side of point.
 (define (evil--more-words count big outer)
   "The characters selected and COUNT more words, or #f if the word at point is not selected as a whole."
-  (and (eq? (evil-visual-kind) 'char) (not (= (mark) (point)))
-       (let* ((range (evil-visual-range #t)) (beg (car range)) (end (cadr range))
-              (p (point)) (back? (< p (mark)))
+  (and (memq (evil-visual-kind) '(char block)) (not (= (mark) (point)))
+       (let* ((p (point)) (beg (min (mark) p))
+              (end (grapheme-offset-position (max (mark) p) 1 (point-max)))
+              (back? (< p (mark)))
               (lo (max (point-min) (line-beginning-position)))
               (hi (min (point-max) (text--content-end (line-end-position))))
               (left (evil--class-run-boundary (+ p 1) lo big)) (right (evil--class-run-boundary p hi big))
@@ -237,9 +238,9 @@
               (let ((r (evil--pair-object open close 1 outer)))
                 (and r (>= (car r) at) r))))))
 
-(define (evil--alone range)
-  "RANGE as an object that takes the place of the selection in Visual state."
-  (and range (append range '(alone))))
+(define (evil--alone range kind)
+  "RANGE as an object that takes the place of the selection in Visual state: a pair or a string."
+  (and range (append range (list kind))))
 
 (define (evil--pair-text-object open close count outer)
   (let* ((count (or count 1)) (mark (mark))
@@ -258,7 +259,8 @@
                            (or (< (car q) beg) (> (cadr q) end)))
                       (if (= count 1) q (evil--pair-object open close (+ n count -1) outer)))
                      (else (scan (+ n 1)))))))
-         r))))
+         r)
+     'pair)))
 
 (define (evil--quote-object quote-char outer)
   (let ((pair (quote-pair-at quote-char (point))))
@@ -279,7 +281,7 @@
     ;; A selection with the whole string in it stays as it is.
     (if (and r mark (evil-visual-state?) (<= (min mark (point)) (car r)) (>= (+ (max mark (point)) 1) (cadr r)))
         r
-        (evil--alone r))))
+        (evil--alone r 'string))))
 
 ;;;; Operators
 

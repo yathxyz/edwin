@@ -706,15 +706,15 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
   check();
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  checkLocation(name, old.receipt, r.receipt);
+  if (old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
     const now = await fileReceipt(ctx, name, check);
     check();
     if (!sameReceipt(r.receipt, now)) return signal('file-error', 'SSH file changed before reverting');
-    Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
+    const lost = Ed.revertDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
     use(b, name, r);
     await removeRecovery(ctx, old);
-    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);
+    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}${lost ? '; the undo history is gone' : ''}`);
     return false;
   }) };
 }

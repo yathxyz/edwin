@@ -172,6 +172,17 @@ test('revert-buffer takes the stamp again: the next save does not ask', async ()
   L.call('kill-buffer', [b]);
 });
 
+test(':e! after another program replaced the file reads it, and u brings the discarded text back', async () => {
+  const b = visit(at('e.txt'), 'one\ntwo\n');
+  await keys('x'); replace(at('e.txt'), 'other\ntwo\n');
+  await keys(':'); await type('e!'); await keys('RET');
+  if (E.prompt) await keys('y');
+  assert.equal(b.text, 'other\ntwo\n'); assert.equal(b.modified, false);
+  await keys('u'); assert.equal(b.text, 'ne\ntwo\n'); assert.equal(b.modified, true);
+  await keys('C-r'); assert.equal(b.text, 'other\ntwo\n'); assert.equal(b.modified, false);
+  L.call('kill-buffer', [b]);
+});
+
 test('a --private session and the temporary directory are never looked at', async () => {
   host.private = true;
   try {

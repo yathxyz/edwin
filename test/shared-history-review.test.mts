@@ -352,3 +352,37 @@ test('text comes back in its place inside what another writer undid and redid si
   Ed.E.cmdSeq++; Ed.redoStep(b); ack(); assert.equal(b.text, 'ab');
   assert.deepEqual(edits.slice(2).map(e => e.undo), [{ g: edits[2].undo.g, of: edits[1].undo.g }, { g: edits[3].undo.g, re: edits[2].undo.g }]);
 });
+
+test('undo puts the cursor back where it was before the command, also when others write meanwhile', async t => {
+  const { Ed, b, peer, ack, append } = await replica(t);
+  const keys = async (typed: string) => {
+    for (const key of typed.split(' ')) { Ed.feedKey(key); await Ed.whenIdle(); }
+    while (b.inflight) ack();
+  };
+  const shown = () => b.text.slice(0, b.pt) + '|' + b.text.slice(b.pt);
+  append('ab cd ef\none\ntwo\nthree\nfour\n'); ack();
+  Ed.setWindowBuffer(b); Ed.E.current = b;
+  const text = b.text;
+  b.pt = 4;
+  await keys('d d'); await keys('u');
+  assert.equal(shown(), 'ab c|d ef\none\ntwo\nthree\nfour\n');
+  await keys('C-r');
+  assert.equal(shown(), '|one\ntwo\nthree\nfour\n', 'redo goes to the change');
+  await keys('u');
+  assert.equal(shown(), 'ab c|d ef\none\ntwo\nthree\nfour\n');
+  await keys('d d');
+  peer([[0, '', 'new\n']]);
+  await keys('u');
+  assert.equal(shown(), 'new\nab c|d ef\none\ntwo\nthree\nfour\n', 'the place moves with what another writer adds above');
+  peer([[0, 'new\n', '']]);
+  assert.equal(b.text, text);
+  await keys('x'); await keys('j'); await keys('x'); await keys('2 u');
+  assert.equal(shown(), 'ab c|d ef\none\ntwo\nthree\nfour\n', 'a count goes to where the oldest command began');
+  await keys('d d'); await keys('G');
+  await keys('u');
+  assert.equal(shown(), 'ab c|d ef\none\ntwo\nthree\nfour\n');
+  for (const key of [':', '5', 'd', 'RET']) Ed.feedKey(key);
+  await Ed.whenIdle(); while (b.inflight) ack();
+  await keys('u');
+  assert.equal(shown(), 'ab cd ef\none\ntwo\nthree\n|four\n', 'a change far away is shown');
+});

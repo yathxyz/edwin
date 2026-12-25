@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { browserStoreFixture } from './browser-file-fixture.mts';
 import { freshFrame } from './frame-runtime.mts';
+import type { Edwin } from './headless.mts';
 
 const options = { timeout: 15000, skip: !process.env.EDWIN_WEB_ROOT };
 const setup = `const files = EdHost.asyncFiles, ctx = { interactive: false, check() {}, checkBinding() {}, onCancel() {} };
@@ -81,6 +82,37 @@ for (const mode of ['direct', 'gen'] as const) test(`a browser file that changes
     assert.match(Ed.E.echo ?? '', /changed again/);
     assert.ok(Ed.bufferLive(b));
     assert.equal(b.text, 'minesaved');
+  } finally { frame.destroy(); }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a revert of a browser or a stored file is one undo step (${mode})`, async () => {
+  const { Ed, EdHost, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 24 }), draw() {} } });
+  const lifecycle = async (b: Edwin) => {
+    const p = await L.call('buffer-lifecycle-prepare', [b, L.intern('revert'), false]);
+    await L.call('buffer-lifecycle-commit!', [p, L.intern('apply')]);
+  };
+  const steps = (b: Edwin) => {
+    assert.equal(b.text, 'theirs\n'); assert.equal(b.modified, false);
+    Ed.undoStep(b); assert.equal(b.text, 'mine saved\n'); assert.equal(b.modified, true);
+    Ed.redoStep(b); assert.equal(b.text, 'theirs\n'); assert.equal(b.modified, false);
+  };
+  try {
+    Ed.Store.set('stored.txt', 'saved\n');
+    const stored = L.call('find-file', ['stored.txt']); Ed.setWindowBuffer(stored); Ed.insertText(stored, 'mine ');
+    Ed.markSaved(stored); Ed.Store.set('stored.txt', 'theirs\n');
+    await lifecycle(stored); steps(stored);
+    let bytes = 'saved\n', revision = 'one';
+    EdHost.asyncFiles = {
+      resolve: (p: string) => p, label: (p: string) => p.slice('/browser/'.length),
+      async read() { return { bytes: new TextEncoder().encode(bytes), revision }; },
+      async inspectLifecycle() { return { bytes: new TextEncoder().encode(bytes), revision, binding: 'parent', async verify() {} }; },
+    };
+    const b = await Ed.visit('/browser/revert.txt'); Ed.setWindowBuffer(b); Ed.insertText(b, 'mine ');
+    Ed.markSaved(b); bytes = 'theirs\n'; revision = 'two';
+    await lifecycle(b); steps(b);
+    assert.equal(b.browserRevision, 'two');
   } finally { frame.destroy(); }
 });
 

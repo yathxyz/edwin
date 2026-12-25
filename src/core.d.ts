@@ -1576,7 +1576,7 @@ interface EdState {
     /* the blanks a command put on a new line, and how many keys had been typed then: gone again if nothing follows */
     indented: { text: string; keys: number } | null;
     /* where C-o left the text, and the state it goes back to */
-    left: { state: 'insert' | 'replace'; at: number; clamped: number; line: number; atEnd: boolean } | null } | null;
+    left: { state: 'insert' | 'replace'; at: number; clamped: number; ver: number; line: number; atEnd: boolean } | null } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -1990,6 +1990,8 @@ interface EdApi {
   getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
   setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
   shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
+  takeDiskText(b: EdBuffer, text: string): void;
+  revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }): boolean;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
@@ -2133,6 +2135,7 @@ interface EdApi {
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
+  undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
