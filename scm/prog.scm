@@ -207,7 +207,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-replace-char evil-replace-region evil-replace-backspace evil-delete-backward-word evil-delete-back-to-indentation
                         evil-upcase evil-downcase evil-invert-char evil-invert-case evil-rot13 evil-increment evil-decrement
                         evil-join evil-join-whitespace evil-join-lines
-                        evil-paste-before evil-paste-after evil-visual-paste
+                        evil-paste-before evil-paste-after evil-visual-paste evil-visual-paste-keep
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
                         query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
@@ -220,7 +220,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
 (define (excerpt-list-block-commands)
   "Visual block plans that need both displayed corners in a raw excerpt list."
   '(evil-delete evil-change evil-delete-whole-lines evil-visual-change-line evil-upcase evil-downcase evil-invert-case evil-rot13
-                evil-replace-region evil-visual-paste))
+                evil-replace-region evil-visual-paste evil-visual-paste-keep))
 
 ;;;; Formatters: format-buffer (SPC b f) runs the buffer's mode's formatter. The host (src/format.ts) keeps
 ;;;; the argv, the launch and the line diff; the commands, format-on-save-mode and what is said are here.

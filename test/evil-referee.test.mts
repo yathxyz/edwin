@@ -24,6 +24,11 @@ const CAUSES: Record<string, Row[]> = {
     ["‸'", 'C-v · " A c j x ESC', 'j‸x'],
     ['‸⏎', 'C-v · I RET ESC', '⏎‸⏎'],
   ],
+  'visual P leaves the registers': [
+    ['‸a', 'v · d · v · P', '‸a', { register: ['"', ['a', 'char']] }],
+    ['‸a', 'C-v · " _ P', '‸', { register: ['"', null] }],
+    ['x y a‸b⏎cd⏎', 'y y · V · P', '‸x y ab⏎cd⏎', { register: ['"', ['x y ab\n', 'line']] }],
+  ],
   'visual: h, j, k and l may stand on the end of the line': [
     ['‸a', 'v · l', 'a‸', { state: 'visual-char', mark: 0 }],
     ['a⏎a‸ ', 'v · k', 'a‸⏎a ', { state: 'visual-char', mark: 3 }],

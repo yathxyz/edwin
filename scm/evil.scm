@@ -1782,7 +1782,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "D" 'evil-delete-whole-lines  "X" 'evil-delete-whole-lines
   "Y" 'evil-yank-whole-lines
   "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-visual-change-line
-  "p" 'evil-visual-paste    "P" 'evil-visual-paste
+  "p" 'evil-visual-paste    "P" 'evil-visual-paste-keep
   "r" 'evil-replace-region  "J" 'evil-join-lines
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)

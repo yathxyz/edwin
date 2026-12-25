@@ -129,7 +129,7 @@ for (const inline of [false, true]) {
     check(body);
 
     place('end');
-    await ed.keys('V " c P');
+    await ed.keys('V " c p');
     check('one two\nthree four\n  new');
     assert.equal(ev('(evil-get-register #\\")'), 'end\n');
     await command('undo');
