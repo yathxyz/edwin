@@ -300,10 +300,11 @@ test('what a change hook writes is not sent as a part of a redo that waits to be
 
 test('a change hook that writes before the text an undo puts back does not stop the undo', async t => {
   const { Ed, L, b, ack, append } = await replica(t);
-  append('abc'); ack(); Ed.setWindowBuffer(b);
-  Ed.E.cmdSeq++; b.pt = 0; Ed.applyOps(b, [[0, 'a', 'X']], 'local'); ack();
+  const type = async (keys: string) => { for (const key of keys) Ed.feedKey(key); await Ed.whenIdle(); while (b.inflight) ack(); };
+  append('abc'); ack(); Ed.setWindowBuffer(b); Ed.E.current = b; b.pt = 0;
+  await type('rX'); assert.equal(b.text, 'Xbc');
   writeOnce(L, 'point-min', '!');
-  Ed.feedKey('2'); Ed.feedKey('u'); await Ed.whenIdle();
+  await type('2u');
   while (b.inflight) ack();
   assert.equal(b.text, '!'); assert.ok(b.pt <= 1);
 });
