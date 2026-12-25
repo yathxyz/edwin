@@ -165,11 +165,15 @@
                       ((region-active?) (list (region-beginning) (region-end)))
                       (else (list (point) (point)))))
          (beg (car range)) (end (cadr range))
-         (target (completing-read "Link: " (saved-file-names) #f #f #f
+         (files (saved-file-names))
+         (target (completing-read "Link: " files #f #f #f
                                   '((kind . "markdown-link") (order . ranked) (include-history . #t))))
          (initial (with-current-buffer buffer (buffer-substring beg end)))
          (label (read-minibuffer-string "Description: " initial #f "markdown-link-label")))
-    (list target label beg end)))
+    ;; A name from the list is a file's; what is typed may be a URL, or a file and its #heading.
+    (if (member target (vector->list files))
+        (list (%markdown-encode-link target #t) (if (equal? label "") target label) beg end)
+        (list target label beg end))))
 
 (define-command (markdown-insert-link target label #!optional beg end)
   "Insert a Markdown link, replacing the selected text when given."

@@ -867,6 +867,22 @@ test('an inserted link can be followed whatever its label and its file name hold
   assert.equal(ed.text(), 'found 100%ab (é)b.md', 'the bytes beside a stray % are still decoded');
 });
 
+test('a link to a file chosen from the list opens that file, whatever its name looks like', async () => {
+  for (const [name, other, link] of [['report%20final.md', 'report final.md', 'report%2520final.md'],
+    ['plan#2.md', 'plan', 'plan%232.md'], ['100%25.md', '100%.md', '100%2525.md']]) {
+    ed.Ed.Store.set(name, 'right'); ed.Ed.Store.set(other, 'wrong');
+    await page('', 'from ' + name); ev('(evil-emacs-state)');
+    await ed.keys('C-c C-l'); await ed.type(name + '\n'); await ed.type('\n');
+    assert.equal(ed.text(), `[${name}](${link})`);
+    ed.E.current.pt = 2; await ed.keys('C-c C-o');
+    assert.equal(ed.text(), 'right', name);
+  }
+  await page('', 'from a URL'); ev('(evil-emacs-state)');
+  await ed.keys('C-c C-l'); await ed.type('https://a.example/b%20c#d\n'); await ed.type('x\n');
+  assert.equal(ed.text(), '[x](https://a.example/b%20c#d)', 'a typed URL stays as it is');
+  ev('(evil-normal-state)');
+});
+
 const grammar = JSON.parse(readFileSync(new URL('./fixtures/notes/golden/grammar.json', import.meta.url), 'utf8'));
 test('an escaped bracket before a link does not take the link from the line', async () => {
   for (const before of ['\\[note\\] see ', '`[a\\]` ', '\\[ x \\] ', '[C:\\dir\\](c.md) ']) {
