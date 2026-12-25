@@ -1153,7 +1153,7 @@ function depthExceeded() {
 }
 /* JavaScript throws a RangeError for a length, count, radix or code point it cannot use, and also when
    its stack runs out. The former is a condition like any other; the latter is left as it is. */
-const hostCondition = (e: unknown) => e instanceof RangeError && !e.message.includes('call stack') ? new SchemeError('range-error', e.message, []) : e;
+const hostCondition = (e: any) => e instanceof RangeError && !e.message.includes('call stack') ? new SchemeError('range-error', e.message, []) : e; // any: whatever was thrown
 /* What every catch site does with an exception passing through: a condition no handler has seen yet
    goes to the handlers now (before anything unwinds further), the stack is snapshotted onto it, and
    the stack pointer goes back to S. */
