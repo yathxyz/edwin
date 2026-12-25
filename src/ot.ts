@@ -366,11 +366,15 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
   return { out, texts, text: red, pending: pending || retain(Op(), real.length), partial };
 }
 
+const isSame = ([, del, ins]: EdOTOp) => del === ins;
 /* The undo of GROUP ({cid, g}) given HISTORY, the sequential batches [{ver, ops, cid, undo}] from the
    group's first batch to the newest one, and TEXT, the text after them: {op, partial} with op the operation
    on TEXT that undoes the group through everything sequenced after it (R6.17, R6.19). */
 function* undoSteps(group: OTGroup, history: EdOTBatch[], text: EdText, first: number, sliced = true,
                     rebased?: (batches: EdOTBatch[]) => void): Generator<void, OTUndo> {
+  /* Text replaced by the same text is no edit: its undo changes nothing and is not recorded, so nothing would cancel
+     the deletion in it, and the undo of the group which put the text there would find it gone. */
+  if (history.some(b => b.ops.some(isSame))) history = history.map(b => b.ops.some(isSame) ? { ...b, ops: b.ops.filter(op => !isSame(op)) } : b);
   let before = String(text);
   for (let i = history.length - 1; i >= first; i--) {
     if (sliced) yield;

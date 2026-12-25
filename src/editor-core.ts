@@ -8628,7 +8628,9 @@ function scrollWindow(w: EdWindow, lines: number) {
 function onScroll(w: EdWindow) { void w; }
 /* The place of W's text between the first and the last line which narrowing and folds leave to show. */
 function percent(w: EdWindow) {
-  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), top = line(1), end = line(vLineCount(b));
+  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), e = b.restriction?.e ?? b.rope.length;
+  // A newline ends the last line, it does not begin another.
+  const top = line(1), end = line(vLineNo(b, e > (b.restriction?.s ?? 0) && b.rope.charCodeAt(e - 1) === 10 ? e - 1 : e));
   const first = lineNoB(b, w.start), lastShown = w.lastLine || first;
   if (first <= top && lastShown >= end) return 'All';
   if (first <= top) return 'Top';
