@@ -155,7 +155,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
         const done = p.pipe?.done.promise ?? collect?.done.promise ?? p.exit.promise;
         if (timeout !== null) {
           const expired = Promise.withResolvers<never>();
-          timer = setTimeout(() => expired.reject(new S.SchemeError('timeout', `${o.who}: the command did not finish in ${timeout} s`, [p])), timeout * 1000);
+          timer = setTimeout(() => expired.reject(new S.SchemeError('timeout', `${o.who}: the command did not finish in ${timeout} s`, [p])), Math.min(timeout * 1000, 2 ** 31 - 1));
           timer.unref();
           await Promise.race([done, expired.promise]);
         } else await done;

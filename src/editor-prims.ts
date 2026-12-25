@@ -1932,15 +1932,17 @@ blockingEditorPrimitive('local-process-run', 'ARGV [INPUT [OUTPUT-FILE]]',
   });
 D('run-with-timer', 'SECS REPEAT FUNCTION &rest ARGS', 'Call FUNCTION between commands after SECS seconds. A positive REPEAT schedules another call after that many seconds.', ([s, rep, f, ...a]) => {
   const id = Symbol('timer');
+  // setTimeout fires at once past 2^31 - 1 ms (24.8 days): a longer wait goes in parts.
+  const wait = (ms: number) => { const part = Math.min(ms, 2 ** 31 - 1); E.timers.set(id, setTimeout(() => { if (ms > part) wait(ms - part); else due(); }, part)); };
   const invoke = () => L.apply(f, a);
   const due = () => Ed.deferCommand(deliver);
   const deliver = () => {
     if (!E.timers.has(id)) return; // cancelled after the timeout, before the command finished
     if (Ed.runTimer(invoke) && typeof rep === 'number' && rep > 0 && E.timers.has(id))
-      E.timers.set(id, setTimeout(due, rep * 1000));
+      wait(rep * 1000);
     else E.timers.delete(id);
   };
-  E.timers.set(id, setTimeout(due, num(s) * 1000));
+  wait(num(s) * 1000);
   return { __print: () => '#<timer>', id };
 });
 /* What run-with-timer gives Scheme. */
