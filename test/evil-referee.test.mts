@@ -74,6 +74,14 @@ const CAUSES: Record<string, Row[]> = {
     ['f(a)‸ b (c) d', 'd a (', 'f(a) b ‸ d'],
     ['‸(a [b]', 'd i (', '‸(a [b]'],
   ],
+  'change on nothing starts inserting': [
+    ['‸', 'c w e ESC', '‸e'],
+    ['‸', 'c l e ESC', '‸e'],
+    ['‸', 'c W SPC ESC', '‸ '],
+    ['‸ ', 'c e ESC', '‸'],
+    ['‸a', 'c e ESC', '‸'],
+    ['‸⏎  ', 'c w ESC', '‸⏎  '],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

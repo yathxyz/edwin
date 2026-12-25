@@ -360,7 +360,7 @@ never runs past the last word's end onto the final newline."
   "Move to the start of the COUNTth next word (w).
 After an operator, a word at the end of a line stops at the line end, and an empty line
 at the start of the next one, as in Vim."
-  (when (eobp) (signal 'end-of-buffer))
+  (when (and (eobp) (not (evil-operator-state?))) (signal 'end-of-buffer))
   (let ((n (or count 1)))
     (dotimes (i n)
       (let ((start (point)) (line (line-number-at-pos)))
@@ -382,7 +382,7 @@ at the start of the next one, as in Vim."
 (evil-define-motion (evil-forward-word-end count #!optional big)
   "Move to the end of the COUNTth word (e)."
   #:type inclusive
-  (when (>= (+ (point) 1) (point-max)) (signal 'end-of-buffer))
+  (when (and (>= (+ (point) 1) (point-max)) (not (evil-operator-state?))) (signal 'end-of-buffer))
   (dotimes (_ (or count 1)) (evil--forward-word-end-1 big)))
 
 (evil-define-motion (evil-forward-WORD-end count)
