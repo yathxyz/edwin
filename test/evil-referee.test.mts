@@ -317,6 +317,24 @@ const CAUSES: Record<string, Row[]> = {
     ['f(a, ‸b, c)', '] ) · ` `', 'f(a, ‸b, c)'],
     ['{ a ‸b }', 'd ] }', '{ a ‸}', { register: ['"', ['b ', 'char']] }],
   ],
+  'a count before a search counts matches': [
+    ['‸a x x x⏎', '2 / x RET', 'a x ‸x x⏎'],
+    ['‸a x x x⏎', '/ x RET · 2 n', 'a x x ‸x⏎'],
+    ['‸a x x x⏎', '2 / x RET · n', 'a x x ‸x⏎'],
+    ['‸a x x x⏎', '3 *', '‸a x x x⏎'],
+    ['‸a x x x⏎', 'd 2 / x RET', '‸x x⏎', { register: ['"', ['a x ', 'char']] }],
+    ['‸x a x⏎', '2 / x RET', '‸x a x⏎'],
+    ['‸x a x⏎', '/ x RET · n', '‸x a x⏎'],
+    ['‸x a x⏎', '/ x RET · 2 n', 'x a ‸x⏎'],
+    ['x a ‸x⏎', '3 ? x RET', '‸x a x⏎'],
+    ['x‸ ⏎', '2 ? x RET', '‸x ⏎'],
+    ['x‸ ', '2 ? x RET', '‸x '],
+    ['‸x a x⏎', '3 / x RET', 'x a ‸x⏎'],
+    ['x a ‸x⏎', '2 ? x RET', 'x a ‸x⏎'],
+    ['‸⏎⏎⏎', '1 0 / $ RET', '⏎‸⏎⏎'],
+    ['‸a b a b a b⏎', 'd 2 f b', '‸ a b⏎', { register: ['"', ['a b a b', 'char']] }],
+    ['‸ab ab ab⏎', '3 / a b RET', '‸ab ab ab⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

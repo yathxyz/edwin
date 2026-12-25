@@ -6056,6 +6056,8 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   mb.text = initial || ''; mb.pt = mb.rope.length; mb.mark = null; mb.markActive = false; clearUndo(mb);
   const saved = { cur: E.current, prefix: E.prefixArg, cmd: E.thisCommand, keys: E.thisKeys, last: E.lastCommand };
   const m: EdMini = E.mini = { prompt, completer: completer || null, opts, histIdx: -1, history: opts.history || historyFor(opts.kind), done: null, index: miniIndex0(opts, mb.text), cache: null, cacheKey: null, scroll: 0 };
+  // The count belongs to the command that asks, not to the first key typed here.
+  E.prefixArg = null; E.uArg = false; E.uDigits = null;
   E.current = mb; E.echo = ''; E.miniFlash = '';
   E.depth++;
   if (cancel) cancel.onCancel = () => {
