@@ -2,6 +2,16 @@
 
 ## 0.33.0
 
+**Undo**
+
+- One command is one undo step however many edits it makes. A command with more than 4096 edits (`:%norm`, `J` or `:s` on
+  thousands of lines, a very long stay in Insert state) could not be undone, and the steps before it were lost, without a message.
+- A step may hold 64 million characters, and a buffer keeps older steps up to 32 million. A larger step is told in the message line.
+- A shared buffer undoes and redoes such a command in a moment too. A change too large to send, more than 4 MiB made as one, is refused before
+  it changes anything; its text went to an offline copy.
+- `:s` replaces up to 262,144 matches at once, four times as many as before. `J` on 100,000 lines takes a second or two instead of a minute.
+- `u` after `:norm Ax` takes back that `:norm` alone. A whole `:norm` is one step in a shared buffer too.
+
 **Vim keys**
 
 - New: `it` and `at` take the text between two tags, or the element with its tags; `(` and `)` go by sentences, and `is` and `as`
@@ -10,6 +20,9 @@
 - `:1,2p` goes to the last line it shows, also after `:g`.
 - `yk` and other copies of whole lines leave the cursor where it was.
 - `j` and `k` into the middle of a tab land after it.
+- `.` repeats the last change made by `:norm` or a macro. `:g` with `:norm` shifts, puts, joins, selects and repeats.
+- The marks `[` and `]` stand around the last change. Marks stay on their letters when `gU`, `~`, `r` or `R` changes them.
+- A Visual block goes to the far side of the tab or wide letter at its corner.
 
 **Everyday**
 
