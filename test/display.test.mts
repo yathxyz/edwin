@@ -1330,3 +1330,20 @@ test('the mode line measures the text which can be shown', async () => {
   b.pt = b.rope.length;
   assert.equal(at(), 'Bot');
 });
+
+test('saving a buffer clears its mark in a frame which is not selected', async () => {
+  const b = await show('two-frames', 'text-mode', 'text\n');
+  let passive!: Model;
+  const other = Ed.makeFrame(null, { buffer: b, backend: { size: backend.size, draw(m: Model) { passive = m; } } });
+  try {
+    Ed.selectFrame(frame);
+    for (const [modified, readOnly, mark] of [[true, false, '**'], [false, false, '--'], [false, true, '%%']] as const) {
+      b.modified = modified; b.readOnly = readOnly;
+      draw();
+      for (const m of [model!, passive]) assert.ok(row(m, 14).includes(`${mark}  two-frames`), row(m, 14));
+    }
+  } finally {
+    b.readOnly = false;
+    Ed.deleteFrame(other);
+  }
+});

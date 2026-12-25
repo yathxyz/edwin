@@ -9222,7 +9222,7 @@ function frameKey(f: EdFrame) {
     const b = w.buffer;
     // A visible occurrence's source faces or lexer can change without changing the layout revision.
     if (b.excerptList) return null;
-    k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
+    k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
