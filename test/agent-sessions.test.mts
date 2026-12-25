@@ -632,6 +632,7 @@ test('a stream that comes back keeps the list and an open transcript as they wer
   const cut = () => { for (const res of hub.streams) res.destroy(); };
   hub.sessions.delete('ends'); cut(); await until(() => streams.length === 1); await sleep(200);
   assert.deepEqual(await seen(), ['ends,stays', 'idle']);
+  await c.call('agent-sessions'); assert.deepEqual(await seen(), ['ends,stays', 'idle'], 'also when it is asked for meanwhile');
   // Nor does one that is cut off before its end leave less than was known.
   cut(); await until(() => streams.length === 2); assert.deepEqual(await seen(), ['ends,stays', 'idle']);
   streams[1].write(`event: session\ndata: ${JSON.stringify(hub.sessions.get('stays'))}\n\nevent: ready\ndata: {}\n\n`);

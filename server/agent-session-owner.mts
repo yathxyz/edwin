@@ -177,8 +177,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   factReads = new Map<string, Promise<void>>();
   hubStatus = 'unknown';
   streamActive = false;
-  /** A stream is replacing the records with its snapshot; until that is whole, the views keep what they show. */
-  private refilling = false;
+  /** The records from before a stream that replaces them; until its snapshot is whole, the views keep what they show. */
+  private last: Pick<this, 'sessions' | 'observed'> | null = null;
   registryRevision = 0;
   #secrets = new Set<string>();
   private readonly host: AgentSessionHost<Published>;
@@ -314,7 +314,6 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (this.stopped || gen !== this.generation) return;
     let reason = 'last known records', readyAt = 0;
     let op: HttpOperation | undefined, deadline: ReturnType<typeof setTimeout> | undefined;
-    let last: Pick<this, 'sessions' | 'observed'> | undefined;
     try {
       const info = await this.request('GET', 'info');
       if (this.stopped || gen !== this.generation) return;
@@ -331,8 +330,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (res.status !== 200) throw new Error('Agent hub refused the stream');
       // Every connection is an authoritative snapshot, including observed removals while offline.
       this.streamActive = true; this.registryRevision++;
-      last = { sessions: this.sessions, observed: this.observed };
-      this.refilling = this.sessions.size + this.observed.size > 0;
+      this.last = this.sessions.size + this.observed.size ? { sessions: this.sessions, observed: this.observed } : null;
       this.sessions = new Map(); this.observed = new Map(); this.status = 'snapshot'; this.changed();
       let event = '', bytes = 0, chunk: string | null;
       const parts: string[] = [], data: string[] = [];
@@ -364,15 +362,17 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (op) this.cancelHttp(op);
     }
     if (this.stopped || gen !== this.generation) return;
-    if (this.refilling) { // cut off before its end: what it did not name is still the last that is known
-      this.sessions = new Map([...last!.sessions, ...this.sessions]); this.observed = new Map([...last!.observed, ...this.observed]);
-      this.refilling = false;
-    }
+    Object.assign(this, this.known()); this.last = null; // It may have been cut off before its end.
     this.streamActive = false; this.status = `offline (${reason})`; this.changed();
     if (readyAt && Date.now() - readyAt >= 5000) this.reconnectAttempt = 0;
     const delay = Math.min(5000, Math.round(retryDelay(this.reconnectAttempt) * (0.75 + Math.random() * 0.5)));
     this.reconnectAttempt = Math.min(5, this.reconnectAttempt + 1);
     this.reconnect = setTimeout(() => void this.follow(gen), delay); unref(this.reconnect);
+  }
+  /** The records; what an unfinished snapshot has not named is still the last that is known. */
+  known(): Pick<this, 'sessions' | 'observed'> {
+    const { last, sessions, observed } = this;
+    return last ? { sessions: new Map([...last.sessions, ...sessions]), observed: new Map([...last.observed, ...observed]) } : { sessions, observed };
   }
   private clearRetry(queue: RetryQueue, sid: string) {
     clearTimeout(queue.get(sid));
@@ -433,11 +433,11 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (name === 'gone' && this.sessions.get(data.sid)?.createdAt === data.epoch) this.sessions.delete(data.sid);
     if (name === 'observed') storeRecord(this.observed, data.id, data);
     if (name === 'observed_gone') this.observed.delete(data.id);
-    if (name === 'ready') { this.status = 'connected'; this.refilling = false; }
+    if (name === 'ready') { this.status = 'connected'; this.last = null; }
     this.changed();
   }
   changed() {
-    if (this.refilling) return;
+    if (this.last) return;
     this.redrawList();
     for (const sid of this.transcripts.keys()) this.publishState(sid);
     if (!this.streamActive || this.status === 'connected') {
@@ -450,7 +450,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         for (const sid of queue.keys()) if (!this.sessions.has(sid)) this.clearRetry(queue, sid);
     }
   }
-  private redrawList() { if (this.listOpened && !this.refilling) void this.queueList().catch(() => {}); }
+  private redrawList() { if (this.listOpened && !this.last) void this.queueList().catch(() => {}); }
   scheduleFacts(sid: string) {
     const s = this.sessions.get(sid), f = this.facts.get(sid);
     if (!this.factRetries.has(sid) && s?.kind === 'acp' && (!f || f.epoch !== s.createdAt || f.head !== (s.acp?.headSeq || 0)))
@@ -499,16 +499,17 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
      the agent that started this one: s:SID or o:ID. */
   rows(): Json[] {
+    const { sessions, observed } = this.known();
     const rows: Json[] = [], linked = new Map<string, Json>();
-    const joined = (o: Json) => this.sessions.get(o.wbSession)?.host === o.host;
+    const joined = (o: Json) => sessions.get(o.wbSession)?.host === o.host;
     const parent = (o: Json | undefined): string | undefined => {
       if (typeof o?.parent !== 'string') return undefined;
-      const p = this.observed.get(o.parent);
+      const p = observed.get(o.parent);
       return p && joined(p) ? 's:' + p.wbSession : 'o:' + o.parent;
     };
     const waitsOnAgents = (o: Json | undefined) => o?.state === 'background' && o.background?.agentsOnly === true;
-    for (const o of this.observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
-    for (const s of this.sessions.values()) {
+    for (const o of observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
+    for (const s of sessions.values()) {
       const o = linked.get(JSON.stringify([s.host, s.sid]));
       const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid);
       rows.push({ sid: s.sid, epoch: s.createdAt, state: label(s.state || (s.alive ? 'running' : 'ended')), harness: label(o?.harness || s.acp?.agent || s.kind),
@@ -518,7 +519,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         name: label(s.acp?.title || o?.title || s.sid), type: '', task: label(o?.task), parent: parent(o),
         waiting: !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0 });
     }
-    for (const o of this.observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
+    for (const o of observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
       project: label(o.project), activity: label(o.pending?.message || o.tool?.name || o.lastMessage),
       name: label(o.title || o.agentType || o.harness), type: label(o.agentType), task: label(o.task), parent: parent(o), waiting: !!o.pending,
       exited: o.endedAt != null || !!o.endReason || o.state === 'exited', updated: o.lastAt || 0 });
@@ -854,7 +855,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));
   cmd('agent-session-details', async a => { await hub.open(a[0], a[1]); return hub.transcripts.get(a[0])?.controls(); });
   cmd('agent-session-state', a => hub.state(a[0]));
-  cmd('agent-session-pending', () => [...hub.sessions.values()].flatMap(s => (s.acp?.pending || []).map((p: Json) => ({ ...p, sid: s.sid, epoch: s.createdAt }))));
+  cmd('agent-session-pending', () => [...hub.known().sessions.values()].flatMap(s => (s.acp?.pending || []).map((p: Json) => ({ ...p, sid: s.sid, epoch: s.createdAt }))));
   cmd('agent-session-request', a => hub.pendingRequest(a[0], a[1], a[2]));
   cmd('agent-session-location', async a => {
     const { sid, epoch, seq, location } = a[0], s = await hub.requireSession(sid, expectedEpoch(epoch));
