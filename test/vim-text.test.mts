@@ -205,3 +205,10 @@ test('J leaves no carriage return inside the joined line', async () => {
   await check('a\r\n  b\r\n', [1, 0], 'g J', { text: 'a  b\r\n' });
   await check('a\r\n)\r\n', [1, 0], 'J', { text: 'a)\r\n' });
 });
+
+test(':pu puts the register at the addressed line', async () => {
+  await check('a\nb\nc\n', [1, 0], ':$pu', { text: 'a\nb\nc\nbefore\n', at: [4, 0] });
+  await check('a\nb\nc\n', [2, 0], ':0pu', { text: 'before\na\nb\nc\n', at: [1, 0] });
+  await check('a\nb\nc\n', [1, 0], ':2pu!', { text: 'a\nbefore\nb\nc\n', at: [2, 0] });
+  await check('a\nb\nc', [1, 0], ':1,3pu', { text: 'a\nb\nc\nbefore', at: [4, 0] });
+});

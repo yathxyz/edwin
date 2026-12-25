@@ -251,7 +251,11 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       arg = number;
       lines = null;
     } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
-    else lines = checked(lines);
+    else {
+      // Above the first line, where the command can put text there.
+      if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
+      lines = checked(lines);
+    }
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   Ed.requireLocalReplay(e!.cmd);

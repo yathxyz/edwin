@@ -1404,10 +1404,13 @@ Nothing is saved: git and other callers read the status as \"abort\"."
              lines (if (= lines 1) "" "s")
              (quotient (* 100 (line-number-at-pos)) (max 1 lines)))))
 
-(evil-define-command (evil-ex-put register)
-  "Paste the text of REGISTER on a new line below this one (:pu)."
-  (interactive "<x>")
-  (evil--paste (evil-get-register register) 'line 1 #t))
+(evil-define-command (evil-ex-put beg end register bang)
+  "Paste the text of REGISTER on a new line below the last addressed line; with a bang above it (:pu)."
+  (interactive "<L><x><!>")
+  (goto-char (max beg (min (- end 1) (point-max))))
+  (evil--paste (evil-get-register register) 'line 1 (not bang)))
+
+(put 'evil-ex-put 'evil-ex-line-0 #t)
 
 (evil-define-command (evil-lookup)
   "Describe the symbol at point (K). In a code fence with a language server, ask for hover documentation."
