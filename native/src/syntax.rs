@@ -38,7 +38,7 @@ use tree_sitter::{
 /// A parse that something waits for, longer than a key does, stops after this with an error.
 pub const PARSE_LIMIT: Duration = Duration::from_secs(1);
 /// An edit's own try at the reparse; then the thread goes on with it.
-const KEY_LIMIT: Duration = Duration::from_millis(3);
+const KEY_LIMIT: Duration = Duration::from_millis(5);
 /// The thread's parses, which nothing waits for: 92,000 lines of broken C took 3.6 s.
 const THREAD_LIMIT: Duration = Duration::from_secs(20);
 /// How long no tree was edited before a text is parsed whole.
@@ -1772,12 +1772,12 @@ pub(crate) mod tests {
         use_dir(&bundle());
         let desk = desk();
         timing(NO_TIME, HOUR);
-        let id = parse("python", utf16("a = 1\nb = 2\nc = 3\n")).unwrap();
+        let id = parse("python", utf16("aa = 1\nb = 2\nc = 3\n")).unwrap();
         let gate = desk.gate.lock().unwrap();
-        edit(id, 10, 0, &utf16("'é' + ")).unwrap();
+        edit(id, 11, 0, &utf16("'é' + ")).unwrap();
         until("the parse", || desk.lock().running.is_some());
         edit(id, 0, 0, &utf16("x = 7\n")).unwrap(); // before the place
-        edit(id, 6, 0, &utf16("yy")).unwrap();
+        edit(id, 7, 0, &utf16("yy")).unwrap();
         let end = kept(id, |_, text| text.len());
         edit(id, end, 0, &utf16("d = 4\n")).unwrap(); // and after it
         edit(id, end - 2, 1, &utf16("55")).unwrap();
@@ -1790,7 +1790,7 @@ pub(crate) mod tests {
         assert_eq!(settled(), [id]);
         assert_eq!(texts(id, "string"), ["'é'"]);
         assert_eq!(texts(id, "integer"), ["1", "2", "55"]);
-        assert_eq!(texts(id, "identifier"), ["yya", "b", "c"]);
+        assert_eq!(texts(id, "identifier"), ["ayya", "b", "c"]);
         // A command does not take the tree that is behind.
         assert!(nodes(id, 0, 1).unwrap().contains(&(0, 5)));
         assert_whole(id, "after a command");
