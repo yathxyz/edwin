@@ -478,3 +478,19 @@ test('undo of a change far from the cursor goes to the change', async () => {
   await check('a\nb\nc\nd\nx\n', [1, 0], 'g g : 5 d RET u', { text: 'a\nb\nc\nd\nx\n', at: [5, 0] });
   await check('a\nb\nc\nd\n', [1, 0], 'g g : 2 d RET u', { text: 'a\nb\nc\nd\n', at: [1, 0] });
 });
+
+test('ESC ends a counted o once when the buffer turned read-only meanwhile', async () => {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b); Ed.insertText(b, '  one\n'); b.pt = 2;
+  await ed.keys('2 o');
+  b.readOnly = true;
+  let keys = 0;
+  const { beforeKey } = Ed.hooks;
+  Ed.hooks.beforeKey = (k: string) => { if (++keys > 20) throw new Error('ESC is typed for ever'); return beforeKey(k); };
+  try { await ed.keys('ESC'); } finally { Ed.hooks.beforeKey = beforeKey; b.readOnly = false; }
+  assert.ok(keys <= 4, `${keys} keys`);
+  assert.equal(E.ins, null);
+  assert.equal(b.text, '  one\n  \n');
+  await ed.keys('x');
+  assert.equal(b.text, '  one\n \n', 'Normal state again');
+});

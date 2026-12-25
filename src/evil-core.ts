@@ -855,9 +855,9 @@ D('evil-replace-state', '&optional COUNT', 'Enter Replace state: typed character
   const b = cur(); enterInsert(b, optNum(c, 1), false); b.evilState = 'replace'; E.echo = ECHO.replace; return false;
 });
 /* A new line's blanks go again when Insert state is left, or RET typed, with nothing typed after them. */
-function dropIndentation(b: EdBuffer) {
-  const made = E.ins?.indented;
-  if (!made || E.ins!.keys.length - made.keys > (E.thisKeys ? E.thisKeys.split(' ').length : 1)) return;
+function dropIndentation(b: EdBuffer, ins = E.ins) {
+  const made = ins?.indented;
+  if (!made || ins!.keys.length - made.keys > (E.thisKeys ? E.thisKeys.split(' ').length : 1)) return;
   const from = bol(b.rope, b.pt), to = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
   if (b.rope.slice(from, to) === made.text) Ed.deleteText(b, from, to);
 }
@@ -871,14 +871,16 @@ D('evil--line-opened', '[START]', 'Tell the Insert session that a command just m
   return false;
 });
 function leaveInsert(b: EdBuffer) {
-  dropIndentation(b);
-  const ins = E.ins; E.ins = null;
+  const ins = E.ins; E.ins = null; // the session is over, also when something below is refused
   let keepPoint = false;
   try {
-    if (ins?.finish) {
-      const current = ins.finish.origin === insertOrigin && ins.buffer === b;
-      keepPoint = truthy(L.callProc(ins.finish.callback, [current]));
-      if (!current) Ed.message('Insert session cancelled: its window changed');
+    try { dropIndentation(b, ins); }
+    finally {
+      if (ins?.finish) {
+        const current = ins.finish.origin === insertOrigin && ins.buffer === b;
+        keepPoint = truthy(L.callProc(ins.finish.callback, [current]));
+        if (!current) Ed.message('Insert session cancelled: its window changed');
+      }
     }
   } finally {
     const point = b.pt;
