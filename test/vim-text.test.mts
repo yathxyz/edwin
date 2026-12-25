@@ -344,6 +344,15 @@ test('a line whose start or end narrowing hides is not trimmed, transposed or in
   assert.equal(d.text, 'one two\n  three\n');
 });
 
+test('comment-line leaves a line alone whose start narrowing hides', () => {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b);
+  Ed.insertText(b, '(display "a ;; b")\n');
+  ed.eval('(scheme-mode) (narrow-to-region 13 20) (goto-char 13)');
+  assert.throws(() => ed.eval('(comment-line 1)'), /Args out of range/i);
+  assert.equal(b.text, '(display "a ;; b")\n');
+});
+
 test('line-end-position, line-beginning-position, bolp and eolp stay in the narrowed text', () => {
   ed.eval('(switch-to-buffer "narrow positions") (insert "abcdef\nghi") (narrow-to-region 3 5) (goto-char 4)');
   assert.deepEqual(ed.L.arr(ed.eval('(list (line-beginning-position) (line-end-position) (bolp) (eolp))')), [3, 5, false, false]);
