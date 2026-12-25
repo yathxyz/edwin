@@ -286,6 +286,9 @@ test('configured notes parse and grep do not read protected names or existing al
   const grep = { t: 'grep' as const, files, source: 'Ordinary|Fixture', flags: '', excludeLinks: false, max: 10 };
   assert.deepEqual(notes.syncJob(grep).hits.map(hit => hit[0]), [ordinary.id]);
   assert.deepEqual((await notes.job(grep)).hits.map(hit => hit[0]), [ordinary.id]);
+  // A search that nobody waits for any more must not answer the next one.
+  notes.syncPort.postMessage({ ...grep, source: 'Nowhere', jobId: 0 });
+  assert.deepEqual(notes.syncJob(grep).hits.map(hit => hit[0]), [ordinary.id]);
 });
 
 test('configured startup refuses storage aliases before any store write', async t => {
