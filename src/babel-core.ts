@@ -443,7 +443,7 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
       const lang = info[1].toLowerCase(), attrs: Record<string, AttrValue> = Object.create(null);
       let error = closer ? '' : 'Unclosed Org source block';
       if (subtreeHeaders.has('') || subtreeHeaders.has(lang)) error = 'Unsupported inherited Org header arguments';
-      const words = tokens(header + ' ' + info[2]);
+      const words = tokens(info[2] + ' ' + header); // a #+header: row counts more than the block's own row
       for (let n = 0; n < words.length;) {
         const key = words[n++].toLowerCase(), raw = words[n];
         if (!key.startsWith(':') || !raw || raw.startsWith(':')) { error = `Unsupported Org header ${key}`; continue; }

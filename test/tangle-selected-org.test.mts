@@ -161,6 +161,11 @@ test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named tex
   assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
 });
 
+test('An Org #+header: row counts more than the arguments of the block below it, and the last row most', () => {
+  assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+header: :tangle b.txt\n${orgBlock('in')}`), { 'b.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+header: :tangle no\n${orgBlock('in')}`), {});
+});
+
 test('Org headings are read as Org reads them, or a block in use would be left out', () => {
   const titles = (todo: string, words: string[], expected: Record<string, string>) => {
     for (const title of words) assert.deepEqual(orgFiles(`${title}\n${orgBlock('in')}${todo}`), expected, title);
