@@ -40,6 +40,10 @@ The rest:
 - Many edge cases do what Vim does: words, paragraphs and `cl` at empty lines and at the last line, `x`, `r` and `R` on emoji and
   accents, `e` at the last emoji of a word, `gv` and `.` after a selection, also when lines were added, deleted or moved, `p` over
   selected lines, `v $` on the last line and at every cursor.
+- A Visual block that crosses a short line keeps its columns; `d` and `c` could take text left of it. In a block `D`, `X` and `C`
+  act to the ends of its lines, `Y` copies the block, and `p` puts text on every row. The cursor ends where Vim leaves it.
+- `P` over a selection leaves the registers alone, so the same text can be put again; `p` still keeps what it replaces. `gJ` works
+  on a selection, and `v l` reaches the line break.
 - `C-a` keeps leading zeros and knows `0x`, `0b` and `-0x`. A deletion of nothing leaves the registers alone.
 - `:d 3`, `:y a 3`, `:,3d` and `:$pu` take their counts and addresses, `:m` takes marks along and works in
   `:g`, `:m` and `:t` keep CR LF line ends, and patterns know `\V`, `\M`, `\n*`, a plain `*`, `^` or `$` where Vim has one, `\u`
@@ -64,9 +68,14 @@ The rest:
 
 - Saving keeps a file's owner, group and access list; where a new file could not have them, the file is written in place.
 - A file changed on disk while you edit it is no longer merged so that two lines run together at its end.
-- Unsaved edits are still recovered after their file or its folder was renamed in Dired.
-- A copy in Dired that fails leaves nothing under the new name, and in a folder called `~` new, renamed and copied files stay there.
-- Auto-saving a file over SSH goes on after a connection was lost in the middle of an auto-save.
+- Two Edwins that save the same file at the same moment no longer lose one of the saves (Linux).
+- A file that has to be written in place has its text in the recovery record first.
+- Unsaved edits are still recovered after their file or its folder was renamed in Dired. Moving a relative link there keeps the open
+  buffer and its edits with their file.
+- A copy in Dired appears under its name only when it is complete; one that fails leaves nothing behind. In a folder called `~` new,
+  renamed and copied files stay there, also when you erase back in the path.
+- Auto-saving a file over SSH goes on after a connection was lost in the middle of an auto-save, and never overwrites or removes a
+  recovery copy that somebody else went on with.
 - NixOS: edwind no longer starts for system accounts, where it failed for want of a home and with it the switch to a new system.
 
 **Notes and Org**
