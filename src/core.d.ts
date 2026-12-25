@@ -1572,7 +1572,9 @@ interface EdState {
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
   ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null;
-    replaced: EdReplaced[] } | null;
+    replaced: EdReplaced[];
+    /* the blanks a command put on a new line, and how many keys had been typed then: gone again if nothing follows */
+    indented: { text: string; keys: number } | null } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;

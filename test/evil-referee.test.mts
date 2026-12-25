@@ -115,6 +115,18 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ "', 'o C-w DEL ESC', ' ‸"'],
     ['⏎ ‸a', 'I C-w SPC ESC', '⏎‸ a'],
   ],
+  'indentation is not left on an empty line': [
+    ['‸⇥⏎', 'o ESC', '⇥⏎‸⏎'],
+    ['‸ ⏎', 'o RET ESC', ' ⏎⏎‸⏎'],
+    [' ‸a⏎', 'C RET ESC', ' ⏎‸⏎'],
+    ['‸ ', 'O RET ESC', '⏎‸⏎ '],
+    ['‸ ⏎', 'c c ESC', '‸⏎'],
+    ['‸ ⏎', 'A RET ESC', ' ⏎‸⏎'],
+  ],
+  'r RET takes the blanks after it': [
+    ['‸  ⏎', 'r RET', '⏎‸⏎'],
+    ['⇥‸a⏎', 'r RET', '⇥⏎‸⏎'],
+  ],
   'insert: C-t and C-d go to whole steps': [
     ['‸', 'i C-t ESC', ' ‸ '],
     ['‸   a', 'I C-t ESC', '   ‸ a'],

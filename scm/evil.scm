@@ -838,6 +838,7 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
                   (if (< column (string-length blanks)) (substring blanks 0 column) blanks)))
         (prefix (lisp-newline-prefix))
         (pair (evil--between-pair?)) (start #f))
+    (evil--drop-indentation)
     (set! start (point))
     (cond ((lisp-buffer?) (%insert-line-break) (insert prefix) (lisp-indent-line))
           ((syntax-indent-line)
@@ -886,7 +887,8 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
       (let ((indent (evil--line-indentation)))
         (%insert-line-break)
         (unless (syntax-indent-line) (insert indent))))
-  (evil-insert-state count #t))
+  (evil-insert-state count #t)
+  (evil--line-opened))
 
 (evil-define-command (evil-open-above count)
   "Open a new line above this one and insert there (O)."
@@ -897,7 +899,8 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
     (cond ((lisp-buffer?) (lisp-indent-line))
           ((syntax-indent-line))
           (else (insert indent))))
-  (evil-insert-state count #t))
+  (evil-insert-state count #t)
+  (evil--line-opened))
 
 (evil-define-command (evil-insert-resume count)
   "Insert where Insert state was last left (gi)."

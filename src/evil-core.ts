@@ -823,7 +823,7 @@ function enterInsert(b: EdBuffer, count?: number, open?: boolean, finish: EdInse
   cancelInsert();
   if (stateOf(b) === 'visual') setState(b, 'normal');
   setState(b, 'insert');
-  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [] };
+  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null };
 }
 function cancelInsert() {
   const ins = E.ins; E.ins = null;
@@ -842,13 +842,24 @@ D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. C
 D('evil-replace-state', '&optional COUNT', 'Enter Replace state: typed characters overwrite the text.', ([c]: SchemeValue[]) => {
   const b = cur(); enterInsert(b, optNum(c, 1), false); b.evilState = 'replace'; E.echo = ECHO.replace; return false;
 });
+/* A new line's blanks go again when Insert state is left, or RET typed, with nothing typed after them. */
+function dropIndentation(b: EdBuffer) {
+  const made = E.ins?.indented;
+  if (!made || E.ins!.keys.length - made.keys > (E.thisKeys ? E.thisKeys.split(' ').length : 1)) return;
+  const from = bol(b.rope, b.pt), to = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
+  if (b.rope.slice(from, to) === made.text) Ed.deleteText(b, from, to);
+}
+D('evil--drop-indentation', '', 'Take away the blanks of the line at point if a command put them there and nothing was typed since.', () => { dropIndentation(cur()); return false; });
 D('evil--line-opened', '[START]', 'Tell the Insert session that a command just made the line at point, in Replace state with the text from START to point.', ([start]: SchemeValue[]) => {
   const b = cur(), ins = E.ins;
   if (!ins) return false;
+  const text = b.rope.slice(bol(b.rope, b.pt), Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)));
+  ins.indented = /^[ \t]+$/.test(text) ? { text, keys: ins.keys.length } : null;
   if (stateOf(b) === 'replace' && !L.absent(start)) for (let at = num(start) - 1; at < b.pt; at++) ins.replaced.push({ at, old: null });
   return false;
 });
 function leaveInsert(b: EdBuffer) {
+  dropIndentation(b);
   const ins = E.ins; E.ins = null;
   let keepPoint = false;
   try {
