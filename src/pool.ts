@@ -406,7 +406,6 @@ function workerMain(self: PoolRealm, limits: PoolLimits) {
     if (S && e instanceof S.SchemeError) return { kind: e.kind === 'scheme-interrupt' ? 'thread-timeout' : e.kind, message: e.message, irritants: e.irritants.map(encodeSafe) };
     if (S && e instanceof S.Raise) return { kind: 'raise', message: S.errorMessage(e), obj: encodeSafe(e.obj) };
     if (e instanceof RangeError) return { kind: 'error', message: 'Stack overflow' };
-    if (S && e instanceof S.Escape) return { kind: 'error', message: 'Escape procedure called outside its extent' };
     return { kind: 'job-error', message: e && e.message !== undefined ? e.message : String(e), stack: e && e.stack };
   }
   /* Typed arrays and ArrayBuffers up to two levels deep in VAL are transferred, not copied. */
@@ -943,7 +942,6 @@ function asCondition(e: unknown): PoolErr {
   if (e instanceof SchemeError) return e;
   if (e instanceof S.Raise) return new SchemeError('raise', S.errorMessage(e), [e.obj]);
   if (e instanceof RangeError) return mkErr('error', 'Stack overflow');
-  if (e instanceof S.Escape) return mkErr('error', 'Escape procedure called outside its extent');
   const err = mkErr('job-error', e && (e as Error).message !== undefined ? (e as Error).message : String(e));
   if (e instanceof Error && e.stack) err.stack = e.stack;
   return err;
