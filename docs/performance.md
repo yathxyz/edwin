@@ -394,8 +394,7 @@ How long the parse and the colours of the first 50 lines hold the keys, and when
   all, so the files a session restores without showing them wait for nothing and hold up nothing; the file just
   shown waits for the one parse that is running.
 - A first parse that takes the thread more than 20 s is given up for good: the text stays plain until it is opened again.
-- A block of code in a note is parsed the same way, but is waited for when more blocks are shown than trees are
-  kept (32), in the view of one block, and in an agent's text; a block is at most 32 Ki characters.
+- A block of code in a note is at most 32 Ki characters, so its first parse is waited for, as before.
 
 ### One very long line
 

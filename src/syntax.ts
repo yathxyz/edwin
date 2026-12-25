@@ -191,21 +191,19 @@ const LISP_DIALECTS: Partial<Record<string, string>> = {
    text, so a block that moved (an edit above it) or that another buffer also has is not parsed again; a block
    edited in place (the same buffer, its body at the same position) tells its old tree of the edit, as a buffer's
    tree is told. A block whose parse failed is kept as failed (tree null) until it is pushed out, so it is
-   not parsed again on every draw. A block over BLOCK_MAX characters is not highlighted.
-
-   A new block's parse is waited for (BLOCK_MAX bounds it) in two cases. When a tree drawn less than BLOCK_AGE ms ago
-   must make room: more blocks shown at once than are kept would else push each other out as their trees come, with a
-   redraw each time, for ever. And in a buffer that is not in the list: changed cannot reach what was made from it (an
-   agent's prose). */
-const BLOCK_TREES = 32, BLOCK_MAX = 32 * 1024, BLOCK_AGE = 10_000;
-type BlockTree = { syn: EdHostSyntax; grammar: string; text: string; tree: number | null; b: EdBuffer; body: number; at: number };
+   not parsed again on every draw. A block over BLOCK_MAX characters is not highlighted, so a new block's parse is
+   short and is waited for: more blocks shown at once than are kept would else push each other out as their trees
+   come, with a redraw each time, for ever; and changed cannot reach a buffer that is not in the list (an agent's
+   prose). */
+const BLOCK_TREES = 32, BLOCK_MAX = 32 * 1024;
+type BlockTree = { syn: EdHostSyntax; grammar: string; text: string; tree: number | null; b: EdBuffer; body: number };
 const blocks = new Map<string, BlockTree>();
 function forgetBlock(key: string, k: BlockTree) {
   blocks.delete(key);
   if (k.tree !== null) k.syn.free(k.tree);
 }
 function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string, text: string) {
-  const key = grammar + '\u0000' + text, now = Date.now();
+  const key = grammar + '\u0000' + text;
   let k = blocks.get(key);
   if (k && k.syn !== syn) { forgetBlock(key, k); k = undefined; }
   if (k) {
@@ -214,7 +212,7 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
     let old: BlockTree | undefined;
     for (const [ok, o] of blocks)
       if (o.b === b && o.body === body && o.grammar === grammar && o.syn === syn && o.tree !== null) { old = o; blocks.delete(ok); break; }
-    k = { syn, grammar, text, tree: null, b, body, at: now };
+    k = { syn, grammar, text, tree: null, b, body };
     if (old) {
       let pre = 0;
       const n = Math.min(old.text.length, text.length);
@@ -226,13 +224,9 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
         k.tree = old.tree;
       } catch (e) { syn.free(old.tree!); /* refused: a whole parse below */ }
     }
-    if (k.tree === null) {
-      const oldest = blocks.size >= BLOCK_TREES ? blocks.values().next().value : undefined;
-      const wait = !!oldest && now - oldest.at < BLOCK_AGE || !Ed.E.buffers.includes(b);
-      try { k.tree = syn.parse(grammar, text, wait); } catch (e) { /* kept as failed */ }
-    }
+    if (k.tree === null) try { k.tree = syn.parse(grammar, text, true); } catch (e) { /* kept as failed */ }
   }
-  k.b = b; k.body = body; k.at = now;
+  k.b = b; k.body = body;
   blocks.set(key, k);
   for (const [ok, o] of blocks) {
     if (blocks.size <= BLOCK_TREES) break;

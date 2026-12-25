@@ -580,22 +580,18 @@ test('Markdown fences: an edit in a block crosses to its tree; a block moved or 
   hl = null;
 });
 
-test('Markdown fences: blocks whose first parse goes on in the host get their faces, and the drawing ends, with more of them than trees are kept too', t => {
+test('Markdown fences: the first parse of a block is waited for: its faces are there at once, with more blocks than trees are kept too', () => {
   host.syntax = syntax; reset(); slow = true;
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   try {
     hl = wordsQuery(['def']);
     for (const count of [3, 40, 100]) {
-      t.mock.timers.tick(60_000);
       const b = inMode('markdown-mode', Array.from({ length: count }, (_, i) => `~~~python\ndef slow${count}_${i}(): pass\n~~~\n`).join(''));
       const other = inMode('markdown-mode', b.text.replaceAll('slow', 'other'));
-      const got: number[] = [];
-      settle(() => { got.push(blockFaces(b).length, blockFaces(other).length); });
-      assert.ok(got[0] < count, 'plain at first');
-      assert.deepEqual(got.slice(-2), [count, count]);
+      const frames = settle(() => assert.deepEqual([blockFaces(b).length, blockFaces(other).length], [count, count]));
+      assert.equal(frames, 1);
       assert.ok(liveTrees().filter(t => /slow|other/.test(t.text)).length <= 32);
     }
-    // What nothing draws again has its faces at once: a buffer not in the list.
+    // Nothing would draw a buffer that is not in the list again.
     const b = Ed.newFileBuffer(' *not listed*');
     b.rope.reset('~~~python\ndef unlisted(): pass\n~~~\n'); b.mode = 'markdown-mode';
     assert.deepEqual(blockFaces(b), [[KW, 'def']]);

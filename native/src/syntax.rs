@@ -843,7 +843,11 @@ pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<(), String> 
             p.since.push(edit);
         }
         let Some(tree) = &mut p.tree else {
-            p.refused &= p.job.is_none(); // Given up stays so.
+            if p.job.is_some() {
+                p.refused = false;
+            } else if !p.refused {
+                s.post(id, false); // There was no thread before.
+            } // Else given up, and stays so.
             return Ok(());
         };
         tree.edit(&edit);
