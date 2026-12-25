@@ -2720,7 +2720,9 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
   return entry;
 }
 /* The version from which the log is needed to undo what is being done now. */
-function undoFloor(b: EdBuffer) { return Math.min(b.pin, b.pendingUndo?.ver ?? Infinity, sideUndo.get(b)?.before.ver ?? Infinity); }
+function undoFloor(b: EdBuffer) {
+  return Math.max((b as Buffer)._history?.ver ?? -1, Math.min(b.pin, b.pendingUndo?.ver ?? Infinity, sideUndo.get(b)?.before.ver ?? Infinity));
+}
 function moveRestriction(b: EdBuffer, pos: number, del: number, ins: number) {
   const q = b.restriction;
   if (!q) return;
@@ -3101,7 +3103,7 @@ function finishSideEdit(b: EdBuffer, end?: EdSnap) {
   const side = sideUndo.get(b);
   if (!side) return;
   sideUndo.delete(b);
-  const { before } = side;
+  const before = unrecorded(b, side.before);
   if (end && end.ver <= before.ver) return; // all of it belongs to the step that begins at END
   if (end || changedSince(b, before.ver)) recordUndo(b, before, false, undefined, end);
   else advanceNeutralHistory(b, before);
@@ -3497,7 +3499,7 @@ function backupSource(b: EdBuffer): CheckedSource {
   const before = snap(b), scope = cursorUndoScope.get(b);
   before.cursors = globalThis.EdCursors?.snapshot(b);
   before.cursorEdits = [];
-  const base = b.pendingUndo ?? scope;
+  const begun = b.pendingUndo ?? scope, base = begun && unrecorded(b, begun);
   const earlier = base && base.ver < before.ver && changedSince(b, base.ver)
     ? { ...base, cursorEdits: undoEntries(b, base.ver, before.ver) } : undefined;
   if (earlier) earlier.cursorUnits = earlier.cursorEdits.reduce(undoEntryUnits, 0);
@@ -3638,7 +3640,7 @@ class LocalTextTransaction {
     if (move) move();
     else for (const { b, before, earlier, scope, edge } of this.sources.values()) {
       if (earlier) recordUndo(b, earlier, false, undefined, before);
-      else if (b.pendingUndo || scope) advanceNeutralHistory(b, (b.pendingUndo ?? scope)!, before.ver);
+      else if (b.pendingUndo || scope) advanceNeutralHistory(b, unrecorded(b, (b.pendingUndo ?? scope)!), before.ver);
       b.pendingUndo = null;
       recordUndo(b, before, false, edge);
       if (link) {
@@ -3726,10 +3728,10 @@ function publishWorkspace(plans: WorkspacePlan[], validate?: () => void, beforeP
 }
 /* An edit from elsewhere can take the character that Normal state's point was on; a command puts point right as it ends. */
 function settlePoint(b: EdBuffer) { if (!E.running && !b.visual) hooks.clampPoint?.(b); }
-/* TAIL: point was at the end of the text before, and goes on following it. */
+/* TAIL: point was at the end of the text before, and goes on following what others append. */
 function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string, tail = false) {
   if (!out.length) return;
-  if (origin !== 'local' && !tail) settlePoint(b);
+  if (origin !== 'local' && !(tail && b.pt === b.rope.length && out.every(([, del]) => !del))) settlePoint(b);
   hooks.excerptChanged?.(b, out);
   globalThis.EdCursors?.edited(b);
   hooks.applied?.(b, out, origin);
@@ -3747,7 +3749,7 @@ function undoEntries(b: EdBuffer, from: number, to: number) {
 const undoEntryUnits = (total: number, entry: EdLogEntry) => total + entry.del.length + entry.ins.length + ENTRY_UNITS;
 /* Refuse an atomic edit of UNITS that would make the step it belongs to too large, before it changes anything. */
 function checkAtomicUndo(b: EdBuffer, units: number) {
-  const capture = cursorUndoScope.get(b) ?? sideUndo.get(b)?.before, from = capture && (b.pendingUndo ?? capture).ver;
+  const capture = cursorUndoScope.get(b) ?? sideUndo.get(b)?.before, from = capture && unrecorded(b, b.pendingUndo ?? capture).ver;
   const most = (b as Buffer)._logUnits + b.log.length * ENTRY_UNITS;
   if (from !== undefined && units + most > LOG_KEPT) units = undoEntries(b, from, b.ver).reduce(undoEntryUnits, units);
   if (units > LOG_KEPT) signal('user-error', 'Atomic edit exceeds the undo budget');
@@ -6762,7 +6764,7 @@ function historyAt(b: Buffer, base: EdSnap) {
   if (!h || h.ver !== base.ver) {
     h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1);
   }
-  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null, initialVersion: base.ver }, e => {
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified && h.savedVer !== base.ver, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined; e.link = undefined;
   });
   return h;
@@ -6773,11 +6775,10 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   finishSideEdit(b, before);
   const scope = cursorUndoScope.get(b);
   // What the running command changed before this step.
-  if (scope && Math.max(scope.ver, (b as Buffer)._history?.ver ?? -1) < before.ver)
+  if (scope && unrecorded(b, scope).ver < before.ver)
     recordUndo(b, { ...scope, cursorEdits: undefined, cursorUnits: undefined }, false, undefined, before);
   const at = end ?? b, whole = before, prior = (b as Buffer)._history;
-  // A reset, a save or a timer in the middle of the command made a step up to there: this is the rest.
-  if (prior && prior.ver > before.ver) before = { ...before, ver: prior.ver, modified: prior.savedVer !== prior.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
+  before = unrecorded(b, before);
   const n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
   if (n <= 0) return;
   const captured = before.cursorEdits;
@@ -6799,7 +6800,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     h.typeRun = timerActive || excerpt ? SELF_INSERT_LIMIT : 0;
     if (before === whole) {
       node.data.mark = before.mark;
-      node.data.modified = before.modified;
+      node.data.modified = before.modified && h.savedVer !== before.ver;
     }
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
@@ -6846,12 +6847,17 @@ function flushPendingUndo(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot move undo history inside a checked change hook');
   const p = b.pendingUndo; b.pendingUndo = null;
   if (!p) return;
-  const kept = keptSince(b, p);
-  if (changedSince(b, kept)) recordUndo(b, p, false);
-  else advanceNeutralHistory(b, { ...p, ver: kept });
+  const from = unrecorded(b, p);
+  if (changedSince(b, from.ver)) recordUndo(b, from, false);
+  else advanceNeutralHistory(b, from);
 }
-/* The version from which the change since BEFORE has no step yet: a timer may have made steps meanwhile. */
-function keptSince(b: EdBuffer, before: EdSnap) { return Math.max(before.ver, (b as Buffer)._history?.ver ?? -1); }
+/* BEFORE, or a later place up to which the change since has steps, or is to have none: a reset, a save, an undo or a timer
+   came in the middle of the command. */
+function unrecorded(b: EdBuffer, before: EdSnap): EdSnap {
+  const h = (b as Buffer)._history;
+  return !h || h.ver <= before.ver ? before :
+    { ...before, ver: h.ver, modified: h.savedVer !== h.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
+}
 const UNDO_INSIDE = 'Cannot undo inside a command that has already changed the text';
 function localTree(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot access undo history inside a checked change hook');
@@ -6946,7 +6952,7 @@ function checkoutLinked(link: WorkspaceLink, undo: boolean, abort?: { readonly a
     } };
   });
   publishWorkspace(members.map(m => m.plan), () => { for (const m of members) m.check(); }, undefined, replay,
-    () => { for (const m of members) m.move(); movedHistory(); });
+    () => { for (const m of members) m.move(); });
 }
 /* Where the undo of a change from S to E puts point: back at ORIGIN, where it was before the command, if that is on a
    line of the change or next to one; else at the change itself, so that one out of sight is shown. */
@@ -6956,7 +6962,7 @@ function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: n
   const line = r.lineOf(origin), last = r.lineOf(e > s && r.at(e - 1) === '\n' ? e - 1 : e);
   return line >= r.lineOf(s) - 1 && line <= last + 1 ? origin : Math.min(change, r.length);
 }
-/* The command makes no step of a move through the history. A timer's edits in other texts keep theirs. */
+/* The command makes no step of a move through a shared history. A timer's edits in other texts keep theirs. */
 function movedHistory() { if (!timerActive) E.noUndo = true; }
 function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }) {
   checkReplayWrite(b);
@@ -7030,7 +7036,6 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
   if (cursors) globalThis.EdCursors?.restore(b, cursors);
-  movedHistory();
   // The replay is already represented by the tree move. Any edits from its
   // notifications are a new change at the destination, not part of that move.
   const before = snap(b), pin = b.pin;
@@ -7484,14 +7489,14 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false, typing = true) 
   if ((failed || before.checkedWorkspace) && b.ver === before.ver) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
   if (b.ver === before.ver && !b.pendingUndo) return;
-  if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
+  if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo && unrecorded(b, before).ver < b.ver) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
-  const kept = keptSince(b, base);
-  if (changedSince(b, kept)) {
+  const from = unrecorded(b, base);
+  if (changedSince(b, from.ver)) {
     const self = intern('self-insert-command');
     recordUndo(b, base, typing && !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
-  } else advanceNeutralHistory(b, { ...base, ver: kept });
+  } else advanceNeutralHistory(b, from);
 }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),

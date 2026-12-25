@@ -490,7 +490,7 @@ function* withSaveStage<T>(real: string, anchor: string, checkParent: DirectoryC
   } finally {
     // Keep an opened directory pinned through the identity check and removal.
     try { binding(true); fs.rmdirSync(name); }
-    catch (e) { if (done) throw e; } // else the first error says what went wrong
+    catch (e) { if (done || e.code !== 'ENOTEMPTY') throw e; } // the first error says why another file is in it
     finally { if (fd !== undefined) fs.closeSync(fd); }
   }
 }

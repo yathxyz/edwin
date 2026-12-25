@@ -498,6 +498,53 @@ test('a second timer in an insertion keeps the step in which a command took back
   assert.equal(b.text, 'yb');
   for (const text of ['ab', 'xb', 'ab', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
 });
+test('a command or a callback that undoes and then writes keeps a step of what it wrote, and the redo', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e undo-write.txt\n'); const b = E.current;
+  for (const [i, run] of [(f: () => void) => Ed.runCallback(f), async (f: () => void) => {
+    L.D('undo-write-act', '[INTERACTIVE]', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (undo-write) "Act." (interactive) (undo-write-act))'); await Ed.runCommand(L.intern('undo-write'));
+  }].entries()) {
+    await insert('ia'); const was = b.text;
+    await run(() => { Ed.undoStep(b); Ed.insertText(b, 'x'); });
+    const now = b.text; assert.match(now, /x/, 'run ' + i);
+    Ed.undoStep(b); assert.equal(b.text, was.replace('a', ''));
+    assert.deepEqual(tree.nodes(b).filter(n => n.parent === tree.current(b)).length, 2);
+    Ed.redoStep(b); assert.equal(b.text, now);
+  }
+});
+test('a checked edit after a command that took back what a timer wrote in an insertion keeps the steps before', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e checked-insert.txt\n'); const b = E.current; await insert('iab');
+  let go = () => {};
+  const put = (ch: string) => { Ed.editText(b, 0, 1, ch); b.modified = true; };
+  L.D('checked-insert-act', '[INTERACTIVE]', 'Act.', () => new Promise<false>(resolve => { go = () => { put('a'); resolve(false); }; }));
+  ed.eval('(define-command (checked-insert) "Act." (interactive) (checked-insert-act))');
+  await ed.keys('i'); const done = Ed.runCommand(L.intern('checked-insert')); await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => put('x')); go(); await done;
+  Ed.applyWorkspaceOps([{ b, ops: [[0, 1, 'z']] }], null); assert.equal(b.text, 'zb'); await ed.keys('ESC');
+  const texts = []; while (b.text) { Ed.undoStep(b); texts.push(b.text); }
+  assert.deepEqual(texts, ['ab', 'xb', 'ab', '']);
+});
+test('a history cleared in the middle of a command: the saved text stays saved, and the rest is a step', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e cleared-middle.txt\n'); const b = E.current; await insert('iab');
+  const act = async (f: () => void) => {
+    L.D('cleared-act', '[INTERACTIVE]', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (cleared) "Act." (interactive) (cleared-act))'); await Ed.runCommand(L.intern('cleared'));
+  };
+  await act(() => { Ed.markSaved(b); Ed.clearUndo(b); Ed.insertText(b, 'c'); });
+  assert.equal(b.modified, true); Ed.undoStep(b); assert.deepEqual([b.text.length, b.modified], [2, false]);
+  // In a text beside the command's own.
+  await ed.type(':e cleared-other.txt\n'); const other = E.current; await insert('ia'); await ed.type(':e cleared-middle.txt\n');
+  await act(() => { Ed.editText(other, 1, 0, 'b'); Ed.clearUndo(other); Ed.editText(other, 1, 1, ''); });
+  assert.equal(other.text, 'a'); Ed.undoStep(other); assert.equal(other.text, 'ab');
+  // What was forgotten does not count.
+  const big = 'x'.repeat(40 * 1024 * 1024);
+  await act(() => { Ed.insertText(b, big); Ed.clearUndo(b); Ed.insertText(b, big.slice(0, 25 * 1024 * 1024)); });
+  assert.equal(b.rope.length, 65 * 1024 * 1024 + 2); Ed.undoStep(b); assert.equal(b.rope.length, 40 * 1024 * 1024 + 2);
+});
+
 test('undo to where a command cleared the history does not count as saved', async () => {
   const { Ed, E, L } = ed;
   await ed.type(':e cleared.txt\n'); await insert('ia'); await ed.keys('C-x C-s'); const b = E.current;
