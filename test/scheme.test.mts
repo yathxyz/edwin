@@ -169,6 +169,13 @@ describe(`Edwin Scheme (${MODE})`, () => {
                        v)`), '#(1 2)');
   });
 
+  test('a binding of several values wants as many as it names', () => {
+    for (const form of ['(receive (a b) (values 1) a)', '(receive (a) (values 1 2) a)', '(receive (a b . c) 1 a)',
+      '(let-values (((a) 1) ((b c) (values 1 2 3))) a)', '(let () (define-values (a b) (values 1)) a)', '(define-values (dv1 dv2) 1)',
+    ]) throwsKind(form, 'wrong-number-of-arguments');
+    assert.equal(ev('(list (receive (a . b) 1 (list a b)) (receive a (values) a) (let-values ((() (values)) ((x) 2)) x))'), '((1 ()) () 2)');
+  });
+
   test('string searches, padding and joining at their edges', () => {
     const cases = [
       ['(list (string-index "a😀b" #\\😀) (string-index "a😀b" #\\b) (string-rindex "😀a😀" #\\😀) (string-rindex "😀a" #\\😀))', '(1 3 3 0)'],
