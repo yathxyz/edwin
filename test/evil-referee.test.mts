@@ -823,3 +823,26 @@ test(':g with :normal changes nothing and names the command when one may not run
     assert.match(E.echo, new RegExp(`^${name} is not available`));
   }
 });
+
+test('a change of case is one undo step with marks in it, and 1 MB with every mark set takes no time', async () => {
+  const letters = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'], text = 'word and word. '.repeat(70_000);
+  await run([`‸${text}`, 'ESC', '']);
+  const b = E.current, places = letters.map((_, i) => 1 + i * 20_011);
+  letters.forEach((m, i) => { b.marks[m] = places[i]; });
+  const kept = (what: string) => assert.deepEqual(letters.map(m => b.marks[m]), places, what);
+  for (const change of ['g U G', 'v G r x', 'g ~ G']) {
+    b.pt = 0;
+    const start = performance.now();
+    await keys(change);
+    assert.ok(performance.now() - start < 3000, `${change}: ${Math.round(performance.now() - start)} ms`);
+    assert.notEqual(b.text, text); kept(change);
+    await keys('u');
+    assert.equal(b.text, text, `one undo of ${change}`); kept(`undo of ${change}`);
+    await keys('C-r'); kept(`redo of ${change}`); await keys('u');
+  }
+  b.mark = 0; b.pt = text.length; b.markActive = true;
+  await keys('M-x u p c a s e - r e g i o n RET');
+  assert.equal(b.text, text.toUpperCase());
+  await keys('u');
+  assert.equal(b.text, text);
+});
