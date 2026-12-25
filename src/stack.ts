@@ -49,7 +49,12 @@ function rewrite(key: string, update: (value: string | null) => string) {
     } else storage.set(key, update(storage.get(key))); // The in-process Node host is synchronous.
   } catch (e) { console.error(e); }
 }
-const flushAll = () => { for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } } };
+let leaving = false;
+const flushAll = () => {
+  leaving = true;
+  for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } }
+  leaving = false;
+};
 host.onSuspend(flushAll);
 
 L.defvar('savehist-mode', true, 'Non-#f keeps the minibuffer histories (M-x, files, buffers, ex, search) across reloads.');
@@ -179,6 +184,11 @@ function storedRecent(text: string | null): string[] | null {
   const v = parseStore('recentf', text, []);
   return Array.isArray(v) ? [...new Set((v as unknown[]).filter(storable))].slice(0, STORE_MAX_ENTRIES) : null;
 }
+/* A page that closes does not see its transaction through: it leaves the result in the cache, which the next page reads. */
+function rewriteStore(key: string, update: (value: string | null) => string) {
+  if (leaving && host.asyncFiles) host.storage.set(key, update(host.storage.get(key)));
+  rewrite(key, update);
+}
 const putPlaces = (entries: Iterable<[string, number]>) => { for (const [f, pt] of entries) { places.delete(f); places.set(f, pt); } };
 persistent(() => {
   let p: [string, number][] | null, r: string[] | null;
@@ -205,7 +215,7 @@ let placesMax = STORE_MAX_ENTRIES, recentMax = STORE_MAX_ENTRIES;
 const savePlaces = later(() => {
   const added = newPlaces;
   newPlaces = new Map();
-  rewrite('edwin:places', text => {
+  rewriteStore('edwin:places', text => {
     putPlaces(storedPlaces(text) ?? []); putPlaces(added);
     /* Drop files deleted from the store and not open in a buffer, then the oldest past the limit and past what fits. */
     if (!fsys() && !host.asyncFiles) {
@@ -224,7 +234,7 @@ const savePlaces = later(() => {
 const saveRecent = later(() => {
   const added = [...newRecent].reverse(), gone = forgotten;
   newRecent = new Set(); forgotten = new Set();
-  rewrite('edwin:recentf', text => {
+  rewriteStore('edwin:recentf', text => {
     const all = [...new Set([...added, ...storedRecent(text) ?? [], ...recent])].filter(f => !gone.has(f)).slice(0, recentMax);
     all.length = Math.min(all.length, fitting(all));
     mem.set('recentf', all);
