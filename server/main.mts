@@ -26,7 +26,7 @@ import { Client } from './session.mts';
 import { WriterIssuer, writerKeyDir } from './writer-identity.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
 import { ProtoError } from './proto.mts';
-import { legacyMixedText, readText, sha256 } from './files.mts';
+import { legacyMixedText, readText, sha256, writeAtomic } from './files.mts';
 import * as imageModule from './image.mts';
 import * as notesModule from './notes.mts';
 import * as threadsModule from './threads.mts';
@@ -359,7 +359,8 @@ export class Server {
       for (const m of [...this.modules].reverse()) if (m.shutdown) { try { await m.shutdown(this); } catch (e) { this.log.error('shutdown', { module: m.name || '?', error: e.message }); } }
       await this.buffers.shutdown();
       ((globalThis as typeof globalThis & { EdPool: { shutdown(): void } }).EdPool).shutdown();
-      try { this.Ed.host.suspend(); } catch (e) { /* storage flush is best effort */ }
+      try { this.Ed.host.suspend(); } catch (e) { this.log.error('suspend', { error: e.message }); }
+      this.Ed.host.storage.flush?.();
       if (!this.auth.agent || this.net) removeLocalEndpoint(this.cfg.socket);
     } finally {
       if (this.releasePromptWriter) await this.releasePromptWriter();
@@ -528,7 +529,7 @@ function fileStorage(file: string, log: Log, agent?: AgentAuthority) {
   }
   try { map = new Map(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch (e) { if (e.code !== 'ENOENT') log.warn('storage', { error: e.message }); }
   let timer: NodeJS.Timeout | null = null;
-  const flush = () => { timer = null; try { fs.writeFileSync(file, JSON.stringify(Object.fromEntries(map)), { mode: 0o600 }); } catch (e) { log.warn('storage', { error: e.message }); } };
+  const flush = () => { timer = null; try { writeAtomic(file, JSON.stringify(Object.fromEntries(map))); } catch (e) { log.warn('storage', { error: e.message }); } };
   const schedule = () => { if (!timer) timer = setTimeout(flush, 500); };
   return { get: (k: string) => (map.has(k) ? map.get(k) : null), set: (k: string, v: unknown) => { map.set(k, String(v)); schedule(); return true; }, remove: (k: string) => { map.delete(k); schedule(); }, keys: () => [...map.keys()], flush };
 }
