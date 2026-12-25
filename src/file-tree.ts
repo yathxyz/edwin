@@ -877,9 +877,12 @@ function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: 
     if (table) views.check(table.stream);
     const start = join(abbr(root, home), '');
     const full = (text: string) => {
-      // The directory the prompt offers is a path, not typed: a folder in it named ~ is no way home.
-      const s = effective(!H.remoteFiles?.isPath(text) && text.startsWith(start) ? text.slice(start.length) : text);
-      return s.startsWith('/') ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
+      // What is left of the directory the prompt offers is a path, not typed: a folder in it named ~ is no way home.
+      const same = H.remoteFiles?.isPath(text) ? '' : samePrefix(text, start);
+      const kept = same === text && start[same.length] === '/' ? text : same.slice(0, same.lastIndexOf('/') + 1);
+      const s = effective(text.slice(kept.length));
+      return s.startsWith('/') ? s : s === '~' || s.startsWith('~/') ? expand(s, home)
+        : !kept ? join(root, s) : s ? join(expand(kept, home), s) : expand(kept, home);
     };
     const boundary = (s: string) => s.lastIndexOf('/') + 1;
     const field = (s: string) => s.slice(boundary(s));
