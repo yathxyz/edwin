@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[path = "checked_unix.rs"]
 mod platform;
 use platform::{Dir, finish_write, metadata, prepare_stage};
+pub(super) use platform::stage_name;
 #[path = "checked_rename.rs"]
 mod checked_rename;
 pub(crate) use checked_rename::{rename_destination, rename_visited};
@@ -375,7 +376,7 @@ impl<'a> Target<'a> {
     fn stage_candidate<T>(&self, mut random: impl FnMut() -> io::Result<u64>,
         mut create: impl FnMut(&OsStr) -> io::Result<T>) -> io::Result<T> {
         loop {
-            let name = platform::stage_name(random()?);
+            let name = stage_name(random()?);
             if self.name.eq_ignore_ascii_case(OsStr::new(&name)) { continue }
             match create(OsStr::new(&name)) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,

@@ -16,7 +16,7 @@ pub(crate) fn entry_identity(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-pub(super) fn stage_name(random: u64) -> String { format!(".edwin-{random:016x}~") }
+pub(crate) fn stage_name(random: u64) -> String { format!(".edwin-{random:016x}~") }
 
 pub(super) struct Stage {
     dir: Dir,
