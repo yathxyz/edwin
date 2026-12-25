@@ -143,3 +143,83 @@ test('RET does not continue a fenced list or active selection; M-RET recognizes 
   assert.equal(typeAfterReturn('- old', ret, '(set-mark 3)'), '- old\nnew');
   assert.equal(typeAfterReturn('- old', ret, '(set-mark (point))'), '- old\n- new');
 });
+
+/* TEXT with | at point. Undo starts from it. */
+let keyPage = 0;
+function pageAt(text: string, state: 'emacs' | 'insert' | 'normal' = 'insert') {
+  const at = text.indexOf('|');
+  ev(`(switch-to-buffer (get-buffer-create "keys-${++keyPage}.md")) (markdown-mode)
+      (insert ${JSON.stringify(text.replace('|', ''))}) (evil-normal-state) (evil-${state}-state) (goto-char ${at + 1})`);
+  ed.Ed.clearUndo(ed.E.current);
+}
+const marked = () => ed.text().slice(0, ed.point()) + '|' + ed.text().slice(ed.point());
+
+test('RET before a list marker opens a line above the item; at its text, the item keeps its checkbox', async () => {
+  for (const [before, after] of [
+    ['|- foo\n', '\n|- foo\n'],
+    ['- foo\n|  - bar\n', '- foo\n\n|  - bar\n'],
+    ['-| foo\n', '-\n| foo\n'],
+    ['- [| ] foo\n', '- [\n| ] foo\n'],
+    ['- |foo\n', '- \n- |foo\n'],
+    ['9. |foo\n', '9. \n10. |foo\n'],
+    ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
+    ['- [x] fo|o\n', '- [x] fo\n- [ ] |o\n'],
+  ]) {
+    pageAt(before); await ed.keys('RET');
+    assert.equal(marked(), after, before);
+    await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
+  }
+});
+
+test('M-RET before the text of an item or a heading inserts the sibling above it and splits no marker', async () => {
+  for (const [before, after] of [
+    ['|- foo\n', '- |\n- foo\n'],
+    ['-| foo\n', '- |\n- foo\n'],
+    ['  |- foo\n', '  - |\n  - foo\n'],
+    ['- [|x] foo\n', '- [ ] |\n- [x] foo\n'],
+    ['|3) foo\n', '3) |\n4) foo\n'],
+    ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
+    ['- [x] foo|\n', '- [x] foo\n- [ ] |\n'],
+    ['#|# foo\nbody\n', '## |\n## foo\nbody\n'],
+    ['##| foo\nbody\n', '## |\n## foo\nbody\n'],
+    ['## |foo\nbody\n', '## \n## |foo\nbody\n'],
+  ]) {
+    pageAt(before); await ed.keys('M-RET');
+    assert.equal(marked(), after, before);
+    await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
+  }
+});
+
+test('a partly done [-] checkbox is toggled to done and not counted as done', async () => {
+  pageAt('- P\n  - [-] a|\n  - [-] b\n  - [x] c\n', 'normal');
+  await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (2/3)\n  - [x] a\n  - [-] b\n  - [x] c\n');
+  await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (1/3)\n  - [ ] a\n  - [-] b\n  - [x] c\n');
+});
+
+test('checkboxes are counted past blank lines and code between the items of one list', async () => {
+  for (const [before, after] of [
+    ['- P\n\n  - [ ] a|\n\n  - [x] b\n\n- Q\n  - [ ] c\n', '- P (2/2)\n\n  - [x] a\n\n  - [x] b\n\n- Q\n  - [ ] c\n'],
+    ['- P (1/2)\n  - [x] a\n    ```\n    - [ ] code\n    ```\n  - [ ] b|\n', '- P (2/2)\n  - [x] a\n    ```\n    - [ ] code\n    ```\n  - [x] b\n'],
+    ['- P\n\nText\n\n  - [ ] a|\n', '- P\n\nText\n\n  - [x] a\n'],
+  ]) {
+    pageAt(before, 'normal'); await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), after);
+  }
+});
+
+test('indenting a selection leaves its blank lines empty', async () => {
+  pageAt('|- a\n\n- b\n', 'normal'); await ed.keys('V 2 j TAB');
+  assert.equal(ed.text(), '  - a\n\n  - b\n');
+});
+
+test('edits at the end of a narrowed region of whole lines keep the line outside it apart', async () => {
+  for (const [command, point, result] of [
+    ['M-j', 1, '# B\nb\n# A\na\n# C\nc\n'],
+    ['M-RET', 7, '# A\na\n# B\nb\n# \n# C\nc\n'],
+  ] as const) {
+    pageAt('|# A\na\n# B\nb\n# C\nc\n', 'normal');
+    ev(`(narrow-to-region 1 13) (goto-char ${point})`);
+    await ed.keys(command); ev('(widen)');
+    assert.equal(ed.text(), result, command);
+    await ed.keys('ESC u'); assert.equal(ed.text(), '# A\na\n# B\nb\n# C\nc\n', command);
+  }
+});

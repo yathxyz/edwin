@@ -3370,6 +3370,15 @@ test('RET in the agenda changes the task at point in such a buffer: it starts as
   assert.ok(body().includes('  task:20261105-151207 NEXT [#B] Call the plumber  :home:prv:urgent:'), `the agenda shows the task as it is now: ${body().join('|')}`);
   assert.equal(taskN(2).props.waiting_on, 'the landlord', 'a field that was not changed is not written');
 
+  // The first line of the text keeps its indentation, here of code, in the buffer and in what is saved.
+  change(taskN(3), { body: '\n    make\n    make check\n\nThen look.\n' });
+  const shown = agenda().agenda; await keys('r'); await until(() => agenda().agenda !== shown, 'the agenda with the code');
+  b = await edit(3);
+  assert.ok(b.text.endsWith('---\n\n    make\n    make check\n\nThen look.\n'), b.text);
+  b.text = b.text.replace('Then look.', 'Then wait.');
+  await sayingLike(/: saved$/, () => keys('C-c C-c'));
+  assert.equal(lastWrite().body.body, '    make\n    make check\n\nThen wait.');
+
   // Its text emptied is no text; a task has a title and a state; a line brain cannot take is said by its number.
   b = await edit(2);
   const refused = async (text: string, said: string) => { const n = written.length; b.text = text; await saying(said, () => keys('C-c C-c')); assert.equal(cur(), b); assert.equal(written.length, n); };

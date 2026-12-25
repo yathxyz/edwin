@@ -98,9 +98,11 @@
   (md-shift beg end type count -1))
 
 ;; A newline terminating the file stays at EOF. A newline immediately before
-;; the end of a restriction is ordinary entry text, unless it also ends the file.
+;; the end of a restriction is ordinary entry text if another one follows it, as
+;; after a subtree. Otherwise it ends the last line, and stays before the text
+;; outside the restriction.
 (define (md-before-final-newline end)
-  (if (and (eqv? (char-before end) #\newline) (= end (+ 1 (buffer-size #f #t)))) (- end 1) end))
+  (if (and (eqv? (char-before end) #\newline) (not (%markdown-line-end? end))) (- end 1) end))
 
 (define (md-move-subtree down?)
   (let* ((hs (md-require-heading)) (level (md-level hs)) (offset (- (point) hs))
@@ -139,6 +141,9 @@
   (md-move-subtree #f))
 
 (define (md-heading-prefix level) (string-append (make-string level #\#) " "))
+(define md--heading-marker (regexp "^#+[ \\t]*"))
+(define (md--title-start ls)
+  (+ ls (string-length (car (regexp-match md--heading-marker (buffer-substring ls (md-eol ls)))))))
 
 (define-command (markdown-meta-return)
   "Insert a new headline or list item after this one, or split the line at point (M-RET)."
@@ -148,9 +153,10 @@
     ;; M-RET splits through the physical EOL, not just the visible part of a
     ;; title. Normal goes to EOL first, so it appends rather than splitting.
     (let* ((ls (md-bol (point))) (le (line-end-position))
-           (p (if from-normal le (point))) (level (md-level ls)))
+           (p (if from-normal le (point))) (level (md-level ls))
+           (item (and (= level 0) (< p le) (md-edit--item #t))))
       (when from-normal (goto-char p))
-      (cond ((and (> level 0) (= p ls))
+      (cond ((and (> level 0) (< p le) (< p (md--title-start ls)))
              (let ((prefix (md-heading-prefix level)))
                (replace-region ls ls (string-append prefix "\n"))
                (goto-char (+ ls (string-length prefix)))))
@@ -158,6 +164,8 @@
              (let ((end (md-before-final-newline (md-entry-end ls))) (prefix (md-heading-prefix level)))
                (replace-region end end (string-append "\n" prefix))
                (goto-char (+ end 1 (string-length prefix)))))
+            ((and item (<= p (vector-ref item 4)))
+             (md-edit--item-before! item (< p (vector-ref item 4))))
             (else
              (let* ((item (and (= level 0) (markdown-list-continuation #t)))
                     (prefix (cond (item (vector-ref item 0)) ((> level 0) (md-heading-prefix level))

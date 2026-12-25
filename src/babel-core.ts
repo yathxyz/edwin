@@ -11,7 +11,7 @@ type AttrValue = BabelAttr;
 /* Fences whose text is data bound to the block's id (HYPERNOTES "The format"); nothing runs them. */
 const DATA_LANGS = new Set(['json', 'csv', 'tsv', 'sexp']);
 /* tangle=yes names the file after the note, with this extension per language. */
-const TANGLE_EXT: Record<string, string> = { scheme: 'scm', sh: 'sh', bash: 'sh', zsh: 'sh', python: 'py', javascript: 'js', js: 'js', json: 'json', csv: 'csv', tsv: 'tsv', sexp: 'sexp' };
+const TANGLE_EXT: Record<string, string> = { scheme: 'scm', 'emacs-lisp': 'el', elisp: 'el', sh: 'sh', bash: 'sh', zsh: 'sh', python: 'py', javascript: 'js', js: 'js', json: 'json', csv: 'csv', tsv: 'tsv', sexp: 'sexp' };
 /* noweb values that expand references when a block runs, and when it is tangled. */
 const NOWEB_EVAL = new Set(['yes', 'eval', 'no-export', 'strip-export', 'strip-tangle']);
 const NOWEB_TANGLE = new Set(['yes', 'tangle', 'no-export', 'strip-export']);
@@ -312,14 +312,14 @@ function bodyReader(text: string, ls: Line[], i: number, j: number, closed: bool
     }
     for (let k = i + 1; k < j; k++) {
       const row = ls[k];
-      let skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
-      // Org quotes a leading outline/directive marker with a comma.
-      if (org && /^,+(?:\*|#\+)/.test(row.text.slice(skip))) skip++;
-      const content = row.text.slice(skip);
-      bodyRows.push(content);
+      const skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
+      // Org quotes an outline/directive marker with a comma, after the row's indentation.
+      const quoted = org ? /^([ \t]*),+(?:\*|#\+)/.exec(row.text) : null, comma = quoted ? quoted[1].length : skip;
+      const padding = row.text.slice(skip, comma), content = row.text.slice(quoted ? comma + 1 : skip);
+      bodyRows.push(padding + content);
       if (!runs) continue;
-      addRun(runs, offset, offset + content.length, row.start + skip, ls[i].start, 'literal');
-      offset += content.length;
+      addRun(runs, offset, offset += padding.length, row.start + skip, ls[i].start, 'literal');
+      addRun(runs, offset, offset += content.length, row.start + row.text.length - content.length, ls[i].start, 'literal');
       if (k + 1 < j) {
         const eol = row.start + row.text.length;
         addRun(runs, offset, offset + 1, eol, ls[i].start,
@@ -372,24 +372,43 @@ function parse(text: string, bodyMaps?: BodyMaps, planOnly = false): Parsed {
   return { blocks, results, environment };
 }
 
+/* Keywords that attach to the element below them. */
+const ORG_AFFILIATED = /^[ \t]*#\+(name|headers?|(?:caption|results?)(?:\[.*\])?|data|label|plot|resname|source|srcname|tblname|attr_[a-z0-9_-]+):(.*)$/i;
+/* Blocks whose text is not read as Org; source inside any other block is exported. */
+const ORG_VERBATIM = new Set(['comment', 'example', 'export', 'verse']);
+const ORG_INACTIVE = /^\*+[ \t]+(?:(?:TODO|DONE)[ \t]+)?(?:\[#.\][ \t]*)?COMMENT(?:[ \t]|$)|[ \t]:(?:[^ \t:]+:)*ARCHIVE:(?:[^ \t:]+:)*[ \t]*$/;
+const orgEnd = (row: string) => /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(row);
 // Org is a tangle-only format. Never pass these blocks to the Markdown
 // execution reader. The supported header subset describes literal output;
 // reject other semantics on use, not while discovering unrelated targets.
 function parseOrg(text: string, maps?: BodyMaps): Parsed {
   const ls = linesOf(text, true), blocks: Block[] = [];
   const globalHeaders = new Set<string>(), subtreeHeaders = new Set<string>(), scopes: [number, string][] = [];
-  let id: string | null = null, header = '', headerStart: number | undefined, level = 0, drawer = false;
+  const unclosed = new Map<string, number>(); // by type, the row up to which no closer was found
+  // INACTIVE is the level of the COMMENT or ARCHIVE subtree being read, which Org does not export.
+  let id: string | null = null, header = '', headerStart: number | undefined, level = 0, inactive = 0, drawer = false;
   for (let i = 0; i < ls.length; i++) {
-    const row = ls[i].text, name = /^[ \t]*#\+name:[ \t]*(\S+)[ \t]*$/i.exec(row);
-    if (name) { headerStart ??= ls[i].start; id = name[1]; continue; }
-    const affiliated = /^[ \t]*#\+headers?:[ \t]*(.*)$/i.exec(row);
-    if (affiliated) { headerStart ??= ls[i].start; header += ' ' + affiliated[1]; continue; }
-    const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row);
-    if (!open) {
+    const row = ls[i].text, affiliated = ORG_AFFILIATED.exec(row);
+    if (affiliated) {
+      const key = affiliated[1].toLowerCase(), value = affiliated[2].trim();
+      headerStart ??= ls[i].start;
+      if (key === 'name') id = value || null;
+      else if (key === 'header' || key === 'headers') header += ' ' + value;
+      continue;
+    }
+    const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row), type = open?.[2].toLowerCase();
+    if (!open || type !== 'src') {
       id = null; header = ''; headerStart = undefined;
       const heading = /^(\*+)[ \t]/.exec(row);
-      if (heading) {
+      if (type && ORG_VERBATIM.has(type) && i >= (unclosed.get(type) ?? 0)) {
+        // Only a closed block hides its text, and a heading ends every block.
+        let j = i + 1, closed = false;
+        for (; j < ls.length && !closed && !/^\*+[ \t]/.test(ls[j].text); j++) closed = orgEnd(ls[j].text)?.[2].toLowerCase() === type;
+        if (closed) i = j - 1; else unclosed.set(type, j);
+      } else if (heading) {
         level = heading[1].length; drawer = false;
+        if (level <= inactive) inactive = 0;
+        if (!inactive && ORG_INACTIVE.test(row)) inactive = level;
         while (scopes.length && scopes[scopes.length - 1][0] >= level) subtreeHeaders.delete(scopes.pop()![1]);
       } else if (/^[ \t]*:properties:[ \t]*$/i.test(row)) drawer = true;
       else if (/^[ \t]*:end:[ \t]*$/i.test(row)) drawer = false;
@@ -404,13 +423,12 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
       }
       continue;
     }
-    const type = open[2].toLowerCase();
     let j = i + 1, closer: RegExpExecArray | null = null;
     for (; j < ls.length; j++) {
-      const end = /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(ls[j].text);
+      const end = orgEnd(ls[j].text);
       if (end?.[2].toLowerCase() === type) { closer = end; break; }
     }
-    const info = type === 'src' && /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
+    const info = /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
     if (info) {
       const lang = info[1].toLowerCase(), attrs: Record<string, AttrValue> = Object.create(null);
       let error = closer ? '' : 'Unclosed Org source block';
@@ -428,6 +446,7 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
           error = `Unsupported Org header ${key} ${raw}`;
         attrs[key.slice(1)] = val;
       }
+      if (inactive) delete attrs.tangle;
       const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = ls[j]?.start ?? text.length;
       const end = ls[j]?.next ?? text.length, contentEnd = fenceContentEnd(text, bodyStart, bodyEnd);
       const openToken = begin + open[1].length, closeToken = bodyEnd + (closer?.[1].length ?? 0);
@@ -475,7 +494,7 @@ function reserve(budget: Budget, n: number) {
 }
 const expanded = new WeakMap<Parsed, Map<Block, Expansion>>();
 const references = new WeakMap<Parsed, Map<string, Block[]>>();
-function named(parsed: Parsed, ref: string) {
+function namesOf(parsed: Parsed) {
   let names = references.get(parsed);
   if (!names) {
     references.set(parsed, names = new Map());
@@ -489,7 +508,10 @@ function named(parsed: Parsed, ref: string) {
       if (typeof alias === 'string' && alias !== b.id) add(alias, b);
     }
   }
-  const parts = names.get(ref);
+  return names;
+}
+function named(parsed: Parsed, ref: string) {
+  const parts = namesOf(parsed).get(ref);
   if (!parts) throw new BabelError(`noweb: no block named ${ref}`);
   return parts;
 }
@@ -512,7 +534,7 @@ function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>,
     for (let m; (m = re.exec(body));) {
       if (budget?.org) {
         if (/[()]/.test(m[1])) throw new BabelError('Unsupported evaluating Org noweb call');
-        if (/\s/.test(m[1])) continue;
+        if (/\s/.test(m[1]) && !namesOf(parsed).has(m[1])) continue; // `a<<1 + b>>c` is code
       }
       while (lf >= 0 && lf < m.index) { line = lf + 1; lf = body.indexOf('\n', line); }
       put(body.slice(start, m.index), start, 'literal');

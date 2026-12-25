@@ -120,3 +120,57 @@ test('explicit Org tangle writes exact UTF-8 bytes but Org is not admitted to bl
   const denied = await oracle.request({ t: 'call', buf: id, cmd: 'babel-execute-src-block', args: [] });
   assert.match(denied.error?.report ?? '', /Markdown|No source block/);
 });
+
+const orgFiles = (text: string) => {
+  const plan = EdBabelCore.babelTanglePlan({ text, base: 'n', sourceName: 'n.org' });
+  return 'error' in plan ? plan.error : Object.fromEntries(plan.files);
+};
+const orgBlock = (body: string, header = ':tangle o.txt') => `#+begin_src text ${header}\n${body}\n#+end_src\n`;
+
+test('Org drops the quoting comma of an indented row, and the preview keeps every other character\'s origin', () => {
+  const text = orgBlock('- a\n  ,* b\n  ,#+c\n  ,,* d\n  ,e');
+  assert.deepEqual(orgFiles(text), { 'o.txt': '- a\n  * b\n  #+c\n  ,* d\n  ,e\n' });
+  const b = Ed.getBufferCreate('comma.org'); b.text = text;
+  const v = Ed.makeTanglePreview(b, 'comma', 'o.txt'), at = v.text.indexOf('* b');
+  assert.deepEqual([at - 2, at, at + 2].map(p => Ed.tangleOrigin(v, p)?.pos), [text.indexOf('  ,* b'), text.indexOf('* b'), text.indexOf('* b') + 2]);
+  Ed.setWindowBuffer(v); v.pt = at + 2;
+  Ed.applyOps(v, [[at + 2, 0, 'Q']]);
+  assert.equal(b.text, text.replace('* b', '* Qb')); assert.equal(v.text, '- a\n  * Qb\n  #+c\n  ,* d\n  ,e\n');
+});
+
+test(':tangle yes names Emacs Lisp output .el', () => {
+  assert.deepEqual(orgFiles('#+begin_src emacs-lisp :tangle yes\n(a)\n#+end_src\n#+begin_src elisp :tangle yes\n(b)\n#+end_src\n'), { 'n.el': '(a)\n\n(b)\n' });
+});
+
+test('Org source inside a quote, a special block or after an unclosed block is exported; verbatim blocks hide theirs', () => {
+  const src = orgBlock('in');
+  for (const type of ['quote', 'center', 'details'])
+    assert.deepEqual(orgFiles(`#+begin_${type}\n${src}#+end_${type}\n`), { 'o.txt': 'in\n' }, type);
+  for (const type of ['example', 'export', 'comment', 'verse'])
+    assert.deepEqual(orgFiles(`#+begin_${type}\n${src}#+end_${type}\n`), {}, type);
+  for (const open of ['#+begin_quote\n', '#+begin_example\n', '#+begin_example\n* Next\n'])
+    assert.deepEqual(orgFiles(`${open}${src}`), { 'o.txt': 'in\n' }, open);
+  assert.deepEqual(orgFiles(`#+begin_example\n* Next\n${src}* Last\n#+end_example\n`), { 'o.txt': 'in\n' }, 'a heading ends the example');
+});
+
+test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named text can be used', () => {
+  for (const title of ['COMMENT old', 'COMMENT', 'TODO [#A] COMMENT old', 'old :ARCHIVE:', 'old  :a:ARCHIVE:b:'])
+    assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('old')}** Kid\n${orgBlock('kid')}* New\n${orgBlock('new')}`), { 'o.txt': 'new\n' }, title);
+  for (const title of ['Comment old', 'COMMENTS', 'old COMMENT', 'ARCHIVE', 'old :ARCHIVED:'])
+    assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('in')}`), { 'o.txt': 'in\n' }, title);
+  assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
+});
+
+test('Org names may hold spaces, for the block and for the reference', () => {
+  assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+name: my part\n#+begin_src text\nblue\ngreen\n#+end_src\n${orgBlock('x\n  <<my part>>', ':tangle o.txt :noweb yes')}`),
+    { 'a.txt': 'blue\ngreen\n', 'o.txt': 'x\n  blue\n  green\n' });
+  assert.deepEqual(orgFiles(orgBlock('x<<1 + y>>2', ':tangle o.txt :noweb yes')), { 'o.txt': 'x<<1 + y>>2\n' }, 'an operator is not a reference');
+});
+
+test('Org keywords attached to a source block do not cut its name and headers off', () => {
+  const block = '#+begin_src text\nin\n#+end_src\n';
+  const attached = ['#+caption: One', '#+CAPTION[s]: One', '#+attr_html: :width 3', '#+results:', '#+plot: x'].join('\n') + '\n';
+  assert.deepEqual(orgFiles(`#+header: :tangle o.txt\n${attached}${block}`), { 'o.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+name: part\n${attached}${block}${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+header: :tangle o.txt\n#+title: Paper\n${block}`), {}, 'a keyword of the file stands alone');
+});

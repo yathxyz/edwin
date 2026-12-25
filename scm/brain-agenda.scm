@@ -315,8 +315,11 @@
                    (user-error "Line ~a is not a field of a task (~a)" (+ i 1) (string-join brain-task--fields ", ")))
                   ((assoc (cadr m) fields) (user-error "Line ~a: ~a is there twice" (+ i 1) (cadr m)))
                   (else (loop (+ i 1) (cons (cons (cadr m) (cons (string-trim (caddr m)) i)) fields)))))))))
+;; Without the blank lines around it; the first line keeps its indentation, which in Markdown has a meaning.
+(define brain-task--leading-blank-rx (regexp "^(?:[ \\t]*\\n)+"))
 (define (brain-task--body m)
-  (string-trim (string-join (list-tail (vector->list (vector-ref m 0)) (+ (vector-ref m 1) 1)) "\n")))
+  (regexp-replace brain-task--leading-blank-rx
+                  (string-trim-right (string-join (list-tail (vector->list (vector-ref m 0)) (+ (vector-ref m 1) 1)) "\n")) ""))
 (define (brain-task--line f) (string-append "Line " (number->string (+ (cddr f) 1)) ": "))
 (define brain-task--when-rx (regexp "^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2})?(Z|[+-]\\d{2}:\\d{2})?)?$"))
 ;; VALUE of the field KEY as Brain takes it and the draft shows it, or an error that starts with WHERE; a date
