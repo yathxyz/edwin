@@ -1162,7 +1162,7 @@ H.postCommand = (def, b, failed) => {
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';
   const origin = jumpFrom; jumpFrom = null;
-  if (!failed && origin && origin.window === E.sel && (origin.b !== E.current || origin.pt !== E.current.pt))
+  if (!failed && origin && origin.window === E.sel)
     commitJump(origin.window, origin.place, false, false);
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
