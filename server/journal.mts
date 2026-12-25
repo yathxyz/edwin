@@ -21,7 +21,7 @@ export const COMPACT_LINES = 20000;
 
 
 /* ---------- the journal format (R8.1) ---------- */
-export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; lastGuardedSaveVersion?: number; cut?: number[]; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
+export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; lastGuardedSaveVersion?: number; cut?: [cid: string, group: string | number][]; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
 export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState; guarded?: true; explicitSave?: true }
 /* A rename of the buffer (R6.1). */

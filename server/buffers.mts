@@ -118,8 +118,6 @@ export interface UndoTag extends Undo { ofCid?: string | null }
 export interface HistEntry {
   ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: UndoTag; at: number; len: number; bytes: number;
   guarded?: true;
-  /* The batches before it of its undo group are no longer retained. */
-  cut?: true;
   anchorsBefore?: Anchor[]; recipients?: Client[]; pending?: Promise<void>;
 }
 /* What the file on disk did that edwind has not taken in (R8.13, R8.15). */
@@ -172,6 +170,12 @@ export class SBuf {
   pendingMove?: IndexEntry['pendingMove'];
   saveCheckpoint?: SaveCheckpoint;
   lastGuardedSaveVersion = -1;
+  /* By writer, the undo group of the last of its batches that is no longer retained: what is left of the group is a part. */
+  readonly cut = new Map<string, string | number>();
+  cutAt(cid: string, g: string | number): void {
+    this.cut.delete(cid); this.cut.set(cid, g);
+    if (this.cut.size > 1000) this.cut.delete(this.cut.keys().next().value!);
+  }
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
   conflictDisk?: DiskFormat; // the observed, reported file that an approved save may replace
@@ -543,7 +547,7 @@ export class Buffers {
     sb.lastGuardedSaveVersion = header.lastGuardedSaveVersion ?? -1;
     sb.history.start(sb.ver, base, { at: Number.isSafeInteger(header.base.at) ? header.base.at! : null, by: header.base.by ?? null });
     let bad: string | null = null, applied = 0;
-    const cut = new Set(Array.isArray(header.cut) ? header.cut : []);
+    if (Array.isArray(header.cut)) for (const [cid, g] of header.cut) sb.cutAt(cid, g);
     // Compact journals may begin after the last save. If no remaining version matches it,
     // do not infer which of two otherwise identical LF lines an old edit deleted or moved.
     let savedBatch = knownLegacyBaseline && base === savedText ? 0 : -1;
@@ -551,7 +555,6 @@ export class Buffers {
       if (b.ver !== sb.ver + 1) { bad = `version ${b.ver} after ${sb.ver}`; break; }
       try { this.seq.applyBatch(sb, b.ops, b.by || SERVER_BY, { cid: b.cid ?? null, seq: b.seq ?? null, undo: b.undo || null, guarded: b.guarded, replayAt: Number.isSafeInteger(b.at) ? b.at : Date.now() }); }
       catch (err) { bad = `batch ${b.ver}: ${err.message}`; break; }
-      if (cut.has(b.ver)) { const entry = sb.history.entries.get(b.ver); if (entry) entry.cut = true; }
       if (b.guarded || b.explicitSave) sb.lastGuardedSaveVersion = Math.max(sb.lastGuardedSaveVersion, b.ver);
       applied++;
       if (knownLegacyBaseline && savedBatch === -1 && sb.ed.rope.length === savedText?.length && sb.text === savedText) savedBatch = applied;
@@ -1658,7 +1661,7 @@ export class Buffers {
     if (typeof sb.readOnly === 'string' && (sb.readOnly.startsWith('journal replay failed:') || sb.readOnly.startsWith(MIXED_MIGRATION))) return;
     const live = () => !this.stopping && !journal.closed && !(journal.failed instanceof JournalRecovery) && sb.journal === journal && this.byJid.get(sb.jid) === sb;
     if (!live()) return;
-    const cut = [...sb.history.entries.values()].filter(b => b.cut).map(b => b.ver);
+    const cut = [...sb.cut];
     // No drain is needed: the retained base is durable and journal.bytes stops at a synced line
     // boundary. The pending group stays with its writer throughout compaction.
     const base = sb.history.oldest;

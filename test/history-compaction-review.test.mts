@@ -130,8 +130,22 @@ test('a command of which edwind no longer keeps the beginning is not undone in p
     assert.equal((await c.request({ t: 'save', buf: id })).value.saved, true);
     await stop();
     const header = JSON.parse(fs.readFileSync(file, 'utf8').split('\n', 1)[0]) as JournalHeader;
-    assert.equal(header.base.ver, 1, 'compacted'); assert.deepEqual(header.cut, [2]);
+    assert.equal(header.base.ver, 1, 'compacted'); assert.deepEqual(header.cut, [['writer', 1]]);
     c = await connect(); await undo(c);
+    // Nor when the rest of a command comes after its beginning went: edwind keeps 32 MiB of old versions.
+    const other = new EditClient(dir.cfg.socket); await other.connect(); await other.hello(); await other.open(id);
+    let { ver } = await c.edit(id, 10_001, [[0, '', 'begun ']], { g: 7 });
+    for (let i = 0; i < 6; i++) {
+      const big = 'y'.repeat(3_000_000);
+      for (const [g, op] of [['big', [0, '', big]], ['gone', [0, big, '']]] as [string, Op][]) {
+        ({ ver } = await other.edit(id, ver, [op], { g: g + i }));
+        await c.next(m => m.t === 'edits' && m.ver === ver); // edwind drops a client that is far behind
+      }
+    }
+    other.close();
+    ({ ver } = await c.edit(id, ver, [[0, '', 'late ']], { g: 7 })); assert.equal(ver, 10_015);
+    assert.equal((await c.call('undo', [], {}, id)).value, false);
+    assert.equal((await c.open(id)).text, 'late begun ' + text);
     await stop();
   } finally {
     client?.close();

@@ -560,9 +560,16 @@ test('colours edwind sent move with a local edit once, not again at its answer',
 
 test('a page loaded again between the parts of a command keeps no step of the rest alone', async t => {
   /* What the page that takes over from FIRST undoes while edwind is away. */
-  async function reloaded(first: Awaited<ReturnType<typeof replica>>) {
+  async function reloaded(first: Awaited<ReturnType<typeof replica>>, times = 1) {
+    let pending = first.Ed.sync.exportPending();
+    for (; times > 1; times--) {
+      const { Ed } = runtime();
+      void Ed.bootServed({ pending: JSON.parse(JSON.stringify(pending)), transport: () => ({ close() {}, send() {} }) });
+      t.after(() => Ed.sync.shutdown());
+      pending = Ed.sync.exportPending();
+    }
     const { Ed } = runtime();
-    void Ed.bootServed({ pending: JSON.parse(JSON.stringify(first.Ed.sync.exportPending())), transport: () => ({ close() {}, send() {} }) });
+    void Ed.bootServed({ pending: JSON.parse(JSON.stringify(pending)), transport: () => ({ close() {}, send() {} }) });
     t.after(() => Ed.sync.shutdown());
     const b = Ed.sync.buffers.get(first.b.id), text = b.text;
     let refused = '';
@@ -574,6 +581,7 @@ test('a page loaded again between the parts of a command keeps no step of the re
   first.append('one'); first.append('two', true); first.ack();
   assert.ok(first.b.inflight, 'the second part waits');
   assert.deepEqual(await reloaded(first), ['kept onetwo', 'kept onetwo', 'No further undo information']);
+  assert.deepEqual(await reloaded(first, 2), ['kept onetwo', 'kept onetwo', 'No further undo information'], 'loaded twice');
   first.ack(); first.append('three'); first.append('four', true);
   assert.deepEqual(await reloaded(first), ['kept onetwothreefour', 'kept onetwo', ''], 'a command that waits whole is a step');
 });

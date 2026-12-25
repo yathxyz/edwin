@@ -856,3 +856,9 @@ test('a letter that is read-only is not typed over in part, nor changed in case,
   for (let i = 0; i < 3; i++) { await keys('0 g ~ $'); assert.match(E.echo, /read-only/); }
   assert.equal(b.text, 'XYcdef'); assert.equal(b.markers.size, size);
 });
+
+test('Replace types over the same letter when a change hook puts text before it', async () => {
+  await run(['‸abc', 'ESC', '']);
+  L.evalText("(define (hash . _) (remove-hook! 'after-change-functions hash) (save-excursion (goto-char 1) (insert \"!\"))) (add-hook! 'after-change-functions hash)");
+  await keys('R X ESC'); assert.equal(E.current.text, '!Xbc');
+});

@@ -956,11 +956,14 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     if (ch === null || ch === undefined) return false;
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
-      if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
-      const at = b.pt;
+      const at = b.pt, old = b.rope.slice(at, over), end: EdTempMarker = { pos: over };
       Ed.checkWritableText(b, at, over);
-      Ed.insertText(b, ch); // first, so that a mark on the next letter stays there
-      if (over > at) Ed.deleteText(b, at + ch.length, over + ch.length);
+      b.temps.add(end); // a change hook can move the letters
+      try {
+        Ed.insertText(b, ch); // first, so that a mark on the next letter stays there
+        if (old && b.rope.slice(end.pos - old.length, end.pos) === old) Ed.deleteText(b, end.pos - old.length, end.pos);
+      } finally { b.temps.delete(end); }
+      if (E.ins) E.ins.replaced.push({ at, old: old || null });
     }
     return false;
   });

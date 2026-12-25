@@ -332,7 +332,7 @@ for (const count of [100, 9000]) test(`${count} edits by a command in a text bes
   await back();
 });
 
-test('what :normal, or a command that waits for an answer, changed in another text keeps the steps of it', async () => {
+test('what :normal changed in another text keeps the steps of it', async () => {
   await ed.type(':e beside-a.txt\n');
   const a = ed.E.current;
   await insert('ione'); await insert('A two');
@@ -344,4 +344,38 @@ test('what :normal, or a command that waits for an answer, changed in another te
   await ed.keys('u'); assert.equal(a.text, 'one two');
   await ed.keys('u'); assert.equal(a.text, 'one'); await ed.keys('C-r');
   await ed.type('Q'); assert.equal(ed.E.current, b); await ed.keys('u'); assert.equal(b.text, 'b');
+});
+
+test('edits in another text keep their steps beside a step made in the background, an undo in the current text and a save', async () => {
+  const { Ed, E } = ed;
+  await ed.type(':e side-a.txt\n');
+  const a = E.current;
+  await insert('ione');
+  const say = (text: string) => ed.eval(`(with-current-buffer "side-a.txt" (goto-char (point-max)) (insert "${text}"))`);
+  await ed.type(':e side-b.txt\n'); await insert('ib');
+  const b = E.current;
+  const command = async (f: () => void) => {
+    const { L } = ed;
+    L.D('side-test-act', '', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (side-test) "Act." (interactive) (side-test-act))');
+    await Ed.runCommand(L.intern('side-test'));
+  };
+  const steps = async (...texts: string[]) => {
+    Ed.setWindowBuffer(a);
+    for (const text of texts) { await ed.keys('u'); assert.equal(a.text, text, E.echo); }
+    for (let i = 0; i < texts.length; i++) await ed.keys('C-r');
+    Ed.setWindowBuffer(b);
+  };
+  await command(() => { say(' 2'); Ed.applyBackgroundEdits(a, [[0, '', '#']]); say(' 3'); });
+  assert.equal(a.text, '#one 2 3'); await steps('#one 2', 'one 2', 'one', '');
+  await command(() => { say(' 4'); Ed.undoStep(b); });
+  assert.equal(b.text, ''); assert.equal(a.text, '#one 2 3 4'); await steps('#one 2 3', '#one 2');
+  await command(() => { say(' x'); Ed.undoStep(a); });
+  assert.equal(a.text, '#one 2 3 4', 'an undo of the edit in the same command'); await steps('#one 2 3', '#one 2');
+  let saved: (clean: boolean) => void = () => {};
+  await command(() => { say(' 5'); saved = Ed.captureSaveRevision(a); say(' 6'); saved(true); });
+  assert.equal(a.modified, true);
+  Ed.setWindowBuffer(a);
+  await ed.keys('u'); assert.equal(a.text, '#one 2 3 4 5'); assert.equal(a.modified, false, 'the saved text');
+  await ed.keys('u'); assert.equal(a.text, '#one 2 3 4'); assert.equal(a.modified, true);
 });

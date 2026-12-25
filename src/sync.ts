@@ -94,6 +94,7 @@ interface SyncBufState extends EdBufferSync {
   histUnits: number;
   /* Includes groups with an acknowledged start but a pending continuation. */
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
+  begun?: SharedGroup['key']; // restorePendingGroups
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; changed: boolean } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
@@ -3029,10 +3030,13 @@ function exportPending() {
 /* The undo group that edwind has a part of while the rest waits here. */
 function begunGroup(b: SyncBuffer) {
   for (const { key, from } of b.sync.pendingGroups.values()) if (from !== null) return key;
+  const { begun } = b.sync;
+  if (begun !== undefined && (b.inflight?.undo.g === begun || b.queue.some(q => q.undo.g === begun))) return begun;
 }
 /* BEGUN, whose first edits this replica no longer has, is left out: a part is no step, and edwind undoes the whole. */
 function restorePendingGroups(b: SyncBuffer, begun?: SharedGroup['key']) {
   const { inflight, queue } = b;
+  b.sync.begun = begun;
   for (const batch of inflight ? [inflight, ...queue] : queue) {
     const { g } = batch.undo;
     if (typeof g === 'number') groupCount = Math.max(groupCount, g);

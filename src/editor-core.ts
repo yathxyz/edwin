@@ -2675,7 +2675,7 @@ function checkRO(b: EdBuffer) {
    from the log. LOG_KEPT, with ENTRY_UNITS for each edit, is the most kept for one step. */
 const LOG_UNITS = 4 * 1024 * 1024, LOG_EDITS = 4096, LOG_KEPT = 64 * 1024 * 1024, ENTRY_UNITS = 32;
 const cursorUndoScope = new WeakMap<EdBuffer, EdSnap>();
-const sideUndo = new Map<EdBuffer, EdSnap>(); // beginSideEdit
+const sideUndo = new Map<EdBuffer, { before: EdSnap; timer: boolean }>(); // beginSideEdit
 function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
@@ -2719,7 +2719,7 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
   return entry;
 }
 /* The version from which the log is needed to undo what is being done now. */
-function undoFloor(b: EdBuffer) { return Math.min(b.pin, b.pendingUndo?.ver ?? Infinity, sideUndo.get(b)?.ver ?? Infinity); }
+function undoFloor(b: EdBuffer) { return Math.min(b.pin, b.pendingUndo?.ver ?? Infinity, sideUndo.get(b)?.before.ver ?? Infinity); }
 function moveRestriction(b: EdBuffer, pos: number, del: number, ins: number) {
   const q = b.restriction;
   if (!q) return;
@@ -3081,21 +3081,28 @@ const agentEnv = (env?: Record<string, string | null>) => agentAtWork ? { ...env
 /* Before the first edit that a timer makes in B, or that a command makes in a text beside its own: where the undo step
    of it begins. */
 function beginSideEdit(b: EdBuffer) {
-  if (b.shared || sideUndo.has(b)) return;
+  if (b.shared || sideUndo.get(b)?.timer === timerActive) return;
   if (timerActive) { if (E.suppressUndo) return; }
   else if (!E.running || E.editOrigin !== 'local' || cursorUndoScope.has(b) || !b.file && !(b as Buffer)._history?.tree) return;
   // Close any pending Insert group before this first edit, not on a read-only tick.
   flushPendingUndo(b);
-  sideUndo.set(b, snap(b));
+  finishSideEdit(b);
+  sideUndo.set(b, { before: snap(b), timer: timerActive });
 }
-function finishSideEdit(b: EdBuffer, before: EdSnap) {
+/* Make the step of the side edits in B so far, up to END when another step begins there. */
+function finishSideEdit(b: EdBuffer, end?: EdSnap) {
+  const side = sideUndo.get(b);
+  if (!side) return;
   sideUndo.delete(b);
-  if (changedSince(b, before.ver)) recordUndo(b, before, false);
+  const { before } = side;
+  if (end && end.ver <= before.ver) return; // all of it belongs to the step that begins at END
+  if (end || changedSince(b, before.ver)) recordUndo(b, before, false, undefined, end);
   else advanceNeutralHistory(b, before);
 }
 function finishSideEdits() {
-  if (!E.noUndo) for (const [b, before] of sideUndo) finishSideEdit(b, before);
-  sideUndo.clear();
+  for (const [b, { timer }] of sideUndo) if (timer === timerActive) {
+    if (timer && E.noUndo) sideUndo.delete(b); else finishSideEdit(b);
+  }
 }
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
@@ -3726,7 +3733,7 @@ function undoEntries(b: EdBuffer, from: number, to: number) {
 const undoEntryUnits = (total: number, entry: EdLogEntry) => total + entry.del.length + entry.ins.length + ENTRY_UNITS;
 /* Refuse an atomic edit of UNITS that would make the step it belongs to too large, before it changes anything. */
 function checkAtomicUndo(b: EdBuffer, units: number) {
-  const capture = cursorUndoScope.get(b) ?? sideUndo.get(b), from = capture && (b.pendingUndo ?? capture).ver;
+  const capture = cursorUndoScope.get(b) ?? sideUndo.get(b)?.before, from = capture && (b.pendingUndo ?? capture).ver;
   const most = (b as Buffer)._logUnits + b.log.length * ENTRY_UNITS;
   if (from !== undefined && units + most > LOG_KEPT) units = undoEntries(b, from, b.ver).reduce(undoEntryUnits, units);
   if (units > LOG_KEPT) signal('user-error', 'Atomic edit exceeds the undo budget');
@@ -6750,6 +6757,7 @@ function historyAt(b: Buffer, base: EdSnap) {
 function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap) {
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
+  finishSideEdit(b, before);
   const at = end ?? b, n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
   const prior = (b as Buffer)._history;
   if (!n || (prior && prior.ver > before.ver)) return; // a reset/save command already handled this edit
@@ -6830,6 +6838,7 @@ function localTree(b: EdBuffer) {
       'History belongs to the source under point. Visit a source to browse it.');
   }
   flushPendingUndo(b);
+  finishSideEdit(b);
   const known = (b as Buffer)._history;
   if (undoFloor(b) < b.ver && known?.ver !== b.ver) signal('user-error', UNDO_INSIDE);
   const h = known?.tree && known.ver === b.ver ? known : historyAt(b as Buffer, snap(b));
@@ -7396,6 +7405,7 @@ function markSaved(b: EdBuffer, clearModified = true) {
 /* Capture the submitted undo revision, not the revision displayed when I/O completes. */
 function captureSaveRevision(b: EdBuffer) {
   flushPendingUndo(b);
+  finishSideEdit(b);
   const ver = b.ver, h = (b as Buffer)._history;
   const node = h?.ver === ver ? h.tree?.current : undefined;
   const id = node?.id, coalescedVersion = node?.data.coalescedVersion;
@@ -7655,8 +7665,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   if (!E.suppressUndo) E.cmdSeq++;
   if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
-  const side = !E.suppressUndo && sideUndo.get(b); // of a command that waits, for an answer say
-  if (side) finishSideEdit(b, side);
+  if (!E.suppressUndo) finishSideEdit(b); // of a command that waits, for an answer say
   const before = snap(b), wasActive = b.markActive, pin = b.pin;
   const excerpt = b.excerpt ? outerExcerpt ?? openExcerptCommand(b, E.thisCommand) : undefined;
   const outerList = listCommands.get(b);
@@ -7972,7 +7981,7 @@ async function commandLoop() {
       const k = await nextKey(opts);
       if (k === DEFERRED_COMMAND) {
         E.running++;
-        try { await deferredCommands.shift()!(); } finally { E.running--; }
+        try { await deferredCommands.shift()!(); } finally { E.running--; if (!E.running) finishSideEdits(); }
       } else if (k !== SENTINEL) {
         dispatchingParkedInput = opts.event?.resumed === undefined ? undefined : opts.event;
         try { await dispatch(k, undefined, opts.event); } finally { dispatchingParkedInput = undefined; }
