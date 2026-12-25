@@ -1,6 +1,6 @@
 // What a hand trained by Vim types without thinking, on the Node host with real files.
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
@@ -30,4 +30,52 @@ test('ESC in a help or list buffer cancels and is no prefix; a real Meta key sta
     await keys('M-s-e'); assert.equal(E.echo, 'meta');
     Ed.setWindowBuffer(file);
   }
+});
+
+test('C-^, C-6 and :e # go to the last file, past lists; with none there is E23', async () => {
+  const one = open('one.txt', 'one\n'), two = open('two.txt', 'two\n');
+  await keys('C-^'); assert.equal(E.current, one);
+  await keys('C-^'); assert.equal(E.current, two);
+  Ed.setWindowBuffer(Ed.getBufferCreate('*list*')); Ed.setWindowBuffer(two);
+  await keys('C-6'); assert.equal(E.current, one);
+  await type(':e #\n'); assert.equal(E.current, two);
+  await type(':pwd\n'); assert.equal(E.echo, files.cwd);
+  assert.equal(files.exists(files.resolve('#')), false);
+});
+
+test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {
+  mkdirSync(files.resolve('src'));
+  writeFileSync(files.resolve('src/part.h'), 'beside\n'); writeFileSync(files.resolve('top.txt'), 'top\n');
+  const b = open('src/main.c', '#include "part.h"\nsee top.txt, or none.txt:3\n');
+  await keys('w w g f'); assert.equal(E.current.text, 'beside\n', E.echo);
+  await keys('C-o'); assert.equal(E.current, b);
+  await keys('j 0 w g f'); assert.equal(E.current.text, 'top\n', E.echo);
+  await keys('C-o'); assert.equal(E.current, b);
+  await keys('$ g f'); assert.equal(E.current, b); assert.match(E.echo, /^E447: Can't find file "3"/);
+  await keys('T n h g f'); assert.match(E.echo, /none\.txt/);
+});
+
+test('g; and g, walk the places of the changes, one for changes near each other', async () => {
+  const b = open('changes.txt', 'a one\nb two\nc three\nd four\n');
+  await keys('g ;'); assert.match(E.echo, /^E664/);
+  await keys('x G'); await keys('A ! ESC'); await keys('A ? ESC'); await keys('g g j 0 x');
+  assert.equal(b.text, ' one\n two\nc three\nd four!?\n');
+  await keys('G g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 4);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1);
+  await keys('g ;'); assert.match(E.echo, /^E662/);
+  await keys('2 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+  await keys('g ,'); assert.match(E.echo, /^E663/);
+});
+
+test('cgn changes the match at point or the next one, . the one after; dgn deletes it, gn selects it', async () => {
+  const b = open('next.txt', 'cat dog cat dog cat\n');
+  await type('/dog\n'); await keys('g g 0');
+  await keys('c g n'); await type('hen'); await keys('ESC');
+  assert.equal(b.text, 'cat hen cat dog cat\n');
+  await keys('.'); assert.equal(b.text, 'cat hen cat hen cat\n');
+  await keys('u u 0 w l d g n'); assert.equal(b.text, 'cat  cat dog cat\n');
+  await keys('g n'); assert.equal(ev('(evil-visual-state?)'), true);
+  await keys('d'); assert.equal(b.text, 'cat  cat  cat\n');
+  await keys('g n'); assert.match(E.echo, /^E486/);
 });

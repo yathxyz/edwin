@@ -120,6 +120,20 @@ test('SPC c c reads the command, offering the last one; g r runs it again in the
   assert.notEqual(E.current, buf());
 });
 
+test(':make runs the command SPC c c offers, and with arguments make', async t => {
+  scratch();
+  host.files = { cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p) };
+  t.after(() => { delete host.files; });
+  L.evalText('(set! compile-command "echo made")');
+  for (const [line, command] of [['make', 'echo made'], ['make --version all', 'make --version all']]) {
+    const n = proc.calls.length;
+    await keys(':'); await type(line + '\n');
+    await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running() && /Compilation (finished|exited)/.test(text()), line);
+    assert.equal(L.get('compile-command'), command);
+    assert.match(text(), new RegExp(`^${command}$`, 'm'));
+  }
+});
+
 test('the project is the nearest directory up with a .git or a .jj, else the file\'s directory', async () => {
   const proj = path.join(root, 'proj'), sub = path.join(proj, 'src', 'deep'), lone = path.join(root, 'lone');
   fs.mkdirSync(path.join(proj, '.git'), { recursive: true }); fs.mkdirSync(sub, { recursive: true }); fs.mkdirSync(lone);

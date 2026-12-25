@@ -911,6 +911,10 @@ D('get-buffer-create', 'NAME', 'The buffer named NAME, created if needed.', ([n]
 D('bufferp', 'OBJECT', 'Non-nil if OBJECT is a buffer.', ([b]) => bool(b instanceof Ed.Buffer));
 D('buffer-list', '', 'List of all live buffers.', () => listOf(E.buffers.slice()));
 D('other-buffer', '', 'The buffer the selected window would switch to by default.', () => Ed.otherBuffer());
+D('%last-file-buffer', '', 'The file or page the selected window showed before this one, else the one the frame did, or #f.', () => {
+  const named = (b: EdBuffer) => b !== E.win && Ed.bufferLive(b) && (!!b.file || !/^[ *]/.test(b.name));
+  return E.sel!.prev.find(named) ?? E.buffers.find(named) ?? false;
+});
 D('buffer-completion-names', '', 'Names of live, non-internal buffers, in buffer-list order.', () => Ed.bufferNames());
 D('command-completion-names', '', 'Names of commands in completion order.', () => Ed.commandNames());
 D('buffer-completion-annotation', 'NAME', 'Minibuffer annotation for a buffer name.', ([name]) => Ed.annotateBuffer(str(name)));
