@@ -176,6 +176,12 @@ test('an undo tag cancels a pair only when the batch is that undo, so A’s undo
     { ver: 3, ops: [[1, 'X', '']], cid: 'B', undo: { g: 1 } },
     { ver: 4, ops: [[0, 'P', 'X']], cid: 'B', undo: { g: 2, of: 1 } }], 'X').includes('P'), false);
 });
+test('an undo that found nothing left takes nothing back, so what others undo after it still cancels', () => {
+  assert.equal(undoneBy([
+    { ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'Y']], cid: 'B', undo: { g: 1 } },
+    { ver: 3, ops: [[0, 'XY', '']], cid: 'A', undo: { g: 2 } }, { ver: 4, ops: [], cid: 'B', undo: { g: 2, of: 1 } },
+    { ver: 5, ops: [[0, '', 'XY']], cid: 'A', undo: { g: 3, of: 2 } }], 'XY'), 'Y');
+});
 test('A’s undo removes only text that A wrote, whatever other writers undo or claim to undo', () => {
   fc.assert(fc.property(seeds, (seed: number) => {
     const r = rng(seed), hist: UndoBatch[] = [], groups: Record<string, number> = { A: 0, B: 0, C: 0 };
