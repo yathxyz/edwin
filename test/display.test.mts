@@ -1321,22 +1321,33 @@ test('zz puts a point among wrapped lines in the middle of the window', async ()
   } finally { size = old; }
 });
 
-test('the wheel scrolls back over wrapped lines and takes point along', async () => {
+test('the wheel moves by rows of the screen through wrapped lines and takes point along', async () => {
   const old = size;
-  const wheel = (dy: number) => { D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy }); draw(); return Ed.lineNoB(E.current, E.sel.start); };
+  const wheel = (dy: number) => { D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy }); return rows(draw()).slice(0, size.rows - 2).map(r => r.trim()); };
   try {
-    size = { cols: 40, rows: 14 };
+    size = { cols: 24, rows: 8 };
+    // One line of 60 rows, and one far too long for the plain way of wrapping.
+    for (const count of [60, 900]) {
+      const words = Array.from({ length: count }, (_, i) => `row ${String(i).padStart(4, '0')} wide words.`);
+      const b = await show(`one-line-${count}.txt`, 'text-mode', words.join(' '), 0);
+      b.pt = b.text.indexOf('0030'); draw();
+      const first = Number(rows(draw())[0].slice(4, 8)), shown = (n: number) => words.slice(n, n + 6);
+      assert.deepEqual(wheel(-1), shown(first - 3));
+      assert.ok(model!.cursor, 'point is on the screen');
+      const p = b.pt;
+      assert.deepEqual(wheel(1), shown(first));
+      assert.equal(b.pt, p, 'a point still shown stays');
+      assert.deepEqual(wheel(1), shown(first + 3));
+      assert.ok(model!.cursor && b.pt > p, 'a point left above goes to the first row');
+      assert.deepEqual(rows(draw()).slice(0, 6).map(r => r.trim()), shown(first + 3), 'the next draw stays there');
+      wheel(-100); assert.equal(E.sel.start, 0); assert.deepEqual(rows(draw())[0].trim(), words[0]);
+    }
     const b = await show('wrapped-wheel.txt', 'text-mode', wrapping(40, 22), 0);
-    b.pt = Ed.lineStartB(b, 20);
-    draw(); await keys('z b'); draw();
-    const from = Ed.lineNoB(b, E.sel.start);
-    assert.equal(wheel(-1), from - 3);
-    assert.equal(wheel(-1), from - 6);
-    assert.ok(model!.cursor, 'point is on the screen');
-    const p = b.pt;
-    assert.equal(wheel(1), from - 3);
-    assert.equal(wheel(-1), from - 6);
-    assert.ok(b.pt >= E.sel.start && b.pt >= p, 'point stays on the shown text');
+    draw(); const line = () => Ed.lineNoB(b, E.sel.start);
+    for (let i = 0; i < 150; i++) wheel(1);
+    assert.equal(line(), Ed.vLineCount(b));
+    for (let i = 0; i < 150; i++) { const n = line(); wheel(-1); assert.ok(line() <= n && model!.cursor); }
+    assert.equal(line(), 1);
   } finally { size = old; }
 });
 
