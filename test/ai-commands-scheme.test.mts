@@ -3,7 +3,7 @@
 // chats only: no request leaves the process.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pageFrame, fakeChats } from './ai-commands-fixture.mts';
+import { answer, pageFrame, fakeChats } from './ai-commands-fixture.mts';
 import { schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: Edwin's core (src) is outside this program's types
@@ -237,6 +237,35 @@ for (const mode of ['direct', 'gen'] as const) {
     await f.until(() => /## You\n\n$/.test(b.text) && b.text.includes('fixture answer'), 'the answer');
     assert.equal(b.text, '## You\n\nhello\n\n## Assistant — page fixture\n\nfixture answer\n\n## You\n\n');
     assert.deepEqual(f.posts.map(p => p.body.messages.at(-1)), [{ role: 'user', content: 'hello' }]);
+  });
+
+  test(`an answer that ends leaves point where the person went meanwhile, and takes one who waited along (${mode})`, async () => {
+    const replies: ((r: Response) => void)[] = [], f = pageFrame(mode, () => new Promise<Response>(done => { replies.push(done); })), { Ed, E, L } = f;
+    f.backend('page');
+    const send = async () => {
+      const n = f.posts.length;
+      Ed.feedKey('<cmd:gptel-send>', true);
+      await f.until(() => /Send the reviewed request\?/.test(f.prompt()), 'the review'); await f.type('yes\n');
+      await f.until(() => f.posts.length > n, 'the request');
+    };
+    const ended = () => f.until(() => /answered/.test(String(E.echo)), 'the end of the answer');
+    const chat = '# Chat\n\nan older line\n\n## You\n\nhello', at = chat.indexOf('older');
+    const b = show(f, '*gptel*', chat, chat.length);
+    await send();
+    await f.keys('ESC'); b.pt = at;
+    replies.at(-1)!(answer()); await ended();
+    assert.ok(b.text.endsWith('fixture answer\n\n## You\n\n'), b.text);
+    assert.equal(b.pt, at, 'who reads above stays there'); assert.equal((L.evalText('evil-state') as Core).name, 'normal');
+    E.echo = '';
+    b.pt = b.text.length; Ed.insertText(b, 'more'); await send();
+    await f.keys('ESC');
+    replies.at(-1)!(answer()); await ended();
+    assert.equal(b.pt, b.text.length, 'who waited at the prompt goes on to the next one'); assert.equal((L.evalText('evil-state') as Core).name, 'insert');
+    // The same for an answer put into another text.
+    E.echo = '';
+    const text = 'first line\nthe question', note = show(f, 'plain.txt', text, text.length);
+    await send(); note.pt = 3; replies.at(-1)!(answer()); await ended();
+    assert.equal(note.text, text + '\nfixture answer'); assert.equal(note.pt, 3);
   });
 
   test(`gptel-send refuses a read-only buffer and a second request before any review; gptel-abort cancels (${mode})`, async () => {
