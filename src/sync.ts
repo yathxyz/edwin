@@ -80,7 +80,8 @@ type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: 
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number };
+/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the change. */
+type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number; one?: boolean };
 /* A group's first sequenced version is unknown until its first ack. */
 type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors };
 type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
@@ -1101,16 +1102,18 @@ function appendShared(b: SyncBuffer, group: SharedGroup) {
   tree.addWeight(0, 0);
 }
 H.finishCursorUndo = (buffer, command) => {
-  const b = buffer as SyncBuffer, s = b.sync, before = command.cursors!;
-  if (!s || E.noUndo || s.gWindow !== before.window) return;
+  const b = buffer as SyncBuffer, s = b.sync, one = !command.cursors;
+  const at = (pt: number): EdCursorSnapshot => ({ window: 0, positions: [{ pt, mark: null, markActive: false, visual: null }] });
+  const before = command.cursors ?? at(command.pt);
+  if (!s || E.noUndo || s.gWindow !== (one ? undefined : before.window)) return;
   const group = s.g === undefined ? undefined : s.pendingGroups.get(s.g) ?? s.tree.current.data.group;
   if (!group || group.key !== s.g) return;
   const changed = s.gCmd === E.cmdSeq;
   // Leaving Insert moves the cursors without editing. Update only if the stored
   // positions still describe the revision containing the group's last edit.
   if (!changed && !(s.gSession && group.cursors?.ver === b.ver && !H.inSession?.(b))) return;
-  const after = globalThis.EdCursors?.snapshot(b, before.window);
-  if (after) group.cursors = { before: group.cursors?.before ?? before, after, ver: b.ver };
+  const after = one ? at(b.pt) : globalThis.EdCursors?.snapshot(b, before.window);
+  if (after) group.cursors = { before: group.cursors?.before ?? before, after, ver: b.ver, one };
 };
 const historyFloor = (b: SyncBuffer) => b.hist[0]?.ver ?? b.sver + 1;
 function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
@@ -1219,7 +1222,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
         while (last > first && (items[last].cid !== cid || items[last].undo?.g !== group.key)) last--;
         // The inverse becomes the next undoable group, with rebased snapshots
         // of the cursors on its two sides.
-        cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target };
+        cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target, one: saved.one };
       }
       items.push({ ops, undo: tag, cid });
       text = after;
@@ -1251,7 +1254,13 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   }
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
-    globalThis.EdCursors?.restore(b, cursors.after);
+    if (!cursors.one) globalThis.EdCursors?.restore(b, cursors.after);
+    else if (undo) {
+      let from = Infinity, to = 0;
+      for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
+      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, b.pt, from, to);
+      H.clampPoint?.(b);
+    }
   }
   const action = undo ? 'Undo' : 'Redo';
   Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);

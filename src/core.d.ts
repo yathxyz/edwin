@@ -2133,6 +2133,7 @@ interface EdApi {
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
+  undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;

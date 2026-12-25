@@ -221,6 +221,16 @@ const CAUSES: Record<string, Row[]> = {
     ['‸x (ab) y⏎', 'v · l · l · l · i (', 'x (a‸b) y⏎', { state: 'visual-char', mark: 3 }],
     ['‸x "ab" y⏎', 'v · l · i "', 'x "a‸b" y⏎', { state: 'visual-char', mark: 3 }],
   ],
+  'undo puts the cursor back where it was before the command': [
+    ['a‸a', 'g U _ · u', 'a‸a'],
+    ['‸⏎a', 'g ~ + · u', '‸⏎a'],
+    ['a‸ ', 'X · u', 'a‸ '],
+    ['‸⇥', 'A SPC ESC · 4 u', '‸⇥'],
+    ['ab c‸d ef⏎', 'd d · u', 'ab c‸d ef⏎'],
+    ['a (b‸c) d⏎', 'd i ( · u', 'a (b‸c) d⏎'],
+    ['a‸b⏎cd⏎', 'J · u', 'a‸b⏎cd⏎'],
+    ['a‸b⏎cd⏎', 'x · j · x · 2 u', 'a‸b⏎cd⏎'],
+  ],
   'visual block: a pair makes it characters, a paragraph lines': [
     ['(a‸b) c⏎', 'C-v · i (', '(a‸b) c⏎', { state: 'visual-char', mark: 1 }],
     ['(a‸b) c⏎', 'C-v · a (', '(ab‸) c⏎', { state: 'visual-char', mark: 0 }],

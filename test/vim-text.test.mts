@@ -473,3 +473,8 @@ test('a word or a string leaves a Visual block a block, and an empty pair leaves
   assert.deepEqual(await visual('()\n', [1, 0], 'C-v i (', [1, 0]), ['block', 0]);
   assert.deepEqual(await visual('()\n', [1, 0], 'V i (', [1, 0]), ['line', 0]);
 });
+
+test('undo of a change far from the cursor goes to the change', async () => {
+  await check('a\nb\nc\nd\nx\n', [1, 0], 'g g : 5 d RET u', { text: 'a\nb\nc\nd\nx\n', at: [5, 0] });
+  await check('a\nb\nc\nd\n', [1, 0], 'g g : 2 d RET u', { text: 'a\nb\nc\nd\n', at: [1, 0] });
+});

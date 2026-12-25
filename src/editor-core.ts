@@ -6644,6 +6644,7 @@ async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDisca
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
+  origin?: number; // where point was before the command that led here
   initialVersion?: number; // The original root can predate the first saved undo-node id.
   coalescedVersion?: number; // A coalesced edit changes the revision without changing this node's id.
   link?: WorkspaceLink;
@@ -6699,7 +6700,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     node.data.modified = before.modified;
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
-    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt,
+    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
       cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
   }
   if (captured) tree.addWeight(capturedWeight, before.cursorUnits ?? 0);
@@ -6841,6 +6842,14 @@ function checkoutLinked(link: WorkspaceLink, undo: boolean, abort?: { readonly a
   publishWorkspace(members.map(m => m.plan), () => { for (const m of members) m.check(); }, undefined, replay,
     () => { for (const m of members) m.move(); E.noUndo = true; });
 }
+/* Where the undo of a change from S to E puts point: back at ORIGIN, where it was before the command, if that is on a
+   line of the change or next to one; else at the change itself, so that one out of sight is shown. */
+function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number) {
+  const r = b.rope;
+  if (origin === undefined || origin > r.length) return Math.min(change, r.length);
+  const line = r.lineOf(origin), last = r.lineOf(e > s && r.at(e - 1) === '\n' ? e - 1 : e);
+  return line >= r.lineOf(s) - 1 && line <= last + 1 ? origin : Math.min(change, r.length);
+}
 function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }) {
   checkReplayWrite(b);
   const { h, tree } = localTree(b), to = tree.get(id);
@@ -6908,7 +6917,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   for (const n of down) tree.move(n);
   h.ver = b.ver; h.typeRun = 0;
   b.modified = h.saved === null ? to.data.modified : h.saved !== to.id;
-  b.pt = Math.min(point, r.length);
+  b.pt = undoPoint(b, !down.length && up.length === 1 ? up[0].data.origin : undefined, point, pre, r.length - suf);
   b.mark = to.data.mark === null ? null : Math.min(to.data.mark, r.length);
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
@@ -7690,7 +7699,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (cursorUndoScope.get(b) === before) {
       if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
     }
-    if (b.shared && before.cursors) hooks.finishCursorUndo?.(b, before);
+    if (b.shared) hooks.finishCursorUndo?.(b, before);
     finishUndo(b, before, failed);
     b.pin = pin;
     if (!E.keepMark && wasActive && !b.visual && changedSince(b, before.ver)) b.markActive = false;
@@ -9445,7 +9454,7 @@ globalThis.Ed = {
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,

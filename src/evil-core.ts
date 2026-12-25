@@ -1248,15 +1248,19 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
 CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
   const b = cur(), visual = changedVisual;
   const undone = visual?.b === b && visual.ver === b.ver;
-  for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b);
+  for (let k = 0; k < optNum(n, 1); k++) {
+    Ed.undoStep(b);
+    if (!b.excerptList) clampNormal(b); // now, as the next step may be refused
+  }
   if (undone && b.rope.length === visual.length) for (const [k, line, col] of visual.ends) b.marks[k] = lineStartOf(b.rope, line) + col;
-  if (!b.excerptList) clampNormal(b);
   return false;
 });
 CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => {
   const b = cur();
-  for (let k = 0; k < optNum(n, 1); k++) Ed.redoStep(b);
-  if (!b.excerptList) clampNormal(b);
+  for (let k = 0; k < optNum(n, 1); k++) {
+    Ed.redoStep(b);
+    if (!b.excerptList) clampNormal(b); // now, as the next step may be refused
+  }
   return false;
 });
 type JumpPoint = Omit<EdJumpEntry, 'marker'> & { marker: Pick<EdMarker, 'buffer' | 'pos'> };
