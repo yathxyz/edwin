@@ -924,7 +924,7 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
   b.evilState = 'normal'; E.oneShot = 1; E.echo = `-- (${state}) --`; clampNormal(b);
   if (E.ins) {
     E.ins.count = 1;
-    E.ins.left = { state, at, clamped: b.pt, line: lineNo(b.rope, at), atEnd: at === Ed.physicalContentEnd(b.rope, eol(b.rope, at)) };
+    E.ins.left = { state, at, clamped: b.pt, ver: b.ver, line: lineNo(b.rope, at), atEnd: at === Ed.physicalContentEnd(b.rope, eol(b.rope, at)) };
   }
   return false;
 });
@@ -1035,7 +1035,7 @@ H.cursorPostPoint = (def, b) => {
   else if ((def === intern('evil-paste-after') || def === intern('evil-paste-before')) && b.pt < end && b.pt === b.marks[']']) b.pt = graphemeEdge(b, b.pt, true);
   // Typing at the end of a line goes on there, unless the command went to the start of the line.
   else if (left.atEnd && def !== intern('evil-beginning-of-line') && def !== intern('evil-first-non-blank')) {
-    if (b.pt === left.clamped && left.at <= b.rope.length) b.pt = left.at;
+    if (b.ver === left.ver && b.pt === left.clamped) b.pt = left.at;
     else if (lineNo(b.rope, b.pt) === left.line && b.pt < end && graphemeEdge(b, b.pt, true) === end) b.pt = end;
   }
   return true;

@@ -236,6 +236,12 @@ const CAUSES: Record<string, Row[]> = {
     ['(a‸b) c⏎', 'C-v · a (', '(ab‸) c⏎', { state: 'visual-char', mark: 0 }],
     ['a‸a⏎⏎b⏎', 'C-v · a p · d', '‸b⏎'],
   ],
+  'typing goes on at the end of the line after C-o has shortened it': [
+    ['‸abcd⏎next⏎', 'A C-o x Z ESC', 'abc‸Z⏎next⏎'],
+    ['‸abcd⏎next⏎', 'A C-o D Z ESC', 'abc‸Z⏎next⏎'],
+    ['‸a⏎next⏎', 'A C-o x Z ESC', '‸Z⏎next⏎'],
+    ['‸ab cd⏎next⏎', 'A C-o d b Z ESC', 'ab d‸Z⏎next⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
