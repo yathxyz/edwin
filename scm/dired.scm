@@ -171,12 +171,13 @@
       (format "~a ~a" (length es) plural)))
 ;; Preflight the complete plan, including the final name inside a destination
 ;; directory. The checked operations still revalidate at use: this is not a transaction.
-(define (dired--batch buf s es verb past op dst at)
-  (let ((home (dired--home)) (frame (selected-frame)) (keys (make-hash-table))
+;; A TARGET with a trailing slash is a directory: one that is there, or the new name of a single directory.
+(define (dired--batch buf s es verb past op target at)
+  (let ((dst (and target (file-path-strip-slash target))) (home (dired--home)) (frame (selected-frame)) (keys (make-hash-table))
         (batch (directory-batch-start s op)) (plan '()) (complete? #f) (total (length es)))
     (unwind-protect
      (let ((into? (and dst (directory-batch-into? batch dst))))
-       (when (and dst (> total 1) (not into?))
+       (when (and dst (not into?) (or (> total 1) (not (or (string=? dst target) (vector-ref (car es) 2)))))
          (user-error "~a is not a directory" (file-path-display (file-path-abbreviate dst home))))
        (set! plan
              (map (lambda (e)
@@ -241,11 +242,12 @@
          (subject (dired--describe-targets es "files"))
          (prompt (format "~a ~a to~a: ~a" verb subject (if single? "" " directory")
                          (if single? "" "(one at a time, stopping at the first refusal) ")))
-         (dst (file-path-strip-slash (read-directory-path prompt dir fs fs)))
+         (target (read-directory-path prompt dir fs fs))
+         (dst (file-path-strip-slash target))
          (at (and (equal? dir (file-path-parent dst)) (file-path-base dst))))
     (unless (eq? (file-path-remote? dst) (file-path-remote? dir))
       (user-error "Cannot transfer between local and SSH directories"))
-    (dired--batch buf s es verb past operation dst at)))
+    (dired--batch buf s es verb past operation target at)))
 (define-command (dired-do-rename)
   "Rename the file at point, or move the marked files into a directory (R). Buffers visiting them follow."
   (dired--transfer "Rename" "Renamed" 'rename))
