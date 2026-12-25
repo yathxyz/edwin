@@ -21,9 +21,9 @@ const SESSION = '[a-f0-9-]{36}';
 const lockName = new RegExp(`^(${SESSION})\\.lock$`);
 const journalName = new RegExp(`^(${SESSION})-[a-f0-9]{64}\\.json$`);
 type FileBase = { file: string; stamp: string | null };
-type Journal = FileBase & { v: 1; text: string };
+type Journal = FileBase & { v: 1; text: string; format?: EdFileFormat };
 type Edits = { edits: [pos: number, del: number, ins: string][]; length: number };
-type Draft = FileBase & { path: string; ver: number; appended: number };
+type Draft = FileBase & { path: string; ver: number; appended: number; format: EdFileFormat | undefined };
 const bases = new WeakMap<EdBuffer, FileBase>();
 const drafts = new Map<EdBuffer, Draft>();
 // A pending burst gets at most one extra interval, and only for the exact revision being saved.
@@ -94,7 +94,7 @@ function append(b: EdBuffer, prev: Draft) {
 
 function snapshot(b: EdBuffer, base: FileBase) {
   const prev = drafts.get(b);
-  const same = prev?.file === base.file && prev.stamp === base.stamp;
+  const same = prev?.file === base.file && prev.stamp === base.stamp && prev.format === b.fileFormat;
   if (same && prev.ver === b.ver) return;
   if (b.rope.length > MAX_RECORD_BYTES / 6 - 1024) throw new Error(`${H.label(base.file)} is too large for recovery`);
   if (same && append(b, prev)) return;
@@ -104,9 +104,9 @@ function snapshot(b: EdBuffer, base: FileBase) {
   // Two buffers can have one file, by a link's name and its own.
   const key = `${base.file}\0${b.id}`;
   const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(JSON.stringify(key))}.json`);
-  const data: Journal = { ...base, v: 1, text: b.text };
+  const data: Journal = { ...base, v: 1, text: b.text, format: b.fileFormat };
   N.writePrivateState(path, JSON.stringify(data) + '\n');
-  drafts.set(b, { ...base, path, ver: b.ver, appended: 0 });
+  drafts.set(b, { ...base, path, ver: b.ver, appended: 0, format: b.fileFormat });
   if (prev && prev.path !== path) N.remove(prev.path);
 }
 
@@ -167,7 +167,9 @@ function decode(path: string): Journal {
   const [first, ...rest] = content.text.split('\n'), value = JSON.parse(first);
   if (!value || value.v !== 1 || typeof value.file !== 'string' || !value.file || value.file.includes('\0') ||
       H.resolve(value.file) !== value.file || Ed.hooks.remoteFiles?.isPath(value.file) ||
-      (value.stamp !== null && typeof value.stamp !== 'string') || typeof value.text !== 'string')
+      (value.stamp !== null && typeof value.stamp !== 'string') || typeof value.text !== 'string' ||
+      value.format !== undefined && (!['utf-8', 'utf-16le', 'utf-16be', 'latin-1'].includes(value.format?.encoding) ||
+        typeof value.format.bom !== 'boolean' || !['lf', 'crlf'].includes(value.format.eol) || value.format.binary !== false))
     throw new Error('invalid edit recovery record');
   if (rest.length) {
     const rope = new Rope(value.text);
@@ -182,7 +184,7 @@ function decode(path: string): Journal {
 }
 
 async function recover(journal: Journal) {
-  const { file, stamp, text } = journal;
+  const { file, stamp, text, format } = journal;
   let b = Ed.findLocalFile(file);
   const current = () => N.fileStamp(file) === stamp && (!b || !b.modified && !b.readOnly);
   if (current() && !b) {
@@ -202,6 +204,7 @@ async function recover(journal: Journal) {
   bases.set(b, base);
   if (!Ed.windowList().some(w => w.buffer === b)) Ed.setWindowBuffer(b);
   Ed.replaceText(b, 0, b.rope.length, text);
+  if (format) b.fileFormat = format;
   b.pt = 0; b.modified = true;
   snapshot(b, base);
   dropPending(b);
