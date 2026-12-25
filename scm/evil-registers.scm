@@ -201,34 +201,28 @@
          (body (cond (line? (let ((text (if line-register? text (string-append text (%line-terminator beg)))))
                               (if (string=? text "") text (evil--put-line-body text n))))
                      (else (evil--repeat-text (if line-register? (string-append (%line-terminator beg) text) text) n))))
-         (final? (and line? (= end (point-max))))
-         (previous-break (and final? (> beg (point-min)) (not (eqv? (char-before end) #\newline))
-                              (if (and (> (- beg 1) (point-min)) (eqv? (char-before (- beg 1)) #\return)) 2 1)))
          (empty? (string=? body ""))
-         (start (if (and empty? previous-break) (- beg previous-break) beg))
-         ;; A final unterminated line keeps its preceding separator. When
-         ;; deleting every accessible line, the old put is below an empty row.
-         (break (and (not empty?) final? (= beg (point-min)) (%line-terminator beg)))
-         (inserted (cond (empty? body)
-                         (break (string-append break (evil--without-final-line-break body)))
-                         (previous-break (evil--without-final-line-break body))
-                         (else body)))
-         (first (if break (+ start (string-length break)) start))
+         ;; A final unterminated line stays unterminated; when nothing replaces it, the break before it goes.
+         (unterminated? (and line? (= end (point-max)) (not (eqv? (char-before end) #\newline))))
+         (start (if (and empty? unterminated? (> beg (point-min)))
+                    (- beg (if (and (> (- beg 1) (point-min)) (eqv? (char-before (- beg 1)) #\return)) 2 1))
+                    beg))
+         (inserted (if (and unterminated? (not empty?)) (evil--without-final-line-break body) body))
          (publish (evil--prepare-delete-yank old (if line? 'line 'char) #f)))
     (apply-buffer-edits! (vector (vector start end inserted)) target)
     (publish)
     (evil-exit-visual-state)
     (unless empty?
-      (evil--publish-range-markers! first (max first (+ start (string-length inserted) -1))))
+      (evil--publish-range-markers! start (max start (+ start (string-length inserted) -1))))
     (cond (line?
            (goto-char start)
            (when (and empty? (eobp) (bolp) (not (bobp))) (forward-line -1))
-           (evil--put-line-point (if empty? (point) first)))
+           (evil--put-line-point (if empty? (point) start)))
           (line-register?
-           (goto-char first)
+           (goto-char start)
            (forward-line 1)
            (evil--put-line-point (point)))
-          (else (evil--put-char-point first body)))))
+          (else (evil--put-char-point start body)))))
 
 (define-command (evil-visual-paste count register)
   "Replace the selection with the text of REGISTER, saving the replaced text in the unnamed register."

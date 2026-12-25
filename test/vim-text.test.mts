@@ -339,3 +339,9 @@ test('gv selects the same lines again after they were changed or moved', async (
   await check('abc\ndef ghi\nx\n', [2, 0], 'V ESC g g d d g v d', { text: 'x\n', reg: 'def ghi\n' });
   await check('abc\ndef\n', [2, 2], 'v h ESC g g x g v d', { text: 'bc\nd\n', reg: 'ef' });
 });
+
+test('V p over every line puts no empty line above and keeps the final newline', async () => {
+  await check('one\n', [1, 0], 'V p', { text: 'before\n', at: [1, 0], reg: 'one\n' });
+  await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
+  await check('one', [1, 0], 'V p', { text: 'before' });
+});
