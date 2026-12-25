@@ -367,6 +367,12 @@ test('gv selects the same lines again after they were changed or moved', async (
   await check('abc\ndef\n', [2, 2], 'v h ESC g g x g v d', { text: 'bc\nd\n', reg: 'ef' });
 });
 
+test('gv in Visual state swaps the selection with the one before it', async () => {
+  const text = 'abcdef\nuvwxyz\n';
+  await check(text, [1, 0], 'v l ESC j 0 v l l g v d', { text: 'cdef\nuvwxyz\n', reg: 'ab' });
+  await check(text, [1, 0], 'v l ESC j 0 v l l g v g v d', { text: 'abcdef\nxyz\n', reg: 'uvw' });
+});
+
 test('V p over every line puts no empty line above and keeps the final newline', async () => {
   await check('one\n', [1, 0], 'V p', { text: 'before\n', at: [1, 0], reg: 'one\n' });
   await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });

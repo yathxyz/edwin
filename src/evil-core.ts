@@ -781,10 +781,10 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
     b.lastVisual = undefined;
     return signal('user-error', 'The previous fence selection is no longer here');
   }
-  if (stateOf(b) === 'visual') exitVisual(b);
   // The marks < and > moved with the text since; those of the other cursors are not kept.
   let lo = Math.min(v.mark, v.pt), hi = Math.max(v.mark, v.pt);
   if (!globalThis.EdCursors?.replaying()) { lo = b.marks['<'] ?? lo; hi = b.marks['>'] ?? hi; }
+  if (stateOf(b) === 'visual') exitVisual(b);
   if (v.pt < v.mark) [lo, hi] = [hi, lo];
   b.mark = Math.min(lo, b.rope.length); b.pt = Math.min(hi, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
