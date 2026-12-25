@@ -648,6 +648,24 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸b cd ef⏎gh ij kl⏎', ': g / . / n o r m SPC f SPC ; r _ RET', 'ab cd_ef⏎gh ij‸_kl⏎'],
     ['a‸b cd⏎gh ij⏎', ': g / . / n o r m SPC W y w 0 P RET', 'cdab cd⏎i‸jgh ij⏎', { register: ['"', ['ij', 'char']] }],
   ],
+  'marks stay on their letters when the case or the letters change': [
+    ['abc‸d efgh⏎', 'm b · 0 · R x y z x y z ESC · 0 · ` b', 'xyz‸xyzfgh⏎'],
+    ['abc‸d efgh⏎', 'm b · 0 · R x y DEL ESC · 0 · ` b', 'xbc‸d efgh⏎'],
+    ['abc‸d efgh⏎', 'm b · 0 · R x y z x y z ESC · u · 0 · ` b', 'abc‸d efgh⏎'],
+    ['ab‸c de⏎', 'm b · g U U · 0 · ` b', 'AB‸C DE⏎'],
+    ['abc d‸e⏎', 'm b · g U U · 0 · ` b', 'ABC D‸E⏎'],
+    ['abc d‸e⏎', 'm b · 0 · g U $ · ` b', 'ABC D‸E⏎'],
+    ['abc d‸e⏎', 'm b · 0 · v $ U · ` b', 'ABC D‸E⏎'],
+    ['abc d‸e⏎', 'm b · V U · 0 · ` b', 'ABC D‸E⏎'],
+    ['abc‸d efgh⏎', 'm b · 0 · C-v l l l l U · 0 · ` b', 'ABC‸D efgh⏎'],
+    ['ab‸cd efgh⏎', 'R x y DEL DEL DEL z ESC', 'a‸zcd efgh⏎'],
+    ['ab‸cd⏎', '2 R x y z ESC · u', 'ab‸cd⏎'],
+    ['ab‸cd efgh⏎', 'R x y ESC · w · .', 'abxy x‸ygh⏎'],
+  ],
+  'marks stay on their letters when the case or the letters change (Neovim; Evil differs)': [
+    ['abc‸d efgh⏎', 'm b · 0 · C-v l l l l r x · 0 · ` b', 'xxx‸xxefgh⏎'],
+    ['abc‸d efgh⏎', 'm b · g U U · u · 0 · ` b', 'abc‸d efgh⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

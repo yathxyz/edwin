@@ -951,8 +951,9 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
       if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
-      if (over > b.pt) Ed.deleteText(b, b.pt, over);
-      Ed.insertText(b, ch);
+      const gone = over - b.pt;
+      Ed.insertText(b, ch); // first, so that a mark on the next letter stays there
+      if (gone) Ed.deleteText(b, b.pt, b.pt + gone);
     }
     return false;
   });

@@ -168,10 +168,7 @@
         (rows (evil--block-ranges beg end)))
     (apply-buffer-edits!
      (list->vector
-      (filter-map (lambda (r)
-                    (and (< (car r) (cdr r))
-                         (vector (car r) (cdr r) (f (buffer-substring (car r) (cdr r))))))
-                  rows))
+      (append-map (lambda (r) (text--replacement-edits (car r) (cdr r) (f (buffer-substring (car r) (cdr r))))) rows))
      target)
     (goto-char (caar rows))))
 
@@ -452,7 +449,7 @@ On whole lines the first line and its indentation stay."
   (interactive "<R><edit-char>")
   (let ((replace (lambda (s) (evil--overwrite-characters s char))))
     (if (eq? type 'block) (evil--transform-block beg end replace target)
-        (begin (apply-buffer-edits! (vector (vector beg end (replace (buffer-substring beg end))))
+        (begin (apply-buffer-edits! (list->vector (text--replacement-edits beg end (replace (buffer-substring beg end))))
                                     (or target (capture-buffer-edit-target)))
                (goto-char beg)))))
 
