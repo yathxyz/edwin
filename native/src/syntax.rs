@@ -35,7 +35,7 @@ use tree_sitter::{
     StreamingIterator, Tree, TreeCursor, LANGUAGE_VERSION, MIN_COMPATIBLE_LANGUAGE_VERSION,
 };
 
-/// A parse that something waits for, longer than a key does, stops after this with an error.
+/// A text's first parse, and one that a command waits for, stops with an error after this.
 pub const PARSE_LIMIT: Duration = Duration::from_secs(1);
 /// An edit's own try at the reparse; then the thread goes on with it.
 const KEY_LIMIT: Duration = Duration::from_millis(5);
@@ -45,7 +45,7 @@ const THREAD_LIMIT: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(500);
 /// Code units the parser is given at once, so that it can also be stopped inside one long token.
 const CHUNK: usize = 8192;
-/// So does a query.
+/// So does a query after this.
 pub const QUERY_LIMIT: Duration = Duration::from_secs(1);
 /// Matches a query keeps in progress at once (the query cursor's match limit); past it the oldest are dropped.
 pub const MATCH_LIMIT: u32 = 1024;
@@ -76,7 +76,7 @@ struct Parsed {
     since: Vec<InputEdit>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Ticket {
     number: u64,
     /// A whole parse in a quiet moment, to compare with the tree; else a reparse of a tree that is behind.
