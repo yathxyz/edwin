@@ -1332,7 +1332,7 @@ function expandRules(m: SchRulesMacro, form: Pair, useScope: Scope | null) {
 function isEllipsis(x: SchemeValue, m: SchRulesMacro) {
   // An explicit marker is a declaration in this transformer, just like a literal:
   // a caller-supplied marker and an introduced identifier can have the same spelling.
-  return m.marker ? x === m.marker : isId(x) && baseName(x) === S['...'];
+  return !m.literals.has(x) && (m.marker ? x === m.marker : isId(x) && baseName(x) === S['...']);
 }
 function match(p: SchemeValue, f: SchemeValue, b: SchBindings, m: SchRulesMacro, repeats: SchRepeats | undefined, useScope: Scope | null): boolean {
   if (isId(p)) {
@@ -1341,7 +1341,7 @@ function match(p: SchemeValue, f: SchemeValue, b: SchBindings, m: SchRulesMacro,
     b.set(p, f); return true;
   }
   if (p instanceof Pair) {
-    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car, m) && !m.literals.has(p.cdr.car)) {
+    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car, m)) {
       const after = p.cdr.cdr;
       let n = 0;
       for (let c = f; c instanceof Pair; c = c.cdr) n++;
@@ -1380,14 +1380,15 @@ function instantiate(t: SchemeValue, b: SchBindings, renames: Map<SchId, Alias>,
       let n = 0;
       for (const v of repeats?.get(t.car) ?? []) {
         const seq = b.get(v);
-        if (seq instanceof SchEllipsis) { active.push([v, seq]); n = Math.max(n, seq.items.length); }
+        if (seq instanceof SchEllipsis) { active.push([v, seq]); n = seq.items.length; }
       }
+      if (active.some(([, seq]) => seq.items.length !== n)) throw new SchemeError('syntax-error', 'Sequences of different lengths under one ellipsis: ' + active.map(([v, seq]) => `${v.name} has ${seq.items.length}`).join(', '));
       if (!active.length) throw new SchemeError('syntax-error', 'Ellipsis without a sequence variable in template');
       const out: SchemeValue[] = [];
       // Only advance sequences used here. Inner repetitions restore their bindings
       // before returning; the fixed bindings never move.
       for (let i = 0; i < n; i++) {
-        for (const [v, seq] of active) { if (i < seq.items.length) b.set(v, seq.items[i]); else b.delete(v); }
+        for (const [v, seq] of active) b.set(v, seq.items[i]);
         out.push(instantiate(t.car, b, renames, m, repeats));
       }
       for (const [v, seq] of active) b.set(v, seq);
@@ -1411,7 +1412,7 @@ function prepareRule(pattern: SchemeValue, template: SchemeValue, m: SchRulesMac
       if (inTemplate && ellipses && isEllipsis(item, m) && x instanceof Pair) {
         visit(x.car, true, collect, false); return;
       }
-      if (ellipses && x instanceof Pair && isEllipsis(x.car, m) && (inTemplate || !m.literals.has(x.car))) {
+      if (ellipses && x instanceof Pair && isEllipsis(x.car, m)) {
         const vars = new Set<SchId>();
         visit(item, inTemplate, vars);
         (repeats ??= new Map()).set(item, [...vars]);
