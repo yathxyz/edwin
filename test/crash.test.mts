@@ -516,3 +516,16 @@ for (const target of ['state', 'markdown', 'receipt'] as const) {
     }
   });
 }
+
+test('stored settings that edwind cannot read are kept beside the new ones', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  for (const [text, mode] of [['{"project-trust:/a":"yes",}', 0o600], ['{"project-trust:/a":"yes"}', 0o000]] as const) {
+    fs.rmSync(file, { force: true });
+    fs.writeFileSync(file, text); fs.chmodSync(file, mode);
+    await stopEdwind(await startEdwind(dir));
+    fs.chmodSync(file + '.unread', 0o600);
+    assert.equal(fs.readFileSync(file + '.unread', 'utf8'), text);
+    assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')));
+  }
+});
