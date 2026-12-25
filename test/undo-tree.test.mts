@@ -83,27 +83,59 @@ test('a same-text replacement preserves the undo parent and both redo branches',
   await ed.keys('u'); ed.eval('(undo-redo 2)'); assert.equal(b.text, 'xz'); assert.equal(tree.current(b), right);
 });
 
-test('large replacements cannot retain over-budget log deltas even with the revision pinned', async t => {
+test('the edit log is let go by size, but not while a command may still need it for its undo step', async t => {
   await ed.type(':e tree-large-log.txt\n');
-  const b = ed.E.current, cap = 4 * 1024 * 1024;
-  b.text = 'a'.repeat(cap / 2 - 1);
-  b.pin = b.ver;
-  try {
-    for (const ch of ['b', 'c', 'd']) {
-      b.text = ch.repeat(cap / 2 - 1);
-      assert.ok(b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0) <= cap);
-    }
-    const origin = b.ver, large = 'e'.repeat(8 * 1024 * 1024);
-    ed.L.CMD('history-test-large-replace', '', '', '', () => { b.text = large; return false; });
-    t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
-    await ed.Ed.runCommand(ed.L.intern('history-test-large-replace'));
-    assert.equal(b.text, large);
-    assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
-    assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
-    await insert('A!');
-    await ed.keys('u');
-    assert.equal(b.text, large, 'undo capture resumes after an oversized group');
-  } finally { b.pin = Infinity; }
+  const b = ed.E.current, cap = 4 * 1024 * 1024, units = () => b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0);
+  t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
+  for (const ch of ['a', 'b', 'c', 'd']) { b.text = ch.repeat(cap / 2 - 1); assert.ok(units() <= cap); }
+  ed.Ed.clearEditLog(b); b.text = '';
+  await insert('ione');
+  const run = async (...texts: string[]) => {
+    ed.L.CMD('history-test-replace', '', '', '', () => { for (const text of texts) b.text = text; return false; });
+    await ed.Ed.runCommand(ed.L.intern('history-test-replace'));
+    assert.ok(b.text === texts.at(-1));
+  };
+  const large = ['e', 'f'].map(ch => ch.repeat(2 * cap));
+  await run(...large);
+  await ed.keys('u'); assert.ok(b.text === 'one', 'a step over the size of the log is kept whole');
+  await ed.keys('C-r'); assert.ok(b.text === large[1]);
+  await ed.keys('u'); await ed.keys('u'); assert.equal(b.text, '');
+  await ed.keys('C-r');
+  const origin = b.ver, larger = ['g', 'h'].map(ch => ch.repeat(9 * cap));
+  await run(...larger);
+  assert.match(ed.E.echo, /tree-large-log.txt: this change was too large to keep for undo; earlier changes cannot be undone either/);
+  assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
+  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
+  await insert('A!');
+  await ed.keys('u');
+  assert.ok(b.text === larger[1], 'undo goes on after a step that could not be kept');
+});
+
+/* On LINES lines: what is typed, and whether it is a step of its own beside the lines (5000iab and a long Insert session are). */
+const LINES = 5000, manyEdits: [name: string, act: () => Promise<void>][] = [
+  [':%norm Ax', () => ed.type(':%norm Ax\n')],
+  ['ggVGJ', () => ed.type('ggVGJ')],
+  [':%s', () => ed.type(':%s/line/row and more/\n')],
+  [':g', () => ed.type(':g/line/d\n')],
+  ['5000iab', () => insert(`${LINES}iab`)],
+  ['5000oab', () => insert(`${LINES}oab`)],
+  ['a long Insert session', () => insert('i' + 'ab '.repeat(LINES / 2))],
+];
+for (const [name, act] of manyEdits) test(`${name} with thousands of edits is one step, and the steps before it stay`, async () => {
+  await ed.type(`:e many-${manyEdits.findIndex(m => m[0] === name)}.txt\n`);
+  const b = ed.E.current, text = Array.from({ length: LINES }, (_, i) => `a line ${i}\n`).join('');
+  b.text = text; ed.Ed.clearEditLog(b); b.pt = 0;
+  await insert('ione '); const one = b.text;
+  await ed.type('dd'); const two = b.text, from = b.ver;
+  await act();
+  const after = b.text;
+  assert.ok(after !== two); assert.ok(b.ver - from > 4096 || name === ':g' || name === 'ggVGJ', `${b.ver - from} edits`);
+  for (let i = 0; i < 2; i++) {
+    await ed.keys('u'); assert.ok(b.text === two, 'undo: ' + ed.E.echo);
+    await ed.keys('u'); assert.ok(b.text === one, 'the step before: ' + ed.E.echo);
+    await ed.keys('u'); assert.ok(b.text === text, 'the first step: ' + ed.E.echo);
+    await ed.keys('C-r'); await ed.keys('C-r'); await ed.keys('C-r'); assert.ok(b.text === after, 'redo: ' + ed.E.echo);
+  }
 });
 
 test('a step put between two states keeps the branches, their order and the default redo', () => {
@@ -135,15 +167,14 @@ function listed(t: Edwin): string[] {
   assert.equal(t.nodes().length, rows.length);
   return rows.map(r => r.name);
 }
-/* A tree with one state, a way to add a step of so many edits and letters, and the steps the tree has let go. */
+/* A tree with one state, a way to add a step of so many letters, and the steps the tree has let go. */
 function newTree() {
   const gone: string[] = [], t = new (globalThis as Edwin).EdUndoTree('start', (name: string) => gone.push(name));
-  return { t, gone, step(name: string, edits = 1, letters = 1) { const n = t.append(name); t.addWeight(edits, letters); return n; } };
+  return { t, gone, step(name: string, letters = 1) { const n = t.append(name); t.addWeight(letters); return n; } };
 }
 
-for (const [what, whole] of [['edits', 4096], ['letters', 4 * 1024 * 1024]] as const) test(`steps are kept up to ${whole} ${what}, and one more lets only the oldest go`, () => {
-  const { t, gone, step } = newTree(), quarter = whole / 4;
-  const add = (name: string, n: number) => what === 'edits' ? step(name, n, 0) : step(name, 0, n);
+test('steps are kept up to 32 Mi letters, one more lets only the oldest go, and the newest stays at any size', () => {
+  const { t, gone, step: add } = newTree(), whole = 32 * 1024 * 1024, quarter = whole / 4;
   for (const name of ['a', 'b', 'c', 'd']) add(name, quarter);
   assert.deepEqual(listed(t), ['start', 'a', 'b', 'c', 'd']);
   add('e', 1);
@@ -153,6 +184,10 @@ for (const [what, whole] of [['edits', 4096], ['letters', 4 * 1024 * 1024]] as c
   add('g', 1);
   assert.deepEqual(listed(t), ['b', 'c', 'd', 'e', 'f', 'g']);
   assert.deepEqual(gone, ['a', 'b']);
+  add('huge', 2 * whole);
+  assert.deepEqual(listed(t), ['g', 'huge']);
+  add('h');
+  assert.deepEqual(listed(t), ['huge', 'h']);
 });
 
 test('past 501 states the side branches of the oldest go first, each as a whole, then the oldest itself', () => {

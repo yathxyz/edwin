@@ -279,7 +279,7 @@ test('a multicursor edit over the undo budget does not change the buffer or disc
   ed.eval('(evil-emacs-state)');
   await ed.type('A');
   ed.eval('(goto-char 1) (add-cursor 4)');
-  await ed.keys('C-u 2 1 0 0 0 0 0 x');
+  await ed.keys('C-u 3 3 6 0 0 0 0 0 x');
   assert.equal(ed.text(), 'Aa\nb\n');
   assert.match(ed.E.echo, /exceeds the undo budget/);
   await ed.keys('C-/');

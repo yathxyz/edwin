@@ -66,7 +66,7 @@ type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameI
   tangle?: TangleLease; lifecycleOrigin?: () => boolean };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null; re?: string | number };
-type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
+type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo; units?: number };
 type SyncInflight = SyncBatch & { seq: number; base: number };
 type SyncHist = { ver: number; ops: EdOTOp[]; cid: string | null; undo?: SyncUndo; by?: SyncBy };
 type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
@@ -686,6 +686,9 @@ function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
   clearTimeout(waiting.timer);
   waiting.resolve(sent);
 }
+/* A command that makes very many edits is sent in more than one batch, all of its one undo group: a line for edwind has
+   a limit (editLineFits). */
+const BATCH_OPS = 16384, BATCH_UNITS = 256 * 1024;
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
   const u = undo || { g: inlineInsertion === b ? ++groupCount : groupFor(b) };
@@ -700,8 +703,13 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
   }
   const last = b.queue.at(-1);
   if (!b.inflight) { b.inflight = { seq: nextSeq(), base: b.sver, ops: ops.slice(), undo: u }; sendEdit(b); }
-  else if (last && last.undo.g === u.g && last.undo.of === u.of) last.ops = last.ops.concat(ops);
-  else b.queue.push({ ops: ops.slice(), undo: u });
+  else {
+    const units = batchUnits(ops);
+    if (last && last.undo.g === u.g && last.undo.of === u.of && last.ops.length < BATCH_OPS && last.units! + units < BATCH_UNITS) {
+      for (const op of ops) last.ops.push(op);
+      last.units! += units;
+    } else b.queue.push({ ops: ops.slice(), undo: u, units });
+  }
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
 }
 H.applied = (b, ops, origin) => {
@@ -877,7 +885,7 @@ function onAck(msg: SyncAckMsg) {
   driveInline();
   Ed.scheduleRender();
 }
-const HIST_MAX = 10000, HIST_UNITS = 16 * 1024 * 1024;
+const HIST_MAX = 10000, HIST_UNITS = 32 * 1024 * 1024;
 function batchUnits(ops: EdOTOp[]) {
   let n = 0;
   for (const [, del, ins] of ops) n += 1 + del.length + ins.length;
@@ -887,7 +895,9 @@ function pushHist(b: SyncBuffer, entry: SyncHist) {
   const hist = b.hist, s = b.sync;
   hist.push(entry); s.histUnits += batchUnits(entry.ops);
   let drop = 0;
-  while (hist.length - drop > HIST_MAX || s.histUnits > HIST_UNITS) s.histUnits -= batchUnits(hist[drop++].ops);
+  // The batches of the newest undo group stay, however large it is.
+  const newest = (h: SyncHist) => h === entry || !!h.undo && h.cid === entry.cid && h.undo.g === entry.undo?.g;
+  while ((hist.length - drop > HIST_MAX || s.histUnits > HIST_UNITS) && !newest(hist[drop])) s.histUnits -= batchUnits(hist[drop++].ops);
   if (drop) hist.splice(0, drop);
 }
 /* R7.14, R7.18: the replica is discarded; unsent edits go to an offline buffer; the buffer is reopened fresh. */
@@ -1183,7 +1193,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   const pending = new Map<SharedGroup['key'], number>();
   function addPending(q: SyncBatch) {
     if (!pending.has(q.undo.g)) pending.set(q.undo.g, items.length);
-    items.push({ ops: q.ops, cid, undo: q.undo });
+    items.push({ ops: q.ops.slice(), cid, undo: q.undo }); // a later edit of the group is added to the array
   }
   if (b.inflight) addPending(b.inflight);
   for (const q of b.queue) addPending(q);
@@ -1210,12 +1220,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
         saved && (batches => { target = rebaseCursors(saved.before, batches); }));
       const ops = OT.toOps(r.op, text), partial = r.partial ? (foreign > first ? writerLabel(items[foreign].by) : 'another writer') : null;
       if (!ops.length) return { ops, tag: null, partial };
-      let after = text;
-      if (!sliced) after = OT.apply(text, ops);
-      else for (let k = 0; k < ops.length; k++) {
-        if (k && k % 64 === 0) yield;
-        after = OT.applyOp(after, ops[k]);
-      }
+      const after = yield* OT.applySteps(text, ops, false, sliced);
       if (after === text) return { ops: [], tag: null, partial };
       const g = next + i + 1;
       const tag: SyncUndo = moves[i].undo ? { g, of: group.key } : { g, re: group.key };
@@ -1233,7 +1238,22 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
     },
   };
 }
+/* Whether OPS, made in B as one batch, fit in a line for edwind; the undo of them takes about as much. */
+function batchFits(b: SyncBuffer, ops: EdOTOp[]) {
+  if (6 * batchUnits(ops) + 24 * ops.length < OT.editWireBytes - 1024) return true;
+  // A position in the undo can have a digit more.
+  return editLineFits(JSON.stringify({ t: 'edit', buf: b.id, base: b.sver, seq: 0, ops, undo: { g: 0, of: 0 } }) + ' '.repeat(ops.length + 128));
+}
+Ed.hooks.checkAtomicEdit = (b, edits) => {
+  if (!sync.started || !b.shared) return;
+  let units = 0;
+  for (const { del, ins } of edits) units += del + ins.length;
+  if (6 * units + 30 * edits.length < OT.editWireBytes - 1024) return;
+  if (!batchFits(b as SyncBuffer, edits.map(({ pos, del, ins }): EdOTOp => [pos, b.rope.slice(pos, pos + del), ins])))
+    L.signal('user-error', 'This change is too large for a shared buffer; use a smaller range');
+};
 function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
+  if (!batchFits(b, ops)) L.signal('user-error', `This change is too large to ${undo ? 'undo' : 'redo'} in a shared buffer`);
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
@@ -1446,8 +1466,23 @@ function anchorsChanged(b: SyncBuffer) {
     b.textFaceTick = (b.textFaceTick ?? 0) + 1;
   }
 }
-/* Local edits move the anchors too (R9.12): b.meta.anchors is recomputed after every change. */
-{ const prev = H.applied; H.applied = (b, ops, origin) => { prev!(b, ops, origin); if (b.shared && b.sync && sync.started) anchorsChanged(b as SyncBuffer); }; }
+/* Local edits move the anchors too (R9.12). An edit that went to the end of the queue moves what is shown; going through
+   the whole queue again for each edit of a command that makes very many took minutes. */
+{
+  const prev = H.applied;
+  H.applied = (b, ops, origin) => {
+    prev!(b, ops, origin);
+    if (!b.shared || !b.sync || !sync.started) return;
+    const anchors = b.meta?.anchors;
+    if (origin !== 'local' || !anchors || sync.applying === b || b.sync.replicaVer !== b.ver) { anchorsChanged(b as SyncBuffer); return; }
+    if (anchors.length) b.meta!.anchors = anchors.map(a => ({ ...a, pos: ops.reduce((p, [pos, del, ins]) => OT.shiftMarker(p, 'after', pos, del.length, ins.length), a.pos) }));
+    if (b.serverFaces) {
+      shiftFaces(b.serverFaces, ops);
+      if (!b.serverFaces.length) b.serverFaces = undefined;
+      b.textFaceTick = (b.textFaceTick ?? 0) + 1;
+    }
+  };
+}
 function onMeta(msg: SyncMetaMsg) { const b = bufOf(msg); if (!b) return; applyMeta(b, msg, msg.ver); }
 function onSel(msg: SyncSelMsg) {
   const b = bufOf(msg); if (!b || !Array.isArray(msg.ranges)) return;

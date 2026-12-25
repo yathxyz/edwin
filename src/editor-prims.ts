@@ -115,8 +115,8 @@ D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur(
 D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.s ?? 0) || b.rope.at(b.pt - 1) === '\n'); });
 D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.e ?? b.rope.length) || b.rope.at(b.pt) === '\n'); });
 function physicalLineEdge(n: SchemeValue, edge: typeof Ed.bol) {
-  const b = cur(), save = b.pt;
-  forwardLine(b, optNum(n, 1) - 1);
+  const b = cur(), save = b.pt, lines = optNum(n, 1) - 1;
+  if (lines) forwardLine(b, lines);
   const at = edge(b.rope, b.pt) + 1;
   b.pt = save;
   return at;

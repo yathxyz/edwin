@@ -748,7 +748,9 @@ With COUNT, move to COUNT percent of the way through the buffer."
                  (first (char-after next))
                  (last (char-before eol))
                  (space? (and (not raw) first (not (memv first '(#\newline #\return #\))))
-                              (not (= eol (line-beginning-position))) (not (memv last '(#\space #\tab))))))
+                              last (not (memv last '(#\space #\tab #\newline)))
+                              ;; The joined line grows: look for its start only where the character before cannot tell.
+                              (or (not (eqv? last #\return)) (not (= eol (line-beginning-position)))))))
             (replace-region eol next (if space? " " ""))
             (goto-char eol)
             (loop (- left 1)))))))

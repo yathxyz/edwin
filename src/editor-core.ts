@@ -3706,8 +3706,8 @@ const undoEntryUnits = (total: number, entry: EdLogEntry) => total + entry.del.l
 function checkAtomicUndo(b: EdBuffer, units: number) {
   const capture = cursorUndoScope.get(b) ?? timerUndo.get(b)?.[0], from = capture && (b.pendingUndo ?? capture).ver;
   const most = (b as Buffer)._logUnits + b.log.length * ENTRY_UNITS;
-  if (from !== undefined && units + most > LOG_UNITS) units = undoEntries(b, from, b.ver).reduce(undoEntryUnits, units);
-  if (units > LOG_UNITS) signal('user-error', 'Atomic edit exceeds the undo budget');
+  if (from !== undefined && units + most > LOG_KEPT) units = undoEntries(b, from, b.ver).reduce(undoEntryUnits, units);
+  if (units > LOG_KEPT) signal('user-error', 'Atomic edit exceeds the undo budget');
 }
 /* Patches are disjoint in the original revision. Apply right-to-left so their
    offsets stay valid, then sweep the sorted markers once in that same space. */
@@ -3739,6 +3739,7 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
     for (const edit of edits) units += edit.del + edit.ins.length + ENTRY_UNITS;
     checkAtomicUndo(b, units);
   }
+  hooks.checkAtomicEdit?.(b, edits);
   validate();
   const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
   for (let i = edits.length - 1; i >= 0; i--) {

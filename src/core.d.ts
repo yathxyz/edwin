@@ -1659,6 +1659,8 @@ interface EdHooks {
   brainChanged?: (took?: Record<string, unknown>) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
+  /** Refuse edits made as one that a shared buffer could not send, or not undo, before they change anything. */
+  checkAtomicEdit?: (b: EdBuffer, edits: readonly { pos: number; del: number; ins: string }[]) => void;
   interruptEvaluation?: () => void;
   /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
   hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void, input?: string | null, outputFile?: string) =>
@@ -2877,6 +2879,7 @@ interface EdOTApi {
   OTError: SchemeClass<EdOTError, [code: string, msg: string]>;
   apply(text: string, ops: EdOTOp[]): string;
   applyOp(text: string, op: EdOTOp): string;
+  applySteps(text: string, ops: EdOTOp[], reverse: boolean, sliced: boolean): Generator<void, string>;
   checkOp(text: EdText, op: EdOTOp): void;
   check(text: string, ops: EdOTOp[]): number;
   invert(ops: EdOTOp[]): EdOTOp[];
