@@ -1795,6 +1795,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// Keys, their undo and another writer's edits while the thread parses: a tree that counts as up to date is never
+    /// that of an older text. Every number of a list is one node, so a stale tree shows as a wrong list.
+    #[test]
+    fn a_late_tree_never_passes_for_the_text_of_now() {
+        let _alone = heavy();
+        use_dir(&bundle());
+        timing(NO_TIME, Duration::from_millis(1));
+        let mut now: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
+        let id = parse("json", utf16(&format!("[{},0]", now.join(",")))).unwrap();
+        let place = |list: &[String], i: usize| 1 + list[..i].iter().map(|n| n.len() + 1).sum::<usize>();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut undo: Vec<(usize, Option<String>)> = Vec::new();
+        let (mut late, mut exact) = (0, 0);
+        for step in 0..3000 {
+            let i = rng.below(now.len());
+            // None: the number at I goes; else this one comes before it.
+            let (i, ins) = match rng.below(4) {
+                0 if !undo.is_empty() => undo.pop().unwrap(),
+                1 if now.len() > 3900 => (i, None),
+                _ => (i, Some((10_000 + step).to_string())),
+            };
+            let at = place(&now, i);
+            let back = match ins {
+                Some(n) => {
+                    edit(id, at, 0, &utf16(&format!("{n},"))).unwrap();
+                    now.insert(i, n);
+                    None
+                }
+                None => {
+                    edit(id, at, now[i].len() + 1, &[]).unwrap();
+                    Some(now.remove(i))
+                }
+            };
+            undo.push((i, back));
+            if rng.below(3) == 0 {
+                undo.clear(); // The edits after another writer's do not undo by their places.
+            }
+            if rng.below(8) == 0 {
+                std::thread::sleep(Duration::from_micros(rng.below(4000) as u64));
+            }
+            settled();
+            if rng.below(10) == 0 {
+                nodes(id, at, at).unwrap();
+            }
+            if STATE.with_borrow(|s| s.trees[&id].behind) {
+                late += 1;
+                continue;
+            }
+            exact += 1;
+            let mut told = texts(id, "number");
+            assert_eq!(told.pop().unwrap(), "0");
+            assert!(told == now, "step {step}: the tree is of an older text");
+        }
+        assert!(late > 100 && exact > 100, "{late} steps behind, {exact} up to date");
+        rest();
+        assert_whole(id, "at rest");
+        assert!(free(id));
+    }
+
     /// Edits while the thread parses: its tree has them at their places when it is taken over, before the next
     /// parse, and no edit nor command waits for the thread.
     #[test]

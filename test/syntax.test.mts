@@ -166,12 +166,12 @@ test('killing a buffer immediately frees its tree, even if the host syntax handl
   assert.equal(calls.parse, 1);
 });
 
-test('fast-check: edits, undo, whole-text replacement and forgotten logs keep the tree\'s text the buffer\'s', () => {
+test('fast-check: edits, undo, another writer\'s edits, trees replaced by the host, whole-text replacement and forgotten logs keep the tree\'s text the buffer\'s', () => {
   host.syntax = syntax; reset();
   const pieces = fc.constantFrom('', 'a', 'é', '𝔸', '\n', '    ', 'def f():\n', '"', '𝔸'.charAt(0), '𝔸'.charAt(1), 'xyz');
   const step = fc.oneof(
-    fc.record({ t: fc.constant('edit'), at: fc.nat(), del: fc.nat({ max: 8 }), ins: fc.array(pieces, { maxLength: 4 }) }),
-    fc.record({ t: fc.constantFrom('tree', 'undo', 'whole', 'forget') }),
+    fc.record({ t: fc.constantFrom('edit', 'edit', 'remote'), at: fc.nat(), del: fc.nat({ max: 8 }), ins: fc.array(pieces, { maxLength: 4 }) }),
+    fc.record({ t: fc.constantFrom('tree', 'undo', 'changed', 'whole', 'forget') }),
   );
   fc.assert(fc.property(fc.array(step, { maxLength: 60 }), fc.string({ maxLength: 40 }), (steps: Edwin[], start: string) => {
     const b = fresh('prop', start);
@@ -188,6 +188,12 @@ test('fast-check: edits, undo, whole-text replacement and forgotten logs keep th
           Ed.recordUndo(b, before, false);
           undo++;
         }
+      } else if (s.t === 'remote') {
+        const at = s.at % (len + 1), del = b.rope.slice(at, Math.min(len, at + s.del));
+        Ed.applyOps(b, [[at, del, s.ins.join('')]], 'remote');
+        undo = 0; // this ends a local buffer's undo
+      } else if (s.t === 'changed') {
+        Ed.syntax.changed([...trees.keys()]);
       } else if (s.t === 'undo' && undo > 0) {
         Ed.undoStep(b); undo--;
       } else if (s.t === 'whole') {
