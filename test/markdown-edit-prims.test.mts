@@ -170,3 +170,22 @@ test('RET before a list marker opens a line above the item; at its text, the ite
     await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
   }
 });
+
+test('M-RET before the text of an item or a heading inserts the sibling above it and splits no marker', async () => {
+  for (const [before, after] of [
+    ['|- foo\n', '- |\n- foo\n'],
+    ['-| foo\n', '- |\n- foo\n'],
+    ['  |- foo\n', '  - |\n  - foo\n'],
+    ['- [|x] foo\n', '- [ ] |\n- [x] foo\n'],
+    ['|3) foo\n', '3) |\n4) foo\n'],
+    ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
+    ['- [x] foo|\n', '- [x] foo\n- [ ] |\n'],
+    ['#|# foo\nbody\n', '## |\n## foo\nbody\n'],
+    ['##| foo\nbody\n', '## |\n## foo\nbody\n'],
+    ['## |foo\nbody\n', '## \n## |foo\nbody\n'],
+  ]) {
+    pageAt(before); await ed.keys('M-RET');
+    assert.equal(marked(), after, before);
+    await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
+  }
+});
