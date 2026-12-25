@@ -48,7 +48,8 @@ Edit FILEs or browse DIRs in a frame of edwind, Edwin's daemon (edwin --daemon),
   -R, --read-only    visit the files read-only
   --socket PATH      the edwind listening on PATH
   --remote HOST:SOCKET  the edwind listening on SOCKET on HOST, through ssh; FILEs are then its notes, by
-                     their names under its notes directory
+                     their names under its notes directory. Of this machine the frame opens only the
+                     files named here with a path (./FILE) or dropped on its window
   -a, --start-daemon start your own edwind (edwin --daemon) when none answers
   +LINE, +           start on line LINE of the first file (+ alone: its last line)
   +LINE:COL          start there on character COL of the line (from 1)
@@ -190,20 +191,25 @@ if (client && !edwind) {
   N.exit(70); return;
 }
 if (opts.eval) { evaluate(opts.files, edwind!); return; }
+/* Attached over ssh, all Scheme here is the other machine's: it has the small host of host-native.ts, and of this
+   machine's files only those named on the command line, handed over now, before any of it runs. A name that is not a
+   path here (not /…, ~…, ./… or ../…) is one of edwind's notes, and any other is a file here, even where the two
+   machines share the notes directory's path. */
+const isRemote = (p: string) => p.startsWith('ssh://');
+const remote = !!edwind && isRemote(edwind[0]);
+const remoteNote = (name: string) => remote && !/^(\/|~|\.\.?(\/|$))/.test(name);
+if (remote) for (const f of opts.files) if (f && !remoteNote(f)) H.handOver(f);
 
-/* Only the first hello is a startup wait; after welcome a frame keeps the usual reconnect policy. */
+/* A start waits for the welcome and, in a frame, for the bootstrap after it; then the usual reconnect policy holds. */
 function welcomeDeadline(path: string, fail: (why: string) => void) {
   let pending = true, timer: number | undefined;
   const received = () => { pending = false; clearTimeout(timer); };
-  const reject = (why: string) => {
-    if (!pending) return;
-    received();
-    fail(`cannot attach to edwind at ${path}: ${why}`);
-  };
+  const reject = (why: string) => fail(`cannot attach to edwind at ${path}: ${why}`);
+  const refuse = (why: string) => { if (pending) { received(); reject(why); } };
   return {
-    sent() { timer = setTimeout(() => reject(`no welcome in ${WELCOME_MS / 1000} s`), WELCOME_MS); },
-    received,
-    closed(why: string | null) { reject('connection closed before welcome' + (why ? ': ' + why : '')); },
+    sent() { timer = setTimeout(() => refuse(`no welcome in ${WELCOME_MS / 1000} s`), WELCOME_MS); },
+    received, reject,
+    closed(why: string | null) { refuse('connection closed before welcome' + (why ? ': ' + why : '')); },
   };
 }
 
@@ -256,7 +262,7 @@ const dec = gui ? null : T.decoder();
 let terminalActive = !gui;
 const out = (s: string) => { if (terminalActive) N.ttyWrite(s); };
 let size = gui ? null : N.ttySize();
-const backend: EdDisplayBackend = gui ? screen!.backend : {
+let backend: EdDisplayBackend = gui ? screen!.backend : {
   tty: true,
   size: () => ({ cols: Math.max(8, size![0]), rows: Math.max(3, size![1]) }),
   draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
@@ -273,7 +279,6 @@ let fenceDone: (() => void) | null = null;
 const fence = new Promise<void>(r => { fenceDone = r; setTimeout(r, gui ? 0 : FENCE_MS); });
 if (!gui) { out(enc!.enter()); N.ttyFlush(); }
 
-const isRemote = (p: string) => p.startsWith('ssh://');
 /* The connection main.rs opened to edwind: the first of the boot (for a remote edwind, the one ssh). */
 let firstId: number | null = edwind ? edwind[1] : null;
 
@@ -285,19 +290,82 @@ if (N.env('EDWIN_TRACE')) {
   globalThis.EdHost.config = name => { console.log(`startup reads ${name}`); return config(name); };
 }
 N.load('brain-status');
-N.load('native/module-manager');
-/* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */
-if (!edwind || !isRemote(edwind[0])) N.load('native/remote-files');
+/* What a remote edwind's Scheme must not reach: this machine's modules, and SSH from this machine. */
+if (!remote) { N.load('native/module-manager'); N.load('native/remote-files'); }
 const host = globalThis.EdHost;
 host.init!();
-host.onClipboard = gui ? s => screen!.backend.clipboard.write('clipboard', s) : s => { if (s.length <= 100000 && envOf('EDWIN_OSC52') !== '0') out(enc!.clipboard(s)); };
+const copy = (s: string) => {
+  if (gui) screen!.backend.clipboard.write('clipboard', s);
+  else if (s.length > 100000 || envOf('EDWIN_OSC52') === '0') return false;
+  else out(enc!.clipboard(s));
+  return true;
+};
+host.onClipboard = copy;
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 if (gui) globalThis.EdGui.installSettings();
+
+/* ---------- the clipboard of a frame attached over ssh ----------
+   Its Scheme writes the clipboard only while a key or a click of the person is handled, and the program says so on the
+   last row, over whatever the frame draws there, until a later key or click and for NOTICE_MS at least, and at the shell
+   when the frame leaves the terminal before that. A window waits that long before it closes or is iconified. Its Scheme
+   never reads the clipboard: the window's paste key and middle button hand the text over as a terminal's paste
+   arrives. */
+let notice = '', noticed = Infinity, notices = 0, copyUntil = 0;
+const ACT_MS = 5000;                                     // how long one key or click may take to write it
+const NOTICE_MS = 2000;                                  // how long the notice stays at least, whatever is typed
+/* Once the notice, if there is one, has been on the screen that long. */
+async function seen() {
+  while (notice && N.now() < noticed + NOTICE_MS) await new Promise(r => setTimeout(r, Math.min(50, noticed + NOTICE_MS - N.now())));
+}
+function guardClipboard(screen: EdDisplayBackend) {
+  const { clipboard, loadImage, ...rest } = screen;
+  let last: EdDisplayModel | null = null, act = 0;
+  const draw = () => {
+    if (!last) return;
+    if (!notice) { screen.draw(last); return; }
+    const { cols, rows, faces, lines, images } = last;
+    screen.draw({ ...last, faces: [...faces, { fg: '#000000', bg: '#ffd75f' }], images: images?.filter(i => i.y + i.h < rows),
+      lines: lines.with(rows - 1, [{ x: 0, w: cols, text: notice.slice(0, cols).padEnd(cols), f: faces.length }]) });
+  };
+  backend = { ...rest, draw(m) { last = m; draw(); },
+    ...(loadImage && { async loadImage(path) { try { return await loadImage(H.reach(path)); } catch (e) { return { error: e.message }; } } }) };
+  host.onClipboard = (s, what = '') => {
+    if (quitting || exiting || N.now() > copyUntil || !copy(s)) return false;
+    const n = s.split(/\r\n|[\r\n]/).length - (/[\r\n]$/.test(s) ? 1 : 0);
+    notice = `${n} line${n === 1 ? '' : 's'} put on the clipboard${what}`;
+    noticed = Infinity;
+    draw();
+    // The drawing reaches the screen when the event loop comes round, so not while this key's command still runs.
+    const mine = ++notices;
+    setTimeout(() => setTimeout(() => { if (mine === notices) noticed = N.now(); }));
+    return true;
+  };
+  return (ev: EdDisplayEvent) => {
+    const down = ev.type === 'key' || (ev.type === 'mouse' && ev.action === 'down');
+    if (down && notice) {
+      const n = notices;
+      void seen().then(() => { if (n === notices && notice) { notice = ''; draw(); } });
+    }
+    const paste = ev.type === 'key' ? ev.key === '<cmd:system-clipboard-yank>' && 'clipboard'
+      : down && ev.button === 1 && clipboard?.primary && 'primary';
+    if (paste && clipboard) {
+      void clipboard.read(paste).then(text => { if (text && frame) Ed.display.input(frame, { type: 'paste', text }); });
+      return;
+    }
+    if (!down && !(ev.type === 'mouse' && ev.action === 'up')) { Ed.display.input(frame!, ev); return; }
+    const mine = ++act;
+    copyUntil = N.now() + ACT_MS;
+    Ed.display.input(frame!, ev);
+    void Ed.whenIdle().then(() => { if (mine === act) copyUntil = 0; });
+  };
+}
+const guarded = remote ? guardClipboard(backend) : undefined;
+const input = guarded ?? ((ev: EdDisplayEvent) => Ed.display.input(frame!, ev));
 
 let frame: EdFrame | null = null, quitting = false, exiting = false, escTimer: number | null = null;
 function leaveTerminal() {
   if (!terminalActive) return;
-  out(enc!.leave());
+  out(enc!.leave() + (notice && notice + '\r\n'));
   terminalActive = false;  // The command loop can still redisplay before the native loop returns.
 }
 function finish(code: number, why?: string, restart = false) {
@@ -308,9 +376,11 @@ function finish(code: number, why?: string, restart = false) {
     const warning = `${NAME}: quit before reporting the outcome of ${commits.map(job => job.name.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')).join(', ')}; verify before retrying`;
     why = why ? `${why}\n${warning}` : warning;
   }
-  if (why) { console.error(why); N.eprint(why + '\n'); }
+  if (why) console.error(why);
   leaveTerminal();
   if (!gui) N.ttyClose();   // Flush the leave string, then restore termios and close /dev/tty.
+  if (gui && notice) N.eprint(notice + '\n');   // a window that a signal ends does not wait
+  if (why) N.eprint(why + '\n'); // The alternate screen would have taken it away.
   void Ed.jobs.shutdown(0);
   EdPool.shutdown();
   N.exit(code, restart);
@@ -320,6 +390,7 @@ async function quit(code: number, restart = false, check?: () => void) {
   if (quitting) return;
   quitting = true;
   const saving = attached ? [...Ed.sync.buffers.values()].filter(b => b.saving) : [];
+  if (gui) await seen();
   if (attached) await drain();
   /* A save edwind refused (a full disk, a lost file) keeps the program open, as Vim stays when :wq cannot write. */
   const refused = saving.filter(b => b.saveError);
@@ -350,7 +421,8 @@ function restartImage(check?: true) {
 Ed.hooks.suspendFrame = () => {
   if (exiting) return;
   try { host.suspend!(); } catch (e) { console.error(e); }
-  if (gui) { screen!.iconify(); return; }
+  copyUntil = 0;
+  if (gui) { void seen().then(() => { if (!exiting) screen!.iconify(); }); return; }
   leaveTerminal();
   try { N.suspend(); }       // Flushes the leave string, then stops until the shell resumes us (SIGCONT).
   finally {
@@ -362,15 +434,18 @@ Ed.hooks.suspendFrame = () => {
 };
 
 /* Legacy rescue for SSH buffers and attached frames' local files. Standalone local files
-   use the journal, which also covers uncatchable termination. */
+   use the journal, which also covers uncatchable termination. In a frame attached over ssh only
+   handed-over files are local. */
 function rescue() {
-  const dir = H.join(host.dirs!.state, 'rescue'), stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dir = H.join(H.STATE_DIR, 'rescue'), stamp = new Date().toISOString().replace(/[:.]/g, '-');
   try { N.mkdirs(dir); } catch (e) { return; }
   for (const b of E.buffers) {
     if (!b.file || !b.modified || b.shared) continue;
-    const remote = Ed.hooks.remoteFiles?.isPath(b.file);
-    if (globalThis.EdNativeRecovery && !remote) continue;
-    const name = remote ? 'ssh-' + crypto.randomUUID() : H.resolve(b.file).replace(/\//g, '%');
+    const isSsh = Ed.hooks.remoteFiles?.isPath(b.file);
+    if (globalThis.EdNativeRecovery && !isSsh) continue;
+    const path = remote ? H.handed(b.file) : H.resolve(b.file);
+    if (!path) continue;
+    const name = isSsh ? 'ssh-' + crypto.randomUUID() : path.replace(/\//g, '%');
     try { N.writeFile(H.join(dir, `${name}.${stamp}`), b.text); } catch (e) { console.error('rescue: ' + e.message); }
   }
 }
@@ -390,7 +465,7 @@ function dispatch(evs: EdTermEvent[]) {
       continue;
     }
     if (frame) {
-      Ed.display.input(frame, ev);
+      input(ev);
       if (ev.type === 'paste' && ev.invalidUtf8 && !warnedPaste) {
         warnedPaste = true;
         const view = frame;
@@ -412,7 +487,8 @@ globalThis.__native.handlers.gui = json => {
   if (!frame) return;
   globalThis.EdGui.handle(json, frame, {
     close: () => Ed.display.input(frame!, { type: 'key', key: '<cmd:save-buffers-kill-terminal>' }),
-    drop: path => { Promise.resolve(Ed.visit(path)).then(() => Ed.render(), e => { Ed.message(Ed.errorText(e)); Ed.render(); }); },
+    drop: path => { Promise.resolve(remote ? Ed.openLocalFile(H.handOver(path, true), true) : Ed.visit(path)).then(() => Ed.render(), e => { Ed.message(Ed.errorText(e)); Ed.render(); }); },
+    input: guarded,
   });
 };
 globalThis.__native.handlers.signal = name => {
@@ -456,15 +532,21 @@ const transport = (path: string) => (): EdTransport => {
   ws.send = s => N.sockSend(id, s);
   ws.close = () => { sockets.delete(id); N.sockClose(id); ws.readyState = 3; };
   if (initial) {
-    const stop = () => { offWelcome(); offState(); };
+    /* Lost after the welcome, the frame has nothing to show yet: another edwind may come, but not for ever. */
+    let lost: number | undefined;
+    const stop = () => { clearTimeout(lost); offWelcome(); offReady(); offState(); };
     const welcome = welcomeDeadline(path, why => {
       stop(); finish(1, `${NAME}: ${why}`);
     });
     const send = ws.send;
     ws.send = hello => { ws.send = send; send(hello); welcome.sent(); };
-    const offWelcome = Ed.sync.on('welcome', () => { welcome.received(); stop(); });
+    let welcomed = false;
+    const offWelcome = Ed.sync.on('welcome', () => { welcomed = true; welcome.received(); });
+    const offReady = Ed.sync.on('ready', stop);
     const offState = Ed.sync.on('state', state => {
-      if (state === 'offline') welcome.closed(N.sockError(id));
+      if (state !== 'offline') return;
+      if (!welcomed) welcome.closed(N.sockError(id));
+      else lost ??= setTimeout(() => welcome.reject('it stopped while the frame was starting'), WELCOME_MS);
     });
   }
   setTimeout(() => { ws.readyState = 1; if (ws.onopen) ws.onopen(); }, 0);
@@ -490,18 +572,14 @@ function lineMessage(b: EdBuffer) {
   const n = b.rope.length ? Ed.lineCountB(b) : 0;
   return `"${Ed.fileLabel(b.file!)}" ${n}L, ${b.rope.length}C${b.readOnly ? ' [readonly]' : ''}`;
 }
-/* Attached to a remote edwind, a FILE argument that is not a path here (not /…, ~…, ./… or ../…) is one of its
-   notes, named as under its notes directory, and every other one is a file here, even where the two machines share
-   the notes directory's path. Inside, names resolve against the buffer's directory, as in TRAMP: from a note, the
-   remote notes directory. */
-let remote = false, notesRoot = '';
-const remoteNote = (name: string) => remote && notesRoot && !/^(\/|~|\.\.?(\/|$))/.test(name);
+/* A note of a remote edwind is named as under its notes directory. Inside, names resolve against the buffer's
+   directory, as in TRAMP: from a note, the remote notes directory. */
+let notesRoot = '';
 async function start() {
   Ed.reloadPersistent();
   L.set('load-path', L.listOf(host.loadPath));
   if (edwind) {
     const sock = edwind[0];
-    remote = isRemote(sock);
     Ed.hooks.localDaemonFiles = !remote;
     if (E.booted) screen?.bindScaleKeys();
     else if (screen) {
@@ -572,10 +650,10 @@ async function start() {
     const f = opts.files[i];
     try {
       if (!f) { failed.push('No file name given'); continue; }
-      const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!remoteNote(f);
+      const ssh = !!remoteFiles?.isPath(f), note = !ssh && !!notesRoot && remoteNote(f);
       const path = note ? notesRoot.replace(/\/?$/, '/') + f : f;
       const localOnly = remote && !note && !ssh;
-      const stat = ssh || note ? null : N.stat(H.resolve(path));
+      const stat = ssh || note || remote ? null : N.stat(H.resolve(path));
       // Do not send the spelling of an ordinary local argument to the daemon's directory API.
       // An attached file visit routes by true name, including relative paths and links into notes.
       const mayBeDirectory = ssh || note || stat?.dir || path.endsWith('/');
@@ -587,7 +665,7 @@ async function start() {
       if (b instanceof Ed.Buffer) {
         if (opts.readOnly) b.readOnly = true;
         visited.unshift(b);
-        if (!b.directory && !ssh && !note && stat === null) fresh.add(b);
+        if (!b.directory && !ssh && !note && !(remote ? host.files!.exists(path) : stat)) fresh.add(b);
       }
       else if (b === false && E.echo) failed.push(E.echo);
     } catch (e) { failed.push(L.isQuit(e) ? 'Quit' : Ed.errorText(e)); }

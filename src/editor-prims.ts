@@ -4490,7 +4490,8 @@ L.S.hooks.readFile = path => {
   if (vb) return vb.text;
   const t = host.readFile(path);
   if (t !== null && t !== undefined) return t;
-  const saved = Ed.Store.get(path);
+  // require asks for a name in each directory of load-path; a frame attached over ssh refuses to read one here.
+  const saved = host.files?.exists(path) === false ? null : Ed.Store.get(path);
   if (saved !== null && saved !== undefined) return saved;
   const m = /([^/]+\.scm)$/.exec(String(path));
   const c = m ? host.config(m[1]) : null;

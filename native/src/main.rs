@@ -433,7 +433,7 @@ fn detach(a: &Args) -> i32 {
         // The frame opens its own connection; this one (and a remote edwind's ssh) is closed first.
         Ok((_, id)) => sys::sock_close(id),
         Err(why) => {
-            eprintln!("edwinclient: {why}");
+            eprintln!("edwinclient: {}", natives::printable(&why));
             return 1;
         }
     }
@@ -532,6 +532,7 @@ fn run_program() -> i32 {
         match attach(&args) {
             Ok(c) => Some(c),
             Err(why) => {
+                let why = natives::printable(&why);
                 eprintln!("{}: {why}", name());
                 return 1;
             }

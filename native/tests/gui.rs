@@ -502,6 +502,65 @@ fn edwinclient_c_is_a_frame_of_edwind_in_a_window() {
     );
 }
 
+/// A window on an edwind of another machine: the paste key hands the clipboard over, a copy by a key goes out, and one
+/// by a timer does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_over_ssh_uses_the_clipboard_at_a_key_only() {
+    if !common::have_node() || !has("xclip", "-version") {
+        skipped("remote-clipboard", "needs node and xclip");
+        return;
+    }
+    let Some(d) = Display::start("remote-clipboard") else {
+        return;
+    };
+    let dir = workdir("remote-clipboard");
+    let file = dir.join("local.txt");
+    std::fs::write(&file, "\n").unwrap();
+    std::fs::write(dir.join("copied"), "from elsewhere").unwrap();
+    let xclip = || {
+        let mut c = Command::new("xclip");
+        c.args(["-selection", "clipboard"]).env("DISPLAY", &d.name).stderr(Stdio::null());
+        c
+    };
+    let clipboard = || String::from_utf8(xclip().arg("-o").output().unwrap().stdout).unwrap();
+    let from = std::fs::File::open(dir.join("copied")).unwrap();
+    assert!(xclip().arg("-i").stdin(from).stdout(Stdio::null()).status().unwrap().success());
+    let up = common::EdwindUp::start_with_init(Some(
+        r#"(kill-new "at the start")
+           (run-with-timer 0 #f (lambda () (kill-new "from a timer")))
+           (global-set-key "<f10>" 'save-buffer)
+           (define-command (odd-name) (switch-to-buffer (get-buffer-create (string #\a (integer->char 0) #\b))))
+           (global-set-key "<f8>" 'odd-name)
+           (define-command (copy-and-quit) (kill-new "copied last") (kill-emacs) (kill-new "after the end"))
+           (global-set-key "<f9>" 'copy-and-quit)"#,
+    ));
+    let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-ssh");
+    let (c, remote) = (common::client(&dir), format!("box:{}", up.socket));
+    let args = ["--remote", &remote, "./local.txt"];
+    let env = [("EDWIN_SSH", ssh.to_str().unwrap())];
+    let Some(mut e) = Edwin::open_program(&d, &dir, &c, "-c", &args, &env, FRAME_TITLE) else {
+        return;
+    };
+    assert_eq!(clipboard(), "from elsewhere");
+    e.typed("i").key("ctrl+shift+v");
+    // The text arrives from the program's reader: saved again until it is there.
+    wait_for("the pasted text in the saved file", || {
+        e.key("F10");
+        read(&file) == "from elsewhere\n"
+    });
+    assert_eq!(clipboard(), "from elsewhere");
+    e.key("Escape").typed("yy");
+    wait_for("the copied line on the clipboard", || clipboard() == "from elsewhere\n");
+    e.key("F8");
+    // The window stays until its notice has been on the screen for two seconds.
+    e.key("F9");
+    wait_for("the last copy on the clipboard", || clipboard() == "copied last");
+    let copied = Instant::now();
+    assert_eq!(e.exit(), 0, "{}", e.stderr());
+    assert!(copied.elapsed() >= Duration::from_millis(1700), "closed after {:?}", copied.elapsed());
+}
+
 /// A process of this test's, killed and reaped when dropped, unless reaped before (0).
 #[cfg(target_os = "linux")]
 struct Pid(i32);

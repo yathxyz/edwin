@@ -79,10 +79,10 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
   light: {
     'page': '#efe9dd', 'bg': '#fbf7f0', 'fg': '#000000', 'dim': '#595959', 'rule': '#c4b8ab', 'gutter': '#7f7f7f',
     'menu-bg': '#efe9dd', 'menu-fg': '#3a3a3a', 'ml-bg': '#cab9b2', 'ml-fg': '#000000', 'ml-dim': '#3a3a3a',
-    'ml-inactive': '#dfd9cf', 'cursor': '#000000', 'cursor-fg': '#fbf7f0', 'region': '#c2bcb5', 'match': '#79a8ff',
+    'ml-inactive': '#dfd9cf', 'ml-err': '#7f0000', 'cursor': '#000000', 'cursor-fg': '#fbf7f0', 'region': '#c2bcb5', 'match': '#79a8ff',
     'lazy': '#c0efff', 'paren': '#7fdfcf', 'mismatch': '#ffa0a0', 'bell': '#a60000', 'hl': '#f1d5d0',
     'pulse': '#ffdfa0', 'kw': '#531ab6', 'fn': '#721045', 'st': '#3548cf', 'dc': '#2a5045', 'cm': '#7f0000',
-    'co': '#0000b0', 'pa': '#7f7f7f', 'ty': '#005f5f', 'bi': '#8f0075', 'pr': '#005e8b', 'rb0': '#0000b0', 'rb1': '#a60000', 'rb2': '#006800', 'rb3': '#884900',
+    'co': '#0000b0', 'pa': '#595959', 'ty': '#005f5f', 'bi': '#8f0075', 'pr': '#005e8b', 'rb0': '#0000b0', 'rb1': '#a60000', 'rb2': '#006800', 'rb3': '#884900',
     'rb4': '#721045', 'rb5': '#005e8b', 'avy-bg': '#ffc000', 'avy-fg': '#000000', 's-normal': '#3548cf',
     's-insert': '#006800', 's-visual': '#884900', 's-replace': '#a60000', 's-operator': '#595959',
     's-motion': '#005e8b', 's-emacs': '#531ab6', 's-fg': '#ffffff', 'cursor-normal': '#a60000',
@@ -93,10 +93,10 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
   dark: {
     'page': '#0d0e1c', 'bg': '#0d0e1c', 'fg': '#ffffff', 'dim': '#989898', 'rule': '#3d3f5a', 'gutter': '#7e7e7e',
     'menu-bg': '#1d2235', 'menu-fg': '#b8b8b8', 'ml-bg': '#484d67', 'ml-fg': '#ffffff', 'ml-dim': '#cfcfcf',
-    'ml-inactive': '#292d48', 'cursor': '#ff66ff', 'cursor-fg': '#0d0e1c', 'region': '#555a66', 'match': '#2f7f9f',
-    'lazy': '#1f3f4f', 'paren': '#2f7f9f', 'mismatch': '#7f1f1f', 'bell': '#ff5f59', 'hl': '#303a6f',
+    'ml-inactive': '#292d48', 'ml-err': '#ffa9bf', 'cursor': '#ff66ff', 'cursor-fg': '#0d0e1c', 'region': '#555a66', 'match': '#7a6100',
+    'lazy': '#2266ae', 'paren': '#2266ae', 'mismatch': '#7f1f1f', 'bell': '#ff5f59', 'hl': '#303a6f',
     'pulse': '#5f4f2f', 'kw': '#b6a0ff', 'fn': '#feacd0', 'st': '#79a8ff', 'dc': '#9ac8e0', 'cm': '#ff9f80',
-    'co': '#00bcff', 'pa': '#7e7e7e', 'ty': '#6ae4b9', 'bi': '#f78fe7', 'pr': '#00d3d0', 'rb0': '#00bcff', 'rb1': '#ff5f59', 'rb2': '#44bc44', 'rb3': '#fec43f',
+    'co': '#00bcff', 'pa': '#989898', 'ty': '#6ae4b9', 'bi': '#f78fe7', 'pr': '#00d3d0', 'rb0': '#00bcff', 'rb1': '#ff5f59', 'rb2': '#44bc44', 'rb3': '#fec43f',
     'rb4': '#feacd0', 'rb5': '#00d3d0', 'avy-bg': '#d0bc00', 'avy-fg': '#000000', 's-normal': '#79a8ff',
     's-insert': '#44bc44', 's-visual': '#d0bc00', 's-replace': '#ff5f59', 's-operator': '#989898',
     's-motion': '#00d3d0', 's-emacs': '#b6a0ff', 's-fg': '#0d0e1c', 'cursor-normal': '#ff5f59',
@@ -123,9 +123,10 @@ const FACES: Record<string, DispFaceSpec> = {
   ty: { fg: 'ty' }, bi: { fg: 'bi' }, pr: { fg: 'pr' },
   'scheme-result': { fg: 'dc' }, 'scheme-error': { fg: 'rb1', w: 600 },
   'pa.d0': { fg: 'rb0', p: 2 }, 'pa.d1': { fg: 'rb1', p: 2 }, 'pa.d2': { fg: 'rb2', p: 2 }, 'pa.d3': { fg: 'rb3', p: 2 }, 'pa.d4': { fg: 'rb4', p: 2 }, 'pa.d5': { fg: 'rb5', p: 2 },
-  rg: { bg: 'region', p: 3 }, lz: { bg: 'lazy', p: 3 }, im: { bg: 'match', p: 3 }, pm: { bg: 'paren', p: 3 }, px: { bg: 'mismatch', p: 3 },
-  snipe: { bg: 'snipe', a: 0.45, p: 3 },
-  'cursor-secondary': { bg: 'cursor-secondary', box: 1, p: 4 },
+  /* On a highlight the text has the main colour, as in the Modus themes: few of the others can be read there. */
+  rg: { fg: 'fg', bg: 'region', p: 3 }, lz: { fg: 'fg', bg: 'lazy', p: 3 }, im: { fg: 'fg', bg: 'match', p: 3 }, pm: { fg: 'fg', bg: 'paren', p: 3 }, px: { fg: 'fg', bg: 'mismatch', p: 3 },
+  snipe: { fg: 'fg', bg: 'snipe', a: 0.45, p: 3 },
+  'cursor-secondary': { fg: 'fg', bg: 'cursor-secondary', box: 1, p: 4 },
   avy: { bg: 'avy-bg', fg: 'avy-fg', w: 700, p: 4 },
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   'inline-image-note': { fg: 'dim' },
@@ -135,10 +136,10 @@ const FACES: Record<string, DispFaceSpec> = {
   'ml-tag.insert': { bg: 's-insert', p: 2 }, 'ml-tag.visual': { bg: 's-visual', p: 2 }, 'ml-tag.replace': { bg: 's-replace', p: 2 },
   'ml-tag.operator': { bg: 's-operator', p: 2 }, 'ml-tag.motion': { bg: 's-motion', p: 2 }, 'ml-tag.emacs': { bg: 's-emacs', p: 2 },
   'ml-state': { fg: 'ml-dim' }, 'ml-name': { w: 600 }, 'ml-name.inactive': { w: 500, p: 2 }, 'ml-pos': { fg: 'ml-dim' }, 'ml-mode': { fg: 'ml-dim' },
-  'ml-extra': { fg: 's-replace', w: 500 }, 'ml-sync': { fg: 's-replace', w: 600 }, 'ml-cmd': { fg: 'ml-fg', w: 500 },
+  'ml-extra': { fg: 'ml-err', w: 500 }, 'ml-sync': { fg: 'ml-err', w: 600 }, 'ml-cmd': { fg: 'ml-fg', w: 500 },
   'ml-job': { fg: 'fn', w: 600 }, 'ml-job-label': { fg: 'ml-dim' }, 'job-mark': { fg: 'fn', w: 600 },
   echo: { fg: 'fg', bg: 'bg', p: 0 }, prompt: { fg: 'fn', w: 500 }, cc: { fg: 'dim' }, flash: { fg: 'co' },
-  'cand.sel': { bg: 'region', p: 2 }, 'cand-m': { fg: 'co', w: 600 }, ca: { fg: 'dim' }, 'ca.sel': { fg: 'fg', p: 2 },
+  'cand.sel': { bg: 'region', p: 2 }, 'cand-m': { fg: 'co', w: 600 }, ca: { fg: 'dim' }, 'ca.sel': { fg: 'fg', p: 2 }, 'cand-m.sel': { fg: 'fg', p: 2 },
   wkp: { fg: 'dim' }, 'wk-key': { fg: 'kw', w: 600 },
   /* The completion popup has a border and a shadow on the page; in cells it is told apart by its background. */
   corfu: { fg: 'fg', bg: 'menu-bg', p: 0 },
@@ -757,10 +758,10 @@ function balanceWindows() {
 const SHAPES: Record<string, EdCursorShape> = { '': 'box', bar: 'bar', hbar: 'hbar', half: 'half' };
 function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLook | null) {
   const tok = state === 'normal' || state === 'motion' || state === 'operator' ? 'cursor-normal' : state ? 'cursor-' + state : 'cursor';
-  const c = chainColor([tok, 'cursor'], theme), fg = state && state !== 'insert' && state !== 'replace' && state !== 'visual' ? '#ffffff' : null;
+  const c = chainColor([tok, 'cursor'], theme);
   const tone = job && chainColor(job.kind === 'writing' ? 'st' : 'fn', theme);
   const cursor = c as DispColor;
-  return { color: tone && tone !== 'transparent' ? over(tone.rgba, job!.mix, cursor.rgba) : cursor.hex, fg: fg || (chainColor('cursor-fg', theme) as DispColor).hex };
+  return { color: tone && tone !== 'transparent' ? over(tone.rgba, job!.mix, cursor.rgba) : cursor.hex, fg: (chainColor('cursor-fg', theme) as DispColor).hex };
 }
 
 function textWidth(width: number, st: EdWindowState) {

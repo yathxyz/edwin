@@ -341,7 +341,7 @@ const files: EdHostFiles = {
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   readRegularTextAsync,
   // An attached frame asks for the files beside it, which are not those of an edwind on another machine.
-  ...(N.edwind()?.[0].startsWith('ssh://') ? {} : { readRegularLines }),
+  readRegularLines,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
@@ -729,38 +729,47 @@ function moduleLoader(suffix: string): EdHostModules {
   } };
 }
 
-function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
-  const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
+/* ---------- what both hosts below have ---------- */
+function shippedConfig(): EdHost['config'] {
   const shipped = new Map<string, string>();
-  // SSH edwind supplies Scheme init and image entries; they must not run code on this machine.
-  const localPrograms = !N.edwind()?.[0].startsWith('ssh://');
+  return name => {
+    const cached = shipped.get(name);
+    if (cached !== undefined) return cached;
+    const text = N.shippedConfig(name);
+    if (text !== null) shipped.set(name, text);
+    return text;
+  };
+}
+function makePage(dark: boolean): EdHostPage {
+  const attrs = new Map<string, unknown>(), vars = new Map<string, string>();
+  return {
+    getAttr: name => attrs.get(name),
+    setAttr: (name, v) => { if (v === undefined || v === null) attrs.delete(name); else attrs.set(name, v); },
+    getVar: name => vars.get(name) ?? '',
+    setVar: (name, v) => { vars.set(name, String(v)); },
+    prefersDark: () => dark,
+    addStyle() {}, onResize() {}, onMedia() {}, onFontsLoaded() {},
+  };
+}
+function runAll(fs: (() => void)[]) { for (const f of fs) { try { f(); } catch (e) { console.error(e); } } }
+
+function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdHost {
+  if (N.edwind()?.[0].startsWith('ssh://')) return remoteFrameHost();
+  const suspend: (() => void)[] = [];
   const storage = opts.storage || deferredStorage();
   const tryRead = (p: string) => { try { return read(p); } catch (e) { return null; } };
   const host: EdHost = {
     kind: 'native', headless: true,
     localTimeZone: N.localTimeZone,
     storage, files,
-    ...(localPrograms && N.procSpawn ? { proc } : {}),
+    ...(N.procSpawn ? { proc } : {}),
     ...(N.synParse ? { syntax } : {}),
-    config(name) {
-      const cached = shipped.get(name);
-      if (cached !== undefined) return cached;
-      const text = N.shippedConfig(name);
-      if (text !== null) shipped.set(name, text);
-      return text;
-    },
+    config: shippedConfig(),
     userConfig: name => tryRead(join(CONFIG_DIR, name)),
     readFile: p => tryRead(p),
-    page: {
-      getAttr: name => attrs.get(name),
-      setAttr: (name, v) => { if (v === undefined || v === null) attrs.delete(name); else attrs.set(name, v); },
-      getVar: name => vars.get(name) ?? '',
-      setVar: (name, v) => { vars.set(name, String(v)); },
-      prefersDark: () => opts.dark !== false,
-      addStyle() {}, onResize() {}, onMedia() {}, onFontsLoaded() {},
-    },
+    page: makePage(opts.dark !== false),
     onSuspend(f) { suspend.push(f); },
-    suspend() { for (const f of suspend) { try { f(); } catch (e) { console.error(e); } } if (storage.flush) storage.flush(); },
+    suspend() { runAll(suspend); if (storage.flush) storage.flush(); },
     whenLoaded(f) { f(); },
     /* The clipboard: kept here, and sent to the terminal (OSC 52) by whoever sets onClipboard. */
     clipboard: '', onClipboard: null,
@@ -781,17 +790,143 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     init() {
       readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
-      if (localPrograms) this.runProgram = (program, args, input, timeout, output, register, file) =>
+      this.runProgram = (program, args, input, timeout, output, register, file) =>
         runProgram(program, args, input, timeout, output, register, file === undefined ? undefined : resolve(file));
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };
   const suffix = N.moduleSuffix();
-  if (localPrograms && suffix !== null) host.modules = moduleLoader(suffix);
+  if (suffix !== null) host.modules = moduleLoader(suffix);
   return host;
 }
 
-globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname, encodeFile, decodeFile,
+/* ---------- the host of a frame attached over ssh ----------
+   All Scheme in such a frame is the other machine's, whenever it runs and whatever the person does. This is all it
+   has of this machine: written out member by member, never taken from the host above, and no Scheme variable, setting
+   or moment changes it. Decided makes a new member of a host an error here until someone decides it. */
+type Decided<T> = { [K in keyof Required<T>]: T[K] };
+
+/* The files the person handed over, on the command line or by dropping them on the window: the name as given, and the
+   true name it had then. Only the program adds to them. */
+const handedOver = new Map<string, { shown: string; path: string }>();
+const REFUSED = 'a file of this machine, which a frame attached over ssh does not open; open it in a plain edwin, or drop it on the window';
+const refuse = (why = REFUSED): never => { throw new globalThis.Scheme.SchemeError('file-error', why); };
+/* A lookup compares spellings only: a guess must not show which directories lead to a file. */
+const spelling = (name: string) => name.replace(/\/(\.?\/)+/g, '/').replace(/^(\.\/)+/, '');
+const realname = (path: string) => N.realpath(path);
+/* Under Edwin's own state or configuration, which hold its logins and what it runs. */
+function edwinsOwn(path: string) {
+  const p = path.toLowerCase() + '/';
+  return [CONFIG_DIR, STATE_DIR].some(d => [d, realname(d) ?? d].some(own => p.startsWith(own.toLowerCase() + '/')));
+}
+/* Hand over GIVEN, a path on this machine, and return the name the frame has for it: GIVEN itself, or for a DROPPED
+   file its last name alone. One that may not be handed over is refused like any other file. */
+function handOver(given: string, dropped = false) {
+  const named = resolve(given), parent = realname(dirname(named));
+  const path = realname(named) ?? (parent && join(parent, named.slice(named.lastIndexOf('/') + 1)));
+  let shown = given;
+  if (dropped) {
+    const [, stem, end] = /([^/]+?)(\.[^./]*)?$/.exec(named) ?? ['', '', ''];
+    shown = `./${stem}${end ?? ''}`;
+    for (let n = 2; ; n++) {
+      const taken = handedOver.get(spelling(shown));
+      if (!taken || taken.path === path) break;
+      shown = `./${stem} (${n})${end ?? ''}`;
+    }
+  }
+  if (path && !N.stat(path)?.dir && !edwinsOwn(named) && !edwinsOwn(path)) handedOver.set(spelling(shown), { shown, path });
+  return shown;
+}
+const handed = (name: string) => handedOver.get(spelling(name))?.path ?? null;
+/* The handed-over file NAME, checked again at each use: no link has come to be on the way to it since. */
+function reach(name: string) {
+  const path = handed(name) ?? refuse();
+  const same = N.lstat(path) ? realname(path) === path : realname(dirname(path)) === dirname(path);
+  return same ? path : refuse('its name now leads to another file');
+}
+const shownName = (name: string) => handedOver.get(spelling(name))?.shown ?? name;
+
+const handedTree: Decided<EdHostTree> = {
+  entry: name => handed(name) ? N.lstat(reach(name)) : null,
+  scan: async () => refuse(),
+  names: () => refuse(), preflight: () => refuse(), rename: () => refuse(), copy: () => refuse(), removeAt: () => refuse(), mkdir: () => refuse(),
+  list: undefined, probe: undefined, version: undefined, mtime: undefined, checkedListedReads: undefined, readListed: undefined,
+};
+const handedFiles: Decided<EdHostFiles> = {
+  read: name => read(reach(name)),
+  readDisk: (name, coding, known) => readDisk(reach(name), coding, known),
+  readWithRevision: (name, coding, known, forExport) => readWithRevision(reach(name), coding, known, forExport),
+  readForVisit: async (name, register, coding, known, expected, limit) => readForVisit(reach(name), register, coding, known, expected, limit),
+  readForBoundedVisit: (name, limit, followLinks) => readForBoundedVisit(reach(name), limit, followLinks),
+  readRegular: (name, limit) => readRegularDisk(reach(name), limit)?.text ?? null,
+  readRegularDisk: (name, limit) => readRegularDisk(reach(name), limit),
+  readRegularBytes: (name, limit) => readRegularBytes(reach(name), limit),
+  readRegularTextAsync: async (name, limit) => readRegularTextAsync(reach(name), limit),
+  preview: async (name, register) => files.preview(reach(name), register),
+  write: (name, text, format) => write(reach(name), text, format),
+  writeChecked: (name, text, format, expected, allowReadOnly, forExport) => writeChecked(reach(name), text, format, expected, allowReadOnly, forExport),
+  writeCheckedAsync: async (name, rope, format, expected, allowReadOnly, check) =>
+    writeCheckedAsync(reach(name), rope, format, expected, allowReadOnly, () => { reach(name); check(); }),
+  diskState: (name, forExport, reviewed) => files.diskState!(reach(name), forExport, reviewed),
+  diskStateAsync: async (name, baseline, register, strict) => diskStateAsync(reach(name), baseline, register, strict),
+  stamp(name) { try { return N.fileStamp(reach(name)); } catch { return null; } },
+  exists: name => handed(name) !== null && N.stat(reach(name)) !== null,
+  sameFile: (a, b) => handed(a) !== null && handed(a) === handed(b),
+  list: () => [...handedOver.values()].map(f => f.shown),
+  resolve: shownName, truename: shownName, label: shownName,
+  cwd: '/',
+  tree: handedTree,
+  remove: () => refuse(),
+  projectFiles: async () => refuse(),
+  readRegularLines: undefined, temp: undefined, entryIdentity: undefined, diagnosticIdentity: undefined, pathFromBytes: undefined,
+  renameDestination: undefined, renameChecked: undefined, stateWriting: undefined,
+};
+
+function remoteFrameHost(): Decided<EdHost> {
+  const suspend: (() => void)[] = [], kept = new Map<string, string>();
+  return {
+    kind: 'native', headless: true,
+    /* As in the browser, for this session only. */
+    storage: {
+      get: k => kept.get(k) ?? null,
+      set: (k, v) => { kept.set(k, String(v)); return true; },
+      remove: k => { kept.delete(k); },
+      keys: () => [...kept.keys()],
+    },
+    files: handedFiles,
+    readFile(name) { try { return handed(name) && read(reach(name)); } catch { return null; } },
+    config: shippedConfig(),
+    userConfig: () => null,
+    loadPath: ['edwin:scm'],
+    page: makePage(true),
+    onSuspend(f) { suspend.push(f); },
+    suspend: () => runAll(suspend),
+    whenLoaded(f) { f(); },
+    /* main.ts sends a copy on only while it handles a key or a click, and then says so itself. */
+    clipboard: '', onClipboard: null,
+    setClipboard(s) { this.clipboard = String(s); this.onClipboard?.(this.clipboard); },
+    openUrl(target) {
+      this.clipboard = target;
+      return this.onClipboard?.(target, ': the address, as links do not open from this frame')
+        ? 'Links do not open from this frame; the address is on the clipboard' : 'Links do not open from this frame';
+    },
+    onCspViolation() {},
+    idle: f => setTimeout(f, 0),
+    nextFrame: f => setTimeout(f, 0),
+    syntax: N.synParse ? syntax : undefined,
+    workers: true, makeWorkerSource,
+    get workerCount() { return N.workerCount(); },
+    localTimeZone: N.localTimeZone,
+    init() { globalThis.EdPool.setSize(N.workerCount()); },
+    proc: undefined, runProgram: undefined, modules: undefined, dirs: undefined, asyncFiles: undefined,
+    private: undefined, workersUnavailable: undefined, jobs: undefined, makeWorker: undefined,
+    /* the browser's, and an embed's */
+    pageStorage: undefined, browserStoragePrefix: undefined, browserConsoleOwner: undefined, allowPrivateBrowserWrites: undefined,
+    bootIncludes: undefined, sources: undefined, loadLocalImage: undefined, releaseLocalImage: undefined, grantLocalImageAccess: undefined,
+  };
+}
+
+globalThis.EdNativeHost = { createHost, handOver, handed, reach, resolve, truename, label, env, join, dirname, encodeFile, decodeFile,
   protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential: path => isAgentCredential(path),
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],

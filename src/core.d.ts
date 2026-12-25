@@ -2798,8 +2798,9 @@ interface EdHost {
   sources?: Record<string, string>;
   clipboard?: string;
   setClipboard(s: string): void;
-  /* native: the clipboard goes to the terminal or the window */
-  onClipboard?: ((s: string) => void) | null;
+  /* native: the clipboard goes to the terminal or the window; true once sent. WHAT follows the number of lines where
+     the program announces a copy (a frame attached over ssh) */
+  onClipboard?: ((s: string, what?: string) => boolean) | null;
   /* open TARGET (a URL, or an absolute file name) in the desktop's application: null when it is on its way,
      else why not. CONFIRMED: the user said to open a file whose type is not on the allow-list */
   openUrl(target: string, confirmed: boolean): string | null;
@@ -3779,6 +3780,10 @@ type EdNativeProcHandler = (id: number, ...event: Parameters<EdHostProcHandler>)
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;
+  /* For a frame attached over ssh: give it the file GIVEN, and the true name of one given (reach checks it again). */
+  handOver(given: string, dropped?: boolean): string;
+  handed(name: string): string | null;
+  reach(name: string): string;
   runSsh(dest: string, port: string, command: string, input: number | null, generation: number,
     onOutput: (stdout: string) => void, register: (cancel: () => void, authorizeCommit?: () => void) => void,
     keepInput: boolean, rawStdout?: boolean, stagedWrite?: boolean, streamStdout?: boolean): Promise<EdProgramResult>;
@@ -3837,7 +3842,7 @@ interface EdGuiScreen {
 interface EdGuiApi {
   screen(): EdGuiScreen;
   installSettings(): void;
-  handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void }): void;
+  handle(json: string, frame: EdFrame, on: { close(): void; drop(path: string): void; input?(ev: EdDisplayEvent): void }): void;
   keydown(ev: { key: unknown; code?: unknown; ctrlKey?: unknown; altKey?: unknown; shiftKey?: unknown; metaKey?: unknown; altGraph?: unknown }): EdKeyEvent;
   withWidths(m: EdDisplayModel): EdDisplayModel;
 }
