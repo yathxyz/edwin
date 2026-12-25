@@ -522,6 +522,7 @@ def no_replace(src, dst, check=None):
         check()
     if rename(src.fd, source, dst.fd, destination, 1):
         err = ctypes.get_errno()
+        if err == errno.EXDEV: raise ValueError('Cannot rename to another file system; copy it, then delete it')
         raise OSError(err, os.strerror(err), dst.name)
 
 def move_entry(path, dst, src, target, listed):

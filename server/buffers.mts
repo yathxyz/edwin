@@ -1537,7 +1537,7 @@ export class Buffers {
     try { if (dir) fs.mkdirSync(dstReal, 0o700); else fs.closeSync(fs.openSync(dstReal, 'wx', 0o600)); }
     catch (e) { pin?.close(); throw new ProtoError('bad_request', e.code === 'EEXIST' ? 'destination exists' : osMessage(e)); }
     try { pin?.recheck(); fs.renameSync(pin?.entry ?? srcReal, dstReal); }
-    catch (e) { try { if (dir) fs.rmdirSync(dstReal); else fs.unlinkSync(dstReal); } catch (x) { /* gone */ } throw new ProtoError('bad_request', osMessage(e)); }
+    catch (e) { try { if (dir) fs.rmdirSync(dstReal); else fs.unlinkSync(dstReal); } catch (x) { /* gone */ } throw new ProtoError('bad_request', e.code === 'EXDEV' ? 'Cannot rename to another file system; copy it, then delete it' : osMessage(e)); }
     finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     if (path.dirname(srcReal) !== path.dirname(dstReal)) fsyncDir(path.dirname(srcReal));
