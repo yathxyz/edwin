@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { rng, randText, randOp, Server, Client, session } from './ot-sim.mts';
-import type { OTModule, EditOp, SimBatch, UndoBatch } from './ot-sim.mts';
+import type { OTModule, EditOp, MarkerType, SimBatch, UndoBatch } from './ot-sim.mts';
 
 const require = createRequire(import.meta.url);
 // fast-check is a dev dependency pinned in tools/package-lock.json (R15.1); NODE_PATH names its node_modules.
@@ -329,4 +329,13 @@ for (const roped of [false, true]) test(`an undo through steps of any number of 
       for (const [name, ...rest] of rows) checkUndo([`${name}, ${n} edits, ${up ? 'downwards' : 'upwards'}`, ...rest] as Row);
     }
   }
+});
+test('a marker stays beside the text it stood beside, for each place and type', () => {
+  // The op replaces the two characters from 2 to 4 by three, takes them out, or inserts three at 2. Places 0 to 6.
+  const at = (type: MarkerType, del: number, ins: number) => [0, 1, 2, 3, 4, 5, 6].map(p => OT.shiftMarker(p, type, 2, del, ins));
+  assert.deepEqual(at('before', 2, 3), [0, 1, 2, 2, 5, 6, 7]);
+  assert.deepEqual(at('after', 2, 3), [0, 1, 5, 5, 5, 6, 7]);
+  for (const type of ['before', 'after'] as const) assert.deepEqual(at(type, 2, 0), [0, 1, 2, 2, 2, 3, 4]);
+  assert.deepEqual(at('before', 0, 3), [0, 1, 2, 6, 7, 8, 9]);
+  assert.deepEqual(at('after', 0, 3), [0, 1, 5, 6, 7, 8, 9]);
 });
