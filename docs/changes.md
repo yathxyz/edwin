@@ -20,6 +20,7 @@
 - After a full disk, a buffer without a file takes edits again by itself, and a failed autosave is tried again, both within half a
   minute.
 - A `storage.json` that is a symbolic link stays one.
+- In a shared buffer a change hook that calls `undo` during an undo is refused, as in a local one. A letter could be lost.
 - Renaming to another file system says what to do instead.
 
 **Agents and AI chats**
@@ -31,6 +32,8 @@
 
 **Everyday**
 
+- Typing in a big source file no longer stops for up to half a second when a bracket or quote changes the colours of all that follows:
+  the letter shows at once and the colours follow. Wrong colours after such an edit put themselves right when you pause.
 - `edwin-front --local` stops cleanly also when it is stopped right after it has printed its link.
 - A browser on a slow connection is no longer closed while data still arrives.
 - Timers more than 24 days ahead no longer go off at once.
