@@ -189,6 +189,10 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
+(define (evil--after-tab p beg column)
+  "P, or the place after the tab at P if COLUMN of the row from BEG is inside that tab."
+  (if (and (eqv? (char-after p) #\tab) (< (- (displayed-column-at p) (displayed-column-at beg)) column)) (+ p 1) p))
+
 (define (evil--line-move count #!optional noerror kind)
   (let ((n (motion--count count)) (kind (or kind 'visible)))
     (unless (zero? n)
@@ -207,8 +211,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
              (end (vector-ref row 1)))
         (if (= short n)
             (unless noerror (motion--boundary n))
-            (let* ((p (if (eq? goal 'end) end (vector-ref row 4)))
-                   (beg (vector-ref row 0))
+            (let* ((beg (vector-ref row 0))
+                   (p (if (eq? goal 'end) end (evil--after-tab (vector-ref row 4) beg (vector-ref row 3))))
                    (last-char (and (= p end) (> end beg)
                                    (or (equal? end (vector-ref row 2))
                                        (evil-normal-state?) (evil-motion-state?)))))

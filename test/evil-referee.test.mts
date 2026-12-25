@@ -542,6 +542,25 @@ const CAUSES: Record<string, Row[]> = {
     ['ab⏎cd⏎e‸f⏎', 'y i p', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
     ['{⏎cd⏎e‸f⏎}⏎', 'y i {', '{⏎cd⏎e‸f⏎}⏎', { register: ['"', ['cd\nef\n', 'line']] }],
   ],
+  'j and k into a tab land after it': [
+    ['⇥ab⏎‸cd⏎', 'k', '‸⇥ab⏎cd⏎'],
+    ['⇥⏎cde‸f⏎', 'k', '‸⇥⏎cdef⏎'],
+    ['c‸d⏎⇥ab⏎cd⏎', 'j · j', 'cd⏎⇥ab⏎c‸d⏎'],
+    ['⇥ab⏎cde‸f⏎', '$ · k · j', '⇥ab⏎cde‸f⏎'],
+  ],
+  'j and k into a tab land after it (Evil; Neovim differs)': [
+    ['⇥ab⏎c‸d⏎', 'k', '⇥‸ab⏎cd⏎'],
+    ['⇥ab⏎cdefghi‸j⏎', 'k', '⇥‸ab⏎cdefghij⏎'],
+    ['⇥⇥ab⏎cdefghijkl‸m⏎', 'k', '⇥⇥‸ab⏎cdefghijklm⏎'],
+    ['  ⇥ab⏎cde‸f⏎', 'k', '  ⇥‸ab⏎cdef⏎'],
+    ['⇥ab⏎cd⏎ef‸g⏎', '2 k', '⇥‸ab⏎cd⏎efg⏎'],
+    ['⇥ab⏎cd‸ef⏎', 'g k', '⇥‸ab⏎cdef⏎'],
+    ['⇥ab⏎cd‸ef⏎', 'v k · d', '⇥‸f⏎', { register: ['"', ['ab\ncde', 'char']] }],
+    ['cd‸ef⏎⇥ab⏎', 'C-v j · A X ESC', 'cdef     ‸X⏎⇥aXb⏎'],
+    ['abcd‸efghijk⏎a⇥xy⏎', 'C-v j · A z ESC', 'abcdefghi‸zjk⏎a⇥xzy⏎'],
+    ['abcdefg‸hij⏎⇥xy⏎', 'C-v j · d', 'abcdefg‸j⏎y⏎'],
+    ['a‸bcdefghij⏎⇥xy⏎', 'C-v j · d', 'a‸j⏎y⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
