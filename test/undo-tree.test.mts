@@ -104,3 +104,18 @@ test('large replacements cannot retain over-budget log deltas even with the revi
     assert.equal(b.text, large, 'undo capture resumes after an oversized group');
   } finally { b.pin = Infinity; }
 });
+
+test('a step put between two states keeps the branches, their order and the default redo', () => {
+  const Tree = (globalThis as Edwin).EdUndoTree;
+  const t = new Tree('root', () => {}), add = (name: string) => t.append(name);
+  const a = add('a'), b = add('b'); add('c');
+  t.move(b); const d = add('d');
+  t.move(t.root); const e = add('e');
+  t.move(d); t.move(b);
+  t.insert(a, 'new');
+  const rows = () => { const c = t.entries(() => true); return Array.from({ length: c.size }, (_, i) => { const n = c.at(i), node = t.get(n.id); assert.equal(c.rank(n.id), i); return [node.data, node.depth, n.lane]; }); };
+  assert.deepEqual(rows(), [['root', 0, 0], ['new', 1, 1], ['a', 2, 1], ['b', 3, 1], ['c', 4, 2], ['d', 4, 2], ['e', 1, 1]]);
+  assert.equal(t.current, b);
+  assert.deepEqual([t.root.preferred.data, t.root.preferred.preferred, a.preferred, b.preferred], ['new', a, b, d]);
+  assert.deepEqual(t.path(e).up.map((n: Edwin) => n.data), ['b', 'a', 'new']);
+});

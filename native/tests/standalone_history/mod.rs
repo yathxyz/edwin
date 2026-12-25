@@ -145,3 +145,22 @@ fn standalone_file_history_prunes_and_reconstructs_its_moving_base() {
     assert_eq!(reopened["batches"][1023]["by"], "disk");
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn the_last_history_step_waits_for_another_editor_at_quit() {
+    let home = workdir("standalone-history-lock");
+    fs::write(home.join("subject.txt"), "base\n").unwrap();
+    let mut t = launch(&home);
+    eval(&mut t, r#"(begin (insert "one ") (string-append "First edit" " complete"))"#, b"First edit complete");
+    t.keys_until(":w\r", b"Wrote subject.txt");
+    t.pump(1000); // The record of this step is on the disk.
+    let lock = fs::File::open(home.join("state/edwin/file-history/write.lock")).unwrap();
+    lock.lock().unwrap(); // Another Edwin is writing its history.
+    eval(&mut t, r#"(begin (insert "two ") (string-append "Last edit" " complete"))"#, b"Last edit complete");
+    t.send_raw(b":wq\r");
+    t.pump(1000);
+    drop(lock);
+    assert_eq!(t.exit(), 0);
+    assert_eq!(journal(&home)["batches"].as_array().unwrap().len(), 2);
+    fs::remove_dir_all(home).unwrap();
+}

@@ -412,22 +412,25 @@ type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null;
 type Update = { key: string; apply: (value: string | null) => string; done: () => void };
 /* The disk may take seconds, so another thread writes, one write at a time. What is set meanwhile goes with the next. */
 function jsonStorage(file: string): NativeJsonStorage {
+  const broken = (why: string) => new Error(`repair or remove ${file}, which cannot be read: ${why}`);
   const parse = (text: string | null): Map<string, string> => {
     if (!text) return new Map();
-    const raw: unknown = JSON.parse(text);
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a table of settings`);
+    let raw: unknown;
+    try { raw = JSON.parse(text); } catch (e) { throw broken((e as Error).message); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw broken('not a table of settings');
     return new Map(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
   };
-  const failed = (e: unknown) => console.error('storage: ' + (e instanceof Error ? e.message : e));
+  const load = () => {
+    const bytes = N.readFileBytes(file), text = bytes && N.decodeUtf8(bytes);
+    if (bytes && text === null) throw broken('not UTF-8 text');
+    return parse(text);
+  };
+  const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
+  const failed = (e: unknown) => console.error('storage: ' + reason(e));
   /* The file as last seen, its stamp taken before its text: a write in between is then noticed by the next commit.
      An unreadable file has a stamp no file has, so it is read again then, and never replaced. */
-  let disk = new Map<string, string>(), stamp: string | null = '', unreadable = false, told = false;
-  const read = (text: string | null) => {
-    unreadable = true;
-    disk = parse(text);
-    unreadable = told = false;
-  };
-  try { const seen = N.fileStamp(file); read(N.readFile(file)); stamp = seen; } catch (e) { unreadable = true; failed(e); }
+  let disk = new Map<string, string>(), stamp: string | null = '', told = '';
+  try { const seen = N.fileStamp(file); disk = load(); stamp = seen; } catch (e) { failed(e); }
   /* What this editor sees: the file and its own changes. */
   let map = new Map(disk), timer: number | null = null, writing: number | null = null, again = false;
   let dirty = new Map<string, string | null>(), updates: Update[] = [];
@@ -449,14 +452,16 @@ function jsonStorage(file: string): NativeJsonStorage {
       if (again) { again = false; commit(); }
     };
     const fail = (e: unknown) => {
-      failed(e);
-      if (unreadable && !told) {
-        told = true;
-        globalThis.Ed.message(`Settings are not saved: repair or remove ${file}, which cannot be read`);
+      const why = reason(e);
+      if (why !== told) failed(e);
+      if (!told) {
+        globalThis.Ed.message(`Settings are not saved: ${why}`);
         globalThis.Ed.scheduleRender();
       }
+      told = why;
       dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller looks for it in the file.
       finish();
+      if (writing === null && dirty.size) later(10_000); // The file may be repaired by then.
     };
     const write = () => {
       const latest = merge(new Map(disk), changes, due);
@@ -464,19 +469,19 @@ function jsonStorage(file: string): NativeJsonStorage {
         try {
           if (error !== null) throw new Error(error);
           /* Another editor has written since. Apply only this editor's changes to its text. */
-          if (newer !== undefined) { read(newer); stamp = now; write(); return; }
+          if (newer !== undefined) { disk = parse(newer); stamp = now; write(); return; }
         } catch (e) { fail(e); return; }
-        disk = latest; stamp = now;
+        disk = latest; stamp = now; told = '';
         finish();
       });
     };
     try { write(); } catch (e) { fail(e); }
   };
-  const later = () => { if (timer === null) timer = setTimeout(commit, 2000); };
+  const later = (ms = 2000) => { timer ??= setTimeout(commit, ms); };
   return {
     get: k => map.get(k) ?? null,
     getFresh(k) {
-      try { return parse(N.readFile(file)).get(k) ?? null; } catch { return null; }
+      try { return load().get(k) ?? null; } catch { return null; }
     },
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },

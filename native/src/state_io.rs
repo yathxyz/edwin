@@ -1,10 +1,12 @@
 //! Writes of Edwin's own state (the settings and local history) on one thread, in the order they were asked for,
 //! so that a slow disk never holds up a key. A callback brings the outcome; quitting waits for that same callback.
 use super::{arg_os, io_msg, lock_state_file, open_file_for_read, os_string, read_regular_bytes, save_io::Chunk, sys, throw, MAX_FILE_BYTES};
-use std::{cell::RefCell, ffi::OsString, io::ErrorKind, path::{Path, PathBuf}, sync::mpsc};
+use std::{cell::RefCell, ffi::OsString, io::ErrorKind, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
 
 const MAX_HISTORY_FILES: usize = 64;
 const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// How long a write waits for another Edwin to finish its own. Quitting waits for this thread, so never for ever.
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 enum Work {
     History { root: PathBuf, path: PathBuf, expected: Option<String>, prefix: Chunk, tail: Vec<u8> },
@@ -45,7 +47,17 @@ impl Work {
 
 type Pruned = Result<(), String>;
 
-/// None when another Edwin holds the lease.
+/// None when another Edwin holds the lock all the time.
+fn wait_for_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let end = Instant::now() + LOCK_WAIT;
+    loop {
+        let lock = lock_state_file(path, true)?;
+        if lock.is_some() || Instant::now() >= end { return Ok(lock) }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// None when another Edwin keeps the lease.
 fn write_history(root: &Path, path: &Path, expected: Option<&str>, prefix: &[u8], tail: &[u8]) -> Result<Option<(String, Pruned)>, String> {
     let at = |p: &Path, e| io_msg(p.as_os_str(), &e);
     sys::mkdirs(root, 0o700).map_err(|e| at(root, e))?;
@@ -53,7 +65,7 @@ fn write_history(root: &Path, path: &Path, expected: Option<&str>, prefix: &[u8]
         return Err("local history directory is not a local directory".into());
     }
     let lock = root.join("write.lock");
-    let Some(_lease) = lock_state_file(&lock, true).map_err(|e| at(&lock, e))? else { return Ok(None) };
+    let Some(_lease) = wait_for_lock(&lock).map_err(|e| at(&lock, e))? else { return Ok(None) };
     match std::fs::symlink_metadata(path) {
         Ok(_) if sys::file_stamp(path).as_deref() != expected => return Err("local history was advanced by another editor".into()),
         Ok(m) if !m.is_file() => return Err("local history record must be a regular file".into()),
@@ -93,12 +105,17 @@ fn write_settings(path: &Path, expected: Option<&str>, text: &[u8]) -> Result<(O
     let mut lock = OsString::from(path);
     lock.push(".lock");
     let lock = PathBuf::from(lock);
-    let _lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock)
-        .and_then(|file| file.lock().map(|()| file)).map_err(|e| at(&lock, e))?;
+    let Some(_lock) = wait_for_lock(&lock).map_err(|e| at(&lock, e))? else {
+        return Err(format!("another Edwin keeps {} locked", lock.display()));
+    };
     let stamp = sys::file_stamp(path);
     if stamp.as_deref() != expected {
         return match open_file_for_read(path).and_then(|file| read_regular_bytes(&file, MAX_FILE_BYTES)) {
-            Ok(bytes) => Ok((stamp, Data::Newer(Some(String::from_utf8_lossy(&bytes).into_owned())))),
+            // A lossy reading would go back over the file.
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Ok((stamp, Data::Newer(Some(text)))),
+                Err(_) => Err(format!("repair or remove {}, which cannot be read: not UTF-8 text", path.display())),
+            },
             Err(e) if e.kind() == ErrorKind::NotFound => Ok((None, Data::Newer(None))),
             Err(e) => Err(at(path, e)),
         };
@@ -270,6 +287,39 @@ mod tests {
         assert_eq!(result, "ok");
     }
 
+    /// Another Edwin's lock, held for MS on a thread of its own.
+    fn held(lock: std::path::PathBuf, ms: u64) -> std::thread::JoinHandle<()> {
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let file = fs::File::create(lock).unwrap();
+        file.lock().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            drop(file);
+        })
+    }
+
+    #[test]
+    fn a_write_waits_for_another_editors_lock_but_not_for_ever() {
+        let dir = directory("locks");
+        let locks = [("history/write.lock", 300), ("state/storage.json.lock", 600)]
+            .map(|(name, ms)| held(dir.join(name), ms));
+        let result = exercise(&dir, r#"
+            const file = dir + '/state/storage.json', root = dir + '/history', journal = root + '/' + 'a'.repeat(64) + '.json';
+            const wait = start => { let reply; __n.waitStateWrite(start((...args) => { reply = args; })); return reply; };
+            const [failed, stamp] = wait(reply => __n.writeHistoryRecord(root, journal, null, Uint8Array.of(97), 'b', reply));
+            assert(failed === null && stamp !== null && stamp === __n.fileStamp(journal), 'the record was given up');
+            const [error, first] = wait(reply => __n.writeSettingsFile(file, null, 'one', reply));
+            assert(error === null && first !== null, String(error));
+            const lease = __n.tryStateLock(file + '.lock', true);
+            const [kept] = wait(reply => __n.writeSettingsFile(file, first, 'two', reply));
+            __n.releaseStateLock(lease);
+            assert(kept.endsWith('storage.json.lock locked') && __n.readFile(file) === 'one', String(kept));
+        "#, |_| {});
+        for lock in locks { lock.join().unwrap(); }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, "ok");
+    }
+
     #[test]
     fn settings_come_back_when_another_editor_wrote_first() {
         let dir = directory("settings");
@@ -281,6 +331,9 @@ mod tests {
             const [, second] = await write(first, 'two');
             const [, now, newer] = await write(first, 'three');
             assert(now === second && newer === 'two' && __n.readFile(file) === 'two', 'wrote over another editor');
+            __n.writeFile(file, Uint8Array.of(123, 255, 125));
+            const [broken] = await write(second, 'four');
+            assert(/cannot be read: not UTF-8/.test(broken) && __n.readFileBytes(file).join() === '123,255,125', String(broken));
             __n.remove(file);
             const [, gone, missing] = await write(second, 'four');
             assert(gone === null && missing === null && __n.pathAbsent(file), 'a missing file is not known');
