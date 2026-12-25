@@ -602,6 +602,18 @@ const CAUSES: Record<string, Row[]> = {
     ['‸hit⏎second⏎third⏎hit⏎a⏎  b⏎c⏎', ': g / h i t / + 1 , + 2 p RET', 'hit⏎second⏎third⏎hit⏎a⏎  ‸b⏎c⏎'],
     ['hit⏎  s‸econd⏎third⏎', ': g / h i t / . , + 1 p RET', 'hit⏎  ‸second⏎third⏎'],
   ],
+  'a :normal that types letters is an undo step of its own': [
+    ['a‸b⏎cd⏎', ': n o r m SPC A z RET · u', 'a‸b⏎cd⏎'],
+    ['a‸b⏎cd⏎', 'x · : n o r m SPC A z RET · u', '‸a⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸b⏎cd⏎', 'x · : n o r m SPC i z y RET · u', '‸a⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸b⏎cd⏎', 'x · : n o r m SPC c c z RET · u', '‸a⏎cd⏎', { register: ['"', ['a\n', 'line']] }],
+    ['a‸b⏎cd⏎', ': n o r m SPC A z RET · : n o r m SPC A y RET · u', 'ab‸z⏎cd⏎'],
+    ['a‸b⏎cd⏎', 'x · : % n o r m SPC A z RET · u', '‸a⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸b⏎cd⏎', 'x · : g / . / n o r m SPC A z RET · u', '‸a⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸b⏎cd⏎', 'x · : n o r m SPC f q A z RET · u', 'a‸b⏎cd⏎', { register: ['"', ['b', 'char']] }],
+    ['a‸b⏎cd⏎', ': n o r m SPC A z RET · A y ESC · u', 'ab‸z⏎cd⏎'],
+    ['a‸b⏎cd⏎', 'q a : n o r m SPC A z RET q · x · @ a · u', 'a‸b⏎cd⏎', { register: ['"', ['z', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

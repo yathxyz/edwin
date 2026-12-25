@@ -526,7 +526,7 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
     else if (st === 'visual' || st === 'operator') EC.setState(w, 'normal');
   };
   const wasSup = E.suppressUndo; E.suppressUndo = true;
-  const savedEx = E.ex; E.ex = null;
+  const savedEx = E.ex, command = E.thisCommand; E.ex = null;
   try {
     if (!lines) { await Ed.executeKeys(keys); finish(); return false; }
     const t = b.rope, marks: EdTempMarker[] = [];
@@ -535,7 +535,7 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
     try {
       for (const m of marks) { if (m.dead) continue; b.pt = m.pos; await Ed.executeKeys(keys); finish(); }
     } finally { for (const m of marks) b.temps.delete(m); }
-  } finally { E.suppressUndo = wasSup; E.ex = savedEx; }
+  } finally { E.suppressUndo = wasSup; E.ex = savedEx; E.thisCommand = command; }
   return false;
 });
 for (const n of ['evil-ex', 'evil-ex-normal'])
