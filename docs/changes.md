@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**Vim keys**
+
+- `di{` and `ci{` with nothing but a line break inside no longer delete the line with the closing bracket, and a closing bracket
+  alone on its line stays there.
+- Outside a pair, `ci(`, `da[` and the other bracket objects act on the next pair, as in Vim.
+- `cw` and `ce` on an empty line at the end or on the last letter of the text start inserting; they did nothing. `D` and `C` with
+  a count larger than the lines left keep the last line break, and `A` in Visual state on an empty last line inserts there.
+
 ## 0.30.0
 
 Two changes of habit:
