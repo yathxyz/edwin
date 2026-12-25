@@ -308,7 +308,7 @@ formatting from some buffers; it can only say no."
              (goto-char (%absolute-line-position start))
              (do ((line start (+ line 1))) ((> line stop))
                (let ((beg (max lo (line-beginning-position)))
-                     (end (line-end-position)))
+                     (end (%physical-line-end)))
                  (when (<= end hi)
                    (goto-char end)
                    (skip-chars-backward " \t" beg)

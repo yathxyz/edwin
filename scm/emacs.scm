@@ -266,7 +266,7 @@ minibuffer aside."
     (check-edit-line-range! lo last)
     (save-excursion
       (goto-char lo)
-      (let ((s (line-beginning-position)))
+      (let ((s (%physical-line-start)))
         (cons (if (< s (point-min)) (+ (line-end-position) 1) s) last)))))
 
 (define (indent--by-mode beg end)
@@ -675,7 +675,7 @@ With zero, exchange the words preceding point and mark."
   (save-excursion
     (goto-char p)
     (unless (zero? (forward-line offset)) (user-error "Not enough accessible lines to transpose"))
-    (let ((a (line-beginning-position)) (b (line-end-position)))
+    (let ((a (%physical-line-start)) (b (%physical-line-end)))
       (unless (<= (point-min) a b (point-max)) (user-error "Line crosses the accessible range"))
       (cons a (text--content-end b)))))
 
@@ -805,7 +805,7 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
         (when (and suffix (block-comment-continuation? first open close))
           (user-error "Cannot toggle lines inside a block comment"))
         (let scan ((s first) (left lines) (rows '()) (uncomment? #t))
-          (let* ((eol (line-end-position))
+          (let* ((eol (%physical-line-end))
                  (end (if (and (<= eol size) (string=? (%line-terminator) "\r\n")) (- eol 1) eol))
                  (text (buffer-substring s end))
                  (m (regexp-match leader text))

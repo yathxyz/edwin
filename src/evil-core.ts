@@ -15,7 +15,7 @@ const chr = L.chr;
 const { D, CMD, alias } = L;
 const get = (s: SchemeValue, p: string) => L.prop(s, p);
 const put = <T extends SchemeValue>(name: string, p: string, v: T) => L.put(intern(name), p, v);
-const { bol, eol, column, lineNo, posAtColumn, lastLineStart, lineStartOf } = Ed;
+const { bol, eol, column, lineNo, posAtColumn, lineStartOf } = Ed;
 const KM = (name: string) => { const v = L.get(name); return v instanceof Ed.Keymap ? v : null; };
 const defvar = L.defvar;
 type EvilVisualType = 'char' | 'line' | 'block';
@@ -81,6 +81,12 @@ function setState(b: EdBuffer, s: EdEvilState) {
   else if (old && ECHO[old] && E.echo === ECHO[old]) E.echo = '';
   runStateHook(s, 'entry');
 }
+/* Start of the last line that holds text. The newline at the end of the text, or of a narrowed part of it, begins no
+   line of its own, unless the text goes on with an empty line there. */
+function lastRowStart(b: EdBuffer) {
+  const t = b.rope, { s, e } = b.restriction ?? { s: 0, e: t.length };
+  return bol(t, e > s && t.at(e - 1) === '\n' && t.at(e) !== '\n' ? e - 1 : e);
+}
 function clampNormal(b: EdBuffer) {
   const t = b.rope;
   // A missed search can preserve a restored non-index point. It is not a
@@ -92,9 +98,9 @@ function clampNormal(b: EdBuffer) {
     const o = Ed.listOccurrence(b);
     if (o && b.pt === o.base + o.lo - o.start) return;
   }
-  if (b.pt === t.length && t.length && t.at(t.length - 1) === '\n') b.pt = bol(t, t.length - 1);
+  if (b.pt === (b.restriction?.e ?? t.length) && lastRowStart(b) < bol(t, b.pt)) b.pt = lastRowStart(b);
   let p = graphemeEdge(b, b.pt, false);
-  if ((p === t.length || t.charCodeAt(p) === 10 || t.charCodeAt(p) === 13 && t.charCodeAt(p + 1) === 10) &&
+  if ((p === (b.restriction?.e ?? t.length) || t.charCodeAt(p) === 10 || t.charCodeAt(p) === 13 && t.charCodeAt(p + 1) === 10) &&
       p > Math.max(b.restriction?.s ?? 0, bol(t, p))) p = graphemeEdge(b, p - 1, false);
   b.pt = Ed.clampPoint(b, p);
 }
@@ -413,7 +419,7 @@ D('evil--list-line-delete-start', 'BEG END', 'Include the preceding line break o
 function lineRange(b: EdBuffer, count: number | null, editing: boolean): EdRange {
   const range = editing && listWholeLines(b, b.pt, b.pt, count || 1);
   if (range) return [...range, 'line'];
-  const t = b.rope, beg = bol(t, b.pt);
+  const t = b.rope, beg = Ed.clampPoint(b, bol(t, b.pt));
   let end = beg;
   for (let i = 0; i < (count || 1); i++) { const e = lineEndWithFold(b, eol(t, end)); end = Ed.clampPoint(b, e < t.length ? e + 1 : e); if (e >= (b.restriction?.e ?? t.length)) break; }
   return [beg, end, 'line'];
@@ -678,7 +684,8 @@ function blockSpan(t: EdText, ls: number, le: number, c1: number, c2: number): [
 }
 function visualBounds(b: EdBuffer): EdRange {
   const t = b.rope, a = b.mark ?? b.pt, p = b.pt, s = Math.min(a, p), e = Math.max(a, p);
-  if (b.visual === 'line') return [bol(t, s), Math.min(t.length, lineEndWithFold(b, eol(t, e)) + 1), 'line'];
+  if (b.visual === 'line')
+    return [Ed.clampPoint(b, bol(t, s)), Ed.clampPoint(b, Math.min(t.length, lineEndWithFold(b, eol(t, e)) + 1)), 'line'];
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
@@ -690,7 +697,7 @@ function visualBounds(b: EdBuffer): EdRange {
     E.blockCols = { buffer: b, beg, end, c1, c2, l1, l2 };
     return [beg, Math.max(beg, end), 'block'];
   }
-  return [graphemeEdge(b, s, false), graphemeEdge(b, e, true), 'inclusive'];
+  return [graphemeEdge(b, s, false), Ed.clampPoint(b, graphemeEdge(b, e, true)), 'inclusive'];
 }
 function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number): EdRange {
   E.blockCols = null;
@@ -717,7 +724,7 @@ function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
   const whole = editing && b.visual === 'line' && listWholeLines(b, first, last);
   const r: EdRange = whole ? [...whole, 'line'] : visualBounds(b);
   // v$ on the last line stops before the final newline: there is no next line to join.
-  if (b.visual === 'char' && r[1] === b.rope.length && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
+  if (b.visual === 'char' && r[1] === (b.restriction?.e ?? b.rope.length) && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
     r[1] = Math.max(r[0], Ed.physicalContentEnd(b.rope, r[1] - 1));
   if (exit) setState(b, 'normal');
   return r;
@@ -959,7 +966,7 @@ H.cursorPostPoint = (def, b) => {
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };
 /* The keys that select V's shape again from point, or as much of it as the lines there hold. */
 function visualKeys(b: EdBuffer, v: EvilVisShape) {
-  const t = b.rope, first = lineNo(t, b.pt), last = lineNo(t, b.restriction?.e ?? lastLineStart(t));
+  const t = b.rope, first = lineNo(t, b.pt), last = lineNo(t, lastRowStart(b));
   let down = Math.min(v.lines - 1, last - first);
   const move = (n: number, key: string) => n > 0 ? [...String(n).split(''), key] : [];
   if (v.type === 'line') return ['V', ...move(down, 'j')];
@@ -1262,7 +1269,7 @@ function cclass(ch: string | undefined, big: boolean) {
 }
 D('evil--class', 'CHAR &optional BIG', 'Syntax class of CHAR for word motions: 0 blank, 1 word, 2 punctuation, 3 newline, 4 none.',
   ([c, big]: SchemeValue[]) => cclass(chr(c) ?? undefined, truthy(big)));
-D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
+D('evil--last-line-position', '', 'Start of the last line that holds text.', () => lastRowStart(cur()) + 1);
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
 /* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
    by its mode's quotes and comment-syntax, so that % passes over a bracket in a string or a comment (B11); null
@@ -1560,7 +1567,7 @@ D('evil--publish-range-markers!', 'BEG END [COPY]', 'Set the inclusive yank or p
 D('evil--end-of-line-or-fold', '', 'Move point to the end of the line, or of the closed fold that starts there.', () => {
   const b = cur(); let e = eol(b.rope, b.pt);
   if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
-  b.pt = e; return false;
+  b.pt = Ed.clampPoint(b, e); return false;
 });
 D('evil-first-non-blank-position', '&optional POS', 'Position of the first non-blank character on the line of POS.', ([p]: SchemeValue[]) => { const b = cur(); return firstNonBlank(b.rope, L.absent(p) ? b.pt : num(p) - 1) + 1; });
 D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.', ([th]: SchemeValue[]) => {

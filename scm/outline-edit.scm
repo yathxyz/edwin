@@ -147,7 +147,7 @@
     (when (evil-visual-state?) (evil-exit-visual-state))
     ;; M-RET splits through the physical EOL, not just the visible part of a
     ;; title. Normal goes to EOL first, so it appends rather than splitting.
-    (let* ((ls (md-bol (point))) (le (line-end-position))
+    (let* ((ls (md-bol (point))) (le (%physical-line-end))
            (p (if from-normal le (point))) (level (md-level ls)))
       (when from-normal (goto-char p))
       (cond ((and (> level 0) (= p ls))

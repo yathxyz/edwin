@@ -269,3 +269,65 @@ test('ap takes the blank lines before the last paragraph', async () => {
   await check('\nb\n\n', [2, 0], 'd a p', { text: '\n' });
   await check('a\n\nb', [3, 0], 'd a p', { text: 'a' });
 });
+
+/* KEYS typed where only SHOWN of BEFORE + SHOWN + AFTER is accessible, with point at its start. */
+async function narrowed(before: string, shown: string, after: string, keys: string, want: string) {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b);
+  Ed.insertText(b, before + shown + after);
+  ed.eval(`(narrow-to-region ${before.length + 1} ${(before + shown).length + 1}) (evil-normal-state)`);
+  E.registers = { '"': { text: 'before', type: 'char' } };
+  b.pt = before.length;
+  await ed.keys(keys);
+  assert.equal(b.text, before + want + after, `${JSON.stringify(shown)} narrowed: ${keys}`);
+}
+
+test('line commands work where the narrowed text begins and ends within a line', async () => {
+  const on = (keys: string, want: string) => narrowed('pre ', 'a b\nc d', ' post\n', keys, want);
+  await on('d d', 'c d');
+  await on('V d', 'c d');
+  await on('V G d', '');
+  await on('V J', 'a b c d');
+  await on('c c Z ESC', 'Z\nc d');
+  await on('y y P', 'a b\na b\nc d');
+  await on('Y P', 'a b\na b\nc d');
+  await on('G D', 'a b\n');
+  await on('G C Z ESC', 'a b\nZ');
+  await on('G o Z ESC', 'a b\nc d\nZ');
+  await on('v G $ d', '');
+});
+
+test('a narrowed text that ends in a newline has no line after it', async () => {
+  const on = (keys: string, want: string) => narrowed('pre\n', 'a\nb\n', 'post\n', keys, want);
+  await on('G x', 'a\n\n');
+  await on('V G d', '');
+  await on('v } d', '\n');
+  // An empty line may follow what is shown: point can be there.
+  await narrowed('pre\n', 'a\n', '\npost\n', 'G i Z ESC', 'a\nZ');
+});
+
+test('a line whose start or end narrowing hides is not trimmed, transposed or indented', () => {
+  const page = (text: string, start: number, end: number) => {
+    const b = Ed.getBufferCreate(`vim-${++buffers}`);
+    Ed.setWindowBuffer(b);
+    Ed.insertText(b, text);
+    ed.eval(`(narrow-to-region ${start} ${end})`);
+    return b;
+  };
+  const b = page('one  two\nthree  \n', 1, 6);
+  ed.eval("(delete-trailing-blanks '((1 . 1)))");
+  assert.equal(b.text, 'one  two\nthree  \n');
+  const c = page('one two\nthree four\n', 5, 14);
+  ed.eval('(goto-char 10)');
+  assert.throws(() => ed.eval('(transpose-lines 1)'), /crosses the accessible range/);
+  assert.equal(c.text, 'one two\nthree four\n');
+  const d = page('one two\nthree\n', 5, 14);
+  ed.eval('(indent-rigidly (point-min) (point-max) 2)');
+  assert.equal(d.text, 'one two\n  three\n');
+});
+
+test('line-end-position, line-beginning-position, bolp and eolp stay in the narrowed text', () => {
+  ed.eval('(switch-to-buffer "narrow positions") (insert "abcdef\nghi") (narrow-to-region 3 5) (goto-char 4)');
+  assert.deepEqual(ed.L.arr(ed.eval('(list (line-beginning-position) (line-end-position) (bolp) (eolp))')), [3, 5, false, false]);
+  assert.deepEqual(ed.L.arr(ed.eval('(goto-char 3) (list (bolp) (eolp) (begin (goto-char 5) (bolp)) (eolp))')), [true, false, false, true]);
+});

@@ -403,7 +403,7 @@ for (const focused of [false, true]) {
 test('focused completion refuses an unused replace range outside the restriction', async () => {
   const { note, b } = await noteCase('completion-narrow-replace', true, ['priNT']);
   const exact = note.text, ver = note.ver;
-  L.evalText('(narrow-to-region 1 4) (goto-char 4)');
+  L.evalText('(evil-insert-state) (narrow-to-region 1 4) (goto-char 4)');
   answer({ [COMPLETE]: [{ label: 'print',
     textEdit: { insert: range(0, 0, 3), replace: range(0, 0, 5), newText: 'print' },
   }] });
