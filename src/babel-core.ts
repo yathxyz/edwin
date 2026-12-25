@@ -296,6 +296,17 @@ function addRun(runs: BabelTangleRun[], from: number, to: number, origin: number
       origin === prev.origin + (kind === 'literal' ? prev.to - prev.from : 0)) prev.to = to;
   else runs.push({ from, to, origin, block, kind });
 }
+/* The blanks at the start of ROW that take up at most COLUMNS, as [LENGTH, COLUMNS]. A tab reaches to the next multiple of
+   eight, as Org counts, and one that reaches too far is left out. */
+function indentation(row: string, columns: number): [number, number] {
+  let at = 0, column = 0;
+  for (; row[at] === ' ' || row[at] === '\t'; at++) {
+    const next = row[at] === ' ' ? column + 1 : (column | 7) + 1;
+    if (next > columns) break;
+    column = next;
+  }
+  return [at, column];
+}
 // Planning needs delimiter and header identities for every block, but only
 // selected bodies (and their named dependencies) need decoding or source maps.
 function bodyReader(text: string, ls: Line[], i: number, j: number, closed: boolean, maps: BodyMaps | undefined,
@@ -306,13 +317,13 @@ function bodyReader(text: string, ls: Line[], i: number, j: number, closed: bool
     const bodyRows: string[] = [], runs: BabelTangleRun[] | undefined = maps && [];
     let offset = 0, indent = Infinity;
     if (org) for (let k = i + 1; k < j; k++) {
-      const first = ls[k].text.search(/[^ \t]/);
-      if (first >= 0) indent = Math.min(indent, first);
+      const [first, columns] = indentation(ls[k].text, Infinity);
+      if (first < ls[k].text.length) indent = Math.min(indent, columns);
       if (!indent) break;
     }
     for (let k = i + 1; k < j; k++) {
       const row = ls[k];
-      const skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
+      const skip = org ? indentation(row.text, indent)[0] : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
       // Org quotes an outline/directive marker with a comma, after the row's indentation.
       const quoted = org ? /^([ \t]*),+(?:\*|#\+)/.exec(row.text) : null, comma = quoted ? quoted[1].length : skip;
       const padding = row.text.slice(skip, comma), content = row.text.slice(quoted ? comma + 1 : skip);

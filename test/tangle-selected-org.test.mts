@@ -161,6 +161,14 @@ test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named tex
   assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
 });
 
+test('Org indentation is removed by columns, so a tab beside spaces stays', () => {
+  const text = '  #+begin_src makefile :tangle o.txt\n  all: x\n\tcc\n\t  ,* dd\n  \tee\n \n  #+end_src\n';
+  assert.deepEqual(orgFiles(text), { 'o.txt': 'all: x\n\tcc\n\t  * dd\n\tee\n' });
+  const b = Ed.getBufferCreate('tabs.org'); b.text = text;
+  const v = Ed.makeTanglePreview(b, 'tabs', 'o.txt');
+  for (const s of ['all', '\tcc', '* dd', '\tee']) assert.equal(Ed.tangleOrigin(v, v.text.indexOf(s))?.pos, text.indexOf(s), s);
+});
+
 test('An Org #+header: row counts more than the arguments of the block below it, and the last row most', () => {
   assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+header: :tangle b.txt\n${orgBlock('in')}`), { 'b.txt': 'in\n' });
   assert.deepEqual(orgFiles(`#+header: :tangle no\n${orgBlock('in')}`), {});
