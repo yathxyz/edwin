@@ -308,6 +308,15 @@ test('an imported pi turn stays out of the next remote prompt', async t => {
   assert.deepEqual(records('after-import').map(r => r.messages), [[{ role: 'user', content: 'Fresh question' }]]);
 });
 
+test('an answer that is complete stays where it is in the chat, so that its reader keeps his place', async t => {
+  const frame = await connect(t, 'frame'), id = value(await frame.call('ai-chat-new-view', ['Kept place']));
+  await frame.open(id);
+  assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session) "Fresh question" ${backend('kept-place')})) 'reason)`, id), 'done');
+  const ops = frame.queue.filter(m => m.t === 'edits' && m.buf === id).flatMap(m => m.ops as [number, string, string][]);
+  assert.ok(ops.some(([, , ins]) => ins.includes('Recorded reply'))); assert.ok(!ops.some(([, del]) => del.includes('Recorded reply')), q(ops));
+  assert.match((await frame.open(id)).text!, /\nAssistant:\nRecorded reply\n$/);
+});
+
 test('a failed round drops the streamed reply but retains its input in replayed history', async t => {
   const c = await connect(t);
   const local = backend('broken', "'()", 'anthropic', true);
