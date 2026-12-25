@@ -623,3 +623,17 @@ test('fs-project-files bounds a synthetic 200k-entry ignored directory and cance
   assert.equal((await pulling).code, 'bad_request', 'cancel does not wait for I/O');
   assert.equal((await client.call('fs-project-files', [{ cursor }])).code, 'bad_request', 'cancelled cursor cannot be reused');
 });
+
+const other = fs.statSync('/dev/shm', { throwIfNoEntry: false });
+test('a rename to another file system is refused before anything changes, and says what to do',
+  { skip: !other || other.dev === fs.statSync(os.tmpdir()).dev && 'needs a second file system' }, async t => {
+    const d = makeDir(), far = fs.mkdtempSync('/dev/shm/edwind-far-'), src = path.join(d.dirs.home, 'a.md');
+    d.cfg.writablePaths.push(far); fs.writeFileSync(d.file, JSON.stringify(d.cfg)); fs.writeFileSync(src, 'x\n');
+    const daemon = await startEdwind(d), client = new EditClient(d.cfg.socket); await client.connect(); await client.hello();
+    t.after(async () => { client.close(); await stopEdwind(daemon); for (const p of [d.root, far]) fs.rmSync(p, { recursive: true, force: true }); });
+    const { value } = await client.call('fs-list', [{ dir: d.dirs.home }]);
+    const listed = { parentIdentity: value.identity, entryRevision: value.entries.find((e: { name: string }) => e.name === 'a.md').revision };
+    const reply = await client.call('fs-preflight', [{ op: 'rename', src, dst: path.join(far, 'a.md'), listed }]);
+    assert.match(reply.msg, /another file system; copy it \(C\), then delete it here \(D\)/);
+    assert.deepEqual([fs.existsSync(src), fs.readdirSync(far)], [true, []]);
+  });

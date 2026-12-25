@@ -821,7 +821,7 @@ export class Fs {
         if (op === 'rename') {
           if (fs.lstatSync(dstReal, { throwIfNoEntry: false })) throw new ProtoError('bad_request', 'destination exists');
           removable(srcReal, st);
-          if (st.dev !== fs.statSync(to).dev) throw new ProtoError('bad_request', 'cannot rename across filesystems');
+          if (st.dev !== fs.statSync(to).dev) throw new ProtoError('bad_request', 'Cannot rename to another file system; copy it (C), then delete it here (D)');
         } else if (!st.isSymbolicLink()) {
           if (!dir && !st.isFile()) throw new ProtoError('refused_path', 'Not a regular file');
           fs.accessSync(srcReal, fs.constants.R_OK | (dir ? fs.constants.X_OK : 0));
