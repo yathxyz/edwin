@@ -321,11 +321,7 @@ and from the whole text of an element to its tags."
   (interactive "<R><x>")
   (evil--yank beg end type register)
   (cond ((not (eq? type 'line)) (goto-char beg))
-        ((evil--left-selection-start) => goto-char)
-        ((< beg (line-beginning-position))
-         (let ((col (current-column)))
-           (goto-char beg)
-           (move-to-column col)))))
+        ((evil--left-selection-start) => goto-char)))
 
 (evil-define-operator (evil-delete beg end type register)
   "Delete the text from BEG to END, saving it in REGISTER (d)."

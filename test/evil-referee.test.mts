@@ -528,6 +528,20 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸b⏎cd⏎  ef', ': % p RET', 'ab⏎cd⏎  ‸ef'],
     ['a‸b⏎cd⏎ef⏎', 'V j : p RET', 'ab⏎‸cd⏎ef⏎'],
   ],
+  'a yank of whole lines leaves the cursor': [
+    ['ab⏎cd⏎e‸f⏎', "m a · g g · j · l · y ' a", 'ab⏎c‸d⏎ef⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y b', 'ab⏎‸cd⏎ef⏎', { register: ['"', ['c', 'char']] }],
+    ['ab⏎c‸d⏎ef⏎', 'V k y', 'a‸b⏎cd⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y j', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+  ],
+  'a yank of whole lines leaves the cursor (Evil; Neovim differs)': [
+    ['ab⏎c‸d⏎ef⏎', 'y k', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y 2 k', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y -', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y g g', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y i p', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['{⏎cd⏎e‸f⏎}⏎', 'y i {', '{⏎cd⏎e‸f⏎}⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
