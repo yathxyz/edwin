@@ -3684,7 +3684,12 @@ D('drop', 'list k', 'LIST without the first K elements.', ([l, k]) => { let c = 
 D('take-while', 'pred list', 'Leading elements satisfying PRED.', ([p, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) { if (callProc(p, [x]) === false) break; out.push(x); } return listOf(out); });
 D('drop-while', 'pred list', 'LIST after the leading elements satisfying PRED.', ([p, l]) => { let c = l; while (c instanceof Pair && callProc(p, [c.car]) !== false) c = c.cdr; return c; });
 D('sort', 'seq less', 'SEQ (a list or vector) sorted stably by LESS.', ([l, p]) => { const a = (Array.isArray(l) ? l.slice() : arr(l)).sort((x, y) => callProc(p, [x, y]) !== false ? -1 : callProc(p, [y, x]) !== false ? 1 : 0); return Array.isArray(l) ? a : listOf(a); });
-D('sort!', 'seq less', 'Like sort.', a => (gref('sort') as SchemeProcedure)(a));
+D('sort!', 'seq less', 'Like sort; a vector is sorted in place.', ([l, p]) => {
+  const sorted = (gref('sort') as SchemeProcedure)([l, p]) as SchemeValue;
+  if (!Array.isArray(l)) return sorted;
+  (sorted as SchemeValue[]).forEach((x, i) => { l[i] = x; });
+  return l;
+});
 D('list-set!', 'list k v', 'Set element K of LIST.', ([l, k, v]) => { listCell(l, k, 'list-set!').car = v; return UNSPEC; });
 D('apply', 'f . args', 'Call F with the arguments; the last argument is a list of more.', ([f, ...a]) => { const args = a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []; return new TailCall(f, args); });
 
