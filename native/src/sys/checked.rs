@@ -399,6 +399,15 @@ impl<'a> Target<'a> {
         result
     }
 
+    /// Whether a new file here can have the owner and group of the one it would replace.
+    fn owner_can_stay(&self, meta: &Meta) -> io::Result<bool> {
+        if self.dir.ordinary_stage_owner(meta.owner)? { return Ok(true) }
+        let (stage, file) = self.create_stage(0o600, random_stage_name)?;
+        let kept = platform::keep_owner(&file, meta).is_ok();
+        stage.discard(&self.dir, file)?;
+        Ok(kept)
+    }
+
     fn stage<'b>(&self, chunks: impl Iterator<Item = &'b [u8]>, original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<(File, String)> {
         let replacing = original.is_some();
         let mode = if replacing { 0o600 } else if self.for_export { 0o644 } else { 0o666 };
@@ -414,7 +423,10 @@ impl<'a> Target<'a> {
                 hash.update(bytes);
             }
             let content = hex_digest(&hash.finalize());
-            if let Some(original) = original { prepare_stage(&file, original, self.for_export)?; }
+            if let Some(original) = original {
+                let old = self.dir.open_file(self.name, Access::Read, false).map_err(missing_or_switched)?;
+                prepare_stage(&file, &old, original, self.for_export)?;
+            }
             file.sync_all()?;
             let staged = metadata(&file)?;
             recheck()?;
@@ -547,9 +559,8 @@ pub(crate) fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str
     if !m.is_file() || m.file_type().is_symlink() || super::file_revision(&fd)? != entry {
         return Err(Error::other("This host can copy only checked regular files"))
     }
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut out = File::options().create_new(true).write(true).mode(m.mode() & 0o777).open(dst)?;
-    std::io::copy(&mut fd, &mut out).map(|_| ())
+    use std::os::unix::fs::MetadataExt;
+    super::unix::copy_bytes(&mut fd, dst, m.mode() & 0o777)
 }
 pub(crate) use platform::entry_identity;
 #[cfg(test)]
@@ -855,7 +866,9 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
                 }
                 check_private_identity(excluded, &current.identity)
             };
-            let (written, written_content) = if link || accepted.links > 1 {
+            // A file whose owner or group a new one could not have is written in place, as Vim and Emacs do.
+            let in_place = link || accepted.links > 1 || !for_export && !target.owner_can_stay(&accepted)?;
+            let (written, written_content) = if in_place {
                 let mut file = writable.ok_or_else(denied)?;
                 // Finish hashing before the final check; keep the in-place mutation window short.
                 let mut hash = Sha256::new();
@@ -1242,6 +1255,67 @@ mod tests {
         let wrote = write_checked_disk(&hard, b"hard link write", expected(&visit), 1024, false, false).unwrap();
         assert_eq!(wrote.identity, visit.identity);
         assert_eq!(fs::read(&path).unwrap(), b"hard link write");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_the_group_and_what_cannot_be_kept_is_written_in_place() {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+        let dir = test_directory("owner");
+        let path = dir.join("note.txt");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut groups = [0; 256];
+        let n = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+        let own = fs::metadata(&path).unwrap().gid();
+        // A build's user may be in one group only: then there is nothing to tell apart.
+        if let Some(&group) = groups[..n.max(0) as usize].iter().find(|&&g| g != own && fchown(File::open(&path).unwrap(), None, Some(g)).is_ok()) {
+            write_checked_disk(&path, b"new", expected(&revision(&path)), 1024, false, false).unwrap();
+            let m = fs::metadata(&path).unwrap();
+            assert_eq!((m.gid(), m.mode() & 0o777), (group, 0o640));
+        }
+        let target = Target::pin(&path, false).unwrap();
+        let mut meta = metadata(&File::open(&path).unwrap()).unwrap();
+        assert!(target.owner_can_stay(&meta).unwrap());
+        if unsafe { libc::geteuid() } != 0 {
+            meta.owner.0 += 1;
+            assert!(!target.owner_can_stay(&meta).unwrap());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "the trial file is gone");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_keeps_the_access_list_and_takes_none_from_the_directory() {
+        use rustix::{fs::{getxattr, setxattr, XattrFlags}, io::Errno};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_directory("access-list");
+        let path = dir.join("note.txt");
+        // Version 2; user::rw- user:NAMED:rw- group::--- mask::rw- other::---
+        let list = |named: u32| {
+            let mut v = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 6, named), (4, 0, u32::MAX), (16, 6, u32::MAX), (32, 0, u32::MAX)] {
+                v.extend(tag.to_le_bytes()); v.extend(perm.to_le_bytes()); v.extend(id.to_le_bytes());
+            }
+            v
+        };
+        let read = || { let mut v = vec![0; 1024]; getxattr(&path, "system.posix_acl_access", &mut v[..]).map(|n| v[..n].to_vec()) };
+        let me = unsafe { libc::geteuid() };
+        fs::write(&path, "old").unwrap();
+        match setxattr(&path, "system.posix_acl_access", &list(me), XattrFlags::empty()) {
+            Err(Errno::OPNOTSUPP) => return fs::remove_dir_all(dir).unwrap(),
+            set => set.unwrap(),
+        }
+        write_checked_disk(&path, b"new", expected(&revision(&path)), 1024, false, false).unwrap();
+        assert_eq!((fs::read(&path).unwrap(), read().unwrap()), (b"new".to_vec(), list(me)));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        setxattr(&dir, "system.posix_acl_default", &list(me), XattrFlags::empty()).unwrap();
+        write_checked_disk(&path, b"new", expected(&revision(&path)), 1024, false, false).unwrap();
+        assert_eq!(read(), Err(Errno::NODATA));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o660);
         fs::remove_dir_all(dir).unwrap();
     }
 

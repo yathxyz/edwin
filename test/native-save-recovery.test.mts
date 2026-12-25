@@ -322,6 +322,29 @@ for (const mode of ['direct', 'gen'] as const) {
   }
 }
 
+for (const mode of ['direct', 'gen'] as const) test(`the unsaved edits of files that Dired renames move with them (${mode})`, async t => {
+  const { root } = fixture(t), { Ed, L, files, recovery } = await localEditor(mode, root);
+  t.after(() => recovery.close());
+  Ed.host.files = { ...Ed.host.files, tree: {
+    entry(p: string) {
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      return st ? { kind: st.isDirectory() ? 'dir' : 'file', size: st.size, mtime: 0, mode: 0o644, revision: '' } : null;
+    },
+    rename: renameSync,
+  } };
+  const left = () => readdirSync(path.join(root, 'recovery')).filter(n => n.endsWith('.json'))
+    .map(n => JSON.parse(readFileSync(path.join(root, 'recovery', n), 'utf8'))).map(j => [j.file, j.stamp, j.text]).sort();
+  mkdirSync(path.join(root, 'old')); writeFileSync(path.join(root, 'old/note.txt'), 'disk');
+  for (const name of ['old/fresh.txt', 'old/note.txt']) {
+    const b = L.call('find-file', [path.join(root, name)]);
+    Ed.replaceText(b, 0, b.rope.length, 'draft of ' + name);
+  }
+  recovery.flush();
+  await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), path.join(root, 'old'), path.join(root, 'new')]);
+  const note = path.join(root, 'new/note.txt');
+  assert.deepEqual(left(), [[path.join(root, 'new/fresh.txt'), null, 'draft of old/fresh.txt'], [note, files.stamp(note), 'draft of old/note.txt']]);
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered for the files given at the start, for others when they are visited, once (${mode})`, async t => {
   const { root } = fixture(t);
   const names = ['a.txt', 'b.txt', 'c.txt'].map(n => path.join(root, n)), [a, b, c] = names;

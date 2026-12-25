@@ -102,5 +102,7 @@ export function merge3(base: string, ours: string, theirs: string): { text: stri
     i = h.a1;
   }
   for (; i < A.length; i++) out.push(A[i]);
+  /* One side took the newline off the last line and the other added lines after it. */
+  if (out.some((line, k) => k < out.length - 1 && !line.endsWith('\n'))) return { text: null, conflict: true };
   return { text: out.join(''), conflict: false };
 }

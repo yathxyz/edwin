@@ -15,8 +15,8 @@ interface EdNatives {
     content: string, permissions: string, links: number): EdDiskRenameOutcome;
 }
 interface EdHooks {
-  /** Rebind local recovery before acknowledging a completed, checked file move. */
-  localFileRenamed?(buffer: EdBuffer, path: string, revision: EdDiskFileRevision): void;
+  /** Rebind local recovery to the moved file's true name and the stamp of the text it was read from (null: no file). */
+  localFileRenamed?(buffer: EdBuffer, path: string, stamp: string | null): void;
   beforeBufferKill?(buffer: EdBuffer): void;
   fileBufferDirty?(buffer: EdBuffer): boolean | undefined;
   daemonCloseBacking?(buffer: EdBuffer): EdCloseBacking | undefined;

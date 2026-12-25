@@ -1040,6 +1040,7 @@ lib.mapAttrs (name: check:
         lines = unitLines;
         notes = unit.environment.EDWIN_NOTES_DIR;
         wanted = unit.wantedBy;
+        users = unit.unitConfig.ConditionUser;
         editor = sys.config.environment.variables.EDITOR;
         system = builtins.seq sys.config.system.build.toplevel.drvPath true;
       };
@@ -1053,6 +1054,7 @@ lib.mapAttrs (name: check:
         ];
         notes = "%h/notes";
         wanted = [ "default.target" ];
+        users = "!@system";
         editor = "edwin";
         system = true;
       };

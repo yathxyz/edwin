@@ -455,7 +455,7 @@ pub fn mkdirs(p: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 /// Copy a file, a symbolic link (as a link) or a directory with everything in it. Every name is made new,
-/// so nothing is overwritten; a socket, a device or a pipe is refused.
+/// so nothing is overwritten; a socket, a device or a pipe is refused. A copy that fails leaves nothing behind.
 pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(src)?;
     let t = m.file_type();
@@ -464,22 +464,28 @@ pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
     } else if t.is_dir() {
         // Writable while it is filled; the source's permissions once it is.
         std::fs::DirBuilder::new().mode(0o700).create(dst)?;
-        for ent in std::fs::read_dir(src)? {
-            let ent = ent?;
-            copy_into(&ent.path(), &dst.join(ent.file_name()))?;
-        }
-        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
+        let filled = (|| {
+            for ent in std::fs::read_dir(src)? {
+                let ent = ent?;
+                copy_into(&ent.path(), &dst.join(ent.file_name()))?;
+            }
+            std::fs::set_permissions(dst, std::fs::Permissions::from_mode(m.mode() & 0o777))
+        })();
+        if filled.is_err() { let _ = std::fs::remove_dir_all(dst); }
+        filled
     } else if t.is_file() {
-        let mut from = std::fs::File::open(src)?;
-        let mut to = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(m.mode() & 0o777)
-            .open(dst)?;
-        std::io::copy(&mut from, &mut to).map(|_| ())
+        copy_bytes(&mut std::fs::File::open(src)?, dst, m.mode() & 0o777)
     } else {
         Err(std::io::Error::other("Not a file, a link or a directory"))
     }
+}
+
+/// Copy an open file to the new name `dst`, or leave no file there.
+pub(super) fn copy_bytes(from: &mut std::fs::File, dst: &Path, mode: u32) -> std::io::Result<()> {
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(dst)?;
+    let copied = std::io::copy(from, &mut to).map(|_| ());
+    if copied.is_err() { let _ = std::fs::remove_file(dst); }
+    copied
 }
 
 // Linux exposes a pinned directory as a path, so Rust's no-follow recursive removal can use
@@ -532,8 +538,7 @@ pub fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str, copy:
     if listed_revision(&m) != entry { return Err(Error::other("Listed directory changed")); }
     if m.is_dir() { return copy_into(&PathBuf::from(format!("/proc/self/fd/{}/.", fd.as_raw_fd())), dst); }
     if !m.is_file() { return Err(Error::other("Not a regular file")); }
-    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(dst)?;
-    std::io::copy(&mut fd, &mut out).map(|_| ())
+    copy_bytes(&mut fd, dst, m.mode() & 0o777)
 }
 
 #[cfg(target_os = "linux")]
@@ -1285,6 +1290,28 @@ pub fn wait(timeout: i32) -> Ready {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_copy_that_fails_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("edwin-failed-copy-{}", std::process::id()));
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a"), "a").unwrap();
+        std::fs::write(src.join("sub/b"), "b").unwrap();
+        let _socket = UnixListener::bind(src.join("sub/socket")).unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        assert!(!dst.exists(), "part of a tree was left");
+        // Reading a directory fails once the new file is made, as a full disk does.
+        assert!(copy_bytes(&mut std::fs::File::open(&src).unwrap(), &dst, 0o600).is_err());
+        assert!(!dst.exists(), "part of a file was left");
+        // What was there before is not the copy's to remove.
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(dst.join("kept"), "").unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        assert!(copy_into(&src.join("a"), &dst.join("kept")).is_err());
+        assert!(dst.join("kept").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn terminal_input_is_delivered_while_compile_offer_is_pending() {

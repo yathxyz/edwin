@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, rename, chmod, lstat } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, readdir, rm, symlink, rename, chmod, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
@@ -279,5 +279,24 @@ for (const mode of ['direct', 'gen'] as const) {
     finally { trace.loseAck = false; }
     assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants + 1);
     assert.equal(await readFile(file, 'utf8'), 'later send initial'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: a lost acknowledgement of a recovery copy does not stop the later copies`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const settled = async (what: string, done: () => unknown) => {
+      for (let i = 0; i < 400; i++) { if (await done()) return; await new Promise(r => setTimeout(r, 10)); }
+      assert.fail(`${what}: ${Ed.getBuffer('*Messages*').text}`);
+    };
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.loseAck = false; });
+    trace.loseAck = true; Ed.insertText(b, 'one ');
+    await settled('first copy', async () => /outcome unknown/.test(Ed.getBuffer('*Messages*').text.split('SSH save').at(-1)) && (await copies()).length);
+    trace.loseAck = false; Ed.insertText(b, 'two ');
+    await settled('second copy', async () => await readFile(path.join(root, (await copies())[0]), 'utf8') === 'one two ');
+    assert.equal((await copies()).length, 1);
+    await save();
+    assert.equal(await readFile(file, 'utf8'), 'one two '); assert.deepEqual(await copies(), []);
   });
 }

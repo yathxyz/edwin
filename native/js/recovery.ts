@@ -296,11 +296,11 @@ hooks.wrote = (b, name) => {
     if (!clean) queue(b); // Keep the journal until a snapshot with the new disk baseline is published.
   } else bases.delete(b);
 };
-hooks.localFileRenamed = (b, file, receipt) => {
+hooks.localFileRenamed = (b, file, stamp) => {
   const active = enabled();
   if (!fileOf(b) || (!active && !bases.has(b))) return;
-  // Use the checked destination and receipt, not a second resolution of the name after the move.
-  const base = { file, stamp: receipt.stamp };
+  // Use the checked destination and stamp, not a second resolution of the name after the move.
+  const base = { file, stamp };
   bases.set(b, base);
   if (!active) return;
   try {

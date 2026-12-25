@@ -837,6 +837,20 @@ test('Dired starts on the first name, filters by typing and keeps raw paths for 
   assert.equal(cur().text.split('\n')[Ed.lineNoB(cur(), cur().pt) - 1].slice(NAME), 'filter ');
 });
 
+test('names given in a folder called ~ stay in that folder', async () => {
+  put('other/~/old.txt', 'old\n');
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  await keys('+'); await type('made'); await keys('RET');
+  assert.equal(fs.existsSync(at('made')), false, 'not in the home directory');
+  assert.equal(fs.statSync(at('other/~/made')).isDirectory(), true);
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  goTo('old.txt'); await keys('R'); await type('moved.txt'); await keys('RET');
+  assert.equal(fs.existsSync(at('moved.txt')), false, 'not in the home directory');
+  assert.equal(fs.readFileSync(at('other/~/moved.txt'), 'utf8'), 'old\n');
+  await keys('SPC f f'); await type('~/proj/a.txt'); await keys('RET');
+  assert.equal(cur().file, at('proj/a.txt'), 'a typed ~/ still leads home');
+});
+
 test('the palette and project grep use the selected Dired directory, not the working tree', async t => {
   put('proj/outside-scope.txt', 'needle-project-scope\n');
   const dir = 'other/scope';

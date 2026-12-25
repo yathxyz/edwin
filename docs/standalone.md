@@ -85,8 +85,9 @@ another process can still change the source name between the final check and
 the move. A directory or an alias in the path can be redirected after a check;
 pinning the parent keeps the operation in that directory, which may no longer be
 reachable at the same path.
-Saving through symbolic or hard links writes the open file in place, not a
-replacement entry. The write still reaches that file if its name changes, and
+A replacing save keeps the file's owner, group, mode and (on Linux) access list.
+Saving through symbolic or hard links, or a file whose owner or group you may not
+give to a new file, writes the open file in place, not a replacement entry. The write still reaches that file if its name changes, and
 concurrent writers to the same inode are not locked out.
 
 Edwin checks the resulting bindings and reports changes it can detect without
