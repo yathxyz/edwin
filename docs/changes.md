@@ -10,15 +10,18 @@ Two changes of habit:
 
 The rest:
 
-- **Unsaved edits** that an interrupted Edwin left are offered when you open their file, not over whatever file you opened first.
+- **Unsaved edits** that an interrupted Edwin left are offered when their file is first shown, not over whatever file you opened
+  first. They are kept when the file has changed since.
 - Escape cancels in help, lists and Git buffers. New from Vim: `:w !command`, `:e #`, `C-^`, `gf`, `g;`, `g,`, `gn`, `cgn`, `dgn`,
-  `:pwd` and `:make`.
+  `:pwd` and `:make`. In a narrowed text, `:w` with a range writes only that range.
 - In Git status, staging and unstaging a hunk ask nothing (discarding still does), and `?` shows the keys.
-- A function taken from completion goes in with empty parentheses, not with the names of its parameters.
+- A function taken from completion goes in with empty parentheses, not with the names of its parameters. In a Rust match arm it
+  keeps its comma.
 - A bad line in `init.scm` costs only itself, and the message names the line. `:so` of your `init.scm` no longer freezes its
-  values; `:w` in Edwin's own `init.scm` says where yours belongs.
+  values, and no older value undoes it at the next start; `:w` in Edwin's own `init.scm` says where yours belongs.
 - `SPC p g` and `SPC p f` name the project they search, and `SPC p p` lists your other projects, latest first.
-- Two Edwins keep each other's recent files and saved places.
+- Two Edwins keep each other's recent files and saved places, write them later when the settings are locked, and leave a
+  forgotten file forgotten. In the browser they survive closing the tab.
 - `C-o` comes back from a note link, `SPC n j j` makes the journal folder, `M-x notes-tasks` says what counts as a task when it
   finds none, and the welcome names a way to Emacs keys that also works in a terminal.
 
