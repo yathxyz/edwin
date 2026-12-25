@@ -87,6 +87,9 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸ ⏎⏎', '4 C ESC', '‸a⏎'],
     ['a‸b⏎cd⏎ef⏎', '9 D', '‸a⏎'],
   ],
+  'visual A on an empty last line stays on it': [
+    ['‸⏎⏎', 'j · v · A ) ESC', '⏎‸)⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

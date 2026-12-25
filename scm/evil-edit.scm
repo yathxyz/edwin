@@ -148,7 +148,7 @@
                                              others))))
         (let ((p (if append? (cadr range) (car range))))
           (evil-exit-visual-state)
-          (goto-char (if (and append? (eqv? (char-before p) #\newline)) (- p 1) p))
+          (goto-char (if (and append? (> p (car range)) (eqv? (char-before p) #\newline)) (- p 1) p))
           (evil-insert-state))))
   #f)
 
