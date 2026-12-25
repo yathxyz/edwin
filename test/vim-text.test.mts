@@ -239,3 +239,10 @@ test('cc, D, Visual p and surround keep the carriage return at the end of the li
   await check(text, [2, 0], 'y s s )', { text: 'a\n(b c)\r\nd\r\n' });
   await check(text, [2, 0], 'V S )', { text: 'a\n(\r\nb c\r\n)\r\nd\r\n' });
 });
+
+test('undo and redo go to the changed place among equal characters and lines', async () => {
+  await check('}\n}\n}\nx\n', [1, 0], 'd d u', { text: '}\n}\n}\nx\n', at: [1, 0] });
+  await check('}\n}\n}\nx\n', [2, 0], 'd d u C-r', { text: '}\n}\nx\n', at: [2, 0] });
+  await check('aaab\n', [1, 1], 'x u', { text: 'aaab\n', at: [1, 1] });
+  await check('aaab\n', [1, 0], '2 x u C-r', { text: 'ab\n', at: [1, 0] });
+});
