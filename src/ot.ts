@@ -340,7 +340,8 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {
         const r = yield* reduceSeq(out, texts[j], g, j, sliced);
-        if (sameOperation(withoutSame(r.pending, real), large ? yield* undoOperation(b.ops, real.length, false) : fromOps(b.ops, real.length))) {
+        const op = large ? yield* undoOperation(b.ops, real.length, false) : fromOps(b.ops, real.length);
+        if (sameOperation(r.pending, op) || sameOperation(withoutSame(r.pending, real), op)) {
           out.length = texts.length = j;
           for (let k = 0; k < r.out.length; k++) {
             if (sliced && k && k % UNDO_OP_CHUNK === 0) yield;
@@ -408,8 +409,10 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
         /* Others may have written between two batches of it. */
         const { start, last, delta } = spans.get(groupKey(cid, group.g))!;
         if (i === start && last > end && !delta) {
-          const r = yield* walk(history.slice(i, last + 1), before, group, 0, sliced);
-          if (!r.partial && r.text === r.real)
+          let r: OTWalk | null = null;
+          // Without the group, a text that never was, the edits of others can part a surrogate pair.
+          try { r = yield* walk(history.slice(i, last + 1), before, group, 0, sliced); } catch (e) { if (!(e instanceof OTError)) throw e; }
+          if (r && !r.partial && r.text === r.real)
             for (let k = i, n = 0; k <= last; k++) history[k] = inGroup(history[k], group) ? { ...history[k], ops: [] } : r.out[n++];
         }
       }

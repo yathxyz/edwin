@@ -226,6 +226,8 @@ test('an undo leaves what its group did not write: histories from a review', () 
     ['a replacement as two edits', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', ''], [0, '', 'ab']]], ['B', 1, [[0, 'a', '']]]],
     ['the same replacement as one edit', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', 'ab']]], ['B', 1, [[0, 'a', '']]]],
     ['half of a surrogate pair in what is typed next', '', { cid: 'B', g: 1 }, '\ud800', ['A', 1, [[0, '', '\ud800']]], ['B', 1, [[0, '\ud800', '']]], ['B', 1, [[0, '', 'x\ud800\udc00y']]]],
+    ['both halves of a pair, which meet when the others are left out', 'x', { cid: 'A', g: 1 }, 's\udc00', ['A', 1, [[0, '', '\ud800']]], ['B', 1, [[1, '', 's']]], ['C', 1, [[2, '', '\udc00']]], ['B', 1, [[3, 'x', '']]]],
+    ['an undo that takes text out and puts it back as its group did', '', { cid: 'A', g: 1 }, '', ['A', 1, [[0, '', 'ab']]], ['B', 1, [[0, 'a', ''], [0, '', 'a'], [2, '', 'c']]], ['B', 2, [[2, 'c', ''], [0, 'a', ''], [0, '', 'a']], 1]],
   ];
   for (const [name, start, group, left, ...batches] of rows) {
     const history: UndoBatch[] = batches.map(([cid, g, ops, of], i) => ({ ver: i + 1, cid, ops, undo: of === undefined ? { g } : { g, of } }));
