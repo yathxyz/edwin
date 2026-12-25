@@ -38,12 +38,15 @@ The rest:
 **Vim keys and commands**
 
 - Many edge cases do what Vim does: words, paragraphs and `cl` at empty lines and at the last line, `x`, `r` and `R` on emoji and
-  accents, `gv` and `.` after a selection, `p` over selected lines, `v $` on the last line and at every cursor.
-- `C-a` keeps leading zeros and knows `0x` and `0b`. A deletion of nothing leaves the registers alone.
-- `:d 3`, `:y a 3`, `:,3d` and `:$pu` take their counts and addresses, `:m` keeps marks and works in `:g`, and patterns know `\V`,
-  `\M`, a plain `*`, `^` or `$` where Vim has one, and `\u` and `\l` in a search that ignores case.
+  accents, `e` at the last emoji of a word, `gv` and `.` after a selection, also when lines were added, deleted or moved, `p` over
+  selected lines, `v $` on the last line and at every cursor.
+- `C-a` keeps leading zeros and knows `0x`, `0b` and `-0x`. A deletion of nothing leaves the registers alone.
+- `:d 3`, `:y a 3`, `:,3d` and `:$pu` take their counts and addresses, `:m` takes marks along and works in
+  `:g`, `:m` and `:t` keep CR LF line ends, and patterns know `\V`, `\M`, `\n*`, a plain `*`, `^` or `$` where Vim has one, `\u`
+  and `\l` in a search that ignores case, and brackets that hold `\c` or `\C`.
 - Commands work in a text narrowed within a line. For your own Scheme: `line-end-position`, `line-beginning-position`, `bolp` and
   `eolp` stop at the narrowed ends, as in Emacs.
+- `dG`, `cG` and `>G` in a list of excerpts work up to the end of the excerpt, as `dgg` does up to its start.
 - `RET` within the indentation no longer doubles it, and undo among equal lines goes to the right one.
 
 **What you see**
