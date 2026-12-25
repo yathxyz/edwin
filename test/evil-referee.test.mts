@@ -401,6 +401,10 @@ const CAUSES: Record<string, Row[]> = {
     ['((a‸b', '2 [ (', '‸((ab'],
     ['(a) ‸b', '[ (', '(a) ‸b'],
   ],
+  ':p goes to the line it shows': [
+    ['a‸ab⏎cc⏎', ': $ p RET', 'aab⏎‸cc⏎'],
+    ['aa⏎bb⏎c‸c⏎', ': 1 p RET', '‸aa⏎bb⏎cc⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

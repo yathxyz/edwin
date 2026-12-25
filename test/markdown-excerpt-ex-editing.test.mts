@@ -70,8 +70,10 @@ test('Ex line addresses: decimal, dot, dollar, offset chains, marks, and comma v
     ['1,.+1p', 'first\nsecond\nthird\nfourth'], ['1;.+1p', 'first\nsecond'], ['1,p', 'first\nsecond\nthird'],
     ['2;p', 'second'], ['4,2p', 'second\nthird\nfourth'], ["'a+2-p", 'third'],
   ]) {
+    b.pt = text.indexOf('third');
     await ex(address);
     assert.equal(E.echo, printed, address);
+    assert.equal(b.pt, text.indexOf(printed.includes('\n') ? 'third' : printed), `${address} goes to the one line it prints`);
   }
   await ex('4');
   assert.equal(b.pt, text.indexOf('fourth'));
@@ -154,6 +156,11 @@ for (const focused of [false, true]) {
     const history = groups(source), version = source.ver;
     await ex('%p');
     assert.equal(E.echo, 'hit first\nhit middle\nhit tail');
+    for (const [address, printed, at] of [['-p', 'hit first', 'hit first'], ['$p', 'hit tail', 'hit tail'], ['-p', 'hit middle', 'hit middle']]) {
+      await ex(address);
+      assert.equal(E.echo, printed, address);
+      assert.equal(b.pt, base + body.indexOf(at), `${address} stays within the text that is open`);
+    }
     await ex('g/^hit/p');
     assert.equal(E.echo, 'hit first\nhit middle\nhit tail');
     await ex('g/^hit/d');
