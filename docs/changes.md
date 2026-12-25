@@ -11,6 +11,11 @@
 - `yk` and other copies of whole lines leave the cursor where it was.
 - `j` and `k` into the middle of a tab land after it.
 
+**Everyday**
+
+- Opening a big source file no longer stops the keys for up to a second: the text shows at once, the colours when they are
+  ready. Files that needed more than a second had no colours; they have them now.
+
 ## 0.32.0
 
 **Vim keys**

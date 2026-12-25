@@ -2611,9 +2611,9 @@ interface EdHostProc {
 /* tree-sitter in the desktop program (host-native.ts over native/src/syntax.rs), trees by number: parse TEXT with
    the bundle's GRAMMAR (with WAIT its highlights are there at once), an edit of a tree's text (DEL code units at POS
    replaced by INS) and its reparse, the captures of the grammar's KIND query between two string indices (as synQuery
-   gives them, MATCHES asking for the match of each), the nodes holding a range (expreg), free. The highlights captures may be those of before the
-   last edits, at their places now, or none while a first parse goes on; Ed.syntax.changed is told when they are to be
-   asked for again */
+   gives them, MATCHES asking for the match of each), the nodes holding a range (expreg), free. The highlights
+   captures may be those of before the last edits, at their places now, or none while a first parse goes on;
+   Ed.syntax.changed is told when they are to be asked for again */
 interface EdHostSyntax {
   parse(grammar: string, text: string, wait?: boolean): number;
   edit(tree: number, pos: number, del: number, ins: string): void;
