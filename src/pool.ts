@@ -1910,7 +1910,7 @@ D('future-then', 'F ON-VALUE [ON-ERROR]', 'Call ON-VALUE with the value of F, or
 D('future-catch', 'F ON-ERROR', 'Call ON-ERROR with the condition when F fails. Returns F.', ([f, bad]: SchemeValue[]) => addHandler(fut(f), { onError: bad }));
 D('future-finally', 'F THUNK', 'Call THUNK when F settles either way. Returns F.', ([f, t]: SchemeValue[]) => addHandler(fut(f), { onFinally: t }));
 D('future-progress', 'F ON-PROGRESS', 'Call ON-PROGRESS with each value the job reports with thread-report, before the value. Returns F.', ([f, h]: SchemeValue[]) => { fut(f).progressH.push(h); return f; });
-D('future-value', 'F [DEFAULT]', 'The value of F when it is done, DEFAULT (#f) while it runs; a failure is signalled again. Never waits.', ([f, d]: SchemeValue[]) => { fut(f); if ((f as Future).status === 'done') return (f as Future).value; if ((f as Future).status === 'failed' || (f as Future).status === 'cancelled') throw (f as Future).error; return d === undefined ? false : d; });
+D('future-value', 'F [DEFAULT]', 'The value of F when it is done, DEFAULT (#f) while it runs; a failure is signalled again. Never waits.', ([f, d]: SchemeValue[]) => { fut(f); if ((f as Future).status === 'done') return (f as Future).value; if ((f as Future).status === 'failed' || (f as Future).status === 'cancelled') throw copyError((f as Future).error!); return d === undefined ? false : d; });
 L.D<SchemeProcedure>('future-wait', 'F [TIMEOUT]', 'Wait cooperatively for F and return its value or re-signal its failure. TIMEOUT seconds give the timeout condition without cancelling F. Synchronous contexts can only read a ready result.', ([f]: SchemeValue[]) => {
   fut(f);
   if ((f as Future).localQueued) runLocalNow(f as Future);
