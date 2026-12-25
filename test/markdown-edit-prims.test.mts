@@ -195,3 +195,13 @@ test('a partly done [-] checkbox is toggled to done and not counted as done', as
   await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (2/3)\n  - [x] a\n  - [-] b\n  - [x] c\n');
   await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (1/3)\n  - [ ] a\n  - [-] b\n  - [x] c\n');
 });
+
+test('checkboxes are counted past blank lines and code between the items of one list', async () => {
+  for (const [before, after] of [
+    ['- P\n\n  - [ ] a|\n\n  - [x] b\n\n- Q\n  - [ ] c\n', '- P (2/2)\n\n  - [x] a\n\n  - [x] b\n\n- Q\n  - [ ] c\n'],
+    ['- P (1/2)\n  - [x] a\n    ```\n    - [ ] code\n    ```\n  - [ ] b|\n', '- P (2/2)\n  - [x] a\n    ```\n    - [ ] code\n    ```\n  - [x] b\n'],
+    ['- P\n\nText\n\n  - [ ] a|\n', '- P\n\nText\n\n  - [x] a\n'],
+  ]) {
+    pageAt(before, 'normal'); await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), after);
+  }
+});
