@@ -188,20 +188,7 @@ def file_location(path, args, edit):
         return locate_match(path, edit['root'], edit['key'])
     return locate_match(path, *args[:2]) if len(args) == 3 else locate(path)
 
-def missing_directory(path):
-    try:
-        os.lstat(os.path.dirname(path))
-        return False
-    except FileNotFoundError:
-        return True
-
-def no_directory():
-    # The receipt of a new file whose directory does not exist: it has no route.
-    return dict(token=None, route='', identity=None, digest=None, links=0, readOnly=False, permissionProof=has_access_metadata())
-
 def probe(path, args):
-    if not args and missing_directory(path):
-        return no_directory()
     edit = edit_match(args)
     with file_location(path, args, edit) as target:
         st = target.info()
@@ -1007,9 +994,6 @@ signal.signal(signal.SIGTERM, interrupted)
 
 def main():
     if op == 'read':
-        if not args and missing_directory(path):
-            reply(dict(receipt=no_directory(), size=0))
-            return
         match = len(args) == 3
         edit = edit_match(args)
         listed = not edit and len(args) == 1 and isinstance(args[0], dict)

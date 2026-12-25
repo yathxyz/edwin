@@ -145,7 +145,7 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
           const review = shown('*Agent Elicitation Answer*', content);
           if (await Ed.yesOrNo('Send these values?', review, true)) { response.content = content; break; }
           if (!fields.length) { Ed.message('Agent request not answered'); return false; }
-          last = content;
+          last = Object.assign(Object.create(null) as Json, content); // a field may be called constructor
         }
       }
       await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);

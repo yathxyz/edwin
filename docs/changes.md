@@ -20,7 +20,6 @@
 
 **Files**
 
-- A new file in a missing directory can be visited over SSH too; saving asks before it makes the directory.
 - Visiting a path below a file says that it is no directory. It opened a new file that could never be saved.
 
 **Markdown and notes**

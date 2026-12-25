@@ -129,6 +129,10 @@ test('gq leaves headings, rules and quoted tables of a Markdown buffer alone', a
   ev('(markdown-mode) (evil-normal-state) (setq-local fill-column 12)');
   await keys('g g g q G');
   assert.equal(b.text, text('\nee').replace('> aa bb\n> cc\n', '> aa bb cc\n'), E.echo);
+  // An underlined title in a quote, and a line with a | of its own right before a table one quote deeper.
+  const quoted = (end: string) => '> aa bb cc dd ee\n> ===\n\nleft | right cc' + end + '\n> | A | B |\n> |---|---|\n';
+  b.text = quoted(' dd'); await keys('g g g q G');
+  assert.equal(b.text, quoted('\ndd').replace('right cc', 'right\ncc').replace('cc\ndd', 'cc dd'), E.echo);
   b.text = '# aa bb cc'; b.pt = 10; ev('(evil-emacs-state) (auto-fill-mode 1)');
   await type(' dd ee'); assert.equal(b.text, '# aa bb cc dd ee');
 });

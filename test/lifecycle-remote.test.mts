@@ -219,44 +219,6 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.modified, true);
   });
 
-  test(`${mode}: a new SSH file in a missing directory is visited, and its save asks and makes the directory`, async t => {
-    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
-    const question = async (key: string) => {
-      const asked = Promise.withResolvers<string>(), ask = Ed.yesOrNo;
-      Ed.yesOrNo = (q: string, ...args: unknown[]) => { const answer = ask(q, ...args); asked.resolve(q); return answer; };
-      try {
-        const saved = save(), q = await Promise.race([asked.promise, saved]);
-        Ed.feedKey(key, true); await saved.catch(() => {}); return q;
-      } finally { Ed.yesOrNo = ask; }
-    };
-    const b = await visit(at('a', 'b', 'new'));
-    assert.match(Ed.E.echo, /New remote file; the directory .*\/a\/b does not exist yet/);
-    assert.deepEqual([b.text, b.file], ['', '/ssh:fixture:' + at('a', 'b', 'new')]);
-    Ed.insertText(b, 'text');
-    assert.match(String(await question('n')), /The directory .*\/a\/b does not exist; make it and save new\?/);
-    assert.deepEqual(await readdir(root), []); assert.equal(b.modified, true);
-    await question('y');
-    assert.equal(await readFile(at('a', 'b', 'new'), 'utf8'), 'text'); assert.equal(b.modified, false);
-    Ed.insertText(b, ' more'); await save();
-    assert.equal(await readFile(at('a', 'b', 'new'), 'utf8'), 'text more');
-
-    // Somebody else made the directory: nothing to ask. Their file under the name is asked about.
-    const c = await visit(at('c', 'new')), d = await visit(at('d', 'new'));
-    await mkdir(at('c')); await mkdir(at('d')); await writeFile(at('d', 'new'), 'theirs');
-    Ed.setWindowBuffer(c); Ed.insertText(c, 'c'); await save();
-    assert.equal(await readFile(at('c', 'new'), 'utf8'), 'c');
-    Ed.setWindowBuffer(d); Ed.insertText(d, 'd'); assert.match(String(await question('n')), /changed on disk/);
-    assert.equal(await readFile(at('d', 'new'), 'utf8'), 'theirs');
-
-    // The directory went away after the visit.
-    await rm(at('c'), { recursive: true }); Ed.setWindowBuffer(c); Ed.insertText(c, 'c');
-    assert.match(String(await question('y')), /does not exist; make it/);
-    assert.equal(await readFile(at('c', 'new'), 'utf8'), 'cc');
-    // Below a file nothing can be made.
-    await assert.rejects(async () => visit(at('d', 'new', 'x')), /Not a directory/);
-    await assert.rejects(async () => visit(at('d', 'new', 'x', 'y')), /Not a directory/);
-  });
-
   test(`${mode}: an identical file behind a different SSH endpoint is not the prepared destination`, async t => {
     const root = await dir(t), file = path.join(root, 'endpoint');
     await writeFile(file, 'original'); const b = await visit(file);
