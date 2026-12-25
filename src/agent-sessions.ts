@@ -238,8 +238,8 @@ function redraw(l: List) {
     if ('laid' in v) { shown.push({ row: v.row, line: lines.length + 1 }); lines.push(pad(v.laid.cells, v.laid.widths)); }
     else { groupLines.push(new L.Pair(lines.length + 1, v.group)); lines.push([v.note]); }
   }
-  // Scheme places point from the line its session is now on, or #f, and the line it was on. Every target is
-  // found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
+  // Scheme places point from the line its session is now on, or #f, and the line it was on; its column stays. Every
+  // target is found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
   const b = l.buffer, last = lines.length, windows = Ed.allWindows().filter(w => w.buffer === b);
   let failed: unknown;
   const target = (p: number) => {
@@ -249,13 +249,14 @@ function redraw(l: List) {
       line = L.call('agent-sessions-point-line', [found ?? false, n]);
       if (!Number.isInteger(line)) signal('wrong-type-argument', 'agent-sessions-point-line must return a line number', line as SchemeValue);
     } catch (e) { failed = e; line = found ?? n; }
-    return Math.max(1, Math.min(line as number, last));
+    return { line: Math.max(1, Math.min(line as number, last)), column: p - Ed.lineStartB(b, n) };
   };
+  const place = ({ line, column }: ReturnType<typeof target>) => { const start = Ed.lineStartB(b, line); return Math.min(start + column, Ed.eol(b.rope, start)); };
   const point = target(b.pt), points = windows.map(w => target(w.pt));
   if (failed) Ed.reportError(failed);
   draw(b, lines);
   l.shown = shown; l.groupLines = groupLines;
-  b.pt = Ed.lineStartB(b, point); windows.forEach((w, i) => { w.pt = Ed.lineStartB(b, points[i]); });
+  b.pt = place(point); windows.forEach((w, i) => { w.pt = place(points[i]); });
 }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
