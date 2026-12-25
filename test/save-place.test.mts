@@ -255,6 +255,10 @@ test('what another Edwin wrote to the stores stays there, but for the files forg
   await fresh();
   assert.equal(recent().includes(abs('forgotten.txt')), false);
   assert.deepEqual(recent().slice(0, 2), [abs('theirs.txt'), abs('mine.txt')]);
+  host.storage.set('edwin:recentf', JSON.stringify([abs('mine.txt')])); // Another Edwin forgot theirs.txt.
+  await visit('mine.txt');
+  await fresh();
+  assert.deepEqual(recent(), [abs('mine.txt')]);
 });
 
 test('a visit and a point that could not be written are written later, the newest point last', async () => {

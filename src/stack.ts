@@ -248,7 +248,7 @@ const saveRecent = later(() => {
   let upTo = 0;
   rewriteStore('edwin:recentf', text => {
     upTo = records;
-    const all = [...new Set([...[...newRecent.keys()].reverse(), ...storedRecent(text) ?? [], ...recent])].filter(f => !forgotten.has(f)).slice(0, recentMax);
+    const all = [...new Set([...[...newRecent.keys()].reverse(), ...storedRecent(text) ?? recent])].filter(f => !forgotten.has(f)).slice(0, recentMax);
     all.length = Math.min(all.length, fitting(all));
     mem.set('recentf', all);
     recent = all;
