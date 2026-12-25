@@ -1210,12 +1210,14 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
                        (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
 
 (evil-define-command (evil-write file force #!optional beg end)
-  "Save the buffer, or write a copy to FILE (:w).
+  "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
 With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
   (interactive "<f><!><%>")
   (cond ((and file (string-prefix? "!" file))
          (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+        ((and beg end (not (and (= beg (point-min)) (= end (point-max)))))
+         (if file (write-region beg end file) (user-error "E140: Only a part of the buffer: name a file for it")))
         (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
         ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))
         ((%own-init-file)
