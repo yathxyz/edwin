@@ -873,8 +873,10 @@ function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: 
   const read = async () => {
     if (closed || (E.frame ?? false) !== owner || !E.buffers.includes(source)) return L.quit(true);
     if (table) views.check(table.stream);
+    const start = join(abbr(root, home), '');
     const full = (text: string) => {
-      const s = effective(text);
+      // The directory the prompt offers is a path, not typed: a folder in it named ~ is no way home.
+      const s = effective(!H.remoteFiles?.isPath(text) && text.startsWith(start) ? text.slice(start.length) : text);
       return s.startsWith('/') ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
     };
     const boundary = (s: string) => s.lastIndexOf('/') + 1;
@@ -990,7 +992,7 @@ function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: 
     if (fs === BROWSER) prompt = `[${root.startsWith('/device') ? 'Device' : 'Browser files'}] ${prompt}`;
     else if (fs === SERVED && BROWSER) prompt = `[Server] ${prompt}`;
     if (skip) prompt = `[${skipped(skip)}] ${prompt}`;
-    const text = await Ed.readMini(prompt, join(abbr(root, home), ''), () => table?.keys ?? [], opts);
+    const text = await Ed.readMini(prompt, start, () => table?.keys ?? [], opts);
     const path = accepted ? accepted.path + (accepted.directory ? '/' : '') : full(text);
     return fs === BROWSER ? browser!.resolve(path) + (path.endsWith('/') ? '/' : '') : path;
   };
