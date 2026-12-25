@@ -397,6 +397,20 @@ test('the settings file is replaced whole, and has what changed just before edwi
   assert.equal(fs.readFileSync(before, 'utf8'), old);
 });
 
+test('a settings file that is a link stays a link, and the file it leads to is replaced', async t => {
+  const dir = makeDir(), link = path.join(dir.dirs.state, 'storage.json'), kept = path.join(dir.root, 'dotfiles'), file = path.join(kept, 'settings.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  fs.mkdirSync(kept); fs.writeFileSync(file, '{"project-trust:/made-up":"yes"}'); fs.symlinkSync('../dotfiles/settings.json', link);
+  assert.equal(fs.realpathSync(link), fs.realpathSync(file));
+  const child = await startEdwind(dir);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  assert.equal((await a.request({ t: 'call', form: '(kill-new "last kill")' })).t, 'result');
+  a.close(); await stopEdwind(child);
+  assert.equal(fs.readlinkSync(link), '../dotfiles/settings.json');
+  assert.match(fs.readFileSync(file, 'utf8'), /made-up.*last kill/);
+  assert.deepEqual(fs.readdirSync(kept), ['settings.json']);
+});
+
 test('--primitives leaves the settings and the socket of a running edwind alone', async t => {
   const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
