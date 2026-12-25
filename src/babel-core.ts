@@ -372,6 +372,8 @@ function parse(text: string, bodyMaps?: BodyMaps, planOnly = false): Parsed {
   return { blocks, results, environment };
 }
 
+/* Keywords that attach to the element below them. */
+const ORG_AFFILIATED = /^[ \t]*#\+(name|headers?|(?:caption|results?)(?:\[.*\])?|data|label|plot|resname|source|srcname|tblname|attr_[a-z0-9_-]+):(.*)$/i;
 /* Blocks whose text is not read as Org; source inside any other block is exported. */
 const ORG_VERBATIM = new Set(['comment', 'example', 'export', 'verse']);
 const ORG_INACTIVE = /^\*+[ \t]+(?:(?:TODO|DONE)[ \t]+)?(?:\[#.\][ \t]*)?COMMENT(?:[ \t]|$)|[ \t]:(?:[^ \t:]+:)*ARCHIVE:(?:[^ \t:]+:)*[ \t]*$/;
@@ -386,10 +388,14 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
   // INACTIVE is the level of the COMMENT or ARCHIVE subtree being read, which Org does not export.
   let id: string | null = null, header = '', headerStart: number | undefined, level = 0, inactive = 0, drawer = false;
   for (let i = 0; i < ls.length; i++) {
-    const row = ls[i].text, name = /^[ \t]*#\+name:(.*)$/i.exec(row);
-    if (name) { headerStart ??= ls[i].start; id = name[1].trim() || null; continue; }
-    const affiliated = /^[ \t]*#\+headers?:[ \t]*(.*)$/i.exec(row);
-    if (affiliated) { headerStart ??= ls[i].start; header += ' ' + affiliated[1]; continue; }
+    const row = ls[i].text, affiliated = ORG_AFFILIATED.exec(row);
+    if (affiliated) {
+      const key = affiliated[1].toLowerCase(), value = affiliated[2].trim();
+      headerStart ??= ls[i].start;
+      if (key === 'name') id = value || null;
+      else if (key === 'header' || key === 'headers') header += ' ' + value;
+      continue;
+    }
     const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row), type = open?.[2].toLowerCase();
     if (!open || type !== 'src') {
       id = null; header = ''; headerStart = undefined;

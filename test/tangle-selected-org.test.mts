@@ -166,3 +166,11 @@ test('Org names may hold spaces, for the block and for the reference', () => {
     { 'a.txt': 'blue\ngreen\n', 'o.txt': 'x\n  blue\n  green\n' });
   assert.deepEqual(orgFiles(orgBlock('x<<1 + y>>2', ':tangle o.txt :noweb yes')), { 'o.txt': 'x<<1 + y>>2\n' }, 'an operator is not a reference');
 });
+
+test('Org keywords attached to a source block do not cut its name and headers off', () => {
+  const block = '#+begin_src text\nin\n#+end_src\n';
+  const attached = ['#+caption: One', '#+CAPTION[s]: One', '#+attr_html: :width 3', '#+results:', '#+plot: x'].join('\n') + '\n';
+  assert.deepEqual(orgFiles(`#+header: :tangle o.txt\n${attached}${block}`), { 'o.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+name: part\n${attached}${block}${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'in\n' });
+  assert.deepEqual(orgFiles(`#+header: :tangle o.txt\n#+title: Paper\n${block}`), {}, 'a keyword of the file stands alone');
+});
