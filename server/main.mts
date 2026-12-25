@@ -360,8 +360,10 @@ export class Server {
       await this.buffers.shutdown();
       ((globalThis as typeof globalThis & { EdPool: { shutdown(): void } }).EdPool).shutdown();
       try { this.Ed.host.suspend(); } catch (e) { this.log.error('suspend', { error: e.message }); }
-      this.Ed.host.storage.flush?.();
-      if (!this.auth.agent || this.net) removeLocalEndpoint(this.cfg.socket);
+      if (this.net) { // Without it this is --primitives, and both belong to the edwind that serves the state directory.
+        this.Ed.host.storage.flush?.();
+        removeLocalEndpoint(this.cfg.socket);
+      }
     } finally {
       if (this.releasePromptWriter) await this.releasePromptWriter();
     }
