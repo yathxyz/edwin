@@ -632,7 +632,7 @@ function onOpened(msg: SyncOpenedMsg) {
   s.expectedOpen = undefined;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;
-  s.late = undefined; // edwind has replayed all it has.
+  if (s.late && b.sver > s.late.guard.base) s.late = undefined; // Until then it may still wait in edwind for a held source.
   if (b.inflight) sendEdit(b);   // R7.16: resend the unacknowledged batch
   else sendNextQueued(b);
   if (s.guarded?.reconcile) {

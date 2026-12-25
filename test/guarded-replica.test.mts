@@ -272,6 +272,18 @@ test('guarded source replica', { timeout: 5000 }, async t => {
       for (const text of ['abc0', 'aBBc0', 'aBBc01', 'aBBc012']) { E.cmdSeq++; Ed.redoStep(b); assert.equal(b.text, text); }
       acks(b, 4);
     });
+    await ctx.test('edwind opens the source again before it makes the edit', async () => {
+      const b = await source('late-held');
+      const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
+      type(b, '1');
+      await lose(b, request, pending);
+      opened(b.id, 0); // The edit waits for a thread that holds the source; an open does not.
+      type(b, '2');
+      sequenced(request); acks(b, 1);
+      assert.equal(b.text, 'aBBc12');
+      assert.deepEqual([undo(b), undo(b), undo(b)], ['aBBc1', 'aBBc', 'abc']);
+      acks(b, 3);
+    });
     await ctx.test('what was typed is undone before it comes', async () => {
       const b = await source('late-undone');
       const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
