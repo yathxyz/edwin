@@ -1064,7 +1064,7 @@ H.preCommand = (def, b) => {
    of the same insertion INS, takes its place, as in Vim. AT is the entry gone to, or the length of the list after a
    change. */
 const CHANGES_MAX = 100, CHANGE_COLUMNS = 79;
-const changeLists = new WeakMap<EdBuffer, { places: EdMarker[]; at: number; ins: typeof E.ins }>();
+const changeLists = new WeakMap<EdBuffer, { places: EdMarker[]; at: number; ins: EdState['ins'] }>();
 function recordChange(b: EdBuffer) {
   let list = changeLists.get(b);
   if (!list) changeLists.set(b, list = { places: [], at: 0, ins: null });
