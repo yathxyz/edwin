@@ -250,7 +250,7 @@ export function installNotesPrimitives(L: Lisp, index: NotesIndex, host: NotesPr
     def('notes-query', '. filters', 'Rows of the notes index matching the keyword FILTERS :kind :tag :text :path :linked-from :linked-to :task-kw :due-before, as alists.', (args) => list(index.query(filtersOf(args))));
     def('notes-backlinks', 'file', 'The links into FILE (an id, a path without extension, a title or an alias), as alists.', ([x]) => list(index.backlinks(x)));
     def('notes-file', 'id', 'The file record of ID (an id, a title or an alias), or #f.', ([x]) => { const id = index.fileIdOf(x); return id ? toScm(publicFile(index.files.get(id)!.rec.file)) : false; });
-    def('notes-tasks', '. filters', 'The tasks of the index, with the keyword FILTERS of notes-query.', (args) => list(index.query({ ...filtersOf(args), kind: 'task' })));
+    def('notes-tasks', '. filters', 'The tasks of the index (list items and headings that begin with a task word such as TODO), with the keyword FILTERS of notes-query.', (args) => list(index.query({ ...filtersOf(args), kind: 'task' })));
     def('notes-rebuild', '', 'Rebuild the notes index; notes-generation changes when it is done.', () => { host.rebuild(); return true; });
     def('notes-find', '[text]', 'Titles and aliases of the notes, those containing TEXT when given: the candidates of a completing read.', ([q]) => S.listOf(index.find(q === undefined || q === false ? '' : String(q))));
     const mentions = def('unlinked-mentions', 'file', "Mentions of FILE's title or aliases in other notes that are not links, as #(path line column text).", ([x]) => S.listOf(host.unlinkedMentions(x)));

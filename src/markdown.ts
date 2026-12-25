@@ -1330,9 +1330,9 @@ D('%markdown-follow-index-ref', 'address', 'Visit the local indexed note and lin
 D('%install-local-note-commands', '', 'Make local notes queries available interactively.', () => {
   const interactive = L.S.gensym('notes-interactive');
   const field = (row: SchemeValue, key: string) => arr(row).find(p => p instanceof L.Pair && p.car === intern(key)) as SchemePair | undefined;
-  const show = (name: string, rows: string[]) => {
+  const show = (name: string, rows: string[], none = 'No matches') => {
     const b = Ed.getBufferCreate(name);
-    b.text = rows.length ? rows.join('\n') + '\n' : 'No matches\n';
+    b.text = rows.length ? rows.join('\n') + '\n' : none + '\n';
     b.pt = 0; b.modified = false;
     Ed.popToBuffer(b, true);
   };
@@ -1350,7 +1350,8 @@ D('%install-local-note-commands', '', 'Make local notes queries available intera
   bind('notes-grep', async () => [await Ed.readMini('Notes grep regexp: ')],
     value => show('*Notes Grep*', arr(value).map(row => { const [path, line, , text] = row as SchemeValue[]; return `${path}:${line}: ${text}`; })));
   bind('notes-tasks', () => [], value => show('*Notes Tasks*',
-    arr(value).map(row => `${field(row, 'path')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'kw')?.cdr} ${field(row, 'title')?.cdr}`)));
+    arr(value).map(row => `${field(row, 'path')?.cdr}:${field(row, 'line')?.cdr}: ${field(row, 'kw')?.cdr} ${field(row, 'title')?.cdr}`),
+    'No tasks.  A task is a list item or heading that begins with a word such as TODO: "- [ ] TODO Buy milk".'));
   bind('notes-rebuild', () => [], () => Ed.message('Notes index rebuilt'));
   return false;
 });

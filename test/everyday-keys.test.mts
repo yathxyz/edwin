@@ -93,6 +93,14 @@ test('C-o comes back from a note link and from a block reference', async () => {
   }
 });
 
+test('notes-tasks with nothing to show says what a task is', async () => {
+  ev(`(for-each (lambda (name) (unless (bound? name) (global-set! name (lambda args '()))))
+         '(notes-backlinks notes-grep notes-tasks notes-rebuild notes-find))`);
+  L.call('%install-local-note-commands', []);
+  await keys('<cmd:notes-tasks>');
+  assert.equal(E.current.name, '*Notes Tasks*'); assert.match(E.current.text, /^No tasks\..*- \[ \] TODO/);
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`the welcome names a key that toggles Emacs keys, also where C-z suspends (${mode})`, async () => {
   for (const suspends of [false, true]) {
     const { Ed, EdHost, L } = freshFrame(mode);
