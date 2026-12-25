@@ -162,11 +162,6 @@
       next)))
 
 (define md-edit--link-label-chars (regexp "[\\[\\]\\\\]"))
-(define md-edit--link-target-chars (regexp "[\\s()]"))
-
-(define (md-edit--escape-link-target match)
-  (let* ((code (char->integer (string-ref match 0))) (hex (number->string code 16)))
-    (string-append (if (< code 16) "%0" "%") hex)))
 
 (define (md-edit--link-arguments)
   (let* ((buffer (current-buffer))
@@ -189,7 +184,7 @@
                      ((string? label) label)
                      (else (format #f "~a" label))))
          (link (string-append "[" (regexp-replace md-edit--link-label-chars text "\\$&")
-                              "](" (regexp-replace md-edit--link-target-chars target md-edit--escape-link-target) ")")))
+                              "](" (%markdown-encode-link target) ")")))
     (when (evil-visual-state?) (evil-exit-visual-state))
     (replace-region beg end link)
     (goto-char (+ (min beg end) (string-length link)))
