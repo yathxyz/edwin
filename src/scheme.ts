@@ -2130,7 +2130,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
         defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
       } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
-      defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
+      if (predName !== false) defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
         if (f[2]) defs.push([f[2], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[2] as SchId).name); args[0].fields[k] = args[1]; return UNSPEC; }, 2), baseName(f[2] as SchId).name)))]);
@@ -3135,7 +3135,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
         defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
       } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
-      defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
+      if (predName !== false) defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
         if (f[2]) defs.push([f[2], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[2] as SchId).name); args[0].fields[k] = args[1]; return UNSPEC; }, 2), baseName(f[2] as SchId).name)))]);

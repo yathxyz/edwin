@@ -154,6 +154,10 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev("'(#\\a #\\x41 #\\x #\\( #\\Space #\\λ)"), '(#\\a #\\A #\\x #\\( #\\space #\\λ)');
   });
 
+  test('define-record-type takes #f for a constructor or predicate that is not wanted', () => {
+    assert.equal(ev('(define-record-type spot #f spot-is? (x spot-x)) (define-record-type dot (make-dot x) #f (x dot-x)) (list (spot-is? 1) (dot-x (make-dot 3)))'), '(#f 3)');
+  });
+
   test('fold-left and fold-right take several lists, as fold does', () => {
     assert.equal(ev("(list (fold-left cons 'z '(a b)) (fold-right cons 'z '(a b)))"), '(((z . a) . b) (a b . z))');
     assert.equal(ev("(list (fold-left list 0 '(1 2 3) '(4 5)) (fold-right list 0 '(1 2 3) '(4 5)))"), '(((0 1 4) 2 5) (1 4 (2 5 0)))');
