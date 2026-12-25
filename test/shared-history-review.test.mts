@@ -24,7 +24,7 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     const { text, filename } = coreSource(name);
     vm.runInContext(text, ctx, { filename });
   }
-  const { Ed, EdHistory: history } = ctx as { Ed: Edwin; EdHistory: Edwin };
+  const { Ed, L, EdHistory: history } = ctx as { Ed: Edwin; L: Edwin; EdHistory: Edwin };
   Ed.boot({ host, served: true });
   const id = 'replica.txt';
   const edits: Edit[] = [], calls: string[] = [];
@@ -76,7 +76,7 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
   function advance(ver: number) {
     while (entries.length < ver) peer([]);
   }
-  return { Ed, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
+  return { Ed, L, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
 }
 
 test('the first acknowledged version survives OT and rejects a partially trimmed group', async t => {
@@ -212,4 +212,63 @@ test('canceling a staged checkout prevents further groups from being applied', a
   await assert.rejects(history.checkout(b, root, abort), /Checkout canceled after applying part of the route/);
   assert.equal(b.text, 'xy');
   assert.equal(edits.length, 4);
+});
+
+/* A change hook that quits at its Nth call from now. */
+const stopAt = (L: Edwin, hook: string, n: number) => L.evalText(`(define left ${n})
+  (define (stop . _) (set! left (- left 1)) (when (= left 0) (remove-hook! '${hook} stop) (keyboard-quit)))
+  (add-hook! '${hook} stop)`);
+
+test('undo and redo that a change hook stops between two places still reach the second one', async t => {
+  for (const [name, start, first, second, text] of [
+    ['text put in', 'ab', [1, '', 'X'], [3, '', 'Y'], 'aXbY'],
+    ['text taken out', 'aXbY', [3, 'Y', ''], [1, 'X', ''], 'ab'],
+  ] as [string, string, EditOp, EditOp, string][]) for (const hook of ['before-change-functions', 'after-change-functions']) await t.test(`${name}, ${hook}`, async st => {
+    const { Ed, L, b, root, history, edits, ack, append } = await replica(st);
+    append(start); ack();
+    const base = history.current(b);
+    Ed.E.cmdSeq++; Ed.applyOps(b, [first, second], 'local'); ack();
+    const tip = history.current(b);
+    assert.equal(b.text, text);
+    const made = edits.length;
+
+    stopAt(L, hook, hook[0] === 'b' ? 2 : 1);
+    assert.throws(() => Ed.undoStep(b));
+    ack();
+    assert.ok(b.text !== start && b.text !== text, 'one of the two places is undone');
+    assert.equal(edits[made].undo.of, undefined, 'edwind does not count the group as undone');
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, text);
+    assert.equal(history.current(b), tip);
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, start, 'both places are undone, neither twice');
+    assert.equal(history.current(b), base);
+
+    stopAt(L, hook, hook[0] === 'b' ? 2 : 1);
+    assert.throws(() => Ed.redoStep(b));
+    ack();
+    Ed.undoStep(b); ack();
+    assert.equal(b.text, start);
+    assert.equal(history.current(b), base);
+    Ed.redoStep(b, 1); ack();
+    assert.equal(b.text, text, 'the whole redo is still there');
+    Ed.undoStep(b); ack(); Ed.undoStep(b); ack();
+    assert.equal(b.text, '');
+    assert.equal(history.current(b), root);
+  });
+});
+
+test('an undo that a change hook refuses, or quits only at its end, is not lost and not half counted', async t => {
+  const { Ed, L, b, root, history, edits, ack, append } = await replica(t);
+  append('x'); ack();
+  const tip = history.current(b);
+  stopAt(L, 'before-change-functions', 1);
+  assert.throws(() => Ed.undoStep(b));
+  assert.equal(b.text, 'x'); assert.equal(history.current(b), tip); assert.equal(edits.length, 1);
+  stopAt(L, 'after-change-functions', 1);
+  assert.throws(() => Ed.undoStep(b));
+  assert.equal(b.text, ''); assert.equal(history.current(b), root); assert.equal(edits[1].undo.of, edits[0].undo.g);
+  ack();
+  Ed.redoStep(b); ack();
+  assert.equal(b.text, 'x'); assert.equal(history.current(b), tip);
 });
