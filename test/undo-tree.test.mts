@@ -432,3 +432,45 @@ for (const n of [1, 9000]) test(`${n} edits by code outside any command, or by a
   await ed.keys('u'); assert.equal(b.text, 'one', E.echo); await ed.keys('u'); assert.equal(b.text, '');
   Ed.setWindowBuffer(other); await ed.keys('u'); assert.equal(other.text, '');
 });
+
+/* What each `u` shows, from the end of a command that does FIRST, waits while a timer does BESIDE, and then does LAST in a saved
+   file with TEXT; VIEWED: its undo tree was looked at before. */
+async function waiting(name: string, text: string, viewed: boolean, first: (b: Edwin) => void, beside: (b: Edwin) => void, last: (b: Edwin) => void) {
+  const { Ed, E, L } = ed;
+  await ed.type(`:e ${name}.txt\n`); await insert('i' + text); await ed.keys('C-x C-s');
+  const b = E.current; Ed.clearUndo(b); assert.equal(b.text, text); assert.equal(b.modified, false);
+  if (viewed) tree.nodes(b);
+  let go = () => {};
+  L.D('wait-test-act', '', 'Act.', () => { first(b); return new Promise<false>(resolve => { go = () => { last(b); resolve(false); }; }); });
+  ed.eval('(define-command (wait-test) "Act." (interactive) (wait-test-act))');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => beside(b)); go(); await done;
+  const shown: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    shown.push(b.text + (b.modified ? ' changed' : ''));
+    try { Ed.undoStep(b); } catch (e) { assert.match((e as Error).message, /Already at oldest/); break; }
+  }
+  return shown;
+}
+test('a text without steps, looked at or not, gets those of a command that waits and of a timer', async () => {
+  const add = (s: string) => (b: Edwin) => { ed.Ed.insertText(b, s); };
+  for (const viewed of [false, true])
+    assert.deepEqual(await waiting('wait-new-' + viewed, 'o', viewed, add('A'), add('B'), () => {}), ['ABo changed', 'Ao changed', 'o']);
+});
+test('a command that takes back what a timer wrote while it waited keeps the steps before', async () => {
+  const nothing = () => {}, put = (b: Edwin, ch: string) => { ed.Ed.editText(b, 0, 1, ch); b.modified = true; };
+  assert.deepEqual(await waiting('wait-back', 'ab', true, nothing, b => { put(b, 'x'); }, b => { put(b, 'a'); }),
+    ['ab changed', 'xb changed', 'ab']);
+  assert.deepEqual(await waiting('wait-checked', 'ab', true, nothing, b => { put(b, 'x'); }, b => {
+    put(b, 'a'); ed.eval('(apply-buffer-edits! (vector (vector 1 2 "z")))');
+  }), ['zb changed', 'xb changed', 'ab']);
+});
+test('typing after an edit from outside is a step of its own', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e typed-beside.txt\n'); const b = E.current;
+  const type = async (ch: string) => { L.set('last-command-event', L.mkchar(ch)); ed.eval('(goto-char (point-max))'); await Ed.runCommand(L.intern('self-insert-command'), ch); };
+  await type('a'); ed.eval('(goto-char (point-max)) (insert "x")'); await type('b');
+  assert.equal(b.text, 'axb');
+  Ed.undoStep(b); assert.equal(b.text, 'ax'); Ed.undoStep(b); assert.equal(b.text, 'a');
+});

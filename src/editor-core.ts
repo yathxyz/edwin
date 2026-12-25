@@ -307,6 +307,7 @@ function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); 
 function unregisterBuffer(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot kill a buffer inside a checked change hook');
   membership(b, false);
+  sideUndo.delete(b);
   if (liveBuffers.delete(b)) bufferOrder.splice(bufferOrder.indexOf(b), 1);
 }
 function resetBuffers(next: EdBuffer[]) {
@@ -3100,6 +3101,8 @@ function finishSideEdit(b: EdBuffer, end?: EdSnap) {
   if (end && end.ver <= before.ver) return; // all of it belongs to the step that begins at END
   if (end || changedSince(b, before.ver)) recordUndo(b, before, false, undefined, end);
   else advanceNeutralHistory(b, before);
+  const h = (b as Buffer)._history;
+  if (h) h.typeRun = SELF_INSERT_LIMIT; // what is typed next is a step of its own
 }
 function finishSideEdits() {
   for (const [b, { timer }] of sideUndo) if (timer === timerActive) {
@@ -6760,12 +6763,11 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   finishSideEdit(b, before);
-  let prior = (b as Buffer)._history;
-  if (prior?.tree && prior.ver < before.ver && undoFloor(b) <= prior.ver) { // what the running command changed before this step
-    recordUndo(b, { ...before, ver: prior.ver }, false, undefined, before);
-    prior = (b as Buffer)._history;
-  }
-  const at = end ?? b, whole = before;
+  const scope = cursorUndoScope.get(b);
+  // What the running command changed before this step.
+  if (scope && Math.max(scope.ver, (b as Buffer)._history?.ver ?? -1) < before.ver)
+    recordUndo(b, { ...scope, cursorEdits: undefined, cursorUnits: undefined }, false, undefined, before);
+  const at = end ?? b, whole = before, prior = (b as Buffer)._history;
   // A reset, a save or a timer in the middle of the command made a step up to there: this is the rest.
   if (prior && prior.ver > before.ver) before = { ...before, ver: prior.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
   const n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
@@ -6933,7 +6935,7 @@ function checkoutLinked(link: WorkspaceLink, undo: boolean, abort?: { readonly a
     } };
   });
   publishWorkspace(members.map(m => m.plan), () => { for (const m of members) m.check(); }, undefined, replay,
-    () => { for (const m of members) m.move(); E.noUndo = true; });
+    () => { for (const m of members) m.move(); movedHistory(); });
 }
 /* Where the undo of a change from S to E puts point: back at ORIGIN, where it was before the command, if that is on a
    line of the change or next to one; else at the change itself, so that one out of sight is shown. */
@@ -6943,6 +6945,8 @@ function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: n
   const line = r.lineOf(origin), last = r.lineOf(e > s && r.at(e - 1) === '\n' ? e - 1 : e);
   return line >= r.lineOf(s) - 1 && line <= last + 1 ? origin : Math.min(change, r.length);
 }
+/* The command makes no step of a move through the history. A timer's edits in other texts keep theirs. */
+function movedHistory() { if (!timerActive) E.noUndo = true; }
 function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }) {
   checkReplayWrite(b);
   const { h, tree } = localTree(b), to = tree.get(id);
@@ -7015,7 +7019,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
   if (cursors) globalThis.EdCursors?.restore(b, cursors);
-  if (!timerActive) E.noUndo = true; // of the command; a timer's other edits have their own steps
+  movedHistory();
   // The replay is already represented by the tree move. Any edits from its
   // notifications are a new change at the destination, not part of that move.
   const before = snap(b), pin = b.pin;
@@ -7449,7 +7453,7 @@ function undoStep(b: EdBuffer) {
   if (b.excerptList) return withListCommand(b, c => stageListHistory(c, true));
   if (b.excerpt) return withExcerptCommand(b, c => stageExcerptHistory(c, true));
   /* A replica retains groups while OT transforms each move through everyone else's edits. */
-  if (b.shared && hooks.undoShared) { E.noUndo = true; return hooks.undoShared(b); }
+  if (b.shared && hooks.undoShared) { movedHistory(); return hooks.undoShared(b); }
   const node = localTree(b).tree.current.parent;
   if (!node) return signal('user-error', 'Already at oldest change');
   return checkoutLocal(b, node.id);
@@ -7458,7 +7462,7 @@ function redoStep(b: EdBuffer, branch?: number) {
   checkedTransaction?.refuse('Cannot redo inside a checked change hook');
   if (b.excerptList) return withListCommand(b, c => stageListHistory(c, false, branch));
   if (b.excerpt) return withExcerptCommand(b, c => stageExcerptHistory(c, false, branch));
-  if (b.shared && hooks.redoShared) { E.noUndo = true; return hooks.redoShared(b, branch); }
+  if (b.shared && hooks.redoShared) { movedHistory(); return hooks.redoShared(b, branch); }
   const current = localTree(b).tree.current;
   const node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
@@ -7472,10 +7476,11 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false) {
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
-  if (changedSince(b, base.ver)) {
+  const kept = Math.max(base.ver, (b as Buffer)._history?.ver ?? -1); // a timer may have made steps meanwhile
+  if (changedSince(b, kept)) {
     const self = intern('self-insert-command');
     recordUndo(b, base, !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
-  } else advanceNeutralHistory(b, base);
+  } else advanceNeutralHistory(b, { ...base, ver: kept });
 }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
