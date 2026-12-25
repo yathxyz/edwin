@@ -1,0 +1,12 @@
+;; Section 5.3.3: multiple-value definitions.
+(define-values conformance-all (values 1 2))
+(define-values (conformance-first . conformance-others) (values 1 2 3))
+(check "define-values takes any formals at top level" '((1 2) 1 (2 3))
+  (list conformance-all conformance-first conformance-others))
+(check "define-values takes any formals in a body" '((1 2) 1 2 (3 4) ())
+  (let ()
+    (define (all) (list x a b c d))
+    (define-values x (values 1 2))
+    (define-values (a b . c) (values 1 2 3 4))
+    (define-values d (values))
+    (all)))

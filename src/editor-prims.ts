@@ -112,10 +112,19 @@ D('following-char', '', 'Character after point, or #f.', () => { const b = cur()
 D('preceding-char', '', 'Character before point, or #f.', () => { const b = cur(); return b.pt > (b.restriction?.s ?? 0) ? L.mkchar(b.rope.codePointAt(b.pt - 1)!) : false; });
 D('bobp', '', 'Non-nil at the beginning of the buffer.', () => bool(cur().pt === (cur().restriction?.s ?? 0)));
 D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur().restriction?.e ?? cur().rope.length)));
-D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === 0 || b.rope.at(b.pt - 1) === '\n'); });
-D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === b.rope.length || b.rope.at(b.pt) === '\n'); });
-D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.bol(b.rope, b.pt) + 1; b.pt = save; return r; });
-D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.eol(b.rope, b.pt) + 1; b.pt = save; return r; });
+D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.s ?? 0) || b.rope.at(b.pt - 1) === '\n'); });
+D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.e ?? b.rope.length) || b.rope.at(b.pt) === '\n'); });
+function physicalLineEdge(n: SchemeValue, edge: typeof Ed.bol) {
+  const b = cur(), save = b.pt;
+  forwardLine(b, optNum(n, 1) - 1);
+  const at = edge(b.rope, b.pt) + 1;
+  b.pt = save;
+  return at;
+}
+D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => Ed.clampPoint(cur(), physicalLineEdge(n, Ed.bol) - 1) + 1);
+D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => Ed.clampPoint(cur(), physicalLineEdge(n, Ed.eol) - 1) + 1);
+D('%physical-line-start', '&optional N', 'Position of the start of the line (N-1 lines away), even where narrowing hides it.', ([n]) => physicalLineEdge(n, Ed.bol));
+D('%physical-line-end', '&optional N', 'Position of the end of the line (N-1 lines away), even where narrowing hides it.', ([n]) => physicalLineEdge(n, Ed.eol));
 alias('pos-bol', 'line-beginning-position'); alias('pos-eol', 'line-end-position');
 D('line-number-at-pos', '&optional POS ABSOLUTE?', 'Line number of POS. ABSOLUTE? permits positions outside the restriction.', ([p, absolute]) => {
   const b = cur(), at = L.absent(p) ? b.pt : truthy(absolute) ? num(p) - 1 : pos(b, p);
@@ -4494,7 +4503,8 @@ L.S.hooks.readFile = path => {
   if (vb) return vb.text;
   const t = host.readFile(path);
   if (t !== null && t !== undefined) return t;
-  const saved = Ed.Store.get(path);
+  // require asks for a name in each directory of load-path; a frame attached over ssh refuses to read one here.
+  const saved = host.files?.exists(path) === false ? null : Ed.Store.get(path);
   if (saved !== null && saved !== undefined) return saved;
   const m = /([^/]+\.scm)$/.exec(String(path));
   const c = m ? host.config(m[1]) : null;

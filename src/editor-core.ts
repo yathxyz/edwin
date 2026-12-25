@@ -1112,9 +1112,10 @@ function deleteWindow(w: EdWindow | null, checkpoint = true) {
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   if (checkpoint) saveWinConfig();
   discardWindowState(w);
+  const beside = w.parent!.children, i = beside.indexOf(w), next = leaves(beside[i + 1] ?? beside[i - 1])[0];
   detachWindow(w);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
-  if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  if (E.sel === w) { E.sel = null; selectWindow(next); }
   Ed.layouts?.changed();
   return true;
 }
@@ -1485,6 +1486,9 @@ const FRAME_CSS = `
 .edwin-frame .im { background: var(--ed-match); }
 .edwin-frame .pm { background: var(--ed-paren); }
 .edwin-frame .px { background: var(--ed-mismatch); }
+.edwin-frame .text :is(.rg, .lz, .pm, .cursor-secondary):not(#_) { color: var(--ed-fg); }
+.edwin-frame .text .im:not(#_) { color: var(--panel, #000000); }
+.edwin-frame .text .px:not(#_) { color: #000000; }
 .edwin-frame .text .cursor-secondary { display: inline; background: var(--cursor-secondary, var(--accent-soft, #d5c0e4)); box-shadow: inset 0 0 0 1px currentColor; }
 .edwin-frame .cur { --ed-cursor-paint: var(--ed-cursor); background: var(--ed-cursor-paint); color: var(--ed-cursor-fg) !important; border-radius: 1px; }
 .edwin-frame .cur.bar { background: transparent; color: inherit !important; box-shadow: inset 2px 0 0 var(--ed-cursor-paint); border-radius: 0; }
@@ -1492,7 +1496,7 @@ const FRAME_CSS = `
 .edwin-frame .cur.half { background: linear-gradient(transparent 55%, var(--ed-cursor-paint) 55%); color: inherit !important; }
 .edwin-frame .cur.ghost, .edwin-frame.unfocused .text .cur { background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="insert"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-type, #006800); }
-:root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); --ed-cursor-fg: #ffffff; }
+:root[data-evil-state="emacs"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--accent, #005e8b); }
 :root[data-evil-state="visual"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-variable, #884900); background: transparent; color: inherit !important; box-shadow: inset 0 0 0 1.5px var(--ed-cursor-paint); }
 :root[data-evil-state="replace"] .edwin-frame:not(.unfocused) .win.selected .cur { --ed-cursor: var(--syn-comment, #a60000); }
 .edwin-frame .kw { color: var(--ed-kw); font-weight: 500; }
@@ -1525,7 +1529,7 @@ const FRAME_CSS = `
 .edwin-frame .win:not(.selected) .ml-tag { opacity: 0.55; }
 .edwin-frame.unfocused .modeline { opacity: 0.85; }
 .edwin-frame.bell .win.selected .modeline { animation: edwin-bell 0.18s ease-out; }
-@keyframes edwin-bell { from { background: var(--syn-comment, #a60000); color: #fff; } }
+@keyframes edwin-bell { from { background: var(--syn-comment, #a60000); color: var(--ed-cursor-fg); } }
 .edwin-frame .ed-echo { min-height: 1.5em; padding: 3px 10px 5px; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ed-fg); max-height: 50%; overflow-y: auto; flex-shrink: 0; }
 .edwin-frame .ed-echo .prompt { color: var(--ed-fn); font-weight: 500; }
 .edwin-frame .ed-echo .miniline { display: flex; align-items: baseline; gap: 0; }
@@ -6891,7 +6895,8 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
-    const len = r.length, end = Math.min(oldLen, len), oe = oldLen - suf;
+    // Go to the first character that differs; text only put back or only taken out is where it was.
+    const len = r.length, end = oldMid && text ? Math.min(oldLen, len) : pre, oe = oldLen - suf;
     while (point < end) {
       const before = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
       if (before !== r.charCodeAt(point)) break;
@@ -7935,7 +7940,10 @@ const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();
 const searchPreviewPaint = new WeakMap<EdWindow, EdSearchPaint>();
 
 /* ---------- redisplay ---------- */
-const esc = (s: string) => s.replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
+/* S as it is drawn. A character that turns the text around it, or breaks its line, would let the screen show another text
+   than the buffer holds: it is drawn as a mark in the one cell it counts for. */
+const drawn = (s: string) => s.replace(/[\u061c\u2028-\u202e\u2066-\u2069]/g, '\ufffd');
+const esc = (s: string) => drawn(s).replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
 const CLS_NAMES = ['', 'cm', 'st', 'pa', 'nu', 'kw', 'fn', 'co', 'qu', 'dc'];
 const FLAG = { REGION: 1, MATCH: 2, LAZY: 4, PAREN: 8, MISMATCH: 16 };
 E.avy = null; E.pulse = null;
@@ -8619,12 +8627,16 @@ function scrollWindow(w: EdWindow, lines: number) {
   w._wrapStart = undefined;
 }
 function onScroll(w: EdWindow) { void w; }
+/* The place of W's text between the first and the last line which narrowing and folds leave to show. */
 function percent(w: EdWindow) {
-  const b = w.buffer, total = lineCountB(b), first = lineNoB(b, w.start), lastShown = w.lastLine || first;
-  if (first <= 1 && lastShown >= total) return 'All';
-  if (first <= 1) return 'Top';
-  if (lastShown >= total) return 'Bot';
-  return Math.round((first - 1) / Math.max(1, total - 1) * 100) + '%';
+  const b = w.buffer, line = (n: number) => lineNoB(b, vLineStart(b, n)), e = b.restriction?.e ?? b.rope.length;
+  // A newline ends the last line, it does not begin another.
+  const top = line(1), end = line(vLineNo(b, e > (b.restriction?.s ?? 0) && b.rope.charCodeAt(e - 1) === 10 ? e - 1 : e));
+  const first = lineNoB(b, w.start), lastShown = w.lastLine || first;
+  if (first <= top && lastShown >= end) return 'All';
+  if (first <= top) return 'Top';
+  if (lastShown >= end) return 'Bot';
+  return Math.round((first - top) / Math.max(1, end - top) * 100) + '%';
 }
 function lineHeight() { return metrics(E.sel!).lh; }
 /* Geometry of a window's text view. The style-derived parts (line height, character width,
@@ -9224,7 +9236,7 @@ function frameKey(f: EdFrame) {
     const b = w.buffer;
     // A visible occurrence's source faces or lexer can change without changing the layout revision.
     if (b.excerptList) return null;
-    k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
+    k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
@@ -9394,7 +9406,7 @@ globalThis.Ed = {
   clampPoint, restrictBuffer, bufferHandle, frameContext: FS, withCommandFrame,
   trackBufferRow: (b, win, start, end) => (b as Buffer).trackRow(win, start, end),
   isolateYanks, yankState,
-  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, drawn, scheduleRender, FRAME_CSS,
   onSelectedBufferChange, notifySelectedBufferChange,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,

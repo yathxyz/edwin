@@ -30,3 +30,9 @@
 (expected-difference "rationalize finds the simplest fraction"
   "Edwin lacks rationalize." #t
   (= (rationalize (/ 3 10) (/ 1 10)) (/ 1 3)))
+(check "string->number takes the prefixes of a numeric literal" '(255 255 5 15 8.5)
+  (map string->number '("#xff" "#e#xFF" "#b101" "#xF" "#x11/2")))
+(check "string->number reads a ratio in the given radix" '(8 1.5 #f)
+  (list (string->number "10/2" 16) (string->number "11/10" 2) (string->number "19/2" 8)))
+(check "string->number returns #f for text that names no number" '(#f #f #f #f #f #f)
+  (map string->number '("1/0" "#x" "#xfg" "#e#e1" "1e3/2" "1/-2")))

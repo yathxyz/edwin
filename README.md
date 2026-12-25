@@ -481,11 +481,14 @@ or make it the default with `EDWIN_SOCKET=ssh://user@host/run/user/1000/edwin/ed
 Edwin runs `ssh` from `PATH` in batch mode; set up keys and accept the host key first. `EDWIN_SSH` names
 another launcher, split on spaces without shell quoting, so a program path containing spaces cannot be
 given this way. Put the executable on `PATH` and use its name instead.
+What runs in such a frame belongs to the other machine, so it reaches only the files of this one that you name on the
+command line or drop on the window. It starts no program here, opens no links and does not read the clipboard. Versions up
+to 0.28.0 did not limit it: with those, attach only to a machine you trust with everything on this one.
 
 ## Brain: notes and tasks
 
 Desktop Edwin uses the **`brain` command-line client** for Brain commands. Install it on the
-desktop's `PATH`; the pinned nixpkgs does not package it. Both standalone and attached desktop frames launch it on the desktop.
+desktop's `PATH`; the pinned nixpkgs does not package it. Both standalone and attached desktop frames launch it on the desktop; a frame attached over ssh does not.
 Plain `edwin` works without starting Node or edwind. A Python installation can use `python3` as the executable:
 
 ```scheme

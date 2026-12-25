@@ -849,6 +849,20 @@ test('Tab aligns a Markdown table without rewriting alignment markers or escaped
   await ed.keys('TAB'); assert.equal(ed.text(), expected);
 });
 
+test('an inserted link can be followed whatever its label and its file name hold', async () => {
+  for (const name of ['Shot 1 2 (a).md', 'wide　blank.md', '100%.md', '5%-off.md']) {
+    ed.Ed.Store.set('nested/' + name, 'found ' + name);
+    await page('see \n', 'nested/from ' + name.length);
+    ev(`(goto-char 5) (markdown-insert-link ${JSON.stringify(name)} "a [b] c\\\\d")`);
+    const text = ed.text();
+    ed.E.current.pt = 6; await ed.keys('C-c C-o');
+    assert.equal(ed.text(), 'found ' + name, text);
+  }
+  await page('[by hand\\](100%.md)', 'nested/by-hand');
+  ed.E.current.pt = 3; await ed.keys('C-c C-o');
+  assert.equal(ed.text(), 'found 100%.md');
+});
+
 test('Markdown follows relative file links to explicit and slugged headings', async () => {
   ed.Ed.Store.set('nested/two.md', '# Another heading\n\n## An explicit heading {#here}\n\n[back](#another-heading)\n');
   const b = await page('# One\n\n[other](two.md#here)\n', 'nested/one');

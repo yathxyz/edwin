@@ -50,7 +50,7 @@
               (lambda ()
                 (goto-char first)
                 (let loop ((from 0))
-                  (when (>= (line-beginning-position) (point-min)) (lisp-indent-line))
+                  (when (>= (%physical-line-start) (point-min)) (lisp-indent-line))
                   (let ((next (string-search-forward "\n" text from)))
                     (when next (forward-line 1) (loop (+ next 1)))))
                 (goto-char (marker-position marker)))

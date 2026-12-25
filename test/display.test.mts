@@ -273,6 +273,20 @@ test('tabs reach the next stop of 8, wide characters take two cells, control cha
   assert.deepEqual([p.area, p.pos], ['text', 6], 'the cell after the two wide characters is x');
 });
 
+test('a character that turns the text around it is drawn as a mark, in the text, a name and a message, on the grid and in a page', async () => {
+  const turning = [0x61c, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map(c => String.fromCharCode(c));
+  const text = 'a' + turning.join('b') + 'c', shown = 'a' + turning.map(() => '\ufffd').join('b') + 'c';
+  const b = await show('odd\u202ename', 'text-mode', text, 1);
+  Ed.message('said\u2066so');
+  const m = draw(), all = rows(m).join('\n');
+  assert.equal(row(m, 0).trimEnd(), shown);
+  assert.match(all, /odd\ufffdname/); assert.match(all, /said\ufffdso/); assert.equal(m.title, 'odd\ufffdname');
+  assert.doesNotMatch(all, /[\u061c\u2028-\u202e\u2066-\u2069]/);
+  const html = Ed.renderBuffer(b, { active: true })[0].html;
+  assert.equal(html.replace(/<[^>]*>/g, '').trimEnd(), shown);
+  assert.equal(b.text, text, 'the text itself is as it was');
+});
+
 test('line numbers take a gutter; the current number is set apart', async () => {
   const b = await show('d4.scm', 'scheme-mode', 'a\nb\nc\n', 2);
   ev("(set! display-line-numbers #t)");
@@ -627,7 +641,8 @@ test('the minibuffer: prompt, input, candidates with every matching term marked,
   const ff = v.items.find((it: Edwin) => it.label === 'find-file');
   assert.deepEqual(ff.marks, [[0, 4], [5, 6], [7, 9]], 'both terms are marked, including the noncontiguous match');
   const y = first + 1 + v.items.indexOf(ff), pal = D.PALETTE[m.theme];
-  assert.equal(faceAt(m, 1, y).fg, pal.co, 'a matched part');
+  assert.equal(faceAt(m, 1, y).fg, ff.sel ? pal.fg : pal.co, 'a matched part');
+  assert.equal(faceAt(m, 1, y).bold, true);
   await keys('C-g');
 });
 
@@ -1173,6 +1188,62 @@ test('PALETTE is index.html\'s palette, light and dark', () => {
   assert.deepEqual(D.PALETTE.dark, tokens(':root:not([data-theme="light"]) {'), 'the dark scheme of prefers-color-scheme');
 });
 
+/* ---------- contrast (WCAG 2: 4.5 to 1 for text) ---------- */
+function luminance(hex: string) {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrast(a: string, b: string) { const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); }
+
+test('every text colour can be read on every background it is drawn on, in both themes', () => {
+  /* Where text stands, with the least contrast there. The current line is the Modus themes' own colour, which leaves
+     their quiet and red text at 3.6; the diff backgrounds are as faint. */
+  const AREAS: [string, number][] = [
+    ...['', 'rg', 'lz', 'im', 'pm', 'px', 'snipe', 'cursor-secondary', 'cl rg', 'cl lz', 'cl im', 'cl pm', 'diff-word rg'].map(a => [a, 4.5] as [string, number]),
+    ...['cl', 'diff-add', 'diff-remove', 'diff-change', 'diff-gap'].map(a => [a, 3] as [string, number]),
+  ];
+  /* Not text of the buffer, or drawn for less than half a second. */
+  const PARTS = /^(default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
+  const text = Object.keys(D.FACES).filter(k => !PARTS.test(k)).map(k => k.replace('.', ' '));
+  const PAIRS: [string, number][] = [
+    ...['', ' inactive'].flatMap(i => ['modeline', ...['state', 'name', 'pos', 'mode', 'extra', 'sync', 'cmd', 'job', 'job-label'].map(p => 'modeline ml-' + p)].map(k => [k + i, 4.5] as [string, number])),
+    ...['', ' insert', ' visual', ' replace', ' operator', ' motion', ' emacs'].map(s => ['modeline ml-tag' + s, 4.5] as [string, number]),
+    ...['prompt', 'cc', 'flash', 'cand', 'cand cand-m', 'cand ca', 'cand sel', 'cand cand-m sel', 'cand ca sel', 'wkp', 'wk-key'].map(p => ['echo ' + p, 4.5] as [string, number]),
+    ...['', ' cand-m', ' ca', ' sel', ' cand-m sel', ' ca sel'].map(p => ['corfu cand' + p, 4.5] as [string, number]),
+    ['avy', 4.5], ['ln', 3], ['ln cl', 4.5],
+  ];
+  const weak: string[] = [];
+  for (const theme of ['light', 'dark'] as const) {
+    const look = (key: string, least: number) => {
+      const f = D.resolveFace(key, theme), c = contrast(f.fg, f.bg);
+      if (c < least) weak.push(`${theme}: ${key} ${f.fg} on ${f.bg} is ${c.toFixed(1)}, not ${least}`);
+    };
+    for (const [area, least] of AREAS) for (const t of text) look(`default ${t} ${area}`, least);
+    for (const [key, least] of PAIRS) look('default ' + key, least);
+    const pal = D.PALETTE[theme];
+    for (const k of Object.keys(pal)) if (/^cursor(-(?!fg|secondary)|$)|^bell$/.test(k)) {
+      const c = contrast(pal['cursor-fg'], pal[k]);
+      if (c < 4.5) weak.push(`${theme}: the letter on ${k} is ${c.toFixed(1)}`);
+    }
+  }
+  assert.deepEqual(weak, []);
+});
+
+test('the letter under the cursor has the theme\'s own colour in every state', async () => {
+  await show('d-cursor.txt', 'text-mode', 'word', 1);
+  try {
+    for (const theme of ['light', 'dark'] as const) {
+      ev(`(load-theme '${theme === 'dark' ? 'modus-vivendi-tinted' : 'modus-operandi-tinted'})`);
+      for (const [state, command] of [['normal', 'evil-normal-state'], ['emacs', 'evil-emacs-state'], ['insert', 'evil-insert-state'], ['replace', 'evil-replace-state']]) {
+        ev(`(${command})`);
+        const c = draw().cursor!;
+        assert.equal(c.color, D.PALETTE[theme]['cursor-' + state], state);
+        assert.equal(c.fg, D.PALETTE[theme]['cursor-fg'], `${theme}, ${state}`);
+      }
+    }
+  } finally { ev('(evil-normal-state)'); ev('(disable-theme)'); }
+});
+
 test('FACES mirror the page and mode stylesheets, including unified and side-by-side diffs', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const at = html.indexOf('\n<style>'), style = html.slice(at, html.indexOf('</style>', at));   // the page's own sheet, after the skeleton's
@@ -1181,7 +1252,8 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     '.kw': 'kw', '.fn': 'fn', '.st': 'st', '.dc': 'dc', '.cm': 'cm', '.co': 'co', '.nu': 'nu', '.qu': 'qu', '.pa': 'pa', '.ty': 'ty', '.bi': 'bi', '.pr': 'pr',
     '.scheme-result': 'scheme-result', '.scheme-error': 'scheme-error',
     '.pa.d0': 'pa.d0', '.pa.d1': 'pa.d1', '.pa.d2': 'pa.d2', '.pa.d3': 'pa.d3', '.pa.d4': 'pa.d4', '.pa.d5': 'pa.d5',
-    '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px', '.avy': 'avy', '#snipe div': 'snipe',
+    '.rg': 'rg', '.lz': 'lz', '.im': 'im', '.pm': 'pm', '.px': 'px',
+    '#frame .rg': 'rg', '#frame .lz': 'lz', '#frame .im': 'im', '#frame .pm': 'pm', '#frame .px': 'px', '#frame .cursor-secondary': 'cursor-secondary', '.avy': 'avy',
     '#frame .inline-image-note': 'inline-image-note', '#frame .writing-mark': 'writing-mark',
     '.cursor-secondary': 'cursor-secondary',
     '.win.selected .ln.cl': 'cl', '.ln.pulse': 'pulse', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
@@ -1190,7 +1262,7 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     '.ml-tag[data-state="operator"]': 'ml-tag.operator', '.ml-tag[data-state="motion"]': 'ml-tag.motion', '.ml-tag[data-state="emacs"]': 'ml-tag.emacs',
     '.ml-state': 'ml-state', '.ml-name': 'ml-name', '.win:not(.selected) .ml-name': 'ml-name.inactive', '.ml-pos': 'ml-pos', '.ml-mode': 'ml-mode',
     '.ml-extra': 'ml-extra', '.ml-cmd': 'ml-cmd', '#echo .prompt': 'prompt', '#echo .cc': 'cc', '#echo .flash': 'flash',
-    '#echo .cand.sel': 'cand.sel', '#echo .cand .cl b': 'cand-m', '#echo .cand .ca': 'ca', '#echo .cand.sel .ca': 'ca.sel',
+    '#echo .cand.sel': 'cand.sel', '#echo .cand .cl b': 'cand-m', '#echo .cand .ca': 'ca', '#echo .cand.sel .ca': 'ca.sel', '#echo .cand.sel .cl b': 'cand-m.sel',
     '#echo .wkp': 'wkp', '#echo .wk kbd': 'wk-key',
   };
   const fromCss: Record<string, Spec> = {};
@@ -1206,8 +1278,8 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     if (m) add(m[1], sp);
   }
   /* The default and area faces, the popup's background, and the sync, job and inline ghost
-     faces (in frame styles outside the sheets parsed above). */
-  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost']);
+     faces (in frame styles outside the sheets parsed above); the page draws a snipe match as a box over the text. */
+  const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost', 'snipe']);
   for (const [k, spec] of Object.entries(D.FACES)) {
     if (CELL_ONLY.has(k)) continue;
     assert.ok(fromCss[k], `FACES.${k} has a rule in the stylesheets`);
@@ -1215,4 +1287,141 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     assert.deepEqual(mine, css, `FACES.${k}`);
   }
   for (const k of Object.keys(fromCss)) assert.ok(D.FACES[k], `the class ${k} has a face`);
+});
+
+/* Six words to a line of 40 columns: each line but the last takes WRAPS rows. */
+const wrapping = (count: number, words: number) =>
+  Array.from({ length: count }, (_, i) => `line${i} ` + Array.from({ length: words }, (_, j) => `word${j}`).join(' ')).join('\n') + '\n';
+
+test('scrolling to a line which wraps past the window stops at that line', async () => {
+  const old = size;
+  try {
+    size = { cols: 20, rows: 4 };
+    const b = await show('tall-line.txt', 'text-mode', '\na b\n' + 'long words '.repeat(12) + '\nafter\nthe end\n');
+    draw();
+    b.pt = b.text.indexOf('after') - 40;
+    const m = draw();
+    assert.equal(E.sel.start, b.text.indexOf('long'), 'the line with point is the first one, not one after it');
+    assert.ok(m.cursor, 'the cursor is on the screen');
+  } finally { size = old; }
+});
+
+test('zz puts a point among wrapped lines in the middle of the window', async () => {
+  const old = size;
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-center.txt', 'text-mode', wrapping(30, 22));
+    b.pt = Ed.lineStartB(b, 15);
+    draw();
+    await keys('z z');
+    const y = draw().cursor!.y;
+    assert.ok(y >= 3 && y <= 6, `row ${y} of 12`);
+    await keys('z b');
+    assert.ok(draw().cursor!.y >= 8, 'zb still puts it at the bottom');
+  } finally { size = old; }
+});
+
+test('the wheel scrolls back over wrapped lines and takes point along', async () => {
+  const old = size;
+  const wheel = (dy: number) => { D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy }); draw(); return Ed.lineNoB(E.current, E.sel.start); };
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-wheel.txt', 'text-mode', wrapping(40, 22), 0);
+    b.pt = Ed.lineStartB(b, 20);
+    draw(); await keys('z b'); draw();
+    const from = Ed.lineNoB(b, E.sel.start);
+    assert.equal(wheel(-1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(model!.cursor, 'point is on the screen');
+    const p = b.pt;
+    assert.equal(wheel(1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(b.pt >= E.sel.start && b.pt >= p, 'point stays on the shown text');
+  } finally { size = old; }
+});
+
+test('the wheel leaves a point which stays on the screen beside folded text alone', async () => {
+  const b = await show('fold-wheel.md', 'markdown-mode', Array.from({ length: 30 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  await keys('z M');
+  b.pt = b.text.indexOf('# H9\n'); draw();
+  D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy: 1 }); draw();
+  assert.equal(E.sel.start, b.text.indexOf('# H3\n'));
+  assert.equal(b.pt, b.text.indexOf('# H9\n'));
+});
+
+test('the completion popup never covers the line it completes', async () => {
+  for (const pos of [0, 5, 7, 9, 14]) {
+    await show('popup-room.txt', 'text-mode', '\n'.repeat(pos) + 'al\n' + '\n'.repeat(20), pos + 2);
+    E.corfu = { start: pos, prefix: 'al', cands: Array.from({ length: 12 }, (_, i) => ({ text: 'alpha' + i, ann: '' })), index: 11, scroll: 0 };
+    const m = draw();
+    assert.match(row(m, m.cursor!.y), /^al +$/, `on row ${m.cursor!.y}`);
+    assert.match(rows(m).join('\n'), / alpha11 /, 'the selected candidate is shown');
+    E.corfu = null;
+  }
+});
+
+test('the completion popup keeps its place over tabs and wide characters', async () => {
+  const popup = async (name: string, below: string) => {
+    await show(name, 'text-mode', 'xxxx al\n' + below, 7);
+    E.corfu = { start: 5, prefix: 'al', cands: [{ text: 'alpha', ann: '' }], index: 0, scroll: 0 };
+    const m = draw(); E.corfu = null;
+    return row(m, 1);
+  };
+  const box = ' alpha' + ' '.repeat(14);
+  assert.equal(await popup('popup-tabs.txt', '\t\t\t\tcode'), ' '.repeat(5) + box + ' '.repeat(7) + 'code' + ' '.repeat(24));
+  // A cluster of four cells cut on either side leaves blanks; the ones beside it stay.
+  assert.equal(await popup('popup-wide.txt', 'ab' + '👩‍💻'.repeat(8) + 'z'), 'ab   ' + box + ' ' + '👩‍💻'.repeat(2) + 'z' + ' '.repeat(25));
+});
+
+test('a segment ends after a character terminals draw at different widths', async () => {
+  await show('clusters.txt', 'text-mode', 'ab 👩‍💻 cd 日本 éf 🇩🇪x');
+  const m = draw();
+  assert.deepEqual(m.lines[0].map(s => [s.x, s.text.trimEnd()]).slice(0, 3), [[0, 'ab 👩‍💻'], [7, ' cd 日本 éf 🇩🇪'], [23, 'x']]);
+});
+
+test('a tab in a candidate or a message shows as a blank', async () => {
+  await show('tabbed-list.txt', 'text-mode', 'all:\n\tcc one\n\tcc two\n');
+  await keys('M-x'); await type('consult-line\n'); await type('cc');
+  const m = draw();
+  assert.match(rows(m).join('\n'), /\n 3  cc two +$/);
+  await keys('C-g');
+  Ed.message('a\tb');
+  assert.match(row(draw(), 15), /^a b +$/);
+});
+
+test('the mode line measures the text which can be shown', async () => {
+  const at = () => / (All|Top|Bot|\d+%) /.exec(row(draw(), 14))![1];
+  const b = await show('percent.md', 'markdown-mode', Array.from({ length: 9 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  assert.equal(at(), 'Top');
+  await keys('z M');
+  assert.equal(at(), 'All', 'every headline is on the screen');
+  await keys('z R');
+  ev('(narrow-to-region 400 430)');
+  assert.equal(at(), 'All', 'all of the narrowed text is on the screen');
+  ev('(widen)');
+  for (const [lines, place] of [[14, 'All'], [40, 'Bot']] as const) {
+    ev(`(narrow-to-region 1 ${Ed.lineStartB(b, lines + 1) + 1})`);
+    E.sel.start = Ed.lineStartB(b, lines - 13); b.pt = Ed.lineStartB(b, lines);
+    assert.equal(at(), place, `the last of ${lines} whole lines is on the last row`);
+    ev('(widen)');
+  }
+  b.pt = b.rope.length;
+  assert.equal(at(), 'Bot');
+});
+
+test('saving a buffer clears its mark in a frame which is not selected', async () => {
+  const b = await show('two-frames', 'text-mode', 'text\n');
+  let passive!: Model;
+  const other = Ed.makeFrame(null, { buffer: b, backend: { size: backend.size, draw(m: Model) { passive = m; } } });
+  try {
+    Ed.selectFrame(frame);
+    for (const [modified, readOnly, mark] of [[true, false, '**'], [false, false, '--'], [false, true, '%%']] as const) {
+      b.modified = modified; b.readOnly = readOnly;
+      draw();
+      for (const m of [model!, passive]) assert.ok(row(m, 14).includes(`${mark}  two-frames`), row(m, 14));
+    }
+  } finally {
+    b.readOnly = false;
+    Ed.deleteFrame(other);
+  }
 });

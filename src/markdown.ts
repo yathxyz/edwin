@@ -46,7 +46,7 @@ const FENCE_NAME = 'notes-fence-regexp';
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
-  'notes-inline-link-regexp': '(?<!!)\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\)',
+  'notes-inline-link-regexp': '(?<!!)\\[((?:\\\\.|[^\\\\\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)',
   'notes-anchor-regexp': '(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$',
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
@@ -1268,12 +1268,17 @@ function gotoHeading(b: EdBuffer, id: string) {
   if (pos >= 0) { b.pt = pos; Ed.revealFold(b, pos); return; }
   signal('user-error', 'No heading with anchor #' + id);
 }
+/* A link's target: blanks and parentheses would end it, and a % that starts no byte could not be decoded. */
+D('%markdown-encode-link', 'TARGET', 'TARGET as an inline link holds it, percent-encoded where it must be.', ([target]: SchemeValue[]) =>
+  str(target).replace(/[\s()]|%(?![\da-f]{2})/gi, c => c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
+/* A link written by hand can hold a % that encodes nothing. */
+const decodeLink = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 async function openLink(target: string) {
-  if (/^brain:/i.test(target)) { await Brain.open(decodeURIComponent(target.slice(6))); return; }
+  if (/^brain:/i.test(target)) { await Brain.open(decodeLink(target.slice(6))); return; }
   if (/^(?:https?|mailto|ftp):/i.test(target)) { Ed.message(Ed.openUrl(target) || 'Opened ' + target); return; }
   const hash = target.indexOf('#'), b = cur();
-  const anchor = hash < 0 ? null : decodeURIComponent(target.slice(hash + 1));
-  const dest = decodeURIComponent(hash < 0 ? target : target.slice(0, hash));
+  const anchor = hash < 0 ? null : decodeLink(target.slice(hash + 1));
+  const dest = decodeLink(hash < 0 ? target : target.slice(0, hash));
   let visited: unknown = b;
   if (dest) {
     const file = b.file, remote = H.remoteFiles;

@@ -474,9 +474,16 @@ edwind when none answers, as `emacsclient -a ''` starts an Emacs daemon. Both ar
   shell quoting and places `-o BatchMode=yes` before the override's SSH options.
 - **Names.** A FILE argument that is not a path on this machine (not `/…`, `~…`, `./…` or `../…`) is a note on
   the remote host, named as under its notes directory (`journal.md`, `projects/edwin.md`); `./draft.txt` is a file
-  here, and so is a full path, even when this machine has a notes directory at the same path. Inside, a full path under the remote notes directory is a note there; other names are files on this
-  machine (DT1).
+  here, and so is a full path, even when this machine has a notes directory at the same path. Inside, a full
+  path under the remote notes directory is a note there.
   On Windows absolute drive paths, backslash-rooted paths, and `.\` or `..\` prefixes also name local files.
+- **This machine.** The Scheme in the frame is the remote edwind's, so the frame has a small host of its own
+  (`remoteFrameHost` in `native/js/host-native.ts`). Of this machine's files it reads and saves those named on the
+  command line or dropped on the window, under the name given. It opens no directory, no other name, and nothing of
+  Edwin's own state or configuration; a plain `edwin` does. Scheme writes the clipboard only while a key or click is
+  handled, the program then says on the last row how many lines, and Scheme never reads it; the window's paste key
+  and middle button paste as a terminal does. A link's address is copied instead of opened. Recent files, histories,
+  layouts and the text size last for the session. `~/.config/edwin` is not read, and no program or module runs.
 - **The connection.** The start waits up to 30 s for the remote edwind to answer (a ping before hello, which
   draws an error reply and proves the whole path; since 2026-11-13 a local edwind is asked the same way) and otherwise exits with status 1 and ssh's reason ("Could not
   resolve hostname", "open failed: connect failed"), before the terminal or a window is taken. On Windows
@@ -1008,8 +1015,7 @@ builds on. It replaces the plan's git-spawn-native.
     proc-frame-api's `run` will.
 - **Not in it:** no pseudo-terminal (a shell's or a REPL's own terminal), no `Ed.proc` and no refusal under image
   replay or in web frames (proc-frame-api), no Scheme `make-process` (declined), and nothing in edwind, which
-  still never spawns (R4.45). Processes are the desktop program's only; a `--remote` frame's children run on its
-  own machine. No detached spawn: every child is ended with the program, so an opener that waits for its viewer
+  still never spawns (R4.45). Processes are the desktop program's only; a `--remote` frame has none. No detached spawn: every child is ended with the program, so an opener that waits for its viewer
   (bib-open-external) needs one of its own. No new check in nix/checks.nix: the tests are the package's cargo tests, which `nix build .#edwin`
   runs.
 - **Checked by** `nix build .#edwin` on ex44: unit tests 17 passed (13 in `proc::tests`), `tests/gui.rs` 5 passed
@@ -1185,8 +1191,7 @@ user unit loaded no credentials. This is the one way every area extends the desk
 ## Ed.proc: child processes for the core's TypeScript (done)
 
 Asked 2026-11-15 (the Emacs-to-Edwin plan, package `proc-frame-api`, on proc-host-spawn; owner decision 1: child
-processes from the TypeScript core only, never from image-replayed Scheme, and a `--remote` frame's on its own
-machine). `src/proc.ts` is the one way the core starts a program: compile, grep, shell commands, git, jj,
+processes from the TypeScript core only, never from image-replayed Scheme; a `--remote` frame has none). `src/proc.ts` is the one way the core starts a program: compile, grep, shell commands, git, jj,
 formatters and language servers will all call it, from TypeScript.
 
 - **`Ed.proc.spawn(argv, {cwd, env, timeout, maxBytes, lossy, merge, onOut, onErr})`** starts a child and gives
@@ -9261,7 +9266,7 @@ Build and run (the prebuilt V8 is downloaded by the `v8` crate's build script, o
   block, bar, underline) and its colour by OSC 12. The theme follows the background colour the terminal reports
   (OSC 11), else `COLORFGBG`, else dark (`EDWIN_THEME=dark|light` overrides); `EDWIN_DEFAULT_COLORS=1` draws the
   default face in the terminal's own colours. Kills and yanks go to the system clipboard by OSC 52, which reaches it
-  over SSH too (`EDWIN_OSC52=0` stops it). Mouse (SGR 1006): a click sets point and selects a window, a drag marks
+  over SSH too (`EDWIN_OSC52=0` stops it); in a `--remote` frame, only while a key or click is handled. Mouse (SGR 1006): a click sets point and selects a window, a drag marks
   a region, the wheel scrolls three lines. Bracketed paste arrives as one insertion; focus events change the cursor.
   Terminal `p`, `"+p`, `"*p` and `C-y` use Edwin's registers or kill ring (Vim Normal `C-y` scrolls);
   Edwin does not query OSC 52. If the terminal emulator handles `Shift-Insert`, `C-S-v` or middle click as a

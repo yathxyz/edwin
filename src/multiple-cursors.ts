@@ -429,7 +429,8 @@ class CursorDraft {
     const b = this.b;
     if (command) {
       if (!E.keepMark && active && !b.visual && this.ops.length) b.markActive = false;
-      if (!Ed.hooks.cursorPostPoint?.(E.thisCommand, b)) Ed.hooks.clampPoint?.(b);
+      // In Visual state point may stand on the line break, as after v $.
+      if (!Ed.hooks.cursorPostPoint?.(E.thisCommand, b) && !b.visual) Ed.hooks.clampPoint?.(b);
     }
     const p = readPosition(b);
     const ops = this.ops;

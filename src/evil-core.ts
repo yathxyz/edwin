@@ -15,7 +15,7 @@ const chr = L.chr;
 const { D, CMD, alias } = L;
 const get = (s: SchemeValue, p: string) => L.prop(s, p);
 const put = <T extends SchemeValue>(name: string, p: string, v: T) => L.put(intern(name), p, v);
-const { bol, eol, column, lineNo, posAtColumn, lastLineStart, lineStartOf } = Ed;
+const { bol, eol, column, lineNo, posAtColumn, lineStartOf } = Ed;
 const KM = (name: string) => { const v = L.get(name); return v instanceof Ed.Keymap ? v : null; };
 const defvar = L.defvar;
 type EvilVisualType = 'char' | 'line' | 'block';
@@ -27,7 +27,7 @@ Ed.onFrameEvent(ev => { if (ev.type === 'input-target-invalidated') insertOrigin
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number; toEol: boolean }
 const blockToEol = new WeakSet<EdBuffer>();
 /* The last change, for dot repeat (E.dotLast). */
-interface EvilDot { pre: string[]; keys: string[]; count: number | null; reg: string | null }
+interface EvilDot { vis: EvilVisShape | null; keys: string[]; count: number | null; reg: string | null }
 
 E.evil = true;
 E.registers = {}; E.search = { pattern: null, dir: 1 };
@@ -81,6 +81,12 @@ function setState(b: EdBuffer, s: EdEvilState) {
   else if (old && ECHO[old] && E.echo === ECHO[old]) E.echo = '';
   runStateHook(s, 'entry');
 }
+/* Start of the last line that holds text. The newline at the end of the text, or of a narrowed part of it, begins no
+   line of its own, unless the text goes on with an empty line there. */
+function lastRowStart(b: EdBuffer) {
+  const t = b.rope, { s, e } = b.restriction ?? { s: 0, e: t.length };
+  return bol(t, e > s && t.at(e - 1) === '\n' && t.at(e) !== '\n' ? e - 1 : e);
+}
 function clampNormal(b: EdBuffer) {
   const t = b.rope;
   // A missed search can preserve a restored non-index point. It is not a
@@ -92,9 +98,9 @@ function clampNormal(b: EdBuffer) {
     const o = Ed.listOccurrence(b);
     if (o && b.pt === o.base + o.lo - o.start) return;
   }
-  if (b.pt === t.length && t.length && t.at(t.length - 1) === '\n') b.pt = bol(t, t.length - 1);
+  if (b.pt === (b.restriction?.e ?? t.length) && lastRowStart(b) < bol(t, b.pt)) b.pt = lastRowStart(b);
   let p = graphemeEdge(b, b.pt, false);
-  if ((p === t.length || t.charCodeAt(p) === 10 || t.charCodeAt(p) === 13 && t.charCodeAt(p + 1) === 10) &&
+  if ((p === (b.restriction?.e ?? t.length) || t.charCodeAt(p) === 10 || t.charCodeAt(p) === 13 && t.charCodeAt(p + 1) === 10) &&
       p > Math.max(b.restriction?.s ?? 0, bol(t, p))) p = graphemeEdge(b, p - 1, false);
   b.pt = Ed.clampPoint(b, p);
 }
@@ -236,7 +242,8 @@ D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Cal
   const b = cur(), value = str(text), kind = yankKind(type), key = regKey(r);
   checkYankRegister(key);
   return () => {
-    if (key !== '_') publishYank(b, () => storeYank(b, value, kind, key, true));
+    // A deletion of nothing leaves the registers alone.
+    if (key !== '_' && (value || kind === 'line')) publishYank(b, () => storeYank(b, value, kind, key, true));
     return false;
   };
 });
@@ -412,7 +419,7 @@ D('evil--list-line-delete-start', 'BEG END', 'Include the preceding line break o
 function lineRange(b: EdBuffer, count: number | null, editing: boolean): EdRange {
   const range = editing && listWholeLines(b, b.pt, b.pt, count || 1);
   if (range) return [...range, 'line'];
-  const t = b.rope, beg = bol(t, b.pt);
+  const t = b.rope, beg = Ed.clampPoint(b, bol(t, b.pt));
   let end = beg;
   for (let i = 0; i < (count || 1); i++) { const e = lineEndWithFold(b, eol(t, end)); end = Ed.clampPoint(b, e < t.length ? e + 1 : e); if (e >= (b.restriction?.e ?? t.length)) break; }
   return [beg, end, 'line'];
@@ -523,6 +530,14 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     return;
   }
 }
+/* Vim's :help d-special: d over several lines with only blanks before its start and after its end deletes whole lines. */
+function wholeLineDelete(b: EdBuffer, range: EdRange, forced: string | null, opSym: SchemeValue, editing: boolean): EdRange {
+  const t = b.rope, [s, e, type] = range;
+  if (opSym !== intern('evil-delete') || forced !== null || type === 'line' || type === 'block' || s > firstNonBlank(t, s)) return range;
+  const end = Ed.physicalContentEnd(t, eol(t, e));
+  let k = e; while (k < end && (t.at(k) === ' ' || t.at(k) === '\t')) k++;
+  return k === end && lineNo(t, s) < lineNo(t, e) ? normalize(b, s, e, 'line', editing) : range;
+}
 let operatorMotionPublication: SchemeValue = false;
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
@@ -554,7 +569,8 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
     let type = r[2] instanceof Sym ? r[2].name : 'exclusive';
     if (forced === 'line') type = 'line'; else if (forced === 'char' && type === 'line') type = 'exclusive';
     const [s, e] = [(r[0] as number) - 1, (r[1] as number) - 1];
-    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing) : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
+    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing)
+      : wholeLineDelete(b, [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type], forced, opSym, editing);
   }
   const savedType = L.get('evil-this-type'), savedPublication = L.get('evil--motion-publication');
   let dyn: SchemeValue, publication: SchemeValue;
@@ -574,7 +590,7 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
   else if (forced === 'block') type = 'block';
   else if (forced === 'char') type = type === 'line' ? 'exclusive' : type === 'exclusive' ? 'inclusive' : 'exclusive';
   if (type === 'block') E.blockCols = null;
-  const range = normalize(b, start, end, type, editing);
+  const range = wholeLineDelete(b, normalize(b, start, end, type, editing), forced, opSym, editing);
   if (publication !== true && !globalThis.EdCursors?.secondary()) operatorMotionPublication = publication;
   return range;
 }
@@ -636,6 +652,12 @@ D('grapheme-offset-position', 'POSITION COUNT LIMIT [EXACT?]', 'Walk COUNT graph
   }
   return p + 1;
 });
+D('evil--overwrite-characters', 'STRING CHAR', 'STRING with every grapheme but the line breaks replaced by CHAR.', ([text, c]: SchemeValue[]) => {
+  let out = '';
+  for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(str(text)))
+    out += segment.endsWith('\n') ? segment : chr(c);
+  return out;
+});
 function scanCells(t: EdText, p: number, end: number, col: number, goal: number, stop = end, roundUp = false): [number, number] {
   let segments: Iterator<Intl.SegmentData> | undefined;
   while (p < end && p < stop && col < goal) {
@@ -662,7 +684,8 @@ function blockSpan(t: EdText, ls: number, le: number, c1: number, c2: number): [
 }
 function visualBounds(b: EdBuffer): EdRange {
   const t = b.rope, a = b.mark ?? b.pt, p = b.pt, s = Math.min(a, p), e = Math.max(a, p);
-  if (b.visual === 'line') return [bol(t, s), Math.min(t.length, lineEndWithFold(b, eol(t, e)) + 1), 'line'];
+  if (b.visual === 'line')
+    return [Ed.clampPoint(b, bol(t, s)), Ed.clampPoint(b, Math.min(t.length, lineEndWithFold(b, eol(t, e)) + 1)), 'line'];
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
@@ -674,7 +697,7 @@ function visualBounds(b: EdBuffer): EdRange {
     E.blockCols = { buffer: b, beg, end, c1, c2, l1, l2 };
     return [beg, Math.max(beg, end), 'block'];
   }
-  return [graphemeEdge(b, s, false), graphemeEdge(b, e, true), 'inclusive'];
+  return [graphemeEdge(b, s, false), Ed.clampPoint(b, graphemeEdge(b, e, true)), 'inclusive'];
 }
 function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number): EdRange {
   E.blockCols = null;
@@ -700,6 +723,9 @@ function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
   const first = Math.min(b.pt, b.mark ?? b.pt), last = Math.max(b.pt, b.mark ?? b.pt);
   const whole = editing && b.visual === 'line' && listWholeLines(b, first, last);
   const r: EdRange = whole ? [...whole, 'line'] : visualBounds(b);
+  // v$ on the last line stops before the final newline: there is no next line to join.
+  if (b.visual === 'char' && r[1] === (b.restriction?.e ?? b.rope.length) && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
+    r[1] = Math.max(r[0], Ed.physicalContentEnd(b.rope, r[1] - 1));
   if (exit) setState(b, 'normal');
   return r;
 }
@@ -707,6 +733,19 @@ function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
   b.lastVisual = selection;
+  leftVisual = { b, ver: b.ver, ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
+}
+/* A command that leaves Visual state and changes the text keeps the lines and columns that were selected, as in Vim:
+   after V j > the marks < and > are on both lines. From then on they move with the text. */
+let leftVisual: { b: EdBuffer; ver: number; ends: [string, number, number][] } | null = null;
+function settleVisual(b: EdBuffer, failed: unknown) {
+  if (leftVisual?.b !== b) return;
+  const { ver, ends } = leftVisual, t = b.rope;
+  leftVisual = null;
+  if (!failed && b.ver !== ver) for (const [k, line, col] of ends) {
+    const s = lineStartOf(t, Math.min(line, lineNo(t, t.length)));
+    b.marks[k] = graphemeEdge(b, Math.min(s + col, eol(t, s)), false);
+  }
 }
 function exitVisual(b: EdBuffer) {
   if (!b.visual) return;
@@ -743,7 +782,11 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
     return signal('user-error', 'The previous fence selection is no longer here');
   }
   if (stateOf(b) === 'visual') exitVisual(b);
-  b.mark = Math.min(v.mark, b.rope.length); b.pt = Math.min(v.pt, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
+  // The marks < and > moved with the text since; those of the other cursors are not kept.
+  let lo = Math.min(v.mark, v.pt), hi = Math.max(v.mark, v.pt);
+  if (!globalThis.EdCursors?.replaying()) { lo = b.marks['<'] ?? lo; hi = b.marks['>'] ?? hi; }
+  if (v.pt < v.mark) [lo, hi] = [hi, lo];
+  b.mark = Math.min(lo, b.rope.length); b.pt = Math.min(hi, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
 });
 D('evil-visual-range', '[KEEP]', 'Selection as (BEG END TYPE). Leave Visual state unless KEEP is true.', ([keep]: SchemeValue[]) => {
@@ -856,8 +899,9 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     const ch = chr(L.get('last-command-event'));
     if (ch === null || ch === undefined) return false;
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
-      if (b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' && ch !== '\n') { E.ins && E.ins.replaced.push(b.rope.at(b.pt)!); Ed.deleteText(b, b.pt, b.pt + 1); }
-      else E.ins && E.ins.replaced.push(null);
+      const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
+      if (E.ins) E.ins.replaced.push(over > b.pt ? b.rope.slice(b.pt, over) : null);
+      if (over > b.pt) Ed.deleteText(b, b.pt, over);
       Ed.insertText(b, ch);
     }
     return false;
@@ -867,9 +911,11 @@ CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore t
   const b = cur();
   if (b.pt <= 0) return false;
   const old = E.ins && E.ins.replaced.length ? E.ins.replaced.pop() : undefined;
-  if (old === undefined) { b.pt--; return false; }
-  Ed.deleteText(b, b.pt - 1, b.pt);
-  if (old !== null) { Ed.insertText(b, old); b.pt--; }
+  if (old === undefined) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
+  // The typed character, which may be a surrogate pair.
+  const from = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
+  Ed.deleteText(b, from, b.pt);
+  if (old !== null) { Ed.insertText(b, old); b.pt = from; }
   return false;
 });
 
@@ -930,16 +976,36 @@ H.cursorPostPoint = (def, b) => {
   if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins) return false;
   const end = eol(b.rope, b.pt);
   if (def === intern('evil-end-of-line') || (b.pt === end - 1 && def === intern('evil-append'))) b.pt = end;
+  // A put leaves point on its last character; typing goes on after it.
+  else if ((def === intern('evil-paste-after') || def === intern('evil-paste-before')) && b.pt < end && b.pt === b.marks[']']) b.pt = graphemeEdge(b, b.pt, true);
   return true;
 };
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };
-function visualPrefix(v: EvilVisShape | null) {
-  if (!v) return [];
-  const digits = (n: number) => String(n).split('');
-  if (v.type === 'line') return ['V', ...(v.lines > 1 ? [...digits(v.lines - 1), 'j'] : [])];
-  if (v.type === 'block') return ['C-v', ...(v.lines > 1 ? [...digits(v.lines - 1), 'j'] : []), ...(v.toEol ? ['$'] : v.width > 1 ? [...digits(v.width - 1), 'l'] : [])];
-  if (v.lines === 1) return ['v', ...(v.chars > 1 ? [...digits(v.chars - 1), 'l'] : [])];
-  return ['v', ...digits(v.lines - 1), 'j', ...digits(v.endCol + 1), '|'];
+/* The keys that select V's shape again from point, or as much of it as the lines there hold. */
+function visualKeys(b: EdBuffer, v: EvilVisShape) {
+  const t = b.rope, first = lineNo(t, b.pt), last = lineNo(t, lastRowStart(b));
+  let down = Math.min(v.lines - 1, last - first);
+  const move = (n: number, key: string) => n > 0 ? [...String(n).split(''), key] : [];
+  if (v.type === 'line') return ['V', ...move(down, 'j')];
+  const enter = v.type === 'block' ? 'C-v' : 'v';
+  if (v.toEol) return [enter, ...move(down, 'j'), '$'];
+  if (v.type === 'char' && v.lines > 1) return ['v', ...move(down, 'j'), ...move(v.endCol + 1, '|')];
+  const line = (n: number) => { const s = lineStartOf(t, n); return [s, Ed.physicalContentEnd(t, eol(t, s))] as const; };
+  /* The steps right from P on line N, at most MAX of them, up to the cell column RIGHT. */
+  const along = (n: number, p: number, max: number, right = Infinity) => {
+    const [s, e] = line(n), stop = right === Infinity ? e : scanCells(t, s, e, 0, right)[0];
+    let k = 0;
+    for (let q = graphemeEdge(b, p, true); k < max && q <= stop && q < e; q = graphemeEdge(b, q, true)) k++;
+    return k;
+  };
+  if (v.type === 'char') return ['v', ...move(along(first, b.pt, v.chars - 1), 'l')];
+  const left = cellColumn(t, b.pt), right = left + v.width - 1, cells = (n: number) => cellColumn(t, line(n)[1]);
+  // Lines that end before the block hold none of it, and a corner there would turn it round.
+  while (down && cells(first + down) <= left) down--;
+  const low = first + down, wide = cells(low);
+  if (wide > right || wide >= cells(first))
+    return ['C-v', ...move(down, 'j'), ...move(along(low, scanCells(t, ...line(low), 0, left)[0], Infinity, right), 'l')];
+  return ['C-v', ...move(along(first, b.pt, Infinity, right), 'l'), 'o', ...move(down, 'j')];
 }
 function finishDot(c: NonNullable<EdState['dotCand']>): EvilDot {
   const keys = c.keys; let i = 0, count = '', reg: string | null = null;
@@ -948,7 +1014,7 @@ function finishDot(c: NonNullable<EdState['dotCand']>): EvilDot {
     if (/^[1-9]$/.test(keys[i]) || (count && /^[0-9]$/.test(keys[i]))) { count += keys[i++]; continue; }
     break;
   }
-  return { pre: c.startState === 'visual' ? visualPrefix(c.vis as EvilVisShape | null) : [], keys: keys.slice(i), count: count ? +count : null, reg };
+  return { vis: c.startState === 'visual' ? c.vis as EvilVisShape | null : null, keys: keys.slice(i), count: count ? +count : null, reg };
 }
 // Operators consume <R> before running, but a list write can still be
 // refused after the operator returns. Keep the prior selection until then.
@@ -983,8 +1049,10 @@ H.preCommand = (def, b) => {
       let chars = 1;
       if (b.visual === 'char' && lines === 1)
         for (let p = s; p < e; p = graphemeEdge(owner, p, true)) chars++;
+      // Up to the far side of a wide character, not to its first cell.
+      const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
       E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
-        width: b.visual === 'block' ? Math.abs(cellColumn(t, pt) - cellColumn(t, mark!)) + 1 : 0, toEol: blockToEol.has(owner) };
+        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: b.visual === 'block' ? blockToEol.has(owner) : b.visual === 'char' && e >= Ed.physicalContentEnd(t, eol(t, e)) };
     }
   }
   // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
@@ -1025,6 +1093,7 @@ H.postCommand = (def, b, failed) => {
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
   }
   if (E.depth > 0) return;
+  settleVisual(b, failed);
   const publication = operatorMotionPublication; operatorMotionPublication = false;
   if (!failed && publication) L.apply(publication);
   finishVisual?.(failed); finishVisual = undefined;
@@ -1064,7 +1133,7 @@ CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT re
   if (!d) signal('user-error', 'Nothing to repeat');
   const n = count === false ? d.count : count as number;
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
-  const keys = [...d.pre, ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
+  const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };
   Ed.unreadKeys(keys);
   return false;
@@ -1242,7 +1311,7 @@ function cclass(ch: string | undefined, big: boolean) {
 }
 D('evil--class', 'CHAR &optional BIG', 'Syntax class of CHAR for word motions: 0 blank, 1 word, 2 punctuation, 3 newline, 4 none.',
   ([c, big]: SchemeValue[]) => cclass(chr(c) ?? undefined, truthy(big)));
-D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
+D('evil--last-line-position', '', 'Start of the last line that holds text.', () => lastRowStart(cur()) + 1);
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
 /* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
    by its mode's quotes and comment-syntax, so that % passes over a bracket in a string or a comment (B11); null
@@ -1540,7 +1609,7 @@ D('evil--publish-range-markers!', 'BEG END [COPY]', 'Set the inclusive yank or p
 D('evil--end-of-line-or-fold', '', 'Move point to the end of the line, or of the closed fold that starts there.', () => {
   const b = cur(); let e = eol(b.rope, b.pt);
   if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
-  b.pt = e; return false;
+  b.pt = Ed.clampPoint(b, e); return false;
 });
 D('evil-first-non-blank-position', '&optional POS', 'Position of the first non-blank character on the line of POS.', ([p]: SchemeValue[]) => { const b = cur(); return firstNonBlank(b.rope, L.absent(p) ? b.pt : num(p) - 1) + 1; });
 D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.', ([th]: SchemeValue[]) => {

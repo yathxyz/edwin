@@ -1,6 +1,6 @@
 // What a hand trained by Vim types without thinking, on the Node host with real files.
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import { freshFrame } from './frame-runtime.mts';
@@ -125,4 +125,16 @@ for (const mode of ['direct', 'gen'] as const) test(`the welcome names a key tha
     Ed.boot({ host: EdHost }); await Ed.whenIdle();
     assert.match(Ed.getBuffer('*Messages*').text, suspends ? /; M-x evil-toggle-emacs-state toggles Emacs keys/ : /; C-z toggles Emacs keys/);
   }
+});
+
+test(':w with a range writes those lines to the file named, and never the whole buffer', async () => {
+  const b = open('range.txt', 'one\ntwo\nthree\nfour\n'), part = files.resolve('part.txt');
+  await type('x'); assert.equal(b.modified, true);
+  await type(':2,3w part.txt\n');
+  assert.equal(readFileSync(part, 'utf8'), 'two\nthree\n', E.echo);
+  await type(':2w\n');
+  assert.match(E.echo, /E140/); assert.equal(b.modified, true);
+  assert.equal(readFileSync(b.file, 'utf8'), 'one\ntwo\nthree\nfour\n');
+  await type(':1,4w\n');
+  assert.equal(b.modified, false, E.echo); assert.equal(readFileSync(b.file, 'utf8'), 'ne\ntwo\nthree\nfour\n');
 });

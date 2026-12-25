@@ -515,7 +515,8 @@ impl App {
         };
         if let Some(t) = m.title.as_ref().filter(|_| self.fixed_title.is_none()) {
             if *t != self.title {
-                g.window.set_title(&format!("{t} - Edwin"));
+                // A buffer's name can hold any character; winit panics at a NUL.
+                g.window.set_title(&format!("{} - Edwin", t.replace(char::is_control, " ")));
                 self.title = t.clone();
             }
         }

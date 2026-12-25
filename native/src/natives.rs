@@ -247,13 +247,23 @@ fn installed_data_dir(
     }
 }
 
+/// TEXT for a terminal: another machine may have written part of it, and its control characters would be obeyed.
+pub fn printable(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), " ")
+}
+/// A file or a pipe gets the text as it is.
 fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let s = arg_str(scope, &args, 0);
-    let _ = std::io::stdout().write_all(s.as_bytes());
-    let _ = std::io::stdout().flush();
+    use std::io::IsTerminal;
+    let mut s = arg_str(scope, &args, 0);
+    let mut out = std::io::stdout();
+    if out.is_terminal() {
+        s = printable(&s);
+    }
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
 }
 fn eprint(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let s = arg_str(scope, &args, 0);
+    let s = printable(&arg_str(scope, &args, 0));
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
 fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {

@@ -224,7 +224,7 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
       if (error !== null) {
         if (stamp === null) warn(s, new Error(error));
         else console.warn('local-history', { error });
-      } else if (stamp === null) { // Another Edwin is writing its history.
+      } else if (stamp === null) { // Another Edwin has been writing its history for long.
         changed.add(s); schedule();
         return;
       }

@@ -226,6 +226,28 @@ test('host-native.ts: a frame of an SSH edwind runs no code of this machine', ()
   for (const local of [null, '/run/edwind.sock']) assert.deepEqual(host(local), ['proc', 'runProgram', 'modules']);
 });
 
+test('host-native.ts: a file dropped on a frame of an SSH edwind is known by its last name alone', () => {
+  const files = new Map([['/home/u/a/notes.txt', 'first'], ['/home/u/b/notes.txt', 'second'], ['/home/u/.local/state/edwin/storage.json', '{}'], ['/home/u/.profile', 'dot']]);
+  const dirs = new Set([...files.keys()].flatMap(f => f.split('/').map((_, i, all) => all.slice(0, i).join('/') || '/')));
+  const there = (p: string) => files.has(p) || dirs.has(p);
+  const ctx = vm.createContext({ EdFileCodec: { decode: (text: string) => ({ text }) }, __n: {
+    env: (k: string) => k === 'HOME' ? '/home/u' : null, cwd: () => '/home/u', edwind: () => ['ssh://box/run/edwind.sock'],
+    realpath: (p: string) => there(p) ? p : null, stat: (p: string) => there(p) ? { dir: dirs.has(p) } : null, lstat: (p: string) => there(p) ? {} : null,
+    readFileBytes: (p: string) => files.get(p) ?? null,
+  } });
+  vm.runInContext(coreSource('scheme').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const H = ctx.EdNativeHost, host = H.createHost().files, plain = /plain edwin/;
+  const read = (name: string) => host.read(name);
+  assert.throws(() => read('./notes.txt'), plain);
+  assert.deepEqual(['a/notes.txt', 'b/notes.txt', 'a/notes.txt', '.profile'].map(f => H.handOver('/home/u/' + f, true)),
+    ['./notes.txt', './notes (2).txt', './notes.txt', './.profile']);
+  assert.deepEqual(['./notes.txt', 'notes (2).txt', './.profile'].map(read), ['first', 'second', 'dot']);
+  for (const given of ['/home/u/a', '/home/u/.local/state/edwin/storage.json', '/home/u/.config/edwin/init.scm']) assert.throws(() => read(H.handOver(given, true)), plain);
+  for (const guess of ['/home/u/a/notes.txt', '~/a/notes.txt', 'a/notes.txt', 'a/../notes.txt']) assert.throws(() => read(guess), plain);
+  assert.deepEqual([...host.list()], ['./notes.txt', './notes (2).txt', './.profile']);
+});
+
 test('host-native.ts refuses an unpaired surrogate before saving a new file without a format', () => {
   let written: Buffer | undefined;
   const ctx = vm.createContext({ TextEncoder, TextDecoder, __n: {
@@ -695,11 +717,15 @@ test('save-place leaves commit messages at the top, as Vim and Emacs do', async 
   }
 });
 
+const decodeUtf8 = (bytes: Uint8Array) => {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return null; }
+};
+
 test('native state ignores corrupt entries before restoring the window font', () => {
   const ctx = vm.createContext({ EdPool: { setSize() {} }, __n: {
     env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
-    workerCount: () => 0, edwind: () => null, fileStamp: () => 'stamp',
-    readFile: () => '{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}',
+    workerCount: () => 0, edwind: () => null, fileStamp: () => 'stamp', decodeUtf8,
+    readFileBytes: () => Buffer.from('{"edwin:gui-font-size":{"toString":null},"retained":"yes","invalid":8}'),
     guiSize: () => ({ fontPx: 14 }),
     guiAction: () => assert.fail('malformed storage must not request a font change'),
   } });
@@ -719,7 +745,7 @@ test('native settings: an update that throws keeps back no other change', () => 
   let text = '{}', id = 0;
   const ctx = vm.createContext({ EdPool: { setSize() {} }, setTimeout: () => 1, clearTimeout() {}, console: { error() {} }, __n: {
     env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null,
-    workerCount: () => 0, edwind: () => null, fileStamp: () => String(written.length), readFile: () => text,
+    workerCount: () => 0, edwind: () => null, fileStamp: () => String(written.length), decodeUtf8, readFileBytes: () => Buffer.from(text),
     writeSettingsFile(_path: string, _stamp: string, next: string, reply: (error: null, stamp: string) => void) {
       const n = ++id;
       replies.set(n, () => { replies.delete(n); text = next; written.push(JSON.parse(next)); reply(null, String(written.length)); });
@@ -739,6 +765,50 @@ test('native settings: an update that throws keeps back no other change', () => 
   assert.equal(replies.size, 1, 'the set goes to the disk without another change');
   h.storage.flush();
   assert.deepEqual(written, [{ count: '1' }, { count: '1', kept: 'yes' }]);
+});
+
+test('native settings: a file that cannot be read is told once, never written, and saved again when it is repaired', () => {
+  const said: string[] = [], timers: { f: () => void; ms: number }[] = [];
+  let bytes: Uint8Array = Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x22, 0x31, 0x22, 0x7d]), stamp = 1, denied = false, id = 0; // {"\xff":"1"}
+  const replies = new Map<number, () => void>();
+  const ctx = vm.createContext({ EdPool: { setSize() {} }, console: { error() {} },
+    setTimeout: (f: () => void, ms: number) => timers.push({ f, ms }), clearTimeout() {},
+    Ed: { message: (s: string) => { said.push(s); }, scheduleRender() {} }, __n: {
+      env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null, workerCount: () => 0, edwind: () => null,
+      fileStamp: () => String(stamp), decodeUtf8, readFileBytes: () => bytes,
+      writeSettingsFile(path: string, expected: string, next: string, reply: (error: string | null, stamp: string | null, text?: string) => void) {
+        const n = ++id;
+        replies.set(n, () => {
+          replies.delete(n);
+          if (expected !== String(stamp)) {
+            const text = decodeUtf8(bytes);
+            if (denied || text === null) return reply(`${path}: ${denied ? 'Permission denied' : 'not UTF-8 text'}`, null);
+            return reply(null, String(stamp), text);
+          }
+          bytes = Buffer.from(next); reply(null, String(++stamp));
+        });
+        return n;
+      },
+      waitStateWrite: (n: number) => replies.get(n)!(),
+    } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const s = ctx.EdNativeHost.createHost(), answer = () => { while (replies.size) [...replies.values()][0](); };
+  const tick = () => { const t = timers.pop()!; assert.equal(timers.length, 0); t.f(); answer(); return t.ms; };
+  s.init();
+  assert.equal(s.storage.get('\ufffd'), null, 'read with a replacement character');
+  s.storage.set('a', '1');
+  assert.equal(tick(), 2000);
+  assert.equal(bytes[2], 0xff); assert.equal(said.length, 1); assert.match(said[0], /^Settings are not saved: /);
+  assert.equal(tick(), 10_000); assert.equal(said.length, 1, 'told once');
+  bytes = Buffer.from('{"kept":"yes"}'); stamp++;
+  tick();
+  assert.deepEqual(JSON.parse(Buffer.from(bytes).toString()), { kept: 'yes', a: '1' });
+  assert.equal(timers.length, 0, 'nothing to save, nothing to wait for');
+  denied = true; stamp++;
+  s.storage.set('b', '2'); tick(); tick();
+  assert.equal(said.length, 2); assert.match(said[1], /^Settings are not saved: .*Permission denied/);
+  denied = false; tick();
+  assert.deepEqual(JSON.parse(Buffer.from(bytes).toString()), { kept: 'yes', a: '1', b: '2' });
 });
 
 test('native font commands clamp, remember the launch size and reset only the selected frame', async () => {
