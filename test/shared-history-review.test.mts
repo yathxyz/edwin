@@ -727,6 +727,43 @@ test('a macro is one step of a shared buffer, and its commands stay single undos
   b.pt = 0; await keys('q c r n q'); await keys('@ c u'); assert.equal(b.text, text, 'the macro that changed nothing is passed'); settle();
 });
 
+test('u and C-r pass over a step that changes nothing, and take a macro beside it as a whole', async t => {
+  const { Ed, L, b, peer, ack, append } = await replica(t);
+  const own = Ed.getBufferCreate('own'); own.mode = 'fundamental-mode';
+  append('-\n'); ack();
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  const cases: [name: string, text: string, commands: string[], undone: string[], redone: string[]][] = [
+    ['no macro', 'abcdef', ['x', 'r b', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['two after each other', 'abcdef', ['x', 'r b', 'r b', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['after a macro', 'abcdef', ['q a x x q', '@ a', 'r e'], ['cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef']],
+    ['before a macro', 'abcdef', ['q a x x q', 'r c', '@ a'], ['cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef']],
+    ['a macro that changes nothing', 'abcdef', ['x', 'q a r b q', '@ a', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['a macro between two', 'abcdef', ['q a x x q', 'r c', '@ a', 'r e', 'x'], ['ef', 'cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef', 'f']],
+    ['the last command of a macro', 'ab cd ef', ['q a c w n ESC c w n ESC w q', '@ a'], ['n cd ef', 'ab cd ef'], ['n cd ef', 'n n ef']],
+  ];
+  for (const [name, text, commands, undone, redone] of cases) for (const writer of [undefined, 'nobody', 'another']) {
+    const x = writer ? b : own, above = writer === 'another' ? '漢字\n' : '', at = `${name}, ${writer ?? 'own text'}`;
+    const step = async (typed: string, wanted: string) => {
+      await keys(typed); if (writer) while (b.inflight) ack();
+      assert.equal(x.text, `${above}${wanted}\n`, `${at}: ${typed}`);
+    };
+    Ed.setWindowBuffer(x); L.evalText('(evil-normal-state)');
+    Ed.E.cmdSeq++; x.text = text + '\n'; Ed.clearUndo(x); if (writer) while (b.inflight) ack();
+    x.pt = 0; for (const command of commands) await keys(command);
+    if (writer) while (b.inflight) ack();
+    if (above) peer([[0, '', above]]);
+    for (const wanted of undone) await step('u', wanted);
+    for (const wanted of redone) await step('C-r', wanted);
+    if (writer) assert.equal(Ed.E.echo, 'Redo', at);
+    await step('C-r', redone.at(-1)!); assert.match(Ed.E.echo as string, /Already at newest change/, at);
+    for (const wanted of undone) await step('u', wanted);
+  }
+  b.text = 'abcdef\n'; Ed.clearUndo(b); b.pt = 0; await keys('x r b x u u');
+  const branch = () => { Ed.E.cmdSeq++; Ed.redoStep(b, 1); return b.text; };
+  assert.deepEqual([branch(), branch(), branch()], ['bcdef\n', 'bcdef\n', 'cdef\n'], 'a branch asked for is where it stops');
+  while (b.inflight) ack();
+});
+
 /* The undo of a macro takes its edits back directly while nothing else happened to the text, else through the history. */
 /* RUN with editors that are let go right after it. */
 async function briefly(run: (t: Pick<TestContext, 'after'>) => Promise<void>) {

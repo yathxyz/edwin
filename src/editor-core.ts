@@ -7498,21 +7498,21 @@ function invalidateSaved(b: EdBuffer) {
   const h = (b as Buffer)._history;
   if (h) { h.saved = -1; h.savedVer = -1; }
 }
-function undoStep(b: EdBuffer) {
+function undoStep(b: EdBuffer, macros?: boolean) {
   checkedTransaction?.refuse('Cannot undo inside a checked change hook');
   if (b.excerptList) return withListCommand(b, c => stageListHistory(c, true));
   if (b.excerpt) return withExcerptCommand(b, c => stageExcerptHistory(c, true));
   /* A replica retains groups while OT transforms each move through everyone else's edits. */
-  if (b.shared && hooks.undoShared) { movedHistory(); return hooks.undoShared(b); }
+  if (b.shared && hooks.undoShared) { movedHistory(); return hooks.undoShared(b, macros); }
   const node = localTree(b).tree.current.parent;
   if (!node) return signal('user-error', 'Already at oldest change');
   return checkoutLocal(b, node.id);
 }
-function redoStep(b: EdBuffer, branch?: number) {
+function redoStep(b: EdBuffer, branch?: number, macros?: boolean) {
   checkedTransaction?.refuse('Cannot redo inside a checked change hook');
   if (b.excerptList) return withListCommand(b, c => stageListHistory(c, false, branch));
   if (b.excerpt) return withExcerptCommand(b, c => stageExcerptHistory(c, false, branch));
-  if (b.shared && hooks.redoShared) { movedHistory(); return hooks.redoShared(b, branch); }
+  if (b.shared && hooks.redoShared) { movedHistory(); return hooks.redoShared(b, branch, macros); }
   const current = localTree(b).tree.current;
   const node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
