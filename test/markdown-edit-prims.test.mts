@@ -189,3 +189,9 @@ test('M-RET before the text of an item or a heading inserts the sibling above it
     await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
   }
 });
+
+test('a partly done [-] checkbox is toggled to done and not counted as done', async () => {
+  pageAt('- P\n  - [-] a|\n  - [-] b\n  - [x] c\n', 'normal');
+  await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (2/3)\n  - [x] a\n  - [-] b\n  - [x] c\n');
+  await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), '- P (1/3)\n  - [ ] a\n  - [-] b\n  - [x] c\n');
+});

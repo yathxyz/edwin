@@ -5,7 +5,8 @@
 (define md-edit--box (regexp "^\\[[ xX-]\\](?:[ \\t]+|$)"))
 (define md-edit--literal-box (regexp "^\\[[ xX-]\\]\\s+"))
 (define md-edit--nonblank (regexp "\\S"))
-(define md-edit--list-box (regexp "^([ \\t]*)(?:[-+*]|\\d+[.)])[ \\t]+(?:(\\[[ xX]\\])(?:[ \\t]+|$))?"))
+(define md-edit--list-box (regexp "^([ \\t]*)(?:[-+*]|\\d+[.)])[ \\t]+(?:(\\[[ xX-]\\])(?:[ \\t]+|$))?"))
+(define (md-edit--checked? box) (and (member box '("[x]" "[X]")) #t))
 (define md-edit--counter (regexp " \\(\\d+/\\d+\\)(?=[ \\t]*$)"))
 
 (define (md-edit--eol p)
@@ -79,7 +80,7 @@
                 (else (let ((n (string-length (cadr child))) (box (caddr child)))
                         (cond ((<= n indent) (cons done total))
                               ((or (> n depth) (eq? (markdown-line-context p) 'code)) (loop next depth done total))
-                              (else (loop next n (+ (if (< n depth) 0 done) (if (and box (not (string=? box "[ ]"))) 1 0))
+                              (else (loop next n (+ (if (< n depth) 0 done) (if (md-edit--checked? box) 1 0))
                                           (+ (if (< n depth) 0 total) (if box 1 0))))))))))))
 
 (define (md-edit--toggle-checkbox p add?)
@@ -88,7 +89,7 @@
          (let* ((box (caddr item)) (prefix (car item))
                 (at (+ p (if box (string-index prefix #\[) (string-length prefix))))
                 (parent (md-edit--checkbox-parent p (string-length (cadr item)))))
-           (replace-region at (+ at (if box 3 0)) (cond ((not box) "[ ] ") ((string=? box "[ ]") "[x]") (else "[ ]")))
+           (replace-region at (+ at (if box 3 0)) (cond ((not box) "[ ] ") ((md-edit--checked? box) "[ ]") (else "[x]")))
            (when parent
              (let* ((pos (car parent)) (counts (md-edit--count-children pos (cdr parent)))
                     (line (md-edit--line pos)) (existing (regexp-match md-edit--counter line))
