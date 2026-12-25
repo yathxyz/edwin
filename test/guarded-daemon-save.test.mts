@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
-import { Buffers, type SBuf } from '../server/buffers.mts';
+import { Buffers, RETRY_MS, type SBuf } from '../server/buffers.mts';
 import type { Client, EditorFrame } from '../server/session.mts';
 import { checkSaveRevision, missingSaveRevision, newFileState, readText, saveAtomic } from '../server/files.mts';
 import { exclusiveRename } from '../server/exclusive-rename.mts';
@@ -59,6 +59,63 @@ for (const place of ['file', 'directory'] as const) {
     assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(sb.modified, false);
   });
 }
+
+/* The waits before another try, run by hand. */
+function retries(t: TestContext) {
+  const due: (() => void)[] = [], real = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number) => {
+    const h = real(fn, ms); if (ms === RETRY_MS) due.push(() => { clearTimeout(h); fn(); });
+    return h;
+  }) as typeof setTimeout);
+  return due;
+}
+const fault = (t: TestContext, name: string) => { process.env.EDWIND_FAULT = name; t.after(() => { delete process.env.EDWIND_FAULT; }); };
+const until = async (what: string, ok: () => unknown) => { for (const end = Date.now() + 10_000; !ok(); await turn()) assert.ok(Date.now() < end, what); };
+
+test('a buffer without a file takes edits again once the disk has space', checked, async t => {
+  const { B, restart } = fixture(t), due = retries(t), sb = B.resolve('name:plain', true) as SBuf;
+  const type = (text: string) => B.replaceText(sb, text, { kind: 'server' });
+  await type('kept');
+  fault(t, 'enospc-journal'); await assert.rejects(type('kept, refused'), /ENOSPC/);
+  assert.match(String(sb.readOnly), /journal write failed/); assert.equal(sb.text, 'kept'); assert.equal(due.length, 1);
+  const full = t.mock.method(fs.promises, 'writeFile', async () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); });
+  due.shift()!(); await until('another try is due', () => due.length);
+  assert.match(String(sb.readOnly), /journal write failed/, 'the disk is still full');
+  full.mock.restore(); delete process.env.EDWIND_FAULT;
+  due.shift()!(); await until('it is writable', () => !sb.readOnly);
+  assert.equal(sb.text, 'kept'); assert.equal(due.length, 0);
+  await type('kept, then more');
+  assert.equal((await restart()).owner.get('name:plain').text, 'kept, then more');
+});
+
+test('a buffer without a file whose journal write may have landed is not written again', checked, async t => {
+  const { B } = fixture(t), due = retries(t), sb = B.resolve('name:plain', true) as SBuf;
+  t.mock.method(fs, 'ftruncateSync', () => { throw Object.assign(new Error('input/output error'), { code: 'EIO' }); });
+  fault(t, 'enospc-journal-partial');
+  await assert.rejects(B.replaceText(sb, 'unknown', { kind: 'server' }), /Recovery required/);
+  assert.equal(due.length, 0); assert.match(String(sb.readOnly), /Recovery required/);
+});
+
+test('a failed autosave is tried again without another edit', checked, async t => {
+  const { sb, file, edit } = fixture(t), due = retries(t);
+  fault(t, 'enospc-save'); await edit();
+  await until('the autosave failed', () => due.length); assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+  due.shift()!(); await until('it failed again', () => due.length); assert.equal(sb.modified, true);
+  delete process.env.EDWIND_FAULT;
+  due.shift()!(); await until('it is saved', () => !sb.modified);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(due.length, 0);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['note']);
+});
+
+test('an autosave whose file was written but not recorded is not tried again', checked, async t => {
+  const { sb, file, edit } = fixture(t), due = retries(t), open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+    if (args[1] === 'wx') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    return open(...args);
+  });
+  await edit(); await until('the file was written', () => sb.saveCheckpoint); await sb.drainFileOps(); await turn();
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(sb.modified, true); assert.equal(due.length, 0);
+});
 
 test('a new file whose directory was replaced can be created after a review', checked, async t => {
   const { B, sb, file, edit } = fixture(t, false); await edit();

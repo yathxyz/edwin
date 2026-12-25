@@ -351,7 +351,10 @@ export class Sequencer {
     this.log.error('journal', { buf: sb.id, error });
     const reason = e instanceof JournalRecovery ? e.message : `journal write failed: ${error}`;
     if (e instanceof JournalRecovery) sb.quarantine(e);
-    else sb.setReadOnly(reason);
+    else {
+      if (!sb.readOnly) sb.owner.recoverJournal(sb);
+      sb.setReadOnly(reason);
+    }
     return new ProtoError(e instanceof JournalRecovery ? 'recovery_required' : 'read_only', reason,
       entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
   }
