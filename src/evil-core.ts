@@ -25,7 +25,7 @@ let insertOrigin = 0;
 Ed.onFrameEvent(ev => { if (ev.type === 'input-target-invalidated') insertOrigin++; });
 /* The size of the Visual selection a change was made on, to select it again on repeat. */
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number; toEol: boolean }
-const blockToEol = new WeakSet<EdBuffer>();
+const visualToEol = new WeakSet<EdBuffer>();
 /* The last change, for dot repeat (E.dotLast). */
 interface EvilDot { vis: EvilVisShape | null; keys: string[]; count: number | null; reg: string | null }
 
@@ -689,7 +689,7 @@ function visualBounds(b: EdBuffer): EdRange {
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
-    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = blockToEol.has(b);
+    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = visualToEol.has(b);
     const c1 = eolEdge ? ca : Math.min(ca, cp), c2 = eolEdge ? Infinity : Math.max(ca, cp);
     const l1 = bol(t, s), l2 = bol(t, e);
     const beg = scanCells(t, l1, Ed.physicalContentEnd(t, eol(t, l1)), 0, c1)[0];
@@ -704,7 +704,7 @@ function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number):
   const outside = () => signal('user-error', 'The displayed block crosses the logical fence body');
   const x = Ed.excerptSourcePoint(b, a), y = Ed.excerptSourcePoint(b, p), t = source.rope;
   if (x === null || y === null) return outside();
-  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = blockToEol.has(source);
+  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = visualToEol.has(source);
   const c1 = eolEdge ? cx : Math.min(cx, cy), c2 = eolEdge ? Infinity : Math.max(cx, cy);
   const l1 = bol(t, Math.min(x, y)), l2 = bol(t, Math.max(x, y)), rows: [number, number][] = [];
   for (let ls = l1; ls <= l2; ls = eol(t, ls) + 1) {
@@ -758,7 +758,7 @@ function exitVisual(b: EdBuffer) {
 }
 function enterVisual(b: EdBuffer, type: EvilVisualType) {
   const st = stateOf(b);
-  if (type === 'block') blockToEol.delete(Ed.inlineSource(b) ?? b);
+  if (type === 'block' || st !== 'visual') visualToEol.delete(Ed.inlineSource(b) ?? b);
   if (st === 'visual') {
     if (b.visual === type) { setState(b, 'normal'); return; }
     b.visual = type; E.echo = VIS_ECHO[type]; return;
@@ -1053,7 +1053,7 @@ H.preCommand = (def, b) => {
       // Up to the far side of a wide character, not to its first cell.
       const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
       E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
-        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: b.visual === 'block' ? blockToEol.has(owner) : b.visual === 'char' && e >= Ed.physicalContentEnd(t, eol(t, e)) };
+        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
     }
   }
   // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
@@ -1086,10 +1086,10 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
 H.postCommand = (def, b, failed) => {
-  if (!failed && b.visual === 'block' && truthy(get(def, 'evil-motion-type'))) {
+  if (!failed && b.visual && truthy(get(def, 'evil-motion-type'))) {
     const owner = Ed.inlineSource(b) ?? b;
-    if (def === intern('evil-end-of-line')) blockToEol.add(owner);
-    else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
+    if (def === intern('evil-end-of-line')) visualToEol.add(owner);
+    else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
   }
   if (E.depth > 0) return;
   settleVisual(b, failed);

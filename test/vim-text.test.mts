@@ -170,6 +170,13 @@ test('. after a Visual change takes as much of the selection as the lines there 
   await check('漢字ab\nabcdef\n', [1, 0], 'C-v l d j .', { text: 'ab\nef\n' });
 });
 
+test('. after a Visual change that ended on an empty line takes no whole line', async () => {
+  const text = 'ab cd\n\nef gh\nij kl\n\nmn op\nq\n';
+  await check(text, [2, 0], 'v d j 0 .', { text: 'ab cd\nef gh\nj kl\n\nmn op\nq\n', reg: 'i' });
+  await check(text, [1, 2], 'v j d j j 0 .', { text: 'abef gh\nij kl\nn op\nq\n', reg: '\nm' });
+  await check(text, [2, 0], 'v $ d g g .', { text: 'ef gh\nij kl\n\nmn op\nq\n' });
+});
+
 test('entering Visual state keeps the column that j and k aim at', async () => {
   await check('abc\n\nabc\n', [1, 2], 'j v j d', { text: 'abc\n\n', reg: '\nabc' });
   await check('abc\n\nabc\n', [1, 2], 'j V j k k ESC', { at: [1, 2] });
