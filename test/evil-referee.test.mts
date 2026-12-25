@@ -93,7 +93,15 @@ const CAUSES: Record<string, Row[]> = {
   'a counted insert ends with ESC': [
     ['‸a', '7 a DEL ESC', '‸'],
     [' a‸ ', '5 i DEL ESC', '‸ '],
+    ['‸', '2 a C-o k ESC', '‸'],
+    ['‸', '2 R C-o ; ESC', '‸'],
     ['‸', '5 i DEL C-d ESC', '‸'],
+    ['‸⏎', '3 i C-o x RET ESC', '⏎‸⏎'],
+  ],
+  'C-o in a counted insert ends the count': [
+    ['‸', '2 i x C-o w ESC', '‸x'],
+    ['‸', '7 O C-o 0 ESC', '‸⏎'],
+    ['‸', '7 R x C-o b ESC', '‸x'],
   ],
   'replace: C-u and C-w go back over what was typed': [
     ['{‸a', 'R C-u ESC', '‸{a'],
@@ -102,6 +110,13 @@ const CAUSES: Record<string, Row[]> = {
     ['‸', 'R w x ESC · R C-w ESC', '‸wx'],
     ['⏎‸⏎', 'R C-u ESC', '‸⏎⏎'],
     ['‸a', 'R x RET DEL ESC', '‸x'],
+    ['‸a b c d', 'R x C-o w y DEL DEL ESC', '‸x b c d'],
+  ],
+  'replace: C-o comes back to replace': [
+    ['‸a', 'R C-o e ) ESC', '‸)'],
+    ['‸a', 'R C-o $ DEL ESC', '‸a'],
+    ['‸aa', 'R C-o g _ DEL ESC', '‸aa'],
+    ['‸a b', 'R C-o l x ESC', 'a‸xb'],
   ],
   'insert: C-u at the start of a line joins it': [
     ['‸(', 'o C-u ESC', '‸('],
@@ -115,6 +130,16 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ "', 'o C-w DEL ESC', ' ‸"'],
     ['⏎ ‸a', 'I C-w SPC ESC', '⏎‸ a'],
   ],
+  'insert: C-o at the end of the line': [
+    ['‸a', 'A C-o | e ESC', 'a‸e'],
+    ['‸', 'i e C-o , x ESC', 'e‸x'],
+    ['‸', 'o C-o e e ESC', '⏎‸e'],
+    ['‸aa', 'i C-o } ESC', '‸aa'],
+    ['ab‸c⏎de⏎', 'A C-o k x ESC', 'abc‸x⏎de⏎'],
+    ['ab‸c⏎', 'A C-o y y x ESC', 'abc‸x⏎'],
+    ['a‸b c', 'A C-o F c x ESC', 'ab c‸x'],
+    ['a‸b c', 'i C-o } x ESC', 'ab ‸xc'],
+  ],
   'indentation is not left on an empty line': [
     ['‸⇥⏎', 'o ESC', '⇥⏎‸⏎'],
     ['‸ ⏎', 'o RET ESC', ' ⏎⏎‸⏎'],
@@ -122,6 +147,8 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ ', 'O RET ESC', '⏎‸⏎ '],
     ['‸ ⏎', 'c c ESC', '‸⏎'],
     ['‸ ⏎', 'A RET ESC', ' ⏎‸⏎'],
+    [' ‸b⏎', 'o C-o k ESC', '‸ b⏎⏎'],
+    [' ‸b⏎', 'o C-o z z x ESC', ' b⏎‸x⏎'],
   ],
   'r RET takes the blanks after it': [
     ['‸  ⏎', 'r RET', '⏎‸⏎'],

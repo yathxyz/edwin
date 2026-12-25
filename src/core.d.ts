@@ -1574,7 +1574,9 @@ interface EdState {
   ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null;
     replaced: EdReplaced[];
     /* the blanks a command put on a new line, and how many keys had been typed then: gone again if nothing follows */
-    indented: { text: string; keys: number } | null } | null;
+    indented: { text: string; keys: number } | null;
+    /* where C-o left the text, and the state it goes back to */
+    left: { state: 'insert' | 'replace'; at: number; clamped: number; line: number; atEnd: boolean } | null } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;

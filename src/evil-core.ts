@@ -823,7 +823,7 @@ function enterInsert(b: EdBuffer, count?: number, open?: boolean, finish: EdInse
   cancelInsert();
   if (stateOf(b) === 'visual') setState(b, 'normal');
   setState(b, 'insert');
-  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null };
+  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null, left: null };
 }
 function cancelInsert() {
   const ins = E.ins; E.ins = null;
@@ -906,7 +906,15 @@ CMD('evil-emacs-state', '', '', 'Switch this buffer to Emacs state: plain Emacs 
 CMD('evil-exit-emacs-state', '', '', 'Leave Emacs state for Normal state.', () => { const b = cur(); setState(b, initialState(b) === 'emacs' ? 'normal' : initialState(b)); E.echo = ''; return false; });
 CMD('evil-toggle-emacs-state', '', '', 'Switch between Emacs state and Normal state.', () => L.apply(intern(stateOf(cur()) === 'emacs' ? 'evil-exit-emacs-state' : 'evil-emacs-state'), []));
 CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then return to Insert state.', () => {
-  const b = cur(); b.evilState = 'normal'; E.oneShot = 1; E.echo = '-- (insert) --'; clampNormal(b); return false;
+  const b = cur(), state = stateOf(b) === 'replace' ? 'replace' : 'insert';
+  dropIndentation(b);
+  const at = b.pt;
+  b.evilState = 'normal'; E.oneShot = 1; E.echo = `-- (${state}) --`; clampNormal(b);
+  if (E.ins) {
+    E.ins.count = 1;
+    E.ins.left = { state, at, clamped: b.pt, line: lineNo(b.rope, at), atEnd: at === Ed.physicalContentEnd(b.rope, eol(b.rope, at)) };
+  }
+  return false;
 });
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
@@ -1007,11 +1015,17 @@ H.inSession = b => { const st = stateOf(b); return st === 'insert' || st === 're
 /* The Insert C-o return adjusts point at every cursor; state advances once
    in postCommand, after all positions have been saved. */
 H.cursorPostPoint = (def, b) => {
-  if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins) return false;
-  const end = eol(b.rope, b.pt);
-  if (def === intern('evil-end-of-line') || (b.pt === end - 1 && def === intern('evil-append'))) b.pt = end;
+  if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins?.left) return false;
+  if (truthy(get(def, 'evil-motion-type'))) clampNormal(b);
+  const { left } = E.ins, end = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
+  if (def === intern('evil-end-of-line')) b.pt = end;
   // A put leaves point on its last character; typing goes on after it.
   else if ((def === intern('evil-paste-after') || def === intern('evil-paste-before')) && b.pt < end && b.pt === b.marks[']']) b.pt = graphemeEdge(b, b.pt, true);
+  // Typing at the end of a line goes on there, unless the command went to the start of the line.
+  else if (left.atEnd && def !== intern('evil-beginning-of-line') && def !== intern('evil-first-non-blank')) {
+    if (b.pt === left.clamped && left.at <= b.rope.length) b.pt = left.at;
+    else if (lineNo(b.rope, b.pt) === left.line && b.pt < end && graphemeEdge(b, b.pt, true) === end) b.pt = end;
+  }
   return true;
 };
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };
@@ -1142,7 +1156,7 @@ H.postCommand = (def, b, failed) => {
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {
     const cb = E.current;
-    if (cb === b && H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
+    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
     E.oneShot = 0;
   }
   // The keys of a counted insert end with ESC, also when one of them fails.
