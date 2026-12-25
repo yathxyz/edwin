@@ -568,6 +568,24 @@ test('a macro counts as one state, and goes from the oldest end a step at a time
   assert.equal(t.macro(true), null);
 });
 
+test('a very long macro that was undone and left goes too', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}), step = (name: string, run?: number) => { t.append(name, run); t.addWeight(0); };
+  for (let i = 0; i < 50_000; i++) step('a', 1);
+  t.move(t.root);
+  for (let i = 0; i < 600; i++) step('b');
+  assert.equal(t.nodes().length, 501);
+});
+
+test('u takes back a whole macro also when a change hook writes on the way', async () => {
+  await ed.type(':e macro-hook.txt\n'); const b = ed.E.current; await insert('iabcdef'); await ed.type('0');
+  await ed.type('qqxxxq'); assert.equal(b.text, 'def'); await ed.keys('u'); await ed.keys('u'); await ed.keys('u');
+  assert.equal(b.text, 'abcdef'); await ed.type('0@q'); assert.equal(b.text, 'def');
+  ed.eval(`(define wrote #f) (define (once . _) (unless wrote (set! wrote #t) (save-excursion (goto-char (point-max)) (insert "!"))))
+    (add-hook! 'after-change-functions once)`);
+  try { await ed.keys('u'); assert.equal(b.text.replace('!', ''), 'abcdef'); }
+  finally { ed.eval("(remove-hook! 'after-change-functions once)"); }
+});
+
 test('of a history with a bound the oldest steps go, also those of the macro that runs', () => {
   const t = new (globalThis as Edwin).EdUndoTree('start', () => {}, 100);
   for (let i = 0; i < 150; i++) { t.append('a', 7); t.addWeight(0); }

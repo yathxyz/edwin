@@ -669,11 +669,20 @@ const wireUndo = ({ g, of, re }: SyncUndo) => ({ g, of, re });
 function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
-  send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  const line = JSON.stringify({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  if (editLineFits(line)) { send(line); return; }
+  // What others wrote in the middle of it cut it into very many edits since it was sent first. Edwind would end the
+  // connection at such a line, each time again: it is answered here, once the command at work is over.
+  setTimeout(() => {
+    if (sync.state === 'online') onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' });
+  }, 0);
 }
 function sendNextQueued(b: SyncBuffer) {
   const q = b.queue.shift();
-  if (q) { b.inflight = { seq: nextSeq(), base: b.sver, ops: q.ops, undo: q.undo }; sendEdit(b); }
+  if (!q) return;
+  const [ops = [], ...rest] = batchesOf(q.ops), { undo } = q; // what others wrote meanwhile can have made it larger
+  b.queue.unshift(...rest.map(ops => ({ ops, undo, units: batchUnits(ops) })));
+  b.inflight = { seq: nextSeq(), base: b.sver, ops, undo }; sendEdit(b);
 }
 function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
   const waiting = b.sync.queuedEditsSent;
@@ -687,20 +696,20 @@ function finishQueuedEdits(b: SyncBuffer, sent: boolean | 'timeout') {
 const BATCH_OPS = 16384, BATCH_UNITS = 256 * 1024;
 function* batchesOf(ops: EdOTOp[]): Generator<EdOTOp[]> {
   let batch: EdOTOp[] = [], units = 0;
-  for (let [pos, del, ins] of ops) for (;;) {
-    const room = Math.max(0, BATCH_UNITS - units), whole = del.length + ins.length <= room;
-    const taken = OT.pieceEnd(del, 0, room), given = taken < del.length ? 0 : OT.pieceEnd(ins, 0, room - taken);
-    if (whole || taken || given) {
-      batch.push([pos, del.slice(0, taken), ins.slice(0, given)]);
-      units += 1 + taken + given;
-    }
-    if (whole && batch.length < BATCH_OPS) break;
-    yield batch;
-    batch = []; units = 0;
-    if (whole) break;
-    del = del.slice(taken); ins = ins.slice(given); pos += given;
+  for (const op of ops) for (const part of partsOf(op)) {
+    const more = part[1].length + part[2].length;
+    if (batch.length && (batch.length >= BATCH_OPS || units + more > BATCH_UNITS)) { yield batch; batch = []; units = 0; }
+    batch.push(part); units += 1 + more;
   }
   if (batch.length) yield batch;
+}
+/* OP, or if it is too large for one batch the same in parts: first the new text, before the old, so that what others write
+   behind the old text meanwhile stays behind the new. */
+function* partsOf(op: EdOTOp): Generator<EdOTOp> {
+  let [pos, del, ins] = op;
+  if (del.length + ins.length <= BATCH_UNITS) { yield op; return; }
+  while (ins) { const n = OT.pieceEnd(ins, 0, BATCH_UNITS); yield [pos, '', ins.slice(0, n)]; pos += n; ins = ins.slice(n); }
+  while (del) { const n = OT.pieceEnd(del, 0, BATCH_UNITS); yield [pos, del.slice(0, n), '']; del = del.slice(n); }
 }
 function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) {
   const s = b.sync;
@@ -722,7 +731,7 @@ function enqueue(b: SyncBuffer, ops: EdOTOp[], u: SyncUndo) {
   if (!b.inflight) { b.inflight = { seq: nextSeq(), base: b.sver, ops, undo: u }; sendEdit(b); }
   else {
     const units = batchUnits(ops);
-    if (last && last.undo.g === u.g && last.undo.of === u.of && last.ops.length < BATCH_OPS && last.units! + units < BATCH_UNITS) {
+    if (last && last.undo.g === u.g && last.undo.of === u.of && last.undo.re === u.re && last.ops.length < BATCH_OPS && last.units! + units < BATCH_UNITS) {
       for (const op of ops) last.ops.push(op);
       last.units! += units;
     } else b.queue.push({ ops, undo: u, units });
@@ -1281,8 +1290,9 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (previous) previous.cursors = undefined;
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
+  let hooked = false;
   if (tag) {
-    const undoing = { tag, ops, made: 0, parts: [] };
+    const undoing: NonNullable<SyncBufState['pendingUndo']> = { tag, ops, made: 0, parts: [] };
     try { applyUndoBatch(b, ops, undoing); }
     catch (e) {
       if (undoing.made < ops.length) {
@@ -1294,6 +1304,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
       }
       throw e;
     }
+    hooked = undoing.parts.some(part => !part.asked);
   }
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
@@ -1301,7 +1312,8 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
     else {
       let from = Infinity, to = 0;
       for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
-      const now = b.rope.slice(from, to), old = OT.apply(now, OT.invert(ops).map(([pos, del, ins]): EdOTOp => [pos - from, del, ins]));
+      if (hooked) to = from = Math.min(from, b.rope.length); // The text is no longer what this step alone would make of it.
+      const now = b.rope.slice(from, to), old = hooked ? '' : OT.apply(now, OT.invert(ops).map(([pos, del, ins]): EdOTOp => [pos - from, del, ins]));
       b.pt = Ed.undoPoint(b, undo ? cursors.after.positions[0].pt : undefined, Ed.firstChange(b.rope, from, String(old), now), from, to);
       H.clampPoint?.(b);
     }

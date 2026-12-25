@@ -1287,7 +1287,8 @@ function historyStep(b: EdBuffer, undo: boolean): void | Promise<void> {
   if (!b.shared) {
     const last = undo ? to.preferred! : to.parent!; // the step at the end is taken alone, for the cursor
     void EdHistory.checkout(b, last.id);
-    undo ? Ed.undoStep(b) : Ed.redoStep(b);
+    if (EdHistory.current(b) !== last.id) void EdHistory.checkout(b, to.id); // a change hook wrote meanwhile
+    else undo ? Ed.undoStep(b) : Ed.redoStep(b);
     return done();
   }
   const abort = { aborted: false }, off = Ed.onForegroundQuit(() => abort.aborted = true, E.frame ?? E.implicit), { ver } = b;

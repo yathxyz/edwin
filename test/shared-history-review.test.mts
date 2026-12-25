@@ -282,6 +282,57 @@ test('a change hook that writes in a shared buffer is part of the step, in the o
     });
 });
 
+/* A hook that writes TEXT at the beginning or the end, once. */
+const writeOnce = (L: Edwin, where: string, text: string) => L.evalText(`(define wrote #f)
+  (define (once . _) (unless wrote (set! wrote #t) (save-excursion (goto-char (${where})) (insert "${text}"))))
+  (add-hook! 'after-change-functions once)`);
+
+test('what a change hook writes is not sent as a part of a redo that waits to be sent', async t => {
+  const { Ed, L, b, ack, append, edits } = await replica(t);
+  append('a'); ack(); append('X'); ack();
+  Ed.E.cmdSeq++; Ed.undoStep(b); // not answered yet
+  writeOnce(L, 'point-max', '!');
+  Ed.E.cmdSeq++; Ed.redoStep(b);
+  while (b.inflight) ack();
+  assert.equal(b.text, 'aX!');
+  assert.deepEqual(edits.slice(3).map(({ ops, undo }) => [ops, undo.re === undefined]), [[[[1, '', 'X']], false], [[[2, '', '!']], true]]);
+});
+
+test('a change hook that writes before the text an undo puts back does not stop the undo', async t => {
+  const { Ed, L, b, ack, append } = await replica(t);
+  append('abc'); ack(); Ed.setWindowBuffer(b);
+  Ed.E.cmdSeq++; b.pt = 0; Ed.applyOps(b, [[0, 'a', 'X']], 'local'); ack();
+  writeOnce(L, 'point-min', '!');
+  Ed.feedKey('2'); Ed.feedKey('u'); await Ed.whenIdle();
+  while (b.inflight) ack();
+  assert.equal(b.text, '!'); assert.ok(b.pt <= 1);
+});
+
+const small = (text: string) => text.replace('BATCH_OPS = 16384, BATCH_UNITS = 256 * 1024', 'BATCH_OPS = 4, BATCH_UNITS = 8');
+test('a waiting edit that others cut into many goes out in parts', async t => {
+  const { Ed, b, ack, append, edits, peer } = await replica(t, undefined, small);
+  const settle = () => { while (b.inflight) ack(); return b.text; };
+  append('abcdefgh'); settle();
+  append('+'); Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'abcdefg', '']], 'local');
+  peer([1, 3, 5, 7, 9, 11].map((pos): EditOp => [pos, '', '-']));
+  assert.equal(settle(), '------h+');
+  assert.ok(edits.every(({ ops }) => ops.length <= 4));
+  const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; Ed[name](b); return settle(); };
+  assert.equal(step('undoStep'), 'a-b-c-d-e-f-gh+');
+  assert.equal(step('redoStep'), '------h+');
+});
+
+test('what others write behind a large text stays behind the text that replaces it', async t => {
+  const r = await replica(t, undefined, small), { Ed, b, ack, append, edits, peer } = r;
+  append('a long old text'); while (b.inflight) ack();
+  const sent = edits.length;
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'a long old text', 'and a new one']], 'local');
+  for (const letter of 'BC') { ack(); peer([[r.shadow.length, '', letter]]); }
+  assert.ok(edits.length > sent + 1);
+  while (b.inflight) ack();
+  assert.equal(b.text, 'and a new oneBC');
+});
+
 test('text replaced by the same text does not keep an earlier change from being undone', async t => {
   const { Ed, b, ack, append } = await replica(t);
   const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };

@@ -439,8 +439,8 @@ function* gathered(batches: EdOTBatch[], before: string, text: string, group: OT
 /* HISTORY from FIRST on, which ends with TEXT, with the groups emptied that change nothing: they take text out and put
    the same back, as r and a word typed again do. The undo of such a group changes nothing and is not recorded, so
    nothing would cancel the deletion in it, and the undo of the group which put the text there would find it gone.
-   An undo or redo that was large, or met a change hook that writes, came in several batches: it becomes one, before what others wrote between them, for walk cancels
-   it only as a whole. */
+   An undo or redo that was large, or met a change hook that writes, came in several batches: it becomes one, before what
+   others wrote between them, for walk cancels it only as a whole. */
 function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced: boolean): Generator<void, { history: EdOTBatch[]; before: string }> {
   history = history.map(b => b.ops.some(isSame) ? { ...b, ops: b.ops.filter(op => !isSame(op)) } : b);
   const spans = yield* groupSpans(history, first, sliced);

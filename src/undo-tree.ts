@@ -183,10 +183,13 @@ class Tree<T> implements UndoTree<T> {
     this.forgetEdge(n.data);
   }
   private drop(n: UndoNode<T>) {
-    for (const child of n.children) this.drop(child);
-    this.states -= starts(n);
-    this.release(n);
-    this.index.delete(n.id);
+    const nodes = [n];
+    for (const { children } of nodes) for (const child of children) nodes.push(child);
+    for (const node of nodes.reverse()) {
+      this.states -= starts(node);
+      this.release(node);
+      this.index.delete(node.id);
+    }
   }
   private limit() {
     while (this.states > STATES || this.index.size > this.steps || this.units > UNITS) {
