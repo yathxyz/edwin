@@ -3787,7 +3787,6 @@ interface EdNativeLoop {
     signal: ((name: string) => void) | null;
     sock: ((id: number, line: string | null) => void) | null;
     proc: EdNativeProcHandler | null;
-    syntax: ((trees: number[]) => void) | null;
     gui?: ((json: string) => void) | null;
   };
   /* run the due timers; milliseconds to the next (-1: none) */
