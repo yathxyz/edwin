@@ -3101,9 +3101,10 @@ function finishSideEdit(b: EdBuffer, end?: EdSnap) {
   if (end && end.ver <= before.ver) return; // all of it belongs to the step that begins at END
   if (end || changedSince(b, before.ver)) recordUndo(b, before, false, undefined, end);
   else advanceNeutralHistory(b, before);
-  const h = (b as Buffer)._history;
-  if (h) h.typeRun = SELF_INSERT_LIMIT; // what is typed next is a step of its own
+  endTypeRun(b);
 }
+/* What is typed next is a step of its own. */
+function endTypeRun(b: EdBuffer) { const h = (b as Buffer)._history; if (h) h.typeRun = SELF_INSERT_LIMIT; }
 function finishSideEdits() {
   for (const [b, { timer }] of sideUndo) if (timer === timerActive) {
     if (timer && E.noUndo) sideUndo.delete(b); else finishSideEdit(b);
@@ -6769,7 +6770,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     recordUndo(b, { ...scope, cursorEdits: undefined, cursorUnits: undefined }, false, undefined, before);
   const at = end ?? b, whole = before, prior = (b as Buffer)._history;
   // A reset, a save or a timer in the middle of the command made a step up to there: this is the rest.
-  if (prior && prior.ver > before.ver) before = { ...before, ver: prior.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
+  if (prior && prior.ver > before.ver) before = { ...before, ver: prior.ver, modified: prior.savedVer !== prior.ver, cursors: undefined, cursorEdits: undefined, cursorUnits: undefined };
   const n = at.ver - before.ver, last = b.log.length - (b.ver - at.ver);
   if (n <= 0) return;
   const captured = before.cursorEdits;
@@ -6838,9 +6839,12 @@ function flushPendingUndo(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot move undo history inside a checked change hook');
   const p = b.pendingUndo; b.pendingUndo = null;
   if (!p) return;
-  if (changedSince(b, p.ver)) recordUndo(b, p, false);
-  else advanceNeutralHistory(b, p);
+  const kept = keptSince(b, p);
+  if (changedSince(b, kept)) recordUndo(b, p, false);
+  else advanceNeutralHistory(b, { ...p, ver: kept });
 }
+/* The version from which the change since BEFORE has no step yet: a timer may have made steps meanwhile. */
+function keptSince(b: EdBuffer, before: EdSnap) { return Math.max(before.ver, (b as Buffer)._history?.ver ?? -1); }
 const UNDO_INSIDE = 'Cannot undo inside a command that has already changed the text';
 function localTree(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot access undo history inside a checked change hook');
@@ -7468,7 +7472,7 @@ function redoStep(b: EdBuffer, branch?: number) {
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
   return checkoutLocal(b, node.id);
 }
-function finishUndo(b: EdBuffer, before: EdSnap, failed = false) {
+function finishUndo(b: EdBuffer, before: EdSnap, failed = false, typing = true) {
   if (b.excerpt || b.excerptList || E.suppressUndo || b.shared) return;
   if ((failed || before.checkedWorkspace) && b.ver === before.ver) return;
   if (E.noUndo) { b.pendingUndo = null; return; }
@@ -7476,10 +7480,10 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false) {
   if (hooks.inSession && hooks.inSession(b)) { if (!b.pendingUndo) b.pendingUndo = before; return; }
   const base = b.pendingUndo || before, inSession = b.pendingUndo !== null;
   b.pendingUndo = null;
-  const kept = Math.max(base.ver, (b as Buffer)._history?.ver ?? -1); // a timer may have made steps meanwhile
+  const kept = keptSince(b, base);
   if (changedSince(b, kept)) {
     const self = intern('self-insert-command');
-    recordUndo(b, base, !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
+    recordUndo(b, base, typing && !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
   } else advanceNeutralHistory(b, { ...base, ver: kept });
 }
 globalThis.EdHistory = {
@@ -7866,7 +7870,8 @@ function runCallback<T>(fn: () => T) {
     if (list) { discardListDraft(list); listCommands.delete(b); }
     if (excerpt) { discardExcerptDraft(excerpt); excerptCommands.delete(b); }
     if (scoped) cursorUndoScope.delete(b);
-    finishUndo(b, before, failed); b.pin = pin;
+    finishUndo(b, before, failed, false); b.pin = pin;
+    if (b.ver !== before.ver) endTypeRun(b);
     if (!E.running) finishSideEdits();
     render();
   }

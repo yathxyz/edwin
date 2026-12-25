@@ -474,3 +474,37 @@ test('typing after an edit from outside is a step of its own', async () => {
   assert.equal(b.text, 'axb');
   Ed.undoStep(b); assert.equal(b.text, 'ax'); Ed.undoStep(b); assert.equal(b.text, 'a');
 });
+
+test('typing after a callback wrote in the current text is a step of its own', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e typed-callback.txt\n'); const b = E.current;
+  const type = async (ch: string) => { b.pt = b.rope.length; L.set('last-command-event', L.mkchar(ch)); await Ed.runCommand(L.intern('self-insert-command'), ch); };
+  await type('a'); await type('a'); b.pt = 2; Ed.runCallback(() => Ed.insertText(b, 'x')); await type('b'); await type('b');
+  assert.equal(b.text, 'aaxbb');
+  for (const text of ['aax', 'aa', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
+});
+test('a second timer in an insertion keeps the step in which a command took back the first one', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e two-timers.txt\n'); await insert('iab'); const b = E.current;
+  const put = (ch: string) => { Ed.editText(b, 0, 1, ch); };
+  let go = () => {};
+  L.D('wait-test-act', '', 'Act.', () => new Promise<false>(resolve => { go = () => { put('a'); resolve(false); }; }));
+  ed.eval('(define-command (wait-test) "Act." (interactive) (wait-test-act))');
+  await ed.type('i');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => put('x')); go(); await done;
+  Ed.runTimer(() => put('y')); await ed.keys('ESC');
+  assert.equal(b.text, 'yb');
+  for (const text of ['ab', 'xb', 'ab', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
+});
+test('undo to where a command cleared the history does not count as saved', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e cleared.txt\n'); await insert('ia'); await ed.keys('C-x C-s'); const b = E.current;
+  assert.equal(b.modified, false);
+  L.D('clear-test-act', '', 'Act.', () => { b.pt = b.rope.length; Ed.insertText(b, 'b'); Ed.clearUndo(b); Ed.insertText(b, 'c'); return false; });
+  ed.eval('(define-command (clear-test) "Act." (interactive) (clear-test-act))');
+  await Ed.runCommand(L.intern('clear-test'));
+  assert.equal(b.text, 'abc'); Ed.undoStep(b);
+  assert.equal(b.text, 'ab'); assert.equal(b.modified, true);
+});
