@@ -120,3 +120,20 @@ test('explicit Org tangle writes exact UTF-8 bytes but Org is not admitted to bl
   const denied = await oracle.request({ t: 'call', buf: id, cmd: 'babel-execute-src-block', args: [] });
   assert.match(denied.error?.report ?? '', /Markdown|No source block/);
 });
+
+const orgFiles = (text: string) => {
+  const plan = EdBabelCore.babelTanglePlan({ text, base: 'n', sourceName: 'n.org' });
+  return 'error' in plan ? plan.error : Object.fromEntries(plan.files);
+};
+const orgBlock = (body: string, header = ':tangle o.txt') => `#+begin_src text ${header}\n${body}\n#+end_src\n`;
+
+test('Org drops the quoting comma of an indented row, and the preview keeps every other character\'s origin', () => {
+  const text = orgBlock('- a\n  ,* b\n  ,#+c\n  ,,* d\n  ,e');
+  assert.deepEqual(orgFiles(text), { 'o.txt': '- a\n  * b\n  #+c\n  ,* d\n  ,e\n' });
+  const b = Ed.getBufferCreate('comma.org'); b.text = text;
+  const v = Ed.makeTanglePreview(b, 'comma', 'o.txt'), at = v.text.indexOf('* b');
+  assert.deepEqual([at - 2, at, at + 2].map(p => Ed.tangleOrigin(v, p)?.pos), [text.indexOf('  ,* b'), text.indexOf('* b'), text.indexOf('* b') + 2]);
+  Ed.setWindowBuffer(v); v.pt = at + 2;
+  Ed.applyOps(v, [[at + 2, 0, 'Q']]);
+  assert.equal(b.text, text.replace('* b', '* Qb')); assert.equal(v.text, '- a\n  * Qb\n  #+c\n  ,* d\n  ,e\n');
+});

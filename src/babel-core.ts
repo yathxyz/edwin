@@ -312,14 +312,14 @@ function bodyReader(text: string, ls: Line[], i: number, j: number, closed: bool
     }
     for (let k = i + 1; k < j; k++) {
       const row = ls[k];
-      let skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
-      // Org quotes a leading outline/directive marker with a comma.
-      if (org && /^,+(?:\*|#\+)/.test(row.text.slice(skip))) skip++;
-      const content = row.text.slice(skip);
-      bodyRows.push(content);
+      const skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
+      // Org quotes an outline/directive marker with a comma, after the row's indentation.
+      const quoted = org ? /^([ \t]*),+(?:\*|#\+)/.exec(row.text) : null, comma = quoted ? quoted[1].length : skip;
+      const padding = row.text.slice(skip, comma), content = row.text.slice(quoted ? comma + 1 : skip);
+      bodyRows.push(padding + content);
       if (!runs) continue;
-      addRun(runs, offset, offset + content.length, row.start + skip, ls[i].start, 'literal');
-      offset += content.length;
+      addRun(runs, offset, offset += padding.length, row.start + skip, ls[i].start, 'literal');
+      addRun(runs, offset, offset += content.length, row.start + row.text.length - content.length, ls[i].start, 'literal');
       if (k + 1 < j) {
         const eol = row.start + row.text.length;
         addRun(runs, offset, offset + 1, eol, ls[i].start,
