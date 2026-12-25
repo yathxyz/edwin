@@ -582,7 +582,7 @@ test('u takes back a whole macro also when a change hook writes on the way', asy
   assert.equal(b.text, 'abcdef'); await ed.type('0@q'); assert.equal(b.text, 'def');
   ed.eval(`(define wrote #f) (define (once . _) (unless wrote (set! wrote #t) (save-excursion (goto-char (point-max)) (insert "!"))))
     (add-hook! 'after-change-functions once)`);
-  try { await ed.keys('u'); assert.equal(b.text.replace('!', ''), 'abcdef'); }
+  try { await ed.keys('u'); assert.equal(b.text, 'abcdef!'); await ed.keys('u'); assert.equal(b.text, 'abcdef'); }
   finally { ed.eval("(remove-hook! 'after-change-functions once)"); }
 });
 

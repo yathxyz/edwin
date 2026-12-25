@@ -1285,10 +1285,7 @@ function historyStep(b: EdBuffer, undo: boolean): void | Promise<void> {
   if (!macro || macro.run === E.macroRun) return void (undo ? Ed.undoStep(b) : Ed.redoStep(b));
   const { to, run } = macro, done = () => { if (undo && to.run === run) Ed.message('Only the last part of the macro can be undone'); };
   if (!b.shared) {
-    const last = undo ? to.preferred! : to.parent!; // the step at the end is taken alone, for the cursor
-    void EdHistory.checkout(b, last.id);
-    if (EdHistory.current(b) !== last.id) void EdHistory.checkout(b, to.id); // a change hook wrote meanwhile
-    else undo ? Ed.undoStep(b) : Ed.redoStep(b);
+    void EdHistory.checkout(b, to.id, undefined, true);
     return done();
   }
   const abort = { aborted: false }, off = Ed.onForegroundQuit(() => abort.aborted = true, E.frame ?? E.implicit), { ver } = b;

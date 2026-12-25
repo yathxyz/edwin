@@ -46,7 +46,8 @@ interface HistoryAccess {
   entries(b: EdBuffer): UndoMetadataCursor;
   current(b: EdBuffer): number;
   text(b: EdBuffer, id: number): Promise<string>;
-  checkout(b: EdBuffer, id: number, abort?: { readonly aborted: boolean }): void | Promise<void>;
+  /** MACRO: the steps on the way are those of one macro, and point goes where the last of them alone puts it. */
+  checkout(b: EdBuffer, id: number, abort?: { readonly aborted: boolean }, macro?: boolean): void | Promise<void>;
   macro(b: EdBuffer, undo: boolean): { to: UndoNode<unknown>; run: number } | null;
 }
 declare var EdHistory: HistoryAccess;

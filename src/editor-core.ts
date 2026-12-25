@@ -6994,7 +6994,17 @@ function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: n
 }
 /* The command makes no step of a move through a shared history. A timer's edits in other texts keep theirs. */
 function movedHistory() { if (!timerActive) E.noUndo = true; }
-function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }) {
+/* Where the undo or redo of NODE's step alone, the last one of several, puts point. */
+function lastStepPoint(b: EdBuffer, node: UndoNode<LocalEdge>, undo: boolean) {
+  const r = b.rope, back = undo ? node.data.ops! : node.data.ops!.toReversed();
+  let s = Infinity, rest = Infinity;
+  for (const e of back) { s = Math.min(s, e.pos); rest = Math.min(rest, e.len - e.pos - e.ins.length); }
+  const e = r.length - rest, now = r.slice(s, e), was = new globalThis.Rope(now);
+  for (const op of back) was.splice(op.pos - s, (undo ? op.del : op.ins).length, undo ? op.ins : op.del);
+  const old = was.toString();
+  return undoPoint(b, undo ? node.data.origin : undefined, old === now ? s : firstChange(r, s, old, now), s, e);
+}
+function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }, macro = false) {
   checkReplayWrite(b);
   const { h, tree } = localTree(b), to = tree.get(id);
   if (to === tree.current) return;
@@ -7054,7 +7064,8 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   for (const n of down) tree.move(n);
   h.ver = b.ver; h.typeRun = 0;
   b.modified = h.saved === null ? to.data.modified : h.saved !== to.id;
-  b.pt = undoPoint(b, !down.length && up.length === 1 ? up[0].data.origin : undefined, point, pre, r.length - suf);
+  b.pt = macro ? lastStepPoint(b, up.at(-1) ?? down.at(-1)!, !!up.length)
+    : undoPoint(b, !down.length && up.length === 1 ? up[0].data.origin : undefined, point, pre, r.length - suf);
   b.mark = to.data.mark === null ? null : Math.min(to.data.mark, r.length);
   for (const m of b.markers) if (m.pos !== null && m.pos > r.length) m.pos = r.length;
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
@@ -7534,7 +7545,7 @@ globalThis.EdHistory = {
     const { tree } = localTree(b), { ops } = localPath(tree, tree.get(id));
     return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
   },
-  checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id, undefined, abort)),
+  checkout: (b, id, abort, macro) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id, undefined, abort, macro)),
   macro(b, undo) {
     if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.macro(b, undo);
     const { tree } = localTree(b), macro = tree.macro(undo);
