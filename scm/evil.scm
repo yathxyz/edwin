@@ -837,19 +837,22 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
                   ;; Within the indentation, what follows point goes to the new line by itself.
                   (if (< column (string-length blanks)) (substring blanks 0 column) blanks)))
         (prefix (lisp-newline-prefix))
-        (pair (evil--between-pair?)))
+        (pair (evil--between-pair?)) (start #f))
+    (set! start (point))
     (cond ((lisp-buffer?) (%insert-line-break) (insert prefix) (lisp-indent-line))
           ((syntax-indent-line)
            (let ((end (point)))
              (skip-chars-backward " \t")
              (delete-region (point) end))
+           (set! start (point))
            (%insert-line-break)
            (unless (syntax-indent-line #t) (insert indent))
            (when pair
              (%insert-line-break 1 #t)
              (save-excursion (forward-line 1) (syntax-indent-line))
              (syntax-indent-line)))
-          (else (%insert-line-break) (insert indent)))))
+          (else (%insert-line-break) (insert indent)))
+    (evil--line-opened start)))
 
 (evil-define-command (evil-insert count)
   "Insert before point; COUNT repeats the text (i)."
@@ -909,21 +912,29 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
   (evil-replace-state count))
 
 (evil-define-command (evil-delete-backward-word)
-  "Delete the word before point (C-w in Insert state)."
+  "Delete the word before point (C-w in Insert state); in Replace state go back over it."
   (interactive "*")
-  (if (bolp)
-      (unless (bobp) (delete-char -1))
-      (let ((end (point)) (bol (line-beginning-position)))
-        (evil--backward-word-begin-1 #f)
-        (delete-region (max bol (point)) end))))
+  (let ((beg (save-excursion (evil--backward-word-begin-1 #f) (point))))
+    (cond ((evil-replace-state?) (evil--replace-back-to beg))
+          ((bobp))
+          ((bolp) (delete-char -1))
+          (else (delete-region (max beg (line-beginning-position)) (point))))))
+
+(define (evil--replace-back-to beg)
+  (while (< beg (point)) (evil-replace-backspace)))
 
 (evil-define-command (evil-delete-back-to-indentation)
-  "Delete from point back to the indentation (C-u in Insert state)."
+  "Delete from point back to the indentation, within it to the start of the line, and there the line break
+(C-u in Insert state); in Replace state go back over the text."
   (interactive "*")
-  (let ((end (point)))
-    (evil--first-non-blank)
-    (when (>= (point) end) (beginning-of-line))
-    (delete-region (point) end)))
+  (let* ((text (save-excursion (evil--first-non-blank) (point)))
+         (beg (cond ((< text (point)) text)
+                    ((bolp) (max (point-min) (- (point) 1)))
+                    (else (line-beginning-position)))))
+    (cond ((evil-replace-state?) (evil--replace-back-to beg))
+          ((bobp))
+          ((bolp) (delete-char -1))
+          (else (delete-region beg (point))))))
 
 (define (evil--shift-while-typing steps)
   "Move this line's indentation STEPS whole multiples of evil-shift-width, point with it."

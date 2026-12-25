@@ -95,6 +95,26 @@ const CAUSES: Record<string, Row[]> = {
     [' a‸ ', '5 i DEL ESC', '‸ '],
     ['‸', '5 i DEL C-d ESC', '‸'],
   ],
+  'replace: C-u and C-w go back over what was typed': [
+    ['{‸a', 'R C-u ESC', '‸{a'],
+    ['a‸a', 'R C-w ESC', '‸aa'],
+    ['‸>', 'R ) C-u ESC', '‸>'],
+    ['‸', 'R w x ESC · R C-w ESC', '‸wx'],
+    ['⏎‸⏎', 'R C-u ESC', '‸⏎⏎'],
+    ['‸a', 'R x RET DEL ESC', '‸x'],
+  ],
+  'insert: C-u at the start of a line joins it': [
+    ['‸(', 'o C-u ESC', '‸('],
+    ['⏎‸a', 'I C-u ESC', '‸a'],
+    ['⏎‸⏎', 'i C-u ESC', '‸⏎'],
+    ['‸', '5 o C-u ESC', '‸'],
+  ],
+  'insert: C-w over blanks and line starts': [
+    ['‸ "⏎', 'o C-w ESC', ' "⏎‸⏎'],
+    ['⏎ ‸ ', 'i C-w ESC', '⏎‸ '],
+    ['‸ "', 'o C-w DEL ESC', ' ‸"'],
+    ['⏎ ‸a', 'I C-w SPC ESC', '⏎‸ a'],
+  ],
   'insert: C-t and C-d go to whole steps': [
     ['‸', 'i C-t ESC', ' ‸ '],
     ['‸   a', 'I C-t ESC', '   ‸ a'],

@@ -719,14 +719,13 @@ test('Lisp Replace state: a character that would unbalance the brackets, typed o
   await ed.type('fbR)');
   await ed.keys('ESC');
   assert.equal(ed.text(), '(a b)\n');
-  // DEL puts back the replaced character before point, wherever point is now: refused where that would unbalance.
+  // DEL puts a replaced character back where it was; elsewhere it only moves back, as in Evil and Vim.
   await buffer('scm', '(a bc)\n');
   ed.E.current.pt = 3;
   await ed.type('Rx');
   await ed.keys('<left> <left> <left> DEL');
-  assert.equal(shown(), '(‸a xc)\n');
-  assert.equal(ed.E.echo, 'That would unbalance the brackets');
-  await ed.keys('<right> <right> <right> DEL');
+  assert.equal(shown(), '‸(a xc)\n');
+  await ed.keys('<right> <right> <right> <right> DEL');
   assert.equal(shown(), '(a ‸bc)\n');
   await ed.keys('ESC');
 });

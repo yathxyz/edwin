@@ -842,6 +842,12 @@ D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. C
 D('evil-replace-state', '&optional COUNT', 'Enter Replace state: typed characters overwrite the text.', ([c]: SchemeValue[]) => {
   const b = cur(); enterInsert(b, optNum(c, 1), false); b.evilState = 'replace'; E.echo = ECHO.replace; return false;
 });
+D('evil--line-opened', '[START]', 'Tell the Insert session that a command just made the line at point, in Replace state with the text from START to point.', ([start]: SchemeValue[]) => {
+  const b = cur(), ins = E.ins;
+  if (!ins) return false;
+  if (stateOf(b) === 'replace' && !L.absent(start)) for (let at = num(start) - 1; at < b.pt; at++) ins.replaced.push({ at, old: null });
+  return false;
+});
 function leaveInsert(b: EdBuffer) {
   const ins = E.ins; E.ins = null;
   let keepPoint = false;
@@ -911,22 +917,28 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     if (ch === null || ch === undefined) return false;
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
-      if (E.ins) E.ins.replaced.push(over > b.pt ? b.rope.slice(b.pt, over) : null);
+      if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
       if (over > b.pt) Ed.deleteText(b, b.pt, over);
       Ed.insertText(b, ch);
     }
     return false;
   });
 }
+/* What the character before point, which may be a surrogate pair, was typed over in this Replace state. */
+function replacedBefore(b: EdBuffer) {
+  if (b.pt <= 0) return undefined;
+  const at = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
+  return E.ins?.replaced.findLast(typed => typed.at === at);
+}
 CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore the character that was replaced.', () => {
   const b = cur();
   if (b.pt <= 0) return false;
-  const old = E.ins && E.ins.replaced.length ? E.ins.replaced.pop() : undefined;
-  if (old === undefined) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
-  // The typed character, which may be a surrogate pair.
-  const from = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
-  Ed.deleteText(b, from, b.pt);
-  if (old !== null) { Ed.insertText(b, old); b.pt = from; }
+  const typed = replacedBefore(b);
+  if (!typed) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
+  const { replaced } = E.ins!;
+  replaced.splice(replaced.lastIndexOf(typed), 1);
+  Ed.deleteText(b, typed.at, b.pt);
+  if (typed.old !== null) { Ed.insertText(b, typed.old); b.pt = typed.at; }
   return false;
 });
 
@@ -1643,5 +1655,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

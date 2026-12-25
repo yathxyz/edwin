@@ -1571,7 +1571,8 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null;
+    replaced: EdReplaced[] } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -3152,6 +3153,8 @@ interface EdDisplayApi {
 /* An Evil range: [beg, end, type]. */
 type EdRange = [beg: number, end: number, type: 'char' | 'inclusive' | 'exclusive' | 'line' | 'block' | string];
 
+/* a character typed in Replace state at AT, over OLD (null: over nothing) */
+interface EdReplaced { at: number; old: string | null }
 interface EdInsertFinish { callback: SchemeProcedure; anchors: EdMarker[]; origin: number }
 
 /* evil-core.ts; evil-ex.ts adds exExecute. */
@@ -3165,6 +3168,7 @@ interface EvilCoreApi {
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
   graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
+  replacedBefore(b: EdBuffer): EdReplaced | undefined;
   firstNonBlank(t: EdText, p: number): number;
   prepareJump(window: EdWindow, buffer: EdBuffer, position: number, fence?: EdBuffer): () => boolean;
   exitVisual(b: EdBuffer): void;
