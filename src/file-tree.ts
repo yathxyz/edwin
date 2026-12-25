@@ -122,6 +122,8 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
   };
   /* A path with its directory's links resolved and its last name as written. */
   const real = (p: string) => join(f.truename(parentOf(p)), baseOf(p));
+  /* The true name of a file, also of one that is not there yet. */
+  const trueName = (p: string) => { const n = f.truename(p); return n === p ? real(p) : n; };
   const checkTarget = (src: string, e: EdFileEntry, to: string) => {
     const parent = t.entry(parentOf(to));
     if (!parent || !isDirEntry(parent)) signal('file-error', `${parentOf(to)} is not a directory`);
@@ -201,22 +203,21 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
     async removeAt(dir, identity, name, recursive, listed) { return io(() => t.removeAt(dir, identity, name, recursive, listed)); },
     async rename(from, dst, listed) {
       const src = f.resolve(from), e = need(src);
-      const to = landing(src, f.resolve(dst), !!listed), at = real(src);
+      const to = landing(src, f.resolve(dst), !!listed), at = real(src), landed = real(to);
       checkTarget(src, e, to);
-      /* Retain the visited spelling when it moves, otherwise follow its referent. */
-      const open: [EdBuffer, string][] = [];
+      /* Retain the visited spelling when it moves, otherwise follow its referent. A relative link that moves leads to
+         another file: its buffer stays with the one it had. */
+      const open: [b: EdBuffer, file: string, now: string][] = [];
       for (const b of E.buffers) {
         const file = b.file;
         if (!file || b.shared || H.remoteFiles?.isPath(file)) continue;
-        if (beneath(file, src)) open.push([b, to + file.slice(src.length)]);
-        else {
-          const n = f.truename(file);
-          if (beneath(n, at)) open.push([b, to + n.slice(at.length)]);
-        }
+        const n = trueName(file), moved = beneath(n, at), now = moved ? landed + n.slice(at.length) : n;
+        if (beneath(file, src)) open.push([b, to + file.slice(src.length), now]);
+        else if (moved) open.push([b, to + n.slice(at.length), now]);
       }
       io(() => t.rename(src, to, listed));
-      for (const [b, file] of open) {
-        const old = b.file!;
+      for (const [b, spelled, now] of open) {
+        const old = b.file!, file = trueName(spelled) === now ? spelled : now;
         Ed.retargetLocalFile(b, file);
         if ((b.name === old || b.name === Ed.fileLabel(old)) && !Ed.getBuffer(Ed.fileLabel(file))) b.name = Ed.fileLabel(file);
         try { H.localFileRenamed?.(b, f.truename(file), b.disk?.stamp ?? null); }
