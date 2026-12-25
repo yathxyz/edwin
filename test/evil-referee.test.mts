@@ -740,6 +740,13 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸bcd⏎a⇥xy⏎', 'C-v j c z ESC', 'a‸z⏎azxy⏎', { register: ['"', ['bcd\n\t', 'block']] }],
     ['a‸bcd⏎a⇥xy⏎', 'C-v j o d', '‸a⏎axy⏎', { register: ['"', ['bcd\n\t', 'block']] }],
   ],
+  'gM counts a tab as one, and :pu with an empty register stays': [
+    ['⇥‸abc⇥d⏎', 'g M', '⇥‸abc⇥d⏎'],
+    ['‸⇥⇥abcdefgh⏎', 'g M', '⇥‸⇥abcdefgh⏎'],
+    ['‸abcdefghi⏎', 'g M', 'abcd‸efghi⏎'],
+    ['⇥‸abc⇥d⏎', '5 0 g M', '⇥‸abc⇥d⏎'],
+    ['ab⏎‸cd⏎', ': p u SPC z RET', 'ab⏎‸cd⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

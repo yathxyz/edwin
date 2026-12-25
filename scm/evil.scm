@@ -304,10 +304,11 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (goto-char (if (> end beg) (grapheme-offset-position end -1 beg) beg))))
 
 (evil-define-motion (evil-percentage-of-line count)
-  "Move to the character COUNT percent of the way through the line, or to the middle (gM)."
-  (let ((beg (line-beginning-position)))
-    (goto-char (grapheme-start-position
-                (+ beg (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100))))))
+  "Move to the column COUNT percent of the line's length, or to its middle (gM). As in Evil, a tab counts as one."
+  (let* ((beg (line-beginning-position))
+         (column (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100)))
+    (move-to-column column)
+    (goto-char (evil--after-tab (point) beg column))))
 
 (evil-define-motion (evil-goto-char count)
   "Move to the COUNTth character of the buffer; Vim counts bytes (go)."
@@ -1615,8 +1616,9 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (evil-define-command (evil-ex-put beg end register bang)
   "Paste the text of REGISTER on a new line below the last addressed line; with a bang above it (:pu)."
   (interactive "<L><x><!>")
-  (goto-char (max beg (min (- end 1) (point-max))))
-  (evil--paste (evil-get-register register) 'line 1 (not bang)))
+  (let ((text (evil-get-register register)))
+    (goto-char (max beg (min (- end 1) (point-max))))
+    (evil--paste text 'line 1 (not bang))))
 
 (put 'evil-ex-put 'evil-ex-line-0 #t)
 
