@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 export type Edwin = any; // any: Edwin's core (Ed, E, L) is outside this program's types (src)
 
 /* The host's key-value store (memoryStorage, or edwind's file store). */
-export interface HostStorage { get(k: string): string | null; set(k: string, v: unknown): boolean; remove(k: string): void; keys(): string[] }
+export interface HostStorage { get(k: string): string | null; set(k: string, v: unknown): boolean; remove(k: string): void; keys(): string[]; update?(k: string, apply: (v: string | null) => string): void | Promise<void> }
 export interface HostOptions { scmDir?: string; configDir?: string | null; storage?: HostStorage; workers?: boolean }
 /* The page stand-ins of the Node host: attributes and CSS variables in maps, no styles, no events. */
 export interface HostPage {

@@ -297,6 +297,16 @@ test('guarded source replica', { timeout: 5000 }, async t => {
       assert.deepEqual([undo(b), undo(b)], ['aBBc', 'abc']);
       acks(b, 2);
     });
+    await ctx.test('edwind refuses it', async () => {
+      const b = await source('late-refused');
+      const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
+      await lose(b, request, pending);
+      opened(b.id, 0);
+      assert.equal(b.sync.late.length, 1);
+      receive({ t: 'error', rid: request.rid, buf: b.id, code: 'stale_base', msg: 'refused' });
+      assert.equal(b.sync.late.length, 0, 'nothing is kept of it');
+      assert.equal(b.text, 'abc');
+    });
     await ctx.test('what was typed is undone before it comes', async () => {
       const b = await source('late-undone');
       const { pending, request } = guarded(b, [[1, 'b', 'BB']]);

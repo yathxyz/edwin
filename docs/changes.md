@@ -48,7 +48,8 @@ The rest:
 
 **What you see**
 
-- The wheel moves by three rows of the screen, also inside a long wrapped line, and point stays in the window.
+- The wheel moves by three rows of the screen, also inside a long wrapped line, and point stays in the window. Over a window
+  that is not selected it no longer springs back.
 - Completion inside a word no longer offers that same word. Its popup no longer covers the line you complete, and keeps its
   place over tabs and wide characters.
 - The terminal is repainted after every size change, and its cursor stays on its character after flags and joined emoji.

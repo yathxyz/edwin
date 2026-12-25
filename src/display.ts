@@ -1618,8 +1618,8 @@ function wrappedLines(w: EdWindow, st: EdWindowState, cols: number, from: number
     return { line, long, rows, count: long?.count ?? rows.length, at: (i: number) => line.o + ((long?.row(i) ?? rows[i])[0]?.p ?? 0) };
   });
 }
-/* The wheel moves window W by N rows of the screen: a wrapped line may start above the window. When W is selected,
-   a point left outside its rows goes to the nearest of them, so that the next draw need not scroll back. */
+/* The wheel moves window W by N rows of the screen: a wrapped line may start above the window. W's point goes to the
+   nearest row when it is left outside, so that the next draw need not scroll back. */
 function wheel(f: EdFrame, w: EdWindow, n: number) {
   const b = w.buffer, st = Ed.windowState(w), r = (f._layout as DispLayout).rects.find(r => r.win === w)!;
   const cols = textWidth(r.w, st), room = r.h - 1;
@@ -1634,19 +1634,21 @@ function wheel(f: EdFrame, w: EdWindow, n: number) {
     w.start = Ed.vLineStart(b, from + k);
     w._wrapStart = row ? { line: w.start, gap: lines[k].at(row), version: b.ver } : undefined;
   }
-  if (f.sel !== w || E.mini) return;
+  const selected = f.sel === w, pt = selected ? b.pt : w.pt;
+  if (selected && E.mini) return;
   let to = -1, row = 0;
   for (const l of wrappedLines(w, st, cols, w.start, room)) {
     if (!row && to < 0) row = -hiddenRows(w, l);
     const cursor = !l.line.cl ? -1 : l.long?.cursor ?? l.rows.findIndex(gl => gl.some(x => x.cur));
     if (cursor >= 0 && row + cursor >= 0 && row + cursor < room) return;
     if (to < 0) to = l.at(-row);
-    if (b.pt < to) break;
+    if (pt < to) break;
     row += l.count;
     if (row >= room) { to = l.at(l.count - 1 - (row - room)); break; }
     to = l.line.o;
   }
-  b.pt = Math.max(to, 0); H.clampPoint?.(b);
+  to = Math.max(to, 0);
+  if (selected) { b.pt = to; H.clampPoint?.(b); } else w.pt = to;
 }
 function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   const st = f._mouse || (f._mouse = { from: null, win: null, dragged: false });

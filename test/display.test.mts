@@ -1351,6 +1351,27 @@ test('the wheel moves by rows of the screen through wrapped lines and takes poin
   } finally { size = old; }
 });
 
+test('the wheel scrolls a window that is not selected, and takes its own point along', async () => {
+  const old = size;
+  try {
+    size = { cols: 24, rows: 18 };
+    for (const text of [Array.from({ length: 60 }, (_, i) => `row ${i}`).join('\n'), Array.from({ length: 60 }, (_, i) => `row ${String(i).padStart(4, '0')} wide words.`).join(' ')]) {
+      const b = await show('unselected.txt', 'text-mode', text, 0);
+      await keys('C-w s'); draw();
+      const w = Ed.windowList().find((x: unknown) => x !== E.sel)!, r = frame._layout.rects.find((r: { win: unknown }) => r.win === w), p = b.pt;
+      const top = () => rows(draw())[r.y].trim(), first = top();
+      const wheel = (dy: number) => D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: r.y + 2, dy });
+      const seen = [first];
+      for (let i = 0; i < 5; i++) { wheel(1); seen.push(top()); assert.equal(top(), seen.at(-1), 'the next draw stays there'); }
+      assert.equal(new Set(seen).size, 6, seen.join(' | '));
+      assert.ok(w.pt > 0); assert.equal(b.pt, p, 'the selected window keeps its point');
+      for (let i = 0; i < 5; i++) wheel(-1);
+      assert.equal(top(), first);
+      await keys('C-w o');
+    }
+  } finally { size = old; }
+});
+
 test('the wheel leaves a point which stays on the screen beside folded text alone', async () => {
   const b = await show('fold-wheel.md', 'markdown-mode', Array.from({ length: 30 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
   await keys('z M');

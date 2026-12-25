@@ -1793,7 +1793,10 @@ function onError(msg: SyncErrorMsg) {
   }
   // Guard requests use decimal rids; ordinary edits are correlated by seq.
   // An expired/cancelled guard's late refusal must not reset newer ordinary OT.
-  if (msg.rid && /^[1-9]\d*$/.test(msg.rid) && Number(msg.rid) <= guardHigh) return;
+  if (msg.rid && /^[1-9]\d*$/.test(msg.rid) && Number(msg.rid) <= guardHigh) {
+    if (b) b.sync.late = b.sync.late.filter(({ guard }) => guard.rid !== msg.rid); // It never comes now.
+    return;
+  }
   if (b && typeof msg.seq === 'number' && msg.seq !== b.inflight?.seq) return; // Of a batch set aside since, or of a killed namesake.
   switch (code) {
     case 'bad_edit':
