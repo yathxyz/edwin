@@ -2564,8 +2564,8 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     ctx.check();
     if (!snapshot || !('text' in snapshot || 'rope' in snapshot)) return signal('file-error', `No such file: ${name}`);
     const expected = snapshot.diskRevision;
-    if (!expected || !sameDiskLocation(previous, expected) ||
-        previous.kind === 'file' && previous.identity !== expected.identity) return staleRevert(name);
+    // Another file under the name since the visit, as git leaves one, is what the revert is for.
+    if (!expected || !sameDiskLocation(previous, expected)) return staleRevert(name);
     const install = (now: EdDiskRevision) => {
       ctx.check();
       if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||

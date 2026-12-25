@@ -706,7 +706,7 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
   check();
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  checkLocation(name, old.receipt, r.receipt);
+  if (old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
     const now = await fileReceipt(ctx, name, check);
     check();

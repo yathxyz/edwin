@@ -202,6 +202,16 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
   });
 
+  test(`${mode}: an SSH revert reads the file put under the name`, async t => {
+    const root = await dir(t), file = path.join(root, 'notes');
+    await writeFile(file, 'original'); const b = await visit(file);
+    Ed.insertText(b, 'local ');
+    await writeFile(file + '.new', 'replacement'); await rename(file + '.new', file);
+    const p = await prepare(b, 'revert');
+    await apply(p, await accept(p, L.call('%buffer-lifecycle-question', [p])));
+    assert.equal(b.text, 'replacement'); assert.equal(b.modified, false);
+  });
+
   test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, async t => {
     const root = await dir(t), file = path.join(root, 'review');
     await writeFile(file, 'initial', { mode: 0o600 }); const b = await visit(file);
