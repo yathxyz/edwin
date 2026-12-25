@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+- **Unsaved edits** that an interrupted Edwin left are offered when you open their file, not over whatever file you opened first.
+- Escape cancels in help, lists and Git buffers. New from Vim: `:w !command`, `:e #`, `C-^`, `gf`, `g;`, `g,`, `gn`, `cgn`, `dgn`,
+  `:pwd` and `:make`. `:5,10w FILE` writes only those lines; it wrote the whole text.
+- In Git status, staging and unstaging a hunk ask nothing (discarding still does), and `?` shows the keys.
+- A function taken from completion goes in with empty parentheses, not with the names of its parameters.
+- A bad line in `init.scm` costs only itself, and the message names the line. `:so` of your `init.scm` no longer freezes its
+  values; `:w` in Edwin's own `init.scm` says where yours belongs.
+- `SPC p g` and `SPC p f` name the project they search, and `SPC p p` lists your other projects, latest first.
+- Two Edwins keep each other's recent files and saved places.
+- `C-o` comes back from a note link, `SPC n j j` makes the journal folder, `M-x notes-tasks` says what counts as a task when it
+  finds none, and the welcome names a way to Emacs keys that also works in a terminal.
+
+**Undo**
+
+- In a shared buffer, undo and redo always bring back exactly the text that was there: also inside text that was undone too, after
+  several rounds of undo and redo, after an edit that changed nothing, when a change hook edits or stops the change, and when
+  edwind confirms an edit late.
+- The last undo step is kept when another Edwin is writing its history as you quit. A stuck settings lock no longer keeps Edwin
+  from quitting.
+- Edwin says once when settings cannot be saved, saves them by itself once the file is repaired, and no longer alters a
+  settings file that is not UTF-8.
+
+**What you see**
+
+- Point stays in the window among long wrapped lines, and the wheel scrolls back over them.
+- The completion popup no longer covers the line you complete, and keeps its place over tabs and wide characters.
+- The terminal is repainted after every size change, and its cursor stays on its character after flags and joined emoji.
+- The mode line's All, Top, Bot and percentage count only text that folds and narrowing leave visible.
+- Closing a window selects its neighbour, not the first window. Saving a buffer clears its modified mark in every frame.
+
+**Notes and Org**
+
+- RET and M-RET no longer split the marker of a list item or heading, and a checked item keeps its checkbox. `[-]` toggles to done,
+  counts see past blank lines and code, and indenting a selection leaves blank lines empty.
+- Moving or adding a heading in a narrowed text keeps the next heading on its own line.
+- Inserted links work for file names with any blank or a `%`, and for labels with brackets.
+- Editing a Brain task keeps the indentation of its first line.
+- Org export drops the quoting comma of indented rows, takes source out of quote, center and special blocks and after an
+  unclosed block, leaves out COMMENT and ARCHIVE subtrees, takes names with spaces, keeps name and headers past captions
+  and attributes, and names Emacs Lisp files `.el`.
+
+**Scheme**
+
+- An error in `init.scm` or another Scheme file says which line it is on, also for a missing parenthesis or a comment that never ends.
+- Scheme reports mistakes it used to pass over: misspelt character names, a wrong number of values, uneven macro repetitions,
+  impossible sizes.
+- A circular list no longer uses up the memory in `length` and similar procedures, and an escape used after its call has ended
+  is an ordinary error.
+- `fold-left` and `fold-right` take several lists, `sort!` sorts a vector in place, `format` knows `%02d`, and `,,@x` splices
+  into the inner unquote.
+
 ## 0.29.0
 
 - **Attaching to another machine over ssh is safer.** Up to 0.28.0 a frame started with `edwinclient --remote` trusts the other
