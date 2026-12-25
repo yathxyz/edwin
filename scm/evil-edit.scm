@@ -240,7 +240,7 @@ On whole lines the first line and its indentation stay."
     ((line)
      (evil--yank beg end type register
                  (lambda ()
-                   (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
+                   (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (text--content-end (- end 1)) end)))
                      (goto-char beg)
                      (skip-chars-forward " \t")
                      (delete-region (point) (max (point) stop)))
@@ -407,13 +407,13 @@ On whole lines the first line and its indentation stay."
   "Change to the end of the line, COUNT - 1 lines down (C)."
   (interactive "<c><x>")
   (let ((n (or count 1)))
-    (evil-change (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
+    (evil-change (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
 
 (evil-define-command (evil-delete-line count register)
   "Delete to the end of the line, COUNT - 1 lines down (D)."
   (interactive "<c><x>")
   (let ((n (or count 1)))
-    (evil-delete (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
+    (evil-delete (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
 
 (evil-define-command (evil-yank-line count register)
   "Yank COUNT whole lines (Y)."

@@ -230,3 +230,12 @@ test('an empty line that ends with a carriage return and a newline is an empty l
   await check(text, [2, 0], 'd }', { text: 'a\n\r\nd\r\n' });
   await check(text, [3, 0], 'a Z ESC', { text: 'a\nb c\r\nZ\r\nd\r\n' });
 });
+
+test('cc, D, Visual p and surround keep the carriage return at the end of the line', async () => {
+  const text = 'a\nb c\r\nd\r\n';
+  await check(text, [2, 0], 'c c Z ESC', { text: 'a\nZ\r\nd\r\n' });
+  await check(text, [2, 0], 'D', { text: 'a\n\r\nd\r\n', reg: 'b c' });
+  await check(text, [2, 0], 'V p', { text: 'a\nbefore\r\nd\r\n' });
+  await check(text, [2, 0], 'y s s )', { text: 'a\n(b c)\r\nd\r\n' });
+  await check(text, [2, 0], 'V S )', { text: 'a\n(\r\nb c\r\n)\r\nd\r\n' });
+});
