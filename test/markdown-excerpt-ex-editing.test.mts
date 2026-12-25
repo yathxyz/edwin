@@ -73,7 +73,7 @@ test('Ex line addresses: decimal, dot, dollar, offset chains, marks, and comma v
     b.pt = text.indexOf('third');
     await ex(address);
     assert.equal(E.echo, printed, address);
-    assert.equal(b.pt, text.indexOf(printed.includes('\n') ? 'third' : printed), `${address} goes to the one line it prints`);
+    assert.equal(b.pt, text.indexOf(printed.split('\n').at(-1)!), `${address} goes to the last line it prints`);
   }
   await ex('4');
   assert.equal(b.pt, text.indexOf('fourth'));
@@ -166,6 +166,8 @@ for (const focused of [false, true]) {
     const history = groups(source), version = source.ver;
     await ex('%p');
     assert.equal(E.echo, 'hit first\nhit middle\nhit tail');
+    assert.equal(b.pt, base + body.indexOf('hit tail'), '%p goes to the last line it prints');
+    b.pt = base + middle;
     for (const [address, printed, at] of [['-p', 'hit first', 'hit first'], ['$p', 'hit tail', 'hit tail'], ['-p', 'hit middle', 'hit middle']]) {
       await ex(address);
       assert.equal(E.echo, printed, address);

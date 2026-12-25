@@ -308,16 +308,16 @@
   (ex--global beg end #t))
 
 (define-command (evil-ex-print beg end)
-  "Show the lines in the echo area (:p). For one line, also go to it."
+  "Show the lines in the echo area (:p) and go to the last of them. The line at point alone leaves point."
   (interactive "<L>")
   (let* ((start (max beg (point-min))) (stop (min end (point-max)))
          (text (ex--printed-line start stop))
          (output (ex--output)))
     (if output (vector-set! output 0 (cons text (vector-ref output 0)))
         (begin
-          (when (and (not (= start (line-beginning-position)))
-                     (<= stop (+ 1 (save-excursion (goto-char start) (line-end-position)))))
-            (goto-char (max start (evil-first-non-blank-position start))))
+          (let ((last (max start (save-excursion (goto-char (max start (- stop 1))) (line-beginning-position)))))
+            (unless (= start last (line-beginning-position))
+              (goto-char (max start (evil-first-non-blank-position last)))))
           (message "~a" text))))
   #f)
 

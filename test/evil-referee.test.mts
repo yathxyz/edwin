@@ -521,6 +521,13 @@ const CAUSES: Record<string, Row[]> = {
     ['  ⏎  ⏎c‸d⏎', '{', '  ⏎‸  ⏎cd⏎'],
     ['‸ab⏎  ⏎', '}', 'ab⏎‸  ⏎'],
   ],
+  ':p over several lines goes to the last of them (Neovim; Evil differs)': [
+    ['a‸b⏎cd⏎ef⏎', ': 1 , 2 p RET', 'ab⏎‸cd⏎ef⏎'],
+    ['ab⏎  cd⏎ef‸g⏎', ': 1 , 2 p RET', 'ab⏎  ‸cd⏎efg⏎'],
+    ['ab⏎  c‸d⏎ef⏎', ': 1 , 2 p RET', 'ab⏎  ‸cd⏎ef⏎'],
+    ['a‸b⏎cd⏎  ef', ': % p RET', 'ab⏎cd⏎  ‸ef'],
+    ['a‸b⏎cd⏎ef⏎', 'V j : p RET', 'ab⏎‸cd⏎ef⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
