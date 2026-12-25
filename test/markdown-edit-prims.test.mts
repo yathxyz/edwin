@@ -205,3 +205,8 @@ test('checkboxes are counted past blank lines and code between the items of one 
     pageAt(before, 'normal'); await ed.keys('C-c C-x C-b'); assert.equal(ed.text(), after);
   }
 });
+
+test('indenting a selection leaves its blank lines empty', async () => {
+  pageAt('|- a\n\n- b\n', 'normal'); await ed.keys('V 2 j TAB');
+  assert.equal(ed.text(), '  - a\n\n  - b\n');
+});

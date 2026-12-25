@@ -122,7 +122,7 @@
     (and (or range (and (not (eq? (markdown-line-context first) 'code)) (markdown-list-match (md-edit--line first))))
          (begin
            (let shift ((p last))
-             (if (> dir 0) (replace-region p p "  ")
+             (if (> dir 0) (when (regexp-match md-edit--nonblank (md-edit--line p)) (replace-region p p "  "))
                  (let ((n (cond ((not (eqv? (char-after p) #\space)) 0) ((eqv? (char-after (+ p 1)) #\space) 2) (else 1))))
                    (unless (zero? n) (delete-region p (+ p n)))))
              (when (> p first) (shift (md-bol (- p 1)))))
