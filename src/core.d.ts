@@ -1268,6 +1268,7 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  again?: boolean; // Typed again by a command, as . and a counted insertion do: no part of a new change.
   frame?: EdFrame | null;
   generation?: number;
   resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
@@ -3184,6 +3185,7 @@ interface EvilCoreApi {
   readRange(): Promise<EdRange>;
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
+  typeNormally(keys: string[]): Promise<void>;
   clampNormal(b: EdBuffer): void;
   graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
   replacedBefore(b: EdBuffer): EdReplaced | undefined;

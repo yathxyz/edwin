@@ -500,3 +500,33 @@ test('a whole :normal is one step of a shared buffer, however many commands it t
   await keys('C-r');
   assert.equal(b.text, 'new\nbcy\nabc\nabc\n');
 });
+
+test('a change of case with marks in it is one step of a shared buffer, and spares what another writer adds', async t => {
+  const { Ed, L, b, history, peer, ack, append } = await replica(t);
+  append('one two three four\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)');
+  const keys = async (typed: string) => {
+    for (const key of typed.split(' ')) Ed.feedKey(key);
+    await Ed.whenIdle(); while (b.inflight) ack();
+  };
+  const start = history.current(b), text = b.text;
+  for (const typed of ['g U U', 'v $ U', 'v e e r x', '1 0 ~', 'M-u']) {
+    b.pt = 0; b.marks.a = 2; b.marks.b = 5; b.marks.c = 9;
+    await keys(typed);
+    assert.notEqual(b.text, text, typed);
+    assert.deepEqual([b.marks.a, b.marks.b, b.marks.c], [2, 5, 9], `marks after ${typed}`);
+    const after = b.text;
+    await keys('u');
+    assert.equal(b.text, text, `one undo of ${typed}`);
+    assert.equal(history.current(b), start);
+    await keys('C-r');
+    assert.equal(b.text, after, `one redo of ${typed}`);
+    await keys('u');
+  }
+  b.pt = 0;
+  await keys('g U U');
+  peer([[6, '', 'x']]);
+  assert.equal(b.text, 'ONE TWxO THREE FOUR\n');
+  await keys('u');
+  assert.equal(b.text, 'one two three fourx\n', 'the letter another writer put into the changed text goes behind it, as after any replacement');
+});

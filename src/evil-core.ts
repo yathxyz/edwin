@@ -303,7 +303,7 @@ function putRegisterData(r: SchemeValue, readDefault: SchemeValue, suspend: bool
   const row = (entry: EdRegister | null): SchemeValue => entry ? [entry.text, intern(entry.type)] : false;
   const stored = readDefault === intern('stored'), implicit = !stored && truthy(readDefault) && L.absent(r);
   const clipboard = E.frame?.backend?.clipboard;
-  if (stored || (implicit && (globalThis.EdCursors?.replaying() || Ed.yankState() !== E)) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
+  if (stored || (implicit && (globalThis.EdCursors?.replaying() || Ed.yankState() !== E || Ed.inBufferEditPlan())) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
   if (!suspend) return signal('cannot-block', 'Reading a desktop register requires a cooperative command');
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
     if (!text || (implicit && text === Ed.host.clipboard)) return row(implicit ? local : null);
@@ -685,6 +685,14 @@ function blockSpan(t: EdText, ls: number, le: number, c1: number, c2: number): [
   const [a, col] = scanCells(t, ls, le, 0, c1);
   return [a, scanCells(t, a, le, col, c2 + 1, le, true)[0]];
 }
+/* The first and last column of the block with the corners MARK and POINT. It goes to the far side of the character in its
+   right corner, a tab for example; where both are in one column, of the lower one. */
+function blockColumns(b: EdBuffer, mark: number, point: number): [number, number] {
+  const t = b.rope, cm = cellColumn(t, mark), cp = cellColumn(t, point);
+  if (visualToEol.has(b)) return [cm, Infinity];
+  const right = cm === cp ? Math.max(mark, point) : cm > cp ? mark : point;
+  return [Math.min(cm, cp), Math.max(cm, cp, cellColumn(t, graphemeEdge(b, right, true)) - 1)];
+}
 function visualBounds(b: EdBuffer): EdRange {
   const t = b.rope, a = b.mark ?? b.pt, p = b.pt, s = Math.min(a, p), e = Math.max(a, p);
   if (b.visual === 'line')
@@ -692,8 +700,7 @@ function visualBounds(b: EdBuffer): EdRange {
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
-    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = visualToEol.has(b);
-    const c1 = eolEdge ? ca : Math.min(ca, cp), c2 = eolEdge ? Infinity : Math.max(ca, cp);
+    const [c1, c2] = blockColumns(b, a, p);
     const l1 = bol(t, s), l2 = bol(t, e);
     const beg = scanCells(t, l1, Ed.physicalContentEnd(t, eol(t, l1)), 0, c1)[0];
     const le = Ed.physicalContentEnd(t, eol(t, l2)), end = scanCells(t, l2, le, 0, c2 + 1, le, true)[0];
@@ -707,8 +714,7 @@ function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number):
   const outside = () => signal('user-error', 'The displayed block crosses the logical fence body');
   const x = Ed.excerptSourcePoint(b, a), y = Ed.excerptSourcePoint(b, p), t = source.rope;
   if (x === null || y === null) return outside();
-  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = visualToEol.has(source);
-  const c1 = eolEdge ? cx : Math.min(cx, cy), c2 = eolEdge ? Infinity : Math.max(cx, cy);
+  const [c1, c2] = blockColumns(source, x, y);
   const l1 = bol(t, Math.min(x, y)), l2 = bol(t, Math.max(x, y)), rows: [number, number][] = [];
   for (let ls = l1; ls <= l2; ls = eol(t, ls) + 1) {
     const le = Ed.physicalContentEnd(t, eol(t, ls));
@@ -951,8 +957,9 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
       if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
-      if (over > b.pt) Ed.deleteText(b, b.pt, over);
-      Ed.insertText(b, ch);
+      const gone = over - b.pt;
+      Ed.insertText(b, ch); // first, so that a mark on the next letter stays there
+      if (gone) Ed.deleteText(b, b.pt, b.pt + gone);
     }
     return false;
   });
@@ -989,13 +996,15 @@ function textToKeys(text: string) {
   }
   return out;
 }
-// Synthetic replay keys are not recorded as a new change. Publish a count
+// Keys that . types again are not recorded as a new change; those of a macro or :normal are. Publish a count
 // or register override only if their completed change would qualify for dot.
 let repeating: { dot: EvilDot; keys: string[]; read: number } | null = null;
+let typedAgain = false; // the last key, by . or a counted insertion
 H.recordKey = it => {
+  typedAgain = !!it.again;
   if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
-  if (E.dotCand && it.real) E.dotCand.keys.push(it.k);
+  if (E.dotCand && !it.again) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
 };
 H.beforeKey = async k => {
@@ -1008,8 +1017,8 @@ H.beforeKey = async k => {
     if (b === cur() && (k === 'ESC' || k === 'C-g')) return true;
   }
   const b = cur(), st = stateOf(b);
-  if (E.depth === 0 && !E.dotCand && (st === 'normal' || st === 'visual'))
-    E.dotCand = { keys: E.lastKeyReal ? [k] : [], startVer: b.ver, buf: b, startState: st, cmd: null, vis: null };
+  if (E.depth === normalDepth && !E.dotCand && (st === 'normal' || st === 'visual'))
+    E.dotCand = { keys: E.lastKeyReal || !typedAgain ? [k] : [], startVer: b.ver, buf: b, startState: st, cmd: null, vis: null };
   if (st !== 'normal' && st !== 'visual' && st !== 'motion') return false;
   if (/^[1-9]$/.test(k) || (k === '0' && E.countStr)) { E.countStr += k; E.prefixArg = +E.countStr!; return true; }
   if (k === '"') {
@@ -1148,13 +1157,40 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 });
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
+/* After a command: the change it ended, if it did, is the one that . repeats. */
+function settleDot(failed: boolean) {
+  const cs = stateOf(E.current);
+  const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
+  if (failed || replay) repeating = null;
+  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
+    const c = E.dotCand; E.dotCand = null;
+    const abort = get(c.cmd, 'evil-repeat') === intern('abort');
+    // An operator, or ~, is repeated also when it found nothing to change here.
+    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
+    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
+  }
+}
+let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
+/* Type the keys of :normal: they are changes of their own, and an insertion they leave open ends as with ESC. */
+async function typeNormally(keys: string[]) {
+  const outer = E.dotCand, depth = normalDepth;
+  E.dotCand = null; normalDepth = E.depth + 1;
+  try {
+    await Ed.executeKeys(keys);
+    if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
+  } finally { E.dotCand = outer; normalDepth = depth; }
+}
 H.postCommand = (def, b, failed) => {
   if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
     const owner = Ed.inlineSource(b) ?? b;
     if (def === intern('evil-end-of-line')) visualToEol.add(owner);
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
   }
-  if (E.depth > 0) return;
+  if (E.depth > 0) {
+    if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
+    if (E.depth === normalDepth) { settleDot(failed); E.countStr = ''; E.register = null; }
+    return;
+  }
   settleVisual(b, failed);
   const publication = operatorMotionPublication; operatorMotionPublication = false;
   if (!failed && publication) L.apply(publication);
@@ -1176,15 +1212,7 @@ H.postCommand = (def, b, failed) => {
   // The keys of a counted insert end with ESC, also when one of them fails.
   if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
   const cs = stateOf(E.current);
-  const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
-  if (failed || replay) repeating = null;
-  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
-    const c = E.dotCand; E.dotCand = null;
-    const abort = get(c.cmd, 'evil-repeat') === intern('abort');
-    // An operator, or ~, is repeated also when it found nothing to change here.
-    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
-    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
-  }
+  settleDot(failed);
   // A refused command did not place point. In particular a layout restore that
   // lost its buffer during a prompt must not normalize the old window's point.
   if (!failed && (cs === 'normal' || cs === 'motion')) clampNormal(E.current);
@@ -1858,5 +1886,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

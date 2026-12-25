@@ -5927,7 +5927,7 @@ function unreadKeys(keys: string[], real = false) {
   if (globalThis.EdCursors?.secondary()) return;
   const tangleInput = replayRecipe ?? captureRecipeInput();
   const generation = dispatchingParkedInput?.generation ?? selectionGeneration, resumed = dispatchingParkedInput?.resumed;
-  queue.unshift(...keys.map(k => ({ k, real, noRecord: real, tangleInput, frame: E.frame, generation, resumed }))); wakeUp();
+  queue.unshift(...keys.map(k => ({ k, real, noRecord: real, again: !real, tangleInput, frame: E.frame, generation, resumed }))); wakeUp();
 }
 function pushSentinel(keys: string[]) {
   const tangleInput = replayRecipe ?? captureRecipeInput();

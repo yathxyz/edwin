@@ -524,16 +524,17 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
     const w = cur(), st = stateOf(w);
     if (st === 'insert' || st === 'replace') { EC.setState(w, 'normal'); E.ins = null; if (w.pt > bol(w.rope, w.pt)) w.pt--; }
     else if (st === 'visual' || st === 'operator') EC.setState(w, 'normal');
+    if (/^-- .* --$/.test(E.echo)) E.echo = ''; // the state the keys went through
   };
   const wasSup = E.suppressUndo; E.suppressUndo = true;
   const savedEx = E.ex, command = E.thisCommand; E.ex = null;
   try {
-    if (!lines) { await Ed.executeKeys(keys); finish(); return false; }
+    if (!lines) { await EC.typeNormally(keys); finish(); return false; }
     const t = b.rope, marks: EdTempMarker[] = [];
     let ls = lineStartOf(t, lines[0]);
     for (let l = lines[0]; l <= lines[1]; l++) { const m = { pos: ls }; b.temps.add(m); marks.push(m); const le = eol(t, ls); if (le >= t.length) break; ls = le + 1; }
     try {
-      for (const m of marks) { b.temps.delete(m); if (m.dead) continue; b.pt = m.pos; await Ed.executeKeys(keys); finish(); }
+      for (const m of marks) { b.temps.delete(m); if (m.dead) continue; b.pt = m.pos; await EC.typeNormally(keys); finish(); }
     } finally { for (const m of marks) b.temps.delete(m); }
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; E.thisCommand = command; }
   return false;

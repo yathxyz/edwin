@@ -667,7 +667,7 @@ mod tests {
             let mut input = Input::default();
             input.push(bytes.to_vec());
             let id = start("cat".into(), vec![], Some(Arc::new(input)),
-                Duration::from_secs(3), None, Some(dst.clone())).unwrap();
+                Duration::from_secs(3), None, Some(dst.clone()), false).unwrap();
             let end = Instant::now() + Duration::from_secs(5);
             while !PROGRAMS.with_borrow(|p| p.runs[&id].worker.is_finished()) {
                 assert!(Instant::now() < end, "program worker did not finish");

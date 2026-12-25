@@ -342,4 +342,27 @@
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
                 'evil-next-visual-line 'evil-previous-visual-line 'evil-first-non-blank
                 'evil-beginning-of-line 'evil-end-of-line 'evil-forward-word-begin 'evil-forward-word-end
-                'evil-backward-word-begin 'evil-backward-word-end))
+                'evil-backward-word-begin 'evil-backward-word-end
+                'evil-forward-WORD-begin 'evil-forward-WORD-end 'evil-backward-WORD-begin 'evil-backward-WORD-end
+                'evil-last-non-blank 'evil-goto-column 'evil-goto-first-line 'evil-goto-line
+                'evil-find-char 'evil-find-char-backward 'evil-find-char-to 'evil-find-char-to-backward
+                'evil-repeat-find-char 'evil-repeat-find-char-reverse 'evil-jump-item
+                'evil-forward-sentence 'evil-backward-sentence 'evil-forward-paragraph 'evil-backward-paragraph
+                'evil-previous-open-paren 'evil-next-close-paren 'evil-previous-open-brace 'evil-next-close-brace
+                'evil-next-line-first-non-blank 'evil-previous-line-first-non-blank 'evil-next-line-1-first-non-blank
+                'evil-inner-word 'evil-inner-WORD 'evil-inner-sentence 'evil-inner-paragraph 'evil-inner-paren
+                'evil-inner-bracket 'evil-inner-curly 'evil-inner-angle 'evil-inner-tag 'evil-inner-double-quote
+                'evil-inner-single-quote 'evil-inner-back-quote
+                'evil-a-word 'evil-a-WORD 'evil-a-sentence 'evil-a-paragraph 'evil-a-paren
+                'evil-a-bracket 'evil-a-curly 'evil-an-angle 'evil-a-tag 'evil-a-double-quote
+                'evil-a-single-quote 'evil-a-back-quote
+                'evil-shift-right 'evil-shift-left 'evil-upcase 'evil-downcase 'evil-invert-case 'evil-rot13
+                'evil-paste-after 'evil-paste-before 'evil-paste-after-cursor-after 'evil-paste-before-cursor-after
+                'evil-join 'evil-join-whitespace 'evil-substitute 'evil-change-whole-line 'evil-yank-line
+                'evil-increment 'evil-decrement
+                'evil-visual-char 'evil-visual-line 'evil-visual-block 'evil-exit-visual-state
+                'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
+                'evil-replace-region 'evil-join-lines 'evil-join-lines-whitespace 'evil-delete-whole-lines
+                'evil-yank-whole-lines 'evil-change-whole-lines 'evil-visual-change-line
+                ;; These two type keys: each command they type is looked up here again.
+                'evil-repeat 'evil-execute-macro))
