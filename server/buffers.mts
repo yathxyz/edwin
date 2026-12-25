@@ -340,6 +340,8 @@ export class Buffers {
     Ed.hooks.checkEdit = (b: EdBuffer, pos: number, del: number, ins: string) => {
       const reason = quarantinedRopes.get(b);
       if (reason) throw new ProtoError('read_only', reason);
+      if (Ed.E.editOrigin === 'local' && this.byEd.has(b) && !OT.keepsPairs(b.rope, pos, del, ins))
+        (globalThis as unknown as { L: Lisp }).L.signal('user-error', 'A shared buffer takes only whole characters');
       checkEdit?.(b, pos, del, ins);
     };
     // Publish display data only, once for a burst of Scheme puts. Never label an

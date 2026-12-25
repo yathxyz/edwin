@@ -10,7 +10,7 @@ import { setImmediate as ioTurn } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edit-client.mts';
-import { rng, randOp } from './ot-sim.mts';
+import { rng, randOp, transformOps } from './ot-sim.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
 import { makeDocument, assertOrdinaryFrameInput, type FakeEvent } from './frame-input.mts';
 import { freshFrame } from './frame-runtime.mts';
@@ -911,8 +911,8 @@ test('remote CRLF replacement and hashed acks agree with a flat shadow through b
   assertShadowSeam(b, '\r', '\n');
 
   const remote: EditOp[] = [[p, '\r\n', '<remote>']], local: EditOp[] = [[p + 2, 'A', 'ii']], queued: EditOp[] = [[p + 3, 'iB', 'q']];
-  const [remoteAfterLocal, ip] = OT.transformOps(remote, local, initial);
-  const [, qp] = OT.transformOps(remoteAfterLocal, queued, OT.apply(initial, local));
+  const [remoteAfterLocal, ip] = transformOps(remote, local, initial);
+  const [, qp] = transformOps(remoteAfterLocal, queued, OT.apply(initial, local));
   const afterRemote = OT.apply(initial, remote), afterLocal = OT.apply(afterRemote, ip), final = OT.apply(afterLocal, qp);
 
   // Hold the sequenced edits in the receive path. Both local edits then really go through local(); the
@@ -1887,6 +1887,16 @@ test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and match
   assert.equal(b.text, await serverText(id));
   await type('iok'); await keys('ESC'); await settled(b);
   assert.match(b.text, /ok/); assert.equal(await serverText(id), b.text);
+});
+
+test('a change of one half of a character goes to edwind as one of the whole character, and a lone half is refused', async () => {
+  const id = note('half-emoji.txt', 'a😀b'), b = await sync.open(id); show(b);
+  b.text = 'a😁b';   // only the second half differs
+  await settled(b); assert.equal(await serverText(id), 'a😁b'); assert.equal(b.text, 'a😁b');
+  for (const op of [[2, 1, ''], [2, 0, 'x'], [0, 0, '\ud83d']] as [number, number, string][])
+    assert.throws(() => Ed.applyOps(b, [op], 'local'), /takes only whole characters/);
+  assert.equal(b.text, 'a😁b'); Ed.applyOps(b, [[4, '', '!']], 'local'); await settled(b);
+  assert.equal(await serverText(id), 'a😁b!'); assert.equal(setAside(b), 0);
 });
 
 /* Text of MIB megabytes at the start. The page refuses it before it changes anything; a step edwind refuses all the same is

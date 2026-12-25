@@ -29,6 +29,12 @@ const isLow = (c: number) => c >= 0xDC00 && c <= 0xDFFF;
 /* True when POS lies between the halves of a surrogate pair (R7.8). TEXT is a string or a rope. */
 function splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number) { return pos > 0 && pos < text.length && isLow(text.charCodeAt(pos)) && isHigh(text.charCodeAt(pos - 1)); }
 
+/* Whether an edit of TEXT, the DEL letters at POS replaced with INS, leaves characters whole that were. */
+function keepsPairs(text: EdText, pos: number, del: number, ins: string) {
+  if (splitsPair(text, pos) || splitsPair(text, pos + del) || !ins.isWellFormed()) return false;
+  return !!ins || !del || !pos || pos + del >= text.length || !isHigh(text.charCodeAt(pos - 1)) || !isLow(text.charCodeAt(pos + del));
+}
+
 /* ---------- sequential ops ---------- */
 
 /* Check one op against TEXT and give back the text after it. Throws OTError bad_edit. */
@@ -241,14 +247,6 @@ function transform(a: EdTextOperation, b: EdTextOperation): [EdTextOperation, Ed
   return [ap, bp];
 }
 
-/* Sequential ops SEQ (already sequenced) and INC (incoming), both made against TEXT: [seq', inc'] as
-   sequential ops with del recomputed, seq' against apply(text, inc) and inc' against apply(text, seq). */
-function transformOps(seq: EdOTOp[], inc: EdOTOp[], text: EdText): [EdOTOp[], EdOTOp[]] {
-  const t = String(text), len = t.length;
-  const [sp, ip] = transform(fromOps(seq, len), fromOps(inc, len));
-  return [toOps(sp, apply(t, inc)), toOps(ip, apply(t, seq))];
-}
-
 /* Rebase INC, made against the text of length BASELEN at some version, through the sequenced batches
    LATER ([{ops, len}] in order, len = the length each batch applied to) and give back the operation that
    applies to the text after them. */
@@ -270,8 +268,6 @@ function shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: n
   if (p > e || (delLen && p === e)) return p + insLen - delLen;
   return type === 'after' ? pos + insLen : pos;
 }
-/* True when the op deletes the character a marker at P stood before (the marker is then dead). */
-function killsMarker(p: number, pos: number, delLen: number) { return delLen > 0 && p > pos && p < pos + delLen; }
 
 /* ---------- divergence check (R7.14) ---------- */
 
@@ -458,7 +454,7 @@ function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
 /* One UTF-8 NDJSON frame, including its newline: the budget for a checked plan,
    sequenced publication and an otherwise empty client's edit queue. */
 const editWireBytes = 4 * 1024 * 1024;
-const OT = { editWireBytes, OTError, apply, applySteps, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
+const OT = { editWireBytes, OTError, apply, applySteps, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, rebase, shiftMarker, hash, splitsPair, keepsPairs, undoOps, undoSteps, textBefore, Op, retain, insert, del };
 if (typeof module !== 'undefined' && module.exports) module.exports = OT;
 root.EdOT = OT;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

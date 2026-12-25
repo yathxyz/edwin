@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { rng, randText, randOp, Server, Client, session } from './ot-sim.mts';
+import { rng, randText, randOp, Server, Client, session, transformOps } from './ot-sim.mts';
 import type { OTModule, EditOp, MarkerType, SimBatch, UndoBatch } from './ot-sim.mts';
 
 const require = createRequire(import.meta.url);
@@ -51,23 +51,28 @@ test('R16.3 markers: markers no deletion reached agree between every replica and
 
 test('R16.2 intention: same-position inserts order by sequence', () => {
   const t = 'ab';
-  const [seqp, incp] = OT.transformOps([[1, '', 'X']], [[1, '', 'Y']], t);
+  const [seqp, incp] = transformOps([[1, '', 'X']], [[1, '', 'Y']], t);
   assert.equal(OT.apply(OT.apply(t, [[1, '', 'X']]), incp), 'aXYb');
   assert.equal(OT.apply(OT.apply(t, [[1, '', 'Y']]), seqp), 'aXYb');
 });
 test('R16.2 intention: overlapping deletes remove the union once, del recomputed', () => {
   const t = 'abcdef';
-  const [seqp, incp] = OT.transformOps([[1, 'bcd', '']], [[2, 'cde', '']], t);
+  const [seqp, incp] = transformOps([[1, 'bcd', '']], [[2, 'cde', '']], t);
   assert.deepEqual(incp, [[1, 'e', '']]);
   assert.deepEqual(seqp, [[1, 'b', '']]);
   assert.equal(OT.apply(OT.apply(t, [[1, 'bcd', '']]), incp), 'af');
 });
 test('R16.2 intention: an insert inside a concurrently deleted range survives at its start', () => {
   const t = 'abcdef';
-  const [seqp, incp] = OT.transformOps([[1, 'bcde', '']], [[3, '', 'XY']], t);
+  const [seqp, incp] = transformOps([[1, 'bcde', '']], [[3, '', 'XY']], t);
   assert.deepEqual(incp, [[1, '', 'XY']]);
   assert.equal(OT.apply(OT.apply(t, [[1, 'bcde', '']]), incp), 'aXYf');
   assert.equal(OT.apply(OT.apply(t, [[3, '', 'XY']]), seqp), 'aXYf');
+});
+test('an edit keeps characters whole unless it parts one, joins two halves or brings one in', () => {
+  for (const [text, pos, del, ins, want] of [['😀b', 0, 2, '', true], ['😀b', 0, 2, '😁', true], ['😀b', 2, 0, 'x', true], ['ab', 0, 2, '', true], ['', 0, 0, '😀', true],
+    ['😀b', 1, 1, '', false], ['😀b', 0, 1, '', false], ['😀b', 1, 0, 'x', false], ['b', 0, 0, '\ud83d', false], ['b', 0, 1, '\ude00', false], ['\ud83d!\ude00', 1, 1, '', false]] as const)
+    assert.equal(OT.keepsPairs(text, pos, del, ins), want, JSON.stringify([text, pos, del, ins]));
 });
 test('R7.7, R7.8: bad edits are refused', () => {
   assert.throws(() => OT.apply('abc', [[1, 'x', '']]), (e: Error & { code?: string }) => e.code === 'bad_edit');

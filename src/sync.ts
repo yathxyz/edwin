@@ -1258,7 +1258,9 @@ function checkSharedStep(b: SyncBuffer, ops: EdOTOp[], undo: boolean) {
 const priorCheckEdit = Ed.hooks.checkEdit;
 Ed.hooks.checkEdit = (b, pos, del, ins) => {
   priorCheckEdit?.(b, pos, del, ins);
-  if (sync.applying !== b && E.editOrigin === 'local') Ed.hooks.checkAtomicEdit!(b, [{ pos, del, ins }]);
+  if (sync.applying === b || E.editOrigin !== 'local') return;
+  if (sync.started && b.shared && !OT.keepsPairs(b.rope, pos, del, ins)) L.signal('user-error', 'A shared buffer takes only whole characters');
+  Ed.hooks.checkAtomicEdit!(b, [{ pos, del, ins }]);
 };
 Ed.hooks.checkAtomicEdit = (b, edits) => {
   if (!sync.started || !b.shared) return;

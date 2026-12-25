@@ -3114,7 +3114,10 @@ function finishSideEdits() {
    (assigning b.text), so a large replacement resets the rope instead of splicing it, unless a hook edited
    the buffer first: WHOLE lacks that edit, which is in the log. */
 function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdAppliedOp[], whole?: string) {
-  const ver = b.ver;
+  const ver = b.ver, { EdOT } = globalThis;
+  // An edit of one half of a character is one of the whole character, with the same text after it.
+  if (EdOT.splitsPair(b.rope, pos)) { ins = b.rope.slice(--pos, pos + 1) + ins; n++; }
+  if (EdOT.splitsPair(b.rope, pos + n)) ins += b.rope.slice(pos + n, pos + ++n);
   hooks.checkEdit?.(b, pos, n, ins);
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);

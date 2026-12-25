@@ -30,12 +30,11 @@ export interface OTModule {
   applyOperation(s: string, o: TextOperation): string;
   compose(a: TextOperation, b: TextOperation): TextOperation;
   transform(a: TextOperation, b: TextOperation): [TextOperation, TextOperation];
-  transformOps(seq: EditOp[], inc: EditOp[], text: string): [EditOp[], EditOp[]];
   rebase(inc: EditOp[], baseLen: number, later: { ops: EditOp[]; len: number }[]): TextOperation;
   shiftMarker(p: number, type: MarkerType, pos: number, delLen: number, insLen: number): number;
-  killsMarker(p: number, pos: number, delLen: number): boolean;
   hash(text: string | { ch: string[] }): number;
   splitsPair(text: string, pos: number): boolean;
+  keepsPairs(text: string, pos: number, del: number, ins: string): boolean;
   undoOps(group: { cid: string; g?: string | number }, history: UndoBatch[], text: string): { op: TextOperation; partial: boolean };
   undoSteps(group: { cid: string; g?: string | number }, history: UndoBatch[], text: string, first: number, sliced?: boolean, rebased?: (batches: UndoBatch[]) => void): Generator<void, { op: TextOperation; partial: boolean }>;
   textBefore(text: string, batches: { ops: EditOp[] }[]): string;
@@ -85,6 +84,13 @@ export function randOp(r: Rng, text: string, zone?: [number, number]): EditOp {
   return [a, del, ins];
 }
 
+/* Sequential ops SEQ (already sequenced) and INC (incoming), both made against TEXT: [seq', inc'], seq' for the
+   text after inc and inc' for the one after seq. */
+export function transformOps(seq: EditOp[], inc: EditOp[], text: string): [EditOp[], EditOp[]] {
+  const [s, i] = OT.transform(OT.fromOps(seq, text.length), OT.fromOps(inc, text.length));
+  return [OT.toOps(s, OT.apply(text, inc)), OT.toOps(i, OT.apply(text, seq))];
+}
+
 /* ---------- markers ---------- */
 export function makeMarkers(text: string, r: Rng, n: number): Marker[] {
   const out: Marker[] = [];
@@ -93,7 +99,7 @@ export function makeMarkers(text: string, r: Rng, n: number): Marker[] {
 }
 export function shiftAll(markers: Marker[], ops: EditOp[]): void {
   for (const [pos, del, ins] of ops) for (const m of markers) {
-    if (OT.killsMarker(m.pos, pos, del.length)) m.dead = true;
+    if (m.pos > pos && m.pos < pos + del.length) m.dead = true;
     /* A deletion that reached the marker (covered it, or ended or started at it): see R16.3 in ot.test.mts. */
     if (del.length && m.pos >= pos && m.pos <= pos + del.length) m.touched = true;
     m.pos = OT.shiftMarker(m.pos, m.type, pos, del.length, ins.length);

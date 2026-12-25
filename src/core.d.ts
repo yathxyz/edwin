@@ -2892,10 +2892,9 @@ interface EdOTApi {
   applyOperation(s: string, o: EdTextOperation): string;
   compose(a: EdTextOperation, b: EdTextOperation): EdTextOperation;
   transform(a: EdTextOperation, b: EdTextOperation): [EdTextOperation, EdTextOperation];
-  transformOps(seq: EdOTOp[], inc: EdOTOp[], text: EdText): [EdOTOp[], EdOTOp[]];
   rebase(inc: EdOTOp[], baseLen: number, later: { ops: EdOTOp[]; len: number }[]): EdTextOperation;
   shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: number, insLen: number): number;
-  killsMarker(p: number, pos: number, delLen: number): boolean;
+  keepsPairs(text: EdText, pos: number, del: number, ins: string): boolean;
   hash(text: EdText): number;
   splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
