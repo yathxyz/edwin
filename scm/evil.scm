@@ -103,7 +103,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 
 (define (evil--empty-line?)
   "#t if point is on an empty line."
-  (save-excursion (beginning-of-line) (or (eobp) (eqv? (char-after) #\newline))))
+  (save-excursion (beginning-of-line) (= (point) (text--content-end (line-end-position)))))
 
 (define (evil--blank-line?)
   "#t if the line at point holds only blanks."
@@ -314,13 +314,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 ;; characters.  A WORD is any run of non-blank characters.  An empty line
 ;; counts as a word too.
 
+(define (evil--word-gap? big)
+  "#t on a blank or a line end that is not an empty line."
+  (and (memv (evil--cls #f big) '(0 3)) (not (and (bolp) (evil--empty-line?)))))
+
 (define (evil--forward-word-begin-1 big)
   (let ((c (evil--cls #f big)))
     (cond ((memv c '(1 2))
            (while (and (not (eobp)) (= (evil--cls #f big) c)) (forward-char 1)))
-          ((= c 3) (forward-char 1)))
-    (while (and (not (eobp))
-                (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+          ((and (bolp) (evil--empty-line?)) (forward-line 1)))
+    (while (and (not (eobp)) (evil--word-gap? big))
       (forward-char 1))))
 
 (define (evil--forward-word-end-1 big)
@@ -337,21 +340,19 @@ never runs past the last word's end onto the final newline."
 
 (define (evil--backward-word-begin-1 big)
   (unless (bobp) (backward-char 1))
-  (while (and (not (bobp))
-              (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+  (while (and (not (bobp)) (evil--word-gap? big))
     (backward-char 1))
   (let ((c (evil--cls #f big)))
     (when (memv c '(1 2))
       (while (and (not (bobp)) (= (evil--cls (- (point) 1) big) c)) (backward-char 1)))))
 
 (define (evil--backward-word-end-1 big)
-  (let ((c (evil--cls #f big)))
+  (let ((c (evil--cls #f big)) (empty? (and (bolp) (evil--empty-line?))))
     (when (memv c '(1 2))
       (while (and (not (bobp)) (= (evil--cls #f big) c)) (backward-char 1)))
     ;; Leave an empty line, which is a word of its own.
-    (when (and (= c 3) (bolp) (not (bobp))) (backward-char 1)))
-  (while (and (not (bobp))
-              (let ((k (evil--cls #f big))) (or (= k 0) (and (= k 3) (not (bolp))))))
+    (when (and empty? (not (bobp))) (backward-char 1)))
+  (while (and (not (bobp)) (evil--word-gap? big))
     (backward-char 1)))
 
 (evil-define-motion (evil-forward-word-begin count #!optional big)
@@ -805,7 +806,7 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
 (evil-define-command (evil-append count)
   "Insert after point (a)."
   (interactive "<c>")
-  (unless (eolp) (forward-char 1))
+  (unless (= (point) (text--content-end (line-end-position))) (forward-char 1))
   (evil-insert-state count))
 
 (evil-define-command (evil-insert-line count)

@@ -218,3 +218,15 @@ test('cl and ch change nothing but start to insert where l and h cannot move', a
   await check('a\nb\n', [2, 0], 'c h Z ESC', { text: 'a\nZb\n' });
   await check('a\n\nb\n', [2, 0], 'd l', { text: 'a\n\nb\n', at: [2, 0], reg: 'before' });
 });
+
+test('an empty line that ends with a carriage return and a newline is an empty line', async () => {
+  // A buffer holds a carriage return only where the file's line ends are mixed.
+  const text = 'a\nb c\r\n\r\nd\r\n';
+  await check(text, [2, 2], 'w', { at: [3, 0] });
+  await check(text, [4, 0], 'b', { at: [3, 0] });
+  await check(text, [4, 0], 'g e', { at: [3, 0] });
+  await check(text, [2, 0], '}', { at: [3, 0] });
+  await check(text, [4, 0], '{', { at: [3, 0] });
+  await check(text, [2, 0], 'd }', { text: 'a\n\r\nd\r\n' });
+  await check(text, [3, 0], 'a Z ESC', { text: 'a\nb c\r\nZ\r\nd\r\n' });
+});
