@@ -157,6 +157,25 @@ for (const mode of ['direct', 'gen'] as const) {
     await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
   });
 
+  test(`${mode}: open SSH buffers move with the file or directory that is renamed`, async t => {
+    const root = await dir(t), sub = path.join(root, 'sub'), one = path.join(root, 'one'), fs = Ed.hooks.remoteFiles;
+    const name = (...p: string[]) => '/ssh:fixture:' + path.join(root, ...p), disk = (...p: string[]) => readFile(path.join(root, ...p), 'utf8');
+    await mkdir(sub); await writeFile(one, 'one'); await writeFile(path.join(sub, 'two'), 'two'); await writeFile(path.join(sub, 'three'), 'three');
+    const a = await visit(one), b = await visit(path.join(sub, 'two')), c = await visit(path.join(sub, 'three')), other = await visit(one + '-not');
+    Ed.insertText(a, 'my '); Ed.insertText(b, 'my ');
+    await fs.rename(name('one'), name('uno'));
+    await writeFile(path.join(sub, 'three'), 'theirs');
+    await fs.rename(name('sub'), name('dir'));
+    assert.deepEqual([a.file, b.file, c.file, other.file], [name('uno'), name('dir', 'two'), name('dir', 'three'), name('one-not')]);
+    assert.equal(a.name, 'uno'); assert.ok(a.modified && b.modified);
+    for (const x of [a, b]) { Ed.setWindowBuffer(x); await save(); assert.equal(x.modified, false); }
+    assert.equal(await disk('uno'), 'my one'); assert.equal(await disk('dir', 'two'), 'my two');
+    // Bytes that no buffer has seen still ask.
+    Ed.insertText(c, 'my '); Ed.setWindowBuffer(c); await reviewedSave();
+    assert.equal(await disk('dir', 'three'), 'my three');
+    assert.deepEqual((await readdir(root)).sort(), ['dir', 'uno', 'uno~']);
+  });
+
   test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {
     const root = await dir(t), data = path.join(root, 'multi-frame');
     const text = ('x'.repeat(65531) + '\u{1d11e}\r\n').repeat(17);

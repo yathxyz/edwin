@@ -359,6 +359,7 @@ function use(b: EdBuffer, name: string, { receipt, coding }: { receipt: Receipt;
   Ed.setFileVisitIdentity(b, visitIdentity(s.authority, receipt.identity));
   return s;
 }
+const bufferLabel = (name: string) => printable(address(name).path.split('/').pop() || name);
 async function open(name: string, display: boolean, background: boolean,
     checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
       { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void } |
@@ -397,7 +398,7 @@ async function open(name: string, display: boolean, background: boolean,
       return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
   }
   if (opened) return useExisting(opened);
-  const label = printable(address(name).path.split('/').pop() || name);
+  const label = bufferLabel(name);
   const mode = edit ? Ed.modeFor(name) : undefined;
   if (edit) check();
   const install = (protectHooks?: () => void) => {
@@ -731,6 +732,30 @@ async function transfer(op: string, src: string, dst: string, listed?: EdListedF
   if (listed && result !== to) return signal('file-outcome-unknown', `SSH did not confirm the destination ${printable(dst)}`);
   return result;
 }
+/* Buffers follow the file or directory that is renamed, as they do on this machine. */
+async function rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
+  const to = await transfer('rename', src, dst, listed, register) as string, { authority } = address(src);
+  const from = src.replace(/\/+$/, ''), moved: [b: EdBuffer, s: State][] = [];
+  const follow = (name: string) => name === from || name.startsWith(from + '/') ? authority + to.replace(/\/+$/, '') + name.slice(from.length) : name;
+  for (const b of E.buffers) {
+    const s = states.get(b), name = s?.name;
+    if (!name || b.file !== name || follow(name) === name) continue;
+    b.file = s.name = follow(name);
+    if (s.auto) s.auto = follow(s.auto);
+    if (b.name === bufferLabel(name) && !Ed.getBuffer(bufferLabel(s.name))) b.name = bufferLabel(s.name);
+    moved.push([b, s]);
+  }
+  for (const [b, s] of moved) {
+    const { name, receipt: old } = s, route = pinnedRoute(name);
+    try {
+      const now = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => fileReceipt(ctx, name, route)));
+      // Only the name and what renaming changes are new. Contents that this buffer has not seen are asked about at the save.
+      if (s.receipt === old && s.name === name)
+        s.receipt = now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
+    } catch (e) { Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`); }
+  }
+  return to;
+}
 type DirectoryStatus = { dir: string; identity: string; truncated: boolean };
 type Key = Pick<EdRemoteEntry, 'name' | 'kind' | 'dir'>;
 const directoryText = (v: unknown, limit: number): v is string =>
@@ -852,7 +877,7 @@ const fs: EdRemoteFiles = {
       return signal('file-outcome-unknown', `SSH did not confirm removal of ${printable(name)}`);
     return r;
   },
-  rename: (src, dst, listed, register) => transfer('rename', src, dst, listed, register),
+  rename,
   copy: (src, dst, listed, register) => transfer('copy', src, dst, listed, register),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },
