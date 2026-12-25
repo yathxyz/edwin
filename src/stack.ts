@@ -293,6 +293,38 @@ H.recentVisits = (verify = true) => {
   }
   return [...names];
 };
+H.recentProjects = (files, max) => {
+  const fs = Ed.host.files, root = L.get('project-root'), roots = new Set<string>();
+  const configured = typeof root === 'string' && root ? (fs && !H.remoteFiles?.isPath(root) ? fs.resolve(root) : root).replace(/\/?$/, '/') : '';
+  const repos = new Map<string, VcRepo | null>();
+  for (const f of files) {
+    const remote = H.remoteFiles?.isPath(f), path = fs && !remote ? fs.resolve(f) : f;
+    const slash = f.indexOf('/');
+    if (configured && path.startsWith(configured) && typeof root === 'string') roots.add(root);
+    else {
+      const dir = path.slice(0, path.lastIndexOf('/')) || '/';
+      let repo = repos.get(dir);
+      if (fs && !remote && repo === undefined) {
+        repo = Vc.repo(dir);
+        repos.set(dir, repo);
+      }
+      if (repo) {
+        const label = fs!.label(repo.root);
+        roots.add((label === '.' ? repo.root : label).replace(/\/?$/, '/'));
+      } else if (!remote && slash > 0 && !(fs && f.startsWith('~/'))) roots.add(f.slice(0, slash + 1));
+    }
+    if (roots.size === max) break;
+  }
+  return [...roots];
+};
+D('%known-projects', '', 'The projects of the recent files on this machine but the current one, a vector, the latest first; #f where Edwin has no files of a machine.', () => {
+  const fs = host.files, b = cur(), root = L.get('project-root');
+  if (!fs) return false;
+  const file = b.directory && !b.directory.served ? b.directory.dir.replace(/\/*$/, '/-') : b.shared ? null : b.file;
+  const [current] = typeof root === 'string' && root ? [root] : H.recentProjects!([fs.label(file ?? fs.cwd + '/-')], 1);
+  const name = (dir: string) => H.remoteFiles?.isPath(dir) ? dir : fs.resolve(dir).replace(/\/*$/, '/');
+  return H.recentProjects!(H.recentVisits!(false), Infinity).filter(dir => !current || name(dir) !== name(current));
+});
 /* Saved files, the most recently visited first and the rest by name. */
 H.recentFiles = () => {
   const all = Ed.Store.list(), left = new Set(all), out: string[] = [];

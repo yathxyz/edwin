@@ -1736,6 +1736,8 @@ interface EdHooks {
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
   recentVisits?: ((verify?: boolean) => string[]) | null;
+  /* the projects FILES belong to, in their order, at most MAX */
+  recentProjects?: ((files: readonly string[], max: number) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean, displayed?: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
