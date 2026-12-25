@@ -581,7 +581,7 @@ const proc: EdHostProc = {
 
 /* ---------- tree-sitter: the natives of native/src/syntax.rs, for Ed.syntax (src/syntax.ts) ---------- */
 const syntax: EdHostSyntax = {
-  parse: (grammar, text) => N.synParse!(grammar, text),
+  parse: (grammar, text, wait) => N.synParse!(grammar, text, wait),
   edit: (tree, pos, del, ins) => N.synEdit!(tree, pos, del, ins),
   query: (tree, kind, start, end, matches) => N.synQuery!(tree, kind, start, end, matches),
   nodes: (tree, start, end) => N.synNodes!(tree, start, end),

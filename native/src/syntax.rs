@@ -8,14 +8,16 @@
 //!
 //! Texts are parsed as UTF-16, as JS holds them, so every offset JS gets is an index into its string. Trees are
 //! kept here by number until freed; the natives (synLoad, synParse, synEdit, synQuery, synNodes, synFree in
-//! natives.rs) are thin. A first parse or a query that runs past its bound stops with an error rather than holding
-//! the frame.
+//! natives.rs) are thin. A query that runs past its bound stops with an error rather than holding the frame.
 //!
 //! A key does not wait for a parse. An edit tells the tree what changed and tries the reparse for KEY_LIMIT. When
 //! that is too short the tree is behind its text: its places are right, its nodes those of before the edit. Only
 //! the highlights query reads such a tree; every other query, and nodes, bring it up to date first, within
 //! PARSE_LIMIT. The reparse meanwhile goes on in one thread for all trees (work), which wakes the event loop when it
 //! is done; settled gives the trees to draw again.
+//!
+//! A text's first parse goes the same way. Until it is done there is a number without a tree, which is behind too and
+//! has no highlights. One the thread gave up is not tried again, whatever is typed.
 //!
 //! An incremental parse can give another tree than a whole one for the same correct text (in Go a key typed and
 //! taken back did). So the thread also parses a text whole once no tree was edited for QUIET, and that tree takes
@@ -35,9 +37,9 @@ use tree_sitter::{
     StreamingIterator, Tree, TreeCursor, LANGUAGE_VERSION, MIN_COMPATIBLE_LANGUAGE_VERSION,
 };
 
-/// A text's first parse, and one that a command waits for, stops with an error after this.
+/// A parse that a command waits for stops with an error after this.
 pub const PARSE_LIMIT: Duration = Duration::from_secs(1);
-/// An edit's own try at the reparse; then the thread goes on with it.
+/// A text's or an edit's own try at the parse; then the thread goes on with it.
 const KEY_LIMIT: Duration = Duration::from_millis(5);
 /// The thread's parses, which nothing waits for: 92,000 lines of broken C took 3.6 s.
 const THREAD_LIMIT: Duration = Duration::from_secs(20);
@@ -63,13 +65,14 @@ pub struct Grammar {
 
 struct Parsed {
     grammar: Rc<Grammar>,
-    /// Told of every edit of the text.
-    tree: Tree,
+    /// Told of every edit of the text. None until the first parse is done.
+    tree: Option<Tree>,
     /// Shared with the thread while it reads it: an edit then goes to a copy.
     text: Arc<Vec<u16>>,
     /// The tree is not yet parsed from the text.
     behind: bool,
-    /// Bringing it up to date took over PARSE_LIMIT: not tried again until the text or the tree changes.
+    /// Bringing it up to date took over PARSE_LIMIT: not tried again until the text or the tree changes. Or the thread
+    /// gave up its first parse: not tried again.
     refused: bool,
     /// The job the thread has for it, and the edits since that was given.
     job: Option<Ticket>,
@@ -79,7 +82,7 @@ struct Parsed {
 #[derive(Clone, Copy)]
 struct Ticket {
     number: u64,
-    /// A whole parse in a quiet moment, to compare with the tree; else a reparse of a tree that is behind.
+    /// A whole parse in a quiet moment, to compare with the tree; else the parse of one that is behind.
     check: bool,
 }
 
@@ -406,17 +409,18 @@ struct Job {
     id: u32,
     ticket: Ticket,
     language: Language,
-    tree: Tree,
+    tree: Option<Tree>,
     /// Gone once the text is edited before the job starts.
     text: Weak<Vec<u16>>,
 }
 
-/// A job's outcome: a tree to take over, or None when there is none (stopped by THREAD_LIMIT, or the whole parse
-/// gave the same tree).
+/// A job's outcome: a tree to take over, or None when there is none (stopped by THREAD_LIMIT, which LATE tells, the
+/// text edited before the job started, or the whole parse gave the same tree).
 struct Done {
     id: u32,
     number: u64,
     tree: Option<Tree>,
+    late: bool,
 }
 
 impl Desk {
@@ -429,7 +433,7 @@ impl Papers {
     /// Drop tree ID's job, waiting or running.
     fn cancel(&mut self, id: u32, stop: &AtomicBool) {
         if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
-            self.dead.push(self.jobs.remove(i).tree);
+            self.dead.extend(self.jobs.remove(i).tree);
         }
         if self.running.is_some_and(|(r, _)| r == id) {
             self.running = None;
@@ -438,7 +442,8 @@ impl Papers {
     }
 }
 
-/// The thread: reparses first, in the order they came, then in a quiet moment the whole parses.
+/// The thread: the parses of trees that are behind first, the newest before the others, since that text was just shown
+/// or edited; then in a quiet moment the whole parses.
 fn work(desk: &Desk) {
     let mut p = desk.lock();
     while !p.closed {
@@ -455,7 +460,7 @@ fn work(desk: &Desk) {
         let wait = p.quiet.map_or(Duration::ZERO, |q| {
             q.saturating_duration_since(Instant::now())
         });
-        let next = p.jobs.iter().position(|j| !j.ticket.check);
+        let next = p.jobs.iter().rposition(|j| !j.ticket.check);
         let i = match next {
             Some(i) => i,
             None if !p.dead.is_empty() => continue,
@@ -470,25 +475,27 @@ fn work(desk: &Desk) {
             None => 0,
         };
         let job = p.jobs.remove(i);
-        let mut tree = None;
+        let (mut tree, mut late) = (None, false);
         if let Some(text) = job.text.upgrade() {
             p.running = Some((job.id, job.ticket));
             desk.stop.store(false, Ordering::Relaxed);
             drop(p);
             #[cfg(test)]
             drop(desk.gate.lock().unwrap());
-            let late = after(THREAD_LIMIT);
-            let stop = || desk.stop.load(Ordering::Relaxed) || late();
-            tree = if job.ticket.check {
-                parse_until(&job.language, &text, None, stop)
-                    .filter(|t| !same(t, &job.tree, stop))
+            let over = after(THREAD_LIMIT);
+            let stop = || desk.stop.load(Ordering::Relaxed) || over();
+            let old = job.tree.as_ref();
+            if job.ticket.check {
+                tree = parse_until(&job.language, &text, None, stop)
+                    .filter(|t| old.is_some_and(|old| !same(t, old, stop)));
             } else {
-                parse_until(&job.language, &text, Some(&job.tree), stop)
-            };
+                tree = parse_until(&job.language, &text, old, stop);
+                late = tree.is_none();
+            }
             drop(text);
             p = desk.lock();
             if p.running.take().is_none() {
-                p.dead.push(job.tree);
+                p.dead.extend(job.tree);
                 p.dead.extend(tree);
                 continue;
             }
@@ -504,8 +511,9 @@ fn work(desk: &Desk) {
             id: job.id,
             number: job.ticket.number,
             tree,
+            late,
         });
-        p.dead.push(job.tree);
+        p.dead.extend(job.tree);
         if wake {
             crate::sys::wake_loop();
         }
@@ -565,7 +573,7 @@ impl State {
 
     /// Give the thread tree ID as it is now, in place of an older job for it.
     fn post(&mut self, id: u32, check: bool) {
-        // Without a thread the next edit tries again, and a command parses for itself.
+        // Without a thread the next edit of a tree tries again, and a command parses for itself.
         let Some(desk) = self.desk() else { return };
         let p = self.trees.get_mut(&id).unwrap();
         self.jobs += 1;
@@ -595,8 +603,9 @@ impl State {
     fn replace(&mut self, id: u32, tree: Tree) {
         let p = self.trees.get_mut(&id).unwrap();
         p.refused = false;
-        let old = std::mem::replace(&mut p.tree, tree);
-        self.bury(old);
+        if let Some(old) = p.tree.replace(tree) {
+            self.bury(old);
+        }
     }
 
     /// Let the thread free TREE.
@@ -612,7 +621,7 @@ impl State {
     fn collect(&mut self) {
         let Some(desk) = &self.desk else { return };
         let done = std::mem::take(&mut desk.lock().done);
-        for Done { id, number, tree } in done {
+        for Done { id, number, tree, late } in done {
             let p = self.trees.get_mut(&id);
             let Some((p, job)) = p.and_then(|p| {
                 let job = p.job.take_if(|j| j.number == number)?;
@@ -622,15 +631,20 @@ impl State {
                 continue;
             };
             let edited = !p.since.is_empty();
+            let first = p.tree.is_none();
             if let Some(mut tree) = tree {
                 p.since.iter().for_each(|e| tree.edit(e));
                 p.behind = edited;
                 self.replace(id, tree);
                 self.changed.push(id);
+            } else if first && late {
+                p.refused = true;
+                continue;
             } else if !edited {
                 continue;
             }
-            if edited || !job.check {
+            // A first parse was a whole one.
+            if edited || !(job.check || first) {
                 self.post(id, !edited);
             }
         }
@@ -647,7 +661,7 @@ impl State {
         let stop = after(PARSE_LIMIT);
         let tree = Some(&p.grammar)
             .filter(|_| !p.refused)
-            .and_then(|g| parse_until(&g.language, &p.text, Some(&p.tree), stop));
+            .and_then(|g| parse_until(&g.language, &p.text, p.tree.as_ref(), stop));
         let Some(tree) = tree else {
             p.refused = true;
             self.collect(); // The thread may have done it meanwhile.
@@ -713,17 +727,22 @@ pub fn grammar(name: &str) -> Result<Rc<Grammar>, String> {
     })
 }
 
-/// TEXT parsed with NAME's grammar: the tree's number.
-pub fn parse(name: &str, text: Vec<u16>) -> Result<u32, String> {
+/// TEXT parsed with NAME's grammar: the tree's number. Tried for KEY_LIMIT, then the thread goes on with it; with WAIT
+/// it is parsed here, and stops with an error after PARSE_LIMIT.
+pub fn parse(name: &str, text: Vec<u16>, wait: bool) -> Result<u32, String> {
     let grammar = grammar(name)?;
     if STATE.with(|s| s.borrow().trees.len()) >= MAX_TREES {
         return Err(format!(
             "too many syntax trees: at most {MAX_TREES} are kept at once"
         ));
     }
-    let tree = grammar.parse(&text)?;
-    Ok(STATE.with(|s| {
-        let mut s = s.borrow_mut();
+    STATE.with_borrow_mut(|s| {
+        let tree = if wait {
+            Some(grammar.parse(&text)?)
+        } else {
+            parse_until(&grammar.language, &text, None, after(s.key_limit))
+        };
+        let behind = tree.is_none();
         let mut id = s.next.wrapping_add(1).max(1);
         while s.trees.contains_key(&id) {
             id = id.wrapping_add(1).max(1);
@@ -735,14 +754,17 @@ pub fn parse(name: &str, text: Vec<u16>) -> Result<u32, String> {
                 grammar,
                 tree,
                 text: Arc::new(text),
-                behind: false,
+                behind,
                 refused: false,
                 job: None,
                 since: Vec::new(),
             },
         );
-        id
-    }))
+        if behind {
+            s.post(id, false);
+        }
+        Ok(id)
+    })
 }
 
 const LF: u16 = b'\n' as u16;
@@ -780,7 +802,7 @@ fn trail(c: u16) -> bool {
 }
 
 /// Tree ID's text changed, the DEL code units at POS replaced by INS: the tree is told of the edit and parsed again
-/// from itself, for KEY_LIMIT here and after that in the thread.
+/// from itself, for KEY_LIMIT here and after that in the thread. Without a tree yet, the first parse's is told of it.
 ///
 /// JS indices can fall between the halves of a surrogate pair, and tree-sitter, decoding a lead half, reads the
 /// unit after it without counting it as looked at: a token ending at such an edit would be reused though its
@@ -817,14 +839,18 @@ pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<(), String> 
             new_end_position: past(start_position, ins),
         };
         Arc::make_mut(&mut p.text).splice(pos..pos + del, ins.iter().copied());
-        p.tree.edit(&edit);
         if p.job.is_some() {
             p.since.push(edit);
         }
+        let Some(tree) = &mut p.tree else {
+            p.refused &= p.job.is_none(); // Given up stays so.
+            return Ok(());
+        };
+        tree.edit(&edit);
         p.behind = true;
         p.refused = false;
         let stop = after(s.key_limit);
-        if let Some(tree) = parse_until(&p.grammar.language, &p.text, Some(&p.tree), stop) {
+        if let Some(tree) = parse_until(&p.grammar.language, &p.text, Some(tree), stop) {
             p.behind = false;
             s.replace(id, tree);
             s.post(id, true);
@@ -837,7 +863,8 @@ pub fn edit(id: u32, pos: usize, del: usize, ins: &[u16]) -> Result<(), String> 
 }
 
 /// Tree ID's captures of its grammar's KIND query between code units START and END (None: to the text's end),
-/// and the query's capture names. The highlights are for drawing: they may come from a tree that is behind.
+/// and the query's capture names. The highlights are for drawing: they may come from a tree that is behind, and
+/// there are none before the first parse is done.
 pub fn query(
     id: u32,
     kind: &str,
@@ -851,7 +878,10 @@ pub fn query(
         let p = s.trees.get(&id).ok_or(format!("no syntax tree {id}"))?;
         let q = p.grammar.query(kind)?;
         let end = end.unwrap_or(p.text.len()).min(p.text.len());
-        let caps = captures(&q, &p.tree, &p.text, start.min(end), end)?;
+        let caps = match &p.tree {
+            Some(tree) => captures(&q, tree, &p.text, start.min(end), end)?,
+            None => Vec::new(),
+        };
         Ok((
             q.capture_names().iter().map(|n| n.to_string()).collect(),
             caps,
@@ -891,7 +921,7 @@ pub fn nodes(id: u32, start: usize, end: usize) -> Result<Vec<(usize, usize)>, S
         s.settle(id)?;
         let p = s.trees.get(&id).ok_or(format!("no syntax tree {id}"))?;
         let end = end.min(p.text.len());
-        Ok(holders(&p.tree, start.min(end), end))
+        Ok(p.tree.as_ref().map_or(Vec::new(), |tree| holders(tree, start.min(end), end)))
     })
 }
 
@@ -907,7 +937,7 @@ pub fn free(id: u32) -> bool {
             s.changed.push(id);
             crate::sys::wake_loop();
         }
-        s.bury(p.tree);
+        p.tree.into_iter().for_each(|tree| s.bury(tree));
         true
     })
 }
@@ -942,6 +972,11 @@ pub(crate) mod tests {
         // SAFETY: time is writable, and this clock reads the calling thread's CPU usage.
         assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
         Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    /// The tests of what comes after it wait for the first parse.
+    fn parse(name: &str, text: Vec<u16>) -> Result<u32, String> {
+        super::parse(name, text, true)
     }
 
     fn utf16(s: &str) -> Vec<u16> {
@@ -1426,7 +1461,7 @@ pub(crate) mod tests {
         STATE.with(|s| {
             let s = s.borrow();
             let p = &s.trees[&id];
-            f(&p.tree, &p.text)
+            f(p.tree.as_ref().unwrap(), &p.text)
         })
     }
 
@@ -1796,19 +1831,25 @@ pub(crate) mod tests {
     }
 
     /// Keys, their undo and another writer's edits while the thread parses: a tree that counts as up to date is never
-    /// that of an older text. Every number of a list is one node, so a stale tree shows as a wrong list.
+    /// that of an older text. Every number of a list is one node, so a stale tree shows as a wrong list. Every 100 steps
+    /// the text is opened again, so that many edits fall in its first parse.
     #[test]
     fn a_late_tree_never_passes_for_the_text_of_now() {
         let _alone = heavy();
         use_dir(&bundle());
         timing(NO_TIME, Duration::from_millis(1));
         let mut now: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
-        let id = parse("json", utf16(&format!("[{},0]", now.join(",")))).unwrap();
+        let open = |now: &[String]| super::parse("json", utf16(&format!("[{},0]", now.join(","))), false).unwrap();
+        let mut id = open(&now);
         let place = |list: &[String], i: usize| 1 + list[..i].iter().map(|n| n.len() + 1).sum::<usize>();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut undo: Vec<(usize, Option<String>)> = Vec::new();
-        let (mut late, mut exact) = (0, 0);
+        let (mut late, mut exact, mut first) = (0, 0, 0);
         for step in 0..3000 {
+            if step % 100 == 0 {
+                assert!(free(id));
+                id = open(&now);
+            }
             let i = rng.below(now.len());
             // None: the number at I goes; else this one comes before it.
             let (i, ins) = match rng.below(4) {
@@ -1839,6 +1880,9 @@ pub(crate) mod tests {
             if rng.below(10) == 0 {
                 nodes(id, at, at).unwrap();
             }
+            if STATE.with_borrow(|s| s.trees[&id].tree.is_none()) {
+                first += 1;
+            }
             if STATE.with_borrow(|s| s.trees[&id].behind) {
                 late += 1;
                 continue;
@@ -1848,7 +1892,7 @@ pub(crate) mod tests {
             assert_eq!(told.pop().unwrap(), "0");
             assert!(told == now, "step {step}: the tree is of an older text");
         }
-        assert!(late > 100 && exact > 100, "{late} steps behind, {exact} up to date");
+        assert!(late > 100 && exact > 100 && first > 30, "{late} steps behind, {first} without a tree, {exact} up to date");
         rest();
         assert_whole(id, "at rest");
         assert!(free(id));
@@ -1917,7 +1961,7 @@ pub(crate) mod tests {
         let before = nodes(id, 0, 1).unwrap();
         let number = STATE.with_borrow(|s| s.trees[&id].job.unwrap().number);
         let tree = Some(grammar("python").unwrap().parse(&utf16("f(x)\n")).unwrap());
-        desk.lock().done.push(Done { id, number, tree });
+        desk.lock().done.push(Done { id, number, tree, late: false });
         assert_eq!(nodes(id, 0, 1).unwrap(), before);
         assert_eq!(settled(), [id]);
         assert_ne!(nodes(id, 0, 1).unwrap(), before);
@@ -2018,7 +2062,7 @@ pub(crate) mod tests {
             p.job.unwrap().number
         });
         desk.lock().running = None;
-        desk.lock().done.push(Done { id, number, tree: None });
+        desk.lock().done.push(Done { id, number, tree: None, late: true });
         assert!(settled().is_empty());
         drop(gate);
         let error = "parsing python took over 1000 ms";
@@ -2030,6 +2074,170 @@ pub(crate) mod tests {
         assert!(!nodes(id, 0, 1).unwrap().is_empty());
         rest();
         assert_whole(id, "after the next edit");
+    }
+
+    /* ---------- the first parse ---------- */
+
+    /// Whether tree ID is there yet.
+    fn there(id: u32) -> bool {
+        STATE.with_borrow(|s| s.trees[&id].tree.is_some())
+    }
+
+    /// What the key's try is enough for has its highlights at once; the rest has none until the thread is done, which is
+    /// told once. A whole parse needs no second one to compare with, so nothing is left to do.
+    #[test]
+    fn a_first_parse_too_long_for_a_key_goes_on_in_the_thread() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(PARSE_LIMIT, NO_TIME);
+        let small = super::parse("python", utf16("a = 1\n"), false).unwrap();
+        assert!(!query(small, "highlights", 0, None).unwrap().1.is_empty());
+        assert!(settled().is_empty());
+        timing(NO_TIME, NO_TIME);
+        let gate = desk.gate.lock().unwrap();
+        let id = super::parse("python", utf16("a = 1\n"), false).unwrap();
+        let (names, caps) = query(id, "highlights", 0, None).unwrap();
+        assert!(!names.is_empty() && caps.is_empty() && settled().is_empty());
+        drop(gate);
+        assert_eq!(rest(), [id]);
+        assert_eq!(query(id, "highlights", 0, None), query(small, "highlights", 0, None));
+        assert!(settled().is_empty() && desk.lock().jobs.is_empty());
+    }
+
+    #[test]
+    fn edits_during_a_first_parse_are_told_to_its_tree() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, HOUR);
+        let gate = desk.gate.lock().unwrap();
+        let id = super::parse("python", utf16("aa = 1\nb = 2\n"), false).unwrap();
+        until("the parse", || desk.lock().running.is_some());
+        edit(id, 0, 0, &utf16("x = 7\n")).unwrap();
+        edit(id, 6, 1, &[]).unwrap();
+        assert!(settled().is_empty() && !there(id));
+        drop(gate);
+        until("its tree", || !desk.lock().done.is_empty());
+        let gate = desk.gate.lock().unwrap();
+        assert_eq!(settled(), [id]);
+        assert_eq!(texts(id, "identifier"), ["a", "b"], "the first text's nodes, where they are now");
+        drop(gate);
+        assert_eq!(rest_until_whole(id), [id]);
+        assert_eq!(texts(id, "identifier"), ["x", "a", "b"]);
+        // Before the parse has begun, too: it is of the text as it was then, or none.
+        let gate = desk.gate.lock().unwrap();
+        let [a, b] = [(); 2].map(|_| super::parse("python", utf16("a = 1\n"), false).unwrap());
+        for id in [a, b] {
+            edit(id, 0, 0, &utf16("x = 7\n")).unwrap();
+        }
+        drop(gate);
+        until("both", || {
+            settled();
+            STATE.with_borrow(|s| s.trees.values().all(|p| !p.behind))
+        });
+        assert_whole(a, "a");
+        assert_whole(b, "b");
+    }
+
+    /// What settled told until tree ID is up to date.
+    fn rest_until_whole(id: u32) -> Vec<u32> {
+        let mut told = Vec::new();
+        until("the tree", || {
+            told.extend(settled());
+            STATE.with_borrow(|s| !s.trees[&id].behind)
+        });
+        assert_whole(id, "at rest");
+        told
+    }
+
+    #[test]
+    fn a_text_freed_during_its_first_parse_leaves_nothing() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, HOUR);
+        let gate = desk.gate.lock().unwrap();
+        let [running, waiting] = [(); 2].map(|_| {
+            let id = super::parse("python", utf16("a = 1\n"), false).unwrap();
+            until("the parse", || desk.lock().running.is_some());
+            id
+        });
+        let text = STATE.with_borrow(|s| Arc::downgrade(&s.trees[&running].text));
+        assert!(free(waiting) && free(running));
+        assert!(desk.stop.load(Ordering::Relaxed) && desk.lock().running.is_none() && desk.lock().jobs.is_empty());
+        drop(gate);
+        until("the text's end", || text.upgrade().is_none());
+        settled();
+        assert!(settled().is_empty() && STATE.with_borrow(|s| s.trees.is_empty()));
+    }
+
+    /// The error a command gets for a text whose parse takes over PARSE_LIMIT, once; then the thread's tree serves it.
+    #[test]
+    fn a_command_waits_for_a_first_parse_no_longer_than_its_bound() {
+        let _alone = heavy();
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, HOUR);
+        let id = super::parse("json", utf16("[1]"), false).unwrap();
+        assert!(!nodes(id, 1, 2).unwrap().is_empty(), "a short one is done at once");
+        let c = grammar("c").unwrap();
+        let mut text = utf16(&BLOCKS[1].1.repeat(4000));
+        while c.parse(&text).is_ok() {
+            text.extend_from_within(..);
+        }
+        text.extend_from_within(..); // Over the limit at a lower load too.
+        let gate = desk.gate.lock().unwrap();
+        let id = super::parse("c", text, false).unwrap();
+        let error = "parsing c took over 1000 ms";
+        let start = Instant::now();
+        assert_eq!(nodes(id, 0, 1).err().unwrap(), error);
+        assert!(start.elapsed() < PARSE_LIMIT * 2, "{:?}", start.elapsed());
+        let start = thread_cpu();
+        assert_eq!(query(id, "tags", 0, None).err().unwrap(), error);
+        assert!(thread_cpu() - start < PARSE_LIMIT / 10, "it does not wait twice");
+        drop(gate);
+        until("the tree", || settled() == [id]);
+        assert!(!nodes(id, 0, 1).unwrap().is_empty());
+    }
+
+    /// The text shown last does not wait for all those opened before it.
+    #[test]
+    fn the_newest_first_parse_comes_first() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, HOUR);
+        let gate = desk.gate.lock().unwrap();
+        let running = super::parse("json", utf16("[0]"), false).unwrap();
+        until("the parse", || desk.lock().running.is_some());
+        let mut ids: Vec<u32> = (0..20).map(|_| super::parse("json", utf16("[1]"), false).unwrap()).collect();
+        drop(gate);
+        until("all", || desk.lock().done.len() == 21);
+        ids.push(running);
+        ids.rotate_right(1);
+        ids[1..].reverse();
+        assert_eq!(settled(), ids);
+    }
+
+    /// A first parse the thread stopped at its limit is over: no edit begins it again, no command waits for it.
+    #[test]
+    fn a_first_parse_given_up_is_not_tried_again() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, NO_TIME);
+        let gate = desk.gate.lock().unwrap();
+        let id = super::parse("python", utf16("a = 1\n"), false).unwrap();
+        until("the parse", || desk.lock().running.is_some());
+        edit(id, 0, 0, &utf16("b")).unwrap();
+        let number = STATE.with_borrow(|s| s.trees[&id].job.unwrap().number);
+        desk.lock().running = None;
+        desk.lock().done.push(Done { id, number, tree: None, late: true });
+        drop(gate);
+        for _ in 0..3 {
+            assert!(settled().is_empty());
+            assert!(query(id, "highlights", 0, None).unwrap().1.is_empty());
+            assert_eq!(nodes(id, 0, 1).err().unwrap(), "parsing python took over 1000 ms");
+            edit(id, 0, 0, &utf16("c")).unwrap();
+            assert!(desk.lock().jobs.is_empty() && STATE.with_borrow(|s| s.trees[&id].job.is_none()));
+        }
+        assert!(free(id));
     }
 
     /// Per grammar of the budget tests (and natives.rs's), ten lines of source that the test repeats to 10,000, and where in them a

@@ -2996,7 +2996,8 @@ fn syn_load(
     }
 }
 
-/// synParse(name, text): TEXT parsed with NAME's grammar; the tree's number, for synQuery and synFree.
+/// synParse(name, text, wait = false): TEXT parsed with NAME's grammar, here or, when that takes longer than a key may
+/// and WAIT is not true, in the parser thread (syntax::parse); the tree's number, for synQuery and synFree.
 fn syn_parse(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
@@ -3008,7 +3009,7 @@ fn syn_parse(
     };
     let mut text = vec![0u16; s.length()];
     s.write(scope, &mut text, 0, v8::WriteOptions::NO_NULL_TERMINATION);
-    match syntax::parse(&name, text) {
+    match syntax::parse(&name, text, args.get(2).is_true()) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(e) => throw(scope, &e),
     }
@@ -3137,7 +3138,7 @@ fn syn_edit(
     }
 }
 
-/// Tell __native.syntax which trees the parser thread has replaced.
+/// Tell __native.syntax which trees the parser thread has made or replaced.
 pub fn pump_syntax(scope: &mut v8::HandleScope, receive: v8::Local<v8::Function>, this: v8::Local<v8::Value>) {
     let trees = syntax::settled();
     if trees.is_empty() {
@@ -3893,13 +3894,11 @@ mod tests {
 #[cfg(test)]
 mod syntax_tests {
     use crate::snapshot::on_v8;
+    use std::time::{Duration, Instant};
 
-    /// The tree-sitter natives as JS calls them, on an isolate of its own: the string's indices come back, the
-    /// errors are JS errors.
     /// A tree the parser thread finished reaches JavaScript with a turn of the loop.
     #[test]
     fn a_tree_from_the_parser_thread_is_told_to_javascript() {
-        use std::time::{Duration, Instant};
         let dir = crate::syntax::tests::bundle();
         let result = on_v8(move || {
             crate::syntax::use_dir(&dir);
@@ -3927,11 +3926,15 @@ mod syntax_tests {
         assert!(result);
     }
 
+    /// The tree-sitter natives as JS calls them, on an isolate of its own: the string's indices come back, the
+    /// errors are JS errors.
     #[test]
     fn the_syntax_natives_from_javascript() {
         let dir = crate::syntax::tests::bundle();
         let result = on_v8(move || {
             crate::syntax::use_dir(&dir);
+            // Drawn in its colours at once, however busy the machine is.
+            crate::syntax::tests::timing(crate::syntax::PARSE_LIMIT, Duration::from_millis(500));
             let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
             let scope = &mut v8::HandleScope::new(isolate);
             let context = v8::Context::new(scope, Default::default());
@@ -4008,6 +4011,8 @@ mod syntax_tests {
         let dir = crate::syntax::tests::bundle();
         on_v8(move || {
             crate::syntax::use_dir(&dir);
+            // Drawn in its colours at once, however busy the machine is.
+            crate::syntax::tests::timing(crate::syntax::PARSE_LIMIT, Duration::from_millis(500));
             let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
             let scope = &mut v8::HandleScope::new(isolate);
             let context = v8::Context::new(scope, Default::default());
@@ -4073,9 +4078,9 @@ mod syntax_tests {
       const reset = () => work = { parses: 0, parsed: 0, edits: 0, edited: 0, queries: 0, queried: 0 };
       reset();
       const parse = syn.parse, edit = syn.edit, query = syn.query;
-      syn.parse = (grammar, text) => {
+      syn.parse = (grammar, text, wait) => {
         work.parses++; work.parsed += text.length;
-        return parse(grammar, text);
+        return parse(grammar, text, wait);
       };
       syn.edit = (id, at, del, ins) => {
         work.edits++; work.edited += del + ins.length;

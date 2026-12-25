@@ -2609,12 +2609,13 @@ interface EdHostProc {
   kill(id: number, signal?: EdProcSignal): boolean;
 }
 /* tree-sitter in the desktop program (host-native.ts over native/src/syntax.rs), trees by number: parse TEXT with
-   the bundle's GRAMMAR, an edit of a tree's text (DEL code units at POS replaced by INS) and its reparse, the
-   captures of the grammar's KIND query between two string indices (as synQuery gives them, MATCHES asking for
-   the match of each), the nodes holding a range (expreg), free. The highlights captures may be those of before the
-   last edits, at their places now; Ed.syntax.changed is told when they are to be asked for again */
+   the bundle's GRAMMAR (with WAIT its highlights are there at once), an edit of a tree's text (DEL code units at POS
+   replaced by INS) and its reparse, the captures of the grammar's KIND query between two string indices (as synQuery
+   gives them, MATCHES asking for the match of each), the nodes holding a range (expreg), free. The highlights captures may be those of before the
+   last edits, at their places now, or none while a first parse goes on; Ed.syntax.changed is told when they are to be
+   asked for again */
 interface EdHostSyntax {
-  parse(grammar: string, text: string): number;
+  parse(grammar: string, text: string, wait?: boolean): number;
   edit(tree: number, pos: number, del: number, ins: string): void;
   query(tree: number, kind: string, start: number, end: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   /* the named nodes holding START..END, innermost first, out to the root, each extent once: [start, end, ...] */
@@ -3741,10 +3742,10 @@ interface EdNatives extends EdNativeFileDecoder {
      true also matches, a number per capture its match's captures share); synNodes gives the extents of the
      named nodes holding START..END, innermost first, two numbers each. Each throws
      why it cannot (no such grammar, a library that does not load, an ABI version tree-sitter does not read, a
-     parse or query past 1 s). The highlights may come from a tree not yet parsed from the last edits; the rest
-     waits for that parse */
+     parse or query past 1 s). The highlights may come from a tree not yet parsed from the last edits, and there are
+     none before the first parse is done, for which synParse waits only with WAIT; the rest waits for the parse */
   synLoad?(name: string): string[];
-  synParse?(name: string, text: string): number;
+  synParse?(name: string, text: string, wait?: boolean): number;
   synQuery?(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   synNodes?(tree: number, start: number, end?: number): number[];
   synFree?(tree: number): boolean;
