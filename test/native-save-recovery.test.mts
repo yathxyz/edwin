@@ -110,6 +110,32 @@ for (const mode of ['direct', 'gen'] as const) test(`native edit journal follows
   stalled.reject(new Error('interrupted')); await assert.rejects(stopped, /interrupted/);
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`a text is in its recovery record before its file is written in place (${mode})`, async t => {
+  const { root, journal } = fixture(t), local = await localEditor(mode, root), { Ed, L, files, recovery } = local;
+  t.after(() => recovery.close());
+  const file = files.resolve('linked.txt'), other = files.resolve('other.txt');
+  writeFileSync(file, 'original'); writeFileSync(other, 'other');
+  const b = L.call('find-file', [file]), inImage = vm.runInContext('p => Promise.resolve(p())', local.image);
+  let fail = true;
+  Ed.host.files = { ...Ed.host.files, writeCheckedAsync: (name: string, rope: { toString(): string }, format: EdFileFormat | undefined,
+    expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace: () => void) => inImage(async () => {
+    const stamp = files.stamp(name);
+    check(); beforeInPlace();
+    assert.deepEqual(journal(), { file: name, stamp, v: 1, text: rope.toString() });
+    if (fail) throw new Error('no space');
+    return files.writeChecked(name, rope.toString(), format, expected, allowReadOnly);
+  }) };
+  Ed.replaceText(b, 0, b.rope.length, 'the whole text');
+  await assert.rejects(Ed.saveLocalFile(b, false), /no space/);
+  assert.equal(journal().text, 'the whole text', 'a failed write leaves the record');
+  fail = false;
+  Ed.yesOrNo = async () => true;
+  await Ed.saveLocalFile(b, false);
+  assert.equal(files.read(file), 'the whole text'); assert.equal(journal(), null);
+  await L.call('write-file', [other]);
+  assert.equal(files.read(other), 'the whole text'); assert.equal(journal(), null);
+});
+
 test('a checkpoint of a big text writes the edits, not the text', async t => {
   const { root } = fixture(t), local = await localEditor('direct', root, () => t.mock.timers.enable({ apis: ['setTimeout'] }));
   const { Ed, L, files, native, recovery } = local, file = files.resolve('big.txt');

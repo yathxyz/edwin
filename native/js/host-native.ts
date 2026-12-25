@@ -243,18 +243,24 @@ async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, regis
     error === null ? done(value) : fail(error), agentCredential, baseline, strict), register);
 }
 async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
-  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {
+  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace?: () => void) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
-  const bytes = await encodeFile(immutable, format, check);
-  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
-  check();
-  // No cancellation handler past this point: publication (including partial failure) is authoritative.
-  return fileIo<EdDiskFileRevision>((done, fail) => N.writeCheckedDiskAsync(path, bytes.length === 1 ? bytes[0] : bytes,
-    expected, allowReadOnly, (...[value, error]) => {
-      if (error === null || error.published) listCache = null;
-      if (error === null) done(value); else fail(error);
-    }, agentCredential));
+  const write = async (inPlace: boolean, current: () => void) => {
+    const bytes = await encodeFile(immutable, format, current);
+    if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+    current();
+    // No cancellation handler past this point: publication (including partial failure) is authoritative.
+    return fileIo<EdDiskFileRevision>((done, fail) => N.writeCheckedDiskAsync(path, bytes.length === 1 ? bytes[0] : bytes,
+      expected, allowReadOnly, (...[value, error]) => {
+        if (error === null || error.published) listCache = null;
+        if (error === null) done(value); else fail(error);
+      }, agentCredential, inPlace));
+  };
+  try { return await write(false, check); }
+  catch (e) { if (!(e as { inPlace?: boolean }).inPlace) throw e; }
+  beforeInPlace?.();
+  return write(true, () => {});
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
@@ -870,8 +876,8 @@ const handedFiles: Decided<EdHostFiles> = {
   preview: async (name, register) => files.preview(reach(name), register),
   write: (name, text, format) => write(reach(name), text, format),
   writeChecked: (name, text, format, expected, allowReadOnly, forExport) => writeChecked(reach(name), text, format, expected, allowReadOnly, forExport),
-  writeCheckedAsync: async (name, rope, format, expected, allowReadOnly, check) =>
-    writeCheckedAsync(reach(name), rope, format, expected, allowReadOnly, () => { reach(name); check(); }),
+  writeCheckedAsync: async (name, rope, format, expected, allowReadOnly, check, beforeInPlace) =>
+    writeCheckedAsync(reach(name), rope, format, expected, allowReadOnly, () => { reach(name); check(); }, beforeInPlace),
   diskState: (name, forExport, reviewed) => files.diskState!(reach(name), forExport, reviewed),
   diskStateAsync: async (name, baseline, register, strict) => diskStateAsync(reach(name), baseline, register, strict),
   stamp(name) { try { return N.fileStamp(reach(name)); } catch { return null; } },

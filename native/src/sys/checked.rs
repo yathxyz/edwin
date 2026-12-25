@@ -36,6 +36,15 @@ impl std::fmt::Display for IncompleteWrite {
 }
 impl std::error::Error for IncompleteWrite {}
 
+/// The file can only be written in place, where a crash leaves part of the text. Nothing was written: the caller
+/// has the text in a safe place first, then allows it.
+#[derive(Debug)]
+pub(crate) struct InPlace;
+impl std::fmt::Display for InPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("the file can only be written in place") }
+}
+impl std::error::Error for InPlace {}
+
 fn published(step: &'static str) -> impl FnOnce(Error) -> Error {
     move |e| Error::other(PublishedError(step, e))
 }
@@ -772,7 +781,7 @@ pub(crate) fn write_checked_disk(
     for_export: bool,
     allow_read_only: bool,
 ) -> io::Result<DiskFileRevision> {
-    write_checked_chunks(path, std::iter::once(bytes), expected, for_export, allow_read_only, None,
+    write_checked_chunks(path, std::iter::once(bytes), expected, for_export, allow_read_only, true, None,
         |file, content| Ok(digest_file(file, max_read)? == content))
 }
 
@@ -786,14 +795,14 @@ impl<C> Default for PublishedImage<C> {
 
 impl<C: AsRef<[u8]>> PublishedImage<C> {
     pub(crate) fn write(&mut self, path: &Path, chunks: Vec<C>, expected: &EditorExpected,
-        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
+        max_read: u64, allow_read_only: bool, allow_in_place: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
         let prior = self.last.take();
         let image = match (&prior, expected) {
             (Some((disk, old)), EditorExpected::File(f)) if disk.as_ref() == f => Some(old),
             _ => None,
         };
         let disk = write_checked_chunks(path, chunks.iter().map(|c| c.as_ref()), expected.borrowed(),
-            false, allow_read_only, excluded, |file, content| match image {
+            false, allow_read_only, allow_in_place, excluded, |file, content| match image {
                 Some(parts) => same_bytes(file, max_read, parts),
                 None => Ok(digest_file(file, max_read)? == content),
             })?;
@@ -804,7 +813,7 @@ impl<C: AsRef<[u8]>> PublishedImage<C> {
 }
 
 fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> + Clone,
-    expected: ExpectedDisk<'_>, for_export: bool, allow_read_only: bool, excluded: Option<&Path>,
+    expected: ExpectedDisk<'_>, for_export: bool, allow_read_only: bool, allow_in_place: bool, excluded: Option<&Path>,
     bytes_match: impl FnOnce(&File, &str) -> io::Result<bool>,
 ) -> io::Result<DiskFileRevision> {
     let target = Target::pin(path, for_export).map_err(missing_or_switched)?;
@@ -876,6 +885,7 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
             let in_place = link || accepted.links > 1 || !for_export && !target.owner_can_stay(&accepted)?;
             let (written, written_content) = if in_place {
                 let mut file = writable.ok_or_else(denied)?;
+                if !allow_in_place { return Err(Error::other(InPlace)) }
                 // Finish hashing before the final check; keep the in-place mutation window short.
                 let mut hash = Sha256::new();
                 for bytes in chunks.clone() { hash.update(bytes); }

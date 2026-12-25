@@ -276,6 +276,13 @@ hooks.localSavePending = (b, exact, result) => {
   };
   void result.then(settled, settled);
 };
+hooks.localWriteInPlace = (b, name, stamp) => {
+  if (!enabled() || b.shared || b.directory || !Ed.bufferLive(b)) return;
+  dropPending(b);
+  const base = { file: H.truename(name), stamp };
+  bases.set(b, base);
+  try { snapshot(b, base); } catch (e) { report(e); }
+};
 hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); queue(b); };
 hooks.visited = (b, name, fresh) => {
   visited?.(b, name, fresh);

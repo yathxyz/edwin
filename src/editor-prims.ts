@@ -2985,7 +2985,8 @@ function writeLocalFile(b: EdBuffer, file: string, permit: LocalSavePermit, allo
   let result: Promise<void> | undefined;
   if (files.writeCheckedAsync) {
     const rope = b.rope.fork();
-    result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
+    const beforeInPlace = () => Ed.hooks.localWriteInPlace?.(b, file, expected.kind === 'file' ? expected.stamp : null);
+    result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch, beforeInPlace)
       .then(saved => install(saved, rope), e => checkedWriteError(file, e));
   } else {
     dispatch();

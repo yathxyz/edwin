@@ -302,6 +302,19 @@ test('a checked desktop save keeps a scalar spanning batches and cannot publish 
   valid = false;
   await assert.rejects(pending, /Buffer changed/);
   assert.deepEqual(written, expected);
+
+  // A file that can only be written in place is left alone until the caller has the text in a safe place.
+  const steps: string[] = [], n = ctx.__n, write = n.writeCheckedDiskAsync;
+  n.writeCheckedDiskAsync = (path: string, bytes: Uint8Array, rev: unknown, force: boolean, reply: (value: null, error: Error) => void,
+    secret: undefined, inPlace: boolean) => {
+    steps.push(inPlace ? 'in place' : 'refused');
+    if (inPlace) return write(path, bytes, rev, force, reply);
+    bytes.fill(0); // The real one takes them away.
+    reply(null, Object.assign(new Error('in place'), { inPlace: true }));
+  };
+  assert.equal(await files.writeCheckedAsync('notes', new Rope('linked'), undefined, receipt, false, () => {}, () => steps.push('safe')), receipt);
+  assert.deepEqual(steps, ['refused', 'safe', 'in place']);
+  assert.equal(String(written), 'linked');
 });
 
 test('host-native.ts routes previews through the native response callback without visiting the file', async () => {
