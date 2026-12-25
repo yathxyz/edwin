@@ -1234,6 +1234,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
 }
 function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
   const s = b.sync;
+  if (s.pendingUndo) signal('user-error', 'A change hook cannot undo or redo while an undo or redo is made');
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
   const previous = undo ? node.data.group : node.data.inverse, was = { ...node.data }, saved = previous?.cursors;
