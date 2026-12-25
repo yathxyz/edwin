@@ -183,8 +183,19 @@
                        ;; Visual state selects the characters of whole lines.
                        (else (list beg line (if (evil-visual-state?) 'exclusive 'line))))))))))
 
+(define (evil--next-pair-object open close count outer)
+  "Outside a pair: the pair that the COUNTth OPEN after point begins, or #f."
+  (let ((at (and (< (point) (point-max))
+                 (buffer-find-string (string open) (+ (point) 1) (point-max) count))))
+    (and at (save-excursion
+              (goto-char at)
+              (let ((r (evil--pair-object open close 1 outer)))
+                (and r (>= (car r) at) r))))))
+
 (define (evil--pair-text-object open close count outer)
-  (let* ((count (or count 1)) (r (evil--pair-object open close count outer)) (mark (mark)))
+  (let* ((count (or count 1)) (mark (mark))
+         (r (or (evil--pair-object open close count outer)
+                (evil--next-pair-object open close count outer))))
     (if (and r mark (evil-visual-state?) (not (= mark (point))))
         (let* ((range (evil-visual-range #t))
                (line? (eq? (caddr range) 'line))

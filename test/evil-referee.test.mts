@@ -61,6 +61,19 @@ const CAUSES: Record<string, Row[]> = {
     ['f (‸a,⏎  b⏎)', 'd i (', 'f ‸(⏎)'],
     ['f {⏎  ‸a⏎  b⏎  }⏎', 'v i { · y', 'f {⏎‸  a⏎  b⏎  }⏎', { register: ['"', ['  a\n  b\n', 'char']] }],
   ],
+  'bracket objects look ahead for a pair': [
+    ['‸ ()', 'c i ( x ESC', ' (‸x)'],
+    ['‸a(a)', 'd i (', 'a(‸)'],
+    ['‸⏎[]⏎', 'd a [', '⏎‸⏎'],
+    ['‸ {a}', 'g U i {', ' {‸A}'],
+    ['‸a<>', '> a >', '  ‸a<>'],
+    ['‸⏎(a)', 'v i (', '⏎(‸a)', { state: 'visual-char', mark: 2 }],
+    ['‸⏎(()', 'c 2 i b x ESC', '⏎((‸x)'],
+    ['a‸a{}', '< a }', '‸aa{}'],
+    ['fo‸o(bar(baz), qux)', 'd i (', 'foo(‸)'],
+    ['f(a)‸ b (c) d', 'd a (', 'f(a) b ‸ d'],
+    ['‸(a [b]', 'd i (', '‸(a [b]'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
