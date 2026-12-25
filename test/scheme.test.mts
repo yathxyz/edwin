@@ -178,6 +178,14 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev("(list (last-pair '(1 2 . 3)) (length (iota 1100000)))"), '((2 . 3) 1100000)');
   });
 
+  test('a search in a circular list finds what is there, and is an error when it is not, not endless', () => {
+    run("(define ring (list 1 '(a . 2) 3)) (set-cdr! (cddr ring) ring)");
+    for (const text of ['(memq 9 ring)', '(memv 9 ring)', '(member 9 ring)', '(member 9 ring eqv?)', "(assq 'z ring)", "(assv 'z ring)",
+      "(assoc 'z ring)", "(assoc 'z ring eq?)", "(assq-ref ring 'z)"]) throwsKind(text, 'wrong-type-argument');
+    assert.equal(ev("(list (car (memq 3 ring)) (car (member 3 ring)) (assq 'a ring) (assoc 'a ring) (assq-ref ring 'a))"), '(3 3 (a . 2) (a . 2) 2)');
+    assert.equal(ev("(list (memq 9 '(1 2 . 3)) (assq 'z '((a . 1) . 3)) (car (memv 1099999 (iota 1100000))))"), '(#f #f 1099999)');
+  });
+
   test('exact-integer-sqrt ends for integers of any size', () => {
     for (const n of ['0', '1', '15', '16', '17', '(- (expt 2 53) 1)', '(expt 10 101)', '(- (expt 10 400) 1)']) {
       assert.equal(ev(`(let-values (((s r) (exact-integer-sqrt ${n})))
