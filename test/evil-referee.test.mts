@@ -24,6 +24,14 @@ const CAUSES: Record<string, Row[]> = {
     ["‸'", 'C-v · " A c j x ESC', 'j‸x'],
     ['‸⏎', 'C-v · I RET ESC', '⏎‸⏎'],
   ],
+  'visual block: text put over it goes on every row, lines below it': [
+    ['x‸ya⏎cd⏎', 'y l · C-v · j · p', 'x‸ya⏎cy⏎', { register: ['"', ['y\nd', 'block']] }],
+    ['x‸ya⏎cde⏎', 'y l · C-v · j · l · p', 'x‸y⏎cy⏎'],
+    ['x‸y⏎cd⏎ef⏎', 'y y · C-v · j · p', 'x⏎c⏎‸xy⏎ef⏎'],
+    ['x‸y⏎cd', 'y y · C-v · j · p', 'x⏎c⏎‸xy'],
+    ['x‸y⏎cd⏎  ef⏎', 'y y · C-v · j · 2 p', 'x⏎c⏎‸xy⏎xy⏎  ef⏎'],
+    ['x‸ya⏎cd⏎', 'y l · C-v · j · P', 'x‸ya⏎cy⏎', { register: ['"', ['y', 'char']] }],
+  ],
   'visual P leaves the registers': [
     ['‸a', 'v · d · v · P', '‸a', { register: ['"', ['a', 'char']] }],
     ['‸a', 'C-v · " _ P', '‸', { register: ['"', null] }],
