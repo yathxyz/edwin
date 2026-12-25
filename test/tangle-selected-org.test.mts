@@ -141,3 +141,14 @@ test('Org drops the quoting comma of an indented row, and the preview keeps ever
 test(':tangle yes names Emacs Lisp output .el', () => {
   assert.deepEqual(orgFiles('#+begin_src emacs-lisp :tangle yes\n(a)\n#+end_src\n#+begin_src elisp :tangle yes\n(b)\n#+end_src\n'), { 'n.el': '(a)\n\n(b)\n' });
 });
+
+test('Org source inside a quote, a special block or after an unclosed block is exported; verbatim blocks hide theirs', () => {
+  const src = orgBlock('in');
+  for (const type of ['quote', 'center', 'details'])
+    assert.deepEqual(orgFiles(`#+begin_${type}\n${src}#+end_${type}\n`), { 'o.txt': 'in\n' }, type);
+  for (const type of ['example', 'export', 'comment', 'verse'])
+    assert.deepEqual(orgFiles(`#+begin_${type}\n${src}#+end_${type}\n`), {}, type);
+  for (const open of ['#+begin_quote\n', '#+begin_example\n', '#+begin_example\n* Next\n'])
+    assert.deepEqual(orgFiles(`${open}${src}`), { 'o.txt': 'in\n' }, open);
+  assert.deepEqual(orgFiles(`#+begin_example\n* Next\n${src}* Last\n#+end_example\n`), { 'o.txt': 'in\n' }, 'a heading ends the example');
+});

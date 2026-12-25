@@ -372,23 +372,32 @@ function parse(text: string, bodyMaps?: BodyMaps, planOnly = false): Parsed {
   return { blocks, results, environment };
 }
 
+/* Blocks whose text is not read as Org; source inside any other block is exported. */
+const ORG_VERBATIM = new Set(['comment', 'example', 'export', 'verse']);
+const orgEnd = (row: string) => /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(row);
 // Org is a tangle-only format. Never pass these blocks to the Markdown
 // execution reader. The supported header subset describes literal output;
 // reject other semantics on use, not while discovering unrelated targets.
 function parseOrg(text: string, maps?: BodyMaps): Parsed {
   const ls = linesOf(text, true), blocks: Block[] = [];
   const globalHeaders = new Set<string>(), subtreeHeaders = new Set<string>(), scopes: [number, string][] = [];
+  const unclosed = new Map<string, number>(); // by type, the row up to which no closer was found
   let id: string | null = null, header = '', headerStart: number | undefined, level = 0, drawer = false;
   for (let i = 0; i < ls.length; i++) {
     const row = ls[i].text, name = /^[ \t]*#\+name:[ \t]*(\S+)[ \t]*$/i.exec(row);
     if (name) { headerStart ??= ls[i].start; id = name[1]; continue; }
     const affiliated = /^[ \t]*#\+headers?:[ \t]*(.*)$/i.exec(row);
     if (affiliated) { headerStart ??= ls[i].start; header += ' ' + affiliated[1]; continue; }
-    const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row);
-    if (!open) {
+    const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row), type = open?.[2].toLowerCase();
+    if (!open || type !== 'src') {
       id = null; header = ''; headerStart = undefined;
       const heading = /^(\*+)[ \t]/.exec(row);
-      if (heading) {
+      if (type && ORG_VERBATIM.has(type) && i >= (unclosed.get(type) ?? 0)) {
+        // Only a closed block hides its text, and a heading ends every block.
+        let j = i + 1, closed = false;
+        for (; j < ls.length && !closed && !/^\*+[ \t]/.test(ls[j].text); j++) closed = orgEnd(ls[j].text)?.[2].toLowerCase() === type;
+        if (closed) i = j - 1; else unclosed.set(type, j);
+      } else if (heading) {
         level = heading[1].length; drawer = false;
         while (scopes.length && scopes[scopes.length - 1][0] >= level) subtreeHeaders.delete(scopes.pop()![1]);
       } else if (/^[ \t]*:properties:[ \t]*$/i.test(row)) drawer = true;
@@ -404,13 +413,12 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
       }
       continue;
     }
-    const type = open[2].toLowerCase();
     let j = i + 1, closer: RegExpExecArray | null = null;
     for (; j < ls.length; j++) {
-      const end = /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(ls[j].text);
+      const end = orgEnd(ls[j].text);
       if (end?.[2].toLowerCase() === type) { closer = end; break; }
     }
-    const info = type === 'src' && /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
+    const info = /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
     if (info) {
       const lang = info[1].toLowerCase(), attrs: Record<string, AttrValue> = Object.create(null);
       let error = closer ? '' : 'Unclosed Org source block';
