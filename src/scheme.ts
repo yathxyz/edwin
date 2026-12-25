@@ -1820,19 +1820,23 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
 function compSet(id: SchemeValue, valc: SchNode, scope: Scope | null, define: boolean, doc: string | null = null): SchNode { const st = compStore(id, scope, define, doc); return env => st(env, valc(env)); }
 type Formals = ReturnType<typeof parseParams>;
 const formalIds = ({ names, rest }: Formals) => rest ? [...names, rest] : names;
-/* What FORMALS name when V is delivered to them: one value for each of formalIds. */
-function takeValues(v: SchemeValue, { names, rest }: Formals, who: string): SchemeValue[] {
+/* What FORMALS name when V is delivered to them: one value for each of formalIds, or null when their number is wrong. */
+function takeValues(v: SchemeValue, { names, rest }: Formals): SchemeValue[] | null {
   const vals = v instanceof Values ? v.vals : [v], n = names.length;
-  if (rest ? vals.length < n : vals.length !== n) {
-    siteProc = null;
-    throw new SchemeError('wrong-number-of-arguments', `${who}: expected ${rest ? 'at least ' : ''}${n} value${n === 1 ? '' : 's'}, got ${vals.length}`);
-  }
+  if (rest ? vals.length < n : vals.length !== n) return null;
   return rest ? [...vals.slice(0, n), listOf(vals.slice(n))] : vals;
+}
+function valuesError(v: SchemeValue, { names, rest }: Formals, who: string) {
+  const n = names.length;
+  siteProc = null;
+  return new SchemeError('wrong-number-of-arguments', `${who}: expected ${rest ? 'at least ' : ''}${n} value${n === 1 ? '' : 's'}, got ${v instanceof Values ? v.vals.length : 1}`);
+}
+function takenValues(v: SchemeValue, formals: Formals, who: string) {
+  return takeValues(v, formals) ?? (signal(valuesError(v, formals, who), false), []);
 }
 function compValuesStore(formals: Formals, scope: Scope | null) {
   const setters = formalIds(formals).map(id => compStore(id, scope, true));
-  return (env: SchFrame | null, v: SchemeValue) => {
-    const vals = takeValues(v, formals, 'define-values');
+  return (env: SchFrame | null, vals: SchemeValue[]) => {
     for (let i = 0; i < setters.length; i++) setters[i](env, vals[i]);
     return UNSPEC;
   };
@@ -2153,13 +2157,13 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         const formals = parseParams(a[0]), prodc = comp(a[1], scope, false);
         const inner = new Scope(scope, formalIds(formals));
         const run = body(((x.cdr as Pair).cdr as Pair).cdr, inner, tail);
-        return env => { const vals = takeValues(prodc(env), formals, name); const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < vals.length; i++) frame[i + 1] = vals[i]; return run(frame); };
+        return env => { const vals = takenValues(prodc(env), formals, name); const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < vals.length; i++) frame[i + 1] = vals[i]; return run(frame); };
       }
       if (name === 'define-values') {
         need(2);
         const formals = parseParams(a[0]), prodc = comp(a[1], scope, false);
         const store = compValuesStore(formals, scope);
-        return env => store(env, prodc(env));
+        return env => store(env, takenValues(prodc(env), formals, name));
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: comp(bb[1], scope, false) }; });
@@ -2167,7 +2171,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const run = body((x.cdr as Pair).cdr, inner, tail);
       return env => {
         const frame = new Array(inner.size); frame[0] = env; let k = 1;
-        for (const b of bs) for (const v of takeValues(b.prod(env), b.formals, name)) frame[k++] = v;
+        for (const b of bs) for (const v of takenValues(b.prod(env), b.formals, name)) frame[k++] = v;
         return run(frame);
       };
     }
@@ -3159,7 +3163,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const inner = new Scope(scope, formalIds(formals));
         const run = bodyG(((x.cdr as Pair).cdr as Pair).cdr, inner, tail);
         return function* (env) {
-          const vals = takeValues(prodc.d ? prodc(env) : yield* prodc(env), formals, name);
+          const v = prodc.d ? prodc(env) : yield* prodc(env);
+          const vals = takeValues(v, formals) ?? (yield* signalG(valuesError(v, formals, name), false), []);
           const frame = new Array(inner.size); frame[0] = env;
           for (let i = 0; i < vals.length; i++) frame[i + 1] = vals[i];
           return run.d ? run(frame) : yield* run(frame);
@@ -3169,7 +3174,10 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         need(2);
         const formals = parseParams(a[0]), prodc = compG(a[1], scope, false);
         const store = compValuesStore(formals, scope);
-        return function* (env) { return store(env, prodc.d ? prodc(env) : yield* prodc(env)); };
+        return function* (env) {
+          const v = prodc.d ? prodc(env) : yield* prodc(env);
+          return store(env, takeValues(v, formals) ?? (yield* signalG(valuesError(v, formals, name), false), []));
+        };
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: compG(bb[1], scope, false) }; });
@@ -3178,7 +3186,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       return function* (env) {
         const frame = new Array(inner.size); frame[0] = env; let k = 1;
         for (const b of bs) {
-          for (const v of takeValues(b.prod.d ? b.prod(env) : yield* b.prod(env), b.formals, name)) frame[k++] = v;
+          const v = b.prod.d ? b.prod(env) : yield* b.prod(env);
+          for (const x of takeValues(v, b.formals) ?? (yield* signalG(valuesError(v, b.formals, name), false), [])) frame[k++] = x;
         }
         return run.d ? run(frame) : yield* run(frame);
       };
