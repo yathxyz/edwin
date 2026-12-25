@@ -1149,10 +1149,14 @@ function depthExceeded() {
   depthLimit = MAX_DEPTH + DEPTH_SLACK;
   try { return signal(e, false); } finally { depthLimit = MAX_DEPTH; }
 }
+/* JavaScript throws a RangeError for a length, count, radix or code point it cannot use, and also when
+   its stack runs out. The former is a condition like any other; the latter is left as it is. */
+const hostCondition = (e: unknown) => e instanceof RangeError && !e.message.includes('call stack') ? new SchemeError('range-error', e.message, []) : e;
 /* What every catch site does with an exception passing through: a condition no handler has seen yet
    goes to the handlers now (before anything unwinds further), the stack is snapshotted onto it, and
    the stack pointer goes back to S. */
 function unwound(e: unknown, s: number): never {
+  e = hostCondition(e);
   if (e instanceof SchemeError) {
     if (handlers === null) e.signalled = false;   // past every handler: if it is thrown again, they see it afresh
     else if (!e.signalled) signal(e, false);
@@ -2079,7 +2083,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         handlers = { h: obj => { const c = choose(obj); if (!c) return DECLINE; throw new Unwind(tag, obj, c); }, js: true, next: saved };
         let obj: SchemeValue, c: SchemeValue[] | null;
         try { return run(env); }
-        catch (e) {
+        catch (thrown) {
+          const e = hostCondition(thrown);
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
           else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
@@ -2564,6 +2569,7 @@ function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ valu
   return yield* hooks.debugG(r, continuable);
 }
 function* unwoundG(e: unknown, s: number): SchemeGen<never> {
+  e = hostCondition(e);
   if (e instanceof SchemeError) {
     if (!e.signalled) yield* signalG(e, false);
     rememberConditionStack(e);
@@ -3086,7 +3092,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         handlers = { h: obj => { const c = choose(obj); if (!c) return DECLINE; throw new Unwind(tag, obj, c); }, js: true, next: saved };
         let obj: SchemeValue, c: SchemeValue[] | null;
         try { return run.d ? run(env) : yield* run(env); }
-        catch (e) {
+        catch (thrown) {
+          const e = hostCondition(thrown);
           if (e instanceof Unwind && e.tag === tag) { obj = e.a; c = e.b; }
           else if (e instanceof Interrupt || e instanceof Escape || e instanceof Unwind || ((e instanceof SchemeError || e instanceof Raise) && e.signalled)) throw e;
           else if (e instanceof RangeError) {
@@ -3702,14 +3709,21 @@ D('symbol<?', 'a b', 'Alphabetic order of symbol names.', ([a, b]) => sym(a).nam
 /* chars */
 pred('char?', x => x instanceof Char);
 D('char->integer', 'c', 'Code point of C.', ([c]) => chr(c, 'char->integer').code);
-D('integer->char', 'n', 'Character with code N.', ([n]) => mkchar(int(n, 'integer->char')));
+D('integer->char', 'n', 'Character with code N.', ([n]) => {
+  const code = int(n, 'integer->char');
+  if (code < 0 || code > 0x10ffff) throw new SchemeError('range-error', `integer->char: no character has the code ${code}`, [n]);
+  return mkchar(code);
+});
 D('char-upcase', 'c', 'Upper-case C.', ([c]) => mkchar(String.fromCodePoint(chr(c, 'char-upcase').code).toUpperCase().codePointAt(0)!));
 D('char-downcase', 'c', 'Lower-case C.', ([c]) => mkchar(String.fromCodePoint(chr(c, 'char-downcase').code).toLowerCase().codePointAt(0)!));
 const cs = (c: SchemeValue) => String.fromCodePoint(chr(c).code);
 pred('char-alphabetic?', c => /\p{L}/u.test(cs(c))); pred('char-numeric?', c => /\p{N}/u.test(cs(c))); pred('char-whitespace?', c => /\s/u.test(cs(c)));
 pred('char-upper-case?', c => /\p{Lu}/u.test(cs(c))); pred('char-lower-case?', c => /\p{Ll}/u.test(cs(c)));
 D('char->digit', 'c [radix]', 'Digit value of C, or #f.', ([c, r]) => { const v = parseInt(cs(c), opt(r, 10) as number); return isNaN(v) ? false : v; });
-D('digit->char', 'n [radix]', 'Character for digit N.', ([n, r]) => mkchar(int(n).toString(opt(r, 10) as number).codePointAt(0)!));
+D('digit->char', 'n [radix]', 'Character for digit N, or #f if RADIX has no such digit.', ([n, r]) => {
+  const d = int(n, 'digit->char'), radix = opt(r, 10) as number;
+  return d >= 0 && d < radix && radix <= 36 ? mkchar(d.toString(36).charCodeAt(0)) : false;
+});
 D('digit-value', 'c', 'Digit value of C, or #f.', ([c]) => { const v = parseInt(cs(c), 10); return isNaN(v) ? false : v; });
 /* Default Unicode folding is per scalar, not locale-sensitive lowercasing of a word.
    Upper then lower unifies variants like final sigma; Unicode keeps dotless i, folds

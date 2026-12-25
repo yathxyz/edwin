@@ -135,6 +135,24 @@ describe(`Edwin Scheme (${MODE})`, () => {
     throwsKind('(vector-ref (vector 1) (expt 2 80))', 'range-error');
   });
 
+  test('a size, radix or code that cannot be is a range-error, not a deep recursion', () => {
+    const kind = (text: string) => ev(`(guard (e (#t (list (condition-type/name (condition/type e)) (condition/report-string e)))) ${text})`);
+    assert.equal(kind('(make-vector -1)'), '(range-error "Invalid array length")');
+    assert.equal(kind('(make-list -1 0)'), '(range-error "Invalid array length")');
+    assert.equal(kind('(make-string -1 #\\a)'), '(range-error "Invalid count value: -1")');
+    assert.equal(kind('(make-string 10000000000 #\\a)'), '(range-error "Invalid string length")');
+    assert.match(kind('(number->string 10 1)'), /^\(range-error /);
+    assert.match(kind('(let ((n -1)) (list (make-vector n)))'), /^\(range-error /);
+    assert.throws(() => run('(make-vector -1)'), e => e instanceof S.SchemeError && e.kind === 'range-error');
+    assert.equal(kind('(integer->char #x110000)'), '(range-error "integer->char: no character has the code 1114112")');
+    assert.equal(kind('(integer->char -1)'), '(range-error "integer->char: no character has the code -1")');
+    assert.equal(ev('(list (digit->char 7) (digit->char 12 16) (digit->char 12) (digit->char -1) (digit->char 3 99))'), '(#\\7 #\\c #f #f #f)');
+  });
+
+
+
+
+
   test('exact-integer-sqrt ends for integers of any size', () => {
     for (const n of ['0', '1', '15', '16', '17', '(- (expt 2 53) 1)', '(expt 10 101)', '(- (expt 10 400) 1)']) {
       assert.equal(ev(`(let-values (((s r) (exact-integer-sqrt ${n})))
