@@ -334,6 +334,20 @@ test('R16.7 a full journal rolls back edits and refuses a clean save receipt unt
   d.close(); await stopEdwind(child);
 });
 
+test('the settings file is replaced whole, and has what changed just before edwind stopped', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json'), before = file + '.before';
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const old = JSON.stringify({ 'project-trust:/made-up': 'yes' });
+  fs.writeFileSync(file, old);
+  fs.linkSync(file, before); // what a kill in the middle of the write would leave
+  const child = await startEdwind(dir);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  assert.equal((await a.request({ t: 'call', form: '(kill-new "last kill")' })).t, 'result');
+  a.close(); await stopEdwind(child);
+  assert.match(fs.readFileSync(file, 'utf8'), /made-up.*last kill/);
+  assert.equal(fs.readFileSync(before, 'utf8'), old);
+});
+
 test('R16.7 a journal write that fails after its bytes landed is truncated, so a restart never replays a refused edit', async () => {
   const dir = makeDir();
   fs.writeFileSync(path.join(dir.dirs.notes, 'p.md'), 'text\n');

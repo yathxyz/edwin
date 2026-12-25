@@ -1889,6 +1889,41 @@ test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and match
   assert.match(b.text, /ok/); assert.equal(await serverText(id), b.text);
 });
 
+test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 60000 }, async t => {
+  /* Its path is a symlink now: edwind takes no more edits for it. */
+  let id = note('refused-edit.md', 'safe\n');
+  let b = await sync.open(id); show(b);
+  const file = path.join(dir.dirs.notes, id);
+  fs.renameSync(file, file + '.real'); fs.symlinkSync(file + '.real', file);
+  Ed.applyOps(b, [[0, '', 'typed ']], 'local');
+  await until(() => setAside(b) === 1, 'the refused text kept aside');
+  await settled(b); assert.equal(b.text, 'safe\n');
+  fs.unlinkSync(file); fs.renameSync(file + '.real', file);
+  await until(() => !b.readOnly, 'writable again');
+  Ed.applyOps(b, [[0, '', 'more ']], 'local'); await settled(b);
+  assert.equal(await serverText(id), 'more safe\n');
+  /* Longer than a batch may be, and longer than edwind reads a line. */
+  for (const mib of [5, 17]) {
+    id = note(`large-edit-${mib}.md`, 'safe\n'); b = await sync.open(id); show(b);
+    Ed.applyOps(b, [[0, '', 'x'.repeat(mib << 20)]], 'local'); Ed.applyOps(b, [[0, '', 'then ']], 'local');
+    await until(() => setAside(b) === 1, 'the large text kept aside', 15000);
+    await settled(b); assert.equal(b.text, 'safe\n');
+    Ed.applyOps(b, [[0, '', 'ok ']], 'local'); await settled(b);
+    assert.equal(await serverText(id), 'ok safe\n');
+  }
+});
+
+test('text typed while the directory of the file is away reaches edwind, and is saved when it is back', { timeout: 60000 }, async () => {
+  const at = path.join(dir.dirs.notes, 'away'); fs.mkdirSync(at);
+  const id = note('away/typed.md', 'safe\n'), b = await sync.open(id); show(b);
+  fs.renameSync(at, at + '.old');
+  await type('Aone'); await keys('ESC'); await settled(b);
+  assert.equal(await serverText(id), 'safeone\n'); assert.equal(setAside(b), 0);
+  fs.renameSync(at + '.old', at);
+  await type(':w\n');
+  await until(() => fs.readFileSync(path.join(at, 'typed.md'), 'utf8') === 'safeone\n', 'saved');
+});
+
 test('a daemon text face reaches late and live frames, but arbitrary Scheme data stays with the owner', async () => {
   const id = note('styled-view.txt', 'abcdef'), c = await client();
   try {

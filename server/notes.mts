@@ -161,19 +161,22 @@ export class Notes extends NotesIndex {
     const jobId = ++this.jobSeq;
     return new Promise((resolve, reject) => { this.jobs.set(jobId, { resolve, reject }); this.worker!.postMessage({ ...msg, jobId }); });
   }
-  /* A job answered on the synchronous channel: the main thread waits on the shared signal and reads the one
-     reply. Used by the Lisp procedures (notes-grep, unlinked-mentions) until Scheme can block (S.block). */
+  /* A job answered on the synchronous channel: the main thread waits on the shared signal and reads its reply,
+     dropping the late replies of jobs that ran out of time. Used by the Lisp procedures (notes-grep, unlinked-mentions) until Scheme can block (S.block). */
   syncJob(msg: GrepJob): Extract<SyncReply, { hits: GrepHit[] }> {
     if (!this.worker) this.startWorker();
     const jobId = ++this.jobSeq;
-    Atomics.store(this.signal, 0, 0);
     this.syncPort.postMessage({ ...msg, jobId });
-    const r = Atomics.wait(this.signal, 0, 0, SYNC_TIMEOUT_MS);
-    if (r === 'timed-out') throw new Error('the notes worker did not answer in time');
-    const m = receiveMessageOnPort(this.syncPort);
-    if (!m || !m.message) throw new Error('the notes worker sent no reply');
-    if (m.message.error) throw new Error(m.message.error);
-    return m.message;
+    for (const deadline = Date.now() + SYNC_TIMEOUT_MS;;) {
+      Atomics.store(this.signal, 0, 0);
+      const m = receiveMessageOnPort(this.syncPort);
+      if (!m) {
+        if (Atomics.wait(this.signal, 0, 0, deadline - Date.now()) === 'timed-out') throw new Error('the notes worker did not answer in time');
+      } else if (m.message.jobId === jobId) {
+        if (m.message.error) throw new Error(m.message.error);
+        return m.message;
+      }
+    }
   }
 
   /* ---------- the index ---------- */

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { Buffers, type SBuf } from '../server/buffers.mts';
+import type { Client, EditorFrame } from '../server/session.mts';
 import { checkSaveRevision, missingSaveRevision, newFileState, readText, saveAtomic } from '../server/files.mts';
 import { exclusiveRename } from '../server/exclusive-rename.mts';
 import { Authority } from '../server/paths.mts';
@@ -30,6 +31,73 @@ function fixture(t: TestContext, exists = true, initial = 'original\n') {
       return B.get(sb.id);
     } };
 }
+
+/* What a frame does after a refused save: ask for a review of the file as it is, and approve the overwrite. */
+async function overwrite(sb: SBuf) {
+  const B = sb.owner, client = { buffers: new Set([sb]), server: {}, send() {} } as unknown as Client;
+  const frame = { client } as EditorFrame, grant = { client, generation: 'test' };
+  sb.clients.add(client); sb.grants.set(client, grant);
+  const { permit } = await B.prepareSaveReview(sb, frame, grant, sb.ver);
+  return B.save(sb, undefined, { grant, review: B.consumeSaveReview(sb, frame, permit) });
+}
+
+for (const place of ['file', 'directory'] as const) {
+  const change = (file: string) => fs.chmodSync(place === 'file' ? file : path.dirname(file), 0o750);
+  test(`a chmod of the ${place} under a saved buffer does not stop its next save`, checked, async t => {
+    const { B, sb, file, edit } = fixture(t);
+    change(file); B.watcher.check(sb); await sb.drainFileOps();
+    await edit(); await B.save(sb);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+    assert.equal(fs.statSync(file).mode & 0o777, place === 'file' ? 0o750 : 0o640);
+  });
+  test(`a chmod of the ${place} under unsaved text leaves a save that can be approved`, checked, async t => {
+    const { B, sb, file, edit } = fixture(t); await edit();
+    change(file);
+    await assert.rejects(B.save(sb), /changed.*invoke Save/); await sb.drainFileOps();
+    assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+    await overwrite(sb);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(sb.modified, false);
+  });
+}
+
+test('a new file whose directory was replaced can be created after a review', checked, async t => {
+  const { B, sb, file, edit } = fixture(t, false); await edit();
+  const dir = path.dirname(file); fs.renameSync(dir, dir + '.old');
+  await assert.rejects(B.save(sb)); await sb.drainFileOps();
+  fs.mkdirSync(dir);
+  await assert.rejects(B.save(sb)); await sb.drainFileOps();
+  await overwrite(sb);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+});
+
+test('a buffer whose path a symlink leads elsewhere is read-only while it does', checked, async t => {
+  const { B, sb, file, edit } = fixture(t), real = file + '.real';
+  fs.renameSync(file, real); fs.symlinkSync(real, file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  assert.match(String(sb.readOnly), /visit the file again/); assert.equal(sb.ed.readOnly, true);
+  fs.unlinkSync(file); fs.renameSync(real, file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  assert.equal(sb.readOnly, false);
+  await edit(); await B.save(sb);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+});
+
+test('a file deleted while edwind was down is reported, and a review recreates it', checked, async t => {
+  const { sb: { owner }, sb, file, edit, restart } = fixture(t); await edit(); await owner.save(sb);
+  const back = await restart(() => fs.unlinkSync(file));
+  assert.equal(back.diskChanged, 'deleted'); assert.equal(back.text, 'edited\n');
+  await back.owner.replaceText(back, 'again\n', { kind: 'server' });
+  await overwrite(back);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'again\n');
+});
+
+test('unsaved text over a file changed while edwind was down can be saved after a review', checked, async t => {
+  const { file, edit, restart } = fixture(t); await edit();
+  const sb = await restart(() => fs.writeFileSync(file, 'outside\n'));
+  await assert.rejects(sb.owner.save(sb), /conflict/);
+  await overwrite(sb);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+});
 
 test('ordinary save refuses unsequenced held text', async t => {
   const { B, sb, file } = fixture(t);

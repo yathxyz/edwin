@@ -235,6 +235,21 @@ test('fs-copy: files, links as links, whole directories; into a directory; never
   assert.equal((await call('fs-copy', { src: '~/cp/a.md', dst: '~/cp/unsaved.md' })).code, 'bad_request');
 });
 
+test('fs-copy: a directory that cannot be copied whole leaves nothing at the destination', async () => {
+  put('cpfail/tree/a/first.md'); put('cpfail/tree/z/secret.md');
+  fs.chmodSync(at('cpfail/tree/a'), 0o555); fs.chmodSync(at('cpfail/tree/z/secret.md'), 0);
+  for (const fromListing of process.platform === 'linux' ? [false, true] : [false]) {
+    const st = (await call('fs-stat', { path: '~/cpfail/tree', parent: true })).value;
+    const r = await call('fs-copy', { src: '~/cpfail/tree', dst: '~/cpfail/copy', ...(fromListing && { listed: { parentIdentity: st.identity, entryRevision: st.entry.revision } }) });
+    assert.equal(r.code, 'bad_request', JSON.stringify(r)); assert.match(r.msg, /permission|EACCES/i);
+    assert.deepEqual(fs.readdirSync(at('cpfail')), ['tree']);
+  }
+  fs.chmodSync(at('cpfail/tree/z/secret.md'), 0o600); fs.chmodSync(at('cpfail/tree'), 0o750);
+  assert.equal((await call('fs-copy', { src: '~/cpfail/tree', dst: '~/cpfail/copy' })).t, 'result', 'and can be tried again');
+  assert.deepEqual([fs.statSync(at('cpfail/copy')).mode & 0o777, fs.statSync(at('cpfail/copy/a')).mode & 0o777], [0o750, 0o555]);
+  for (const d of ['tree', 'copy']) fs.chmodSync(at(`cpfail/${d}/a`), 0o755);
+});
+
 test('fs-copy: serves a second command before an ordinary recursive copy finishes', async () => {
   const src = at('many-files'), dst = at('many-copies'), count = 256;
   fs.mkdirSync(src);

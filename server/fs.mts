@@ -56,6 +56,26 @@ async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: 
   return true;
 }
 
+/* Copy the directory SRC to DST, which must not exist. A copy that fails is removed again. */
+async function copyDirectory(src: string, dst: string, mode: number): Promise<void> {
+  await fs.promises.mkdir(dst, 0o700);
+  try {
+    await fs.promises.cp(src, dst, { recursive: true, force: false, verbatimSymlinks: true });
+    await fs.promises.chmod(dst, mode);
+  } catch (e) {
+    await discardCopy(dst).catch(left => { throw new ProtoError('bad_request', `${osMessage(e)}; part of the copy is still in ${dst} (${osMessage(left)})`); });
+    throw e;
+  }
+}
+async function discardCopy(dir: string | Buffer): Promise<void> {
+  await fs.promises.chmod(dir, 0o700); // The copy of a read-only directory is read-only.
+  for (const item of await fs.promises.readdir(dir, { encoding: 'buffer', withFileTypes: true })) {
+    const p = Buffer.concat([Buffer.from(dir), Buffer.from('/'), item.name]);
+    await (item.isDirectory() ? discardCopy(p) : fs.promises.unlink(p));
+  }
+  await fs.promises.rmdir(dir);
+}
+
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
    when it leads to a directory); mode is the permission bits; mtime is in milliseconds. */
 export interface FsEntry { name: string; kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: true; revision: string; referent?: string }
@@ -759,11 +779,13 @@ export class Fs {
         const fd = fs.openSync(pin.entry, dir ? directoryFlags : regularFlags);
         try {
           pin.check(fd, false);
-          if (dir) await fs.promises.cp(anchorOf(fd) + '/.', dstReal, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
-          else if (fs.fstatSync(fd).isFile()) await fs.promises.copyFile(anchorOf(fd), dstReal, fs.constants.COPYFILE_EXCL);
+          const now = fs.fstatSync(fd);
+          if (dir) await copyDirectory(anchorOf(fd) + '/.', dstReal, now.mode);
+          else if (now.isFile()) await fs.promises.copyFile(anchorOf(fd), dstReal, fs.constants.COPYFILE_EXCL);
           else throw new ProtoError('refused_path', 'Not a regular file');
         } finally { fs.closeSync(fd); }
-      } else await fs.promises.cp(srcReal, dstReal, { recursive: dir, force: false, errorOnExist: true, verbatimSymlinks: true });
+      } else if (dir) await copyDirectory(srcReal, dstReal, st.mode);
+      else await fs.promises.cp(srcReal, dstReal, { force: false, errorOnExist: true, verbatimSymlinks: true });
     } catch (e) { throw bad(e); } finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     this.server.log.info('fs-copy', { src: srcReal, dst: dstReal, dir });

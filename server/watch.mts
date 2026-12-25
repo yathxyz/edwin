@@ -5,7 +5,7 @@
 // read.
 import fs from 'node:fs';
 import path from 'node:path';
-import { diskState, sameDisk } from './files.mts';
+import { currentRevision, diskState, sameDisk } from './files.mts';
 import { decodePathName } from './paths.mts';
 import type { TextFile } from './files.mts';
 import type { Buffers, SBuf } from './buffers.mts';
@@ -62,14 +62,18 @@ export class Watcher {
   sweepAll(): void { for (const sb of this.buffers.all()) if (sb.file) this.check(sb); }
   /* Compare the file with what edwind last saw and act (R8.12–R8.15). */
   check(sb: SBuf, force = false): void {
-    if (!sb.file) return;
+    if (!sb.file || this.buffers.pathElsewhere(sb)) return;
     let st: fs.Stats | null = null;
     try { st = fs.statSync(sb.file); } catch (e) { if (e.code !== 'ENOENT') return; }
+    const accepted = sb.fileState?.disk.revision;
     if (!st) {
-      if (sb.disk !== null) { sb.disk = null; sb.setDiskChanged('deleted'); this.log.info('disk', { buf: sb.id, change: 'deleted' }); }
+      if (sb.disk !== null || sb.diskChanged !== 'deleted' && (force || accepted?.entry)) { sb.disk = null; sb.setDiskChanged('deleted'); this.log.info('disk', { buf: sb.id, change: 'deleted' }); }
       return;
     }
-    if (!force && sameDisk(diskState(st), sb.disk)) { if (sb.diskChanged === 'deleted') sb.setDiskChanged(null); return; }
+    /* A chmod, a new link or a chmod of the directory changes no byte, but the next save must know what it
+       replaces. Unsaved text does not accept such a change by itself: its save asks. */
+    if (!force && sameDisk(diskState(st), sb.disk) &&
+        (!accepted || currentRevision(sb.file, accepted) || sb.readOnly || sb.diskChanged || sb.modified)) { if (sb.diskChanged === 'deleted') sb.setDiskChanged(null); return; }
     let r: TextFile;
     try { r = this.buffers.readVisited(sb.file, undefined, sb.fileState?.disk); } catch (e) { this.log.warn('disk', { buf: sb.id, error: e.code }); return; }
     sb.disk = r.disk.identity;
