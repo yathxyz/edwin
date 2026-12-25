@@ -36,6 +36,14 @@
 - `n` at "Send these values?" goes back to the form with your answers in it. It threw them away.
 - `filter-map`, `append-map` and `count` take several lists.
 
+**Brain**
+
+- **Changed:** in desktop Edwin the list of open tasks and the journal go through the `brain` program too, like all the rest, and so
+  with your own sign-in. They used the token in `BRAIN_TOKEN_FILE`, which is your agents'. A `--owner` in `brain-program` is no
+  longer needed and has no meaning of its own; take it out.
+- A program that an AI tool starts has `BRAIN_AGENT=1` in its environment, so a `brain` in it acts as an agent. So has an AI program
+  or agent that you start with a review.
+
 ## 0.32.0
 
 **Vim keys**

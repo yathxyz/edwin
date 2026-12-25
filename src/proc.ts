@@ -46,7 +46,7 @@ function spawn(argv: string[], opts: EdProcOptions = {}): EdProc {
   const host = allowed();
   if (opts.startGate && host.supportsStartGate !== true) return signal('process-error', 'This backend cannot stage a gated process launch');
   argv = checkArgv(argv);
-  const { onOut, onErr, ...spawnOpts } = opts;
+  const { onOut, onErr, ...rest } = opts, env = Ed.agentEnv(rest.env), spawnOpts = env ? { ...rest, env } : rest;
   let settle: (x: EdProcExit) => void;
   const exit = new Promise<EdProcExit>(r => { settle = r; });
   const preparation = opts.startGate ? Promise.withResolvers<boolean>() : undefined;
@@ -108,7 +108,7 @@ function reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () =>
       if (!executable || !directory) return false;
       const details = [
         'Start a local process once. This is NOT a sandbox: the program runs with your OS permissions.',
-        `The process inherits no environment. Its stdin and stdout ${relay ? 'are relayed through edwind' : 'stay with this editor'}.`,
+        `The process inherits no environment and gets only BRAIN_AGENT=1. Its stdin and stdout ${relay ? 'are relayed through edwind' : 'stay with this editor'}.`,
         'Quoted values below are literal; indented continuation lines only wrap the display.',
         `Mode: ${mode}`,
         field('Recipient:', recipient),
@@ -132,7 +132,7 @@ function reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () =>
       if (consent <= Date.now() || !available()) return 'not-approved';
       try { if (!unchanged()) return 'launch-changed'; } catch { return 'launch-changed'; }
       try {
-        return Ed.proc.spawn(argv, { cwd, env: {}, clearEnv: true, pin: { executable: executable!, cwd: directory! },
+        return Ed.proc.spawn(argv, { cwd, env: { BRAIN_AGENT: '1' }, clearEnv: true, pin: { executable: executable!, cwd: directory! },
           timeout: mode === 'acp' ? 30 * 60_000 : 30_000, maxBytes: 1 << 20, ...output });
       } catch { return 'launch-failed'; }
     },

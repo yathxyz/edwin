@@ -1679,11 +1679,6 @@ interface EdHooks {
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
-  /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
-  brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
-  /* The caller holds this identity only for one journal visit, save, or related-record copy. */
-  brainJournal?: (program: SchemeValue[]) => ((op: JournalOp | 'brain-journal-copy' | 'brain-note-set',
-    args: Record<string, unknown> | string) => Promise<BrainReply>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAgentSessions?: {
     call(cmd: string, args: unknown[]): Promise<unknown>;
@@ -1856,6 +1851,10 @@ interface EdApi {
   diffLines: RopeConstructor['diffLines'];
   applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
   withOrigin<T>(origin: unknown, f: () => T): T;
+  /* run an AI tool's work: the programs it starts get BRAIN_AGENT=1 (agentEnv adds it to ENV meanwhile) */
+  asAgent<T>(f: () => T): T;
+  asAgentG<T>(body: Generator<SchemeValue, T, SchemeValue>): Generator<SchemeValue, T, SchemeValue>;
+  agentEnv(env?: Record<string, string | null>): Record<string, string | null> | undefined;
   runHookSafely(name: string, args?: SchemeValue[]): void;
   removeHookEverywhere(name: string, f: SchemeValue): void;
   /* buffer-local variables and modes */
@@ -3679,7 +3678,7 @@ interface EdNatives extends EdNativeFileDecoder {
   treePreflight(op: EdDiredOperation, src: string, dst: string | null, parent: string, entry: string): void;
   treeRemove(dir: string, identity: string, name: string, recursive: boolean, entry?: string): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
-  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string): number;
+  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string, agent?: boolean): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
   sshCommitAuthorize(id: number): void;

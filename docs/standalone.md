@@ -200,11 +200,10 @@ proof that its backend works locally. Browser/embed capability policies are sepa
 ## Brain
 
 The visible agenda refreshes about every five seconds when using the local client. The
-open-tasks view reads up to 2,000 tasks in pages using one identity per refresh. With the
-stock CLI, Edwin reads Brain's HTTP API directly from `BRAIN_URL` (HTTPS or loopback HTTP)
-and `BRAIN_TOKEN_FILE` (or `BRAIN_OWNER_TOKEN_FILE` for a `--owner` prefix); custom CLI
-adapters can implement `tasks --offset`. Other commands, including task writes and sign-in,
-continue to use `brain-program`. A failed refresh keeps the old display and prevents edits
+open-tasks view shows up to 2,000 tasks. Your lists, notes, journal, task writes and sign-in all
+use `brain-program`, and so the identity of that client (Brain 0.26.1 or later). A program that
+an AI tool starts has `BRAIN_AGENT=1` in its environment: a Brain client in it acts as an agent,
+with `BRAIN_TOKEN_FILE`, never with your sign-in. A failed refresh keeps the old display and prevents edits
 from it until the view is fresh again.
 
 The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) use the same Brain

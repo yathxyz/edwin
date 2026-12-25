@@ -117,8 +117,7 @@
                        body-args (list "--" (assoc-ref fields "date")))))
             ((brain-agenda) (cons "agenda" (%brain-options fields '("from" "days"))))
             ((brain-tasks)
-             (append '("tasks") (%brain-options fields '("state" "limit"))
-                     (if (> (or (assoc-ref fields "offset") 0) 0) (%brain-options fields '("offset")) '())))
+             (cons "tasks" (%brain-options fields '("state" "limit"))))
             ((brain-task-add)
              (append '("task" "add") (%brain-task-options fields) body-args
                      (list "--" (assoc-ref fields "title"))))

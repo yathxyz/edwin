@@ -3050,6 +3050,25 @@ function setDefault<T extends SchemeValue>(name: string, v: T): T { const ent = 
 L.hooking.defaultValue = defaultValue;
 /* Run F with (edit-origin) answering ORIGIN: remote, server, disk or agent (E1 applies edits with it). */
 function withOrigin<T>(origin: string, f: () => T): T { const save = E.editOrigin; E.editOrigin = origin; try { return f(); } finally { E.editOrigin = save; } }
+/* Run F, the work of an AI tool: each program started meanwhile gets BRAIN_AGENT=1 in its environment, with
+   which brain acts as an agent and never with the owner's sign-in. */
+let agentAtWork = false;
+function asAgent<T>(f: () => T): T { const save = agentAtWork; agentAtWork = true; try { return f(); } finally { agentAtWork = save; } }
+/* The same for a generator, step by step: what runs while it waits is not the tool's. */
+function* asAgentG<T>(body: Generator<SchemeValue, T, SchemeValue>): Generator<SchemeValue, T, SchemeValue> {
+  let done = false;
+  try {
+    let step = asAgent(() => body.next());
+    while (!step.done) {
+      let value: SchemeValue, thrown: unknown, failed = false;
+      try { value = yield step.value; } catch (e) { thrown = e; failed = true; }
+      step = asAgent(() => failed ? body.throw(thrown) : body.next(value));
+    }
+    done = true;
+    return step.value;
+  } finally { if (!done) asAgent(() => body.return(undefined!)); }
+}
+const agentEnv = (env?: Record<string, string | null>) => agentAtWork ? { ...env, BRAIN_AGENT: '1' } : env;
 function beginTimerEdit(b: EdBuffer) {
   if (!timerActive || b.shared || E.suppressUndo || timerUndo.has(b)) return;
   // Close any pending Insert group before this timer's first edit, not on a read-only tick.
@@ -9454,7 +9473,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, drawn, scheduleRender, FRAME_CSS,
   onSelectedBufferChange, notifySelectedBufferChange,
   scheduleJobRender,
-  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, asAgent, asAgentG, agentEnv, runHookSafely, removeHookEverywhere,
   checkSequencedOps, installSequencedOps, notifySequencedOps,
   applyCheckedExcerptOps, checkDocumentRange, joinDocumentOps,
   applyCursorEdits,

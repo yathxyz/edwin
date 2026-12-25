@@ -66,8 +66,8 @@ full review does not fit the review budget.
 
 ## Enable Brain explicitly
 
-In standalone desktop Edwin, configure `BRAIN_URL` and sign in with the local Brain
-client. An attached frame can also use its owner's configured Brain adapter.
+In standalone desktop Edwin, set `BRAIN_URL` and `BRAIN_TOKEN_FILE`, the file
+with the token of your agents: these tools never use your own sign-in. An attached frame can also use its owner's configured Brain adapter.
 Paste this after the example above. It adds **search only**. Every search shows the
 separate Brain recipient and the query in `ai-review-tool`. To also offer creation of
 held memory notes, replace

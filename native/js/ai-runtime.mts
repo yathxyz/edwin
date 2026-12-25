@@ -161,165 +161,25 @@ function install() {
     return text;
   };
   const open = openHttp(S);
-  const brainTokenPath = (owner: boolean) => {
-    const file = H.env(owner ? 'BRAIN_OWNER_TOKEN_FILE' : 'BRAIN_TOKEN_FILE');
+  const envPath = (name: string) => {
+    const file = H.env(name);
     return file && (absolute(file) ? file : H.join(H.CWD, file));
   };
   const brainConnection = (prefix: readonly unknown[]) => {
-    const owner = prefix.at(-1) === '--owner';
-    const count = prefix.length - Number(owner), program = prefix[0], script = prefix[count - 1];
+    const count = prefix.length, program = prefix[0], script = prefix[count - 1];
     if (typeof program !== 'string' || !(count === 1 && /(?:^|\/)brain$/i.test(program)
       || count >= 2 && /(?:^|\/)python(?:3(?:\.\d+)?)?$/i.test(program)
         && typeof script === 'string' && /(?:^|\/)brain_cli\.py$/i.test(script)
         && prefix.slice(1, count - 1).every((flag, i, flags) =>
           flag === '-I' || flag === '-B' || flag === '-u' || flag === '-Xutf8'
           || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
-    const raw = H.env('BRAIN_URL'), file = brainTokenPath(owner);
+    const raw = H.env('BRAIN_URL'), file = envPath('BRAIN_TOKEN_FILE');
     const url = raw && !raw.includes('?') ? N.aiHttpUrl(raw) : null;
     if (!url || !file || H.isAgentCredential(file) || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
     let token: string | undefined;
     try { token = readText(file, 64 * 1024)?.trim(); } catch { /* Report only the error category. */ }
     if (!token || !/^[!-~]+$/.test(token)) throw fail('Brain token file is not readable or is invalid');
     return { recipient: url.origin + url.pathname.replace(/\/+$/, ''), credential: file, token, fixedLoopback: isLoopbackHost(url.hostname) };
-  };
-  // One bounded, non-redirecting HTTP identity per visit/save. Neither the origin
-  // nor the credential can be supplied by a request or changed between pages.
-  const brainJson = (prefix: readonly unknown[]) => {
-    const connection = brainConnection(prefix);
-    if (!connection) return undefined;
-    const headers = { authorization: `Bearer ${connection.token}` };
-    const timeout = Number(L.get('brain-timeout'));
-    const deadline = Date.now() + (timeout > 0 && timeout <= 3600 ? timeout * 1000 : 15_000);
-    const signal = new AbortRound();
-    return async (route: string, method: 'GET' | 'POST' | 'PATCH' = 'GET', body?: string) => {
-      const reply = await open({ url: `${connection.recipient}/v1/${route}`, method,
-        headers: body === undefined ? headers : { ...headers, 'content-type': 'application/json', 'x-brain-session': 'edwin' },
-        body, deadline, maxBytes: 4 * 1024 * 1024, fixedLoopback: connection.fixedLoopback, signal });
-      try {
-        if (reply.status < 200 || reply.status >= 300) return { status: reply.status };
-        let json = '', chunk;
-        while ((chunk = await reply.next()) !== null) json += chunk;
-        return { status: reply.status, value: JSON.parse(json) as unknown };
-      } finally { reply.cancel(); }
-    };
-  };
-  Ed.hooks.brainTaskPages = prefix => {
-    // The stock CLI has no --offset.
-    const ask = brainJson(prefix);
-    if (!ask) return undefined;
-    return async (limit, offset) => {
-      try {
-        const reply = await ask(`tasks?state=open&limit=${limit}&offset=${offset}`);
-        if (reply.status !== 200) throw fail(`Brain returned HTTP ${reply.status} when reading open tasks`);
-        return reply.value;
-      } catch (e) {
-        if (e instanceof SyntaxError) throw fail('Brain returned invalid task JSON');
-        if (e instanceof S.SchemeError && e.kind === 'user-error') throw e;
-        throw fail('Brain could not be reached while reading open tasks');
-      }
-    };
-  };
-  Ed.hooks.brainJournal = prefix => {
-    const ask = brainJson(prefix);
-    if (!ask) return undefined;
-    const error = (report: string, condition = 'brain-refused', unknownOutcome = false) => ({ error: { condition, report, unknownOutcome } });
-    const invalid = () => error('Invalid Brain journal request.', 'wrong-type-argument');
-    const day = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
-    const controls = /[\x00-\x1f\x7f]/;
-    const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-    let cleared: Set<string> | undefined;
-    return async (op, args) => {
-      let route: string, body: string | undefined;
-      let payload: Record<string, unknown> | undefined;
-      try {
-        switch (op) {
-          case 'brain-journal-list': {
-            if (!object(args) || Object.hasOwn(args, 'scope') || !day(args.date)) return invalid();
-            route = `journal?date=${args.date}`;
-            if (args.to !== undefined) {
-              if (!day(args.to) || args.to < args.date) return invalid();
-              route += `&to=${args.to}`;
-            }
-            if (args.tz !== undefined) {
-              if (typeof args.tz !== 'string' || !args.tz || args.tz.length > 255) return invalid();
-              route += `&tz=${encodeURIComponent(args.tz)}`;
-            }
-            if (args.limit !== undefined) {
-              if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200) return invalid();
-              route += `&limit=${args.limit}`;
-            }
-            if (args.after !== undefined) {
-              if (typeof args.after !== 'string' || !args.after || args.after.length > 8192 || controls.test(args.after)) return invalid();
-              route += `&after=${encodeURIComponent(args.after)}`;
-            }
-            break;
-          }
-          case 'brain-titles':
-            if (!object(args) || typeof args.q !== 'string' || !Number.isInteger(args.limit) || Number(args.limit) < 1 || Number(args.limit) > 200) return invalid();
-            route = `titles?q=${encodeURIComponent(args.q)}&limit=${args.limit}`; break;
-          case 'brain-node':
-          case 'brain-journal-node':
-            if (typeof args !== 'string' || !args.trim() || args.length > 300 || controls.test(args) || args === '.' || args === '..') return invalid();
-            route = `nodes/${encodeURIComponent(args)}`; break;
-          case 'brain-journal-whoami':
-            cleared = undefined; route = 'whoami'; break;
-          case 'brain-journal-add': {
-            if (!object(args) || Object.hasOwn(args, 'scope') || !day(args.date) || typeof args.tz !== 'string' ||
-                !args.tz.trim() || args.tz.length > 255 || typeof args.body !== 'string' || !args.body.trim() || args.body.includes('\0')) return invalid();
-            const tag = args.hiding_tag;
-            if (tag !== false && (typeof tag !== 'string' || !TAG.test(tag) || controls.test(tag))) return invalid();
-            if (tag !== false && !cleared?.has(tag)) return error('The journal writer is not cleared for this hiding tag. No entry was created.');
-            cleared = undefined;
-            payload = { date: args.date, tz: args.tz, body: args.body, tags: tag === false || tag === 'journal' ? ['journal'] : ['journal', tag] };
-            route = 'journal'; break;
-          }
-          case 'brain-journal-copy': {
-            if (!object(args) || (args.kind !== 'note' && args.kind !== 'task') || !object(args.fields)) return invalid();
-            const fields = args.fields, note = args.kind === 'note', tags = fields.tags;
-            const allowed = note ? ['title', 'body', 'tags'] : ['title', 'body', 'tags', 'state', 'priority', 'due', 'scheduled', 'recur', 'waiting_on'];
-            if (!Object.keys(fields).every(k => allowed.includes(k)) || typeof fields.title !== 'string' || !fields.title.trim()
-              || (note || fields.body !== undefined) && typeof fields.body !== 'string'
-              || !Array.isArray(tags) || !tags.every(t => typeof t === 'string')
-              || !Array.isArray(args.required_tags) || !args.required_tags.every(t => typeof t === 'string' && TAG.test(t) && tags.includes(t) && cleared?.has(t)))
-              return invalid();
-            cleared = undefined;
-            if (note) {
-              const defaults = L.S.arr(L.get('brain-note-tags'));
-              if (!defaults.every(t => typeof t === 'string')) return invalid();
-              payload = { ...fields, kind: 'note', tags: [...new Set([...defaults, ...tags])] };
-            } else payload = fields;
-            route = note ? 'nodes' : 'tasks'; break;
-          }
-          case 'brain-note-set':
-            if (!object(args) || Object.hasOwn(args, 'scope') || typeof args.id !== 'string' ||
-                !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(args.id) || !Number.isSafeInteger(args.expect_revision) ||
-                typeof args.body !== 'string') return invalid();
-            payload = { body: args.body, expect_revision: args.expect_revision };
-            route = `nodes/${args.id}`; break;
-          default: return invalid();
-        }
-        if (payload) {
-          if (typeof payload.body === 'string' && payload.body.length > 4 * 1024 * 1024) return error('Brain journal request exceeds 4 MiB.');
-          body = JSON.stringify(payload);
-          if (byteLength(body) > 4 * 1024 * 1024) return error('Brain journal request exceeds 4 MiB.');
-        }
-        const { status, value } = await ask(route, op === 'brain-note-set' ? 'PATCH' : body === undefined ? 'GET' : 'POST', body);
-        if (status === 409 && op === 'brain-note-set') return error('Brain note changed since it was opened.', 'brain-note-conflict');
-        if (status === 404 && (op === 'brain-journal-list' || op === 'brain-journal-add')) return error('This Brain has no journal yet');
-        if (status < 200 || status >= 300) return error(`Brain refused the journal request (HTTP ${status}).`,
-          status >= 500 ? 'brain-unavailable' : 'brain-refused', body !== undefined && status >= 500);
-        if (op === 'brain-journal-whoami') {
-          if (!object(value) || !object(value.hiding) || !Object.values(value.hiding).every(v => typeof v === 'string'))
-            return error('Brain did not report this journal writer’s hiding tags.');
-          cleared = new Set(Object.keys(value.hiding));
-          return { value: { hiding: value.hiding } };
-        }
-        return { value };
-      } catch {
-        // Network errors, malformed replies and server error pages must never echo private text.
-        return error('Could not complete the Brain journal request.', 'brain-unavailable', body !== undefined);
-      }
-    };
   };
   let config: { agentHub?: unknown; host?: string; models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
   let configError = '';
@@ -347,7 +207,7 @@ function install() {
         return { response, cancel: () => signal.abort(new Aborted()) };
       } };
     });
-  const brainTokens = [brainTokenPath(false), brainTokenPath(true)].filter((p): p is string => !!p);
+  const brainTokens = [envPath('BRAIN_TOKEN_FILE'), envPath('BRAIN_OWNER_TOKEN_FILE')].filter((p): p is string => !!p);
   const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
   const privateRoots = resolvedRoots([credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd',

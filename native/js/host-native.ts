@@ -622,7 +622,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
   outputFile?: string, sshGeneration?: number, rawStdout = false, stagedWrite = false, streamStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = N.programStart(program, args, input, timeoutMs, sshGeneration, outputFile); }
+  try { id = N.programStart(program, args, input, timeoutMs, sshGeneration, outputFile, !!globalThis.Ed.agentEnv()); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
   const stdoutChunks: string[] | undefined = sshGeneration === undefined || streamStdout ? undefined : [];

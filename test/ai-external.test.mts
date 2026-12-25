@@ -140,7 +140,7 @@ async function launch(signal: AbortSignal, load = false) {
   assert.match(shown, /local-only/); assert.equal(serial, before);
   await accept(true); assert.equal(ok(await result), '#t');
   const p = await started;
-  assert.equal(p.opts.clearEnv, true); assert.deepEqual(p.opts.env ?? {}, {});
+  assert.equal(p.opts.clearEnv, true); assert.deepEqual(p.opts.env, { BRAIN_AGENT: '1' });
   assert.deepEqual(p.argv, [binary, 'acp', 'literal $WORD']); assert.equal(p.opts.cwd, cwd);
   const init = await p.next();
   assert.equal(init.method, 'initialize');

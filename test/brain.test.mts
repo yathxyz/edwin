@@ -3168,28 +3168,26 @@ test('journal related compact note receipt is verified using the notes writer', 
   const readback = asked.slice(start).find(a => a.url === `/v1/nodes/${node.id}`);
   assert.equal(readback?.auth, `Bearer ${NOTES_TOKEN}`);
 });
-test('journal related HTTP-only task stays on the native journal connection for a compact receipt', async () => {
-  const { Ed: ed, EdHost: host, L: l } = freshFrame(), date = '2027-01-15', dest = id(8, 'dd5');
-  host.runProgram = () => { throw new Error('No Brain executable'); };
+test('the open tasks come from one question to the Brain program; only the first when they are too long', async () => {
+  const { Ed: ed, EdHost: host, L: l } = freshFrame();
+  host.runProgram = () => { throw new Error('Expected the fixture Brain program'); };
   ed.boot({ host });
-  let writers = 0, checked = 0;
-  const fields: Record<string, unknown> = {};
-  ed.hooks.brainJournal = () => {
-    let cleared = false;
-    return async (op: string, a: EdwinCore) => {
-      if (op === 'brain-journal-list') return { value: { entries: [], next_cursor: null } };
-      if (op === 'brain-journal-whoami') { cleared = true; return { value: { hiding: { prv: 'fixture' } } }; }
-      if (op === 'brain-journal-copy') {
-        assert.ok(cleared); assert.equal(a.kind, 'task'); Object.assign(fields, a.fields); writers++;
-        return { value: { id: dest, revision: 1 } };
-      }
-      assert.equal(op, 'brain-node'); assert.equal(a, dest); checked++;
-      return { value: { ...fields, kind: 'task', id: dest, revision: 1 } };
-    };
-  };
-  await l.call('dailies-goto-date', [date]); await ed.callWithEditorIO(l.intern('brain-task-add'), ['Separate title', journalSentence]);
-  assert.equal(writers, 1); assert.equal(checked, 1); assert.equal(fields.body, journalSentence);
-  assert.deepEqual(tagList(fields.tags), ['prv']);
+  let count = 2001, small = Infinity;
+  const limits: number[] = [];
+  l.D('%brain-run', 'ARGS INPUT OUTPUT CANCEL &optional MAX-MS', '', ([args]: EdwinCore[]) => {
+    const argv = Array.from(l.arr(args)) as string[], limit = Number(argv.find(a => a.startsWith('--limit='))!.slice(8));
+    assert.deepEqual(argv, ['--json', 'tasks', '--state=open', `--limit=${limit}`]);
+    limits.push(limit);
+    const tasks = Array.from({ length: Math.min(limit, count) }, (_, k) => taskView(task(k + 1, `Listed ${k + 1}`, [], { state: 'todo' })));
+    return [l.intern('exited'), 0, limit > small ? '{' : JSON.stringify({ tasks }), '', '', limit > small];
+  });
+  const listed = async () => { await ed.callWithEditorIO(l.intern('brain-agenda'), ['t']); return ed.E.current.text as string; };
+  assert.match(await listed(), /^Open tasks \(2000, and more that are not shown\)/);
+  assert.deepEqual(limits.splice(0), [2001]);
+  count = 3; assert.match(await listed(), /^Open tasks \(3\)/); assert.deepEqual(limits.splice(0), [2001]);
+  count = 2001; small = 500; await listed(); assert.deepEqual(limits.splice(0), [2001, 200]);
+  assert.match(ed.E.current.text, /^Open tasks \(200, and more that are not shown\)/);
+  l.call('kill-buffer', [ed.E.current]); // a visible agenda asks again every few seconds
 });
 
 test('journal related CLI note creation sends the required tags as well as configured note tags', async () => {

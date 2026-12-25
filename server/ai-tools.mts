@@ -241,7 +241,7 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
       } };
     }
     if ('bound' in tool.prepare) return yield* checked(tool.prepare.bound(args, cancel), check);
-    const value = yield* checked(apply(tool.prepare.scheme, [toolJsonScheme(S, args, true), scope, cancel]), check);
+    const value = yield* checked(server.Ed.asAgentG(apply(tool.prepare.scheme, [toolJsonScheme(S, args, true), scope, cancel])), check);
     if (value === false) return undefined;
     let preview: string | undefined, recheck: SchemeValue = value;
     if (value instanceof S.Pair) {
@@ -348,7 +348,7 @@ export function installAiTools(server: AiOwner, D: Define, host: Host) {
       }
       if (!result) {
         try {
-          const value = yield* checked(plan?.run ? plan.run() : apply(tool!.run, [toolJsonScheme(S, args!, true), scope, cancel]), check);
+          const value: SchemeValue = yield* checked(server.Ed.asAgentG(plan?.run ? plan.run() : apply(tool!.run, [toolJsonScheme(S, args!, true), scope, cancel])), check);
           const payload = results.get(value) ?? { value: toolSchemeJson(S, value), sources: false };
           result = { ...payload, outcome: 'ok', reason: false };
         } catch (e) {

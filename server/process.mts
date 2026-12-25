@@ -109,10 +109,10 @@ export class Processes extends ProcessRegistry<HubProcess> {
     if (!hub.up) throw new S.SchemeError('hub-error', `${o.who}: ${hub.unreachable().message}`, []);
     const shell = o.shell || hub.defaultShell();
     const argv = o.command === null ? [shell] : [shell, '-c', o.command];
-    const sid = newSid(), p = new HubProcess({ ...o, sid, argv, shell, buffer: null });
+    const sid = newSid(), p = new HubProcess({ ...o, env: this.server.Ed.agentEnv(o.env ?? undefined) as Record<string, string> | undefined ?? null, sid, argv, shell, buffer: null });
     const spawn: SpawnPty = { argv, shell };
     if (o.cwd) spawn.cwd = o.cwd;
-    if (o.env) spawn.env = o.env;
+    if (p.env) spawn.env = p.env;
     const ready = Promise.withResolvers<HubProcess>();
     void ready.promise.catch(() => {});
     const { collect } = p;

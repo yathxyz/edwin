@@ -114,7 +114,7 @@ function jsonReply(result: SchemeValue, auth: string | false = false): BrainRepl
     return { error: { ...error, unknownOutcome: status !== 'missing' && (status !== 'exited' || parts[1] === false || /\bHTTP 5\d\d\b/.test(error.report)) } };
   }
   const unusable = (report: string): BrainReply => ({ error: { condition: 'brain-unavailable', report, unknownOutcome: true } });
-  if (parts[5]) return unusable('Brain stdout was truncated (4 MiB limit).');
+  if (parts[5]) return { error: { condition: 'brain-truncated', report: 'Brain stdout was truncated (4 MiB limit).', unknownOutcome: true } };
   try { return { value: JSON.parse(parts[2] as string) }; }
   catch { return unusable('Brain returned invalid JSON.'); }
 }
@@ -443,9 +443,8 @@ function journalClient(previous?: string): JournalClient {
     if (cli !== useCli() || cli && (program !== L.get('brain-program') || config !== JSON.stringify(prefix())))
       signal('user-error', 'The Brain journal connection changed; reopen the entry');
   };
-  const direct = cli ? H.brainJournal?.(prefix()) : undefined;
-  const legacy = !cli || previous === 'daemon' && attached() && program === 'brain' && !direct;
-  let key = legacy ? 'daemon' : (direct ? 'http:' : 'cli:') + config;
+  const legacy = !cli || previous === 'daemon' && attached() && program === 'brain';
+  let key = legacy ? 'daemon' : 'cli:' + config;
   if (previous !== undefined && key !== previous) signal('user-error', 'The Brain journal connection changed; reopen the entry');
   async function call(op: JournalOp, args: JournalArgs = {}): Promise<unknown> {
     check();
@@ -453,7 +452,6 @@ function journalClient(previous?: string): JournalClient {
     const create = op === 'brain-journal-add';
     try {
       if (key === 'daemon') r = op === 'brain-journal-whoami' ? await legacyReply(op) : await legacyReply(op, args);
-      else if (direct) r = await direct(op, args);
       else {
         r = await cliReply(op, typeof args === 'string' ? args : null, args);
         if (!previous && op === 'brain-journal-list' && program === 'brain' && attached() && r.error?.condition === 'brain-program-missing') {
@@ -485,9 +483,6 @@ function journalClient(previous?: string): JournalClient {
     try {
       if (key === 'daemon') return await legacyReply('brain-journal-copy', kind, fields, required);
       const tags = [...new Set([...tagsOf(fields.tags), ...required])];
-      if (direct) {
-        return await direct('brain-journal-copy', { kind, fields: { ...fields, tags }, required_tags: required });
-      }
       return await cliReply(`brain-${kind}-add`, null, { ...fields, tags });
     } catch { return { error: { condition: 'brain-unavailable', report: 'Could not confirm the journal copy' } }; }
   }, async set(id, fields, j) {
@@ -512,7 +507,7 @@ function journalClient(previous?: string): JournalClient {
     }
     if (current.revision !== fields.expect_revision) return noteConflict('Brain journal changed (stale revision)', current);
     check();
-    const r = direct ? await direct('brain-note-set', { id, ...fields }) : await cliReply('brain-note-set', id, fields);
+    const r = await cliReply('brain-note-set', id, fields);
     if (!r.error) return r;
     if (r.error.condition === 'brain-note-conflict' || r.error.condition === 'brain-refused' && /\bHTTP 409\b/.test(r.error.report)) {
       const now = await call('brain-journal-node', id);
@@ -1109,34 +1104,24 @@ async function weekView(): Promise<AgendaRows> {
   for (const t of tasksOf(a.next)) rows.push({ task: t, section: 'next', why: null, day: null });
   return { rows: rows.slice(0, MOST), more: rows.length > MOST, from: todayFields, legacy: r.legacy };
 }
-/* Use one reader for the entire paginated view. In particular a CLI failure on a later
-   page must not fall back to an attached owner's credentials. */
+/* The Brain program reads its pages itself. A daemon is asked page by page. */
 async function listView(): Promise<AgendaRows> {
-  const program = L.get('brain-program');
-  const direct = useCli() && H.brainTaskPages
-    ? H.brainTaskPages(typeof program === 'string' ? [program] : program === false ? ['brain'] : L.arr(program))
-    : undefined;
-  const read = async (limit: number, offset: number): Promise<BrainReply> => {
-    const fields = { state: 'open', limit, offset };
-    if (direct) return { value: await direct(limit, offset) };
-    if (!offset) return reply('brain-tasks', fields);
-    if (first.legacy) return legacyReply('brain-tasks', fields);
-    if (!useCli() || L.get('brain-program') !== program)
-      return signal('user-error', 'The Brain program changed while reading open tasks');
-    const result = await cliReply('brain-tasks', null, fields);
-    if (L.get('brain-program') !== program)
-      return signal('user-error', 'The Brain program changed while reading open tasks');
-    return result;
-  };
-  const first = await read(PAGE, 0);
-  if (!direct && !first.legacy && L.get('brain-program') !== program)
-    return signal('user-error', 'The Brain program changed while reading open tasks');
   const rows = (r: BrainReply) => {
     const v = replyValue(r);
     if (!isObj(v) || !Array.isArray(v.tasks)) return signal('user-error', 'Brain did not return a task list.');
     return v.tasks as unknown[];
   };
-  const page = rows(first), all = tasksOf(page);
+  const view = (tasks: BrainTask[], more: boolean, legacy?: boolean): AgendaRows =>
+    ({ rows: tasks.slice(0, MOST).map(t => ({ task: t, section: 'list', why: null, day: null })), more: more || tasks.length > MOST, from: false, legacy });
+  if (useCli()) {
+    let r = await reply('brain-tasks', { state: 'open', limit: MOST + 1 });
+    // So many long tasks that they do not fit in one answer: the first of them.
+    const some = r.error?.condition === 'brain-truncated';
+    if (some) r = await reply('brain-tasks', { state: 'open', limit: PAGE });
+    if (!r.legacy) return view(tasksOf(rows(r)), some);
+  }
+  const read = (limit: number, offset: number) => legacyReply('brain-tasks', { state: 'open', limit, offset });
+  const page = rows(await read(PAGE, 0)), all = tasksOf(page);
   let more = page.length >= PAGE;
   const seen = more ? new Set(all.map(t => t.id)) : null;
   for (let offset = PAGE; more && offset < MOST; offset += PAGE) {
@@ -1147,7 +1132,7 @@ async function listView(): Promise<AgendaRows> {
     more = next.length >= PAGE;
   }
   if (more) more = rows(await read(1, MOST)).length > 0;
-  return { rows: all.slice(0, MOST).map(t => ({ task: t, section: 'list', why: null, day: null })), more: more || all.length > MOST, from: false, legacy: first.legacy };
+  return view(all, more, true);
 }
 
 /* The faces of an agenda buffer, which Scheme names without their ba- prefix. */

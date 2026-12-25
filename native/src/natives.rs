@@ -3442,7 +3442,8 @@ fn program_start(
         let Some(path) = arg_os(scope, &args, 5) else { return };
         Some(PathBuf::from(path))
     };
-    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh, output_file) {
+    let agent = args.get(6).is_true();
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh, output_file, agent) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(err) => throw(scope, &sys_msg(&err)),
     }
