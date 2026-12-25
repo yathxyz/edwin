@@ -784,13 +784,14 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (let ((eol (line-end-position)) (start (point)))
     (beginning-of-line)
     (let loop ()
-      (cond ((not (re-search-forward "0[xX][0-9a-fA-F]+\\|0[bB][01]+\\|-?[0-9]+" eol #t))
+      (cond ((not (re-search-forward "-?\\(0[xX][0-9a-fA-F]+\\|0[bB][01]+\\)\\|-?[0-9]+" eol #t))
              (goto-char start)
              (user-error "No number on this line"))
             ((<= (point) start) (loop))
             (else
-             (let ((b (match-beginning 0)) (new (evil--number-plus (match-string 0) n)))
-               (replace-match new)
+             ;; A minus before 0x or 0b is not a part of the number.
+             (let* ((group (if (match-beginning 1) 1 0)) (b (match-beginning group)) (new (evil--number-plus (match-string group) n)))
+               (replace-region b (match-end group) new)
                (goto-char (+ b (string-length new) -1))))))))
 
 (evil-define-command (evil-increment count)
