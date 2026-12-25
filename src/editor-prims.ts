@@ -5176,8 +5176,8 @@ function scrollBrowserWindow(w: EdWindow, lines: number) {
   if (!globalThis.EdSideDiff?.scroll(w, lines)) {
     Ed.scrollWindow(w, lines);
     const sel = E.frame && E.frame.sel === w;
-    const b = w.buffer, l = Ed.vLineNo(b, sel ? b.pt : w.pt), l1 = Ed.vLineNo(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    // Point goes along, or the next draw would scroll the window back to it.
+    const b = w.buffer, l = Ed.vLineNo(b, sel ? b.pt : w.pt), l1 = Ed.vLineNo(b, w.start), l2 = l1 + Ed.windowRows(w) - 1;
+    // Point goes along, to a line that shows whole, or the next draw would scroll the window back to it.
     if (l < l1 || l > l2) {
       const pt = Ed.vLineStart(b, l < l1 ? l1 : l2);
       if (!sel) w.pt = pt;

@@ -34,11 +34,21 @@ test('the wheel scrolls a window that is not selected, and takes its own point a
     };
     const lh = Ed.metrics(other).lh, seen = [];
     for (const by of [30, 30, -20]) seen.push(await lines(other, by * lh));
+    // Every height of the window, so also one whose last row is cut.
+    const up = [];
+    for (let cut = 0; cut < lh; cut += 3) {
+      other.view.style.flex = 'none'; other.view.style.height = 8 * lh + cut + 'px'; Ed.E.sizeGen++;
+      other.start = Ed.lineStartB(b, 61); other.pt = Ed.lineStartB(b, 62); Ed.render(); await frame();
+      up.push(await lines(other, -20 * lh));
+    }
+    other.view.style.flex = other.view.style.height = ''; Ed.E.sizeGen++;
+    await lines(other, 0);
     const kept = b.pt, point = Ed.lineNoB(b, other.pt), last = other.lastLine;
-    return JSON.stringify({ seen, kept, point, last, selected: await lines(E.sel, 5 * lh), moved: b.pt > 0 });
+    return JSON.stringify({ seen, up, kept, point, last, selected: await lines(E.sel, 5 * lh), moved: b.pt > 0 });
   `);
-  const { seen, kept, point, last, selected, moved } = JSON.parse(result);
+  const { seen, up, kept, point, last, selected, moved } = JSON.parse(result);
   assert.deepEqual(seen, [31, 61, 41], result);
+  assert.ok(up.length > 3 && up.every((line: number) => line === 41), result);
   assert.equal(kept, 0, 'the selected window keeps its point');
   assert.ok(point >= 41 && point <= last, result);
   assert.equal(selected, 6); assert.ok(moved);

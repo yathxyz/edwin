@@ -8822,7 +8822,8 @@ function ensureWindowDom(view = E.root!) {
     root.removeChild(child); sizeChanged();
   }
 }
-function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor(m.ch0 / m.lh)); }
+/* The rows of W that show whole. */
+function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor((m.ch0 - m.padT) / m.lh)); }
 /* What window W shows this redisplay, for the page and for display.ts alike: whether it is the selected window
    of the frame being drawn, its point, Evil's look, and the options its text is rendered with. */
 function windowState(w: EdWindow): EcWindowState {

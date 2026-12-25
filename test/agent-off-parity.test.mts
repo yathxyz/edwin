@@ -168,7 +168,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     } finally { fs.rmdirSync(init); }
   });
 
-  await t.test('an unchanged watch and metadata-only visits do not open the file', async () => {
+  await t.test('a chmod of the file is read once, and metadata-only visits do not open the file', async () => {
     fs.writeFileSync(metadata, Buffer.from([255]), { mode: 0 });
     assert.deepEqual((await client.call('visit-id', [metadata])).value, { buf: metadata, readOnly: 'outside the writable paths' });
     assert.ok(probe.ops(metadata).includes('statSync'));
@@ -176,10 +176,11 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     fs.writeFileSync(watched, 'unchanged'); assert.equal((await client.open(watched)).text, 'unchanged');
     assert.ok(probe.ops(watched).includes('openSync'), 'observer saw the initial content open');
     probe.clear();
-    fs.chmodSync(watched, 0);  // queues an fs.watch check, without changing ino, size or mtime
-    await probe.until(watched, 'statSync');
+    fs.chmodSync(watched, 0o640);  // queues an fs.watch check, without changing ino, size or mtime
+    await probe.until(watched, 'openSync'); // the next save must know the new permissions
+    probe.clear();
     assert.deepEqual((await client.call('visit-id', [watched])).value, { buf: watched, readOnly: false });
-    assert.ok(probe.ops(watched).every(op => op === 'statSync'), `unchanged watch/live visit: ${probe.ops(watched)}`);
+    assert.ok(probe.ops(watched).every(op => op === 'statSync'), `live visit: ${probe.ops(watched)}`);
   });
 
   await t.test('save of an empty write-only file and rename in a writable, search-only directory commit', { skip: rootBypassesMode }, async () => {
@@ -237,7 +238,6 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
   await t.test('live primitives and --primitives agree on the shipped registry and its source locations', async () => {
     const live = (await client.call('primitives')).value;
     assert.ok(fs.lstatSync(dir.cfg.socket).isSocket());
-    // Run after the last new connection: main's metadata CLI unlinks the configured socket on exit.
     const registry = readPrimitiveRegistry(dir, launch);
     assert.deepEqual(live, registry);
     checkRegistrySources(registry, tree);
@@ -245,7 +245,7 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     for (const name of ['load-module', 'module-error?']) {
       assert.ok(registry.some(row => row.name === name), `${name} is in the shipped registry`);
     }
-    assert.equal(fs.lstatSync(dir.cfg.socket, { throwIfNoEntry: false }), undefined);
+    assert.ok(fs.lstatSync(dir.cfg.socket).isSocket(), 'the socket of the edwind that serves the directory stays');
     assert.equal((await client.call('status')).t, 'result', 'the already connected client still works');
   });
 
