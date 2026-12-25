@@ -262,3 +262,10 @@ test('C-a keeps leading zeros, counts in hexadecimal and binary, and takes no nu
 test('` . goes to the first change of a buffer', async () => {
   await check('one\ntwo\nsix\n', [1, 1], 'x G ` . x', { text: 'o\ntwo\nsix\n' });
 });
+
+test('ap takes the blank lines before the last paragraph', async () => {
+  await check('a\n\n\nb\nc\n', [4, 0], 'd a p', { text: 'a\n', at: [1, 0] });
+  await check('a\n\nb\n', [1, 0], 'd a p', { text: 'b\n', at: [1, 0] });
+  await check('\nb\n\n', [2, 0], 'd a p', { text: '\n' });
+  await check('a\n\nb', [3, 0], 'd a p', { text: 'a' });
+});
