@@ -217,3 +217,31 @@ test('batches that falsely claim to undo another are read once, not once for eac
   for (let i = 0; i < 200; i++) { hist.push({ ver: 3 + i, ops: [[text.length, '', 'b']], cid: 'B', undo: { g: 2 + i, of: 1 } }); text += 'b'; }
   assert.equal(undoneBy(hist, text), text.slice(1));
 });
+
+test('an undo leaves what its group did not write: histories from a review', () => {
+  type Row = [name: string, text: string, group: { cid: string; g: number }, left: string, ...batches: [cid: string, g: number, ops: EditOp[], of?: number][]];
+  const rows: Row[] = [
+    ['another undid only a part of what it wrote', '', { cid: 'A', g: 1 }, 'a', ['A', 1, [[0, '', 'a']]], ['B', 1, [[0, 'a', 'aa']]], ['B', 2, [[1, 'a', '']], 1]],
+    ['the same letter twice, and one is deleted', '', { cid: 'B', g: 1 }, 'a', ['A', 1, [[0, '', 'a']]], ['B', 1, [[0, 'a', '']]], ['B', 1, [[0, '', 'a']]], ['B', 1, [[0, '', 'ab']]], ['C', 1, [[0, 'a', '']]]],
+    ['a replacement as two edits', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', ''], [0, '', 'ab']]], ['B', 1, [[0, 'a', '']]]],
+    ['the same replacement as one edit', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', 'ab']]], ['B', 1, [[0, 'a', '']]]],
+    ['half of a surrogate pair in what is typed next', '', { cid: 'B', g: 1 }, '\ud800', ['A', 1, [[0, '', '\ud800']]], ['B', 1, [[0, '\ud800', '']]], ['B', 1, [[0, '', 'x\ud800\udc00y']]]],
+  ];
+  for (const [name, start, group, left, ...batches] of rows) {
+    const history: UndoBatch[] = batches.map(([cid, g, ops, of], i) => ({ ver: i + 1, cid, ops, undo: of === undefined ? { g } : { g, of } }));
+    const text = history.reduce((t, b) => OT.apply(t, b.ops), start);
+    assert.equal(OT.applyOperation(text, OT.undoOps(group, history, text).op), left, name);
+  }
+  // With a tag of its own (as edwind gives) or without one (as in a frame), an edit counts the same.
+  for (const undo of [undefined, { g: 'v2' }]) {
+    const history = [{ ver: 1, cid: 'A', undo: { g: 1 }, ops: [[0, '', 'abXcd']] }, { ver: 2, cid: 'B', undo, ops: [[0, 'ab', 'ac'], [3, 'cd', 'ce']] }] as UndoBatch[];
+    assert.equal(OT.applyOperation('acXce', OT.undoOps({ cid: 'A', g: 1 }, history, 'acXce').op), 'acce');
+  }
+});
+
+test('the undo of a replacement at many places takes no longer than the places need', () => {
+  const n = 20000, ops = Array.from({ length: n }, (_, i): EditOp => [2 * i, 'a', 'b']), text = 'bX'.repeat(n), start = performance.now();
+  const u = OT.undoOps({ cid: 'A', g: 1 }, [{ ver: 1, cid: 'A', undo: { g: 1 }, ops }], text);
+  assert.ok(performance.now() - start < 4000, 'about 0.2 s here; 10 s when each place is composed with all before it');
+  assert.equal(OT.applyOperation(text, u.op), 'aX'.repeat(n));
+});

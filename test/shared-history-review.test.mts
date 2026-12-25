@@ -278,29 +278,14 @@ test('a word taken out and typed again does not keep an earlier change from bein
   });
 });
 
-test('of a word typed again with a letter more, undo takes out that letter only', async t => {
-  const { Ed, b, ack, peer, append } = await replica(t);
-  append('abc'); ack();
-  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'abc', '']], 'local'); Ed.applyOps(b, [[0, '', 'abcd']], 'local');
-  while (b.inflight) ack();
-  peer([[1, 'b', '']]);
-  Ed.E.cmdSeq++; Ed.undoStep(b); ack();
-  assert.equal(b.text, 'ac', 'what another writer took out stays out');
-  Ed.E.cmdSeq++; Ed.undoStep(b); ack();
-  assert.equal(b.text, '');
-});
-
-test('a word typed again is undone whole when others write in it before the step has arrived', async t => {
-  const { Ed, b, ack, peer, append } = await replica(t);
+test('a step that types a letter again and changes more is taken back whole, and so is the step before it', async t => {
+  const { Ed, b, ack, append } = await replica(t);
   const undo = () => { Ed.E.cmdSeq++; Ed.undoStep(b); while (b.inflight) ack(); return b.text; };
-  append('abc'); ack();
-  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'ab', '']], 'local'); ack();
-  peer([[1, '', 'Y']]);
-  Ed.applyOps(b, [[0, '', 'ab']], 'local'); ack();
-  Ed.applyOps(b, [[2, '', 'd']], 'local');
-  peer([[1, '', 'X']]); ack();
-  assert.equal(b.text, 'aXbdcY');
-  assert.deepEqual([undo(), undo()], ['aXbcY', 'XY']);
+  append('ab'); ack();
+  Ed.E.cmdSeq++; for (const op of [[1, 'b', ''], [1, '', 'b'], [0, '', 'c']] as EditOp[]) Ed.applyOps(b, [op], 'local');
+  while (b.inflight) ack();
+  assert.equal(b.text, 'cab');
+  assert.deepEqual([undo(), undo()], ['ab', '']);
 });
 
 test('undo and redo after a save leave the buffer modified', async t => {
