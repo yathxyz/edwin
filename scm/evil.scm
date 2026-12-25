@@ -1449,7 +1449,8 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 
 STATES   Normal: keys are commands.  i a I A o O: Insert state; ESC back.
          v V C-v: Visual (characters, lines, block).  R: Replace.
-         C-z: Emacs state, plain Emacs keys; C-z again returns.
+         C-z: Emacs state, plain Emacs keys; C-z again returns.  Where C-z
+         suspends (a terminal), M-x evil-emacs-state goes there.
 
 MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          gg G :N   f F t T ; ,   %   { }   H M L   + - RET _

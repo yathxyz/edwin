@@ -4821,7 +4821,12 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
   if (bootErrors.length) bootErrors.forEach(e => Ed.message(e));
-  else Ed.message(savedConfig('init.scm') !== null ? 'Loaded your saved init.scm. :h shows the key reference.' : 'Welcome to Edwin. :h shows the key reference; C-z toggles Emacs keys.');
+  else if (savedConfig('init.scm') !== null) Ed.message('Loaded your saved init.scm. :h shows the key reference.');
+  else {
+    /* In a terminal C-z suspends (Ed.hooks.beforeUserInit). */
+    const key = Ed.whereIs(intern('evil-emacs-state'), ['evil-normal-state-map', 'evil-motion-state-map'].map(m => L.get(m) as EdKeymap))[0] ?? 'M-x evil-toggle-emacs-state';
+    Ed.message(`Welcome to Edwin. :h shows the key reference; ${key} toggles Emacs keys.`);
+  }
   applyInitialScratchOptions();
   if (!opts.deferUserInit && !deferScratchMode) prepareBuffer(scratch);
   if (opts.frame) wire(opts.frame);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 const { ed, Ed, E, L, ev, files } = await excerptFixture({ checkedFiles: true });
 const keys = ed.keys, type = ed.type;
@@ -13,6 +14,7 @@ const open = (name: string, text?: string) => {
   Ed.setWindowBuffer(b); ev('(evil-normal-state)');
   return b;
 };
+const rest = () => E.current.text.slice(E.current.pt);
 
 test('ESC in a help or list buffer cancels and is no prefix; a real Meta key stays one', async () => {
   const file = open('escape.txt', 'text\n');
@@ -78,4 +80,13 @@ test('cgn changes the match at point or the next one, . the one after; dgn delet
   await keys('g n'); assert.equal(ev('(evil-visual-state?)'), true);
   await keys('d'); assert.equal(b.text, 'cat  cat  cat\n');
   await keys('g n'); assert.match(E.echo, /^E486/);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`the welcome names a key that toggles Emacs keys, also where C-z suspends (${mode})`, async () => {
+  for (const suspends of [false, true]) {
+    const { Ed, EdHost, L } = freshFrame(mode);
+    if (suspends) Ed.hooks.beforeUserInit = () => L.evalText(`(for-each (lambda (m) (define-key m "C-z" 'suspend-frame)) (list evil-normal-state-map evil-motion-state-map))`);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    assert.match(Ed.getBuffer('*Messages*').text, suspends ? /; M-x evil-toggle-emacs-state toggles Emacs keys/ : /; C-z toggles Emacs keys/);
+  }
 });
