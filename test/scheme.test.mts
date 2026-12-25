@@ -169,6 +169,19 @@ describe(`Edwin Scheme (${MODE})`, () => {
                        v)`), '#(1 2)');
   });
 
+  test('string searches, padding and joining at their edges', () => {
+    const cases = [
+      ['(list (string-index "a😀b" #\\😀) (string-index "a😀b" #\\b) (string-rindex "😀a😀" #\\😀) (string-rindex "😀a" #\\😀))', '(1 3 3 0)'],
+      ['(string-index "ab😀" (lambda (c) (> (char->integer c) 65535)))', '2'],
+      ['(string-rindex "a😀b" (lambda (c) (char=? c (integer->char #xde00))))', '#f'],
+      ['(list (string-search-backward "abc" "abc" 1) (string-search-backward "abc" "abcabc" 5) (string-search-backward "abc" "abcabc" 6))', '(#f 3 6)'],
+      ['(list (string-search-all "" "abc") (string-search-all "" "") (string-search-all "aa" "aaa"))', '((0 1 2 3) (0) (0 1))'],
+      ['(list (string-pad-left "abc" 0) (string-pad-left "abc" 2) (string-pad-left "abc" 4) (string-pad-right "abc" 0))', '("" "bc" " abc" "")'],
+      ['(list (string-join \'("a" "b" "c") #\\,) (string-join \'("a" "b")) (string-join \'("a" "b") ", "))', '("a,b,c" "a b" "a, b")'],
+    ];
+    for (const [src, want] of cases) assert.equal(ev(src), want, src);
+  });
+
   test('string iteration uses whole code points and permits returned strings in Edwin', () => {
     assert.equal(run('(string-map (lambda (x y) (string x y)) "😀a" "bc")'), '😀bac');
     assert.equal(ev('(map char->integer (string->list "😀a"))'), '(128512 97)');

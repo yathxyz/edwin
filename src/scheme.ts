@@ -3744,21 +3744,41 @@ D('string-upcase', 's', 'S in upper case.', ([s]) => str(s, 'string-upcase').toU
 D('string-downcase', 's', 'S in lower case.', ([s]) => str(s, 'string-downcase').toLowerCase());
 D('string-titlecase', 's', 'S with each word capitalized.', ([s]) => str(s).toLowerCase().replace(/(^|[^\p{L}\p{N}])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()));
 D('string-null?', 's', '#t if S is empty.', ([s]) => str(s, 'string-null?') === '');
-D('string-index', 's pred-or-char [start]', 'Index of the first character matching, or #f.', ([s, p, st]) => { str(s, 'string-index'); for (let i = opt(st, 0) as number; i < (s as string).length; i++) { const c = mkchar((s as string).charCodeAt(i)); if (p instanceof Char ? p.code === c.code : callProc(p, [c]) !== false) return i; } return false; });
-D('string-rindex', 's pred-or-char', 'Index of the last character matching, or #f.', ([s, p]) => { for (let i = str(s).length - 1; i >= 0; i--) { const c = mkchar((s as string).charCodeAt(i)); if (p instanceof Char ? p.code === c.code : callProc(p, [c]) !== false) return i; } return false; });
+D('string-index', 's pred-or-char [start]', 'Index of the first character matching, or #f.', ([s, p, st]) => {
+  const text = str(s, 'string-index');
+  for (let i = opt(st, 0) as number; i < text.length; i++) {
+    const code = text.codePointAt(i)!;
+    if (p instanceof Char ? p.code === code : callProc(p, [mkchar(code)]) !== false) return i;
+    if (code > 0xffff) i++;
+  }
+  return false;
+});
+D('string-rindex', 's pred-or-char', 'Index of the last character matching, or #f.', ([s, p]) => {
+  const text = str(s, 'string-rindex');
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (i > 0 && text.codePointAt(i - 1)! > 0xffff) i--;
+    const code = text.codePointAt(i)!;
+    if (p instanceof Char ? p.code === code : callProc(p, [mkchar(code)]) !== false) return i;
+  }
+  return false;
+});
 D('string-search-forward', 'pattern s start', 'Index of PATTERN in S at or after START, or #f.', ([p, s, st]) => { const i = str(s).indexOf(str(p), opt(st, 0) as number); return i < 0 ? false : i; });
-D('string-search-backward', 'pattern s end', 'End index of the last PATTERN in S before END, or #f.', ([p, s, e]) => { const i = str(s).lastIndexOf(str(p), (opt(e, (s as string).length) as number) - str(p).length); return i < 0 ? false : i + (p as string).length; });
-D('string-search-all', 'pattern s', 'Indices of every PATTERN in S.', ([p, s]) => { const out: SchemeValue[] = []; let i = -1; while ((i = str(s).indexOf(str(p), i + 1)) >= 0) out.push(i); return listOf(out); });
+D('string-search-backward', 'pattern s end', 'End index of the last PATTERN in S before END, or #f.', ([p, s, e]) => {
+  const from = (opt(e, str(s).length) as number) - str(p).length;
+  const i = from < 0 ? -1 : (s as string).lastIndexOf(p as string, from);
+  return i < 0 ? false : i + (p as string).length;
+});
+D('string-search-all', 'pattern s', 'Indices of every PATTERN in S.', ([p, s]) => { const out: SchemeValue[] = []; let i = -1; while (i < str(s).length && (i = (s as string).indexOf(str(p), i + 1)) >= 0) out.push(i); return listOf(out); });
 D('string-contains', 's pattern', 'Index of PATTERN in S, or #f.', ([s, p]) => { const i = str(s).indexOf(str(p)); return i < 0 ? false : i; });
 D('string-prefix?', 'prefix s', '#t if S starts with PREFIX.', ([p, s]) => str(s, 'string-prefix?').startsWith(str(p)));
 D('string-suffix?', 'suffix s', '#t if S ends with SUFFIX.', ([p, s]) => str(s, 'string-suffix?').endsWith(str(p)));
 D('string-prefix-ci?', 'prefix s', '#t if S starts with PREFIX, ignoring case.', ([p, s]) => str(s).toLowerCase().startsWith(str(p).toLowerCase()));
-D('string-join', 'strings [delimiter]', 'The strings joined by DELIMITER.', ([l, d]) => arr(l).map(s => str(s, 'string-join')).join(opt(d, ' ') as string));
+D('string-join', 'strings [delimiter]', 'The strings joined by DELIMITER (a char or string; a space by default).', ([l, d]) => arr(l).map(s => str(s, 'string-join')).join(d instanceof Char ? cs(d) : str(opt(d, ' '), 'string-join')));
 D('string-split', 's delimiter', 'Split S at every DELIMITER (a char or string).', ([s, d]) => listOf(str(s, 'string-split').split(d instanceof Char ? cs(d) : str(d))));
 D('string-trim', 's', 'S without leading and trailing whitespace.', ([s]) => str(s, 'string-trim').trim());
 D('string-trim-left', 's', 'S without leading whitespace.', ([s]) => str(s).trimStart());
 D('string-trim-right', 's', 'S without trailing whitespace.', ([s]) => str(s).trimEnd());
-D('string-pad-left', 's n [char]', 'S padded on the left to N characters.', ([s, n, c]) => str(s).padStart(int(n), c ? cs(c) : ' ').slice(-(n as number)));
+D('string-pad-left', 's n [char]', 'S padded on the left to N characters.', ([s, n, c]) => { const t = str(s).padStart(int(n), c ? cs(c) : ' '); return t.slice(t.length - (n as number)); });
 D('string-pad-right', 's n [char]', 'S padded on the right to N characters.', ([s, n, c]) => str(s).padEnd(int(n), c ? cs(c) : ' ').slice(0, n as number));
 D('string-reverse', 's', 'S reversed.', ([s]) => [...str(s)].reverse().join(''));
 D('string-replace', 's from to', 'S with every FROM replaced by TO.', ([s, f, t]) => str(s).split(str(f)).join(str(t)));
