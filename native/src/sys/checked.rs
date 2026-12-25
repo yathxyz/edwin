@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[path = "checked_unix.rs"]
 mod platform;
 use platform::{Dir, finish_write, metadata, prepare_stage};
+pub(super) use platform::stage_name;
 #[path = "checked_rename.rs"]
 mod checked_rename;
 pub(crate) use checked_rename::{rename_destination, rename_visited};
@@ -34,6 +35,15 @@ impl std::fmt::Display for IncompleteWrite {
     }
 }
 impl std::error::Error for IncompleteWrite {}
+
+/// The file can only be written in place, where a crash leaves part of the text. Nothing was written: the caller
+/// has the text in a safe place first, then allows it.
+#[derive(Debug)]
+pub(crate) struct InPlace;
+impl std::fmt::Display for InPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("the file can only be written in place") }
+}
+impl std::error::Error for InPlace {}
 
 fn published(step: &'static str) -> impl FnOnce(Error) -> Error {
     move |e| Error::other(PublishedError(step, e))
@@ -375,7 +385,7 @@ impl<'a> Target<'a> {
     fn stage_candidate<T>(&self, mut random: impl FnMut() -> io::Result<u64>,
         mut create: impl FnMut(&OsStr) -> io::Result<T>) -> io::Result<T> {
         loop {
-            let name = platform::stage_name(random()?);
+            let name = stage_name(random()?);
             if self.name.eq_ignore_ascii_case(OsStr::new(&name)) { continue }
             match create(OsStr::new(&name)) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -440,7 +450,7 @@ impl<'a> Target<'a> {
             // and staging work. Creation is exclusive; replacement is not conditional.
             self.verify_parent()?;
             let approved = original.map(|meta| self.open_bound(false, meta)).transpose()?;
-            stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)?;
+            stage.publish(&self.dir, &file, self.name, original).map_err(missing_or_switched)?;
             Ok((content, approved))
         })();
         #[cfg(test)]
@@ -449,14 +459,19 @@ impl<'a> Target<'a> {
         }
         let (content, approved) = match result {
             Ok(committed) => committed,
-            Err(e) => { stage.discard(&self.dir, file)?; return Err(e) }
+            Err(e) => {
+                let discarded = stage.discard(&self.dir, file);
+                // After publication the staging directory can hold another program's file, which stays.
+                if !e.get_ref().is_some_and(|e| e.is::<PublishedError>()) { discarded?; }
+                return Err(e)
+            }
         };
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
         sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
         if let Some(approved) = approved {
-            // Ordinary replacement consumes the approved inode's sole link. This detects some
-            // races without moving aside or attempting to restore any unapproved occupant.
+            // Replacement consumes the approved inode's sole link. This detects some races where
+            // the file system cannot swap the two files.
             let prior = metadata(&approved).map_err(published("replaced entry could not be verified"))?;
             if prior.links != 0 {
                 return Err(published("destination displacement detected")(Error::other("the approved file still has a name")));
@@ -766,7 +781,7 @@ pub(crate) fn write_checked_disk(
     for_export: bool,
     allow_read_only: bool,
 ) -> io::Result<DiskFileRevision> {
-    write_checked_chunks(path, std::iter::once(bytes), expected, for_export, allow_read_only, None,
+    write_checked_chunks(path, std::iter::once(bytes), expected, for_export, allow_read_only, true, None,
         |file, content| Ok(digest_file(file, max_read)? == content))
 }
 
@@ -780,14 +795,14 @@ impl<C> Default for PublishedImage<C> {
 
 impl<C: AsRef<[u8]>> PublishedImage<C> {
     pub(crate) fn write(&mut self, path: &Path, chunks: Vec<C>, expected: &EditorExpected,
-        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
+        max_read: u64, allow_read_only: bool, allow_in_place: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
         let prior = self.last.take();
         let image = match (&prior, expected) {
             (Some((disk, old)), EditorExpected::File(f)) if disk.as_ref() == f => Some(old),
             _ => None,
         };
         let disk = write_checked_chunks(path, chunks.iter().map(|c| c.as_ref()), expected.borrowed(),
-            false, allow_read_only, excluded, |file, content| match image {
+            false, allow_read_only, allow_in_place, excluded, |file, content| match image {
                 Some(parts) => same_bytes(file, max_read, parts),
                 None => Ok(digest_file(file, max_read)? == content),
             })?;
@@ -798,7 +813,7 @@ impl<C: AsRef<[u8]>> PublishedImage<C> {
 }
 
 fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> + Clone,
-    expected: ExpectedDisk<'_>, for_export: bool, allow_read_only: bool, excluded: Option<&Path>,
+    expected: ExpectedDisk<'_>, for_export: bool, allow_read_only: bool, allow_in_place: bool, excluded: Option<&Path>,
     bytes_match: impl FnOnce(&File, &str) -> io::Result<bool>,
 ) -> io::Result<DiskFileRevision> {
     let target = Target::pin(path, for_export).map_err(missing_or_switched)?;
@@ -870,6 +885,7 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
             let in_place = link || accepted.links > 1 || !for_export && !target.owner_can_stay(&accepted)?;
             let (written, written_content) = if in_place {
                 let mut file = writable.ok_or_else(denied)?;
+                if !allow_in_place { return Err(Error::other(InPlace)) }
                 // Finish hashing before the final check; keep the in-place mutation window short.
                 let mut hash = Sha256::new();
                 for bytes in chunks.clone() { hash.update(bytes); }
@@ -1162,6 +1178,7 @@ mod tests {
         fs::write(&path, b"visited").unwrap();
         let visit = revision(&path);
         let (target, keep) = (path.clone(), old.clone());
+        LINK_FALLBACK.set(true);
         BEFORE_REPLACE.set(Some(Box::new(move || {
             fs::rename(&target, keep).unwrap();
             fs::write(target, b"external").unwrap();
@@ -1170,6 +1187,27 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"draft");
         assert_eq!(fs::read(&old).unwrap(), b"visited");
         assert!(matches!(saved, Err(e) if e.get_ref().is_some_and(|e| e.is::<PublishedError>())));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_replacing_save_gives_a_later_file_its_name_back() {
+        let root = test_directory("replace-swap");
+        let path = root.join("note");
+        fs::write(&path, b"visited").unwrap();
+        let visit = Arc::new(revision(&path));
+        let (target, same) = (path.clone(), Arc::clone(&visit));
+        // Another editor saves the same visited version after this one's last look at it.
+        BEFORE_REPLACE.set(Some(Box::new(move || std::thread::spawn(move || {
+            write_checked_disk(&target, b"the first save", expected(&same), 1024, false, false).unwrap();
+        }).join().unwrap())));
+        let error = write_checked_disk(&path, b"the second", expected(&visit), 1024, false, false).err().unwrap();
+        assert!(!error.get_ref().is_some_and(|e| e.is::<PublishedError>()), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"the first save");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        write_checked_disk(&path, b"again", expected(&revision(&path)), 1024, false, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"again");
         fs::remove_dir_all(root).unwrap();
     }
 

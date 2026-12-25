@@ -47,7 +47,7 @@ pub(super) struct ImageCache(Arc<Mutex<sys::PublishedImage<Chunk>>>);
 
 enum Op {
     State(Option<sys::DiskFileRevision>, bool),
-    Write { expected: Expected, chunks: Vec<Chunk>, allow_read_only: bool, cache: ImageCache },
+    Write { expected: Expected, chunks: Vec<Chunk>, allow_read_only: bool, allow_in_place: bool, cache: ImageCache },
 }
 
 pub(super) struct Work { path: PathBuf, excluded: Option<PathBuf>, op: Op }
@@ -60,14 +60,14 @@ impl Work {
         match self.op {
             Op::State(baseline, for_export) => sys::editor_disk_state(&self.path, self.excluded.as_deref(), baseline.as_ref(),
                 MAX_FILE_BYTES, for_export, || super::check_read_cancelled(cancelled)).map(Receipt::State),
-            Op::Write { chunks, expected, allow_read_only, cache } => {
+            Op::Write { chunks, expected, allow_read_only, allow_in_place, cache } => {
                 // Charge backing stores, not views: a tiny subarray can pin a large
                 // buffer. Bound bookkeeping for many small/empty buffers as well.
                 let retain = chunks.len() <= 4096 && chunks.iter().try_fold(MAX_FILE_BYTES as usize, |left, c| {
                     if c.store.is_resizable_by_user_javascript() { None } else { left.checked_sub(c.store.byte_length()) }
                 }).is_some();
                 cache.0.lock().unwrap().write(&self.path, chunks, &expected, MAX_FILE_BYTES,
-                    allow_read_only, self.excluded.as_deref(), retain).map(Receipt::Written)
+                    allow_read_only, allow_in_place, self.excluded.as_deref(), retain).map(Receipt::Written)
             }
         }
     }
@@ -85,9 +85,15 @@ impl Receipt {
 pub(super) fn error<'s>(scope: &mut v8::HandleScope<'s>, error: &io::Error) -> v8::Local<'s, v8::Value> {
     let published = error.get_ref().is_some_and(|e| e.is::<sys::PublishedError>());
     let incomplete = error.get_ref().is_some_and(|e| e.is::<sys::IncompleteWrite>());
+    let in_place = error.get_ref().is_some_and(|e| e.is::<sys::InPlace>());
     let message = if published || incomplete { error.to_string() } else { sys_msg(error) };
     let message = v8::String::new(scope, &message).unwrap();
     let exception = v8::Exception::error(scope, message);
+    if in_place {
+        let key = v8::String::new(scope, "inPlace").unwrap();
+        let yes = v8::Boolean::new(scope, true);
+        exception.cast::<v8::Object>().create_data_property(scope, key.into(), yes.into());
+    }
     if published || incomplete {
         let object = exception.cast::<v8::Object>();
         let yes = v8::Boolean::new(scope, true);
@@ -172,7 +178,7 @@ pub(super) fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
     let cache = super::FILE_IO.with_borrow_mut(|runtime| runtime.get_or_insert_with(super::FileIo::new)
         .save_image.get_or_insert_with(ImageCache::default).clone());
     queue_file(scope, args.get(4), rv, FileWork::Save(Work { path: path.into(), excluded,
-        op: Op::Write { expected, chunks, allow_read_only, cache } }));
+        op: Op::Write { expected, chunks, allow_read_only, allow_in_place: args.get(6).is_true(), cache } }));
 }
 
 #[cfg(test)]
@@ -223,7 +229,7 @@ pub(super) mod tests {
                 }));
                 const state = (path, secret, hint, strict = false) => call(cb => __n.diskStateAsync(path, cb, secret, hint, strict));
                 const save = (path, bytes, expected, override = false, secret) =>
-                    call(cb => __n.writeCheckedDiskAsync(path, bytes, expected, override, cb, secret));
+                    call(cb => __n.writeCheckedDiskAsync(path, bytes, expected, override, cb, secret, true));
                 const refused = async (work, reason) => {
                     try { await work } catch (e) {
                         assert(!e.unknownAfterDispatch && !e.published && reason.test(e.message), e.message);
@@ -284,7 +290,8 @@ pub(super) mod tests {
             receive(save_io(Op::State(None, false)), "save preflight")
         else { panic!("no save preflight receipt") };
         let write = Op::Write {
-            expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, cache: ImageCache::default(),
+            expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, allow_in_place: false,
+            cache: ImageCache::default(),
         };
         let FileReply::Save(Ok(Receipt::Written(_))) = receive(save_io(write), "checked write")
         else { panic!("no checked write receipt") };
@@ -358,7 +365,10 @@ pub(super) mod tests {
         let result = exercise(&dir, r#"
             const file = dir + '/note';
             const chunks = () => [new Uint8Array(0), new Uint8Array(65537).fill(1), Uint8Array.of(9)];
-            const first = await save(file, chunks(), await state(file));
+            const before = await state(file);
+            const refusal = await call(cb => __n.writeCheckedDiskAsync(file, chunks(), before, false, cb)).catch(e => e);
+            assert(refusal.inPlace && !refusal.unknownAfterDispatch, 'wrote in place without being allowed to');
+            const first = await save(file, chunks(), before);
             const saved = await save(file, chunks(), first);
             assert(first.identity === saved.identity, 'did not retain hard-linked inode');
             const external = __n.readFileBytes(file);

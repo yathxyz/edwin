@@ -16,7 +16,7 @@ pub(crate) fn entry_identity(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-pub(super) fn stage_name(random: u64) -> String { format!(".edwin-{random:016x}~") }
+pub(crate) fn stage_name(random: u64) -> String { format!(".edwin-{random:016x}~") }
 
 pub(super) struct Stage {
     dir: Dir,
@@ -302,14 +302,14 @@ impl Stage {
         Ok(rustix::fs::unlinkat(&parent.file, &*self.name, rustix::fs::AtFlags::REMOVEDIR)?)
     }
 
-    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, original: Option<&Meta>) -> io::Result<()> {
         let dest = c_name(dest)?;
         if !self.dir.is_stage(DATA, stage)? {
             return Err(super::changed());
         }
         let src = self.dir.file.as_raw_fd();
         let dir = parent.file.as_raw_fd();
-        if !replacing {
+        let Some(original) = original else {
             if use_exclusive_rename() {
                 // Try a native no-replace rename first (works on filesystems without hard links).
                 // SAFETY: relative NUL-terminated names and a live directory descriptor.
@@ -332,14 +332,45 @@ impl Stage {
                 return Err(Error::last_os_error());
             }
             return Ok(());
-        }
-        // SAFETY: both names are NUL terminated, relative to the live directory descriptor.
+        };
         #[cfg(test)]
         super::tests::BEFORE_REPLACE.with_borrow_mut(|hook| if let Some(hook) = hook.take() { hook() });
+        #[cfg(target_os = "linux")]
+        if use_exclusive_rename() {
+            if let Some(result) = self.exchange(parent, stage, &dest, original) { return result }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = original;
+        // SAFETY: both names are NUL terminated, relative to the live directory descriptor.
         if unsafe { libc::renameat(src, DATA.as_ptr(), dir, dest.as_ptr()) } != 0 {
             return Err(Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Swap the new file with the one at DEST, to see which one that was: any but ORIGINAL came after the last
+    /// check and is swapped back. None where the file system has no such rename.
+    #[cfg(target_os = "linux")]
+    fn exchange(&self, parent: &Dir, stage: &File, dest: &std::ffi::CStr, original: &Meta) -> Option<io::Result<()>> {
+        use rustix::{fs::{AtFlags, RenameFlags, renameat_with, unlinkat}, io::Errno};
+        let swap = || renameat_with(&self.dir.file, DATA, &parent.file, dest, RenameFlags::EXCHANGE);
+        match swap() {
+            Ok(()) => {}
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return None,
+            Err(e) => return Some(Err(e.into())),
+        }
+        // The swap itself changes the change time, so that is left out.
+        let expected = |m: Meta| m.stamp == original.stamp && m.mode == original.mode && m.owner == original.owner;
+        if self.dir.open_file(OsStr::from_bytes(DATA.to_bytes()), Access::Metadata, false).and_then(|f| metadata(&f)).is_ok_and(expected) {
+            return Some(unlinkat(&self.dir.file, DATA, AtFlags::empty())
+                .map_err(|e| super::published("the replaced file could not be removed")(e.into())));
+        }
+        let lost = super::published("another program's file is in the staging directory");
+        Some(match swap().map_err(Error::from).and_then(|()| self.dir.is_stage(DATA, stage)) {
+            Ok(true) => Err(super::changed()),
+            Ok(false) => Err(lost(super::changed())),
+            Err(e) => Err(lost(e)),
+        })
     }
 
     pub(super) fn discard(self, parent: &Dir, file: File) -> io::Result<()> {

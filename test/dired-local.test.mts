@@ -849,6 +849,15 @@ test('names given in a folder called ~ stay in that folder', async () => {
   assert.equal(fs.readFileSync(at('other/~/moved.txt'), 'utf8'), 'old\n');
   await keys('SPC f f'); await type('~/proj/a.txt'); await keys('RET');
   assert.equal(cur().file, at('proj/a.txt'), 'a typed ~/ still leads home');
+  // Erased back into the offered directory, what is left of it is still the path it was.
+  put('other/~/sub/in.txt'); put('other/~/up.txt', 'up\n');
+  await L.call('find-file', [at('other/~/sub')]); await Ed.whenIdle();
+  await keys('SPC f f DEL DEL DEL DEL'); assert.equal(E.minibuf.text, '~/other/~/');
+  await type('up.txt'); await keys('RET');
+  assert.equal(cur().file, at('other/~/up.txt'));
+  await L.call('find-file', [at('other/~')]); await Ed.whenIdle();
+  await keys('SPC f f DEL'); assert.equal(E.minibuf.text, '~/other/~'); await keys('RET');
+  assert.equal(cur().name, '~/other/~/');
 });
 
 test('the palette and project grep use the selected Dired directory, not the working tree', async t => {

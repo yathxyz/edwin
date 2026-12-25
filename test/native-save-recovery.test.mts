@@ -110,6 +110,32 @@ for (const mode of ['direct', 'gen'] as const) test(`native edit journal follows
   stalled.reject(new Error('interrupted')); await assert.rejects(stopped, /interrupted/);
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`a text is in its recovery record before its file is written in place (${mode})`, async t => {
+  const { root, journal } = fixture(t), local = await localEditor(mode, root), { Ed, L, files, recovery } = local;
+  t.after(() => recovery.close());
+  const file = files.resolve('linked.txt'), other = files.resolve('other.txt');
+  writeFileSync(file, 'original'); writeFileSync(other, 'other');
+  const b = L.call('find-file', [file]), inImage = vm.runInContext('p => Promise.resolve(p())', local.image);
+  let fail = true;
+  Ed.host.files = { ...Ed.host.files, writeCheckedAsync: (name: string, rope: { toString(): string }, format: EdFileFormat | undefined,
+    expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace: () => void) => inImage(async () => {
+    const stamp = files.stamp(name);
+    check(); beforeInPlace();
+    assert.deepEqual(journal(), { file: name, stamp, v: 1, text: rope.toString() });
+    if (fail) throw new Error('no space');
+    return files.writeChecked(name, rope.toString(), format, expected, allowReadOnly);
+  }) };
+  Ed.replaceText(b, 0, b.rope.length, 'the whole text');
+  await assert.rejects(Ed.saveLocalFile(b, false), /no space/);
+  assert.equal(journal().text, 'the whole text', 'a failed write leaves the record');
+  fail = false;
+  Ed.yesOrNo = async () => true;
+  await Ed.saveLocalFile(b, false);
+  assert.equal(files.read(file), 'the whole text'); assert.equal(journal(), null);
+  await L.call('write-file', [other]);
+  assert.equal(files.read(other), 'the whole text'); assert.equal(journal(), null);
+});
+
 test('a checkpoint of a big text writes the edits, not the text', async t => {
   const { root } = fixture(t), local = await localEditor('direct', root, () => t.mock.timers.enable({ apis: ['setTimeout'] }));
   const { Ed, L, files, native, recovery } = local, file = files.resolve('big.txt');
@@ -343,6 +369,29 @@ for (const mode of ['direct', 'gen'] as const) test(`the unsaved edits of files 
   await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), path.join(root, 'old'), path.join(root, 'new')]);
   const note = path.join(root, 'new/note.txt');
   assert.deepEqual(left(), [[path.join(root, 'new/fresh.txt'), null, 'draft of old/fresh.txt'], [note, files.stamp(note), 'draft of old/note.txt']]);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a buffer and its unsaved edits stay with their file when Dired moves a relative link to it (${mode})`, async t => {
+  const { root, journal } = fixture(t), { Ed, L, files, recovery } = await localEditor(mode, root);
+  t.after(() => recovery.close());
+  Ed.host.files = { ...Ed.host.files, tree: {
+    entry(p: string) {
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      return st ? { kind: st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'file', size: st.size, mtime: 0, mode: 0o644, revision: '' } : null;
+    },
+    rename: renameSync,
+  } };
+  const at = (name: string) => path.join(root, name);
+  mkdirSync(at('sub')); writeFileSync(at('note.txt'), 'disk'); writeFileSync(at('sub/note.txt'), 'another'); symlinkSync('note.txt', at('link.txt'));
+  const b = L.call('find-file', [at('link.txt')]);
+  Ed.replaceText(b, 0, b.rope.length, 'draft');
+  recovery.flush();
+  await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), at('link.txt'), at('sub/link.txt')]);
+  assert.deepEqual(journal(), { file: at('note.txt'), stamp: files.stamp(at('note.txt')), v: 1, text: 'draft' });
+  assert.equal(b.file, at('note.txt'));
+  Ed.yesOrNo = async () => assert.fail('the file did not change');
+  await Ed.saveLocalFile(b, false);
+  assert.equal(files.read(at('note.txt')), 'draft'); assert.equal(files.read(at('sub/note.txt')), 'another');
 });
 
 for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered for the files given at the start, for others when they are visited, once (${mode})`, async t => {
