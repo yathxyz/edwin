@@ -35,7 +35,7 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
   };
   beforeRecovery?.();
   const recovery = vm.createContext({ Ed, L, EdFileCodec, Rope: image.Rope, setTimeout, clearTimeout, crypto: { randomUUID },
-    EdNativeHost: { STATE_DIR: root, join: path.join, truename: files.truename, label: path.basename, resolve: files.resolve },
+    EdNativeHost: { STATE_DIR: root, join: path.join, dirname: path.dirname, truename: files.truename, label: path.basename, resolve: files.resolve },
     __n: native,
   });
   vm.runInContext(coreSource('recovery', fileURLToPath(new URL('../native/js', import.meta.url))).text, recovery);
@@ -353,4 +353,32 @@ for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered f
   await recovery.offer();
   assert.deepEqual(asked.slice(2).sort(), ['Recover unsaved edits for a.txt?', 'Recover unsaved edits for c.txt?'], 'the command always asks');
   assert.equal(readFileSync(c, 'utf8'), 'saved\n');
+});
+
+test('unsaved edits are offered when a buffer opened unseen is shown, for a deleted file through a link, and stay in its window', async t => {
+  const { root } = fixture(t), at = (n: string) => path.join(root, n);
+  mkdirSync(at('recovery')); mkdirSync(at('dir'));
+  const { Ed, L, recovery, files } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  symlinkSync(at('dir'), at('link'));
+  writeFileSync(at('unseen.txt'), 'saved\n'); writeFileSync(at('list.txt'), 'list\n');
+  for (const file of [at('unseen.txt'), at('dir/gone.txt')]) {
+    const id = randomUUID();
+    writeFileSync(at(`recovery/${id}.lock`), '');
+    writeFileSync(at(`recovery/${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: files.stamp(file), text: 'unsaved' }) + '\n');
+  }
+  const asked: string[] = [];
+  let answer = false;
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return answer; };
+  await recovery.start([]);
+  Ed.visit(at('link/gone.txt')); await Ed.whenIdle();
+  assert.deepEqual(asked.splice(0), ['Recover unsaved edits for gone.txt?']);
+
+  Ed.visit(at('unseen.txt'), false); Ed.visit(at('list.txt')); await Ed.whenIdle();
+  assert.deepEqual(asked, []);
+  answer = true;
+  L.evalText(`(let ((w (selected-window))) (split-window-below) (other-window 1) (find-file "${at('unseen.txt')}") (select-window w))`);
+  await Ed.whenIdle();
+  assert.deepEqual(asked, ['Recover unsaved edits for unseen.txt?']);
+  assert.deepEqual([...Ed.windowList()].map((w: { buffer: { text: string } }) => w.buffer.text), ['list\n', 'unsaved']);
 });
