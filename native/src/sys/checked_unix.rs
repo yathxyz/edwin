@@ -387,10 +387,40 @@ pub(super) fn check_stage_owner(file: &File, original: &Meta) -> io::Result<()> 
     Ok(())
 }
 
-pub(super) fn prepare_stage(file: &File, original: &Meta, for_export: bool) -> io::Result<()> {
+/// Give FILE the owner and group of the file it stands for; an error where this user may not.
+pub(super) fn keep_owner(file: &File, original: &Meta) -> io::Result<()> {
+    let m = file.metadata()?;
+    if (m.uid(), m.gid()) == original.owner { return Ok(()) }
+    std::os::unix::fs::fchown(file, Some(original.owner.0), Some(original.owner.1))
+}
+
+/// Replacing a file gives its name a new inode: the access of the old one goes with it.
+pub(super) fn prepare_stage(file: &File, old: &File, original: &Meta, for_export: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if for_export { check_stage_owner(file, original)?; }
+    if for_export { check_stage_owner(file, original)?; } else { keep_owner(file, original)?; }
+    #[cfg(target_os = "linux")]
+    keep_access_list(file, old)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = old;
     file.set_permissions(Permissions::from_mode(original.mode))
+}
+
+// The mode of a file with an access list shows the list's mask as the group's bits, so the mode alone would
+// give the group what only the list's members had. A new file may have a list too, from its directory.
+#[cfg(target_os = "linux")]
+fn keep_access_list(file: &File, old: &File) -> io::Result<()> {
+    use rustix::{fs::{fgetxattr, fremovexattr, fsetxattr, XattrFlags}, io::Errno};
+    const LIST: &str = "system.posix_acl_access";
+    let mut list = vec![0; 65536]; // the kernel's limit
+    match fgetxattr(old, LIST, &mut list[..]) {
+        Ok(n) => return Ok(fsetxattr(file, LIST, &list[..n], XattrFlags::empty())?),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+        Err(e) => return Err(e.into()),
+    }
+    match fremovexattr(file, LIST) {
+        Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(super) fn finish_write(file: File) -> io::Result<File> {
