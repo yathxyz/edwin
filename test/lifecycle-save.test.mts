@@ -184,6 +184,21 @@ test('a frame that has only the files handed over to it saves and closes them, a
   assert.throws(() => L.call('find-file', [files.resolve('elsewhere/x')]), /Cannot read.*a file of this machine/);
 });
 
+test('a path below a file is refused at the visit', async t => {
+  const file = files.resolve('plain.txt'); writeFileSync(file, 'text');
+  const refused = async () => {
+    for (const name of [file + '/y', file + '/a/y']) {
+      await assert.rejects(async () => L.call('find-file', [name]), /not a directory/);
+      assert.equal(Ed.bufferAtFile(name, false), null);
+    }
+  };
+  await refused();
+  // The desktop program reads on another thread, and such a path as a missing file.
+  Ed.host.files.readForVisit = async () => ({ diskRevision: { kind: 'missing', parent: 'plain' } });
+  t.after(() => { delete Ed.host.files.readForVisit; });
+  await refused();
+});
+
 test('a file that appears in the missing directory before the save is not overwritten unseen', async t => {
   const dir = files.resolve('appears'), file = files.resolve('appears/x.txt');
   // The desktop program reads and checks files on another thread.
