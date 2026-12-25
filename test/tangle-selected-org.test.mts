@@ -161,6 +161,17 @@ test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named tex
   assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
 });
 
+test('Org headings are read as Org reads them, or a block in use would be left out', () => {
+  const titles = (todo: string, words: string[], expected: Record<string, string>) => {
+    for (const title of words) assert.deepEqual(orgFiles(`${title}\n${orgBlock('in')}${todo}`), expected, title);
+  };
+  titles('', ['* a :b-c:ARCHIVE:', '*\tCOMMENT a', '* COMMENT\ta', '* NEXT COMMENT a'], { 'o.txt': 'in\n' });
+  titles('', ['* a :b::ARCHIVE:', '* a :é:ARCHIVE:', '* TODO [#12] COMMENT a'], {});
+  const own = '#+TODO: NEXT(n) WAIT(w@/!) | OK\n#+seq_todo: LATER\n';
+  titles(own, ['* NEXT COMMENT a', '* WAIT [#A] COMMENT a', '* OK COMMENT', '* LATER COMMENT a'], {});
+  titles(own, ['* TODO COMMENT a'], { 'o.txt': 'in\n' });
+});
+
 test('Org names may hold spaces, for the block and for the reference', () => {
   assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+name: my part\n#+begin_src text\nblue\ngreen\n#+end_src\n${orgBlock('x\n  <<my part>>', ':tangle o.txt :noweb yes')}`),
     { 'a.txt': 'blue\ngreen\n', 'o.txt': 'x\n  blue\n  green\n' });
