@@ -1819,6 +1819,7 @@ interface EdApi {
   allMinibufs(): EdBuffer[];
   renderFrame(f: EdFrame): void;
   rectAt(w: EdWindow, p: number, len: number): { left: number; top: number; width: number; height: number } | null;
+  drawn(s: string): string;
   scheduleRender(): void;
   FRAME_CSS: string;
   /* Replace all closed folds (both offsets must be newlines); read a detached snapshot. */

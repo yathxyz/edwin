@@ -273,6 +273,20 @@ test('tabs reach the next stop of 8, wide characters take two cells, control cha
   assert.deepEqual([p.area, p.pos], ['text', 6], 'the cell after the two wide characters is x');
 });
 
+test('a character that turns the text around it is drawn as a mark, in the text, a name and a message, on the grid and in a page', async () => {
+  const turning = [0x61c, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map(c => String.fromCharCode(c));
+  const text = 'a' + turning.join('b') + 'c', shown = 'a' + turning.map(() => '\ufffd').join('b') + 'c';
+  const b = await show('odd\u202ename', 'text-mode', text, 1);
+  Ed.message('said\u2066so');
+  const m = draw(), all = rows(m).join('\n');
+  assert.equal(row(m, 0).trimEnd(), shown);
+  assert.match(all, /odd\ufffdname/); assert.match(all, /said\ufffdso/); assert.equal(m.title, 'odd\ufffdname');
+  assert.doesNotMatch(all, /[\u061c\u2028-\u202e\u2066-\u2069]/);
+  const html = Ed.renderBuffer(b, { active: true })[0].html;
+  assert.equal(html.replace(/<[^>]*>/g, '').trimEnd(), shown);
+  assert.equal(b.text, text, 'the text itself is as it was');
+});
+
 test('line numbers take a gutter; the current number is set apart', async () => {
   const b = await show('d4.scm', 'scheme-mode', 'a\nb\nc\n', 2);
   ev("(set! display-line-numbers #t)");

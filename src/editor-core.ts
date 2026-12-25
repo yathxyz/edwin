@@ -7939,7 +7939,10 @@ const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();
 const searchPreviewPaint = new WeakMap<EdWindow, EdSearchPaint>();
 
 /* ---------- redisplay ---------- */
-const esc = (s: string) => s.replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
+/* S as it is drawn. A character that turns the text around it, or breaks its line, would let the screen show another text
+   than the buffer holds: it is drawn as a mark in the one cell it counts for. */
+const drawn = (s: string) => s.replace(/[\u061c\u2028-\u202e\u2066-\u2069]/g, '\ufffd');
+const esc = (s: string) => drawn(s).replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
 const CLS_NAMES = ['', 'cm', 'st', 'pa', 'nu', 'kw', 'fn', 'co', 'qu', 'dc'];
 const FLAG = { REGION: 1, MATCH: 2, LAZY: 4, PAREN: 8, MISMATCH: 16 };
 E.avy = null; E.pulse = null;
@@ -9400,7 +9403,7 @@ globalThis.Ed = {
   clampPoint, restrictBuffer, bufferHandle, frameContext: FS, withCommandFrame,
   trackBufferRow: (b, win, start, end) => (b as Buffer).trackRow(win, start, end),
   isolateYanks, yankState,
-  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, drawn, scheduleRender, FRAME_CSS,
   onSelectedBufferChange, notifySelectedBufferChange,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
