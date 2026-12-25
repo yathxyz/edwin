@@ -395,6 +395,22 @@ test('form elicitation preserves primitive types and arrays; decline/cancel and 
   assert.ok(!child.logs.includes(hub.token));
 });
 
+test('answering a form puts the windows back as they were, and a request whose title has several lines can be chosen', async () => {
+  await frame();
+  const ask = () => hub.append('beta', { e: 'elicitation', request: { message: 'Name it', requestedSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } } } });
+  const first = ask(); await pending('beta', first.seq);
+  show(Ed.getBufferCreate('*Other work*')); const other = E.current;
+  await keys('C-c a !'); await press(/^Name it/, 'a'); await mini('Alice'); await press(/^Send these values\?/, 'y');
+  assert.equal(E.current, other); assert.equal(Ed.windowList().length, 1);
+  const options = [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }];
+  const plain = hub.append('alpha', { e: 'permission', toolCall: { title: 'Read' }, options }), long = hub.append('beta', { e: 'permission', toolCall: { title: 'cd /project\nmake  page \n' }, options });
+  await pending('beta', long.seq, 2);
+  await keys('C-c a !'); await until(() => E.mini?.prompt === 'Pending request: ', 'pending request picker');
+  await mini(`beta #${long.seq}`); await press(/^Permission/, '1');
+  assert.equal(hub.calls.filter(c => c.path.endsWith('/permission')).at(-1)!.body!.req, long.seq); await pending('alpha', plain.seq);
+  await keys('C-c a !'); await press(/^Permission/, '0');
+});
+
 test('offered mode/config values reach the API and an old hub reports config unsupported', async () => {
   await frame();
   show(await Ed.agentSessions.open('alpha'));
