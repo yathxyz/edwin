@@ -744,17 +744,36 @@ With COUNT, move to COUNT percent of the way through the buffer."
 
 ;;;; Numbers
 
+(define (evil--pad-number digits width)
+  (string-append (make-string (max 0 (- width (string-length digits))) #\0) digits))
+
+(define (evil--number-plus text n)
+  "The number TEXT with N added, as wide as it was where zeros lead it: decimal, or 0x and 0b, which have no sign."
+  (let ((radix (cond ((string-match? "\\`0[xX]" text) 16) ((string-match? "\\`0[bB]" text) 2) (else #f))))
+    (if radix
+        (let* ((old (substring text 2))
+               (new (number->string (modulo (+ (string->number old radix) n) (expt 2 64)) radix)))
+          (string-append (substring text 0 2)
+                         (evil--pad-number (if (string=? old (string-downcase old)) new (string-upcase new))
+                                           (string-length old))))
+        (let* ((old (if (string-prefix? "-" text) (substring text 1) text)) (value (+ (string->number text) n)))
+          (string-append (if (negative? value) "-" "")
+                         (evil--pad-number (number->string (abs value))
+                                           (if (string-prefix? "0" old) (string-length old) 0)))))))
+
 (define (evil--add-to-number n)
   "Add N to the number at or after point on this line; leave point on its last digit."
   (let ((eol (line-end-position)) (start (point)))
-    (skip-chars-backward "0-9")
-    (when (eqv? (char-before) #\-) (backward-char 1))
-    (if (re-search-forward "-?[0-9]+" eol #t)
-        (let* ((b (match-beginning 0))
-               (new (number->string (+ (string->number (match-string 0)) n))))
-          (replace-match new)
-          (goto-char (+ b (string-length new) -1)))
-        (begin (goto-char start) (user-error "No number on this line")))))
+    (beginning-of-line)
+    (let loop ()
+      (cond ((not (re-search-forward "0[xX][0-9a-fA-F]+\\|0[bB][01]+\\|-?[0-9]+" eol #t))
+             (goto-char start)
+             (user-error "No number on this line"))
+            ((<= (point) start) (loop))
+            (else
+             (let ((b (match-beginning 0)) (new (evil--number-plus (match-string 0) n)))
+               (replace-match new)
+               (goto-char (+ b (string-length new) -1))))))))
 
 (evil-define-command (evil-increment count)
   "Add COUNT to the number at or after point (C-a and g =)."

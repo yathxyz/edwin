@@ -246,3 +246,15 @@ test('undo and redo go to the changed place among equal characters and lines', a
   await check('aaab\n', [1, 1], 'x u', { text: 'aaab\n', at: [1, 1] });
   await check('aaab\n', [1, 0], '2 x u C-r', { text: 'ab\n', at: [1, 0] });
 });
+
+test('C-a keeps leading zeros, counts in hexadecimal and binary, and takes no number behind the cursor', async () => {
+  await check('IMG_007\n', [1, 0], 'C-a', { text: 'IMG_008\n', at: [1, 6] });
+  await check('099 -01\n', [1, 1], 'C-a', { text: '100 -01\n' });
+  await check('099 -01\n', [1, 5], '3 C-a', { text: '099 02\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 0], 'C-a', { text: '0x10 0xFF 0b011\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 8], 'C-a', { text: '0x0f 0x100 0b011\n' });
+  await check('0x0f 0xFE 0b011\n', [1, 6], 'C-a', { text: '0x0f 0xFF 0b011\n' });
+  await check('0x0f 0xFF 0b011\n', [1, 9], 'C-a', { text: '0x0f 0xFF 0b100\n' });
+  await check('007\n', [1, 0], '8 g -', { text: '-001\n' });
+  await check('5 a 7\n', [1, 1], 'C-a', { text: '5 a 8\n', at: [1, 4] });
+});
