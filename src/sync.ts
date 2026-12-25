@@ -80,7 +80,8 @@ type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: 
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number };
+/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the change. */
+type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number; one?: boolean };
 /* A group's first sequenced version is unknown until its first ack. */
 type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors };
 type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
@@ -101,6 +102,7 @@ interface SyncBufState extends EdBufferSync {
   replicaVer?: number;
   awaitingSnap?: boolean;
   untrackedLocal?: boolean;
+  setAside?: string; // the buffer with the edits that were set aside last
   incarnation?: string;
   openedOn?: EdTransport;
   guarded?: GuardRequest;
@@ -243,7 +245,7 @@ function send(obj: SyncOut | string) {
   if (state !== undefined && state !== 1) return false;
   try { s.send!(typeof obj === 'string' ? obj : JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
-function guardLineFits(line: string) {
+function editLineFits(line: string) {
   // JSON.stringify already escaped control characters and lone surrogates.
   // Only count UTF-8 explicitly when the cheap UTF-16 bounds straddle the cap.
   if (line.length >= OT.editWireBytes) return false;
@@ -664,7 +666,14 @@ const wireUndo = ({ g, of, re }: SyncUndo) => ({ g, of, re });
 function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
-  send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  const line = JSON.stringify({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  if (editLineFits(line)) { send(line); return; }
+  // Answered here as edwind would, once the command that made the edit is over: of a line past its limit edwind
+  // reads neither the buffer nor the seq, and the browser's connection ends. Without a connection the edit waits,
+  // and is answered when it is sent again.
+  setTimeout(() => {
+    if (sync.state === 'online') onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' });
+  }, 0);
 }
 function sendNextQueued(b: SyncBuffer) {
   const q = b.queue.shift();
@@ -900,6 +909,7 @@ function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' 
   b.sync.untrackedLocal = false;
   const name = String(L.call('generate-new-buffer-name', [`${b.name}~offline-${timeTag()}`])); // Two in one second are two buffers.
   const nb = Ed.getBufferCreate(name);
+  b.sync.setAside = name;
   nb.text = b.rope.toString(); nb.modified = true; nb.mode = b.mode;
   Ed.message(`${b.name}: your unsent edits are kept in ${name} (${reason})`);
   /* For a page that shows neither the echo area nor the buffer list. BASE: the last text edwind acknowledged. */
@@ -961,7 +971,7 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
   const rid = String(++guardHigh), g = `guarded-${rid}`;
   const tag = !planned ? { g } : planned.move.undo ? { g, of: planned.group.key } : { g, re: planned.group.key };
   const line = JSON.stringify({ t: 'guarded-edit', rid, buf: b.id, incarnation: s.incarnation, base: b.sver, ops, undo: tag });
-  if (!guardLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
+  if (!editLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
   const request: GuardRequest = {
     ...Promise.withResolvers<void>(), buffer: b, rid, tag, socket: sync.sock!, incarnation: s.incarnation!,
     base: b.sver, visibleVer: b.ver, ops, history: planned, delivery,
@@ -1093,16 +1103,18 @@ function appendShared(b: SyncBuffer, group: SharedGroup) {
   tree.addWeight(0, 0);
 }
 H.finishCursorUndo = (buffer, command) => {
-  const b = buffer as SyncBuffer, s = b.sync, before = command.cursors!;
-  if (!s || E.noUndo || s.gWindow !== before.window) return;
+  const b = buffer as SyncBuffer, s = b.sync, one = !command.cursors;
+  const at = (pt: number): EdCursorSnapshot => ({ window: 0, positions: [{ pt, mark: null, markActive: false, visual: null }] });
+  const before = command.cursors ?? at(command.pt);
+  if (!s || E.noUndo || s.gWindow !== (one ? undefined : before.window)) return;
   const group = s.g === undefined ? undefined : s.pendingGroups.get(s.g) ?? s.tree.current.data.group;
   if (!group || group.key !== s.g) return;
   const changed = s.gCmd === E.cmdSeq;
   // Leaving Insert moves the cursors without editing. Update only if the stored
   // positions still describe the revision containing the group's last edit.
   if (!changed && !(s.gSession && group.cursors?.ver === b.ver && !H.inSession?.(b))) return;
-  const after = globalThis.EdCursors?.snapshot(b, before.window);
-  if (after) group.cursors = { before: group.cursors?.before ?? before, after, ver: b.ver };
+  const after = one ? at(b.pt) : globalThis.EdCursors?.snapshot(b, before.window);
+  if (after) group.cursors = { before: group.cursors?.before ?? before, after, ver: b.ver, one };
 };
 const historyFloor = (b: SyncBuffer) => b.hist[0]?.ver ?? b.sver + 1;
 function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
@@ -1110,7 +1122,8 @@ function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
 }
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
-  try { Ed.applyOps(b, ops, 'local'); } finally { b.sync.pendingUndo = null; }
+  try { Ed.applyOps(b, ops, 'local'); }
+  finally { b.sync.pendingUndo = null; if (undo.changed) b.modified = true; }
   b.pt = Math.min(ops[0][0] + ops[0][2].length, b.rope.length);
   H.clampPoint?.(b);
 }
@@ -1211,7 +1224,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
         while (last > first && (items[last].cid !== cid || items[last].undo?.g !== group.key)) last--;
         // The inverse becomes the next undoable group, with rebased snapshots
         // of the cursors on its two sides.
-        cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target };
+        cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target, one: saved.one };
       }
       items.push({ ops, undo: tag, cid });
       text = after;
@@ -1243,7 +1256,13 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   }
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
-    globalThis.EdCursors?.restore(b, cursors.after);
+    if (!cursors.one) globalThis.EdCursors?.restore(b, cursors.after);
+    else if (undo) {
+      let from = Infinity, to = 0;
+      for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
+      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, Math.min(from, b.pt), from, to);
+      H.clampPoint?.(b);
+    }
   }
   const action = undo ? 'Undo' : 'Redo';
   Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
@@ -1813,7 +1832,9 @@ function onError(msg: SyncErrorMsg) {
     case 'shutting_down': sync.backoff = Math.max(sync.backoff, BACKOFF_MIN); Ed.message('edwind is stopping; reconnecting'); break;
     case 'slow_client': Ed.message('edwind dropped this connection (too slow); reconnecting'); break;
     case 'proto': Ed.message('edwind speaks another protocol version: reload the page'); sync.closing = true; break;
-    default: Ed.message(`edwind: ${code}${msg.msg ? ': ' + msg.msg : ''}`);
+    default:
+      if (b && typeof msg.seq === 'number') { divergence(b, `edwind refused an edit (${msg.msg || code})`); break; }
+      Ed.message(`edwind: ${code}${msg.msg ? ': ' + msg.msg : ''}`);
   }
   Ed.scheduleRender();
 }
@@ -2522,12 +2543,14 @@ async function saveShared(b: SyncBuffer, issued?: () => boolean): Promise<boolea
   }
   if (!current()) return signal('user-error', `${b.name}: save target changed; save again`);
   b.saving = true; b.saveError = null;
+  const { setAside } = b.sync;
   try {
     const r = await save(b);
     if (r.error) {
       b.modified = true; b.saveError = r.error.report;
       return signal('file-error', `${b.name}: ${r.error.report}`);
     }
+    if (b.sync.setAside !== setAside) return signal('file-error', `${b.name}: saved without your last edits, which are in ${b.sync.setAside}`);
     Ed.message(`Wrote ${b.file || b.id}`);
     return false;
   } finally { b.saving = false; Ed.scheduleRender(); }

@@ -334,6 +334,31 @@ test('R16.7 a full journal rolls back edits and refuses a clean save receipt unt
   d.close(); await stopEdwind(child);
 });
 
+test('the settings file is replaced whole, and has what changed just before edwind stopped', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json'), before = file + '.before';
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const old = JSON.stringify({ 'project-trust:/made-up': 'yes' });
+  fs.writeFileSync(file, old);
+  fs.linkSync(file, before); // what a kill in the middle of the write would leave
+  const child = await startEdwind(dir);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  assert.equal((await a.request({ t: 'call', form: '(kill-new "last kill")' })).t, 'result');
+  a.close(); await stopEdwind(child);
+  assert.match(fs.readFileSync(file, 'utf8'), /made-up.*last kill/);
+  assert.equal(fs.readFileSync(before, 'utf8'), old);
+});
+
+test('--primitives leaves the settings and the socket of a running edwind alone', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const child = await startEdwind(dir), kept = '{"kept":"yes"}';
+  fs.writeFileSync(file, kept);
+  readPrimitiveRegistry(dir);
+  assert.equal(fs.readFileSync(file, 'utf8'), kept);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  a.close(); await stopEdwind(child);
+});
+
 test('R16.7 a journal write that fails after its bytes landed is truncated, so a restart never replays a refused edit', async () => {
   const dir = makeDir();
   fs.writeFileSync(path.join(dir.dirs.notes, 'p.md'), 'text\n');
@@ -491,3 +516,17 @@ for (const target of ['state', 'markdown', 'receipt'] as const) {
     }
   });
 }
+
+test('stored settings that edwind cannot read are kept beside the new ones', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const kept = () => fs.readdirSync(dir.dirs.state).filter(name => name.startsWith('storage.json.unread')).map(name => path.join(dir.dirs.state, name)), all: string[] = [];
+  for (const [text, mode] of [['{"project-trust:/a":"yes",}', 0o600], ['{"project-trust:/a":"yes"}', 0o000]] as const) {
+    fs.rmSync(file, { force: true }); all.push(text);
+    fs.writeFileSync(file, text); fs.chmodSync(file, mode);
+    await stopEdwind(await startEdwind(dir));
+    for (const name of kept()) fs.chmodSync(name, 0o600);
+    assert.deepEqual(kept().map(name => fs.readFileSync(name, 'utf8')).sort(), [...all].sort());
+    assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')));
+  }
+});

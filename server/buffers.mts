@@ -37,6 +37,7 @@ export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
 const BINARY_READ_ONLY = 'Binary file (read-only)';
 export const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
+const PATH_ELSEWHERE = 'a symbolic link now leads its path to another file; kill this buffer and visit the file again';
 const REVIEW_SAVE = 'Revert with revert-buffer, compare with diff-buffer-with-file, or invoke Save in the source to review and confirm an overwrite';
 const MIXED_MIGRATION = 'legacy mixed line endings: ';
 const MIXED_SAVED = '.saved.mixed';
@@ -169,7 +170,7 @@ export class SBuf {
   lastGuardedSaveVersion = -1;
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
-  conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
+  conflictDisk?: DiskFormat; // the observed, reported file that an approved save may replace
   diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
   readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
   readonly saveAsReviews = new WeakMap<EditorFrame, SaveAsReview>();
@@ -288,7 +289,7 @@ export interface BufferListEntry { id: string; name: string; mode: string; modif
 export interface OpenOptions { rid?: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
-export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
+export interface UndoResult { ver: number; partial: boolean; empty: boolean; of: string | number; by: By }
 interface CompactionJob { recover: boolean; done: Promise<void> }
 
 export class Buffers {
@@ -626,8 +627,10 @@ export class Buffers {
           (sb.requiresExplicitSave ? checkSaveRevision : checkOrdinarySaveRevision)(this.checkSavePath(sb), expected);
           sb.disk = state.disk.identity;
         } catch { sb.setDiskChanged('conflict'); }
-      } else if (!expected || JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision))
+      } else if (!expected || JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision)) {
+        sb.conflictDisk = disk?.disk;
         sb.setDiskChanged(unread === 'missing' && expected?.entry ? 'deleted' : 'conflict');
+      }
     } else if (file && !state && normalized === undefined && sb.modified) {
       // Older dirty journals may have no receipt at all. Only the explicit
       // mixed-ending migration above establishes a new, journaled disk base.
@@ -791,6 +794,19 @@ export class Buffers {
     try { this.auth.checkWrite(sb.file); }
     catch { sb.setReadOnly(OUTSIDE_WRITE_ROOTS); }
   }
+  /* Whether SB's path leads to another file, a symlink having taken its place or a directory's. Such a buffer takes
+     neither edits nor saves, so it says so while that lasts. */
+  pathElsewhere(sb: SBuf): boolean {
+    let elsewhere: boolean;
+    try { const p = this.auth.parseId(sb.file); elsewhere = p.kind === 'file' && p.real !== sb.file; }
+    catch (e) {
+      if (!(e instanceof PathError && e.code === 'no_buffer')) return false;
+      elsewhere = false; // its directory is away
+    }
+    if (elsewhere && !sb.readOnly) sb.setReadOnly(PATH_ELSEWHERE);
+    else if (!elsewhere && sb.readOnly === PATH_ELSEWHERE) { sb.setReadOnly(false); this.markOutsideWriteRoots(sb); }
+    return elsewhere;
+  }
   private setDiskReadOnly(sb: SBuf, r: TextFile): void {
     const reason = r.disk.format.binary ? BINARY_READ_ONLY : false;
     if (reason && (!sb.readOnly || sb.readOnly === OUTSIDE_WRITE_ROOTS || sb.readOnly === BINARY_READ_ONLY)) sb.setReadOnly(reason);
@@ -806,15 +822,19 @@ export class Buffers {
     return this.auth.agent ? this.auth.agent.readText(real, { coding, known }) : readText(real, { coding, known });
   }
 
-  private checkSavePath(sb: SBuf): string {
+  /* The path a save of SB writes. A journaled EDIT writes no file: it may go on while the directory is away. */
+  private checkSavePath(sb: SBuf, edit = false): string {
     if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
     try {
       this.auth.checkWrite(sb.file);
       this.auth.agent?.checkNamed(sb.file);
       const p = this.auth.parseId(sb.file);
-      if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; visit it again before saving');
+      if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; kill this buffer and visit the file again');
       return sb.file;
-    } catch (e) { throw new ProtoError('refused_path', e.message); }
+    } catch (e) {
+      if (edit && e instanceof PathError && e.code === 'no_buffer') return sb.file;
+      throw new ProtoError('refused_path', e.message);
+    }
   }
 
   checkHistoryWrite(sb: SBuf): void { this.checkSourceWrite(sb, undefined, undefined, 'guarded'); }
@@ -847,7 +867,7 @@ export class Buffers {
     const owned = sb.scopedWriter && sb.scopedWriter.file === sb.file && (mode === 'edit' || mode === 'save');
     if (!owned && (mode === 'save' || mode === 'file')) this.checkSavePath(sb);
     if (!recovering && (sb.readOnly || sb.ed.readOnly)) throw new ProtoError('read_only', sb.readOnly || 'The source is read-only');
-    if (!owned && sb.file && (mode === 'edit' || mode === 'guarded')) this.checkSavePath(sb);
+    if (!owned && sb.file && (mode === 'edit' || mode === 'guarded')) this.checkSavePath(sb, true);
     if (ops && this.Ed.planHitsReadOnlyText(sb.ed, ops)) throw new ProtoError('read_only', 'Text is read-only');
   }
 
@@ -1081,8 +1101,9 @@ export class Buffers {
           throw new ProtoError('stale_base', `${file}: the reviewed target changed; review again`);
       };
       check();
-      const disk: DiskFormat | undefined = deleted && state.disk.revision?.entry ? { ...state.disk, revision: { parent: state.disk.revision.parent, entry: null } }
-        : sb.diskChanged === 'conflict' ? conflict : undefined;
+      let disk = conflict;
+      if (deleted) try { disk = { ...state.disk, revision: missingSaveRevision(file!) }; }
+      catch (e) { throw new ProtoError('refused_path', `${file}: ${osMessage(e)}`); }
       if (!disk?.revision || sb.requiresExplicitSave || sb.scopedWriter)
         throw new ProtoError('refused_path', `${file}: no safely replaceable disk conflict; compare with diff-buffer-with-file or revert`);
       const permit = randomId();
@@ -1319,30 +1340,34 @@ export class Buffers {
       if (review && JSON.stringify(review.disk.revision) !== JSON.stringify(r.disk.revision)) {
         throw new ProtoError('stale_base', `${sb.file}: changed on disk since review; not reverted`);
       }
-      await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
+      await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, { cid: grant?.client.cid });
       return { buf: sb.id, ver: sb.ver, saved: true };
     });
   }
   /* Make text NEW as one sequenced batch by BY (a line-then-character diff, R8.12). */
-  async replaceText(sb: SBuf, newText: string, by: By, opts?: { plain?: boolean; sourceWrite?: true }): Promise<HistEntry | null> {
+  async replaceText(sb: SBuf, newText: string, by: By, opts?: { plain?: boolean; sourceWrite?: true; undo?: UndoTag }): Promise<HistEntry | null> {
     const old = sb.text;
     if (old === newText) return null;
     const ops: Op[] = opts?.plain ? [[0, old, newText]] : diffOps(old, newText);
-    const entry = opts?.sourceWrite ? this.seq.applySourceBatch(sb, ops, by) : this.seq.applyBatch(sb, ops, by);
+    const entry = opts?.sourceWrite ? this.seq.applySourceBatch(sb, ops, by) : this.seq.applyBatch(sb, ops, by, { undo: opts?.undo });
     await this.seq.commit(sb, entry, null, opts?.sourceWrite);
     return entry;
   }
 
   /* ---------- disk changes (R8.12–R8.14) ---------- */
-  private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined, explicitRevert = false): Promise<void> {
+  private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined, explicitRevert?: { cid?: string | null }): Promise<void> {
     const state = { disk: r.disk, writeCoding, explicitSaveThrough: sb.fileState?.explicitSaveThrough };
     const binary = r.disk.format.binary;
     // On a binary transition, clients and indexing hooks must see the format before the new text.
     const previous = sb.ed.fileFormat;
     if (binary && !previous?.binary) { sb.ed.fileFormat = r.disk.format; this.setDiskReadOnly(sb, r); }
     let loadedVer = sb.ver;
+    /* Whoever asked for a revert may undo it, unless the text that comes back could not be written in the file's format,
+       or waits for an explicit save and would be saved by itself. */
+    const cid = !sb.requiresExplicitSave && globalThis.EdFileCodec.canTake(sb.text, previous ?? undefined, r.disk.format) ? explicitRevert?.cid : undefined;
     try {
-      const replace = this.replaceText(sb, text, DISK_BY, { plain: binary || previous?.binary });
+      const replace = this.replaceText(sb, text, cid ? { ...DISK_BY, cid } : DISK_BY,
+        { plain: binary || previous?.binary, undo: cid ? { g: 'revert-' + (sb.ver + 1) } : undefined });
       loadedVer = sb.ver;
       if (explicitRevert && sb.requiresExplicitSave) state.explicitSaveThrough = loadedVer;
       await Promise.all([replace, this.recordFileState(sb, state)]);
@@ -1376,7 +1401,7 @@ export class Buffers {
         const previous = sb.fileState!.disk;
         const differentFileOrCoding = previous.fileIdentity !== r.disk.fileIdentity || previous.revision?.content !== r.disk.revision?.content;
         if (!compatibleSaveAccess(previous.revision, r.disk.revision) || (hash === sb.savedHash && differentFileOrCoding)) {
-          sb.conflictDisk = undefined;
+          sb.conflictDisk = r.disk;
           sb.setDiskChanged('conflict');
           return;
         }
@@ -1694,7 +1719,7 @@ export class Buffers {
        computations whoever asked for it. */
     const entry = this.seq.applySourceBatch(sb, r.ops, by, { cid, undo: { g: 'undo-' + sb.ver + '-' + randomId(4), of: g.undo!.g, ofCid: g.cid } }, grant);
     await this.seq.commit(sb, entry, null);
-    return { ver: entry.ver, partial: r.partial, of: g.undo!.g, by: g.by };
+    return { ver: entry.ver, partial: r.partial, empty: !r.ops.length, of: g.undo!.g, by: g.by };
   }
 
   async shutdown(): Promise<void> {

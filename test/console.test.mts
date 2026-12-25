@@ -558,7 +558,7 @@ test('plain chat sends the session log, renders finalized turns and reopens read
       assert.equal(ask.prompt, 'AI message: ');
       c.send({ t: 'answer', rid, value: text });
       assert.equal((await c.next(m => m.t === 'result' && m.rid === rid)).error, undefined);
-      await c.next(m => m.t === 'edits' && m.buf === id && m.ops.some((op: [number, string, string]) => op[2].includes('Assistant:\nHello')));
+      await c.next(m => m.t === 'edits' && m.buf === id && m.ops.some((op: [number, string, string]) => op[1].includes('pending)')));
     }
     assert.deepEqual((await c.call('ai-chat-view-list')).value[0], id);
     assert.equal((await c.call('ai-chat-reopen-view', [id])).value, id);

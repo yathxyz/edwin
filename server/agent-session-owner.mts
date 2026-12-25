@@ -177,6 +177,11 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   factReads = new Map<string, Promise<void>>();
   hubStatus = 'unknown';
   streamActive = false;
+  /** The records from before a stream that replaces them; until its snapshot is whole, the views keep what they show. */
+  private last: Pick<this, 'sessions' | 'observed'> | null = null;
+  /** Sessions of the hub from before it went down, until it says whether it still has them. */
+  private lost = new Map<string, Json>();
+  private hubStarts = 0;
   registryRevision = 0;
   #secrets = new Set<string>();
   private readonly host: AgentSessionHost<Published>;
@@ -328,7 +333,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (res.status !== 200) throw new Error('Agent hub refused the stream');
       // Every connection is an authoritative snapshot, including observed removals while offline.
       this.streamActive = true; this.registryRevision++;
-      this.sessions.clear(); this.observed.clear(); this.status = 'snapshot'; this.changed();
+      this.last = this.sessions.size + this.observed.size ? { sessions: this.sessions, observed: this.observed } : null;
+      this.sessions = new Map(); this.observed = new Map(); this.status = 'snapshot'; this.changed();
       let event = '', bytes = 0, chunk: string | null;
       const parts: string[] = [], data: string[] = [];
       while ((chunk = await res.next()) !== null && !this.stopped && gen === this.generation) {
@@ -359,11 +365,17 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (op) this.cancelHttp(op);
     }
     if (this.stopped || gen !== this.generation) return;
+    Object.assign(this, this.known()); this.last = null; // It may have been cut off before its end.
     this.streamActive = false; this.status = `offline (${reason})`; this.changed();
     if (readyAt && Date.now() - readyAt >= 5000) this.reconnectAttempt = 0;
     const delay = Math.min(5000, Math.round(retryDelay(this.reconnectAttempt) * (0.75 + Math.random() * 0.5)));
     this.reconnectAttempt = Math.min(5, this.reconnectAttempt + 1);
     this.reconnect = setTimeout(() => void this.follow(gen), delay); unref(this.reconnect);
+  }
+  /** The records; what an unfinished snapshot has not named is still the last that is known. */
+  known(): Pick<this, 'sessions' | 'observed'> {
+    const { last, sessions, observed } = this;
+    return last ? { sessions: new Map([...last.sessions, ...sessions]), observed: new Map([...last.observed, ...observed]) } : { sessions, observed };
   }
   private clearRetry(queue: RetryQueue, sid: string) {
     clearTimeout(queue.get(sid));
@@ -396,7 +408,6 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const sid = transcript[1];
     this.discardTranscript(sid);
     if (!this.listOpened) this.facts.delete(sid);
-    for (const key of this.announced) if (key.startsWith(sid + '/')) this.announced.delete(key);
   }
   event(name: string, data: Json) {
     if ((name === 'session' || name === 'gone') && !validSid(data?.sid) ||
@@ -404,8 +415,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     this.registryRevision++;
     // A live registry can satisfy a pending open before either fallback GET finishes.
     if (this.openingLists && this.streamActive && (name === 'session' || name === 'observed' || name === 'ready')) this.listOpened = true;
-    if (name === 'hub') { this.sessions.clear(); this.hubStatus = line(data.status); this.status = `hub ${this.hubStatus}`; }
-    if (name === 'session') storeRecord(this.sessions, data.sid, data);
+    if (name === 'hub') {
+      const snapshot = this.status === 'snapshot';
+      this.lost = new Map([...this.lost, ...this.known().sessions]); this.sessions.clear();
+      this.hubStatus = line(data.status); this.status = `hub ${this.hubStatus}`;
+      if (this.hubStatus === 'up' && !snapshot) void this.hubReturned();
+    }
+    if (name === 'session') { storeRecord(this.sessions, data.sid, data); this.lost.delete(data.sid); }
     if (name === 'session') {
       const t = this.transcripts.get(data.sid), known = t?.controls().pending || [], offered = data.acp?.pending || [];
       const requestsChanged = known.length !== offered.length || known.some(p => !offered.some((q: Json) => q.req === p.req && q.kind === p.kind));
@@ -421,25 +437,36 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         }
       }
     }
-    if (name === 'gone' && this.sessions.get(data.sid)?.createdAt === data.epoch) this.sessions.delete(data.sid);
+    if (name === 'gone') for (const records of [this.sessions, this.lost]) if (records.get(data.sid)?.createdAt === data.epoch) records.delete(data.sid);
     if (name === 'observed') storeRecord(this.observed, data.id, data);
     if (name === 'observed_gone') this.observed.delete(data.id);
-    if (name === 'ready') this.status = 'connected';
+    if (name === 'ready') { this.status = 'connected'; this.last = null; if (this.hubStatus === 'up') this.lost.clear(); }
+    this.changed();
+  }
+  /** A hub that is up again names what it has in the stream, but not what it lacks, nor when it has named all. */
+  private async hubReturned() {
+    const start = ++this.hubStarts;
+    const has = await this.request('GET', 'sessions').then(r => new Set(r.sessions.map((s: Json) => s.sid)), () => null);
+    if (start !== this.hubStarts || this.last || this.status !== 'hub up') return;
+    if (has) for (const sid of this.lost.keys()) if (!has.has(sid)) this.lost.delete(sid);
+    this.status = 'connected';
     this.changed();
   }
   changed() {
-    if (this.listOpened) void this.queueList().catch(() => {});
+    if (this.last) return;
+    this.redrawList();
     for (const sid of this.transcripts.keys()) this.publishState(sid);
     if (!this.streamActive || this.status === 'connected') {
-      for (const sid of this.facts.keys()) if (!this.sessions.has(sid)) this.facts.delete(sid);
+      for (const sid of this.facts.keys()) if (!this.sessions.has(sid) && !this.lost.has(sid)) this.facts.delete(sid);
       for (const key of this.announced) {
-        const [sid, epoch, req] = key.split('/'), s = this.sessions.get(sid);
+        const [sid, epoch, req] = key.split('/'), s = this.sessions.get(sid) ?? this.lost.get(sid);
         if (!s || s.createdAt !== Number(epoch) || !s.acp?.pending?.some((p: Json) => p.req === Number(req))) this.announced.delete(key);
       }
       for (const queue of [this.retries, this.factRetries])
         for (const sid of queue.keys()) if (!this.sessions.has(sid)) this.clearRetry(queue, sid);
     }
   }
+  private redrawList() { if (this.listOpened && !this.last) void this.queueList().catch(() => {}); }
   scheduleFacts(sid: string) {
     const s = this.sessions.get(sid), f = this.facts.get(sid);
     if (!this.factRetries.has(sid) && s?.kind === 'acp' && (!f || f.epoch !== s.createdAt || f.head !== (s.acp?.headSeq || 0)))
@@ -469,7 +496,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
           if (Array.isArray(e.update?.configOptions)) f.model = modelOf(e.update.configOptions);
         }
         f.head = reply.head; this.facts.set(sid, f);
-        if (this.listOpened) void this.queueList().catch(() => {});
+        this.redrawList();
         if ((current.acp?.headSeq || 0) === f.head || current.acp?.headSeq === s.acp?.headSeq) break;
       } while (!this.stopped);
     })().catch(e => {
@@ -479,7 +506,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         if (e instanceof EpochDisagreement) this.deferRead(this.factRetries, sid, attempt, () => {
           if (valid()) void this.refreshFacts(sid, attempt + 1).catch(() => {});
         });
-        void this.queueList().catch(() => {});
+        this.redrawList();
       }
       throw e;
     }).finally(() => { if (this.factReads.get(sid) === work) this.factReads.delete(sid); });
@@ -488,26 +515,27 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
      the agent that started this one: s:SID or o:ID. */
   rows(): Json[] {
+    const known = this.known(), observed = known.observed, sessions = new Map([...this.lost, ...known.sessions]);
     const rows: Json[] = [], linked = new Map<string, Json>();
-    const joined = (o: Json) => this.sessions.get(o.wbSession)?.host === o.host;
+    const joined = (o: Json) => sessions.get(o.wbSession)?.host === o.host;
     const parent = (o: Json | undefined): string | undefined => {
       if (typeof o?.parent !== 'string') return undefined;
-      const p = this.observed.get(o.parent);
+      const p = observed.get(o.parent);
       return p && joined(p) ? 's:' + p.wbSession : 'o:' + o.parent;
     };
     const waitsOnAgents = (o: Json | undefined) => o?.state === 'background' && o.background?.agentsOnly === true;
-    for (const o of this.observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
-    for (const s of this.sessions.values()) {
+    for (const o of observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
+    for (const s of sessions.values()) {
       const o = linked.get(JSON.stringify([s.host, s.sid]));
-      const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid);
-      rows.push({ sid: s.sid, epoch: s.createdAt, state: label(s.state || (s.alive ? 'running' : 'ended')), harness: label(o?.harness || s.acp?.agent || s.kind),
+      const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid), offline = !known.sessions.has(s.sid);
+      rows.push({ sid: s.sid, epoch: s.createdAt, state: offline ? 'offline' : label(s.state || (s.alive ? 'running' : 'ended')), harness: label(o?.harness || s.acp?.agent || s.kind),
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
           modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')), host: label(s.host), project: label(o?.project || s.cwd),
-        activity: label([s.acp?.pending?.[0]?.title, s.acp?.activity === 'none' ? '' : s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — ')),
+        activity: offline ? '' : label([s.acp?.pending?.[0]?.title, s.acp?.activity === 'none' ? '' : s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — ')),
         name: label(s.acp?.title || o?.title || s.sid), type: '', task: label(o?.task), parent: parent(o),
-        waiting: !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0 });
+        waiting: !offline && !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0 });
     }
-    for (const o of this.observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
+    for (const o of observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
       project: label(o.project), activity: label(o.pending?.message || o.tool?.name || o.lastMessage),
       name: label(o.title || o.agentType || o.harness), type: label(o.agentType), task: label(o.task), parent: parent(o), waiting: !!o.pending,
       exited: o.endedAt != null || !!o.endReason || o.state === 'exited', updated: o.lastAt || 0 });
@@ -576,13 +604,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     return s;
   }
   snapshot(sid: string): Json {
-    const s = this.sessions.get(sid), t = this.transcripts.get(sid);
+    const s = this.sessions.get(sid), t = this.transcripts.get(sid), lost = this.lost.get(sid);
     // Journal data is usable only inside the current summary's incarnation.
     const view = s && s.kind === 'acp' && t && t.epoch === s.createdAt ? t.controls() : undefined;
     const pending = view?.pending.filter(p => s!.acp?.pending?.some((q: Json) => q.req === p.req && q.kind === p.kind)) || [];
     return {
-      sid, bufferId: `name:*Agent: ${sid}*`, epoch: s?.createdAt ?? null,
-      state: s ? s.state || (s.alive ? 'running' : 'ended') : 'removed',
+      sid, bufferId: `name:*Agent: ${sid}*`, epoch: (s ?? lost)?.createdAt ?? null,
+      state: s ? s.state || (s.alive ? 'running' : 'ended') : lost ? 'offline' : 'removed',
       steerable: this.config?.steer === true && !!s && s.kind === 'acp' && s.alive !== false && this.status === 'connected',
       connection: this.status, modeId: view?.modeId ?? null, modes: view?.modes ?? null,
       configOptions: view?.configOptions ?? null, usage: view?.usage ?? null, sessionInfo: view?.sessionInfo ?? null, pending
@@ -636,7 +664,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   async open(sid: string, epoch?: number): Promise<string> {
     sidOf(sid);
     if (this.observed.has(sid) && !this.sessions.has(sid)) throw new Error('This session is only reported to the hub; open its history from M-x agent-sessions or agent-find');
-    const registered = this.sessions.has(sid), revision = this.registryRevision;
+    const registered = this.known().sessions.has(sid), revision = this.registryRevision;
     const name = `*Agent: ${sid}*`, id = 'name:' + name;
     // Object identity is the kill/reopen generation. Each racing open owns one reservation,
     // and a successful publication keeps the view alive independently of pending callers.
@@ -647,7 +675,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     try {
       let s = await this.request('GET', 'sessions/' + sid);
       if (!valid()) throw new Error('Agent view was closed; reopen it');
-      const current = this.sessions.get(sid);
+      const current = this.known().sessions.get(sid);
       if (registered && !current && revision !== this.registryRevision) throw new Error('Agent session was removed; refresh the sessions list');
       // A detail reply begun before a stream update cannot undo its state, removal, incarnation or head.
       if (current && (this.streamActive && revision !== this.registryRevision || current.createdAt > s.createdAt ||
@@ -843,7 +871,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));
   cmd('agent-session-details', async a => { await hub.open(a[0], a[1]); return hub.transcripts.get(a[0])?.controls(); });
   cmd('agent-session-state', a => hub.state(a[0]));
-  cmd('agent-session-pending', () => [...hub.sessions.values()].flatMap(s => (s.acp?.pending || []).map((p: Json) => ({ ...p, sid: s.sid, epoch: s.createdAt }))));
+  cmd('agent-session-pending', () => [...hub.known().sessions.values()].flatMap(s => (s.acp?.pending || []).map((p: Json) => ({ ...p, sid: s.sid, epoch: s.createdAt }))));
   cmd('agent-session-request', a => hub.pendingRequest(a[0], a[1], a[2]));
   cmd('agent-session-location', async a => {
     const { sid, epoch, seq, location } = a[0], s = await hub.requireSession(sid, expectedEpoch(epoch));

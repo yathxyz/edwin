@@ -1157,7 +1157,7 @@ def main():
                     if target.info() is not None: raise ValueError(dst + ': destination exists')
                     if not os.access('.', write_dir, dir_fd=target.fd): raise PermissionError(os.path.dirname(dst))
                     if action == 'rename' and st.st_dev != os.fstat(target.fd).st_dev:
-                        raise ValueError('Cannot rename across filesystems')
+                        raise ValueError('Cannot rename to another file system; copy it (C), then delete it here (D)')
                     if stat.S_ISDIR(st.st_mode) and os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
                         raise ValueError('Cannot transfer a directory into itself')
                     if action == 'copy' and not stat.S_ISLNK(st.st_mode):

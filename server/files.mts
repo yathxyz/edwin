@@ -262,6 +262,12 @@ export function compatibleSaveAccess(old: SaveRevision | undefined, next: SaveRe
   return a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[5] === '1';
 }
 
+/* Whether the entry at REAL still is the accepted one, permissions, links and directory included. */
+export function currentRevision(real: string, accepted: SaveRevision): boolean {
+  const st = fs.lstatSync(real, { bigint: true, throwIfNoEntry: false });
+  return !!st && entryRevision(st) === accepted.entry && missingSaveRevision(real)?.parent === accepted.parent;
+}
+
 /* A rename by this daemon may change only the name, parent and ctime of an
    accepted file. Its saved byte digest must still pass the next checked save. */
 export function movingSaveRevision(from: string, before: SaveRevision | undefined): ((to: string) => SaveRevision | undefined) | undefined {
@@ -349,7 +355,8 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   const changed = (reason = 'changed on disk since it was read'): never => {
     throw new SaveRevisionChanged('refused_path', `${real}: ${reason}; disk contents kept`);
   };
-  if (!expected || expected.parent !== parent) return fail('save directory or accepted disk baseline could not be verified');
+  if (!expected) return fail('accepted disk baseline could not be verified');
+  if (expected.parent !== parent) return changed('its directory was replaced, or changed owner or permissions');
   let st: fs.BigIntStats | undefined;
   try { st = fs.lstatSync(target, { bigint: true }); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   if (!st) {

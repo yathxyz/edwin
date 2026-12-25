@@ -9,6 +9,8 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentAuthority } from '../server/agent-files.mts';
 import { Fs } from '../server/fs.mts';
+import { exclusiveRename } from '../server/exclusive-rename.mts';
+import { Authority } from '../server/paths.mts';
 import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
 import type { Server } from '../server/main.mts';
@@ -233,6 +235,43 @@ test('fs-copy: files, links as links, whole directories; into a directory; never
   // A name an unsaved buffer already holds is taken.
   await c.open(at('cp/unsaved.md'), { create: true });
   assert.equal((await call('fs-copy', { src: '~/cp/a.md', dst: '~/cp/unsaved.md' })).code, 'bad_request');
+});
+
+test('fs-copy: a directory that cannot be copied whole leaves nothing at the destination', async () => {
+  put('cpfail/tree/a/first.md'); put('cpfail/tree/z/secret.md');
+  fs.chmodSync(at('cpfail/tree/a'), 0o555); fs.chmodSync(at('cpfail/tree/z/secret.md'), 0);
+  for (const fromListing of process.platform === 'linux' ? [false, true] : [false]) {
+    const st = (await call('fs-stat', { path: '~/cpfail/tree', parent: true })).value;
+    const r = await call('fs-copy', { src: '~/cpfail/tree', dst: '~/cpfail/copy', ...(fromListing && { listed: { parentIdentity: st.identity, entryRevision: st.entry.revision } }) });
+    assert.equal(r.code, 'bad_request', JSON.stringify(r)); assert.match(r.msg, /permission|EACCES/i);
+    assert.deepEqual(fs.readdirSync(at('cpfail')), ['tree']);
+  }
+  fs.chmodSync(at('cpfail/tree/z/secret.md'), 0o600); fs.chmodSync(at('cpfail/tree'), 0o750);
+  assert.equal((await call('fs-copy', { src: '~/cpfail/tree', dst: '~/cpfail/copy' })).t, 'result', 'and can be tried again');
+  assert.deepEqual([fs.statSync(at('cpfail/copy')).mode & 0o777, fs.statSync(at('cpfail/copy/a')).mode & 0o777], [0o750, 0o555]);
+  for (const d of ['tree', 'copy']) fs.chmodSync(at(`cpfail/${d}/a`), 0o755);
+});
+
+test('fs-copy: a directory copy that fails removes only what it made', async t => {
+  put('cprace/tree/first.md');
+  const cp = fs.promises.cp;
+  t.after(() => { fs.promises.cp = cp; });
+  fs.promises.cp = async (from, to, options) => {
+    await cp(from, to, options); put('cprace/copy/own.md', 'written meanwhile');
+    throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+  };
+  const direct = new Fs({ buffers: { auth: new Authority(dir.cfg), all: () => [] } } as unknown as Server);
+  await assert.rejects(direct.copy(at('cprace/tree'), at('cprace/copy')), /no space left/);
+  assert.equal(fs.readFileSync(at('cprace/copy/own.md'), 'utf8'), 'written meanwhile');
+  assert.deepEqual(fs.readdirSync(at('cprace')).sort(), ['copy', 'tree']);
+});
+
+test('fs-copy: of two copies to one new name one is refused, also when both are empty', { skip: !exclusiveRename && 'the helper is not built' }, async () => {
+  for (const name of ['one', 'two']) fs.mkdirSync(at(`ctwo/${name}`), { recursive: true });
+  const direct = new Fs({ log: { info() {} }, buffers: { auth: new Authority(dir.cfg), all: () => [] } } as unknown as Server);
+  const done = await Promise.allSettled(['one', 'two'].map(name => direct.copy(at(`ctwo/${name}`), at('ctwo/copy'))));
+  assert.deepEqual(done.map(r => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.deepEqual(fs.readdirSync(at('ctwo')).sort(), ['copy', 'one', 'two']);
 });
 
 test('fs-copy: serves a second command before an ordinary recursive copy finishes', async () => {
@@ -593,3 +632,17 @@ test('fs-project-files bounds a synthetic 200k-entry ignored directory and cance
   assert.equal((await pulling).code, 'bad_request', 'cancel does not wait for I/O');
   assert.equal((await client.call('fs-project-files', [{ cursor }])).code, 'bad_request', 'cancelled cursor cannot be reused');
 });
+
+const other = fs.statSync('/dev/shm', { throwIfNoEntry: false });
+test('a rename to another file system is refused before anything changes, and says what to do',
+  { skip: !other || other.dev === fs.statSync(os.tmpdir()).dev && 'needs a second file system' }, async t => {
+    const d = makeDir(), far = fs.mkdtempSync('/dev/shm/edwind-far-'), src = path.join(d.dirs.home, 'a.md');
+    d.cfg.writablePaths.push(far); fs.writeFileSync(d.file, JSON.stringify(d.cfg)); fs.writeFileSync(src, 'x\n');
+    const daemon = await startEdwind(d), client = new EditClient(d.cfg.socket); await client.connect(); await client.hello();
+    t.after(async () => { client.close(); await stopEdwind(daemon); for (const p of [d.root, far]) fs.rmSync(p, { recursive: true, force: true }); });
+    const { value } = await client.call('fs-list', [{ dir: d.dirs.home }]);
+    const listed = { parentIdentity: value.identity, entryRevision: value.entries.find((e: { name: string }) => e.name === 'a.md').revision };
+    const reply = await client.call('fs-preflight', [{ op: 'rename', src, dst: path.join(far, 'a.md'), listed }]);
+    assert.match(reply.msg, /another file system; copy it \(C\), then delete it here \(D\)/);
+    assert.deepEqual([fs.existsSync(src), fs.readdirSync(far)], [true, []]);
+  });

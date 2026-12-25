@@ -1,6 +1,69 @@
 # Edwin release highlights
 
-## Unreleased
+## 0.31.0
+
+**Vim keys**
+
+- `u` puts the cursor back where it was before the command when the change is near it, and otherwise at the change.
+- `iw`, `aw`, `i"` and `a"` in a Visual block keep the block.
+- `di{` and `ci{` with nothing but a line break inside no longer delete the line with the closing bracket, and a closing bracket
+  alone on its line stays there.
+- Outside a pair, `ci(`, `da[` and the other bracket objects act on the next pair, as in Vim.
+- `cw` and `ce` on an empty line at the end or on the last letter of the text start inserting; they did nothing. `D` and `C` with
+  a count larger than the lines left keep the last line break, and `A` in Visual state on an empty last line inserts there.
+- `v i w i w`, `v i p i p` and the like take the next word or paragraph along each time, backward too.
+- After copying from Visual state the cursor is at the start of the selection. `;` repeats a find also when it found nothing, and
+  `.` an operator that found nothing to change. RET, `+` and `-` set the column that `j` and `k` keep.
+- In Replace state DEL, `C-w` and `C-u` put back what you typed over, and `C-o` comes back to Replace state.
+- `C-t` and `C-d` go to whole indentation steps, `C-u` at the start of a line joins it to the line above, and `C-o` at the end of a
+  line goes on typing there, also after `x`. DEL in Replace state takes a line break of two characters back whole.
+- A line opened with `o`, `O`, `cc` or RET keeps no blanks if you type nothing on it. A counted insert no longer leaves you in Insert
+  state when one of its keys fails, nor hangs when the buffer has become read-only.
+
+**Files and edwind**
+
+- `revert-buffer`, `x` and `:e!` work after git or another program has replaced the file, and `u` brings back what they discarded.
+  In a shared buffer only the one who asked for the revert can undo it. When the file is read in another encoding, the discarded
+  text is gone.
+- In a shared buffer an undo that finds nothing left of its change says so, and your older edits stay undoable after another writer
+  undoes a change you had deleted.
+- In a shared buffer `u` no longer leaves a letter or word behind that you had replaced by the same one, as with `r` or `cw`, and an
+  undo after a save shows the buffer as changed at once.
+- Saving works again after a `chmod` of the open file or its directory, and unsaved text over a file that something else changed
+  can be saved after a review.
+- A file deleted while edwind was not running is reported, and Save makes it again.
+- When edwind refuses an edit, or a paste is too large to share, your text is kept in an `~offline` buffer and the buffer goes on
+  working; nothing typed after it was saved before. A save says so when it wrote the file without such text.
+- You can go on typing while the directory of an open file is away, as during a checkout of another branch, and save when it is
+  back. A buffer whose path becomes a symbolic link to another file turns read-only and says why.
+- edwind keeps the kill history, trusted projects and bookmarks also when it is stopped or killed. `edwind --primitives` no longer
+  overwrites them or removes the socket of an edwind that runs, and a settings file that cannot be read is kept as
+  `storage.json.unread-…`.
+- `:e` opens a new file in a directory that does not exist yet, and saving asks before it makes the directory. After a directory
+  was deleted and made again, the files you had open from it can be saved, after a question.
+- In Dired, a directory copy that fails leaves nothing behind, and a name that ends in a slash means a directory: a file is no
+  longer renamed to it by mistake. Moving to another disk says what to do instead. Open buffers follow a rename over SSH.
+- The recovery copy of an SSH file is tried again when it failed. Recovered text keeps its encoding and line ends, and the question
+  about it, once dismissed, says how to get it back.
+- A notes search that ran out of time no longer answers the next search, and `edwind --export` no longer stops at a long path.
+
+**Agents and AI chats**
+
+- The agents and open transcripts stay in view while the connection to the hub comes back, and the list keeps your column. While the
+  hub restarts they are marked offline, and afterwards they can be steered again; that needed a new connection.
+- What became of a message to an agent is still told after Workbench was away.
+- Answering an agent's form puts your windows back as they were, and `q` closes an agent's diffs, a prompt's preview and the list of
+  named prompts.
+- An AI chat keeps your place when an answer is complete, and a request in a note says when it was answered or why it failed.
+- A search in an agent's history that you gave up no longer moves the cursor later.
+
+**Everyday**
+
+- `C-l` draws a garbled terminal anew, and `recenter` with a number puts the line there.
+- `gqap` in Markdown leaves tables, fenced code and front matter alone.
+- In the browser the wheel scrolls the window under the pointer, selected or not.
+- `M-x` remembers what you used last also when you close the tab right after.
+- Looking something up in a circular list in Scheme gives an error instead of hanging the editor.
 
 ## 0.30.0
 

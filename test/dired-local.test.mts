@@ -357,6 +357,19 @@ for (const key of ['C', 'R']) test(`${mode}: ${key} preflights the occupied seco
   assert.match(messages(), /destination exists/);
 });
 
+for (const [key, verb] of [['C', 'Copy'], ['R', 'Rename']]) test(`${mode}: ${key} to a name with a trailing slash means a directory`, async () => {
+  const dir = `slash-${key}`;
+  put(`${dir}/a`, 'first'); put(`${dir}/tree/in`); fs.mkdirSync(at(`${dir}/out`));
+  await dired(dir); goTo('a');
+  await keys(key); await type('new/'); await keys('RET');
+  assert.match(messages(), new RegExp(`${dir}/new is not a directory`));
+  assert.deepEqual(fs.readdirSync(at(dir)).sort(), ['a', 'out', 'tree'], `${verb} did not make a file of that name`);
+  await keys(key); await type('out/'); await keys('RET');
+  assert.equal(fs.readFileSync(at(`${dir}/out/a`), 'utf8'), 'first');
+  goTo('tree'); await keys(key); await type('new/'); await keys('RET');
+  assert.deepEqual(fs.readdirSync(at(`${dir}/new`)), ['in'], 'a directory can take the name itself');
+});
+
 test(`${mode}: a local listing cannot use an unrelated edwind destination as a local path`, async () => {
   const src = 'batch-store', dst = at('other/served-destination');
   put(`${src}/report`, 'source');

@@ -5,7 +5,9 @@ import type { installAiSessions } from './ai-session.mts';
 import type { EdBuffer, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
 
-type View = { id: string; name: string; label: string; session: SchemeValue; buffer: EdBuffer | null; pending: string[] | null };
+type View = { id: string; name: string; label: string; session: SchemeValue; buffer: EdBuffer | null;
+  /** The answer being received; once OVER it stays until it is in the log, or its job ends without it. */
+  pending: { parts: string[]; over: boolean } | null };
 
 export function installAiChat(server: AiOwner, sessions: ReturnType<typeof installAiSessions>) {
   const { Ed, L, threads, buffers } = server, { S } = L;
@@ -21,7 +23,7 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
       const role = field(message, 'role')?.name;
       parts.push(`\n${role === 'user' ? 'You' : role === 'assistant' ? 'Assistant' : 'Context'}:\n`, field(message, 'text'), '\n');
     }
-    if (view.pending) for (const part of view.pending) parts.push(part);
+    if (view.pending) { for (const part of view.pending.parts) parts.push(part); parts.push('\n'); }
     return parts.join('');
   }
   function exportMarkdown(view: View): string {
@@ -38,9 +40,15 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     const buffer = view.buffer;
     if (!buffer) return;
     const old = buffer.text, text = display(view);
-    let at = 0;
+    const inPair = (part: string, i: number) => /[\uDC00-\uDFFF]/.test(part.charAt(i)); // An edit may not cut a pair.
+    let at = 0, end = 0;
     while (at < old.length && at < text.length && old.charCodeAt(at) === text.charCodeAt(at)) at++;
-    if (at < old.length || at < text.length) buffers.editChat(buffer, at, old.length - at, text.slice(at));
+    if (inPair(old, at) || inPair(text, at)) at--;
+    // What follows the change is kept, and with it the place of a reader there.
+    const most = Math.min(old.length, text.length) - at;
+    while (end < most && old.charCodeAt(old.length - end - 1) === text.charCodeAt(text.length - end - 1)) end++;
+    if (inPair(old, old.length - end)) end--;
+    if (at + end < old.length || at + end < text.length) buffers.editChat(buffer, at, old.length - end - at, text.slice(at, text.length - end));
   }
   function viewFor(session: SchemeValue, explicit?: EdBuffer): View {
     if (!sessions.isSession(session)) throw error('Expected an AI session');
@@ -65,20 +73,23 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     }
     return view;
   }
-  function begin(view: View, backend: string) {
-    if (view.pending) throw error('This AI session is already streaming');
-    const pending = [`\nAssistant (${cleanLabel(backend)}, pending):\n`];
+  function begin(view: View, backend: string, job: EdJob<SchemeValue>) {
+    if (view.pending && !view.pending.over) throw error('This AI session is already streaming');
+    const pending = { parts: [`\nAssistant (${cleanLabel(backend)}, pending):\n`], over: false };
     view.pending = pending; refresh(view);
+    const drop = () => { if (view.pending === pending) { view.pending = null; try { refresh(view); } catch { report(); } } };
+    void job.promise.then(drop, drop);
     return {
       write(text: string) {
-        pending.push(text);
-        if (view.buffer) buffers.editChat(view.buffer, view.buffer.rope.length, 0, text);
+        pending.parts.push(text);
+        if (view.buffer) buffers.editChat(view.buffer, view.buffer.rope.length - 1, 0, text);
       },
-      close() { view.pending = null; try { refresh(view); } catch { report(); } },
+      close() { pending.over = true; },
     };
   }
   sessions.onChange(session => {
     const view = views.get(session);
+    if (view?.pending?.over) view.pending = null;
     if (view) try { refresh(view); } catch { report(); }
   });
   buffers.onKilled(buffer => {

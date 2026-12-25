@@ -597,7 +597,7 @@ test('one resolution is one undo step, and point comes back to where it was befo
     assert.equal(b.pt, 2);
     await keys('u');
     assert.equal(b.text, text, `${key}: u brings the markers back`);
-    assert.equal(b.pt, 2, `${key}: point after u`);
+    assert.equal(b.pt, text.indexOf('y'), `${key}: point after u`);
     assert.ok(!b.modified, `${key}: unmodified again`);
     kill(b);
   }

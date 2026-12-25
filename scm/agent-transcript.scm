@@ -144,4 +144,5 @@
 (for-each (lambda (binding) (define-key agent-transcript-mode-map (car binding) (cdr binding)))
           '(("TAB" . agent-session-toggle-fold) ("] ]" . agent-session-next-prompt) ("[ [" . agent-session-previous-prompt)
             ("RET" . agent-session-visit-location) ("d" . agent-session-diff)))
+(evil-define-key 'motion 'agent-diff-mode "q" 'quit-window)
 (provide 'agent-transcript)

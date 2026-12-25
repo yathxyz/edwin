@@ -117,3 +117,33 @@ test('browser host storage isolates mounted pages without changing root storage'
     removed: null,
   });
 });
+
+test('the choice of the last moment outlives the page that closes, and what the next page writes', async t => {
+  const result = await inStandalonePage(t, `
+    const owner = doc.defaultView.parent;
+    const open = async () => {
+      const frame = owner.document.createElement('iframe'), loaded = Promise.withResolvers();
+      frame.onload = loaded.resolve;
+      frame.src = '/index.html';
+      owner.document.body.append(frame);
+      await loaded.promise;
+      await frame.contentWindow.Ed.whenIdle();
+      return frame;
+    };
+    const choose = async (frame, name) => {
+      const { Ed } = frame.contentWindow;
+      for (const k of ['M-x', ...name, 'RET']) { Ed.feedKey(k); await Ed.whenIdle(); }
+    };
+    const known = frame => frame.contentWindow.Ed.prescient.kinds.command;
+    const first = await open();
+    await choose(first, 'end-of-buffer');
+    first.remove();
+    const second = await open(), seen = known(second)?.['end-of-buffer']?.[0];
+    await choose(second, 'beginning-of-buffer');
+    await new Promise(done => setTimeout(done, 1500));
+    second.remove();
+    const third = known(await open());
+    return JSON.stringify([seen, third?.['end-of-buffer']?.[0], third?.['beginning-of-buffer']?.[0]]);
+  `);
+  assert.deepEqual(JSON.parse(result), [1, 1, 1]);
+});

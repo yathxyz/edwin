@@ -365,7 +365,7 @@ test('edwind preflights folded and dirty targets before changing any output', as
     assert.equal(bytes(early), 'keep', state);
     assert.equal(existsSync(out) && readFileSync(out, 'utf8'), state === 'missing' ? false : 'original');
     if (dirty) {
-      const text = await oracle.form(`(with-current-buffer (%babel-note-buffer "${dirty}") (buffer-string))`);
+      const text = await oracle.form(`(with-current-buffer (get-buffer "${dirty.slice(dirty.lastIndexOf('/') + 1)}") (buffer-string))`);
       assert.equal(text.value, '"unsaved original"');
     }
   }

@@ -157,6 +157,11 @@ D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center o
   return false;
 });
 
+D('repaint-screen!', '', 'Draw the whole screen of the selected frame anew, also what seems unchanged.', () => {
+  E.frame?.backend?.repaint?.(); Ed.scheduleRender();
+  return false;
+});
+
 /* A revision-pinned text row, independent of cursor paint and overlay rows. */
 const ROW_WORK = 4096, ROW_SEGMENT = 8192, DENSE_ROW_LIMIT = 131072;
 const physical = intern('physical'), visible = intern('visible'), screen = intern('screen'), edgeOnly = intern('edge');
@@ -1276,6 +1281,7 @@ function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycl
     if (files.resolve(file) !== file || !files.diskStateAsync && !files.diskState && !files.readWithRevision) return unverifiable();
     return backed<EdDiskRevision>(b.disk?.revision, hint => {
       const known = hint?.kind === 'file' ? hint : undefined;
+      if (missingDirectory(files, file) !== null) return noDirectory;
       return files.diskStateAsync ? files.diskStateAsync(file, known, life.onCancel)
         : files.diskState ? files.diskState(file, false, known) : files.readWithRevision!(file).diskRevision;
     }, closeDiskChange);
@@ -2280,6 +2286,12 @@ Ed.beginFileVisit = (display, background) => {
       (!window || (window.buffer === origin && visits.get(window) === token)),
   };
 };
+const noDirectory: EdDiskMissingRevision = { kind: 'missing', parent: '' };
+/* The directory that FILE would be in, when it does not exist and this host can make it. */
+function missingDirectory(files: EdHostFiles, file: string) {
+  const dir = file.slice(0, file.lastIndexOf('/')) || '/';
+  return files.tree && !files.handedOnly && !files.exists(dir) ? dir : null;
+}
 // A later explicit visit can adopt a buffer that an undisplayed checked visit owns.
 const privateLocalVisits = new WeakSet<EdBuffer>();
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
@@ -2341,7 +2353,10 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     Ed.hooks.visited?.(b, file, true, checked?.fresh || checked?.existingOnly && !show ? false : undefined);
     if (show) {
       Ed.setWindowBuffer(b);
-      if (content === null) Ed.message('(New file)');
+      if (content === null) {
+        const dir = files && missingDirectory(files, file);
+        Ed.message(dir ? `(New file; the directory ${Stack.displayPath(fileLabel(dir))} does not exist yet)` : '(New file)');
+      }
       const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
     }
     runFileVisitHooks(b);
@@ -2350,6 +2365,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
   const existing = findLocalFile(file, listed);
   if (existing) return checked?.fresh ? null : useExisting(existing, display);
   const cannotRead = (e: unknown): never => signal('file-error', `Cannot read ${name}: ${e instanceof Error ? e.message : e}`);
+  const newDirectory = () => !read && !listed && !checked && !!files && missingDirectory(files, file) !== null;
   const browser = host.asyncFiles;
   if (!read && browser) {
     const opened = browser.read(file).then(snapshot => {
@@ -2369,7 +2385,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     let snapshot: EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null = null;
     const job = Ed.jobs.start({ name: `Read ${fileLabel(file)}`, owner: origin, foreground: display && !background, quiet: true }, async ctx => {
       try { snapshot = await files.readForVisit!(file, ctx.onCancel, coding); }
-      catch (e) { ctx.throwIfCancelled(); cannotRead(e); }
+      catch (e) { ctx.throwIfCancelled(); if (!newDirectory()) cannotRead(e); snapshot = { diskRevision: noDirectory }; }
       ctx.throwIfCancelled();
     });
     const openedFile = (display && !background ? Ed.jobs.wait(job) : job.promise).then(() => {
@@ -2398,7 +2414,10 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       content = read ? read(file) : files?.readDisk ? files.readDisk(file, coding)
         : Ed.Store.get(file) ?? (files || checked?.existingOnly ? null : shippedConfig(name));
     }
-  } catch (e) { return cannotRead(e); }
+  } catch (e) {
+    if (!newDirectory()) return cannotRead(e);
+    content = { diskRevision: noDirectory };
+  }
   return read && content === null ? null : install(content, display, stamp);
 }
 Ed.openLocalFile = visitLocal;
@@ -2484,9 +2503,10 @@ type RevertSnapshot = EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFile
 function staleRevert(name: string): never {
   return signal('file-error', `${name}: file or directory changed before revert; buffer unchanged`);
 }
-function finishRevert(b: EdBuffer, name: string) {
+function finishRevert(b: EdBuffer, name: string, file: Parameters<typeof Ed.revertDiskFile>[1]) {
+  const lost = Ed.revertDiskFile(b, file);
   b.fileCodingVersion = undefined; b.marks = {};
-  Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`); return false;
+  Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded${lost ? '; the undo history is gone' : ''}`); return false;
 }
 function acceptReadCoding(b: EdBuffer, coding: EdFileCoding | undefined, revision: string | undefined) {
   if (coding && revision !== undefined) localReadCoding.set(b, { coding, revision });
@@ -2528,10 +2548,9 @@ async function prepareBrowserRevert(files: EdHostAsyncFiles, b: EdBuffer, name: 
   return { async commit() {
     await receipt.verify();
     ctx.check();
-    Ed.installDiskFile(b, file);
+    const result = finishRevert(b, name, file);
     b.browserRevision = revision;
     acceptReadCoding(b, coding, revision);
-    const result = finishRevert(b, name);
     await globalThis.EdBrowserRecovery?.discard(b);
     return result;
   } };
@@ -2552,9 +2571,9 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     if (text === null) return signal('file-error', `No such file: ${name}`);
     return { commit() {
       if (host.storage !== storage || Ed.Store.revision(name) !== revision || Ed.Store.get(name) !== text) return staleRevert(name);
-      Ed.resetLocalText(b, new globalThis.Rope(text)); Ed.markSaved(b);
+      finishRevert(b, name, { text });
       Ed.noteStoredFile(b, name);
-      return finishRevert(b, name);
+      return false;
     } };
   }
   const previous = b.disk?.revision;
@@ -2564,16 +2583,16 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     ctx.check();
     if (!snapshot || !('text' in snapshot || 'rope' in snapshot)) return signal('file-error', `No such file: ${name}`);
     const expected = snapshot.diskRevision;
-    if (!expected || !sameDiskLocation(previous, expected) ||
-        previous.kind === 'file' && previous.identity !== expected.identity) return staleRevert(name);
+    // Another file under the name since the visit, as git leaves one, is what the revert is for.
+    if (!expected || !sameDiskLocation(previous, expected)) return staleRevert(name);
     const install = (now: EdDiskRevision) => {
       ctx.check();
       if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||
           expected.stamp !== now.stamp) return staleRevert(name);
-      Ed.installDiskFile(b, snapshot);
+      finishRevert(b, name, snapshot);
       acceptReadCoding(b, coding, snapshot.revision);
       noteDisk(b, undefined, now);
-      return finishRevert(b, name);
+      return false;
     };
     return { commit: () => files.diskStateAsync ? files.diskStateAsync(name, expected, ctx.onCancel).then(install)
       : install(files.diskState ? files.diskState(name, false, expected) : files.readWithRevision!(name).diskRevision) };
@@ -2790,8 +2809,9 @@ function checkedDiskState(files: EdHostFiles, name: string) {
   if (now.kind === 'other') return signal('file-error', `${name}: directory entry is not a regular file; not saved`);
   return now;
 }
+/* The new file of a directory that did not exist (noDirectory) is at home in the one that was made since. */
 function sameDiskLocation(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
-  return a.parent === b.parent && (a.kind === 'file' ? a.location : a.parent) === (b.kind === 'file' ? b.location : b.parent);
+  return !a.parent || a.parent === b.parent && (a.kind === 'file' ? a.location : a.parent) === (b.kind === 'file' ? b.location : b.parent);
 }
 function sameDiskRevision(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
   return sameDiskLocation(a, b) && (a.kind === 'missing' ? b.kind === 'missing'
@@ -2846,18 +2866,34 @@ function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromLi
   if ((!files.writeChecked && !files.writeCheckedAsync) || (!files.diskState && !files.diskStateAsync))
     return signal('file-error', `${file}: this host cannot verify the save target`);
   const visited = b.file === file, baseline = visited ? b.disk?.revision : undefined;
+  const dir = fromList || identity !== undefined ? null : missingDirectory(files, file);
+  if (dir !== null) return {
+    question: `The directory ${Stack.displayPath(fileLabel(dir))} does not exist; make it and save ${Stack.displayPath(file.slice(file.lastIndexOf('/') + 1))}?`,
+    hookBase: '',
+    write(check: () => void) {
+      check();
+      try { files.tree!.mkdir(dir); }
+      catch (e) { return signal('file-error', `Cannot make ${dir}: ${fileHostError(e)}`); }
+      return afterSaveStep(saveDiskState(files, file), revision => revision.kind === 'missing'
+        ? afterSaveStep(writeLocalFile(b, file, { files, revision }, false, check), () => { Ed.message(`Wrote ${fileLabel(file)}`); return false; })
+        : signal('file-error', `${file}: appeared on disk before it was saved; disk contents kept`));
+    },
+  };
   return afterSaveStep(saveDiskState(files, file, baseline, ctx?.onCancel), (revision): SaveWrite | Promise<SaveWrite> => {
     if (identity !== undefined && (revision.kind !== 'file' || revision.identity !== identity))
       return signal('file-error', `${file}: visited file identity changed; not writing through an alias`);
-    if (baseline && !sameDiskLocation(baseline, revision))
-      return signal('file-error', `${file}: file identity changed; revisit its source`);
-    if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
+    const moved = !!baseline && !sameDiskLocation(baseline, revision), replaced = moved && baseline.parent !== revision.parent;
+    const linked = revision.kind === 'file' && revision.location !== revision.parent;
+    if (moved && (fromList || !replaced || linked)) return signal('file-error', `${file}: file identity changed; revisit its source`);
+    if (!replaced && baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
       return signal('file-error', `${file}: link count changed; revisit its source`);
     const changed = baseline ? !sameDiskRevision(baseline, revision) : visited || revision.kind !== 'missing';
     if (fromList && changed) return signal('file-error',
       `${file}: ${revision.kind === 'missing' ? 'deleted on disk' :
         revision.kind === 'file' && revision.stamp === b.disk?.conflict ? 'disk changes conflict with local edits' : 'changed on disk since it was read'}; disk contents kept`);
-    let reason = changed ? baseline ? 'changed on disk' : visited ? 'has no verified disk baseline' : 'already exists' : '';
+    let reason = !changed ? '' : replaced ? 'was read from a directory that has been replaced' +
+        (revision.kind === 'file' && (baseline.kind === 'missing' || baseline.content !== revision.content) ? ' and has other contents now' : '')
+      : baseline?.kind === 'file' ? 'changed on disk' : baseline || !visited ? 'already exists' : 'has no verified disk baseline';
     const readOnly = revision.kind === 'file' && revision.readOnly === true;
     if (readOnly) reason += (reason ? ' and ' : '') + 'is read-only on disk';
     const action: SaveWrite = {
@@ -4396,17 +4432,10 @@ function autoRevert() {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
     } else {
       if (differentFormat && disk && nextCoding) b.fileFormat = { encoding: nextCoding.encoding, bom: nextCoding.bom, eol: disk.eol, binary: disk.binary };
-      if (differentText) {
-        const before = Ed.snap(b), pin = b.pin;
-        b.pin = Math.min(pin, before.ver);
-        try {
-          Ed.applyLineDiff(b, target, 'disk');
-          Ed.recordUndo(b, before, false);
-        } finally { b.pin = pin; }
-      }
-      if (target === text && !codingPending) {
+      const exact = !differentText || Ed.takeDiskText(b, target);
+      if (exact && target === text && !codingPending) {
         if (dirty || differentText) Ed.markSaved(b);
-      } else if (savedText !== text) Ed.invalidateSaved(b);
+      } else if (!exact || savedText !== text) Ed.invalidateSaved(b);
     }
     if (!codingPending) b.fileCodingVersion = undefined;
     else if (codingOnly) b.fileCodingVersion = b.ver;
@@ -5147,8 +5176,13 @@ function scrollBrowserWindow(w: EdWindow, lines: number) {
   if (!globalThis.EdSideDiff?.scroll(w, lines)) {
     Ed.scrollWindow(w, lines);
     const sel = E.frame && E.frame.sel === w;
-    const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
+    const b = w.buffer, l = Ed.vLineNo(b, sel ? b.pt : w.pt), l1 = Ed.vLineNo(b, w.start), l2 = l1 + Ed.windowRows(w) - 1;
+    // Point goes along, to a line that shows whole, or the next draw would scroll the window back to it.
+    if (l < l1 || l > l2) {
+      const pt = Ed.vLineStart(b, l < l1 ? l1 : l2);
+      if (!sel) w.pt = pt;
+      else if (!E.mini) { b.pt = pt; if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
+    }
   }
   Ed.frameRender();
 }

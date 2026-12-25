@@ -362,6 +362,7 @@ test('AS-C3/C4/C9: long tool journal folds, assistant stays open, live OT preser
   Ed.setWindowBuffer(b); b.pt = tool.start;
   Ed.feedKey('d'); await Ed.whenIdle();
   assert.ok(Ed.E.current.text.includes('old content')); assert.ok(Ed.E.current.text.includes('new content'));
+  Ed.feedKey('q'); await Ed.whenIdle(); assert.equal(Ed.E.current, b, 'q closes the diff');
   Ed.setWindowBuffer(b); b.pt = b.meta.locals.agentSession.spans.find((x: { kind: string }) => x.kind === 'prompt').start; Ed.feedKey('R'); await Ed.whenIdle();
   assert.deepEqual((await c.call('agent-prompt-preview', [Ed.E.current.id])).value.blocks, [{ type: 'text', text: prompt }]);
   Ed.setWindowBuffer(b);

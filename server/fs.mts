@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { MAX_LINE, ProtoError } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, decodePathName, expandHome, home, realPath, relativeFileId, under } from './paths.mts';
+import { tryExclusiveRename } from './exclusive-rename.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
 import { FileError, fsyncDir, listedStamp, pinListed, readText } from './files.mts';
 import { ProtectedFileError, checkProtected } from './agent-files.mts';
@@ -54,6 +55,28 @@ async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: 
     catch (e) { if (e.code === 'ENOTEMPTY' || e.code === 'EEXIST') return false; throw e; }
   }
   return true;
+}
+
+/* Copy the directory SRC to DST, which must not exist. The copy is made under a name of its own and gets DST's
+   when it is whole, so that one that fails can be removed again without a file somebody else put into DST. */
+async function copyDirectory(src: string, dst: string, mode: number): Promise<void> {
+  const tmp = await fs.promises.mkdtemp(path.join(path.dirname(dst), '.edwind-copy-')), fd = fs.openSync(tmp, directoryFlags);
+  try {
+    await fs.promises.cp(src, tmp, { recursive: true, force: false, verbatimSymlinks: true });
+    await fs.promises.chmod(tmp, mode);
+    if (!tryExclusiveRename(tmp, dst)) await fs.promises.rename(tmp, dst);
+  } catch (e) {
+    await emptyCopy(anchoredDirectories ? anchorOf(fd) : tmp).then(() => fs.promises.rmdir(tmp))
+      .catch(left => { throw new ProtoError('bad_request', `${osMessage(e)}; part of the copy is still in ${tmp} (${osMessage(left)})`); });
+    throw e;
+  } finally { fs.closeSync(fd); }
+}
+async function emptyCopy(dir: string | Buffer): Promise<void> {
+  await fs.promises.chmod(dir, 0o700); // The copy of a read-only directory is read-only.
+  for (const item of await fs.promises.readdir(dir, { encoding: 'buffer', withFileTypes: true })) {
+    const p = Buffer.concat([Buffer.from(dir), Buffer.from('/'), item.name]);
+    if (item.isDirectory()) { await emptyCopy(p); await fs.promises.rmdir(p); } else await fs.promises.unlink(p);
+  }
 }
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
@@ -759,11 +782,13 @@ export class Fs {
         const fd = fs.openSync(pin.entry, dir ? directoryFlags : regularFlags);
         try {
           pin.check(fd, false);
-          if (dir) await fs.promises.cp(anchorOf(fd) + '/.', dstReal, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
-          else if (fs.fstatSync(fd).isFile()) await fs.promises.copyFile(anchorOf(fd), dstReal, fs.constants.COPYFILE_EXCL);
+          const now = fs.fstatSync(fd);
+          if (dir) await copyDirectory(anchorOf(fd) + '/.', dstReal, now.mode);
+          else if (now.isFile()) await fs.promises.copyFile(anchorOf(fd), dstReal, fs.constants.COPYFILE_EXCL);
           else throw new ProtoError('refused_path', 'Not a regular file');
         } finally { fs.closeSync(fd); }
-      } else await fs.promises.cp(srcReal, dstReal, { recursive: dir, force: false, errorOnExist: true, verbatimSymlinks: true });
+      } else if (dir) await copyDirectory(srcReal, dstReal, st.mode);
+      else await fs.promises.cp(srcReal, dstReal, { force: false, errorOnExist: true, verbatimSymlinks: true });
     } catch (e) { throw bad(e); } finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     this.server.log.info('fs-copy', { src: srcReal, dst: dstReal, dir });
@@ -797,7 +822,7 @@ export class Fs {
         if (op === 'rename') {
           if (fs.lstatSync(dstReal, { throwIfNoEntry: false })) throw new ProtoError('bad_request', 'destination exists');
           removable(srcReal, st);
-          if (st.dev !== fs.statSync(to).dev) throw new ProtoError('bad_request', 'cannot rename across filesystems');
+          if (st.dev !== fs.statSync(to).dev) throw new ProtoError('bad_request', 'Cannot rename to another file system; copy it (C), then delete it here (D)');
         } else if (!st.isSymbolicLink()) {
           if (!dir && !st.isFile()) throw new ProtoError('refused_path', 'Not a regular file');
           fs.accessSync(srcReal, fs.constants.R_OK | (dir ? fs.constants.X_OK : 0));

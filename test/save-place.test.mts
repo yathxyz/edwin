@@ -285,6 +285,30 @@ test('a visit and a point that could not be written are written later, the newes
   } finally { delete storage.update; }
 });
 
+test('a choice at M-x that could not be written is written later, unless the choices were forgotten', async () => {
+  await fresh();
+  const { storage } = host, held: ((ok: boolean) => void)[] = [];
+  const count = () => JSON.parse(storage.get('edwin:prescient') ?? 'null')?.kinds.command?.['end-of-buffer']?.[0] ?? 0;
+  storage.update = (key: string, update: (text: string | null) => string) => new Promise<void>((done, fail) => held.push(ok => {
+    if (!ok) return fail(new Error('locked'));
+    storage.set(key, update(storage.get(key))); done();
+  }));
+  const answer = async (ok: boolean) => { for (const f of held.splice(0)) { f(ok); await Ed.whenIdle(); } };
+  const choose = async () => { await keys('M-x'); await type('end-of-buffer\n'); host.suspend(); };
+  const before = count();
+  try {
+    await choose(); await answer(false);
+    assert.equal(count(), before);
+    await choose(); await answer(true);
+    host.suspend(); await answer(true);
+    assert.equal(count(), before + 2);
+    await choose(); ev('(prescient-forget!)'); await answer(false);
+    host.suspend(); await answer(true);
+    assert.equal(held.length, 0, 'nothing is left to write');
+    assert.equal(count(), before + 2, 'the choice from before is not written after all');
+  } finally { delete storage.update; }
+});
+
 test('kill-emacs after file visits flushes the stores', async () => {
   await fresh();
   write('quit.txt', LINES);

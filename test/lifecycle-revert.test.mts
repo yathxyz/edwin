@@ -52,20 +52,43 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     const yes = await prompt(path); Ed.feedKey('y', true); await yes.done;
     assert.equal(b.modified, false); assert.equal(b.text, 'first external version\n');
   });
-  await t.test('refuses to review discarding edits into a replacement visited inode', async () => {
+  await t.test('a file put under the name by another program is read, and undo brings the discarded text back', async () => {
     const path = join(root, 'replaced-before-revert.txt'); writeFileSync(path, 'saved');
     const b = visit(path); Ed.insertText(b, 'mine');
-    writeFileSync(path + '.new', 'replacement'); renameSync(path + '.new', path);
-    const done = revert();
-    for (let i = 0; i < 100 && !Ed.E.prompt && !/changed.*revert/.test(Ed.E.echo ?? ''); i++) await sleep(5);
-    const asked = Ed.E.prompt;
-    if (asked) Ed.feedKey('y', true);
-    await done;
-    assert.equal(b.text, 'minesaved');
-    assert.ok(b.modified);
-    assert.ok(!asked, asked);
-    assert.match(Ed.E.echo ?? '', /changed.*revert/);
-    assert.equal(readFileSync(path, 'utf8'), 'replacement');
+    const put = (text: string) => { writeFileSync(path + '.new', text); renameSync(path + '.new', path); };
+    put('replacement');
+    const stale = await prompt(path); put('once more'); Ed.feedKey('y', true); await stale.done;
+    assert.equal(b.text, 'minesaved', 'not the file that was asked about'); assert.equal(b.modified, true);
+    const { done } = await prompt(path); Ed.feedKey('y', true); await done;
+    assert.equal(b.text, 'once more'); assert.equal(b.modified, false);
+    Ed.undoStep(b); assert.equal(b.text, 'minesaved'); assert.equal(b.modified, true);
+    Ed.redoStep(b); assert.equal(b.text, 'once more'); assert.equal(b.modified, false);
+    Ed.undoStep(b); await L.call('save-buffer', []);
+    if (Ed.E.prompt) assert.fail(Ed.E.prompt);
+    assert.equal(readFileSync(path, 'utf8'), 'minesaved');
+  });
+  await t.test('a revert into another coding or a byte view leaves nothing to undo and says so', async () => {
+    const path = join(root, 'coding.txt'); writeFileSync(path, 'caf\xe9 \u4e2d\n');
+    const b = visit(path); Ed.insertText(b, 'mine ');
+    writeFileSync(path, Buffer.from('caf\xe9\r\n', 'latin1'));
+    const latin = await prompt(path); Ed.feedKey('y', true); await latin.done;
+    assert.equal(b.text, 'caf\xe9\n'); assert.equal(b.fileFormat.encoding, 'latin-1');
+    assert.match(Ed.E.echo ?? '', /reloaded; the undo history is gone/);
+    assert.throws(() => Ed.undoStep(b), /oldest change/);
+    Ed.insertText(b, 'x'); writeFileSync(path, Buffer.from('caf\xe9 au lait\n', 'latin1'));
+    const lf = await prompt(path); Ed.feedKey('y', true); await lf.done;
+    assert.equal(b.fileFormat.eol, 'lf'); assert.match(Ed.E.echo ?? '', /reloaded$/);
+    Ed.undoStep(b); assert.equal(b.text, 'xcaf\xe9\n', 'line ends are only written, so they do not matter');
+    const mixed = join(root, 'mixed.txt'); writeFileSync(mixed, 'a\r\nb\n');
+    const m = visit(mixed); Ed.insertText(m, 'x'); writeFileSync(mixed, 'a\r\nb\r\n');
+    const crlf = await prompt(mixed); Ed.feedKey('y', true); await crlf.done;
+    assert.equal(m.text, 'a\nb\n'); assert.match(Ed.E.echo ?? '', /undo history is gone/);
+    assert.throws(() => Ed.undoStep(m), /oldest change/, 'its CR LF would be written as CR CR LF');
+    Ed.setWindowBuffer(b);
+    writeFileSync(path, Buffer.from([0, 1, 2, 0]));
+    const bytes = await prompt(path); Ed.feedKey('y', true); await bytes.done;
+    assert.equal(b.fileFormat.binary, true); assert.equal(b.readOnly, true);
+    assert.throws(() => Ed.undoStep(b), /oldest change/);
   });
   await t.test('symlinked parent swapped for a directory containing the same inode', async () => {
     const left = join(root, 'left'), right = join(root, 'right'), dir = join(root, 'alias');
@@ -141,6 +164,52 @@ test('edwind rechecks the approved disk receipt when a frame dispatches a revert
   await until(() => /changed.*revert|revert target changed/.test(author.Ed.E.echo || ''), 'refused revert acknowledgement');
   assert.equal(b.text, 'Xsaved\n'); assert.equal(b.modified, true);
   assert.equal(readFileSync(path, 'utf8'), 'replacement\n');
+});
+
+test('a shared revert reads the file that another program put under the name', async t => {
+  const { author, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'shared-replaced.txt', path = join(dir.dirs.notes, id); note(id, 'saved\n');
+  const b = await author.sync.open(id); author.show(b);
+  await author.key('X'); await until(() => !b.inflight, 'edit acknowledgement');
+  writeFileSync(path + '.next', 'replacement\n'); renameSync(path + '.next', path);
+  const reverting = author.command('revert-buffer');
+  await until(() => /Discard edits.*shared-replaced/.test(author.Ed.E.prompt ?? ''), 'shared revert prompt');
+  await Promise.all([author.key('y'), reverting]);
+  await until(() => b.text === 'replacement\n' && !b.modified, 'the text of the new file');
+});
+
+test('a shared revert is an undo step of the one who asked, and an edit by the disk for everyone else', async t => {
+  const { author, peer, oracle, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'shared-undo.txt', path = join(dir.dirs.notes, id); note(id, 'saved\n');
+  const b = await author.sync.open(id), p = await peer.sync.open(id); author.show(b); peer.show(p, 5);
+  await author.key('X'); await until(() => p.text === 'Xsaved\n', 'the author’s edit');
+  p.pt = p.text.length - 1; await peer.key('Y'); await until(() => b.text === 'XsavedY\n', 'the peer’s edit');
+  const revert = async (f: typeof author) => {
+    const reverting = f.command('revert-buffer');
+    await until(() => /Discard edits/.test(f.Ed.E.prompt ?? ''), 'the question');
+    await Promise.all([f.key('y'), reverting]);
+  };
+  await revert(author);
+  await until(() => b.text === 'saved\n' && p.text === 'saved\n' && !b.modified, 'the text of the file');
+  await peer.command('undo');
+  await until(() => /nothing left of that change/.test(peer.Ed.E.echo ?? ''), 'nothing of the peer’s is left');
+  assert.equal(p.text, 'saved\n');
+  await author.command('undo');
+  await until(() => p.text === 'XsavedY\n', 'what the author discarded');
+  assert.equal(b.text, 'XsavedY\n');
+  await author.command('undo-redo'); await until(() => p.text === 'saved\n', 'the revert again');
+  await author.command('undo'); await until(() => p.text === 'XsavedY\n', 'and back');
+  await author.command('undo'); await until(() => p.text === 'savedY\n', 'the author’s own edit before it');
+  const writers = (await oracle.request({ t: 'call', buf: id, cmd: 'list-writers', args: [] })).value;
+  assert.ok(writers.every((w: { kind: string }) => w.kind !== 'disk'), JSON.stringify(writers));
+  // Text read in another coding would be written in the wrong one.
+  writeFileSync(path, Buffer.from('caf\xe9\n', 'latin1'));
+  await until(() => b.meta?.diskChanged || b.text === 'caf\xe9\n', 'the file changed');
+  await revert(author); await until(() => b.text === 'caf\xe9\n', 'the Latin-1 text');
+  await author.command('undo'); await until(() => /No further undo information/.test(author.Ed.E.echo ?? ''), 'nothing to undo');
+  assert.equal(b.text, 'caf\xe9\n');
 });
 
 test('a daemon Scheme close distinguishes an unchanged visit from its vanished backing file', async t => {

@@ -176,6 +176,12 @@ test('an undo tag cancels a pair only when the batch is that undo, so A’s undo
     { ver: 3, ops: [[1, 'X', '']], cid: 'B', undo: { g: 1 } },
     { ver: 4, ops: [[0, 'P', 'X']], cid: 'B', undo: { g: 2, of: 1 } }], 'X').includes('P'), false);
 });
+test('an undo that found nothing left takes nothing back, so what others undo after it still cancels', () => {
+  assert.equal(undoneBy([
+    { ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'Y']], cid: 'B', undo: { g: 1 } },
+    { ver: 3, ops: [[0, 'XY', '']], cid: 'A', undo: { g: 2 } }, { ver: 4, ops: [], cid: 'B', undo: { g: 2, of: 1 } },
+    { ver: 5, ops: [[0, '', 'XY']], cid: 'A', undo: { g: 3, of: 2 } }], 'XY'), 'Y');
+});
 test('A’s undo removes only text that A wrote, whatever other writers undo or claim to undo', () => {
   fc.assert(fc.property(seeds, (seed: number) => {
     const r = rng(seed), hist: UndoBatch[] = [], groups: Record<string, number> = { A: 0, B: 0, C: 0 };
@@ -210,4 +216,34 @@ test('batches that falsely claim to undo another are read once, not once for eac
   let text = 'XY';
   for (let i = 0; i < 200; i++) { hist.push({ ver: 3 + i, ops: [[text.length, '', 'b']], cid: 'B', undo: { g: 2 + i, of: 1 } }); text += 'b'; }
   assert.equal(undoneBy(hist, text), text.slice(1));
+});
+
+test('an undo leaves what its group did not write: histories from a review', () => {
+  type Row = [name: string, text: string, group: { cid: string; g: number }, left: string, ...batches: [cid: string, g: number, ops: EditOp[], of?: number][]];
+  const rows: Row[] = [
+    ['another undid only a part of what it wrote', '', { cid: 'A', g: 1 }, 'a', ['A', 1, [[0, '', 'a']]], ['B', 1, [[0, 'a', 'aa']]], ['B', 2, [[1, 'a', '']], 1]],
+    ['the same letter twice, and one is deleted', '', { cid: 'B', g: 1 }, 'a', ['A', 1, [[0, '', 'a']]], ['B', 1, [[0, 'a', '']]], ['B', 1, [[0, '', 'a']]], ['B', 1, [[0, '', 'ab']]], ['C', 1, [[0, 'a', '']]]],
+    ['a replacement as two edits', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', ''], [0, '', 'ab']]], ['B', 1, [[0, 'a', '']]]],
+    ['the same replacement as one edit', 'a', { cid: 'A', g: 2 }, 'a', ['A', 2, [[0, 'a', 'ab']]], ['B', 1, [[0, 'a', '']]]],
+    ['half of a surrogate pair in what is typed next', '', { cid: 'B', g: 1 }, '\ud800', ['A', 1, [[0, '', '\ud800']]], ['B', 1, [[0, '\ud800', '']]], ['B', 1, [[0, '', 'x\ud800\udc00y']]]],
+    ['both halves of a pair, which meet when the others are left out', 'x', { cid: 'A', g: 1 }, 's\udc00', ['A', 1, [[0, '', '\ud800']]], ['B', 1, [[1, '', 's']]], ['C', 1, [[2, '', '\udc00']]], ['B', 1, [[3, 'x', '']]]],
+    ['an undo that takes text out and puts it back as its group did', '', { cid: 'A', g: 1 }, '', ['A', 1, [[0, '', 'ab']]], ['B', 1, [[0, 'a', ''], [0, '', 'a'], [2, '', 'c']]], ['B', 2, [[2, 'c', ''], [0, 'a', ''], [0, '', 'a']], 1]],
+  ];
+  for (const [name, start, group, left, ...batches] of rows) {
+    const history: UndoBatch[] = batches.map(([cid, g, ops, of], i) => ({ ver: i + 1, cid, ops, undo: of === undefined ? { g } : { g, of } }));
+    const text = history.reduce((t, b) => OT.apply(t, b.ops), start);
+    assert.equal(OT.applyOperation(text, OT.undoOps(group, history, text).op), left, name);
+  }
+  // With a tag of its own (as edwind gives) or without one (as in a frame), an edit counts the same.
+  for (const undo of [undefined, { g: 'v2' }]) {
+    const history = [{ ver: 1, cid: 'A', undo: { g: 1 }, ops: [[0, '', 'abXcd']] }, { ver: 2, cid: 'B', undo, ops: [[0, 'ab', 'ac'], [3, 'cd', 'ce']] }] as UndoBatch[];
+    assert.equal(OT.applyOperation('acXce', OT.undoOps({ cid: 'A', g: 1 }, history, 'acXce').op), 'acce');
+  }
+});
+
+test('the undo of a replacement at many places takes no longer than the places need', () => {
+  const n = 20000, ops = Array.from({ length: n }, (_, i): EditOp => [2 * i, 'a', 'b']), text = 'bX'.repeat(n), start = performance.now();
+  const u = OT.undoOps({ cid: 'A', g: 1 }, [{ ver: 1, cid: 'A', undo: { g: 1 }, ops }], text);
+  assert.ok(performance.now() - start < 4000, 'about 0.2 s here; 10 s when each place is composed with all before it');
+  assert.equal(OT.applyOperation(text, u.op), 'aX'.repeat(n));
 });

@@ -580,7 +580,7 @@ fn ssh_large_text_round_trips_without_changing_bom_or_line_endings() {
 }
 
 #[test]
-fn ssh_revert_discards_undo_history_for_the_old_snapshot() {
+fn ssh_revert_is_undone_by_one_undo() {
     let f = Fixture::new("ssh-revert-history");
     let file = f.file("notes.md");
     fs::write(&file, "saved text\n").unwrap();
@@ -592,9 +592,9 @@ fn ssh_revert_discards_undo_history_for_the_old_snapshot() {
     t.keys(":e!\r").wait_for(from, b"Discard edits");
     t.keys("y").wait_for(from, b"new disk version");
     let from = t.out.len();
-    t.keys("u");
-    t.wait_for(from, b"Already at oldest change");
-    ex(&mut t, "(buffer-modified-p)", "#f");
+    t.keys("u").wait_for(from, b"local edit");
+    ex(&mut t, r#"(if (buffer-modified-p) (string-append "undone" "-is-modified") #f)"#, "undone-is-modified");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new disk version\n");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
 

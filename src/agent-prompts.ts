@@ -36,7 +36,7 @@ async function synced(id: string): Promise<EdBuffer> {
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
   Ed.withOrigin('server', () => { b.text = JSON.stringify(value, null, 2) + '\n'; });
-  b.readOnly = true; b.modified = false; Ed.clearUndo(b);
+  b.mode = 'special-mode'; b.evilState = 'motion'; b.readOnly = true; b.modified = false; Ed.clearUndo(b);
   Ed.popToBuffer(b, false); return b;
 }
 const previousMeta = H.bufferMeta;
@@ -106,9 +106,9 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
   if (request.epoch !== chosen.epoch || request.req !== chosen.req || request.kind !== chosen.kind || typeof request.requestKey !== 'string')
     signal('user-error', 'Agent request changed; refresh pending requests');
   const captured = { req: request.req, epoch: request.epoch, requestKey: request.requestKey }, kind = request.kind;
-  if (kind === 'permission') {
-    const previous = L.call('%window-configuration-save');
-    try {
+  const previous = L.call('%window-configuration-save');
+  try {
+    if (kind === 'permission') {
       const check = shown('*Agent Permission Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, request });
       const options: Json[] = request.options || request.event?.options || [];
       if (options.length > 9) signal('user-error', 'This request offers more than nine options; answer it on the hub');
@@ -116,26 +116,29 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       const i = await freshChoice('Permission', choices, check);
       const outcome = i === options.length ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: options[i].optionId };
       await rpc('agent-session-permission', [chosen.sid, { ...captured, outcome }]);
-    } finally { L.call('%window-configuration-restore!', [previous]); }
-  } else if (kind === 'elicitation') {
-    const q = request.request || request.event?.request || request;
-    const origin = q.url ? H.localAgentSessions ? H.localAgentSessions.origin(q.url) : new URL(q.url).origin : undefined;
-    const check = shown('*Agent Elicitation Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, message: q.message, url: q.url, origin, requestedSchema: q.requestedSchema || q.schema });
-    if (q.url) Ed.message(`Agent URL (not opened): ${q.url}`);
-    const action = (['accept', 'decline', 'cancel'] as const)[await freshChoice(q.message || 'Elicitation', [['a', 'Accept'], ['d', 'Decline'], ['c', 'Cancel']], check)];
-    const response: Json = { action };
-    if (action === 'accept' && !q.url) {
-      const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], content: Json = {};
-      for (const [name, field] of Object.entries(schema.properties || {})) {
-        const value = await fieldValue(name, field as Json, required.includes(name)); if (value !== undefined) content[name] = value;
+    } else if (kind === 'elicitation') {
+      const q = request.request || request.event?.request || request;
+      const origin = q.url ? H.localAgentSessions ? H.localAgentSessions.origin(q.url) : new URL(q.url).origin : undefined;
+      const check = shown('*Agent Elicitation Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, message: q.message, url: q.url, origin, requestedSchema: q.requestedSchema || q.schema });
+      if (q.url) Ed.message(`Agent URL (not opened): ${q.url}`);
+      const action = (['accept', 'decline', 'cancel'] as const)[await freshChoice(q.message || 'Elicitation', [['a', 'Accept'], ['d', 'Decline'], ['c', 'Cancel']], check)];
+      const response: Json = { action };
+      if (action === 'accept' && !q.url) {
+        const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], content: Json = {};
+        for (const [name, field] of Object.entries(schema.properties || {})) {
+          const value = await fieldValue(name, field as Json, required.includes(name)); if (value !== undefined) content[name] = value;
+        }
+        response.content = content;
+        // Typed field values are not fresh input: the user confirms the displayed content with a key.
+        const review = shown('*Agent Elicitation Answer*', content);
+        if (!await Ed.yesOrNo('Send these values?', review, true)) { Ed.message('Agent request not answered'); return false; }
       }
-      response.content = content;
-      // Typed field values are not fresh input: the user confirms the displayed content with a key.
-      const review = shown('*Agent Elicitation Answer*', content);
-      if (!await Ed.yesOrNo('Send these values?', review, true)) { Ed.message('Agent request not answered'); return false; }
-    }
-    await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);
-  } else signal('user-error', 'Unknown pending request type');
+      await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);
+    } else signal('user-error', 'Unknown pending request type');
+  } finally {
+    // A buffer killed or a tab left meanwhile cannot come back; that says nothing about the answer.
+    try { L.call('%window-configuration-restore!', [previous]); } catch { /* the windows stay */ }
+  }
   Ed.message('Agent request answered'); return false;
 });
 }

@@ -16,7 +16,7 @@ const native = fileURLToPath(new URL('../native/js/', import.meta.url));
 function transport(image: vm.Context) {
   const inputs = new Map<number, Buffer[]>();
   let next = 0;
-  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, loseRemoval: false, server: '127.0.0.1',
+  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, loseRemoval: false, loseCheck: false, server: '127.0.0.1',
     fault: '' as '' | 'replace-race' | 'no-xattrs' };
   image.crypto = crypto;
   image.__n = {
@@ -76,7 +76,8 @@ if __name__ == '__main__':`), image);
       register(() => { child.stdin.destroy(); child.kill(); }, () => { trace.authorized++; sent = true; child.stdin.end('!'); });
       if (data) { trace.writes++; child.stdin.write(data); } else child.stdin.end();
       const code = await exited;
-      if (data ? sent && trace.loseAck : trace.loseRemoval && command.includes('"remove-recovery"')) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: sent };
+      if (data ? sent && trace.loseAck : trace.loseRemoval && command.includes('"remove-recovery"') ||
+          trace.loseCheck && command.includes('"file-receipt"')) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: sent };
       return { status: 'exited', code, stderr: err, stdoutChunks: chunks, stdoutBytes: size, sshCommitSent: sent };
     },
   };
@@ -157,6 +158,42 @@ for (const mode of ['direct', 'gen'] as const) {
     await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
   });
 
+  test(`${mode}: open SSH buffers move with the file or directory that is renamed`, async t => {
+    const root = await dir(t), sub = path.join(root, 'sub'), one = path.join(root, 'one'), fs = Ed.hooks.remoteFiles;
+    const name = (...p: string[]) => '/ssh:fixture:' + path.join(root, ...p), disk = (...p: string[]) => readFile(path.join(root, ...p), 'utf8');
+    await mkdir(sub); await writeFile(one, 'one'); await writeFile(path.join(sub, 'two'), 'two'); await writeFile(path.join(sub, 'three'), 'three');
+    const a = await visit(one), b = await visit(path.join(sub, 'two')), c = await visit(path.join(sub, 'three')), other = await visit(one + '-not');
+    Ed.insertText(a, 'my '); Ed.insertText(b, 'my ');
+    await fs.rename(name('one'), name('uno'));
+    await writeFile(path.join(sub, 'three'), 'theirs');
+    await fs.rename(name('sub'), name('dir'));
+    assert.deepEqual([a.file, b.file, c.file, other.file], [name('uno'), name('dir', 'two'), name('dir', 'three'), name('one-not')]);
+    assert.equal(a.name, 'uno'); assert.ok(a.modified && b.modified);
+    for (const x of [a, b]) { Ed.setWindowBuffer(x); await save(); assert.equal(x.modified, false); }
+    assert.equal(await disk('uno'), 'my one'); assert.equal(await disk('dir', 'two'), 'my two');
+    // Bytes that no buffer has seen still ask.
+    Ed.insertText(c, 'my '); Ed.setWindowBuffer(c); await reviewedSave();
+    assert.equal(await disk('dir', 'three'), 'my three');
+    assert.deepEqual((await readdir(root)).sort(), ['dir', 'uno', 'uno~']);
+    // So does a file whose permissions somebody changed before the rename.
+    await chmod(path.join(root, 'uno'), 0o600); Ed.insertText(a, 'still ');
+    await fs.rename(name('uno'), name('eins')); Ed.setWindowBuffer(a); await reviewedSave();
+    assert.equal(await disk('eins'), 'my still one');
+  });
+
+  test(`${mode}: a buffer whose SSH file was renamed as the connection broke can still be saved and reverted`, async t => {
+    const root = await dir(t), name = (p: string) => '/ssh:fixture:' + path.join(root, p), fs = Ed.hooks.remoteFiles;
+    await writeFile(path.join(root, 'one'), 'one'); await writeFile(path.join(root, 'two'), 'two');
+    const a = await visit(path.join(root, 'one')), b = await visit(path.join(root, 'two')); Ed.insertText(a, 'my ');
+    trace.loseCheck = true; t.after(() => { trace.loseCheck = false; });
+    await fs.rename(name('one'), name('uno')); await fs.rename(name('two'), name('dos'));
+    trace.loseCheck = false; assert.deepEqual([a.file, b.file], [name('uno'), name('dos')]);
+    Ed.setWindowBuffer(a); await reviewedSave();
+    assert.equal(await readFile(path.join(root, 'uno'), 'utf8'), 'my one'); assert.equal(a.modified, false);
+    await writeFile(path.join(root, 'dos'), 'theirs'); Ed.setWindowBuffer(b); await L.call('revert-buffer', []);
+    assert.equal(b.text, 'theirs');
+  });
+
   test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {
     const root = await dir(t), data = path.join(root, 'multi-frame');
     const text = ('x'.repeat(65531) + '\u{1d11e}\r\n').repeat(17);
@@ -200,6 +237,21 @@ for (const mode of ['direct', 'gen'] as const) {
     await writeFile(replacement, 'original'); await rename(replacement, file);
     await assert.rejects(async () => apply(p, answer), /changed|stale/);
     assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: an SSH revert reads the file put under the name, as one undo step`, async t => {
+    const root = await dir(t), file = path.join(root, 'notes');
+    await writeFile(file, 'original'); const b = await visit(file);
+    Ed.insertText(b, 'local ');
+    await writeFile(file + '.new', 'replacement'); await rename(file + '.new', file);
+    const p = await prepare(b, 'revert');
+    await apply(p, await accept(p, L.call('%buffer-lifecycle-question', [p])));
+    assert.equal(b.text, 'replacement'); assert.equal(b.modified, false);
+    Ed.undoStep(b); assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
+    Ed.redoStep(b); assert.equal(b.text, 'replacement'); assert.equal(b.modified, false);
+    await writeFile(file, Buffer.from('caf\xe9', 'latin1')); await L.call('revert-buffer', []);
+    assert.equal(b.text, 'caf\xe9'); assert.match(Ed.E.echo ?? '', /Reloaded.*; the undo history is gone/);
+    assert.throws(() => Ed.undoStep(b), /oldest change/);
   });
 
   test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, async t => {
@@ -303,6 +355,31 @@ for (const mode of ['direct', 'gen'] as const) {
     await settled('copy after the removal', async () => (await copies()).length);
     await save();
     assert.equal(await readFile(file, 'utf8'), 'one two three '); assert.deepEqual(await copies(), []);
+  });
+
+  test(`${mode}: a recovery copy is written again after a failure, and after somebody deleted it`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const holds = async (text: string) => {
+      for (let i = 0; i < 300; i++) {
+        const [copy] = await copies();
+        if (copy && await readFile(path.join(root, copy), 'utf8') === text) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+      assert.fail(`no recovery copy holds ${text}: ${await copies()} ${Ed.E.echo}`);
+    };
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.fault = ''; });
+    trace.fault = 'no-xattrs'; Ed.insertText(b, 'one ');
+    const failed = () => !!Ed.hooks.look(b, null).extra?.includes('auto-save failed');
+    const until = async (now: boolean) => { for (let i = 0; i < 300 && failed() !== now; i++) await new Promise(r => setTimeout(r, 10)); assert.equal(failed(), now); };
+    await until(true); assert.deepEqual(await copies(), []);
+    trace.fault = '';
+    await holds('one '); await until(false);
+    await rm(path.join(root, (await copies())[0])); Ed.insertText(b, 'two ');
+    await holds('one two ');
+    await save(); assert.deepEqual(await copies(), []); assert.equal(await readFile(file, 'utf8'), 'one two ');
   });
 
   test(`${mode}: a recovery copy that another program went on with after a lost acknowledgement is left alone`, async t => {

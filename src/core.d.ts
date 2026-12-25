@@ -1571,7 +1571,12 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null;
+    replaced: EdReplaced[];
+    /* the blanks a command put on a new line, and how many keys had been typed then: gone again if nothing follows */
+    indented: { text: string; keys: number } | null;
+    /* where C-o left the text, and the state it goes back to */
+    left: { state: 'insert' | 'replace'; at: number; clamped: number; ver: number; line: number; atEnd: boolean } | null } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -1985,6 +1990,8 @@ interface EdApi {
   getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
   setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
   shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
+  takeDiskText(b: EdBuffer, text: string): boolean;
+  revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }): boolean;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
@@ -2128,6 +2135,7 @@ interface EdApi {
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
+  undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
@@ -2661,6 +2669,8 @@ interface EdDiagnosticIdentity { real: string; stamp: string; entry: string; ref
    file they came from: another identity is another file. */
 interface EdFileLines { bytes: Uint8Array; start: number; end: number; size: number; identity: string }
 interface EdHostFiles {
+  /* Only files handed over one by one: nothing else, no directory either, is said to exist. */
+  handedOnly?: true;
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Bounded regular-file read. With EXPECTED, check the opened handle; revision and diskStamp
@@ -3023,6 +3033,8 @@ interface EdInlineImagePlacement { id: number; x: number; y: number; w: number; 
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
   draw(model: EdDisplayModel): void;
+  /* Draw the next model whole: something else may have written to the screen. */
+  repaint?(): void;
   bell?(): void;
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
@@ -3152,6 +3164,8 @@ interface EdDisplayApi {
 /* An Evil range: [beg, end, type]. */
 type EdRange = [beg: number, end: number, type: 'char' | 'inclusive' | 'exclusive' | 'line' | 'block' | string];
 
+/* a character typed in Replace state at AT, over OLD (null: over nothing) */
+interface EdReplaced { at: number; old: string | null }
 interface EdInsertFinish { callback: SchemeProcedure; anchors: EdMarker[]; origin: number }
 
 /* evil-core.ts; evil-ex.ts adds exExecute. */
@@ -3165,6 +3179,7 @@ interface EvilCoreApi {
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
   graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
+  replacedBefore(b: EdBuffer): EdReplaced | undefined;
   firstNonBlank(t: EdText, p: number): number;
   prepareJump(window: EdWindow, buffer: EdBuffer, position: number, fence?: EdBuffer): () => boolean;
   exitVisual(b: EdBuffer): void;

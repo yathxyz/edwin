@@ -246,17 +246,22 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
           (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line
                 evil-visual-char evil-visual-line evil-visual-block))
 
+(define (evil--row-first-non-blank)
+  "Move to the first non-blank character, whose column j and k keep from here."
+  (evil--first-non-blank)
+  (unless (evil-operator-state?) (window-goal-column 'visible (displayed-column-at (point)))))
+
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
   #:type line
   (evil--line-move (or count 1))
-  (evil--first-non-blank))
+  (evil--row-first-non-blank))
 
 (evil-define-motion (evil-previous-line-first-non-blank count)
   "Move up COUNT lines, to the first non-blank character (-)."
   #:type line
   (evil--line-move (- (or count 1)))
-  (evil--first-non-blank))
+  (evil--row-first-non-blank))
 
 (evil-define-motion (evil-next-line-1-first-non-blank count)
   "Move down COUNT - 1 lines, to the first non-blank character (_)."
@@ -327,13 +332,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
       (forward-char 1))))
 
 (define (evil--forward-word-end-1 big)
-  "Move to the end of the next word. With no word before the end of the buffer, stay, so e (and cw, ysw)
-never runs past the last word's end onto the final newline."
+  "Move to the end of the next word. With no word before the end of the buffer, go to its last character, so e
+(and cw, ysw) never runs onto the final newline; in Visual state after it, as at any line end there."
   (let ((start (point)))
     (unless (eobp) (forward-char 1))
     (while (and (not (eobp)) (memv (evil--cls #f big) '(0 3))) (forward-char 1))
     (if (eobp)
-        (goto-char start)
+        (begin
+          (when (and (bolp) (not (bobp))) (goto-char (text--content-end (- (point) 1))))
+          (unless (or (bolp) (evil-visual-state?)) (backward-char 1))
+          (when (< (point) start) (goto-char start)))
         (let ((c (evil--cls #f big)))
           (let loop ((last (point)))
             (forward-char 1)
@@ -360,7 +368,7 @@ never runs past the last word's end onto the final newline."
   "Move to the start of the COUNTth next word (w).
 After an operator, a word at the end of a line stops at the line end, and an empty line
 at the start of the next one, as in Vim."
-  (when (eobp) (signal 'end-of-buffer))
+  (when (and (eobp) (not (evil-operator-state?))) (signal 'end-of-buffer))
   (let ((n (or count 1)))
     (dotimes (i n)
       (let ((start (point)) (line (line-number-at-pos)))
@@ -382,7 +390,7 @@ at the start of the next one, as in Vim."
 (evil-define-motion (evil-forward-word-end count #!optional big)
   "Move to the end of the COUNTth word (e)."
   #:type inclusive
-  (when (>= (+ (point) 1) (point-max)) (signal 'end-of-buffer))
+  (when (and (>= (+ (point) 1) (point-max)) (not (evil-operator-state?))) (signal 'end-of-buffer))
   (dotimes (_ (or count 1)) (evil--forward-word-end-1 big)))
 
 (evil-define-motion (evil-forward-WORD-end count)
@@ -433,7 +441,9 @@ at the start of the next one, as in Vim."
                           ((and repeat till) (grapheme-offset-position p -1 lo))
                           (else p)))
              (hit (buffer-find-string needle entry bound n)))
-        (unless hit (signal 'search-failed needle))
+        (unless hit
+          (unless repeat (set! evil-last-find (list char forward till)))
+          (signal 'search-failed needle))
         (let ((at (grapheme-start-position hit)))
           (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))
         (set! evil-this-type (if forward 'inclusive 'exclusive))
@@ -486,6 +496,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-motion (evil-backward-paragraph count)
   "Move before the start of the COUNTth previous paragraph ({)."
   #:jump
+  (when (bobp) (signal 'beginning-of-buffer))
   (dotimes (_ (or count 1))
     (beginning-of-line)
     (when (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
@@ -610,12 +621,12 @@ With COUNT, move to COUNT percent of the way through the buffer."
               (forward-line 1))))
         (list beg (point) 'line)))))
 
-(evil-define-text-object (evil-inner-word count) "A word, or a run of blanks (iw)." (evil--word-object count #f #f))
-(evil-define-text-object (evil-a-word count) "A word and the blanks after it, or before it at the end of a line (aw)." (evil--word-object count #f #t))
-(evil-define-text-object (evil-inner-WORD count) "A WORD (iW)." (evil--word-object count #t #f))
-(evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-object count #t #t))
-(evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph count #f))
-(evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it, or before it at the end of the text (ap)." (evil--paragraph count #t))
+(evil-define-text-object (evil-inner-word count) "A word, or a run of blanks (iw)." (evil--word-text-object count #f #f))
+(evil-define-text-object (evil-a-word count) "A word and the blanks after it, or before it at the end of a line (aw)." (evil--word-text-object count #f #t))
+(evil-define-text-object (evil-inner-WORD count) "A WORD (iW)." (evil--word-text-object count #t #f))
+(evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-text-object count #t #t))
+(evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph-text-object count #f))
+(evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it, or before it at the end of the text (ap)." (evil--paragraph-text-object count #t))
 (evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-text-object #\( #\) count #f))
 (evil-define-text-object (evil-a-paren count) "The text with its ( and ) (a( or ab)." (evil--pair-text-object #\( #\) count #t))
 (evil-define-text-object (evil-inner-bracket count) "The text inside [ and ] (i[)." (evil--pair-text-object #\[ #\] count #f))
@@ -624,12 +635,12 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-curly count) "The text with its { and } (a{ or aB)." (evil--pair-text-object #\{ #\} count #t))
 (evil-define-text-object (evil-inner-angle count) "The text inside < and > (i<)." (evil--pair-text-object #\< #\> count #f))
 (evil-define-text-object (evil-an-angle count) "The text with its < and > (a<)." (evil--pair-text-object #\< #\> count #t))
-(evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes (i\"): in Lisp the string point is in, else the next on this line." (evil--quote-object #\" #f))
-(evil-define-text-object (evil-a-double-quote count) "A double-quoted string and the blanks after it (a\")." (evil--quote-object #\" #t))
-(evil-define-text-object (evil-inner-single-quote count) "The text inside single quotes on this line (i')." (evil--quote-object #\' #f))
-(evil-define-text-object (evil-a-single-quote count) "A single-quoted string and the blanks after it (a')." (evil--quote-object #\' #t))
-(evil-define-text-object (evil-inner-back-quote count) "The text inside backquotes on this line (i`)." (evil--quote-object #\` #f))
-(evil-define-text-object (evil-a-back-quote count) "A backquoted string and the blanks after it (a`)." (evil--quote-object #\` #t))
+(evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes (i\"): in Lisp the string point is in, else the next on this line." (evil--quote-text-object #\" #f))
+(evil-define-text-object (evil-a-double-quote count) "A double-quoted string and the blanks after it (a\")." (evil--quote-text-object #\" #t))
+(evil-define-text-object (evil-inner-single-quote count) "The text inside single quotes on this line (i')." (evil--quote-text-object #\' #f))
+(evil-define-text-object (evil-a-single-quote count) "A single-quoted string and the blanks after it (a')." (evil--quote-text-object #\' #t))
+(evil-define-text-object (evil-inner-back-quote count) "The text inside backquotes on this line (i`)." (evil--quote-text-object #\` #f))
+(evil-define-text-object (evil-a-back-quote count) "A backquoted string and the blanks after it (a`)." (evil--quote-text-object #\` #t))
 
 (define (evil--join beg count raw)
   "Join COUNT lines starting at BEG. RAW retains indentation and inserts no spaces."
@@ -837,19 +848,23 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
                   ;; Within the indentation, what follows point goes to the new line by itself.
                   (if (< column (string-length blanks)) (substring blanks 0 column) blanks)))
         (prefix (lisp-newline-prefix))
-        (pair (evil--between-pair?)))
+        (pair (evil--between-pair?)) (start #f))
+    (evil--drop-indentation)
+    (set! start (point))
     (cond ((lisp-buffer?) (%insert-line-break) (insert prefix) (lisp-indent-line))
           ((syntax-indent-line)
            (let ((end (point)))
              (skip-chars-backward " \t")
              (delete-region (point) end))
+           (set! start (point))
            (%insert-line-break)
            (unless (syntax-indent-line #t) (insert indent))
            (when pair
              (%insert-line-break 1 #t)
              (save-excursion (forward-line 1) (syntax-indent-line))
              (syntax-indent-line)))
-          (else (%insert-line-break) (insert indent)))))
+          (else (%insert-line-break) (insert indent)))
+    (evil--line-opened start)))
 
 (evil-define-command (evil-insert count)
   "Insert before point; COUNT repeats the text (i)."
@@ -883,7 +898,8 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
       (let ((indent (evil--line-indentation)))
         (%insert-line-break)
         (unless (syntax-indent-line) (insert indent))))
-  (evil-insert-state count #t))
+  (evil-insert-state count #t)
+  (evil--line-opened))
 
 (evil-define-command (evil-open-above count)
   "Open a new line above this one and insert there (O)."
@@ -894,7 +910,8 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
     (cond ((lisp-buffer?) (lisp-indent-line))
           ((syntax-indent-line))
           (else (insert indent))))
-  (evil-insert-state count #t))
+  (evil-insert-state count #t)
+  (evil--line-opened))
 
 (evil-define-command (evil-insert-resume count)
   "Insert where Insert state was last left (gi)."
@@ -909,37 +926,50 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
   (evil-replace-state count))
 
 (evil-define-command (evil-delete-backward-word)
-  "Delete the word before point (C-w in Insert state)."
+  "Delete the word before point (C-w in Insert state); in Replace state go back over it."
   (interactive "*")
-  (if (bolp)
-      (unless (bobp) (delete-char -1))
-      (let ((end (point)) (bol (line-beginning-position)))
-        (evil--backward-word-begin-1 #f)
-        (delete-region (max bol (point)) end))))
+  (let ((beg (save-excursion (evil--backward-word-begin-1 #f) (point))))
+    (cond ((evil-replace-state?) (evil--replace-back-to beg))
+          ((bobp))
+          ((bolp) (delete-char -1))
+          (else (delete-region (max beg (line-beginning-position)) (point))))))
+
+(define (evil--replace-back-to beg)
+  (while (< beg (point)) (evil-replace-backspace)))
 
 (evil-define-command (evil-delete-back-to-indentation)
-  "Delete from point back to the indentation (C-u in Insert state)."
+  "Delete from point back to the indentation, within it to the start of the line, and there the line break
+(C-u in Insert state); in Replace state go back over the text."
   (interactive "*")
-  (let ((end (point)))
-    (evil--first-non-blank)
-    (when (>= (point) end) (beginning-of-line))
-    (delete-region (point) end)))
+  (let* ((text (save-excursion (evil--first-non-blank) (point)))
+         (beg (cond ((< text (point)) text)
+                    ((bolp) (max (point-min) (- (point) 1)))
+                    (else (line-beginning-position)))))
+    (cond ((evil-replace-state?) (evil--replace-back-to beg))
+          ((bobp))
+          ((bolp) (delete-char -1))
+          (else (delete-region beg (point))))))
+
+(define (evil--shift-while-typing steps)
+  "Move this line's indentation STEPS whole multiples of evil-shift-width, point with it."
+  (let* ((beg (line-beginning-position)) (from-end (- (line-end-position) (point)))
+         (old (save-excursion (evil--first-non-blank) (- (displayed-column-at (point)) (displayed-column-at beg))))
+         (part? (and (negative? steps) (positive? (modulo old evil-shift-width))))
+         (new (max 0 (* evil-shift-width (+ (quotient old evil-shift-width) steps (if part? 1 0))))))
+    (if (evil--empty-line?)
+        (insert (indent--padding 0 new))
+        (indent--shift beg (line-end-position) (- new old) #f))
+    (goto-char (max (line-beginning-position) (- (line-end-position) from-end)))))
 
 (evil-define-command (evil-shift-right-line count)
-  "Indent this line while typing (C-t in Insert state)."
+  "Indent this line to the next multiple of evil-shift-width while typing (C-t in Insert state)."
   (interactive "<c>")
-  (let ((from-end (- (line-end-position) (point))))
-    (if (= (line-beginning-position) (text--content-end (line-end-position)))
-        (insert (indent--padding 0 (* (or count 1) evil-shift-width)))
-        (evil--shift (line-beginning-position) (line-end-position) count #t))
-    (goto-char (- (line-end-position) from-end))))
+  (evil--shift-while-typing (or count 1)))
 
 (evil-define-command (evil-shift-left-line count)
-  "Unindent this line while typing (C-d in Insert state)."
+  "Unindent this line to the multiple of evil-shift-width before while typing (C-d in Insert state)."
   (interactive "<c>")
-  (let ((from-end (- (line-end-position) (point))))
-    (evil--shift (line-beginning-position) (line-end-position) count #f)
-    (goto-char (max (line-beginning-position) (- (line-end-position) from-end)))))
+  (evil--shift-while-typing (- (or count 1))))
 
 ;;;; Surround: ys ds cs, and S in Visual state
 

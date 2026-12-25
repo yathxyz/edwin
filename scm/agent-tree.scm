@@ -48,7 +48,7 @@
   (notice agent-tree--notice agent-tree--notice!)
   (items agent-tree--items agent-tree--items!)          ; the nodes shown, in order
   (new agent-tree--new agent-tree--new!)                ; entries that came while point was not on the last node
-  (mail agent-tree--mail agent-tree--mail!)             ; #(REACHABLE? REASON RECEIPTS), or why there is none, or #f
+  (mail agent-tree--mail agent-tree--mail!)             ; the last #(REACHABLE? REASON RECEIPTS) that Workbench gave, or #f
   (sent agent-tree--sent agent-tree--sent!)             ; (NAME . RECEIPT) for messages sent to helpers from here
   (search agent-tree--search agent-tree--search!)       ; (WORDS . FOLDS): what n looks for, and the folds before it opened any
   (fault agent-tree--fault agent-tree--fault!)
@@ -487,8 +487,7 @@
     (define (top)
       (let* ((h (agent-tree--head t)) (state (agent-state-words (vector-ref h 2))) (trail (map car (vector-ref h 4))) (mail (agent-tree--mail t))
              ;; Why messages cannot be read is said when one is written.
-             (deaf (cond ((and (vector? mail) (not (vector-ref mail 0))) (string-append "Messages cannot reach this agent: " (or (vector-ref mail 1) "Workbench gives no reason")))
-                         (else #f))))
+             (deaf (and mail (not (vector-ref mail 0)) (string-append "Messages cannot reach this agent: " (or (vector-ref mail 1) "Workbench gives no reason")))))
         (emit! "top" 0 'top #f '() (list (agent-tree--name t) (vector-ref h 1) state trail (agent-tree--notice t) deaf (null? (agent-tree--tops t)))
                (lambda ()
                  (append (title '() (agent-tree--name t) 'ba-title 4 (append (if (vector-ref h 1) (list (dim (string-append "  " (vector-ref h 1)))) '()) (list "  " state)))
@@ -678,7 +677,7 @@
                              (vector (vector-ref r 0) (vector-ref r 1) (vector-ref r 2) (vector-ref r 3) '#(lost #f) #f)))
                       old)
           new))
-(define (agent-tree--receipts t) (let ((m (agent-tree--mail t))) (if (vector? m) (vector-ref m 2) '())))
+(define (agent-tree--receipts t) (let ((m (agent-tree--mail t))) (if m (vector-ref m 2) '())))
 ;; Whether the row N is the message of receipt R in the agent's own record: it has all its words, or was cut within them.
 (define (agent-receipt--said? r n)
   (let ((sent (agent-tree--one-line (vector-ref r 1))) (said (agent-tree--one-line (agent-tree--says n))))
@@ -700,14 +699,13 @@
     (and (not (cdr told)) (or (agent-receipt-waiting? r) (> (vector-ref r 2) (* 1000 (- (current-time) 3600)))))))
 (define (agent-tree--mail-take! t answer)
   (let ((before (agent-tree--mail t)))
-    (agent-tree--mail! t (if (string? answer) answer
-                             (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2)))))
+    (agent-tree--mail! t (vector (vector-ref answer 0) (vector-ref answer 1) (agent-receipt--merge (agent-tree--receipts t) (vector-ref answer 2))))
     ;; A receipt stops being shown with time.
     (unless (and (null? (agent-tree--receipts t)) (equal? before (agent-tree--mail t))) (agent-tree--render! t #f #t))))
+;; Without an answer what is held stays, so that a message forgotten meanwhile is told to be so.
 (define (agent-tree--mail-later t)
-  (agent-read-later (agent-tree--agent t) 'messages (lambda (answer) (when (agent-tree--live? t) (agent-tree--mail-take! t answer)))))
-;; Say in the echo area what becomes of receipt R for AGENT, and give each change to TOLD, until it is settled or
-;; Workbench does not answer.
+  (agent-read-later (agent-tree--agent t) 'messages (lambda (answer) (when (and (vector? answer) (agent-tree--live? t)) (agent-tree--mail-take! t answer)))))
+;; Say in the echo area what becomes of receipt R for AGENT, and give each change to TOLD, until it is settled.
 (define (agent-receipt--watch agent r told)
   (define (tell r) (told r) (message "Message to ~a: ~a" (agent-name agent) (car (agent-receipt-words r))))
   (define (ask r left)
@@ -717,10 +715,9 @@
        (agent-read-later
         agent 'messages
         (lambda (answer)
-          (unless (string? answer)
-            (let ((now (or (find (lambda (n) (agent-receipt--same? n r)) (agent-receipt--merge (list r) (vector-ref answer 2))) r)))
-              (unless (equal? (agent-receipt-words r) (agent-receipt-words now)) (tell now))
-              (when (and (agent-receipt-waiting? now) (> left 0)) (ask now (- left 1))))))))))
+          (let ((now (or (and (vector? answer) (find (lambda (n) (agent-receipt--same? n r)) (agent-receipt--merge (list r) (vector-ref answer 2)))) r)))
+            (unless (equal? (agent-receipt-words r) (agent-receipt-words now)) (tell now))
+            (when (and (agent-receipt-waiting? now) (> left 0)) (ask now (- left 1)))))))))
   (tell r) (ask r 300))
 (define agent-tree--read-only "This Edwin may only read agents: agentHub in edit.json does not set steer")
 ;; Write a message to AGENT in a window below, unless none can reach it now.
@@ -1167,6 +1164,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
 ;;; Search, in what is folded and what is not loaded too. A hit opens what it is in; going on to the next one closes
 ;;; that again, and doing anything else there keeps it open.
 (define (agent-tree--folds-back! t saved)
+  (agent-tree--drop! t) ; a hit still being read would open its folds and take point after this
   (hash-table-clear! (agent-tree--folds t))
   (for-each (lambda (e) (hash-table-set! (agent-tree--folds t) (car e) (cdr e))) saved))
 (define (agent-tree--saved-folds t) (hash-table->alist (agent-tree--folds t)))

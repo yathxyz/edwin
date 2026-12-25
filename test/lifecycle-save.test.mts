@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
 const { ed, Ed, E, L, ev, files } = await excerptFixture({ checkedFiles: true });
+const kind = (p: string) => { const s = statSync(p, { throwIfNoEntry: false }); return s && { kind: s.isDirectory() ? 'dir' : 'file' }; };
+Ed.host.files.tree = { entry: kind, mkdir: (p: string) => mkdirSync(p, { recursive: true }) };
 ev('(global-auto-revert-mode 0)');
 function visit(file: string) {
   const b = L.call('find-file', [file]); Ed.setWindowBuffer(b); ev('(evil-emacs-state)');
@@ -146,4 +148,78 @@ test('a later dirty generation revokes dispatch and a delayed receipt cannot mar
     assert.ok(b.modified);
     assert.equal(readFileSync(file, 'utf8'), dispatched ? 'local original' : 'original');
   }
+});
+
+test('a file in a directory that does not exist is visited as new, and saving asks before it makes the directory', async () => {
+  const file = files.resolve('nodir/deeper/new.txt'), dir = files.resolve('nodir');
+  for (const command of ['find-file', 'evil-edit']) {
+    L.call(command, command === 'find-file' ? [file] : [file, false]);
+    assert.equal(E.current.file, file); assert.match(E.echo, /New file.*deeper does not exist/);
+    L.call('kill-buffer', [E.current]); assert.equal(Ed.bufferAtFile(file, false), null);
+  }
+  const b = visit(file);
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /deeper does not exist/);
+  await ed.keys('n'); assert.equal(existsSync(dir), false); assert.ok(b.modified);
+  await ed.keys('C-x C-s'); await ed.keys('y'); assert.match(E.echo, /Wrote/);
+  assert.equal(readFileSync(file, 'utf8'), 'local '); assert.equal(b.modified, false);
+  Ed.insertText(b, 'more '); await ed.keys('C-x C-s');
+  assert.equal(readFileSync(file, 'utf8'), 'local more ');
+});
+
+test('a frame that has only the files handed over to it saves and closes them, and refuses others', async t => {
+  const file = files.resolve('handed.txt'), fresh = files.resolve('handed-new.txt'), plain = Ed.host.files;
+  writeFileSync(file, 'one\n');
+  const reach = (name: string) => { if (name !== file && name !== fresh) throw new Error('a file of this machine'); return name; };
+  Ed.host.files = { ...plain, handedOnly: true, exists: (name: string) => [file, fresh].includes(name) && plain.exists(name),
+    readWithRevision: (name: string, ...rest: unknown[]) => plain.readWithRevision(reach(name), ...rest),
+    readDisk: (name: string, ...rest: unknown[]) => plain.readDisk(reach(name), ...rest),
+    tree: { entry: () => null, mkdir() { throw new Error('a file of this machine'); } } };
+  t.after(() => { Ed.host.files = plain; });
+  for (const [name, text] of [[file, 'local one\n'], [fresh, 'local ']]) {
+    const b = visit(name);
+    await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', '');
+    assert.equal(readFileSync(name, 'utf8'), text); assert.equal(b.modified, false);
+    L.call('kill-buffer', [b]); assert.equal(Ed.bufferLive(b), false);
+  }
+  assert.throws(() => L.call('find-file', [files.resolve('elsewhere/x')]), /Cannot read.*a file of this machine/);
+});
+
+test('a file that appears in the missing directory before the save is not overwritten unseen', async t => {
+  const dir = files.resolve('appears'), file = files.resolve('appears/x.txt');
+  // The desktop program reads and checks files on another thread.
+  Ed.host.files.readForVisit = async (name: string) => files.readWithRevision(name);
+  Ed.host.files.diskStateAsync = async (name: string, hint?: EdDiskFileRevision) => files.diskState(name, false, hint);
+  t.after(() => { delete Ed.host.files.readForVisit; delete Ed.host.files.diskStateAsync; });
+  await L.call('find-file', [file]); assert.match(E.echo, /appears does not exist/);
+  const b = visit(file), theirs = () => { mkdirSync(dir, { recursive: true }); writeFileSync(file, 'theirs'); };
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /does not exist/);
+  theirs(); await ed.keys('y');
+  assert.equal(readFileSync(file, 'utf8'), 'theirs'); assert.ok(b.modified);
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /already exists/);
+  await ed.keys('y'); assert.equal(readFileSync(file, 'utf8'), 'local ');
+});
+
+test('a file whose directory was deleted and made again is saved after a review', async () => {
+  const dir = files.resolve('remade'), file = files.resolve('remade/x.txt');
+  for (const disk of ['same bytes', 'other bytes', null]) {
+    mkdirSync(dir); writeFileSync(file, 'same bytes');
+    const b = visit(file);
+    renameSync(dir, dir + '-old'); mkdirSync(dir);
+    if (disk !== null) writeFileSync(file, disk);
+    await ed.keys('C-x C-s'); assert.match(E.prompt, /directory that has been replaced/);
+    assert.equal(/other contents/.test(E.prompt), disk === 'other bytes');
+    await ed.keys('n'); assert.equal(existsSync(file) ? readFileSync(file, 'utf8') : null, disk); assert.ok(b.modified);
+    await ed.keys('C-x C-s'); await ed.keys('y');
+    assert.match(b.text, /local/); assert.equal(readFileSync(file, 'utf8'), b.text); assert.equal(b.modified, false);
+    assert.equal(readFileSync(dir + '-old/x.txt', 'utf8'), 'same bytes');
+    Ed.insertText(b, 'more '); await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', '');
+    assert.match(b.text, /more/); assert.equal(readFileSync(file, 'utf8'), b.text);
+    L.call('kill-buffer', [b]); rmSync(dir, { recursive: true }); rmSync(dir + '-old', { recursive: true });
+  }
+  // A link in the new directory leads to a file that the question would not name.
+  const target = files.resolve('linked.txt');
+  mkdirSync(dir); writeFileSync(file, 'same bytes'); writeFileSync(target, 'same bytes');
+  const b = visit(file); renameSync(dir, dir + '-old'); mkdirSync(dir); symlinkSync(target, file);
+  await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', ''); assert.match(E.echo, /identity changed/);
+  assert.equal(readFileSync(target, 'utf8'), 'same bytes'); assert.ok(b.modified);
 });

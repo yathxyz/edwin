@@ -143,6 +143,18 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.Ed.lineNoB(s.list(), s.list().pt), s.lines().length - 1); assert.match(s.E.echo, /point hook broke/);
   });
 
+  test(`${mode}: an update keeps the column, so a narrow window can show the right-hand columns while agents run`, async t => {
+    const s = await setup(t, mode, hub => { at(hub.add('first'), 2); at(hub.add('second'), 1); });
+    await s.open();
+    const b = s.list(), column = () => b.pt - s.Ed.lineStartB(b, s.Ed.lineNoB(b, b.pt)), end = (line: number) => s.lines()[line - 1].length;
+    s.point(s.at('second')); b.pt += 40;
+    const moved = s.fake.sessions.get('second')!; moved.updatedAt = 100; s.owner.event('session', moved); await s.settle();
+    assert.match(s.lines()[s.Ed.lineNoB(b, b.pt) - 1], /^second/); assert.equal(column(), 40);
+    // Nor does it leave the line when that gets shorter.
+    s.L.evalText(`(define (agent-sessions-row-layout row) (vector 'active 0 (list (vector-ref row 0) "" "" "" "" "" "")))`); s.Ed.feedKey('e'); await s.settle();
+    assert.match(s.lines()[s.Ed.lineNoB(b, b.pt) - 1], /^second/); assert.ok(column() <= end(s.Ed.lineNoB(b, b.pt)));
+  });
+
   test(`${mode}: what Scheme is given and what it returns are bounded`, async t => {
     const s = await setup(t, mode, hub => {
       for (let i = 0; i < 100; i++) at(hub.add(`r${i}`), i);

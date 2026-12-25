@@ -628,7 +628,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
               marker = new Ed.Marker(legacyChat, at, 'after').set(legacyChat, at);
               appendAt(marker!, `${at ? '\n\n' : ''}Assistant (${stream.backend.name}):\n`);
             }
-            if (sessionView) pendingText = chat.begin(sessionView, stream.backend.name);
+            if (sessionView) pendingText = chat.begin(sessionView, stream.backend.name, state.job);
             break;
           case 'text': {
             fragments.push(event.delta);
@@ -868,7 +868,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     destination(value, session) {
       const dest = destinations.get(value);
       if (dest?.kind === 'value') return () => null;
-      if (dest?.kind === 'session-chat' && dest.view.session === session) return () => chat.begin(dest.view, 'External agent');
+      if (dest?.kind === 'session-chat' && dest.view.session === session) return () => chat.begin(dest.view, 'External agent', jobState('External AI').job);
       throw error('External AI needs a value destination or the same session’s chat view');
     },
     message: (text, typed) => typed ? sessions.markTyped(message(intern('user'), text), text) : message(intern('user'), text),

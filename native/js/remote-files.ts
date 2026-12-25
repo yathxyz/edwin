@@ -14,6 +14,8 @@ interface State {
   name: string; authority: string; receipt: Receipt; backedUp: boolean;
   readCoding?: EdFileCoding;
   timer?: number; auto?: string; autoToken?: Version; autoSent?: Partial<CopySent>; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
+  /** Recovery copies that failed since the last good one. */
+  autoFailed?: { times: number; error: string };
 }
 interface CopySent { rope: Rope; format: EdFileFormat | undefined }
 interface RemoteStat { token: Version; dir: boolean }
@@ -46,6 +48,7 @@ function validGrepProof(v: unknown): v is GrepProof {
 const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
   a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
 const states = new WeakMap<EdBuffer, State>();
+const DISCONNECTED = 'SSH disconnected', AUTO_FAILED = 'SSH auto-save failed';
 const connections = new Map<string, Connection>();
 let generation = 0;
 
@@ -71,7 +74,7 @@ const connection = (a: Address) => {
 function offline(a: Address) {
   for (const b of E.buffers) {
     const s = states.get(b);
-    if (s?.authority === a.authority) s.mark = 'SSH disconnected';
+    if (s?.authority === a.authority) s.mark = DISCONNECTED;
   }
   Ed.scheduleRender();
 }
@@ -359,6 +362,7 @@ function use(b: EdBuffer, name: string, { receipt, coding }: { receipt: Receipt;
   Ed.setFileVisitIdentity(b, visitIdentity(s.authority, receipt.identity));
   return s;
 }
+const bufferLabel = (name: string) => printable(address(name).path.split('/').pop() || name);
 async function open(name: string, display: boolean, background: boolean,
     checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
       { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void } |
@@ -397,7 +401,7 @@ async function open(name: string, display: boolean, background: boolean,
       return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
   }
   if (opened) return useExisting(opened);
-  const label = printable(address(name).path.split('/').pop() || name);
+  const label = bufferLabel(name);
   const mode = edit ? Ed.modeFor(name) : undefined;
   if (edit) check();
   const install = (protectHooks?: () => void) => {
@@ -435,8 +439,8 @@ async function open(name: string, display: boolean, background: boolean,
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
 L.defvar('auto-save-default', true, 'Write a private recovery sibling for changed SSH buffers after idle edits.');
 L.defvar('remote-auto-save-delay', 5, 'Seconds after the last edit before auto-saving an SSH buffer.');
-/** The version of our recovery copy. The host is asked for it while autoSent says that a write (of that text) or a
-    removal may or may not have happened. A copy that holds anything else is somebody's who went on in it. */
+/** The version of our recovery copy. The host is asked for it after a failure, while autoSent says that a write (of that
+    text, if any) or a removal may or may not have happened. A copy that holds anything else is somebody's who went on in it. */
 async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
   if (!s.autoSent) return s.autoToken;
   const { meta: { receipt: { token } }, data } = await request<ReadHeader>(ctx, path, 'read');
@@ -452,11 +456,11 @@ async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
   s.autoSent = undefined;
   return s.autoToken = token;
 }
-function armAutoSave(b: EdBuffer, s: State) {
+function armAutoSave(b: EdBuffer, s: State, wait = 1) {
   clearTimeout(s.timer);
   s.timer = undefined;
   if (!L.truthy(L.get('auto-save-default'))) return;
-  const delay = Number(L.get('remote-auto-save-delay'));
+  const delay = Number(L.get('remote-auto-save-delay')) * wait;
   if (!Number.isFinite(delay) || delay <= 0) return;
   s.timer = setTimeout(async () => {
     s.timer = undefined;
@@ -477,12 +481,24 @@ function armAutoSave(b: EdBuffer, s: State) {
         s.autoToken = meta.token;
       } catch (e) {
         if (e instanceof L.SchemeError && e.kind === 'file-outcome-unknown') s.autoSent = sent;
+        else s.autoSent ??= {};
         throw e;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
     });
-    try { await job.promise; }
-    catch (e) { if (job.state !== 'cancelled') { if (s.mark !== 'SSH disconnected') s.mark = 'SSH auto-save failed'; Ed.message(Ed.errorText(e)); Ed.scheduleRender(); } }
-    finally { s.autoJob = undefined; }
+    try {
+      await job.promise;
+      s.autoFailed = undefined;
+      if (s.mark === AUTO_FAILED || s.mark === DISCONNECTED) { s.mark = undefined; Ed.scheduleRender(); }
+    } catch (e) {
+      if (job.state === 'cancelled') return;
+      if (s.mark !== DISCONNECTED) s.mark = AUTO_FAILED;
+      const error = Ed.errorText(e), times = (s.autoFailed?.times ?? 0) + 1;
+      if (s.autoFailed?.error !== error) Ed.message(error);
+      s.autoFailed = { times, error };
+      Ed.scheduleRender();
+      // Again without waiting for an edit, but ever more seldom.
+      if (s.timer === undefined) armAutoSave(b, s, Math.min(2 ** times, 64));
+    } finally { s.autoJob = undefined; }
   }, delay * 1000);
 }
 const prevEdited = H.edited;
@@ -647,7 +663,7 @@ function pinVisit(b: EdBuffer, name: string) {
     } };
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
-  if (old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
+  if (old.route && old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
     signal('file-error', `${printable(name)}: SSH file identity changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
@@ -706,15 +722,15 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
   check();
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  checkLocation(name, old.receipt, r.receipt);
+  if (old.receipt.route && old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
     const now = await fileReceipt(ctx, name, check);
     check();
     if (!sameReceipt(r.receipt, now)) return signal('file-error', 'SSH file changed before reverting');
-    Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
+    const lost = Ed.revertDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
     use(b, name, r);
     await removeRecovery(ctx, old);
-    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);
+    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}${lost ? '; the undo history is gone' : ''}`);
     return false;
   }) };
 }
@@ -730,6 +746,44 @@ async function transfer(op: string, src: string, dst: string, listed?: EdListedF
     return signal('file-outcome-unknown', `SSH rename outcome unknown for ${printable(dst)}; check both paths (${printable(result.uncertain)})`);
   if (listed && result !== to) return signal('file-outcome-unknown', `SSH did not confirm the destination ${printable(dst)}`);
   return result;
+}
+/* Buffers follow the file or directory that is renamed, as they do on this machine. */
+async function rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
+  const from = src.replace(/\/+$/, ''), affected = (name: string) => name === from || name.startsWith(from + '/');
+  const check = (b: EdBuffer, name: string, route = pinnedRoute(name)) =>
+    Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => fileReceipt(ctx, name, route)));
+  // The rename changes a file's version itself: what others changed before can only be seen now.
+  const unchanged = new Set<Receipt>();
+  for (const b of [...E.buffers]) {
+    const s = states.get(b);
+    if (!s || b.file !== s.name || !affected(s.name)) continue;
+    const { name, receipt } = s;
+    try { if (sameReceipt(await check(b, name), receipt)) unchanged.add(receipt); }
+    catch (e) { if (L.isQuit(e)) throw e; }
+  }
+  const to = await transfer('rename', src, dst, listed, register) as string, { authority } = address(src), moved: [b: EdBuffer, s: State][] = [];
+  const follow = (name: string) => affected(name) ? authority + to.replace(/\/+$/, '') + name.slice(from.length) : name;
+  for (const b of E.buffers) {
+    const s = states.get(b), name = s?.name;
+    if (!name || b.file !== name || follow(name) === name) continue;
+    b.file = s.name = follow(name);
+    if (s.auto) s.auto = follow(s.auto);
+    if (b.name === bufferLabel(name) && !Ed.getBuffer(bufferLabel(s.name))) b.name = bufferLabel(s.name);
+    moved.push([b, s]);
+  }
+  for (const [b, s] of moved) {
+    const { name, receipt: old } = s;
+    try {
+      const now = await check(b, name);
+      // What this buffer has not seen is asked about at the save.
+      if (s.receipt === old && s.name === name)
+        s.receipt = unchanged.has(old) && now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
+    } catch (e) {
+      if (s.receipt === old && s.name === name) s.receipt = { ...old, route: '' }; // Not known, so the next save asks.
+      Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`);
+    }
+  }
+  return to;
 }
 type DirectoryStatus = { dir: string; identity: string; truncated: boolean };
 type Key = Pick<EdRemoteEntry, 'name' | 'kind' | 'dir'>;
@@ -852,7 +906,7 @@ const fs: EdRemoteFiles = {
       return signal('file-outcome-unknown', `SSH did not confirm removal of ${printable(name)}`);
     return r;
   },
-  rename: (src, dst, listed, register) => transfer('rename', src, dst, listed, register),
+  rename,
   copy: (src, dst, listed, register) => transfer('copy', src, dst, listed, register),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },

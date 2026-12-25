@@ -865,6 +865,7 @@ const handedTree: Decided<EdHostTree> = {
   list: undefined, probe: undefined, version: undefined, mtime: undefined, checkedListedReads: undefined, readListed: undefined,
 };
 const handedFiles: Decided<EdHostFiles> = {
+  handedOnly: true,
   read: name => read(reach(name)),
   readDisk: (name, coding, known) => readDisk(reach(name), coding, known),
   readWithRevision: (name, coding, known, forExport) => readWithRevision(reach(name), coding, known, forExport),

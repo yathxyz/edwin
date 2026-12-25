@@ -458,3 +458,44 @@ test('V p over every line puts no empty line above and keeps the final newline',
   await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
   await check('one', [1, 0], 'V p', { text: 'before' });
 });
+
+test('a word or a string leaves a Visual block a block, and an empty pair leaves it alone', async () => {
+  const visual = async (text: string, at: [number, number], keys: string, end: [number, number]) => {
+    const b = await check(text, at, keys, { text, at: end });
+    const got = [b.visual, b.mark];
+    await ed.keys('ESC');
+    return got;
+  };
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 1], 'C-v i w', [1, 1]), ['block', 0]);
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 1], 'C-v j i w', [2, 2]), ['block', 1]);
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 0], 'C-v j a w', [2, 2]), ['block', 0]);
+  assert.deepEqual(await visual('"ab" c\n', [1, 2], 'C-v i "', [1, 2]), ['block', 1]);
+  assert.deepEqual(await visual('()\n', [1, 0], 'C-v i (', [1, 0]), ['block', 0]);
+  assert.deepEqual(await visual('()\n', [1, 0], 'V i (', [1, 0]), ['line', 0]);
+});
+
+test('undo of a change far from the cursor goes to the change', async () => {
+  await check('a\nb\nc\nd\nx\n', [1, 0], 'g g : 5 d RET u', { text: 'a\nb\nc\nd\nx\n', at: [5, 0] });
+  await check('a\nb\nc\nd\n', [1, 0], 'g g : 2 d RET u', { text: 'a\nb\nc\nd\n', at: [1, 0] });
+});
+
+test('ESC ends a counted o once when the buffer turned read-only meanwhile', async () => {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b); Ed.insertText(b, '  one\n'); b.pt = 2;
+  await ed.keys('2 o');
+  b.readOnly = true;
+  let keys = 0;
+  const { beforeKey } = Ed.hooks;
+  Ed.hooks.beforeKey = (k: string) => { if (++keys > 20) throw new Error('ESC is typed for ever'); return beforeKey(k); };
+  try { await ed.keys('ESC'); } finally { Ed.hooks.beforeKey = beforeKey; b.readOnly = false; }
+  assert.ok(keys <= 4, `${keys} keys`);
+  assert.equal(E.ins, null);
+  assert.equal(b.text, '  one\n  \n');
+  await ed.keys('x');
+  assert.equal(b.text, '  one\n \n', 'Normal state again');
+});
+
+test('DEL in Replace state takes a CR LF back as one', async () => {
+  await check('ab\r\ncd', [1, 1], 'R RET DEL ESC', { text: 'ab\r\ncd', at: [1, 0] });
+  await check('ab\r\ncd', [1, 1], 'R x RET y DEL DEL DEL ESC', { text: 'ab\r\ncd', at: [1, 0] });
+});

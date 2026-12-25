@@ -286,6 +286,9 @@ test('configured notes parse and grep do not read protected names or existing al
   const grep = { t: 'grep' as const, files, source: 'Ordinary|Fixture', flags: '', excludeLinks: false, max: 10 };
   assert.deepEqual(notes.syncJob(grep).hits.map(hit => hit[0]), [ordinary.id]);
   assert.deepEqual((await notes.job(grep)).hits.map(hit => hit[0]), [ordinary.id]);
+  // A search that nobody waits for any more must not answer the next one.
+  notes.syncPort.postMessage({ ...grep, source: 'Nowhere', jobId: 0 });
+  assert.deepEqual(notes.syncJob(grep).hits.map(hit => hit[0]), [ordinary.id]);
 });
 
 test('configured startup refuses storage aliases before any store write', async t => {
@@ -614,6 +617,113 @@ test('AS-C2: a stale HTTP fallback cannot overwrite a partially received SSE sna
   assert.equal((await listing).value, ROWS);
   const text = JSON.stringify(await rowsOf(c));
   assert.ok(text.includes('current')); assert.ok(!text.includes('obsolete'));
+});
+
+test('a stream that comes back keeps the list and an open transcript as they were until its snapshot is whole', async t => {
+  const { hub, c } = await reviewFixture(t, stub => { stub.add('stays'); stub.add('ends'); });
+  await c.call('agent-sessions'); await untilRows(c, 'connected');
+  const id = (await c.call('agent-session-open', ['stays'])).value as string, seen = async () => [(await rowsOf(c)).rows.map(r => r.sid).sort().join(), (await c.open(id)).meta!.locals.agentState.state];
+  const streams: http.ServerResponse[] = [], handle = hub.handle.bind(hub), ends = JSON.stringify(hub.sessions.get('ends')), late = Promise.withResolvers<void>();
+  let asked = false;
+  hub.handle = async (req, res) => {
+    if (req.url === '/v1/sessions/ends') { asked = true; await late.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(ends); return; }
+    if (req.url !== '/v1/stream') return handle(req, res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
+    res.write('event: hub\ndata: {"status":"up"}\n\n'); streams.push(res);
+  };
+  const cut = () => { for (const res of hub.streams) res.destroy(); };
+  hub.sessions.delete('ends'); cut(); await until(() => streams.length === 1); await sleep(200);
+  assert.deepEqual(await seen(), ['ends,stays', 'idle']);
+  await c.call('agent-sessions'); assert.deepEqual(await seen(), ['ends,stays', 'idle'], 'also when it is asked for meanwhile');
+  // Nor does one that is cut off before its end leave less than was known.
+  cut(); await until(() => streams.length === 2); assert.deepEqual(await seen(), ['ends,stays', 'idle']);
+  const opening = c.call('agent-session-open', ['ends']); await until(() => asked);
+  streams[1].write(`event: session\ndata: ${JSON.stringify(hub.sessions.get('stays'))}\n\nevent: ready\ndata: {}\n\n`);
+  await untilRows(c, 'connected'); assert.deepEqual(await seen(), ['stays', 'idle']);
+  // Nor does its record, read before that end, bring back an agent that is gone.
+  late.resolve(); assert.match(JSON.stringify(await opening), /was removed/); assert.deepEqual(await seen(), ['stays', 'idle']);
+});
+
+test('a hub that restarts leaves the sessions known in the list, marked as offline, until it says which it still has', async t => {
+  const { hub, c } = await reviewFixture(t, stub => { stub.add('stays').state = 'running'; stub.add('ends'); stub.report('told', { title: 'Reported' }); });
+  await c.call('agent-sessions'); await untilRows(c, 'connected');
+  const id = (await c.call('agent-session-open', ['stays'])).value as string;
+  const seen = async () => (await rowsOf(c)).rows.map(r => `${r.sid ?? r.observedId} ${r.state}`).sort().join();
+  const state = async () => (await c.open(id)).meta!.locals.agentState;
+  const shows = async (rows: string) => { for (let i = 0; i < 300 && await seen() !== rows; i++) await sleep(10); assert.equal(await seen(), rows); };
+  const before = await seen(), { epoch } = await state(), told = before.split(',').find(r => r.startsWith('told'))!;
+  assert.equal(before, ['ends idle', 'stays running', told].sort().join());
+  hub.emit('hub', { status: 'down' });
+  await shows(['ends offline', 'stays offline', told].sort().join());
+  assert.equal((await rowsOf(c)).status, 'hub down');
+  assert.deepEqual([(await state()).state, (await state()).epoch, (await state()).steerable], ['offline', epoch, false]);
+  // It is back without one of them, and names the other only later.
+  const stays = hub.sessions.get('stays')!; hub.sessions.delete('ends');
+  hub.emit('hub', { status: 'up' });
+  await shows(['stays offline', told].sort().join());
+  hub.emit('session', stays);
+  await shows(['stays running', told].sort().join());
+  assert.equal((await state()).state, 'running');
+  // The hub says ready only at the start of a stream; the agent can be steered again all the same.
+  await untilRows(c, 'connected'); assert.equal((await state()).steerable, true);
+  // An answer from before it went down once more says nothing about what it has now.
+  const handle = hub.handle.bind(hub), first = Promise.withResolvers<void>(), old = JSON.stringify({ sessions: [stays] });
+  let asked = 0;
+  hub.add('later'); hub.emit('session', hub.sessions.get('later')!);
+  await shows(['later idle', 'stays running', told].sort().join());
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/sessions' || asked++) return handle(req, res);
+    await first.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(old);
+  };
+  hub.emit('hub', { status: 'down' }); hub.emit('hub', { status: 'up' });
+  for (let i = 0; i < 300 && !asked; i++) await sleep(10);
+  hub.emit('hub', { status: 'down' }); await untilRows(c, 'hub down');
+  const second = Promise.withResolvers<void>();
+  const next = hub.handle; hub.handle = async (req, res) => { if (req.url === '/v1/sessions') await second.promise; return next(req, res); };
+  hub.emit('hub', { status: 'up' }); await untilRows(c, 'hub up');
+  first.resolve(); await sleep(200);
+  assert.equal((await rowsOf(c)).status, 'hub up'); await shows(['later offline', 'stays offline', told].sort().join());
+  hub.sessions.delete('later'); hub.emit('session', stays); second.resolve();
+  await untilRows(c, 'connected'); await shows(['stays running', told].sort().join());
+  hub.handle = handle;
+  // Nor does a new stream forget them while the hub behind it is down.
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/stream') return handle(req, res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
+    res.write('event: hub\ndata: {"status":"down"}\n\nevent: ready\ndata: {}\n\n');
+  };
+  for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'hub down');
+  await shows('stays offline');
+  hub.handle = handle;
+  for (const res of hub.streams) res.destroy();
+  await shows(['stays running', told].sort().join());
+});
+
+test('a hub that restarts does not announce again what an agent waited for before', async t => {
+  const { hub, c } = await reviewFixture(t), handle = hub.handle.bind(hub);
+  const announced = () => c.next(m => m.t === 'msg' && !!m.text?.includes('awaits permission')), again = async () => { hub.emit('session', asks); hub.append('marker', { e: 'permission', toolCall: { title: 'Next' } }); return (await announced()).text; };
+  await c.call('agent-sessions'); await untilRows(c, 'connected');
+  const asks = hub.add('asks'); hub.add('marker'); hub.append('asks', { e: 'permission', toolCall: { title: 'First' } });
+  assert.match((await announced()).text, /Agent asks awaits/);
+  // The hub tells which sessions it has before it names them in the stream.
+  hub.emit('hub', { status: 'down' }); await untilRows(c, 'hub down');
+  hub.emit('hub', { status: 'up' }); await untilRows(c, 'connected');
+  assert.match(await again(), /Agent marker awaits/);
+  // And a stream can begin, and be ready, while the hub is down.
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/stream') return handle(req, res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
+    res.write('event: hub\ndata: {"status":"down"}\n\nevent: ready\ndata: {}\n\n');
+  };
+  for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'hub down');
+  assert.match(await again(), /Agent marker awaits/);
+  // Closing the agent's transcript does not answer it.
+  hub.handle = handle; for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'connected');
+  await c.call('agent-session-open', ['asks']); await c.call('kill-buffer', ['name:*Agent: asks*']);
+  assert.match(await again(), /Agent marker awaits/);
 });
 
 test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old transcript and model reads', async t => {
