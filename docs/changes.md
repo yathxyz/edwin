@@ -27,6 +27,8 @@
   text is gone.
 - In a shared buffer an undo that finds nothing left of its change says so, and your older edits stay undoable after another writer
   undoes a change you had deleted.
+- In a shared buffer `u` no longer leaves a letter or word behind that you had replaced by the same one, as with `r` or `cw`, and an
+  undo after a save shows the buffer as changed at once.
 - Saving works again after a `chmod` of the open file or its directory, and unsaved text over a file that something else changed
   can be saved after a review.
 - A file deleted while edwind was not running is reported, and Save makes it again.
