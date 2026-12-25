@@ -355,6 +355,26 @@ for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered f
   assert.equal(readFileSync(c, 'utf8'), 'saved\n');
 });
 
+test('a draft that the visited file no longer holds is recovered beside it', async t => {
+  const { root, journal } = fixture(t), file = path.join(root, 'a.txt');
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, L, recovery, files } = await localEditor('direct', root);
+  t.after(() => recovery.close());
+  const left = () => {
+    const id = randomUUID();
+    writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+    writeFileSync(path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file, stamp: 'older', text: 'draft' }) + '\n');
+  };
+  writeFileSync(file, 'draft'); Ed.setWindowBuffer(L.call('find-file', [file]));
+  Ed.yesOrNo = async () => true;
+  left(); await recovery.offer();
+  assert.equal(journal(), null, 'the file holds the draft'); assert.equal(Ed.getBuffer('*Recovered a.txt*'), null);
+  Ed.yesOrNo = async () => { writeFileSync(file, 'newer text'); return true; };
+  left(); await recovery.offer();
+  assert.equal(Ed.getBuffer('*Recovered a.txt*')?.text, 'draft');
+  assert.equal(journal().text, 'draft'); assert.equal(files.read(file), 'newer text');
+});
+
 test('unsaved edits are offered when a buffer opened unseen is shown, for a deleted file through a link, and stay in its window', async t => {
   const { root } = fixture(t), at = (n: string) => path.join(root, n);
   mkdirSync(at('recovery')); mkdirSync(at('dir'));

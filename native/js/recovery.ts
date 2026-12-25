@@ -187,7 +187,8 @@ async function recover(journal: Journal) {
     try { b = await Ed.openLocalFile(file, false); }
     catch (e) { if (L.isQuit(e)) throw e; }
   }
-  if (b && !b.modified && b.rope.length === text.length && b.text === text) return;
+  // Text that is still what the file holds needs no recovery; the file can have changed under the buffer.
+  if (b && !b.modified && b.disk?.stamp === N.fileStamp(file) && b.rope.length === text.length && b.text === text) return;
   const separate = !b || !current() || !!b.fileFormat?.binary;
   if (separate) {
     const name = `*Recovered ${H.label(file)}*`;
