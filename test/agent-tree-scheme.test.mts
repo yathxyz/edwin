@@ -23,6 +23,7 @@ async function open(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgen
   const tick = async () => { L.evalText('(agent-tree--tick)'); for (let i = 0; i < 5; i++) await s.settle(); };
   await s.open(); s.point(s.at(name)); await press('RET');
   assert.match(E.current.name, /^\*Agent /, E.echo);
+  L.evalText('(cancel-timer agent-tree--timer)'); // On a slow machine it would come between the ticks of a test.
   return { ...s, text, lines, press, find, here, steps, go, tick, tree: () => L.evalText('(agent-tree--here)') as Runtime };
 }
 const long = (tree: FakeTree, turns: number, steps: number) => {
