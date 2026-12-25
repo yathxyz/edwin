@@ -160,10 +160,30 @@ const CAUSES: Record<string, Row[]> = {
     ['‸   a', 'I C-d ESC', ' ‸ a'],
     ['‸', 'o C-t x ESC', '⏎  ‸x'],
   ],
+  'visual text objects choose their kind and start afresh': [
+    ['‸a()', 'V · a (', 'a(‸)', { state: 'visual-char', mark: 1 }],
+    ['‸(a)', 'C-v · i )', '(‸a)', { state: 'visual-char', mark: 1 }],
+    ['‸', 'V · i W', '‸', { state: 'visual-char', mark: 0 }],
+    ['a"a‸"', 'v · 4 % · i "', '‸a"a"', { state: 'visual-char', mark: 3 }],
+    ['a‸ ', 'v · 0 · a W', '‸a ', { state: 'visual-char', mark: 1 }],
+  ],
   'visual: cursor after y and gv': [
     ['‸aa', 'V · E · y', '‸aa'],
     ['‸aa', 'v · i p · y', '‸aa'],
     ['‸\'a', 'v · e · Y', '‸\'a'],
+  ],
+  'visual: iw, aw, ip and ap again take the next one along': [
+    ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
+    ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],
+    ['‸aa bb cc dd⏎', 'v · a w · a w', 'aa bb‸ cc dd⏎', { state: 'visual-char', mark: 0 }],
+    ['aa bb cc d‸d⏎', 'v · 2 h · i w', 'aa bb ‸cc dd⏎', { state: 'visual-char', mark: 10 }],
+    ['a⏎‸b⏎⏎c⏎⏎d⏎', 'v · i p · i p', 'a⏎b⏎‸⏎c⏎⏎d⏎', { state: 'visual-line', mark: 0 }],
+    ['a⏎‸b⏎⏎c⏎⏎d⏎', 'v · a p · a p', 'a⏎b⏎⏎c⏎‸⏎d⏎', { state: 'visual-line', mark: 0 }],
+  ],
+  'visual: a pair or string ahead takes the place of the selection': [
+    ['‸x (ab) y⏎', 'v · e · i (', 'x (a‸b) y⏎', { state: 'visual-char', mark: 3 }],
+    ['‸x (ab) y⏎', 'v · l · l · l · i (', 'x (a‸b) y⏎', { state: 'visual-char', mark: 3 }],
+    ['‸x "ab" y⏎', 'v · l · i "', 'x "a‸b" y⏎', { state: 'visual-char', mark: 3 }],
   ],
 };
 
