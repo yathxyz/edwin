@@ -281,6 +281,33 @@ test('undo and redo that a change hook stops between two places still reach the 
   });
 });
 
+test('what a before-change hook edits during an undo is part of the step, not the undo of the group', async t => {
+  for (const [quits, second] of [[false, false], [false, true], [true, false], [true, true]]) await t.test(`${quits ? 'then it quits' : 'and lets it go on'}, ${second ? 'two places' : 'one place'}`, async st => {
+    const { Ed, L, b, root, history, edits, ack, append } = await replica(st);
+    const acks = () => { while (b.inflight) ack(); }, step = (redo = false) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); acks(); return b.text; };
+    append('abc'); acks();
+    const text = second ? 'aXbYc' : 'aXbc';
+    Ed.E.cmdSeq++; Ed.applyOps(b, second ? [[1, '', 'X'], [3, '', 'Y']] : [[1, '', 'X']], 'local');
+    const { g } = b.inflight.undo; // Not acknowledged yet: what the undo changes waits behind it.
+    L.evalText(`(define (mark . _) (remove-hook! 'before-change-functions mark) (save-excursion (goto-char (point-max)) (insert "!")) ${quits ? '(keyboard-quit)' : ''})
+      (add-hook! 'before-change-functions mark)`);
+    Ed.E.cmdSeq++;
+    if (quits) assert.throws(() => Ed.undoStep(b)); else Ed.undoStep(b);
+    acks();
+    assert.deepEqual(edits.slice(2).map(e => [e.ops, e.undo.of]), quits ? [[[[b.text.length - 1, '', '!']], undefined]] :
+      [[[[text.length, '', '!']], undefined], [second ? [[1, 'X', ''], [2, 'Y', '']] : [[1, 'X', '']], g]]);
+    if (quits) {
+      assert.equal(b.text, text + '!');
+      assert.deepEqual([step(), step(), step()], [text, 'abc', '']);
+      assert.equal(history.current(b), root);
+    } else {
+      assert.equal(b.text, 'abc!');
+      assert.equal(step(true), text);
+      assert.deepEqual([step(), step()], ['abc!', '!']);
+    }
+  });
+});
+
 test('an undo that a change hook refuses, or quits only at its end, is not lost and not half counted', async t => {
   const { Ed, L, b, root, history, edits, ack, append } = await replica(t);
   append('x'); ack();
