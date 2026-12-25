@@ -53,6 +53,13 @@ test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
   await check('ab\n*c\n', [1, 0], ':%s/\\n*c/-/', { text: 'ab\n*-\n' });
 });
 
+test('\\c and \\C count anywhere in a Vim pattern but inside [ ], and \\c before \\C', async () => {
+  await check('A a\n', [1, 0], ':s/\\c[a\\C]/X/', { text: 'X a\n' });
+  await check('A a\n', [1, 0], ':s/\\C[a\\c]/X/', { text: 'A X\n' });
+  await check('A a\n', [1, 0], ':s/\\c\\Ca/X/', { text: 'X a\n' });
+  await check('A a\n', [1, 0], ':s/a\\C/X/', { text: 'A X\n' });
+});
+
 test('\\V and \\M in a Vim pattern make . * [ plain', async () => {
   const text = 'axb a.b\nc[0]* d\n';
   await check(text, [1, 0], ':%s/\\Va.b/-/g', { text: 'axb -\nc[0]* d\n' });
