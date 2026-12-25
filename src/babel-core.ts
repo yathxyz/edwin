@@ -445,14 +445,16 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
       continue;
     }
     let j = i + 1, closer: RegExpExecArray | null = null;
-    for (; j < ls.length; j++) {
+    // A heading ends every block, so the closer of a later one is not taken for the closer of this.
+    for (; j < ls.length && !closer && !/^\*+ /.test(ls[j].text); j++) {
       const end = orgEnd(ls[j].text);
-      if (end?.[2].toLowerCase() === type) { closer = end; break; }
+      if (end?.[2].toLowerCase() === type) closer = end;
     }
+    if (closer) j--;
     const info = /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
     if (info) {
       const lang = info[1].toLowerCase(), attrs: Record<string, AttrValue> = Object.create(null);
-      let error = closer ? '' : 'Unclosed Org source block';
+      let error = closer ? '' : 'Unclosed Org source block (a heading ends it; code has ,* there)';
       if (subtreeHeaders.has('') || subtreeHeaders.has(lang)) error = 'Unsupported inherited Org header arguments';
       const words = tokens(info[2] + ' ' + header); // a #+header: row counts more than the block's own row
       for (let n = 0; n < words.length;) {
@@ -468,7 +470,7 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
         attrs[key.slice(1)] = val;
       }
       const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = ls[j]?.start ?? text.length;
-      const end = ls[j]?.next ?? text.length, contentEnd = fenceContentEnd(text, bodyStart, bodyEnd);
+      const end = closer ? ls[j].next : bodyEnd, contentEnd = fenceContentEnd(text, bodyStart, bodyEnd);
       const openToken = begin + open[1].length, closeToken = bodyEnd + (closer?.[1].length ?? 0);
       const read = bodyReader(text, ls, i, j, !!closer, attrs.tangle === undefined ? undefined : maps, '', undefined, true);
       under.push(headings.length - 1);
@@ -481,7 +483,7 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
           return read();
         } });
     }
-    id = null; header = ''; headerStart = undefined; i = j;
+    id = null; header = ''; headerStart = undefined; i = closer ? j : j - 1;
   }
   const words = new Set(todo.length ? todo : ['TODO', 'DONE']);
   let inactive = 0; // the level of the COMMENT or ARCHIVE subtree, which Org does not export

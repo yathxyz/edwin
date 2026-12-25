@@ -60,6 +60,14 @@ test('bounded selected planning also charges references that expand to nothing',
   assert.equal(index.project('b')?.text, '\n', 'a later selection gets its own budget');
 });
 
+test('A heading ends an Org source block that has no closer, and the block below it stays its own', () => {
+  const plan = (text: string) => EdBabelCore.babelTanglePlan({ text, base: 'n', sourceName: 'n.org' }) as { files?: [string, string][]; error?: string };
+  const next = '* Next\n#+begin_src sh :tangle two.sh\necho two\n#+end_src\n';
+  assert.deepEqual(plan('#+begin_src sh\necho one\n' + next).files, [['two.sh', 'echo two\n']]);
+  const open = plan('#+begin_src sh :tangle one.sh\necho one\n' + next);
+  assert.match(open.error ?? '', /Unclosed Org source block/); assert.equal(open.files, undefined);
+});
+
 test('Org :tangle preview discovers named text; CRLF, repeated prefixes and separators have exact origins', () => {
   const b = Ed.getBufferCreate('literal.org'); b.text = org;
   assert.equal(L.S.write(L.call('tangle-target-names', [b, 'literal'])), '("words.txt")');
