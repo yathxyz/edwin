@@ -434,6 +434,10 @@ async function open(name: string, display: boolean, background: boolean,
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
 L.defvar('auto-save-default', true, 'Write a private recovery sibling for changed SSH buffers after idle edits.');
 L.defvar('remote-auto-save-delay', 5, 'Seconds after the last edit before auto-saving an SSH buffer.');
+/** The version of our recovery copy: asked for again after a write whose outcome is unknown. */
+async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
+  return s.autoToken === undefined ? (await request<RemoteStat>(ctx, path, 'stat')).meta.token : s.autoToken;
+}
 function armAutoSave(b: EdBuffer, s: State) {
   clearTimeout(s.timer);
   s.timer = undefined;
@@ -447,14 +451,18 @@ function armAutoSave(b: EdBuffer, s: State) {
     if (!s.auto) {
       const a = address(s.name), suffix = crypto.randomUUID();
       s.auto = `${parent(s.name).replace(/\/$/, '')}/#${a.path.split('/').pop()}.${suffix}#`;
+      s.autoToken = null;
     }
     const path = s.auto;
     const job = s.autoJob = remoteJob(`Recovering ${printable(s.name)}`, b, false, async ctx => {
       let input: number | undefined;
       try {
         input = await prepare(ctx, b, 0, b.rope.length, b.fileFormat);
-        const { meta } = await request<{ token: string }>(ctx, path, 'auto-save', [s.autoToken ?? null], input);
+        const { meta } = await request<{ token: string }>(ctx, path, 'auto-save', [await recoveryToken(ctx, s, path)], input);
         s.autoToken = meta.token;
+      } catch (e) {
+        if (e instanceof L.SchemeError && e.kind === 'file-outcome-unknown') s.autoToken = undefined;
+        throw e;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
     });
     try { await job.promise; }
@@ -475,9 +483,9 @@ async function removeRecovery(ctx: EdJobContext, s?: State) {
   try { await s.autoJob?.promise; } catch (e) { /* already reported */ }
   ctx.throwIfCancelled();
   const path = s.auto;
-  if (!path || !s.autoToken) return;
+  if (!path || s.autoToken === null) return;
   try {
-    await request(ctx, path, 'remove-recovery', [s.autoToken]);
+    await request(ctx, path, 'remove-recovery', [await recoveryToken(ctx, s, path)]);
     s.auto = undefined; s.autoToken = undefined;
   } catch (e) { if (!ctx.cancelled) Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
 }
