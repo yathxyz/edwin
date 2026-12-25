@@ -174,7 +174,8 @@
                       (line (save-excursion (goto-char z) (line-beginning-position))))
                  (if (and (eqv? (char-after beg) #\newline) (> line beg)
                           (save-excursion (goto-char line) (skip-chars-forward " \t" z) (= (point) z)))
-                     (list (+ beg 1) line 'line)
+                     ;; Between brackets on neighbouring lines there is no line to take.
+                     (list (+ beg 1) line (if (= line (+ beg 1)) 'exclusive 'line))
                      (list beg z 'exclusive))))))))
 
 (define (evil--pair-text-object open close count outer)

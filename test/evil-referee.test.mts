@@ -50,6 +50,10 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸bcd⏎e⏎efg⏎', 'C-v · j · d', 'a‸cd⏎e⏎efg⏎'],
     ['a‸bcd⏎e⏎efg⏎', 'C-v · j · c Z ESC', 'a‸Zcd⏎eZ⏎efg⏎'],
   ],
+  'an empty pair over two lines has no line inside': [
+    ['f {‸⏎}⏎', 'd i {', 'f {⏎‸}⏎'],
+    ['(‸⏎)', 'd i (', '(⏎‸)'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
