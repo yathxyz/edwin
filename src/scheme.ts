@@ -2961,11 +2961,11 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const loop = (frame: SchFrame, env: SchFrame | null, out: SchemeValue[]): SchFrame | null => {
           for (;;) {
             if (test(frame) !== false) { out[0] = result(frame); return null; }
-            if (checkpoint()) return frame;
             cmds(frame);
             const next = new Array(inner.size); next[0] = env;
             for (let i = 0; i < steps.length; i++) next[i + 1] = steps[i] ? steps[i]!(frame) : frame[i + 1];
             frame = next;
+            if (checkpoint()) return frame;   // here, so that no test runs twice
           }
         };
         return function* (env) {
