@@ -42,3 +42,10 @@
          (q (make-parameter 'outside (lambda (x) (if (eq? x 'bad) (raise 'raised) x))))
          (r (guard (e (#t e)) (parameterize ((p 'inside) (q 'bad)) 'entered))))
     (list r (p) (q))))
+
+(check "an escape after its call has ended is an error that a guard sees"
+  '(control-error 5)
+  (let ((saved #f))
+    (list (begin (call/cc (lambda (k) (set! saved k) 1))
+                 (guard (e (#t (condition-type/name (condition/type e)))) (saved 2)))
+          (call/cc (lambda (k) (dynamic-wind (lambda () #f) (lambda () (k 1)) (lambda () (k 5))))))))

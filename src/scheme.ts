@@ -3946,10 +3946,18 @@ D('hash-table-copy', 'table', 'A copy with the same key comparison.', ([t]) => {
 pred('procedure?', x => typeof x === 'function' || x instanceof Param);
 D('values', '. xs', 'Return several values.', a => a.length === 1 ? a[0] : new Values(a));
 D('call-with-values', 'producer consumer', 'Call CONSUMER with the values PRODUCER returns.', ([p, c]) => { const v = callProc(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
+interface EscapeTag { thread: ThreadState | null }
+/* A procedure that returns from the call/ec that owns TAG, while that call runs in this thread. */
+const escapeProcedure = (tag: EscapeTag) => named(args => {
+  if (tag.thread !== TS) throw new SchemeError('control-error', tag.thread ? 'The call this escape returns from is in another thread' : 'The call this escape returns from has ended');
+  throw new Escape(tag, args);
+}, 'escape');
 D('call/ec', 'f', 'Call F with an escape procedure that returns from this call.', ([f]) => {
-  const tag = {}; const k = named(args => { throw new Escape(tag, args); }, 'escape');
+  const tag: EscapeTag = { thread: TS };
   const s = sp;
-  try { return callProc(f, [k]); } catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  try { return callProc(f, [escapeProcedure(tag)]); }
+  catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  finally { tag.thread = null; }
 });
 gdef('call-with-escape-continuation', gref('call/ec'));
 gdef('call-with-current-continuation', gref('call/ec'));
@@ -4470,9 +4478,11 @@ G('hash-table-update!', function* ([t, k, f, d]) { const cur = ht(t).get(k); if 
 G('hash-table-update!/default', function* ([t, k, f, d]) { const cur = ht(t).get(k); (t as Map<SchemeValue, SchemeValue>).set(k, yield* applyG(f, [cur === undefined ? d : cur])); return UNSPEC; });
 G('call-with-values', function* ([p, c]) { const v = yield* applyG(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
 G('call/ec', function* ([f]) {
-  const tag = {}; const k = named(args => { throw new Escape(tag, args); }, 'escape');
+  const tag: EscapeTag = { thread: TS };
   const s = sp;
-  try { return yield* applyG(f, [k]); } catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  try { return yield* applyG(f, [escapeProcedure(tag)]); }
+  catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
+  finally { tag.thread = null; }
 });
 G('dynamic-wind', function* ([b, t, a]) {
   yield* applyG(b, []);
