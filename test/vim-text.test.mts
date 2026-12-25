@@ -258,3 +258,7 @@ test('C-a keeps leading zeros, counts in hexadecimal and binary, and takes no nu
   await check('007\n', [1, 0], '8 g -', { text: '-001\n' });
   await check('5 a 7\n', [1, 1], 'C-a', { text: '5 a 8\n', at: [1, 4] });
 });
+
+test('` . goes to the first change of a buffer', async () => {
+  await check('one\ntwo\nsix\n', [1, 1], 'x G ` . x', { text: 'o\ntwo\nsix\n' });
+});

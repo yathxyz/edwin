@@ -1013,6 +1013,7 @@ function guardVisual(b: EdBuffer) {
 }
 let jumpFrom: { window: EdWindow; b: EdBuffer; pt: number; place: JumpPoint } | null = null;
 H.preCommand = (def, b) => {
+  b._lastVer ??= b.ver;
   if (!E.depth && b.visual && !Ed.inlineSource(b) &&
       (truthy(get(def, 'evil-operator')) || truthy(get(def, 'evil-keep-visual-on-error'))))
     finishVisual = guardVisual(b);
