@@ -55,6 +55,7 @@ function rewrite(key: string, update: (value: string | null) => string, written?
     } else { storage.set(key, update(storage.get(key))); written?.(); } // The in-process Node host is synchronous.
   } catch (e) { console.error(e); }
 }
+const RETRY = 10_000;
 let leaving = false;
 const flushAll = () => {
   leaving = true;
@@ -129,14 +130,26 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
   let choices: [string, string][] = [];
   const flush = later(() => {
     if (!choices.length) return;
-    const batch = choices; choices = [];
+    const batch = choices, { kinds } = Ed.prescient, closing = leaving && host.asyncFiles; choices = [];
     if (!truthy(L.get('prescient-persist-mode'))) return;
+    /* A page that closes does not see its transaction through: it leaves the choices to the next page. */
+    if (closing) Meta.set('prescient-left', [...Meta.get('prescient-left', []) as typeof batch, ...batch]);
+    const settled = () => { if (closing) Meta.set('prescient-left', []); };
     rewrite(key, text => {
       const saved = decode(text);
       for (const [kind, candidate] of batch) Ed.prescient.bump(saved, kind, candidate);
       return JSON.stringify(saved);
+    }, settled, () => {
+      settled();
+      if (Ed.prescient.kinds === kinds) { choices = [...batch, ...choices]; flush(RETRY); } // Not forgotten since.
     });
   }, 500);
+  const left = Meta.get('prescient-left', []) as typeof choices;
+  if (left.length) {
+    Meta.set('prescient-left', []);
+    for (const [kind, candidate] of left) Ed.prescient.bump(Ed.prescient, kind, candidate);
+    choices = left; flush();
+  }
   Ed.prescient.save = (kind, candidate) => { choices.push([kind, candidate]); flush(); };
   D('prescient-forget!', '', 'Empty the prescient frequency table.', () => {
     choices.length = 0;
@@ -165,7 +178,6 @@ const record = (to: Map<string, number>, f: string) => { to.delete(f); to.set(f,
 const stored = (upTo: number, ...from: Map<string, number>[]) => {
   for (const m of from) for (const [f, n] of m) if (n <= upTo) m.delete(f);
 };
-const RETRY = 10_000;
 const storable = (f: unknown): f is string => typeof f === 'string' && f !== '' && f.length <= STORE_MAX_PATH;
 /* The UTF-8 length of S. */
 function utf8Length(s: string) {
