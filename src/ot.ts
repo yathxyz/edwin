@@ -392,21 +392,23 @@ function withoutSame(o: EdTextOperation, text: string) {
 }
 const groupKey = (cid: unknown, g: unknown) => JSON.stringify([cid, g]);
 const isUndo = (b: EdOTBatch) => (b.undo?.of ?? b.undo?.re) !== undefined;
-/* The first and last batch of each group of HISTORY from FIRST on, and by how much it changes the text's length. */
+/* The first and last batch of each group of HISTORY from FIRST on, those of them that take another group back, and by how
+   much it changes the text's length. */
 function* groupSpans(history: EdOTBatch[], first: number, sliced: boolean) {
-  const spans = new Map<string, { start: number; last: number; delta: number }>();
+  const spans = new Map<string, { start: number; last: number; delta: number; back?: number; backLast?: number }>();
   for (let i = first; i < history.length; i++) {
     if (sliced && i % UNDO_OP_CHUNK === 0) yield;
     const { ops, cid, undo } = history[i];
     if (!undo) continue;
     const key = groupKey(cid, undo.g), span = spans.get(key) ?? { start: i, last: i, delta: 0 };
     span.last = i; span.delta += delta(ops);
+    if (isUndo(history[i])) { span.back ??= i; span.backLast = i; }
     spans.set(key, span);
   }
   return spans;
 }
-/* BATCHES, which lead from BEFORE to TEXT, with all that GROUP did in the first of them, and the others as they are after that; null when
-   GROUP deleted what another wrote between its batches. */
+/* BATCHES, which lead from BEFORE to TEXT, with all that the undo GROUP took back in the first of them, and the others, also
+   what a change hook wrote meanwhile, as they are after that; null when the undo deleted some of what they wrote. */
 function* gathered(batches: EdOTBatch[], before: string, text: string, group: OTGroup, sliced: boolean): Generator<void, EdOTBatch[] | null> {
   const between: { at: number; back: EdTextOperation }[] = [], out = batches.map(b => ({ ...b, ops: [] as EdOTOp[] }));
   const operation = function* (ops: EdOTOp[], len: number, back: boolean) {
@@ -417,7 +419,7 @@ function* gathered(batches: EdOTBatch[], before: string, text: string, group: OT
     if (sliced) yield;
     const from = len;
     len += delta(b.ops);
-    if (!inGroup(b, group)) { between.push({ at, back: yield* operation(b.ops, len, true) }); continue; }
+    if (!inGroup(b, group) || !isUndo(b)) { between.push({ at, back: yield* operation(b.ops, len, true) }); continue; }
     let op = yield* operation(b.ops, from, false);
     for (const other of between.toReversed()) {
       const was = deletes(other.back);
@@ -437,7 +439,7 @@ function* gathered(batches: EdOTBatch[], before: string, text: string, group: OT
 /* HISTORY from FIRST on, which ends with TEXT, with the groups emptied that change nothing: they take text out and put
    the same back, as r and a word typed again do. The undo of such a group changes nothing and is not recorded, so
    nothing would cancel the deletion in it, and the undo of the group which put the text there would find it gone.
-   A large undo or redo came in several batches: it becomes one, before what others wrote between them, for walk cancels
+   An undo or redo that was large, or met a change hook that writes, came in several batches: it becomes one, before what others wrote between them, for walk cancels
    it only as a whole. */
 function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced: boolean): Generator<void, { history: EdOTBatch[]; before: string }> {
   history = history.map(b => b.ops.some(isSame) ? { ...b, ops: b.ops.filter(op => !isSame(op)) } : b);
@@ -449,9 +451,9 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
     before = sliced && ops.length > UNDO_OP_CHUNK ? yield* applySteps(before, ops, true, true) : apply(before, invert(ops));
     const group = undo ? { cid, g: undo.g } : null;
     if (isUndo(history[i])) {
-      const { start, last } = spans.get(groupKey(cid, undo!.g))!;
-      if (i === start && last > i) {
-        const batches = history.slice(i, last + 1);
+      const { back, backLast } = spans.get(groupKey(cid, undo!.g))!;
+      if (i === back && backLast! > i) {
+        const batches = history.slice(i, backLast! + 1);
         let end = before;
         for (const b of batches) end = sliced && b.ops.length > UNDO_OP_CHUNK ? yield* applySteps(end, b.ops, false, true) : apply(end, b.ops);
         history.splice(i, batches.length, ...(yield* gathered(batches, before, end, group!, sliced)) ?? batches);

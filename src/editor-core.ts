@@ -3145,6 +3145,7 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdApplie
    absent: a command), bump b.ver (logEdit) and schedule redisplay. Local commands, remote batches,
    reverts and undo all come through here; hooks.applied tells the protocol client (sync.ts). Returns
    the ops as applied, with the removed text read from the buffer. */
+const announcing = new Map<EdBuffer, () => void>(); // of the applyOps at work in it: publish what it has changed so far
 function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string) {
   checkReplayWrite(b);
   if (checkedTransaction) return checkedTransaction.hookEdits(b, ops, origin);
@@ -3172,6 +3173,12 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   // not discard the head of the very batch we are still applying.
   const before = b.ver, pin = b.pin, live = bufferLive(b), tail = b.pt === b.rope.length;
   b.pin = Math.min(before, pin);
+  // A change hook edits B in the middle of this: what is changed already is announced first, in the order it happened.
+  const outer = announcing.get(b);
+  outer?.();
+  let announced = 0;
+  const announce = () => { const some = announced ? out.slice(announced) : out.slice(); announced = out.length; publishEdits(b, some, eff, tail); };
+  announcing.set(b, announce);
   try {
     withOrigin(eff, () => {
       for (const op of ops) {
@@ -3181,11 +3188,11 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
       }
     });
   }
-  catch (e) { publishEdits(b, out, eff, tail); throw e; }   // what was applied before a hook ended the batch
-  finally { b.pin = pin; }
+  catch (e) { announce(); throw e; }   // what was applied before a hook ended the batch
+  finally { b.pin = pin; if (outer) announcing.set(b, outer); else announcing.delete(b); }
   // A modifying callback may have made another edit of the same length.
   if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
-  publishEdits(b, out, eff, tail);
+  announce();
   if (live) checkHookLeft(b);   // after the edit is handed on: what the command writes next would go to another buffer
   return out;
 }

@@ -263,6 +263,25 @@ test('what a callback or a timer writes in a shared buffer is a step of its own'
   assert.deepEqual(texts, ['aaxybbt1312', 'aaxybbt131', 'aaxybbt13', 'aaxybbt', 'aaxybb', 'aaxy', 'aax', 'aa', '']);
 });
 
+test('a change hook that writes in a shared buffer is part of the step, in the order it happened', async t => {
+  for (const [name, ops, text] of [['one place', [[1, '', 'X']], 'aXbc!'], ['three places', [[1, '', 'X'], [0, 'a', ''], [2, 'c', 'Z']], 'XbZ!!!']] as [string, EditOp[], string][])
+    await t.test(name, async st => {
+      const { Ed, L, b, ack, append } = await replica(st), settle = () => { while (b.inflight) ack(); };
+      const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; Ed[name](b); settle(); return b.text; };
+      append('abc'); settle();
+      L.evalText('(define (after . _) (save-excursion (goto-char (point-max)) (insert "!"))) (add-hook! \'after-change-functions after)');
+      Ed.E.cmdSeq++; Ed.applyOps(b, ops, 'local'); settle();
+      assert.equal(b.text, text);
+      L.evalText("(remove-hook! 'after-change-functions after)");
+      assert.deepEqual([step('undoStep'), step('redoStep'), step('undoStep'), step('undoStep'), step('redoStep'), step('redoStep')], ['abc', text, 'abc', '', 'abc', text]);
+      // What the hook writes during an undo belongs to that: a redo takes it out.
+      L.evalText("(add-hook! 'after-change-functions after)");
+      const undone = step('undoStep'); assert.match(undone, /^abc!+$/);
+      L.evalText("(remove-hook! 'after-change-functions after)");
+      assert.equal(step('redoStep'), text); assert.equal(step('undoStep'), undone); assert.equal(step('undoStep'), undone.slice(3));
+    });
+});
+
 test('text replaced by the same text does not keep an earlier change from being undone', async t => {
   const { Ed, b, ack, append } = await replica(t);
   const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };

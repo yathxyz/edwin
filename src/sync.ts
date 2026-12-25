@@ -96,7 +96,7 @@ interface SyncBufState extends EdBufferSync {
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
   begun?: SharedGroup['key']; // restorePendingGroups
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
-  pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; changed: boolean } | null;
+  pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; parts: { ops: EdOTOp[]; asked: boolean }[] } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
   /* The visible version tracked by snap, local OT and sequenced edits, not by arbitrary text writers. */
@@ -740,10 +740,10 @@ H.applied = (b, ops, origin) => {
   s.replicaVer = b.ver;
   const u = s.pendingUndo;
   if (!u) { local(replica, ops, null); return; }
-  u.changed = true;
   // What a change hook edits is part of the step, but none of the edits asked for.
-  if (ops.every(([pos, del, ins], i) => { const op = u.ops[i]; return op && op[0] === pos && op[1] === del && op[2] === ins; })) u.made = ops.length;
-  local(replica, ops, u.made < u.ops.length ? { g: u.tag.g } : u.tag); // A part does not count as the undo of the group.
+  const asked = ops.every(([pos, del, ins], i) => { const op = u.ops[u.made + i]; return op && op[0] === pos && op[1] === del && op[2] === ins; });
+  if (asked) u.made += ops.length;
+  u.parts.push({ ops, asked });
 };
 
 /* ---------- remote batches and acks (R6.9) ---------- */
@@ -1155,7 +1155,12 @@ function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
   try { Ed.applyOps(b, ops, 'local'); }
-  finally { b.sync.pendingUndo = null; if (undo.changed) b.modified = true; }
+  finally {
+    b.sync.pendingUndo = null;
+    if (undo.parts.length) b.modified = true;
+    // Only all that was asked for counts as the undo of the group.
+    for (const { ops: part, asked } of undo.parts) local(b, part, asked && undo.made === ops.length ? undo.tag : { g: undo.tag.g });
+  }
   b.pt = Math.min(ops[0][0] + ops[0][2].length, b.rope.length);
   H.clampPoint?.(b);
 }
@@ -1274,7 +1279,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
   if (tag) {
-    const undoing = { tag, ops, made: 0, changed: false };
+    const undoing = { tag, ops, made: 0, parts: [] };
     try { applyUndoBatch(b, ops, undoing); }
     catch (e) {
       if (undoing.made < ops.length) {
@@ -1282,7 +1287,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
         Object.assign(node.data, was);
         if (previous) previous.cursors = saved;
         s.tree.move(undo ? node : node.parent!);
-        if (undoing.changed) appendShared(b, group!); else s.pendingGroups.delete(tag.g);
+        if (undoing.parts.length) appendShared(b, group!); else s.pendingGroups.delete(tag.g);
       }
       throw e;
     }
