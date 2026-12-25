@@ -13,6 +13,7 @@
 ;;   <r>  BEG END only               <C>  a character typed next
 ;;   <L>  BEG END of the ex range, by default the current line
 ;;   <%>  the same, by default the whole buffer
+;;   <%?> the same, by default #f and #f
 ;;   <a>  the ex argument            <!>  #t after a !
 ;;
 ;; TYPE is exclusive, inclusive, line or block.  BEG and END are
@@ -1256,10 +1257,10 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
   "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
 With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
-  (interactive "<f><!><%>")
+  (interactive "<f><!><%?>")
   (cond ((and file (string-prefix? "!" file))
          (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
-        ((and beg end (not (and (= beg (point-min)) (= end (point-max)))))
+        ((and beg end (not (and (= beg 1) (= end (+ (buffer-size (current-buffer) #t) 1)))))
          (if file (write-region beg end file) (user-error "E140: Only a part of the buffer: name a file for it")))
         (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
         ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))

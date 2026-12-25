@@ -353,6 +353,7 @@ sc.f = sc.a;
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];
 sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
+sc['%?'] = async () => E.ex?.lines ? sc['%']() : [false, false];
 function exRange(whole: boolean): [number, number] {
   const b = cur(), t = b.rope;
   const accessible = (s: number, e: number): [number, number] => [Ed.clampPoint(b, s), Ed.clampPoint(b, e)];

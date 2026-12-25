@@ -138,3 +138,15 @@ test(':w with a range writes those lines to the file named, and never the whole 
   await type(':1,4w\n');
   assert.equal(b.modified, false, E.echo); assert.equal(readFileSync(b.file, 'utf8'), 'ne\ntwo\nthree\nfour\n');
 });
+
+test('a range that is all of a narrowed text is still only a part of the buffer', async () => {
+  const b = open('narrowed.txt', 'hidden\npublic\nhidden\n'), copy = files.resolve('copy.txt');
+  ev('(narrow-to-region 8 15)');
+  for (const range of ['2', '%']) {
+    await type(`:${range}w! copy.txt\n`); assert.equal(readFileSync(copy, 'utf8'), 'public\n', E.echo);
+    await type(`:${range}w\n`); assert.match(E.echo, /E140/);
+    writeFileSync(copy, '');
+  }
+  await type('x'); await type(':w\n');
+  assert.equal(readFileSync(b.file, 'utf8'), 'hidden\nublic\nhidden\n', 'without a range the file is saved whole');
+});
