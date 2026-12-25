@@ -10,8 +10,8 @@ type AttrValue = BabelAttr;
 
 /* Fences whose text is data bound to the block's id (HYPERNOTES "The format"); nothing runs them. */
 const DATA_LANGS = new Set(['json', 'csv', 'tsv', 'sexp']);
-/* tangle=yes names the file after the note, with this extension per language. */
-const TANGLE_EXT: Record<string, string> = { scheme: 'scm', 'emacs-lisp': 'el', elisp: 'el', sh: 'sh', bash: 'sh', zsh: 'sh', python: 'py', javascript: 'js', js: 'js', json: 'json', csv: 'csv', tsv: 'tsv', sexp: 'sexp' };
+/* tangle=yes names the file after the note, with this extension per language, else the language's name (as Org has it: .bash, .zsh). */
+const TANGLE_EXT: Record<string, string> = { scheme: 'scm', 'emacs-lisp': 'el', elisp: 'el', sh: 'sh', python: 'py', javascript: 'js', js: 'js', json: 'json', csv: 'csv', tsv: 'tsv', sexp: 'sexp' };
 /* noweb values that expand references when a block runs, and when it is tangled. */
 const NOWEB_EVAL = new Set(['yes', 'eval', 'no-export', 'strip-export', 'strip-tangle']);
 const NOWEB_TANGLE = new Set(['yes', 'tangle', 'no-export', 'strip-export']);

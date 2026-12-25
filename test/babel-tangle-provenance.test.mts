@@ -40,7 +40,7 @@ test('two targets: prefixed, nested and joined references share export bytes, no
     '~~~python {tangle=other.py noweb=eval}', 'one', '<<ignored>>', '~~~',
     '~~~sh {#leaf noweb-ref=leaf}', 'L1', 'L2', '~~~',
     '~~~sh noweb-ref=leaf', 'L3', '~~~', '~~~sh #outer', 'O<<leaf>>;', 'END', '~~~',
-    '  ~~~bash tangle', '  tail', '  ', '  ~~~', '~~~python tangle=other.py', 'z', '', '', '~~~',
+    '  ~~~sh tangle', '  tail', '  ', '  ~~~', '~~~python tangle=other.py', 'z', '', '', '~~~',
   ].join('\r\n');
   const [sh, py] = plan(note, [
     ['book.sh', 'echo 😀\n$&L1\n$&L2\n$&L3 | OL1\n$&<<leaf>> | OL2\n$&<<leaf>> | OL3;\n$&<<leaf>> | END\ndone\n\ntail\n'],
@@ -54,7 +54,7 @@ test('two targets: prefixed, nested and joined references share export bytes, no
   assert.deepEqual(at(sh, sh.text.indexOf('L2') + 2), ['generated', leaf, opener], 'join between noweb-ref blocks');
   assert.deepEqual(at(sh, sh.text.indexOf('OL2') + 1), ['expansion', outer, opener], 'nested body jumps to this outer reference');
   assert.deepEqual(at(sh, sh.text.indexOf('<<leaf>>')), ['generated', prefix, opener], 'repeated prefix is the unexpanded text');
-  const tailOpen = note.indexOf('  ~~~bash'), tail = note.indexOf('tail');
+  const tailOpen = note.indexOf('  ~~~sh tangle'), tail = note.indexOf('tail');
   assert.deepEqual(at(sh, sh.text.indexOf('done') + 4), ['generated', tailOpen, tailOpen]);
   assert.deepEqual(at(sh, sh.text.indexOf('tail')), ['literal', tail, tailOpen]);
   assert.deepEqual(at(sh, sh.text.length - 1), ['generated', tail + 4, tailOpen]);
