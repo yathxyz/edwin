@@ -1,5 +1,30 @@
 # Edwin release highlights
 
+## 0.34.0
+
+**Undo**
+
+- A shared buffer takes a change of any size, and undoes and redoes it as one step. More than 4 MiB made as one was refused.
+- `u` after a macro (`@q`) takes back the whole macro, and `C-r` brings it back, as in Vim. Each of its commands was a step.
+- What a timer or a program's output writes in a shared buffer is a step of its own there. It joined the step of the last command.
+- A command that undoes and then writes, one that clears the history on the way, and one that waits while a timer writes: what
+  comes after is a step, and the steps before it stay.
+- `C-r` in a shared buffer puts the cursor on the first character that changed, as in one of your own.
+
+**Shared buffers**
+
+- A change hook that writes in a shared buffer no longer makes the page open it again.
+- An edit of one half of an emoji is one of the whole. In a shared buffer it was refused each time it was sent, and nothing after it arrived.
+
+**Files**
+
+- When edwind cannot write its record of a file, the buffer is read-only at once and says why. It refused the next letter instead.
+- A save refused because another program changed its temporary copy says so. It said "directory not empty".
+
+**Speed**
+
+- Completion no longer reads a whole long word after every key, nor looks for words between the keys of a macro.
+
 ## 0.33.0
 
 **Undo**

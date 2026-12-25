@@ -244,7 +244,8 @@ test('list history cannot override read-only or shared source authority', async 
 });
 
 for (const [label, pair] of [['CRLF', '\r\n'], ['scalar', '😀']]) {
-  test(`list undo rejects a source group splitting a ${label} boundary`, async () => {
+  // Of a character the source records the whole.
+  test(`list undo ${label === 'CRLF' ? 'rejects' : 'takes back'} a source group splitting a ${label} boundary`, async () => {
     const source = open(`${label}-history.txt`, `[a${pair}b]`);
     const view = Ed.makeExcerptList('Unsafe replay', [piece(source, 1, 5)]);
     show(source);
@@ -254,9 +255,11 @@ for (const [label, pair] of [['CRLF', '\r\n'], ['scalar', '😀']]) {
     assert.equal(source.text, changed);
     show(view); view.pt = 0;
     await command('undo');
-    assert.match(E.echo, new RegExp(`${label}-history\\.txt`, 'i'));
-    assert.equal(source.text, changed);
-    show(source); await command('undo');
+    if (label === 'CRLF') {
+      assert.match(E.echo, new RegExp(`${label}-history\\.txt`, 'i'));
+      assert.equal(source.text, changed);
+      show(source); await command('undo');
+    }
     assert.equal(source.text, `[a${pair}b]`);
   });
 }
