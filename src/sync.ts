@@ -243,7 +243,7 @@ function send(obj: SyncOut | string) {
   if (state !== undefined && state !== 1) return false;
   try { s.send!(typeof obj === 'string' ? obj : JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
-function guardLineFits(line: string) {
+function editLineFits(line: string) {
   // JSON.stringify already escaped control characters and lone surrogates.
   // Only count UTF-8 explicitly when the cheap UTF-16 bounds straddle the cap.
   if (line.length >= OT.editWireBytes) return false;
@@ -664,7 +664,11 @@ const wireUndo = ({ g, of, re }: SyncUndo) => ({ g, of, re });
 function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
-  send({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  const line = JSON.stringify({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
+  if (editLineFits(line)) { send(line); return; }
+  // Answered here as edwind would, once the command that made the edit is over: of a line past its limit edwind
+  // reads neither the buffer nor the seq, and the browser's connection ends.
+  setTimeout(() => onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' }), 0);
 }
 function sendNextQueued(b: SyncBuffer) {
   const q = b.queue.shift();
@@ -961,7 +965,7 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
   const rid = String(++guardHigh), g = `guarded-${rid}`;
   const tag = !planned ? { g } : planned.move.undo ? { g, of: planned.group.key } : { g, re: planned.group.key };
   const line = JSON.stringify({ t: 'guarded-edit', rid, buf: b.id, incarnation: s.incarnation, base: b.sver, ops, undo: tag });
-  if (!guardLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
+  if (!editLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
   const request: GuardRequest = {
     ...Promise.withResolvers<void>(), buffer: b, rid, tag, socket: sync.sock!, incarnation: s.incarnation!,
     base: b.sver, visibleVer: b.ver, ops, history: planned, delivery,
@@ -1813,7 +1817,9 @@ function onError(msg: SyncErrorMsg) {
     case 'shutting_down': sync.backoff = Math.max(sync.backoff, BACKOFF_MIN); Ed.message('edwind is stopping; reconnecting'); break;
     case 'slow_client': Ed.message('edwind dropped this connection (too slow); reconnecting'); break;
     case 'proto': Ed.message('edwind speaks another protocol version: reload the page'); sync.closing = true; break;
-    default: Ed.message(`edwind: ${code}${msg.msg ? ': ' + msg.msg : ''}`);
+    default:
+      if (b && typeof msg.seq === 'number') { divergence(b, `edwind refused an edit (${msg.msg || code})`); break; }
+      Ed.message(`edwind: ${code}${msg.msg ? ': ' + msg.msg : ''}`);
   }
   Ed.scheduleRender();
 }
