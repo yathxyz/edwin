@@ -184,7 +184,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   "Move right COUNT characters, staying on this line (l)."
   (let* ((eol (min (point-max) (text--content-end (line-end-position))))
          (bol (max (point-min) (line-beginning-position)))
-         (limit (if (or (evil-operator-state?) (evil-insert-state?)) eol
+         (limit (if (or (evil-operator-state?) (evil-insert-state?) (evil-visual-state?)) eol
                     (grapheme-offset-position eol -1 bol))))
     (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
@@ -211,8 +211,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                    (beg (vector-ref row 0))
                    (last-char (and (= p end) (> end beg)
                                    (or (equal? end (vector-ref row 2))
-                                       (evil-normal-state?) (evil-motion-state?)
-                                       (and (evil-visual-state?) (not (eq? goal 'end)))))))
+                                       (evil-normal-state?) (evil-motion-state?)))))
               (goto-char (if last-char (grapheme-offset-position end -1 beg) p))
               (unless (evil-operator-state?)
                 (window-goal-column kind (if (eq? goal 'end) 'end (vector-ref row 3))))

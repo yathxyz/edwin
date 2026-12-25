@@ -24,6 +24,14 @@ const CAUSES: Record<string, Row[]> = {
     ["‸'", 'C-v · " A c j x ESC', 'j‸x'],
     ['‸⏎', 'C-v · I RET ESC', '⏎‸⏎'],
   ],
+  'visual: h, j, k and l may stand on the end of the line': [
+    ['‸a', 'v · l', 'a‸', { state: 'visual-char', mark: 0 }],
+    ['a⏎a‸ ', 'v · k', 'a‸⏎a ', { state: 'visual-char', mark: 3 }],
+    ['ab⏎e‸fgh⏎', 'l · l · v · k · d', 'a‸b⏎'],
+    ['a‸b⏎cd⏎', 'v · 9 l · y', 'a‸b⏎cd⏎', { register: ['"', ['b\n', 'char']] }],
+    ['a‸bcd⏎e⏎efg⏎', 'C-v · j · d', 'a‸cd⏎e⏎efg⏎'],
+    ['a‸bcd⏎e⏎efg⏎', 'C-v · j · c Z ESC', 'a‸Zcd⏎eZ⏎efg⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
