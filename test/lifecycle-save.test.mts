@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
@@ -179,4 +179,23 @@ test('a file that appears in the missing directory before the save is not overwr
   assert.equal(readFileSync(file, 'utf8'), 'theirs'); assert.ok(b.modified);
   await ed.keys('C-x C-s'); assert.match(E.prompt, /already exists/);
   await ed.keys('y'); assert.equal(readFileSync(file, 'utf8'), 'local ');
+});
+
+test('a file whose directory was deleted and made again is saved after a review', async () => {
+  const dir = files.resolve('remade'), file = files.resolve('remade/x.txt');
+  for (const disk of ['same bytes', 'other bytes', null]) {
+    mkdirSync(dir); writeFileSync(file, 'same bytes');
+    const b = visit(file);
+    renameSync(dir, dir + '-old'); mkdirSync(dir);
+    if (disk !== null) writeFileSync(file, disk);
+    await ed.keys('C-x C-s'); assert.match(E.prompt, /directory that has been replaced/);
+    assert.equal(/other contents/.test(E.prompt), disk === 'other bytes');
+    await ed.keys('n'); assert.equal(existsSync(file) ? readFileSync(file, 'utf8') : null, disk); assert.ok(b.modified);
+    await ed.keys('C-x C-s'); await ed.keys('y');
+    assert.match(b.text, /local/); assert.equal(readFileSync(file, 'utf8'), b.text); assert.equal(b.modified, false);
+    assert.equal(readFileSync(dir + '-old/x.txt', 'utf8'), 'same bytes');
+    Ed.insertText(b, 'more '); await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', '');
+    assert.match(b.text, /more/); assert.equal(readFileSync(file, 'utf8'), b.text);
+    L.call('kill-buffer', [b]); rmSync(dir, { recursive: true }); rmSync(dir + '-old', { recursive: true });
+  }
 });

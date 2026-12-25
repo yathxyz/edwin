@@ -2882,16 +2882,17 @@ function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromLi
   return afterSaveStep(saveDiskState(files, file, baseline, ctx?.onCancel), (revision): SaveWrite | Promise<SaveWrite> => {
     if (identity !== undefined && (revision.kind !== 'file' || revision.identity !== identity))
       return signal('file-error', `${file}: visited file identity changed; not writing through an alias`);
-    if (baseline && !sameDiskLocation(baseline, revision))
-      return signal('file-error', `${file}: file identity changed; revisit its source`);
-    if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
+    const moved = !!baseline && !sameDiskLocation(baseline, revision), replaced = moved && baseline.parent !== revision.parent;
+    if (moved && (fromList || !replaced)) return signal('file-error', `${file}: file identity changed; revisit its source`);
+    if (!replaced && baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
       return signal('file-error', `${file}: link count changed; revisit its source`);
     const changed = baseline ? !sameDiskRevision(baseline, revision) : visited || revision.kind !== 'missing';
     if (fromList && changed) return signal('file-error',
       `${file}: ${revision.kind === 'missing' ? 'deleted on disk' :
         revision.kind === 'file' && revision.stamp === b.disk?.conflict ? 'disk changes conflict with local edits' : 'changed on disk since it was read'}; disk contents kept`);
-    let reason = !changed ? '' : baseline?.kind === 'file' ? 'changed on disk'
-      : baseline || !visited ? 'already exists' : 'has no verified disk baseline';
+    let reason = !changed ? '' : replaced ? 'was read from a directory that has been replaced' +
+        (revision.kind === 'file' && (baseline.kind === 'missing' || baseline.content !== revision.content) ? ' and has other contents now' : '')
+      : baseline?.kind === 'file' ? 'changed on disk' : baseline || !visited ? 'already exists' : 'has no verified disk baseline';
     const readOnly = revision.kind === 'file' && revision.readOnly === true;
     if (readOnly) reason += (reason ? ' and ' : '') + 'is read-only on disk';
     const action: SaveWrite = {
