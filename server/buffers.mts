@@ -1153,7 +1153,11 @@ export class Buffers {
       && old.disk.trailing === state.disk.trailing && sameFormat(old.disk.format, state.disk.format)
       && (!state.disk.coding || sameDisk(old.disk.identity, state.disk.identity)))) return;
     try { await sb.journal.append({ t: 'file-format', state }); }
-    catch (e) { throw new ProtoError('read_only', `file format journal write failed: ${e.code || e.message}`); }
+    catch (e) {
+      // The journal takes nothing more until a save: say so now, not at the next letter.
+      if (!(e instanceof JournalRecovery)) sb.setReadOnly(`journal write failed: ${e.code || e.message}`);
+      throw new ProtoError('read_only', `file format journal write failed: ${e.code || e.message}`);
+    }
   }
   private updateFileState(sb: SBuf, state: FileState): void {
     sb.setFileState(state);

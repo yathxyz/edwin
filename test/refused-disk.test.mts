@@ -70,7 +70,7 @@ before(async () => {
       else fsync(fd, done);
     };
     let reads = 0;
-    fs.read = (fd, ...rest) => { if (fs.existsSync(at('hold-second-read')) && ++reads === 2 && take('hold-second-read')) held().then(() => read(fd, ...rest)); else read(fd, ...rest); };
+    fs.read = (fd, ...rest) => { if (fs.existsSync(at('hold-second-read')) && ++reads === 2 && !(reads = 0) && take('hold-second-read')) held().then(() => read(fd, ...rest)); else read(fd, ...rest); };
     fs.write = (fd, buf, off, len, pos, done) => {
       if (take('refuse-write')) setImmediate(done, noSpace('write')); else write(fd, buf, off, take('half-write') ? len >> 1 : len, pos, done);
     };
@@ -130,7 +130,7 @@ test('a refused line in a revert does not take the kept text for a binary file',
   await c.edit(nul.id, o.ver!, [[1, '', '\0']]); assert.equal((await save(c, nul.id)).value.saved, true);
   next('refuse-line'); assert.equal((await c.request({ t: 'revert', buf: nul.id })).code, 'read_only');
   const now = await shown(nul.id);
-  assert.equal(now.text, 'o\0ne\n'); assert.doesNotMatch(String(now.readOnly), /Binary/);
+  assert.equal(now.text, 'o\0ne\n'); assert.match(String(now.readOnly), /ENOSPC/);
   assert.equal((await save(c, nul.id)).value?.saved, true); // there is room again
   assert.equal((await c.edit(nul.id, now.ver, [[0, '', 'A']])).t, 'ack');
   // A binary file takes the place of a text.
@@ -231,6 +231,10 @@ test('a save whose folder or hidden copy is changed meanwhile leaves the file, a
   const home = dir.dirs.home, text = (p: string) => fs.readFileSync(path.join(home, p), 'utf8');
   await saving('changed', 'hold-second-read', (_, stage) => fs.writeFileSync(path.join(stage, 'data'), 'old one\n'));
   assert.equal(text('changed/a.txt'), 'one\n');
+  assert.match(await saving('rewritten', 'hold-second-read', (_, stage) => {
+    const data = path.join(stage, 'data'); fs.writeFileSync(data + '.new', 'new one\n'); fs.renameSync(data + '.new', data);
+  }), /staging file changed/);
+  assert.equal(text('rewritten/a.txt'), 'one\n');
   assert.match(await saving('moved', 'hold-sync', folder => fs.renameSync(folder, folder + '-old')), /home\/moved: ENOENT/);
   assert.equal(text('moved-old/a.txt'), 'one\n');
   await saving('stage', 'hold-sync', (_, stage) => fs.renameSync(stage, path.join(home, 'elsewhere')));
