@@ -4,6 +4,8 @@
 
 **Vim keys**
 
+- `u` puts the cursor back where it was before the command when the change is near it, and otherwise at the change.
+- `iw`, `aw`, `i"` and `a"` in a Visual block keep the block.
 - `di{` and `ci{` with nothing but a line break inside no longer delete the line with the closing bracket, and a closing bracket
   alone on its line stays there.
 - Outside a pair, `ci(`, `da[` and the other bracket objects act on the next pair, as in Vim.
@@ -14,12 +16,15 @@
   `.` an operator that found nothing to change. RET, `+` and `-` set the column that `j` and `k` keep.
 - In Replace state DEL, `C-w` and `C-u` put back what you typed over, and `C-o` comes back to Replace state.
 - `C-t` and `C-d` go to whole indentation steps, `C-u` at the start of a line joins it to the line above, and `C-o` at the end of a
-  line goes on typing there.
+  line goes on typing there, also after `x`. DEL in Replace state takes a line break of two characters back whole.
 - A line opened with `o`, `O`, `cc` or RET keeps no blanks if you type nothing on it. A counted insert no longer leaves you in Insert
-  state when one of its keys fails.
+  state when one of its keys fails, nor hangs when the buffer has become read-only.
 
 **Files and edwind**
 
+- `revert-buffer`, `x` and `:e!` work after git or another program has replaced the file, and `u` brings back what they discarded.
+  Not in a buffer shared through edwind: what is discarded there is gone, as before. Nor when the file is read in another encoding;
+  the message says so.
 - Saving works again after a `chmod` of the open file or its directory, and unsaved text over a file that something else changed
   can be saved after a review.
 - A file deleted while edwind was not running is reported, and Save makes it again.
