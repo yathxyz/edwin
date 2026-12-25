@@ -272,7 +272,8 @@ On whole lines the first line and its indentation stay."
                      (skip-chars-forward " \t")
                      (delete-region (point) (max (point) stop)))
                    (when (and (lisp-buffer?) (bolp)) (lisp-indent-line))))
-     (evil-insert-state))
+     (evil-insert-state)
+     (evil--line-opened))
     ((block) (evil--block-delete-or-change beg end register #t))
     (else (evil-delete beg end type register)
           (evil-insert-state))))
@@ -482,7 +483,10 @@ On whole lines the first line and its indentation stay."
   (let ((n (or count 1)))
     (delete-region (point) (or (evil--characters-end n #t) (user-error "Not enough characters to replace")))
     (if (eqv? char #\newline)
-        (evil-newline-and-indent)
+        (begin
+          (delete-region (point) (save-excursion (skip-chars-forward " \t") (point)))
+          (evil-newline-and-indent)
+          (when (evil--blank-line?) (delete-region (line-beginning-position) (point))))
         (begin (insert (make-string n char)) (backward-char 1)))))
 
 (evil-define-command (evil-invert-char count)

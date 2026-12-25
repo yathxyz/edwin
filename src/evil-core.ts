@@ -823,7 +823,7 @@ function enterInsert(b: EdBuffer, count?: number, open?: boolean, finish: EdInse
   cancelInsert();
   if (stateOf(b) === 'visual') setState(b, 'normal');
   setState(b, 'insert');
-  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [] };
+  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null, left: null };
 }
 function cancelInsert() {
   const ins = E.ins; E.ins = null;
@@ -842,7 +842,24 @@ D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. C
 D('evil-replace-state', '&optional COUNT', 'Enter Replace state: typed characters overwrite the text.', ([c]: SchemeValue[]) => {
   const b = cur(); enterInsert(b, optNum(c, 1), false); b.evilState = 'replace'; E.echo = ECHO.replace; return false;
 });
+/* A new line's blanks go again when Insert state is left, or RET typed, with nothing typed after them. */
+function dropIndentation(b: EdBuffer) {
+  const made = E.ins?.indented;
+  if (!made || E.ins!.keys.length - made.keys > (E.thisKeys ? E.thisKeys.split(' ').length : 1)) return;
+  const from = bol(b.rope, b.pt), to = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
+  if (b.rope.slice(from, to) === made.text) Ed.deleteText(b, from, to);
+}
+D('evil--drop-indentation', '', 'Take away the blanks of the line at point if a command put them there and nothing was typed since.', () => { dropIndentation(cur()); return false; });
+D('evil--line-opened', '[START]', 'Tell the Insert session that a command just made the line at point, in Replace state with the text from START to point.', ([start]: SchemeValue[]) => {
+  const b = cur(), ins = E.ins;
+  if (!ins) return false;
+  const text = b.rope.slice(bol(b.rope, b.pt), Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)));
+  ins.indented = /^[ \t]+$/.test(text) ? { text, keys: ins.keys.length } : null;
+  if (stateOf(b) === 'replace' && !L.absent(start)) for (let at = num(start) - 1; at < b.pt; at++) ins.replaced.push({ at, old: null });
+  return false;
+});
 function leaveInsert(b: EdBuffer) {
+  dropIndentation(b);
   const ins = E.ins; E.ins = null;
   let keepPoint = false;
   try {
@@ -889,7 +906,15 @@ CMD('evil-emacs-state', '', '', 'Switch this buffer to Emacs state: plain Emacs 
 CMD('evil-exit-emacs-state', '', '', 'Leave Emacs state for Normal state.', () => { const b = cur(); setState(b, initialState(b) === 'emacs' ? 'normal' : initialState(b)); E.echo = ''; return false; });
 CMD('evil-toggle-emacs-state', '', '', 'Switch between Emacs state and Normal state.', () => L.apply(intern(stateOf(cur()) === 'emacs' ? 'evil-exit-emacs-state' : 'evil-emacs-state'), []));
 CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then return to Insert state.', () => {
-  const b = cur(); b.evilState = 'normal'; E.oneShot = 1; E.echo = '-- (insert) --'; clampNormal(b); return false;
+  const b = cur(), state = stateOf(b) === 'replace' ? 'replace' : 'insert';
+  dropIndentation(b);
+  const at = b.pt;
+  b.evilState = 'normal'; E.oneShot = 1; E.echo = `-- (${state}) --`; clampNormal(b);
+  if (E.ins) {
+    E.ins.count = 1;
+    E.ins.left = { state, at, clamped: b.pt, line: lineNo(b.rope, at), atEnd: at === Ed.physicalContentEnd(b.rope, eol(b.rope, at)) };
+  }
+  return false;
 });
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
@@ -911,22 +936,28 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     if (ch === null || ch === undefined) return false;
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
-      if (E.ins) E.ins.replaced.push(over > b.pt ? b.rope.slice(b.pt, over) : null);
+      if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
       if (over > b.pt) Ed.deleteText(b, b.pt, over);
       Ed.insertText(b, ch);
     }
     return false;
   });
 }
+/* What the character before point, which may be a surrogate pair, was typed over in this Replace state. */
+function replacedBefore(b: EdBuffer) {
+  if (b.pt <= 0) return undefined;
+  const at = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
+  return E.ins?.replaced.findLast(typed => typed.at === at);
+}
 CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore the character that was replaced.', () => {
   const b = cur();
   if (b.pt <= 0) return false;
-  const old = E.ins && E.ins.replaced.length ? E.ins.replaced.pop() : undefined;
-  if (old === undefined) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
-  // The typed character, which may be a surrogate pair.
-  const from = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
-  Ed.deleteText(b, from, b.pt);
-  if (old !== null) { Ed.insertText(b, old); b.pt = from; }
+  const typed = replacedBefore(b);
+  if (!typed) { b.pt = graphemeEdge(b, b.pt - 1, false); return false; }
+  const { replaced } = E.ins!;
+  replaced.splice(replaced.lastIndexOf(typed), 1);
+  Ed.deleteText(b, typed.at, b.pt);
+  if (typed.old !== null) { Ed.insertText(b, typed.old); b.pt = typed.at; }
   return false;
 });
 
@@ -984,11 +1015,17 @@ H.inSession = b => { const st = stateOf(b); return st === 'insert' || st === 're
 /* The Insert C-o return adjusts point at every cursor; state advances once
    in postCommand, after all positions have been saved. */
 H.cursorPostPoint = (def, b) => {
-  if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins) return false;
-  const end = eol(b.rope, b.pt);
-  if (def === intern('evil-end-of-line') || (b.pt === end - 1 && def === intern('evil-append'))) b.pt = end;
+  if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins?.left) return false;
+  if (truthy(get(def, 'evil-motion-type'))) clampNormal(b);
+  const { left } = E.ins, end = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
+  if (def === intern('evil-end-of-line')) b.pt = end;
   // A put leaves point on its last character; typing goes on after it.
   else if ((def === intern('evil-paste-after') || def === intern('evil-paste-before')) && b.pt < end && b.pt === b.marks[']']) b.pt = graphemeEdge(b, b.pt, true);
+  // Typing at the end of a line goes on there, unless the command went to the start of the line.
+  else if (left.atEnd && def !== intern('evil-beginning-of-line') && def !== intern('evil-first-non-blank')) {
+    if (b.pt === left.clamped && left.at <= b.rope.length) b.pt = left.at;
+    else if (lineNo(b.rope, b.pt) === left.line && b.pt < end && graphemeEdge(b, b.pt, true) === end) b.pt = end;
+  }
   return true;
 };
 H.sexpEnd = b => { const st = stateOf(b); return (st === 'normal' || st === 'visual' || st === 'motion') && b.pt < b.rope.length && b.rope.at(b.pt) !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt; };
@@ -1119,9 +1156,11 @@ H.postCommand = (def, b, failed) => {
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {
     const cb = E.current;
-    if (cb === b && H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
+    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
     E.oneShot = 0;
   }
+  // The keys of a counted insert end with ESC, also when one of them fails.
+  if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
   const cs = stateOf(E.current);
   const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
   if (failed || replay) repeating = null;
@@ -1641,5 +1680,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

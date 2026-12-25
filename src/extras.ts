@@ -314,17 +314,16 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
     });
   });
 }
-/* DEL in Replace state puts back the character the last replacement took, before point wherever point now is: in a
-   Lisp buffer that edit is judged by the guard too, and refused, the character kept for a later DEL, when it would
-   unbalance the brackets. */
+/* DEL in Replace state puts back the character that the one before point replaced: in a Lisp buffer that edit is
+   judged by the guard too, and refused, the character kept for a later DEL, when it would unbalance the brackets. */
 {
   const rb = L.toFn(intern('evil-replace-backspace'));
   CMD('evil-replace-backspace', '', '', rb.doc!, () => {
-    const b = cur(), replaced = E.ins ? E.ins.replaced : [];
-    if (lispBrackets(b) && b.pt > 0 && replaced.length) {
-      const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt, old = replaced[replaced.length - 1];
-      const span = Ed.balanceSpan(t, cls, p - 1, p, dia(b));
-      if (span && !Ed.keepsBalance(t, cls, span, p - 1, p, old ?? '', dia(b))) unbalanced();
+    const b = cur(), typed = lispBrackets(b) && EC.replacedBefore(b);
+    if (typed) {
+      const t = b.rope, cls = Ed.lexOf(b)!;
+      const span = Ed.balanceSpan(t, cls, typed.at, b.pt, dia(b));
+      if (span && !Ed.keepsBalance(t, cls, span, typed.at, b.pt, typed.old ?? '', dia(b))) unbalanced();
     }
     return rb([]);
   });
