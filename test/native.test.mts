@@ -239,6 +239,7 @@ test('host-native.ts: a file dropped on a frame of an SSH edwind is known by its
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
   const H = ctx.EdNativeHost, host = H.createHost().files, plain = /plain edwin/;
   const read = (name: string) => host.read(name);
+  assert.equal(host.handedOnly, true);
   assert.throws(() => read('./notes.txt'), plain);
   assert.deepEqual(['a/notes.txt', 'b/notes.txt', 'a/notes.txt', '.profile'].map(f => H.handOver('/home/u/' + f, true)),
     ['./notes.txt', './notes (2).txt', './notes.txt', './.profile']);

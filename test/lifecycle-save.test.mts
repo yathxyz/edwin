@@ -166,6 +166,24 @@ test('a file in a directory that does not exist is visited as new, and saving as
   assert.equal(readFileSync(file, 'utf8'), 'local more ');
 });
 
+test('a frame that has only the files handed over to it saves and closes them, and refuses others', async t => {
+  const file = files.resolve('handed.txt'), fresh = files.resolve('handed-new.txt'), plain = Ed.host.files;
+  writeFileSync(file, 'one\n');
+  const reach = (name: string) => { if (name !== file && name !== fresh) throw new Error('a file of this machine'); return name; };
+  Ed.host.files = { ...plain, handedOnly: true, exists: (name: string) => [file, fresh].includes(name) && plain.exists(name),
+    readWithRevision: (name: string, ...rest: unknown[]) => plain.readWithRevision(reach(name), ...rest),
+    readDisk: (name: string, ...rest: unknown[]) => plain.readDisk(reach(name), ...rest),
+    tree: { entry: () => null, mkdir() { throw new Error('a file of this machine'); } } };
+  t.after(() => { Ed.host.files = plain; });
+  for (const [name, text] of [[file, 'local one\n'], [fresh, 'local ']]) {
+    const b = visit(name);
+    await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', '');
+    assert.equal(readFileSync(name, 'utf8'), text); assert.equal(b.modified, false);
+    L.call('kill-buffer', [b]); assert.equal(Ed.bufferLive(b), false);
+  }
+  assert.throws(() => L.call('find-file', [files.resolve('elsewhere/x')]), /Cannot read.*a file of this machine/);
+});
+
 test('a file that appears in the missing directory before the save is not overwritten unseen', async t => {
   const dir = files.resolve('appears'), file = files.resolve('appears/x.txt');
   // The desktop program reads and checks files on another thread.
