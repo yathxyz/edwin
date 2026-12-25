@@ -334,6 +334,14 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.throws(() => run('(load "whole.scm")'), /at whole\.scm:1:0$/);
   });
 
+  test('an error in a form without a place shows the eval that was given it', () => {
+    run(`(define (calls-of thunk) (guard (e (#t (map (lambda (f) (procedure-name (stack-frame/procedure f))) (list-head (condition/backtrace e) 2)))) (thunk)))
+         (define (evaluates x) (list (eval x (interaction-environment))))`);
+    assert.equal(ev("(calls-of (lambda () (list (evaluates '(if)))))"), '("eval" "evaluates")');
+    // The call made last did not fail.
+    assert.throws(() => S.evalString('(vector-ref (vector 1) 0) (if)'), e => { assert.deepEqual(S.conditionBacktrace(e), []); return true; });
+  });
+
   test('R4.7 hash tables: chars are their own keys; weak tables', async () => {
     assert.equal(ev('(let ((h (make-hash-table))) (hash-table-set! h #\\a 1) (hash-table-set! h "c97" 2) (list (hash-table-ref/default h #\\a #f) (hash-table-ref/default h "c97" #f) (hash-table-count h) (char? (car (hash-table-keys h)))))'), '(1 2 2 #t)');
     assert.equal(ev('(let ((h (make-weak-hash-table)) (k (list 1))) (hash-table-set! h k \'obj) (hash-table-set! h 7 \'num) (hash-table-set! h "s" \'str) (list (hash-table-ref/default h k #f) (hash-table-ref/default h 7 #f) (hash-table-count h) (weak-hash-table? h) (hash-table? h) (begin (hash-table-delete! h k) (hash-table-count h))))'), '(obj num 3 #t #t 2)');

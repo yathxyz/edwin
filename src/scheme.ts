@@ -3228,15 +3228,16 @@ let steps = 0;
 /* The innermost form read from a source that is being compiled. */
 let compiling: ReadPair | null = null;
 /* Run BUILD, which compiles a form. An error in the form itself tells where that is; it is no failure of
-   the call noted last. An error a macro's procedure raised has the stack of its call already. */
+   the call noted last, unless that is the eval which was given a form without a place. An error a macro's
+   procedure raised has the stack of its call already. */
 function compiled<T>(build: () => T): T {
-  const outer = compiling;
+  const outer = compiling, by = siteProc, at = site;
   compiling = null;
   try { return build(); }
   catch (e) {
     if (!(e instanceof SchemeError) || conditionData.get(e)!.shadow) throw e;
-    siteProc = null;
     const loc = (compiling as ReadPair | null)?.location();
+    site = at; siteProc = loc?.file || by !== globals.get('eval')!.value ? null : by;
     throw loc?.file ? new SchemeError(e.kind, `${e.message} at ${loc.file}:${loc.line}:${loc.col}`, e.irritants) : e;
   } finally { compiling = outer; }
 }
