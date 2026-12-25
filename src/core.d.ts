@@ -1778,8 +1778,8 @@ interface EdHooks {
   captureCloseGuard?: (b: EdBuffer) => (() => void) | undefined;
   debuggerLayoutActive?: boolean;
   killShared?: ((b: EdBuffer) => unknown) | null;
-  undoShared?: ((b: EdBuffer) => unknown) | null;
-  redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
+  undoShared?: ((b: EdBuffer, macros?: boolean) => unknown) | null;
+  redoShared?: ((b: EdBuffer, branch?: number, macros?: boolean) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
   killEmacs?: ((code: number, check?: () => void) => void | Promise<void>) | null;
   suspendFrame?: (() => void) | null;
@@ -2141,7 +2141,7 @@ interface EdApi {
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   firstChange(r: Rope, s: number, old: string, now: string): number;
   undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
-  undoStep(b: EdBuffer): unknown;
+  undoStep(b: EdBuffer, macros?: boolean): unknown;
   markSaved(b: EdBuffer): void;
   captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
   atSavedRevision(b: EdBuffer): boolean;
@@ -2150,7 +2150,7 @@ interface EdApi {
   clearEditLog(b: EdBuffer): void;
   recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean): void;
   flushPendingUndo(b: EdBuffer): void;
-  redoStep(b: EdBuffer, branch?: number): unknown;
+  redoStep(b: EdBuffer, branch?: number, macros?: boolean): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;

@@ -1282,7 +1282,7 @@ Ed.hooks.checkEdit = (b, pos, del, ins) => {
   if (sync.started && b.shared && sync.applying !== b && E.editOrigin === 'local' && !OT.keepsPairs(b.rope, pos, del, ins))
     L.signal('user-error', 'A shared buffer takes only whole characters');
 };
-function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
+function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep, changed = false) {
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
@@ -1318,13 +1318,14 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
       H.clampPoint?.(b);
     }
   }
+  if (changed && !tag) return; // What the step before it said still holds.
   const action = undo ? 'Undo' : 'Redo';
   Ed.message(partial ? `${action} (partial: changed by ${partial})` : tag ? action : `${action} (nothing left of that change)`);
 }
-function shortSharedMove(b: SyncBuffer, move: SharedMove) {
+function shortSharedMove(b: SyncBuffer, move: SharedMove, changed = false) {
   const step = planShared(b, [move]).step(0, false).next();
   if (!step.done) throw new Error('Synchronous shared undo suspended');
-  applySharedStep(b, move, step.value);
+  applySharedStep(b, move, step.value, changed);
   return !!step.value.tag;
 }
 function nextSharedTurn() {
@@ -1431,7 +1432,8 @@ async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean
   // A walk that C-g stopped goes on, if the text is still the one it left.
   const plain = stopped?.at === tree.current && stopped.ver === b.ver && stopped.undo === undo ? stopped.plain : plainSteps(b, to, undo);
   s.stopped = undefined;
-  let version = b.ver;
+  const from = b.ver;
+  let version = from;
   E.noUndo = true;
   for (let until = performance.now() + 8; tree.current !== to;) {
     checkHistoryMove(b);
@@ -1442,9 +1444,9 @@ async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean
     if (batches) {
       const step = plainStep(b, group, batches, undo);
       version += step.ops.length;
-      applySharedStep(b, { node, undo }, step);
+      applySharedStep(b, { node, undo }, step, b.ver !== from);
     } else {
-      shortSharedMove(b, { node, undo }); // and so are the steps after it, since b.ver has moved on
+      shortSharedMove(b, { node, undo }, b.ver !== from); // and so are the steps after it, since b.ver has moved on
     }
     if (performance.now() < until) continue;
     const at = tree.current;
@@ -1457,28 +1459,34 @@ async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean
     until = performance.now() + 8;
   }
 }
-function undoShared(b: SyncBuffer) {
+/* Undo and redo pass over a step that changes nothing, unless its BRANCH was asked for. With MACROS they stop before a
+   macro that they come to so, and return true: the caller takes it as one step. */
+function undoShared(b: SyncBuffer, macros = false) {
   checkHistoryMove(b);
   Ed.checkRO(b);
   const tree = b.sync.tree;
   while (tree.current.parent && groupAvailable(b, tree.current.data.group)) {
     if (shortSharedMove(b, { node: tree.current, undo: true })) return false;
+    if (macros && tree.macro(true)) return true;
   }
   if (sync.state !== 'online') signal('user-error', 'No further undo information');
   call({ cmd: 'undo', buf: b.id }).then(r => { Ed.message(r.error ? r.error.report : r.msg || (r.value ? 'Undo' : 'No further undo information')); Ed.scheduleRender(); });
   return false;
 }
-function redoShared(b: SyncBuffer, branch?: number) {
+function redoShared(b: SyncBuffer, branch?: number, macros = false) {
   checkHistoryMove(b);
-  const current = b.sync.tree.current;
-  const node = branch === undefined ? current.preferred : current.children[branch - 1];
+  const { tree } = b.sync, { current } = tree;
+  let node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
   Ed.checkRO(b);
-  shortSharedMove(b, { node, undo: false });
-  return false;
+  for (; node; node = node.preferred) {
+    if (shortSharedMove(b, { node, undo: false }) || branch !== undefined) return false;
+    if (macros && tree.macro(false)) return true;
+  }
+  return signal('user-error', 'Already at newest change');
 }
-H.undoShared = undoShared as (b: EdBuffer) => unknown;
-H.redoShared = redoShared as (b: EdBuffer, branch?: number) => unknown;
+H.undoShared = undoShared as (b: EdBuffer, macros?: boolean) => unknown;
+H.redoShared = redoShared as (b: EdBuffer, branch?: number, macros?: boolean) => unknown;
 globalThis.EdSharedHistory = {
   nodes: b => (b as SyncBuffer).sync.tree.nodes(),
   entries(buffer) {
