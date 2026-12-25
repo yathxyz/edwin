@@ -1818,11 +1818,10 @@ function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
 }
 function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
   if (x instanceof Pair) {
-    if (isId(x.car) && baseName(x.car) === S.unquote) {
-      if (depth === 1) return comp((x.cdr as Pair).car, scope, false);
-      const inner = qq((x.cdr as Pair).car, scope, depth - 1); return env => list(S.unquote, inner(env));
-    }
-    if (isId(x.car) && baseName(x.car) === S.quasiquote) { const inner = qq((x.cdr as Pair).car, scope, depth + 1); return env => list(S.quasiquote, inner(env)); }
+    const head = isId(x.car) ? baseName(x.car) : null;
+    if (head === S.unquote && depth === 1) return comp((x.cdr as Pair).car, scope, false);
+    if (depth > 1 && (head === S.unquote || head === S['unquote-splicing'])) { const inner = qq((x.cdr as Pair).car, scope, depth - 1); return env => list(head, inner(env)); }
+    if (head === S.quasiquote) { const inner = qq((x.cdr as Pair).car, scope, depth + 1); return env => list(S.quasiquote, inner(env)); }
     // Build the list, splicing where needed.
     const parts: { splice?: SchNode; one?: SchNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
@@ -2739,11 +2738,10 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
 function mapG(c: SchGNode, f: (v: SchemeValue) => SchemeValue): SchGNode { if (c.d) return D1(env => f(c(env))); return function* (env) { return f(yield* c(env)); }; }
 function qqG(x: SchemeValue, scope: Scope | null, depth: number): SchGNode {
   if (x instanceof Pair) {
-    if (isId(x.car) && baseName(x.car) === S.unquote) {
-      if (depth === 1) return compG((x.cdr as Pair).car, scope, false);
-      return mapG(qqG((x.cdr as Pair).car, scope, depth - 1), v => list(S.unquote, v));
-    }
-    if (isId(x.car) && baseName(x.car) === S.quasiquote) return mapG(qqG((x.cdr as Pair).car, scope, depth + 1), v => list(S.quasiquote, v));
+    const head = isId(x.car) ? baseName(x.car) : null;
+    if (head === S.unquote && depth === 1) return compG((x.cdr as Pair).car, scope, false);
+    if (depth > 1 && (head === S.unquote || head === S['unquote-splicing'])) return mapG(qqG((x.cdr as Pair).car, scope, depth - 1), v => list(head, v));
+    if (head === S.quasiquote) return mapG(qqG((x.cdr as Pair).car, scope, depth + 1), v => list(S.quasiquote, v));
     const parts: { splice: boolean; c: SchGNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
       if (isId(c.car) && baseName(c.car) === S.unquote) break;
