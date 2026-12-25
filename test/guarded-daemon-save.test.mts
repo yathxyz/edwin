@@ -70,6 +70,18 @@ test('a new file whose directory was replaced can be created after a review', ch
   assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
 });
 
+test('a buffer whose path a symlink leads elsewhere is read-only while it does', checked, async t => {
+  const { B, sb, file, edit } = fixture(t), real = file + '.real';
+  fs.renameSync(file, real); fs.symlinkSync(real, file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  assert.match(String(sb.readOnly), /visit the file again/); assert.equal(sb.ed.readOnly, true);
+  fs.unlinkSync(file); fs.renameSync(real, file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  assert.equal(sb.readOnly, false);
+  await edit(); await B.save(sb);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+});
+
 test('a file deleted while edwind was down is reported, and a review recreates it', checked, async t => {
   const { sb: { owner }, sb, file, edit, restart } = fixture(t); await edit(); await owner.save(sb);
   const back = await restart(() => fs.unlinkSync(file));

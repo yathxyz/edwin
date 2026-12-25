@@ -37,6 +37,7 @@ export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
 const BINARY_READ_ONLY = 'Binary file (read-only)';
 export const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
+const PATH_ELSEWHERE = 'a symbolic link now leads its path to another file; kill this buffer and visit the file again';
 const REVIEW_SAVE = 'Revert with revert-buffer, compare with diff-buffer-with-file, or invoke Save in the source to review and confirm an overwrite';
 const MIXED_MIGRATION = 'legacy mixed line endings: ';
 const MIXED_SAVED = '.saved.mixed';
@@ -793,6 +794,16 @@ export class Buffers {
     try { this.auth.checkWrite(sb.file); }
     catch { sb.setReadOnly(OUTSIDE_WRITE_ROOTS); }
   }
+  /* Whether SB's path leads to another file, a symlink having taken its place or a directory's. Such a buffer takes
+     neither edits nor saves, so it says so while that lasts. */
+  pathElsewhere(sb: SBuf): boolean {
+    let elsewhere: boolean;
+    try { const p = this.auth.parseId(sb.file); elsewhere = p.kind === 'file' && p.real !== sb.file; }
+    catch { return false; } // its directory is away
+    if (elsewhere && !sb.readOnly) sb.setReadOnly(PATH_ELSEWHERE);
+    else if (!elsewhere && sb.readOnly === PATH_ELSEWHERE) { sb.setReadOnly(false); this.markOutsideWriteRoots(sb); }
+    return elsewhere;
+  }
   private setDiskReadOnly(sb: SBuf, r: TextFile): void {
     const reason = r.disk.format.binary ? BINARY_READ_ONLY : false;
     if (reason && (!sb.readOnly || sb.readOnly === OUTSIDE_WRITE_ROOTS || sb.readOnly === BINARY_READ_ONLY)) sb.setReadOnly(reason);
@@ -815,7 +826,7 @@ export class Buffers {
       this.auth.checkWrite(sb.file);
       this.auth.agent?.checkNamed(sb.file);
       const p = this.auth.parseId(sb.file);
-      if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; visit it again before saving');
+      if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; kill this buffer and visit the file again');
       return sb.file;
     } catch (e) {
       if (edit && e instanceof PathError && e.code === 'no_buffer') return sb.file;
