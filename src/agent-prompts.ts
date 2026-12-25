@@ -36,7 +36,7 @@ async function synced(id: string): Promise<EdBuffer> {
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
   Ed.withOrigin('server', () => { b.text = JSON.stringify(value, null, 2) + '\n'; });
-  b.readOnly = true; b.modified = false; Ed.clearUndo(b);
+  b.mode = 'special-mode'; b.evilState = 'motion'; b.readOnly = true; b.modified = false; Ed.clearUndo(b);
   Ed.popToBuffer(b, false); return b;
 }
 const previousMeta = H.bufferMeta;

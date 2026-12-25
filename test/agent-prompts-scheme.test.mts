@@ -66,6 +66,16 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.stop();
   });
 
+  test(`q closes the preview of a prompt and the list of named prompts (${mode})`, async () => {
+    const s = await setup(mode), { Ed, E } = s, draft = await s.compose();
+    for (const [open, name] of [['(agent-prompt-preview)', '*Agent Prompt Preview*'], ['(agent-prompt-list)', '*Agent Named Prompts*']]) {
+      await s.run(open); Ed.popToBuffer(Ed.getBuffer(name), true);
+      assert.equal(E.current.name, name);
+      await s.keys('q'); assert.equal(E.current, draft, `${name} is closed`);
+    }
+    await s.stop();
+  });
+
   test(`only a device key sends unasked: a macro, a timer, a command started otherwise and injected keys are asked (${mode})`, async () => {
     const s = await setup(mode), { E, L } = s, draft = await s.compose();
     await s.keys('h i ESC', true);
