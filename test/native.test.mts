@@ -811,6 +811,27 @@ test('native settings: a file that cannot be read is told once, never written, a
   assert.deepEqual(JSON.parse(Buffer.from(bytes).toString()), { kept: 'yes', a: '1', b: '2' });
 });
 
+test('native settings: an update that cannot be written rejects, and is not applied later', async () => {
+  let locked = true, text = '{}', stamp = 0;
+  const ctx = vm.createContext({ EdPool: { setSize() {} }, console: { error() {} }, setTimeout: () => 1, clearTimeout() {},
+    Ed: { message() {}, scheduleRender() {} }, __n: {
+      env: () => null, cwd: () => '/work', realpath: (p: string) => p, moduleSuffix: () => null, workerCount: () => 0, edwind: () => null,
+      fileStamp: () => String(stamp), decodeUtf8, readFileBytes: () => Buffer.from(text),
+      writeSettingsFile(_path: string, _expected: string, next: string, reply: (error: string | null, stamp: string | null) => void) {
+        queueMicrotask(() => { if (locked) reply('another Edwin keeps the settings locked', null); else { text = next; reply(null, String(++stamp)); } });
+        return 1;
+      },
+    } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const h = ctx.EdNativeHost.createHost(), { storage } = h;
+  h.init();
+  await assert.rejects(storage.update('a', () => '1'), /locked/);
+  assert.equal(storage.get('a'), null);
+  locked = false;
+  await storage.update('b', () => '2');
+  assert.deepEqual(JSON.parse(text), { b: '2' });
+});
+
 test('native font commands clamp, remember the launch size and reset only the selected frame', async () => {
   const calls: [string, string][] = [];
   const launch = { cols: 60, rows: 16, fontPx: 14, fontOverride: false, maxFontPx: 72, grid: 1 };

@@ -284,10 +284,14 @@ function projectTrusted(dir: string): boolean {
 async function rememberTrust(root: string, yes: boolean, onlyNew = false) {
   const store = Ed.host.storage, key = trustKey(root);
   let value = yes ? 'yes' : 'no';
-  if (store.update) await store.update(key, old => {
-    if (onlyNew && (old === 'yes' || old === 'no')) value = old;
-    return value;
-  });
+  if (store.update) {
+    try {
+      await store.update(key, old => {
+        if (onlyNew && (old === 'yes' || old === 'no')) value = old;
+        return value;
+      });
+    } catch { /* Looked for below. */ }
+  }
   else {
     const old = trustDecision(root);
     if (onlyNew && (old === 'yes' || old === 'no')) return old === 'yes';
