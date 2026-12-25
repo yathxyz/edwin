@@ -452,17 +452,23 @@ On whole lines the first line and its indentation stay."
   (interactive "<c><x>")
   (apply (lambda (b e) (evil-change b e 'line register)) (evil--lines count #t)))
 
+(define (evil--end-of-lines count)
+  "The end of the line COUNT - 1 lines down, or of the last line: the break after that one is no line."
+  (or (evil--list-line-end count)
+      (let ((end (line-end-position count)))
+        (text--content-end (if (and (= end (point-max)) (> end (line-end-position)) (eqv? (char-before end) #\newline))
+                               (- end 1)
+                               end)))))
+
 (evil-define-command (evil-change-line count register)
   "Change to the end of the line, COUNT - 1 lines down (C)."
   (interactive "<c><x>")
-  (let ((n (or count 1)))
-    (evil-change (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
+  (evil-change (point) (evil--end-of-lines (or count 1)) 'exclusive register))
 
 (evil-define-command (evil-delete-line count register)
   "Delete to the end of the line, COUNT - 1 lines down (D)."
   (interactive "<c><x>")
-  (let ((n (or count 1)))
-    (evil-delete (point) (or (evil--list-line-end n) (text--content-end (line-end-position n))) 'exclusive register)))
+  (evil-delete (point) (evil--end-of-lines (or count 1)) 'exclusive register))
 
 (evil-define-command (evil-yank-line count register)
   "Yank COUNT whole lines (Y)."

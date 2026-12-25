@@ -82,6 +82,11 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a', 'c e ESC', '‸'],
     ['‸⏎  ', 'c w ESC', '‸⏎  '],
   ],
+  'D and C with a count leave the last line break': [
+    ['a‸ ⏎⏎', '3 D', '‸a⏎'],
+    ['a‸ ⏎⏎', '4 C ESC', '‸a⏎'],
+    ['a‸b⏎cd⏎ef⏎', '9 D', '‸a⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
