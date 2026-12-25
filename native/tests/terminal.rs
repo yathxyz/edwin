@@ -305,9 +305,8 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: TIOCSWINSZ on our pty master.
+        // SAFETY: TIOCSWINSZ on our pty master. The kernel sends the program its SIGWINCH.
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
-        self.signal(libc::SIGWINCH);
     }
     fn hangup(&mut self) {
         let fd = std::mem::replace(&mut self.fd, -1);
