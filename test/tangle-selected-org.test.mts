@@ -137,3 +137,7 @@ test('Org drops the quoting comma of an indented row, and the preview keeps ever
   Ed.applyOps(v, [[at + 2, 0, 'Q']]);
   assert.equal(b.text, text.replace('* b', '* Qb')); assert.equal(v.text, '- a\n  * Qb\n  #+c\n  ,* d\n  ,e\n');
 });
+
+test(':tangle yes names Emacs Lisp output .el', () => {
+  assert.deepEqual(orgFiles('#+begin_src emacs-lisp :tangle yes\n(a)\n#+end_src\n#+begin_src elisp :tangle yes\n(b)\n#+end_src\n'), { 'n.el': '(a)\n\n(b)\n' });
+});
