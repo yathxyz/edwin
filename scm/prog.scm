@@ -202,11 +202,12 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-normal-state evil-emacs-state evil-visual-insert evil-visual-append
                         evil-delete evil-change evil-yank evil-delete-char evil-delete-backward-char evil-substitute
                         evil-delete-line evil-change-line evil-change-whole-line evil-yank-line
-                        evil-delete-whole-lines evil-change-whole-lines evil-yank-whole-lines
+                        evil-delete-whole-lines evil-change-whole-lines evil-visual-change-line evil-yank-whole-lines
                         evil-shift-right evil-shift-left evil-shift-right-line evil-shift-left-line evil-indent evil-comment-operator
                         evil-replace-char evil-replace-region evil-replace-backspace evil-delete-backward-word evil-delete-back-to-indentation
                         evil-upcase evil-downcase evil-invert-char evil-invert-case evil-rot13 evil-increment evil-decrement
-                        evil-join evil-join-whitespace evil-join-lines evil-paste-before evil-paste-after evil-visual-paste
+                        evil-join evil-join-whitespace evil-join-lines
+                        evil-paste-before evil-paste-after evil-visual-paste
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
                         query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
@@ -218,7 +219,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
 
 (define (excerpt-list-block-commands)
   "Visual block plans that need both displayed corners in a raw excerpt list."
-  '(evil-delete evil-change evil-upcase evil-downcase evil-invert-case evil-rot13
+  '(evil-delete evil-change evil-delete-whole-lines evil-visual-change-line evil-upcase evil-downcase evil-invert-case evil-rot13
                 evil-replace-region evil-visual-paste))
 
 ;;;; Formatters: format-buffer (SPC b f) runs the buffer's mode's formatter. The host (src/format.ts) keeps

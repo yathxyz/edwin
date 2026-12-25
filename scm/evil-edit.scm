@@ -82,10 +82,22 @@
     (call-with-checked-text-write
      (lambda () (user-error "Visit the source to insert or change a visual block")))))
 
-(define (evil--block-delete-or-change beg end register change?)
+(define (evil--block-rows beg end to-eol?)
+  "The pieces of the block from BEG to END; with TO-EOL?, each goes on to the end of its line."
+  (let ((rows (evil--block-ranges beg end)))
+    (if to-eol?
+        (map (lambda (r)
+               (cons (car r)
+                     (save-excursion
+                       (goto-char (car r))
+                       (max (cdr r) (min (point-max) (text--content-end (line-end-position)))))))
+             rows)
+        rows)))
+
+(define (evil--block-delete-or-change beg end register change? #!optional to-eol?)
   (when change? (evil--check-block-insert!))
   (let* ((target (capture-buffer-edit-target))
-         (rows (evil--block-ranges beg end))
+         (rows (evil--block-rows beg end to-eol?))
          (text (evil--block-text rows))
          (column (and change? (evil--block-left-column beg end)))
          (mark-end (max beg (- end 1))))
@@ -360,20 +372,31 @@ On whole lines the first line and its indentation stay."
   (evil--join beg (max 2 (count-lines beg end)) #f))
 
 (evil-define-operator (evil-delete-whole-lines beg end type register)
-  "Delete the whole lines of the range (D and X in Visual state)."
+  "Delete the whole lines of the range, or a block to the ends of its lines (D and X in Visual state)."
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end #t)))
+  (if (eq? type 'block)
+      (evil--block-delete-or-change beg end register #f #t)
+      (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end #t))))
 
 (evil-define-operator (evil-yank-whole-lines beg end type register)
-  "Yank the whole lines of the range (Y in Visual state)."
+  "Yank the whole lines of the range, or a block as it is (Y in Visual state)."
   #:no-repeat
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-yank b e 'line register)) (evil--whole-lines beg end)))
+  (if (eq? type 'block)
+      (evil-yank beg end type register)
+      (apply (lambda (b e) (evil-yank b e 'line register)) (evil--whole-lines beg end))))
 
 (evil-define-operator (evil-change-whole-lines beg end type register)
-  "Change the whole lines of the range (S, R and C in Visual state)."
+  "Change the whole lines of the range (S and R in Visual state)."
   (interactive "<R><x>")
   (apply (lambda (b e) (evil-change b e 'line register)) (evil--whole-lines beg end #t)))
+
+(evil-define-operator (evil-visual-change-line beg end type register)
+  "Change the whole lines of the range, or a block to the ends of its lines (C in Visual state)."
+  (interactive "<R><x>")
+  (if (eq? type 'block)
+      (evil--block-delete-or-change beg end register #t #t)
+      (evil-change-whole-lines beg end type register)))
 
 ;;;; Commands that act on a fixed range
 

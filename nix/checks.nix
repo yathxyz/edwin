@@ -135,6 +135,7 @@ lib.mapAttrs (name: check:
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [
     "headless.test.mts"
+    "evil-referee.test.mts"
     "ai-commands-scheme.test.mts"
     "shipped-scheme.test.mts"
     "search-matches.test.mts"
