@@ -539,13 +539,14 @@
   "Repeat the last search in the other direction (N)." #:jump
   (evil--search (and (pair? counts) (car counts)) #f (- (vector-ref (evil-search-state) 1)) #f))
 
-(define (evil--search-word count direction)
+(define (evil--search-word count direction #!optional anywhere?)
   (let* ((low (max (point-min) (line-beginning-position))) (high (min (point-max) (line-end-position)))
          (word (vim-keyword-bounds (point) low high)))
     (unless word (user-error "E348: No string under cursor"))
     (let ((beg (vector-ref word 0)) (end (vector-ref word 1)))
       (goto-char beg)
-      (evil--search count (string-append "\\<" (buffer-substring beg end) "\\>") direction #t))))
+      (let ((text (buffer-substring beg end)))
+        (evil--search count (if anywhere? text (string-append "\\<" text "\\>")) direction #t)))))
 
 (evil-define-motion (evil-search-word-forward . counts)
   "Search forward for the word under point (*)." #:jump
@@ -553,6 +554,12 @@
 (evil-define-motion (evil-search-word-backward . counts)
   "Search backward for the word under point (#)." #:jump
   (evil--search-word (and (pair? counts) (car counts)) -1))
+(evil-define-motion (evil-search-unbounded-word-forward . counts)
+  "Search forward for the word under point, also within words (g*)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) 1 #t))
+(evil-define-motion (evil-search-unbounded-word-backward . counts)
+  "Search backward for the word under point, also within words (g#)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) -1 #t))
 
 (define (evil--next-match at)
   "Bounds of the match of the last search at AT, else of the next one, as a text object's range."
@@ -585,6 +592,7 @@
 (for-each set-command-cooperative!
           '(evil-search-forward evil-search-backward evil-search-next evil-search-previous
                                 evil-search-word-forward evil-search-word-backward
+                                evil-search-unbounded-word-forward evil-search-unbounded-word-backward
                                 evil-next-match evil-select-next-match))
 
 (define-command (evil-ex-nohighlight)
@@ -655,6 +663,7 @@
 (for-each (lambda (cmd) (put cmd 'list-search-display #t))
           '(isearch-forward isearch-backward occur highlight-all evil-search-forward evil-search-backward
                             evil-search-next evil-search-previous evil-search-word-forward evil-search-word-backward
+                            evil-search-unbounded-word-forward evil-search-unbounded-word-backward
                             evil-next-match evil-select-next-match))
 
 (provide 'search)

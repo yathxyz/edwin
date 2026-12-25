@@ -213,6 +213,23 @@
   (interactive "<c><x>")
   (evil--put count register #f))
 
+(define (evil--put-cursor-after count register after?)
+  (if (evil-visual-state?) (evil--visual-put count register (if after? #f #\_))
+      (evil--put count register after?))
+  (goto-char (min (point-max) (+ (evil-get-marker #\]) 1)))
+  ;; After lines at the end of a text without a final line break there is no next line.
+  (when (and (eobp) (eq? (vector-ref (evil--read-put register #t) 1) 'line)) (beginning-of-line)))
+
+(define-command (evil-paste-after-cursor-after count register)
+  "Paste the text of REGISTER after point, COUNT times, and leave point after it (gp)."
+  (interactive "<c><x>")
+  (evil--put-cursor-after count register #t))
+
+(define-command (evil-paste-before-cursor-after count register)
+  "Paste the text of REGISTER before point, COUNT times, and leave point after it (gP)."
+  (interactive "<c><x>")
+  (evil--put-cursor-after count register #f))
+
 (define (evil--visual-put-ordinary beg end type text rtype count target save)
   (let* ((old (buffer-substring beg end))
          (line? (eq? type 'line))
@@ -266,7 +283,7 @@
   (evil--visual-put count register #\_))
 
 (for-each (lambda (command) (put command 'evil-keep-visual-on-error #t))
-          '(evil-visual-paste evil-visual-paste-keep))
+          '(evil-visual-paste evil-visual-paste-keep evil-paste-after-cursor-after evil-paste-before-cursor-after))
 
 (define-command (evil-paste-from-register register)
   "Insert the text of REGISTER (C-r in Insert state)."
@@ -277,7 +294,7 @@
     (unless (string=? text "")
       (apply-buffer-edits! (vector (vector at at text)) target))))
 
-(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-visual-paste evil-visual-paste-keep evil-paste-from-register))
+(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-paste-after-cursor-after evil-paste-before-cursor-after evil-visual-paste evil-visual-paste-keep evil-paste-from-register))
 
 (defvar-local evil--report-kind #f)
 

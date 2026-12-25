@@ -5332,7 +5332,7 @@ const listDisplayCommands = new Set(`excerpt-list-go-to-origin excerpt-list-load
   eglot-code-action-organize-imports eglot-format-buffer eglot-format-region flymake-show-buffer-diagnostics
   flymake-show-project-diagnostics flymake-goto-next-error flymake-goto-prev-error consult-eglot-symbols consult-imenu format-buffer
   eglot-find-implementation eglot-find-typeDefinition eglot-find-declaration evil-lookup
-  evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state evil-normal-state evil-emacs-state
+  evil-insert evil-append evil-insert-line evil-insert-0-line evil-append-line evil-enter-replace-state evil-normal-state evil-emacs-state
   evil-visual-insert evil-visual-append evil-yank evil-yank-line evil-yank-whole-lines
   completion-at-point corfu-next corfu-previous corfu-insert corfu-quit
   clipboard-yank system-clipboard-yank primary-yank yank yank-pop`.split(/\s+/));
