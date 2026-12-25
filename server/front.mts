@@ -43,8 +43,9 @@ const SECRET_HEADER = 'x-edwin-proxy-secret';
 const CONNECT_TIMEOUT_MS = 5000;
 export const WS_PING_MS = 25_000;
 export const WS_DEAD_MS = 60_000;
-/* Queued bytes past which one side stops reading from the other until the queue drains. */
-const HIGH_WATER = 4 * 1024 * 1024;
+/* Queued bytes past which one side stops reading from the other until the queue drains. They leave as one write:
+   few enough that a slow link takes them well within WS_DEAD_MS. */
+const HIGH_WATER = 256 * 1024;
 const FILE_MAX = 32 << 20;
 const TOTAL_MAX = 128 << 20;
 const DEPTH_MAX = 16;
@@ -215,7 +216,14 @@ function relay(editSocket: string, ws: WebSocket, log: Log): (code: number, reas
     up = sock;
     const lines = new LineReader(line => {
       if (ended) return;
-      ws.send(line, () => { if (!ended && sock.isPaused() && ws.bufferedAmount < HIGH_WATER) sock.resume(); });
+      let waited = false;
+      ws.send(line, () => {
+        if (waited) seen = Date.now();
+        if (!ended && sock.isPaused() && ws.bufferedAmount < HIGH_WATER) sock.resume();
+      });
+      /* The system's buffer is full: when this line has gone into it the browser has taken data, and its answer to
+         a ping may still wait behind the rest. A line that goes straight in says nothing about the browser. */
+      waited = ws.bufferedAmount > 0;
       if (ws.bufferedAmount >= HIGH_WATER) sock.pause();
     }, () => end(CLOSE.TOO_BIG, 'line too long'), () => end(1007, 'edwind sent an invalid UTF-8 frame'));
     sock.on('data', chunk => lines.push(chunk));
