@@ -1,6 +1,6 @@
 // Edwin's Vim keys against real Evil and real Neovim: the shortest cases of the differences the key referee found
 // (random texts and keys typed into all three editors). Every expected result is what Evil (28 July 2026) on Emacs 31 and Neovim
-// 0.13 both gave. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
+// 0.13 both gave, except where the name says Neovim. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startEdwin, type Edwin } from './headless.mts';
@@ -405,6 +405,32 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸ab⏎cc⏎', ': $ p RET', 'aab⏎‸cc⏎'],
     ['aa⏎bb⏎c‸c⏎', ': 1 p RET', '‸aa⏎bb⏎cc⏎'],
   ],
+  'g I in a visual block ends a selection up to the ends of the lines': [
+    ['ab‸cd', 'C-v · $ · g I · y', '‸abcd', { register: ['"', ['abc', 'block']] }],
+    ['ab‸cd⏎efghij⏎', 'C-v · j · $ · g I · y', '‸abcd⏎efghij⏎', { register: ['"', ['abc\nefg', 'block']] }],
+    ['ab‸cd⏎efghij⏎', 'C-v · j · $ · g I · d', '‸d⏎hij⏎', { register: ['"', ['abc\nefg', 'block']] }],
+  ],
+  // Emacs without a screen has no displayed rows, so Evil could not be asked.
+  'g $ with a count takes the last character too (Neovim)': [
+    ['a‸bcd⏎efgh⏎', 'd 2 g $', '‸a⏎', { register: ['"', ['bcd\nefgh', 'char']] }],
+    ['a‸bcd⏎efgh⏎', 'c 2 g $ X ESC', 'a‸X⏎'],
+    ['a‸bcd⏎efgh⏎', 'y 2 g $', 'a‸bcd⏎efgh⏎', { register: ['"', ['bcd\nefgh', 'char']] }],
+  ],
+  // Evil goes one character on when nothing was put, and keeps the end of a last line that has no line break.
+  'g p and g P after nothing, and over whole lines (Neovim; Evil differs)': [
+    ['‸abc', '" _ g p', '‸abc'],
+    ['‸abc def⏎', 'y w · $ · " _ g p', 'abc de‸f⏎'],
+    ['‸abc def⏎', 'y w · $ · " _ g P', 'abc de‸f⏎'],
+    ['‸abcd⏎XYZ', '" a y 2 l · j · V · " a g P', 'abcd⏎‸ab'],
+    ['‸abcd⏎XYZ', '" a y 2 l · j · V · " a g p', 'abcd⏎‸ab'],
+    ['‸abcd⏎XYZ⏎uv⏎', 'j · V · " _ g P', 'abcd⏎⏎‸uv⏎'],
+  ],
+  // Evil goes to the row after the final line break, where Edwin's Normal state does not stop.
+  'g o past the end goes to the last character (Neovim; Evil goes after it)': [
+    ['‸ab⏎cd⏎', '9 9 g o', 'ab⏎c‸d⏎'],
+    ['‸ab⏎⏎', '9 9 g o', 'ab⏎‸⏎'],
+    ['‸ab⏎cd⏎', 'v 9 9 g o · y', '‸ab⏎cd⏎', { register: ['"', ['ab\ncd', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
@@ -443,3 +469,11 @@ for (const [cause, rows] of Object.entries(CAUSES)) {
     assert.equal(wrong.length, 0, `${wrong.length} of ${rows.length} rows differ\n${wrong.join('\n')}`);
   });
 }
+
+test('n with one match, at the end of the line the cursor is on, goes round to it', async () => {
+  const [seen] = await run(['a‸b', '/ $ RET · n', 'a‸b']);
+  assert.equal(seen, 'a‸b');
+  assert.match(E.echo, /continuing at TOP/);
+  await run(['a‸b', '/ $ RET · N', 'a‸b']);
+  assert.match(E.echo, /continuing at BOTTOM/);
+});

@@ -214,11 +214,15 @@
   (evil--put count register #f))
 
 (define (evil--put-cursor-after count register after?)
-  (if (evil-visual-state?) (evil--visual-put count register (if after? #f #\_))
-      (evil--put count register after?))
-  (goto-char (min (point-max) (+ (evil-get-marker #\]) 1)))
-  ;; After lines at the end of a text without a final line break there is no next line.
-  (when (and (eobp) (eq? (vector-ref (evil--read-put register #t) 1) 'line)) (beginning-of-line)))
+  (let* ((visual? (evil-visual-state?)) (row (evil--read-put register #t))
+         (line? (or (eq? (vector-ref row 1) 'line) (and visual? (eq? (caddr (evil-visual-range #t)) 'line)))))
+    (if visual? (evil--visual-put count register (if after? #f #\_))
+        (evil--put count register after?))
+    ;; Nothing put sets no mark; whole lines replaced by nothing leave an empty line.
+    (when (or line? (not (string-null? (vector-ref row 0))))
+      (goto-char (min (point-max) (+ (evil-get-marker #\]) 1)))
+      ;; After lines at the end of a text without a final line break there is no next line.
+      (when (and (eobp) line?) (beginning-of-line)))))
 
 (define-command (evil-paste-after-cursor-after count register)
   "Paste the text of REGISTER after point, COUNT times, and leave point after it (gp)."

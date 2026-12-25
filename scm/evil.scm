@@ -293,7 +293,9 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 (evil-define-motion (evil-end-of-visual-line count)
   "Move to the last character of the displayed row, COUNT - 1 rows down (g$)."
   #:type inclusive
-  (when (and count (> count 1)) (evil--line-move (- count 1) #t 'screen))
+  (when (and count (> count 1))
+    (evil--line-move (- count 1) #t 'screen)
+    (set! evil-this-type 'inclusive))
   (let* ((row (evil--screen-row)) (beg (vector-ref row 0)) (end (vector-ref row 1)))
     (goto-char (if (> end beg) (grapheme-offset-position end -1 beg) beg))))
 
@@ -304,9 +306,14 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                 (+ beg (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100))))))
 
 (evil-define-motion (evil-goto-char count)
-  "Move to the COUNTth character of the buffer (go)."
+  "Move to the COUNTth character of the buffer; Vim counts bytes (go)."
   #:jump
-  (goto-char (grapheme-start-position (min (point-max) (+ (point-min) (or count 1) -1)))))
+  (goto-char (min (point-max) (+ (point-min) (or count 1) -1)))
+  ;; Past the end is the last character; the row after the final line break is not a line.
+  (when (and (eobp) (not (evil-operator-state?)))
+    (when (and (bolp) (not (bobp))) (backward-char 1))
+    (unless (or (bolp) (evil-visual-state?)) (backward-char 1)))
+  (goto-char (grapheme-start-position (point))))
 
 (evil-define-motion (evil-end-of-line count)
   "Move to the last character of the line, COUNT - 1 lines down ($)."

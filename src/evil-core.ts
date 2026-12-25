@@ -1149,7 +1149,7 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
 H.postCommand = (def, b, failed) => {
-  if (!failed && b.visual && truthy(get(def, 'evil-motion-type'))) {
+  if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
     const owner = Ed.inlineSource(b) ?? b;
     if (def === intern('evil-end-of-line')) visualToEol.add(owner);
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);

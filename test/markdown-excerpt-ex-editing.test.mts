@@ -93,6 +93,16 @@ test('Ex line addresses: decimal, dot, dollar, offset chains, marks, and comma v
   assert.equal(E.echo, 'second', 'a hidden mark may be offset to an accessible line');
 });
 
+test('a line number after the last goes to the last line of a narrowed buffer', async () => {
+  const text = 'aa\nbb\ncc\n', b = show(text);
+  ev('(narrow-to-region 1 7)');
+  await ex('99');
+  assert.equal(b.pt, text.indexOf('bb'));
+  ev('(narrow-to-region 4 7)');
+  await ex('1');
+  assert.match(E.echo, /E16/, 'a hidden line above is still refused');
+});
+
 test('Ex regexp addresses wrap in both directions, handle escapes and reuse the search register', async () => {
   const text = 'alpha/two\ntwo\nliteral?thing\nlast\n', b = show(text, text.indexOf('last'));
   await ex(String.raw`/alpha\/two/p`);
