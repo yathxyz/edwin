@@ -2183,6 +2183,7 @@ pub(crate) mod tests {
         while c.parse(&text).is_ok() {
             text.extend_from_within(..);
         }
+        text.extend_from_within(..); // Over the limit at a lower load too.
         let gate = desk.gate.lock().unwrap();
         let id = super::parse("c", text, false).unwrap();
         let error = "parsing c took over 1000 ms";
