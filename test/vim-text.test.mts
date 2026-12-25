@@ -212,3 +212,9 @@ test(':pu puts the register at the addressed line', async () => {
   await check('a\nb\nc\n', [1, 0], ':2pu!', { text: 'a\nbefore\nb\nc\n', at: [2, 0] });
   await check('a\nb\nc', [1, 0], ':1,3pu', { text: 'a\nb\nc\nbefore', at: [4, 0] });
 });
+
+test('cl and ch change nothing but start to insert where l and h cannot move', async () => {
+  await check('a\n\nb\n', [2, 0], 'c l Z ESC', { text: 'a\nZ\nb\n' });
+  await check('a\nb\n', [2, 0], 'c h Z ESC', { text: 'a\nZb\n' });
+  await check('a\n\nb\n', [2, 0], 'd l', { text: 'a\n\nb\n', at: [2, 0], reg: 'before' });
+});

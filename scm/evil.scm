@@ -176,7 +176,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 (evil-define-motion (evil-backward-char count)
   "Move left COUNT characters, staying on this line (h)."
   (let ((bol (max (point-min) (line-beginning-position))))
-    (when (<= (point) bol) (signal 'beginning-of-line))
+    (when (and (<= (point) bol) (not (evil-operator-state?))) (signal 'beginning-of-line))
     (goto-char (grapheme-offset-position (point) (- (or count 1)) bol))))
 
 (evil-define-motion (evil-forward-char count)
@@ -185,7 +185,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
          (bol (max (point-min) (line-beginning-position)))
          (limit (if (or (evil-operator-state?) (evil-insert-state?)) eol
                     (grapheme-offset-position eol -1 bol))))
-    (when (>= (point) limit) (signal 'end-of-line))
+    (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
 (define (evil--line-move count #!optional noerror kind)
