@@ -5617,7 +5617,7 @@ async function withKeyOrigin<T>(read: () => Promise<T>): Promise<T> {
 }
 
 const SENTINEL = '\u0000end-of-keys';
-type MacroFrame = { keys: string[]; at: number; left: number };
+type MacroFrame = { keys: string[]; at: number; left: number; run: number };
 let queue: (EdQueuedKey & { macro?: MacroFrame })[] = [];
 // Keep physical typeahead until the user returns to its frame, without selecting
 // that frame to run background commands. Macros, prompt answers and stale targets
@@ -5971,11 +5971,19 @@ function pushSentinel(keys: string[]) {
 }
 // Each iteration owns exactly the register's keys. Only a dispatcher at a command boundary
 // may finish the frame; a character, motion, prefix or label reader cannot borrow the next key.
+let macroRuns = 0;
+/* RUN: of the macro whose keys are typed from now on. An insertion that goes on after the macro is another step. */
+function setMacroRun(run?: number) {
+  if (run === E.macroRun) return;
+  flushPendingUndo(E.current);
+  hooks.endInsertGroup?.(E.current);
+  E.macroRun = run;
+}
 function replayMacro(keys: string[], count: number) {
   if (!keys.length || count <= 0 || globalThis.EdCursors?.secondary()) return;
   const tangleInput = replayRecipe ?? captureRecipeInput();
   queue.unshift({ k: '', real: false, frame: E.frame, generation: dispatchingParkedInput?.generation ?? selectionGeneration,
-    resumed: dispatchingParkedInput?.resumed, tangleInput, macro: { keys, at: 0, left: count } });
+    resumed: dispatchingParkedInput?.resumed, tangleInput, macro: { keys, at: 0, left: count, run: E.macroRun ?? ++macroRuns } });
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
@@ -6061,6 +6069,8 @@ async function nextKey(opts?: KeyReadOpts) {
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       if (it.commandOrigin) it.commandPoint = E.current.pt;
+      if (macro) setMacroRun(macro.run);
+      else if (it.real) setMacroRun(); // keys that a command of the macro types again are of its run
       check?.(it.k);
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
@@ -6074,6 +6084,7 @@ async function nextKey(opts?: KeyReadOpts) {
       E.idle = true;
       for (const r of idleWaiters.splice(0)) r();
     }
+    setMacroRun();
     keyReader = reader;
     await new Promise<void>(r => { wake = r; });
     if (keyReader === reader) keyReader = null;
@@ -6798,7 +6809,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
     tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
-      cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
+      cursors: before.cursors && after ? { before: before.cursors, after } : undefined }, timerActive ? undefined : E.macroRun);
   }
   let units = before.cursorUnits ?? 0;
   if (!captured) for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units = undoEntryUnits(units, e); }
@@ -7501,6 +7512,13 @@ globalThis.EdHistory = {
     return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
   },
   checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id, undefined, abort)),
+  macro(b, undo) {
+    if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.macro(b, undo);
+    const { tree } = localTree(b), macro = tree.macro(undo);
+    if (!macro) return null;
+    const { up, down } = tree.path(macro.to);
+    return up.some(n => n.data.link) || down.some(n => n.data.link) ? null : macro; // a linked edit is undone alone
+  },
 };
 
 /* ---------- the command loop ---------- */

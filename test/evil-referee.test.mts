@@ -9,6 +9,26 @@ interface More { state?: string; mark?: number; register?: [string, [string, str
 type Row = [text: string, keys: string, expected: string, more?: More];
 
 const CAUSES: Record<string, Row[]> = {
+  'a macro is one undo step, with its count, its repetitions and the macros in it': [
+    ['‸abcdef⏎', 'q a x x q · @ a · u', '‸cdef⏎'],
+    ['‸abcdefgh⏎', 'q a x q · 3 @ a · u', '‸bcdefgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · 3 @ a · u · C-r', '‸efgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · @ a · 2 @ @ · u · u', '‸bcdefgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · 2 @ a · @ a · 2 u · C-r', '‸defgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · q b @ a x q · @ b · u', '‸defgh⏎'],
+    ['‸abcdefgh⏎', 'q a x . q · @ a · u', '‸cdefgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · 3 @ a · . · u', '‸efgh⏎'],
+    ['‸abcdefgh⏎', 'q a x q · 3 @ a · u · x · u · u', '‸abcdefgh⏎'],
+    ['‸ab⏎cd⏎ef⏎gh⏎', 'q a A z ESC j q · 9 @ a · u', 'abz⏎c‸d⏎ef⏎gh⏎'],
+    ['‸ab⏎cd⏎ef⏎', ': s / $ / z / RET · j · 2 @ : · u', 'abz⏎‸cd⏎ef⏎'],
+  ],
+  'a macro is one undo step: Evil, where Neovim leaves the cursor at the first change, or cannot be asked': [
+    ['‸ab⏎cd⏎ef⏎gh⏎', 'q a A z ESC j q · 2 @ a · u · C-r', 'abz⏎cdz⏎ef‸z⏎gh⏎'],
+    ['‸abcdefgh⏎', 'q a x x u q · @ a', '‸cdefgh⏎'],
+    ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u', 'xAz⏎d‸z⏎ef⏎'],
+    ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · u', 'xAz⏎‸cd⏎ef⏎'],
+    ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · C-r', 'xAz⏎dz‸y⏎ef⏎'],
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],
@@ -750,6 +770,7 @@ const CAUSES: Record<string, Row[]> = {
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
+const history = (globalThis as Edwin).EdHistory;
 const stateOf: (b: Edwin) => string = (globalThis as unknown as { EvilCore: Edwin }).EvilCore.stateOf;
 ev('(set! electric-pair-enabled #f) (set! corfu-auto #f)');
 const raw = (s: string) => s.replace(/⏎/g, '\n').replace(/⇥/g, '\t');
@@ -861,4 +882,21 @@ test('Replace types over the same letter when a change hook puts text before it'
   await run(['‸abc', 'ESC', '']);
   L.evalText("(define (hash . _) (remove-hook! 'after-change-functions hash) (save-excursion (goto-char 1) (insert \"!\"))) (add-hook! 'after-change-functions hash)");
   await keys('R X ESC'); assert.equal(E.current.text, '!Xbc');
+});
+
+test('a macro of 600 commands is one of the steps kept, and u and C-r go to its ends from its middle', async () => {
+  await run([`‸${'x'.repeat(700)}⏎`, '~ · q a x q', '']);
+  const b = E.current, first = history.current(b);
+  await keys('6 0 0 @ a'); assert.equal(b.text.length, 100);
+  const states = history.nodes(b), middle = states[states.findIndex((n: { id: number }) => n.id === first) + 200].id;
+  await keys('u'); assert.equal(b.text.length, 700); assert.equal(history.current(b), first);
+  await keys('C-r'); assert.equal(b.text.length, 100);
+  for (const [key, length] of [['u', 700], ['C-r', 100]] as const) {
+    await history.checkout(b, middle); assert.equal(b.text.length, 500);
+    await keys(key); assert.equal(b.text.length, length, key);
+  }
+  await history.checkout(b, middle);
+  await keys('x x u'); assert.equal(b.text.length, 499, 'new changes there are steps of their own');
+  await keys('u u'); assert.equal(b.text.length, 700);
+  await keys('u u'); assert.equal(b.text, 'x'.repeat(700) + '\n');
 });

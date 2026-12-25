@@ -1552,6 +1552,7 @@ interface EdState {
   /* set by editor-core as it runs */
   /* who makes the edit being applied: local, remote, server, agent, disk */
   editOrigin: string;
+  macroRun?: number; // of the macro (@) whose keys are typed now, the outermost one
   avy?: { win: EdWindow; labels: Map<number, string> } | null;
   /* the line pulse-momentary-highlight lights: buffer B, line start LS, since T */
   pulse?: { b: EdBuffer; ls: number; t: number } | null;
@@ -1705,6 +1706,7 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
+  endInsertGroup?: (b: EdBuffer) => void; // what is typed on is another step
   cancelStaleFenceModal?: () => boolean;
   finishFenceModal?: (view: EdBuffer, owner: EdBuffer, accepted: boolean, selection?: EdBuffer['lastVisual']) => void;
   sexpEnd?: ((b: EdBuffer) => number) | null;
