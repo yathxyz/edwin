@@ -65,7 +65,7 @@ type TangleLease = (plan?: { source?: unknown; incarnation?: unknown; ver?: unkn
 type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number;
   tangle?: TangleLease; lifecycleOrigin?: () => boolean };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
-type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
+type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null; re?: string | number };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
 type SyncInflight = SyncBatch & { seq: number; base: number };
 type SyncHist = { ver: number; ops: EdOTOp[]; cid: string | null; undo?: SyncUndo; by?: SyncBy };
@@ -93,8 +93,6 @@ interface SyncBufState extends EdBufferSync {
   histUnits: number;
   /* Includes groups with an acknowledged start but a pending continuation. */
   pendingGroups: Map<SharedGroup['key'], SharedGroup>;
-  /* Which undo each redo in the retained history took back. On the wire a redo is a change like any other. */
-  redone: Map<SharedGroup['key'], SharedGroup['key']>;
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; changed: boolean } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
@@ -106,8 +104,8 @@ interface SyncBufState extends EdBufferSync {
   incarnation?: string;
   openedOn?: EdTransport;
   guarded?: GuardRequest;
-  /* A guarded edit that is waited for no longer but may still come, and the undo state it was sent from. */
-  late?: { guard: GuardRequest; after: UndoNode<SharedEdge> };
+  /* Guarded edits that are waited for no longer but may still come, and the undo state each was sent from. */
+  late: { guard: GuardRequest; after: UndoNode<SharedEdge> }[];
   create: boolean;
   boundedBytes?: number;
   expectedOpen?: string;
@@ -482,7 +480,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), redone: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), late: [], historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -634,7 +632,7 @@ function onOpened(msg: SyncOpenedMsg) {
   s.expectedOpen = undefined;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;
-  if (s.late && b.sver > s.late.guard.base) s.late = undefined; // Until then it may still wait in edwind for a held source.
+  s.late = s.late.filter(({ guard }) => b.sver <= guard.base); // Until then it may still wait in edwind for a held source.
   if (b.inflight) sendEdit(b);   // R7.16: resend the unacknowledged batch
   else sendNextQueued(b);
   if (s.guarded?.reconcile) {
@@ -662,7 +660,7 @@ function groupFor(b: SyncBuffer) {
   s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = isSelf; s.gWindow = window;
   return s.g!;
 }
-const wireUndo = (u: SyncUndo) => (u.of !== undefined ? { g: u.g, of: u.of } : { g: u.g });
+const wireUndo = ({ g, of, re }: SyncUndo) => ({ g, of, re });
 function sendEdit(b: SyncBuffer) {
   const f = b.inflight; if (!f) return;
   if (sync.state !== 'online' || b.sync.opening) return;
@@ -745,7 +743,7 @@ function onEdits(msg: SyncEditsMsg) {
   const guard = s.guarded;
   const confirms = (g: GuardRequest) => s.incarnation === g.incarnation && msg.ver === g.base + 1 &&
     msg.by?.cid === sync.cid && msg.undo?.g === g.tag.g;
-  const ownGuard = guard && confirms(guard) ? guard : undefined;
+  const ownGuard = guard && confirms(guard) ? guard : undefined, late = s.late.find(({ guard: g }) => confirms(g));
   const pending = !!(b.inflight || b.queue.length), visibleVer = b.ver, tracked = s.replicaVer === visibleVer;
   s.replicaVer = undefined; // Callbacks must not acquire an acknowledged base partway through installation.
   const matchingOps = !!ownGuard && sameGuardOps(ownGuard.ops, msg.ops);
@@ -781,7 +779,7 @@ function onEdits(msg: SyncEditsMsg) {
   const undo = msg.undo ?? (own ? { g: 'server-' + msg.ver } : undefined);
   pushHist(b, { ver: msg.ver, ops: msg.ops, cid: msg.by?.cid ?? null, undo, by: msg.by });
   if (ownGuard) applyGuardHistory(ownGuard, msg.ver);
-  else if (s.late && confirms(s.late.guard)) recordLateGuard(b, s.late, msg.ver);
+  else if (late) recordLateGuard(b, late, msg.ver);
   else if (own && undo) recordShared(b, undo.g, msg.ver);
   if (guard) publishDeferredGroups(guard);
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
@@ -881,7 +879,7 @@ function pushHist(b: SyncBuffer, entry: SyncHist) {
   hist.push(entry); s.histUnits += batchUnits(entry.ops);
   let drop = 0;
   while (hist.length - drop > HIST_MAX || s.histUnits > HIST_UNITS) s.histUnits -= batchUnits(hist[drop++].ops);
-  if (drop) for (const { cid, undo } of hist.splice(0, drop)) if (undo && cid === sync.cid) s.redone.delete(undo.g);
+  if (drop) hist.splice(0, drop);
 }
 /* R7.14, R7.18: the replica is discarded; unsent edits go to an offline buffer; the buffer is reopened fresh. */
 function divergence(b: SyncBuffer, why: string) {
@@ -893,7 +891,7 @@ function divergence(b: SyncBuffer, why: string) {
   reopen(b, why, { snap: true });
 }
 function discardPending(b: SyncBuffer) {
-  b.inflight = null; b.queue = []; b.sync.pendingGroups.clear(); b.sync.redone.clear();
+  b.inflight = null; b.queue = []; b.sync.pendingGroups.clear();
   finishQueuedEdits(b, false);
 }
 /* CODE says for a page why B's text is set aside, REASON says it to the reader. */
@@ -961,7 +959,7 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
     throw guardError(b, 'the guarded history edge is no longer current', 'stale_guard');
   if (guardHigh === Number.MAX_SAFE_INTEGER) throw guardError(b, 'guarded command sequence exhausted', 'bad_request');
   const rid = String(++guardHigh), g = `guarded-${rid}`;
-  const tag = planned?.move.undo ? { g, of: planned.group.key } : { g };
+  const tag = !planned ? { g } : planned.move.undo ? { g, of: planned.group.key } : { g, re: planned.group.key };
   const line = JSON.stringify({ t: 'guarded-edit', rid, buf: b.id, incarnation: s.incarnation, base: b.sver, ops, undo: tag });
   if (!guardLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
   const request: GuardRequest = {
@@ -1002,7 +1000,7 @@ function unknownGuard(guard: GuardRequest, why: string) {
 function stopWaiting(guard: GuardRequest, why: string) {
   if (guard.installed && !guard.reconcile) { finishGuard(guard); return; } // exact durable delivery, even without the reply
   const b = guard.buffer;
-  if (!guard.installed) b.sync.late = { guard, after: b.sync.tree.current };
+  if (!guard.installed) b.sync.late.push({ guard, after: b.sync.tree.current });
   unknownGuard(guard, why);
   // The missing batch may already be durable. Reopen for history, never resend
   // the command, and don't reuse a projection callback on any late delivery.
@@ -1056,7 +1054,7 @@ function applyGuardHistory(guard: GuardRequest, from: number) {
   else { node.data.group = group; tree.move(node); }
 }
 /* What was changed here after the guarded edit was sent stays after it. */
-function recordLateGuard(b: SyncBuffer, { guard, after }: NonNullable<SyncBufState['late']>, from: number) {
+function recordLateGuard(b: SyncBuffer, { guard, after }: SyncBufState['late'][number], from: number) {
   const { tree } = b.sync;
   let next = tree.current;
   while (next.parent && next.parent !== after) next = next.parent;
@@ -1175,12 +1173,6 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   }
   if (b.inflight) addPending(b.inflight);
   for (const q of b.queue) addPending(q);
-  // OT must know which undo a redo takes back, to cancel the two: through a deletion and its return the text would
-  // lose its place.
-  const { redone } = b.sync;
-  items.forEach(({ ops, cid: by, undo }, i) => {
-    if (undo && by === cid && undo.of === undefined && redone.has(undo.g)) items[i] = { ops, cid, undo: { g: undo.g, of: redone.get(undo.g) } };
-  });
   const starts = groups.map(g => {
     if (!g) return -1;
     const first = g.from === null ? pending.get(g.key) : g.from - from;
@@ -1212,7 +1204,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
       }
       if (after === text) return { ops: [], tag: null, partial };
       const g = next + i + 1;
-      const tag = moves[i].undo ? { g, of: group.key } : { g };
+      const tag: SyncUndo = moves[i].undo ? { g, of: group.key } : { g, re: group.key };
       let cursors: SharedStep['cursors'];
       if (saved && target) {
         let last = items.length - 1;
@@ -1221,7 +1213,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
         // of the cursors on its two sides.
         cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target };
       }
-      items.push({ ops, undo: { g, of: group.key }, cid });
+      items.push({ ops, undo: tag, cid });
       text = after;
       return { ops, tag, partial, cursors };
     },
@@ -1236,7 +1228,6 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (undo) { node.data.inverse = group; s.tree.move(node.parent!); }
   else { node.data.group = group; s.tree.move(node); }
   if (tag) {
-    if (!undo) s.redone.set(tag.g, previous!.key);
     const undoing = { tag, ops, made: 0, changed: false };
     try { applyUndoBatch(b, ops, undoing); }
     catch (e) {
@@ -1244,7 +1235,6 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
         /* A change hook stopped it. The group is as it was, and what was changed until then is a change after it. */
         Object.assign(node.data, was);
         if (previous) previous.cursors = saved;
-        s.redone.delete(tag.g);
         s.tree.move(undo ? node : node.parent!);
         if (undoing.changed) appendShared(b, group!); else s.pendingGroups.delete(tag.g);
       }

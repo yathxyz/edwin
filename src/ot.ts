@@ -329,12 +329,13 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
       real = after; continue;
     }
     let cancelled = false, undo = b.undo;
-    /* An undo of a group whose batches all lie in out cancels with them: the real text after it is the
-       reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
+    /* An undo of a group whose batches all lie in out cancels with them, and so does a redo (re) with the undo it
+       takes back: the real text after it is the reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
        The tag alone proves nothing: another writer chose it, the group may have begun before the walk, and an
        insertion can come back on the other side of its neighbour. So the batch must be that very undo. */
-    if (!pending && b.undo && b.undo.of !== undefined) {
-      const g = { cid: b.undo.ofCid === undefined ? b.cid : b.undo.ofCid, g: b.undo.of };
+    const undoes = b.undo?.of ?? b.undo?.re;
+    if (!pending && undoes !== undefined) {
+      const g = { cid: b.undo!.ofCid === undefined ? b.cid : b.undo!.ofCid, g: undoes };
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {
         const r = yield* reduceSeq(out, texts[j], g, j, sliced);
@@ -346,7 +347,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
           }
           red = r.text;
           cancelled = true;
-        } else undo = { g: b.undo.g };   // an ordinary batch from here on: each nested walk would try it again
+        } else undo = { g: b.undo!.g };   // an ordinary batch from here on: each nested walk would try it again
       }
     }
     if (!cancelled) {

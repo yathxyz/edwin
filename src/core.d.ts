@@ -914,7 +914,7 @@ interface EdBufferBatch {
   seq?: number;
   base?: number;
   ops: EdAppliedOp[];
-  undo: { g: unknown; of?: unknown; ofCid?: unknown; redo?: boolean } & Record<string, unknown>;
+  undo: { g: unknown; of?: unknown; ofCid?: unknown; re?: unknown } & Record<string, unknown>;
 }
 /* Another writer's cursor in a shared buffer (sync.ts). */
 interface EdPresence {
@@ -2854,7 +2854,7 @@ interface EdOTBatch {
   len?: number;
   ver?: number;
   cid?: unknown;
-  undo?: { g: unknown; of?: unknown; ofCid?: unknown; redo?: boolean } | null;
+  undo?: { g: unknown; of?: unknown; ofCid?: unknown; re?: unknown } | null;
 }
 interface EdOTError extends Error {
   code: string;
