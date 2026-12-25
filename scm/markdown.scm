@@ -78,6 +78,7 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless lk (user-error "No link at point"))
+    (evil-set-jump)
     (let ((kind (vector-ref lk 0)) (target (vector-ref lk 1)))
       (cond ((eq? kind 'ref) (markdown-follow-ref))
             ((eq? kind 'wiki)
@@ -91,6 +92,7 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (let ((lk (markdown-link-at)))
     (unless (and lk (eq? (vector-ref lk 0) 'ref)) (user-error "No block reference at point"))
+    (evil-set-jump)
     (let ((hit (markdown-resolve-ref-position (vector-ref lk 1))))
       (if hit
           (begin (switch-to-buffer (car hit)) (goto-char (cdr hit)))

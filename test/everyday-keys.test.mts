@@ -82,6 +82,17 @@ test('cgn changes the match at point or the next one, . the one after; dgn delet
   await keys('g n'); assert.match(E.echo, /^E486/);
 });
 
+test('C-o comes back from a note link and from a block reference', async () => {
+  const target = open('Target.md', '# Target\n\nfirst para\n');
+  const from = open('from.md', 'one\ntwo\nsee [[Target]]\nthen ((Target ¶1))\n');
+  for (const word of ['[[Target', '((Target']) {
+    const at = from.pt = from.text.indexOf(word) + 3;
+    await keys('RET'); assert.equal(E.current, target, E.echo);
+    await keys('C-o');
+    assert.equal(E.current, from); assert.equal(from.pt, at);
+  }
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`the welcome names a key that toggles Emacs keys, also where C-z suspends (${mode})`, async () => {
   for (const suspends of [false, true]) {
     const { Ed, EdHost, L } = freshFrame(mode);
