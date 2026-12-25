@@ -409,7 +409,7 @@ const files: EdHostFiles = {
 
 /* ---------- storage ---------- */
 type NativeJsonStorage = EdHostStorage & { getFresh(key: string): string | null; update: NonNullable<EdHostStorage['update']>; flush(): void };
-type Update = { key: string; apply: (value: string | null) => string; done: () => void };
+type Update = { key: string; apply: (value: string | null) => string; done: () => void; fail: (e: unknown) => void };
 /* The disk may take seconds, so another thread writes, one write at a time. What is set meanwhile goes with the next. */
 function jsonStorage(file: string): NativeJsonStorage {
   const broken = (why: string) => new Error(`repair or remove ${file}, which cannot be read: ${why}`);
@@ -445,10 +445,10 @@ function jsonStorage(file: string): NativeJsonStorage {
     if (!dirty.size && !updates.length) return;
     const changes = dirty, due = updates;
     dirty = new Map(); updates = [];
-    const finish = () => {
+    const finish = (settle: (u: Update) => void) => {
       writing = null;
       map = merge(new Map(disk), dirty, updates);
-      for (const u of due) u.done();
+      due.forEach(settle);
       if (again) { again = false; commit(); }
     };
     const fail = (e: unknown) => {
@@ -459,8 +459,8 @@ function jsonStorage(file: string): NativeJsonStorage {
         globalThis.Ed.scheduleRender();
       }
       told = why;
-      dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller looks for it in the file.
-      finish();
+      dirty = new Map([...changes, ...dirty]); // An update that failed is over: its caller is told.
+      finish(u => u.fail(e));
       if (writing === null && dirty.size) later(10_000); // The file may be repaired by then.
     };
     const write = () => {
@@ -472,7 +472,7 @@ function jsonStorage(file: string): NativeJsonStorage {
           if (newer !== undefined) { disk = parse(newer); stamp = now; write(); return; }
         } catch (e) { fail(e); return; }
         disk = latest; stamp = now; told = '';
-        finish();
+        finish(u => u.done());
       });
     };
     try { write(); } catch (e) { fail(e); }
@@ -486,11 +486,12 @@ function jsonStorage(file: string): NativeJsonStorage {
     set(k, v) { const text = String(v); map.set(k, text); dirty.set(k, text); later(); return true; },
     remove(k) { if (map.delete(k)) { dirty.set(k, null); later(); } },
     keys: () => [...map.keys()],
-    /* Resolves when the write is over. Until then APPLY may run again, on what another editor wrote. APPLY must not
-       flush, and a key that is updated must never be set: updates are applied after what was set. */
+    /* Resolves when the change is in the file, and rejects when the write failed. Until then APPLY may run again, on
+       what another editor wrote. APPLY must not flush, and a key that is updated must never be set: updates are
+       applied after what was set. */
     update(key, apply) {
       map.set(key, apply(map.get(key) ?? null));
-      return new Promise<void>(done => { updates.push({ key, apply, done }); commit(); });
+      return new Promise<void>((done, fail) => { updates.push({ key, apply, done, fail }); commit(); });
     },
     flush() {
       commit();

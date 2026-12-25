@@ -554,27 +554,33 @@
   "Search backward for the word under point (#)." #:jump
   (evil--search-word (and (pair? counts) (car counts)) -1))
 
-(define (evil--next-match)
-  "Bounds of the match of the last search at point, else of the next one, as a text object's range."
+(define (evil--next-match at)
+  "Bounds of the match of the last search at AT, else of the next one, as a text object's range."
   (let ((text (or (vector-ref (evil-search-state) 0) (user-error "E35: No previous regular expression")))
         (low (point-min)) (high (point-max)))
-    (let ((pattern (search-compile text 'vim evil-ex-search-case)))
-      (let loop ((from (max low (line-beginning-position))))
-        (let ((row (or (and (<= from high) (search--first pattern low high from 1))
-                       (and evil-search-wrap (search--first pattern low high low 1))
-                       (user-error "E486: Pattern not found: ~a" text))))
-          (let ((beg (vector-ref row 0)) (end (vector-ref row 1)))
-            (if (or (> end (point)) (< beg from))
-                (list beg end 'exclusive)
-                (loop (max end (+ beg 1))))))))))
+    (let* ((pattern (search-compile text 'vim evil-ex-search-case))
+           (iterator (search-open pattern low high (max low (line-beginning-position)) 1))
+           (size 0) ; Of a batch: small at first, for the match is mostly near, and the text after it long.
+           (row (or (unwind-protect
+                     (call/ec
+                      (lambda (found)
+                        (search--each iterator (lambda () (set! size (min 128 (+ size size 1))) size)
+                                      (lambda (row) (when (> (vector-ref row 1) at) (found row))))
+                        #f))
+                     (search-close! iterator))
+                    (and evil-search-wrap (search--first pattern low high low 1))
+                    (user-error "E486: Pattern not found: ~a" text))))
+      (list (vector-ref row 0) (vector-ref row 1) 'exclusive))))
 
 (evil-define-text-object (evil-next-match count)
   "The match of the last search at point, or the next one (gn): cgn changes it, and . the one after."
-  (evil--next-match))
+  (evil--next-match (point)))
 (define-command (evil-select-next-match)
-  "Select the match of the last search at point, or the next one (gn)."
-  (let ((match (evil--next-match)))
-    (evil-select-region (car match) (cadr match))))
+  "Select the match of the last search at point, or the next one (gn). In Visual state, extend the selection to the end of the next match."
+  (if (evil-visual-state?)
+      (goto-char (max (point-min) (- (cadr (evil--next-match (+ (point) 1))) 1)))
+      (let ((match (evil--next-match (point))))
+        (evil-select-region (car match) (cadr match)))))
 
 (for-each set-command-cooperative!
           '(evil-search-forward evil-search-backward evil-search-next evil-search-previous

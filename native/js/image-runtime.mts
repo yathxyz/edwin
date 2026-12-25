@@ -180,9 +180,21 @@ export function installStandaloneImage(configDir: string, loadInit: () => void, 
     const dir = H.resolve(H.dirname(buf.file)), real = configuredDirectory(dir);
     return roots.some(root => [dir, real].some(d => d === root || d.startsWith(root + '/')));
   }
+  /* The name a definition gives a value, or what else it is about (a keymap, a hook). */
+  function subject(form: SchemeValue) {
+    const what = form instanceof S.Pair && form.cdr instanceof S.Pair ? form.cdr.car : form;
+    return S.write(what instanceof S.Pair ? what.car : what);
+  }
   EdSchemeDev.recordDefinitions = (forms, req) => {
-    if (!usable || replaying || runsAtStart(req)) return;
-    try { record(forms); }
+    if (!usable || replaying) return;
+    try {
+      /* But an entry the image has already runs after the file: what was just evaluated has to follow it. */
+      if (runsAtStart(req)) {
+        const kept = new Set(store.entries.map(e => subject(L.read(e.form))));
+        forms = forms.filter(form => kept.has(subject(form)));
+      }
+      record(forms);
+    }
     catch (e) { report('definitions were not recorded', e); }
   };
 }

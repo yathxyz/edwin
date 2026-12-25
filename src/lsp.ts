@@ -4138,7 +4138,7 @@ function completionSnippet(it: CompletionItem) {
 /* A call goes in with its parentheses empty: the server's parameters are for reading (the popup and signature
    help show them), not text to delete. Point stands between them when it takes something, else after them; only
    the name goes in when NEXT, the text after it, opens a call already. Null: IT is not a call. */
-const CALL = /^([^\s()$<\\]+)(<\$[^()]*>)?\(([^]*)\)(;?)(?:\$0|\$\{0\})?$/;
+const CALL = /^([^\s()$<\\]+)(<\$[^()]*>)?\(([^]*)\)([;,]?)(?:\$0|\$\{0\})?$/;
 function callText(it: CompletionItem, next: string) {
   const m = it.called ? CALL.exec(it.text) : null;
   if (!m) return null;

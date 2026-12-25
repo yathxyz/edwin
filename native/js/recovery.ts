@@ -31,6 +31,11 @@ const pending = new Map<EdBuffer, boolean>();
 const writing = new WeakMap<EdBuffer, Set<() => boolean>>();
 let owner: { id: string; lock: number } | null = null;
 let timer: number | undefined, offering = false, lastError = '';
+/* NAME by its true name, that of its directory when the file itself is gone. */
+function trueFile(name: string) {
+  const file = H.truename(name), dir = H.dirname(file);
+  return H.join(H.truename(dir), file.slice(dir.length).replace(/^\//, ''));
+}
 /* The file of each record that another session left; such a record does not change. */
 const leftFor = new Map<string, string>();
 /* Records asked about at the start or at a visit: that is done once, while recover-unsaved-edits always asks. */
@@ -182,7 +187,8 @@ async function recover(journal: Journal) {
     try { b = await Ed.openLocalFile(file, false); }
     catch (e) { if (L.isQuit(e)) throw e; }
   }
-  if (b && !b.modified && b.rope.length === text.length && b.text === text) return;
+  // Text that is still what the file holds needs no recovery; the file can have changed under the buffer.
+  if (b && !b.modified && b.disk?.stamp === N.fileStamp(file) && b.rope.length === text.length && b.text === text) return;
   const separate = !b || !current() || !!b.fileFormat?.binary;
   if (separate) {
     const name = `*Recovered ${H.label(file)}*`;
@@ -192,7 +198,7 @@ async function recover(journal: Journal) {
   if (!b) throw new Error(`could not recover ${H.label(file)}`);
   const base = { file, stamp };
   bases.set(b, base);
-  Ed.setWindowBuffer(b);
+  if (!Ed.windowList().some(w => w.buffer === b)) Ed.setWindowBuffer(b);
   Ed.replaceText(b, 0, b.rope.length, text);
   b.pt = 0; b.modified = true;
   snapshot(b, base);
@@ -229,7 +235,7 @@ async function offer(files?: readonly string[], quiet = files !== undefined) {
             if (files) {
               if (!leftFor.has(path)) {
                 leftFor.set(path, ''); // an unreadable record is reported once
-                leftFor.set(path, decode(path).file);
+                leftFor.set(path, trueFile(decode(path).file));
               }
               if (!files.includes(leftFor.get(path)!)) { others = true; continue; }
             }
@@ -279,10 +285,12 @@ hooks.localSavePending = (b, exact, result) => {
 hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); queue(b); };
 hooks.visited = (b, name, fresh) => {
   visited?.(b, name, fresh);
-  if (!fresh || !enabled() || !fileOf(b)) return;
-  const file = H.truename(name);
-  bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
-  if (started) Ed.deferCommand(async () => { if (Ed.windowList().some(w => w.buffer === b)) await offer([file]); });
+  if (!enabled() || !fileOf(b)) return;
+  if (fresh) {
+    const file = H.truename(name);
+    bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
+  }
+  if (started) Ed.deferCommand(async () => { if (Ed.windowList().some(w => w.buffer === b)) await offer([trueFile(name)]); });
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
@@ -326,7 +334,7 @@ globalThis.EdNativeRecovery = {
      they are visited. */
   async start(files) {
     started = true;
-    await offer(files?.map(f => H.truename(f)), true);
+    await offer(files?.map(trueFile), true);
   },
   close() {
     clearTimeout(timer);

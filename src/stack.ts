@@ -28,7 +28,7 @@ const pending = new Set<() => void>();
 const later = (f: () => void, ms: number) => {
   let h: number | null = null;
   const run = () => { if (h) { clearTimeout(h); h = null; } pending.delete(run); f(); };
-  const call = () => { if (h) return; pending.add(run); h = setTimeout(run, ms); };
+  const call = (wait = ms) => { if (h) return; pending.add(run); h = setTimeout(run, wait); };
   call.flush = () => { if (h) run(); };
   return call;
 };
@@ -39,17 +39,28 @@ const readers: (() => void)[] = [];
 const persistent = (f: () => void) => { readers.push(f); f(); };
 Ed.reloadPersistent = () => { for (const f of readers) { try { f(); } catch (e) { console.error(e); } } };
 /* Change the stored text of KEY. Where the storage is shared with other Edwins, UPDATE may run again on what one of
-   them has just written. */
-function rewrite(key: string, update: (value: string | null) => string) {
+   them has just written. WRITTEN is called when the change is in the storage, FAILED when it could not be written. */
+let refused = '';
+function rewrite(key: string, update: (value: string | null) => string, written?: () => void, failed?: () => void) {
   const storage = host.storage;
   try {
     if (storage.update) {
       const committed = storage.update(key, update);
-      if (committed) void committed.catch(e => console.error(e));
-    } else storage.set(key, update(storage.get(key))); // The in-process Node host is synchronous.
+      if (committed) void committed.then(written, e => {
+        const why = String(e);
+        if (why !== refused) console.error(refused = why); // Not at every new attempt.
+        failed?.();
+      });
+      else written?.();
+    } else { storage.set(key, update(storage.get(key))); written?.(); } // The in-process Node host is synchronous.
   } catch (e) { console.error(e); }
 }
-const flushAll = () => { for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } } };
+let leaving = false;
+const flushAll = () => {
+  leaving = true;
+  for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } }
+  leaving = false;
+};
 host.onSuspend(flushAll);
 
 L.defvar('savehist-mode', true, 'Non-#f keeps the minibuffer histories (M-x, files, buffers, ex, search) across reloads.');
@@ -146,8 +157,15 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
 const STORE_MAX_ENTRIES = 5000, STORE_MAX_PATH = 4096, STORE_MAX_BYTES = 1 << 22;
 const places = new Map<string, number>();
 let recent: string[] = [];
-/* Recorded since the last write: points and visits, the latest last, and the files recentf-cleanup forgot. */
-let newPlaces = new Map<string, number>(), newRecent = new Set<string>(), forgotten = new Set<string>();
+/* Not known to be stored yet: the files whose point was recorded, those visited, the latest last, and those
+   recentf-cleanup forgot, each with the number of its record. */
+const newPlaces = new Map<string, number>(), newRecent = new Map<string, number>(), forgotten = new Map<string, number>();
+let records = 0;
+const record = (to: Map<string, number>, f: string) => { to.delete(f); to.set(f, ++records); };
+const stored = (upTo: number, ...from: Map<string, number>[]) => {
+  for (const m of from) for (const [f, n] of m) if (n <= upTo) m.delete(f);
+};
+const RETRY = 10_000;
 const storable = (f: unknown): f is string => typeof f === 'string' && f !== '' && f.length <= STORE_MAX_PATH;
 /* The UTF-8 length of S. */
 function utf8Length(s: string) {
@@ -179,6 +197,11 @@ function storedRecent(text: string | null): string[] | null {
   const v = parseStore('recentf', text, []);
   return Array.isArray(v) ? [...new Set((v as unknown[]).filter(storable))].slice(0, STORE_MAX_ENTRIES) : null;
 }
+/* A page that closes does not see its transaction through: it leaves the result in the cache, which the next page reads. */
+function rewriteStore(key: string, update: (value: string | null) => string, written: () => void, failed: () => void) {
+  if (leaving && host.asyncFiles) host.storage.set(key, update(host.storage.get(key)));
+  rewrite(key, update, written, failed);
+}
 const putPlaces = (entries: Iterable<[string, number]>) => { for (const [f, pt] of entries) { places.delete(f); places.set(f, pt); } };
 persistent(() => {
   let p: [string, number][] | null, r: string[] | null;
@@ -203,9 +226,10 @@ function limitOf(x: SchemeValue, dflt: number) {
 /* How many files save-place and recentf keep: the limits Scheme last recorded with. */
 let placesMax = STORE_MAX_ENTRIES, recentMax = STORE_MAX_ENTRIES;
 const savePlaces = later(() => {
-  const added = newPlaces;
-  newPlaces = new Map();
-  rewrite('edwin:places', text => {
+  let upTo = 0;
+  rewriteStore('edwin:places', text => {
+    upTo = records;
+    const added = [...newPlaces.keys()].filter(f => places.has(f)).map((f): [string, number] => [f, places.get(f)!]);
     putPlaces(storedPlaces(text) ?? []); putPlaces(added);
     /* Drop files deleted from the store and not open in a buffer, then the oldest past the limit and past what fits. */
     if (!fsys() && !host.asyncFiles) {
@@ -217,20 +241,19 @@ const savePlaces = later(() => {
     for (const f of keys.slice(0, keys.length - keep)) places.delete(f);
     const all = Object.fromEntries(places);
     mem.set('places', all);
-    putPlaces(newPlaces);
     return JSON.stringify(all);
-  });
+  }, () => stored(upTo, newPlaces), () => savePlaces(RETRY));
 }, 2000);
 const saveRecent = later(() => {
-  const added = [...newRecent].reverse(), gone = forgotten;
-  newRecent = new Set(); forgotten = new Set();
-  rewrite('edwin:recentf', text => {
-    const all = [...new Set([...added, ...storedRecent(text) ?? [], ...recent])].filter(f => !gone.has(f)).slice(0, recentMax);
+  let upTo = 0;
+  rewriteStore('edwin:recentf', text => {
+    upTo = records;
+    const all = [...new Set([...[...newRecent.keys()].reverse(), ...storedRecent(text) ?? recent])].filter(f => !forgotten.has(f)).slice(0, recentMax);
     all.length = Math.min(all.length, fitting(all));
     mem.set('recentf', all);
-    recent = [...new Set([...[...newRecent].reverse(), ...all])];
+    recent = all;
     return JSON.stringify(all);
-  });
+  }, () => stored(upTo, newRecent, forgotten), () => saveRecent(RETRY));
 }, 500);
 
 /* The event the host is reporting to Scheme: its buffer, the file the host named, and for a visit whether it was
@@ -248,14 +271,14 @@ D('%save-place-restore!', 'BUFFER', 'On a fresh visit, put point in BUFFER back 
     const f = storeKey(x, '%save-place-restore!'), b = x as EdBuffer, pt = f === null ? undefined : places.get(f);
     if (pt === undefined || !event!.fresh || b.pt !== event!.pt) return false;
     b.pt = Math.max(0, Math.min(b.rope.length, pt));
-    putPlaces([[f!, pt]]); newPlaces.delete(f!); newPlaces.set(f!, pt);
+    putPlaces([[f!, pt]]); record(newPlaces, f!);
     return true;
   });
 D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file of the current visit, write or command, as the most recently visited, keeping LIMIT files (Number(LIMIT), 0 when not a number; at most 5000). #f, recording nothing, outside such an event.",
   ([x, limit]: SchemeValue[]) => {
     const f = storeKey(x, '%save-place-record!'), b = x as EdBuffer;
     if (f === null || !Number.isSafeInteger(b.pt) || b.pt < 0 || b.pt > b.rope.length) return false;
-    putPlaces([[f, b.pt]]); newPlaces.delete(f); newPlaces.set(f, b.pt);
+    putPlaces([[f, b.pt]]); record(newPlaces, f);
     placesMax = limitOf(limit, 0);
     savePlaces(); return true;
   });
@@ -265,7 +288,7 @@ D('%recentf-record!', 'BUFFER LIMIT', 'Put the file of the current visit or writ
     if (f === null) return false;
     recentMax = limitOf(limit, 300);
     recent = [f, ...recent.filter(x => x !== f)].slice(0, recentMax);
-    newRecent.delete(f); newRecent.add(f); forgotten.delete(f);
+    record(newRecent, f); forgotten.delete(f);
     saveRecent(); return true;
   });
 D('%recentf-cleanup!', '', 'Forget the recent files that no longer exist; remote files are kept. The number forgotten.', () => {
@@ -273,7 +296,7 @@ D('%recentf-cleanup!', '', 'Forget the recent files that no longer exist; remote
   if (fsys() && fsys()!.exists) recent = recent.filter(f => remote(f) || fsys()!.exists!(f));
   else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => remote(f) || all.has(f)); }
   const left = new Set(recent);
-  for (const f of was) if (!left.has(f)) { forgotten.add(f); newRecent.delete(f); }
+  for (const f of was) if (!left.has(f)) { record(forgotten, f); newRecent.delete(f); }
   saveRecent(); return was.length - recent.length;
 });
 

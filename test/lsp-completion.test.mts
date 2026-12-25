@@ -360,6 +360,7 @@ test('a function goes in with empty parentheses, point between them when it take
     ['price_total($0)', '', 'price_total(|)'],
     ['price_total(${1:a})$0', '', 'price_total(|)'],
     ['price_total();$0', '', 'price_total();|'],
+    ['price_total(${1:a}),$0', '', 'price_total(|),'], // in a match arm of Rust
     ['price_total(${1:a})', '(x)', 'price_total|(x)'],
     ['price_total()', '()', 'price_total|()'],
     ['price_total<${1:class T}>(${2:T x})', '', 'price_total<|>()'],

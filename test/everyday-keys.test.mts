@@ -68,6 +68,15 @@ test('g; and g, walk the places of the changes, one for changes near each other'
   await keys('g ;'); assert.match(E.echo, /^E662/);
   await keys('2 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
   await keys('g ,'); assert.match(E.echo, /^E663/);
+  await keys('9 g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1, 'a count past the oldest goes to it');
+  await keys('9 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+});
+
+test('g; takes the lines typed in one insertion for one change', async () => {
+  const b = open('insertion.txt', 'a\nb\nc\nd\n');
+  await keys('x 3 G o'); await type('one\ntwo\nthree\n'); await keys('ESC G');
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 7);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1);
 });
 
 test('cgn changes the match at point or the next one, . the one after; dgn deletes it, gn selects it', async () => {
@@ -80,6 +89,25 @@ test('cgn changes the match at point or the next one, . the one after; dgn delet
   await keys('g n'); assert.equal(ev('(evil-visual-state?)'), true);
   await keys('d'); assert.equal(b.text, 'cat  cat  cat\n');
   await keys('g n'); assert.match(E.echo, /^E486/);
+});
+
+test('gn in Visual state extends the selection to the end of the next match', async () => {
+  const b = open('extend.txt', 'a cat b cat c\n');
+  await type('/cat\n');
+  await keys('0 v g n'); assert.deepEqual([b.mark, b.pt], [0, 4]);
+  await keys('g n'); assert.deepEqual([b.mark, b.pt], [0, 10]);
+  await keys('d'); assert.equal(b.text, ' c\n');
+});
+
+test('gn searches a line once, however many matches stand before point', async () => {
+  const b = open('many.txt', 'x' + 'ab'.repeat(500) + ' ab\n');
+  await type('/[ab]b\n');
+  ev('(define searches 0) (define search-open-original search-open) (define (search-open . args) (set! searches (+ searches 1)) (apply search-open-original args))');
+  try {
+    await keys('$ d g n');
+    assert.equal(b.text, 'x' + 'ab'.repeat(500) + ' \n', E.echo);
+    assert.equal(ev('searches'), 1);
+  } finally { ev('(define search-open search-open-original)'); }
 });
 
 test('C-o comes back from a note link and from a block reference', async () => {
@@ -132,4 +160,16 @@ test('completion inside a word does not offer that word, whose end it would doub
   await keys('l l i x'); assert.equal(E.corfu, null);
   await keys('RET b ESC'); assert.equal(b.text, 'qzx\nbst\n');
   ev('(set! corfu-auto #f)');
+});
+
+test('a range that is all of a narrowed text is still only a part of the buffer', async () => {
+  const b = open('narrowed.txt', 'hidden\npublic\nhidden\n'), copy = files.resolve('copy.txt');
+  ev('(narrow-to-region 8 15)');
+  for (const range of ['2', '%']) {
+    await type(`:${range}w! copy.txt\n`); assert.equal(readFileSync(copy, 'utf8'), 'public\n', E.echo);
+    await type(`:${range}w\n`); assert.match(E.echo, /E140/);
+    writeFileSync(copy, '');
+  }
+  await type('x'); await type(':w\n');
+  assert.equal(readFileSync(b.file, 'utf8'), 'hidden\nublic\nhidden\n', 'without a range the file is saved whole');
 });

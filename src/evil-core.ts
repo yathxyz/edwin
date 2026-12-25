@@ -353,6 +353,7 @@ sc.f = sc.a;
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];
 sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
+sc['%?'] = async () => E.ex?.lines ? sc['%']() : [false, false];
 function exRange(whole: boolean): [number, number] {
   const b = cur(), t = b.rope;
   const accessible = (s: number, e: number): [number, number] => [Ed.clampPoint(b, s), Ed.clampPoint(b, e)];
@@ -1060,26 +1061,28 @@ H.preCommand = (def, b) => {
   if (!E.depth) jumpFrom = E.sel && truthy(get(def, 'evil-jump')) && graphemeEdge(b, b.pt, false) === b.pt
     ? { window: E.sel, b, pt: b.pt, place: jumpOrigin(b, b.pt) } : null;
 };
-/* The places of a buffer's last 100 changes, oldest first (g; and g,). A change near the last one, on its line,
-   takes its place, as in Vim. AT is the entry gone to, or the length of the list after a change. */
+/* The places of a buffer's last 100 changes, oldest first (g; and g,). A change near the last one, on its line, or
+   of the same insertion INS, takes its place, as in Vim. AT is the entry gone to, or the length of the list after a
+   change. */
 const CHANGES_MAX = 100, CHANGE_COLUMNS = 79;
-const changeLists = new WeakMap<EdBuffer, { places: EdMarker[]; at: number }>();
+const changeLists = new WeakMap<EdBuffer, { places: EdMarker[]; at: number; ins: EdState['ins'] }>();
 function recordChange(b: EdBuffer) {
   let list = changeLists.get(b);
-  if (!list) changeLists.set(b, list = { places: [], at: 0 });
+  if (!list) changeLists.set(b, list = { places: [], at: 0, ins: null });
   const { places } = list, last = places.at(-1);
-  if (last && Math.abs(last.pos! - b.pt) < CHANGE_COLUMNS && lineNo(b.rope, last.pos!) === lineNo(b.rope, b.pt)) places.pop()!.release();
+  if (last && (E.ins && E.ins === list.ins ||
+      Math.abs(last.pos! - b.pt) < CHANGE_COLUMNS && lineNo(b.rope, last.pos!) === lineNo(b.rope, b.pt))) places.pop()!.release();
   else if (places.length === CHANGES_MAX) places.shift()!.release();
   places.push(b.marker(b.pt));
-  list.at = places.length;
+  list.at = places.length; list.ins = E.ins;
 }
-D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the change list of the current buffer, back when negative.', ([steps]: SchemeValue[]) => {
+D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the change list of the current buffer, back when negative; the last one there when there are fewer.', ([steps]: SchemeValue[]) => {
   const b = cur(), list = changeLists.get(b);
   if (!list) return signal('user-error', 'E664: Changelist is empty');
-  const at = list.at + L.S.int(steps);
-  if (at < 0) signal('user-error', 'E662: At start of changelist');
-  if (at >= list.places.length) signal('user-error', 'E663: At end of changelist');
-  list.at = at;
+  const to = list.at + L.S.int(steps), end = list.places.length - 1;
+  if (to < 0 && list.at === 0) signal('user-error', 'E662: At start of changelist');
+  if (to > end && list.at >= end) signal('user-error', 'E663: At end of changelist');
+  const at = list.at = Math.max(0, Math.min(to, end));
   return Ed.clampPoint(b, list.places[at].pos!) + 1;
 });
 /* Keep the edit log back to the versions compared above. */
