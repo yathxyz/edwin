@@ -79,11 +79,14 @@ const question = async (p: string | RegExp) => {
   const ok = () => typeof p === 'string' ? E.prompt === p + ' (y or n) ' : p.test(E.prompt ?? '');
   await until(ok, `the question ${p} (now ${JSON.stringify(E.prompt)})`);
 };
-/* The operation done: a message said since MARK that is not the one saying it started, every child ended. */
+/* The operation done: a message said since MARK that is not one of an operation under way (it started, it waits on the
+   remote, its trust was declined), every child ended. The outcome is said a while after the last child, once the
+   views are read again. */
+const UNDER_WAY = /… \(see \*vc-process\*\)$|: waiting on the remote, .* cancels it$|^Trust declined/;
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const since = (mark: number): string => Ed.getBuffer('*Messages*').text.slice(mark);
 const done = async (mark: number) => {
-  await until(() => !proc.running().length && !Vc().busy.size && since(mark).split('\n').some((l: string) => l && !l.endsWith('… (see *vc-process*)')), 'the operation\'s message');
+  await until(() => !proc.running().length && !Vc().busy.size && since(mark).split('\n').some((l: string) => l && !UNDER_WAY.test(l)), 'the operation\'s message');
   await Ed.vcDisplayCheck(E.current);
 };
 const Vc = () => (globalThis as unknown as { Vc: Edwin }).Vc;
@@ -1268,6 +1271,7 @@ test('review S: a remote command holds the repository\'s common git directory: a
     if (E.mini) await answer('');
     await new Promise(r => setTimeout(r, 300)); await Ed.whenIdle();
     expect(/still runs/.test(lastMessage()), `refused in the linked work tree: ${lastMessage()}`);
+    m = marked();
   } finally { gate.resume(); }
   await done(m);
   expect(!proc.calls.slice(n).some(c => gitCall(c.argv, 'fetch') && c.argv.includes(`--work-tree=${wt}`)), 'the linked work tree fetched nothing');
@@ -1287,9 +1291,8 @@ test('review B: a pull that needs project trust for its merge asks before the fe
   await ed.keys('n');
   await done(m);
   expect(!ran(n, 'fetch'), 'nothing fetched');
-  /* declined: the trust prompt's "Trust declined" (or the pull's "needs project trust"), never a write that may
-     have happened */
-  expect(/needs project trust|Trust declined/.test(since(m)) && !/may have happened|Not pulled|not merged/.test(since(m)), `said truly: ${since(m)}`);
+  /* declined: the pull's "needs project trust", never a write that may have happened */
+  expect(/needs project trust/.test(since(m)) && !/may have happened|Not pulled|not merged/.test(since(m)), `said truly: ${since(m)}`);
   /* trusted at the fetch, the trust gone before the merge */
   const { dir: other2, endpoint: e2 } = fixture('review-b-revoked');
   theirs(e2, 'review-b-revoked-other');
