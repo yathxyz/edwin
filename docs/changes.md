@@ -23,8 +23,10 @@
 **Files and edwind**
 
 - `revert-buffer`, `x` and `:e!` work after git or another program has replaced the file, and `u` brings back what they discarded.
-  Not in a buffer shared through edwind: what is discarded there is gone, as before. Nor when the file is read in another encoding;
-  the message says so.
+  In a shared buffer only the one who asked for the revert can undo it. When the file is read in another encoding, the discarded
+  text is gone.
+- In a shared buffer an undo that finds nothing left of its change says so, and your older edits stay undoable after another writer
+  undoes a change you had deleted.
 - Saving works again after a `chmod` of the open file or its directory, and unsaved text over a file that something else changed
   can be saved after a review.
 - A file deleted while edwind was not running is reported, and Save makes it again.
