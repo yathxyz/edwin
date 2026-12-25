@@ -50,6 +50,14 @@ test(':m takes the marks along with the lines it moves', async () => {
   await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
 });
 
+test(':m and :t keep each line break where the last line has none', async () => {
+  await check('A\nB\r\nC', [3, 0], ':3m0', { text: 'C\r\nA\nB' });
+  await check('A\r\nB\r\nC', [1, 0], ':1m$', { text: 'B\r\nC\r\nA' });
+  await check('A\r\nB\r\nC', [2, 0], ':2m$', { text: 'A\r\nC\r\nB' });
+  await check('A\r\nB\r\nC', [1, 0], ':1t$', { text: 'A\r\nB\r\nC\r\nA' });
+  await check('A\r\nB\r\nC', [3, 0], ':3t0', { text: 'C\r\nA\r\nB\r\nC' });
+});
+
 test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
   await check('ax^2 $HOME b\n', [1, 0], ':s/x^2/-/', { text: 'a- $HOME b\n' });
   await check('ax^2 $HOME b\n', [1, 0], ':s/$HOME/-/', { text: 'ax^2 - b\n' });
