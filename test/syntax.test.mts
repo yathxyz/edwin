@@ -333,6 +333,10 @@ test('without host.syntax, in a mode with no grammar, after a failure and past t
   // Another buffer in the mode is highlighted.
   hl = { names: ['number'], of: (t, s, e) => { const i = t.indexOf('1'); return i >= s && i < e ? [0, i, i + 1, 0] : []; } };
   assert.deepEqual(faces(inMode('python-mode', 'x = 1\n')), [['nu', '1']]);
+  // The failure may have been the old tree's: a new one is asked.
+  assert.equal(faces(b), null);
+  Ed.syntax.changed([...trees.keys()]);
+  assert.deepEqual(faces(b), [['nu', '1']]);
   // Past 4 Mi characters no tree is made.
   const big = inMode('python-mode', 'x = 1\n'.repeat(700000)), before = calls.parse;
   assert.equal(faces(big, 0, 6), null); assert.equal(calls.parse, before);

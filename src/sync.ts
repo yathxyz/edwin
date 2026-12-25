@@ -1017,7 +1017,8 @@ function stopWaiting(guard: GuardRequest, why: string) {
   if (sync.state === 'online' && !b.sync.opening) sendOpen(b);
 }
 
-function checkGuardedHistoryIdle(b: SyncBuffer) {
+function checkHistoryIdle(b: SyncBuffer) {
+  if (b.sync.pendingUndo) signal('user-error', 'A change hook cannot undo or redo while an undo or redo is made');
   if (b.sync.guarded && !b.sync.guarded.installed)
     signal('user-error', `${b.name}: wait for the pending guarded edit before changing source history`);
 }
@@ -1234,7 +1235,6 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
 }
 function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
   const s = b.sync;
-  if (s.pendingUndo) signal('user-error', 'A change hook cannot undo or redo while an undo or redo is made');
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
   const previous = undo ? node.data.group : node.data.inverse, was = { ...node.data }, saved = previous?.cursors;
@@ -1300,7 +1300,7 @@ async function planSharedRoute(plan: SharedPlan, length: number, check?: () => v
 }
 async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly aborted: boolean }) {
   const s = b.sync, tree = s.tree, moves = sharedMoves(tree, id);
-  checkGuardedHistoryIdle(b);
+  checkHistoryIdle(b);
   if (!moves.length) return;
   const { sock, state } = sync, { sver, id: buf } = b, { historyEpoch } = s;
   let expected = tree.current, version = b.ver, applied = 0;
@@ -1309,7 +1309,7 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
       if (applied) signal('user-error', 'Checkout canceled after applying part of the route');
       signal('quit', 'Checkout canceled');
     }
-    checkGuardedHistoryIdle(b);
+    checkHistoryIdle(b);
     if (!b.shared || b.id !== buf || sync.sock !== sock || sync.state !== state || sync.closing || sync.epochChanged ||
         s.opening || s.tree !== tree || s.historyEpoch !== historyEpoch || tree.current !== expected || b.ver !== version ||
         (!applied && b.sver !== sver))
@@ -1335,7 +1335,7 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   }
 }
 function undoShared(b: SyncBuffer) {
-  checkGuardedHistoryIdle(b);
+  checkHistoryIdle(b);
   Ed.checkRO(b);
   const tree = b.sync.tree;
   while (tree.current.parent && groupAvailable(b, tree.current.data.group)) {
@@ -1346,7 +1346,7 @@ function undoShared(b: SyncBuffer) {
   return false;
 }
 function redoShared(b: SyncBuffer, branch?: number) {
-  checkGuardedHistoryIdle(b);
+  checkHistoryIdle(b);
   const current = b.sync.tree.current;
   const node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');

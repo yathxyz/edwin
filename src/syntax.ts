@@ -254,9 +254,9 @@ function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from
 /* The host replaced TREES by themselves: what was drawn from them is drawn again. */
 function changed(trees: number[]) {
   const ids = new Set(trees);
-  for (const [b, k] of kept) if (ids.has(k.tree)) b._sxl = undefined;
-  // Any buffer may show a block with this text.
-  if ([...blocks.values()].some(k => k.tree !== null && ids.has(k.tree))) for (const b of Ed.E.buffers) b._mlx = undefined;
+  for (const [b, k] of kept) if (ids.delete(k.tree)) { b._sxl = undefined; failed.delete(b); }
+  // The rest are blocks', which any buffer may show, or were freed before their reparse came.
+  if (ids.size) for (const b of Ed.E.buffers) b._mlx = undefined;
   Ed.scheduleRender();
 }
 

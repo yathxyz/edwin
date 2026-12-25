@@ -446,7 +446,7 @@ test('undo puts the cursor back where it was before the command, also when other
 });
 
 test('a change hook that undoes during an undo loses no text: redo brings all of it back', async t => {
-  const { Ed, L, b, ack, append } = await replica(t);
+  const { Ed, L, b, ack, append, calls } = await replica(t);
   Ed.setWindowBuffer(b); Ed.E.current = b;
   const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; try { Ed[name](b); } catch { /* refused, or at an end */ } while (b.inflight) ack(); };
   for (const letter of ['a', 'b', 'c']) { append(letter); ack(); }
@@ -454,4 +454,10 @@ test('a change hook that undoes during an undo loses no text: redo brings all of
   step('undoStep');
   for (let i = 0; i < 4; i++) step('redoStep');
   assert.equal(b.text, 'abc');
+  // At the oldest change the hook's undo would go to edwind, as another one.
+  step('undoStep'); step('undoStep');
+  L.evalText("(add-hook! 'before-change-functions undo-more)");
+  step('undoStep');
+  assert.equal(b.text, '');
+  assert.deepEqual(calls, []);
 });

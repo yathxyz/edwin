@@ -442,12 +442,15 @@ impl Papers {
 fn work(desk: &Desk) {
     let mut p = desk.lock();
     while !p.closed {
-        if !p.dead.is_empty() {
-            let dead = std::mem::take(&mut p.dead);
+        // Those that come meanwhile wait until the next job is done, so a job always has its turn.
+        let dead = std::mem::take(&mut p.dead);
+        if !dead.is_empty() {
             drop(p);
             drop(dead);
             p = desk.lock();
-            continue;
+            if p.closed {
+                break;
+            }
         }
         let wait = p.quiet.map_or(Duration::ZERO, |q| {
             q.saturating_duration_since(Instant::now())
@@ -455,6 +458,7 @@ fn work(desk: &Desk) {
         let next = p.jobs.iter().position(|j| !j.ticket.check);
         let i = match next {
             Some(i) => i,
+            None if !p.dead.is_empty() => continue,
             None if p.jobs.is_empty() => {
                 p = desk.ready.wait(p).unwrap();
                 continue;
@@ -547,20 +551,22 @@ fn same(a: &Tree, b: &Tree, stop: impl Fn() -> bool) -> bool {
 }
 
 impl State {
+    /// The thread's desk; the thread is started on first use.
+    fn desk(&mut self) -> Option<Arc<Desk>> {
+        if self.desk.is_none() {
+            let desk = Arc::new(Desk::default());
+            let theirs = desk.clone();
+            let thread = std::thread::Builder::new().name("edwin-parser".into());
+            thread.spawn(move || work(&theirs)).ok()?;
+            self.desk = Some(desk);
+        }
+        self.desk.clone()
+    }
+
     /// Give the thread tree ID as it is now, in place of an older job for it.
     fn post(&mut self, id: u32, check: bool) {
-        let desk = match &self.desk {
-            Some(desk) => desk,
-            None => {
-                let desk = Arc::new(Desk::default());
-                let theirs = desk.clone();
-                let thread = std::thread::Builder::new().name("edwin-parser".into());
-                if thread.spawn(move || work(&theirs)).is_err() {
-                    return; // The next edit tries again; a command parses for itself.
-                }
-                self.desk.insert(desk)
-            }
-        };
+        // Without a thread the next edit tries again, and a command parses for itself.
+        let Some(desk) = self.desk() else { return };
         let p = self.trees.get_mut(&id).unwrap();
         self.jobs += 1;
         let ticket = Ticket {
@@ -594,8 +600,8 @@ impl State {
     }
 
     /// Let the thread free TREE.
-    fn bury(&self, tree: Tree) {
-        if let Some(desk) = &self.desk {
+    fn bury(&mut self, tree: Tree) {
+        if let Some(desk) = self.desk() {
             desk.lock().dead.push(tree);
             desk.ready.notify_one();
         }
@@ -632,6 +638,10 @@ impl State {
 
     /// Bring tree ID up to date with its text, for what must be exact.
     fn settle(&mut self, id: u32) -> Result<(), String> {
+        // Only then may the thread's tree take its place: the queries of one command read one tree.
+        if !self.trees.get(&id).is_some_and(|p| p.behind) {
+            return Ok(());
+        }
         self.collect();
         let Some(p) = self.trees.get_mut(&id).filter(|p| p.behind) else { return Ok(()) };
         let stop = after(PARSE_LIMIT);
@@ -640,12 +650,15 @@ impl State {
             .and_then(|g| parse_until(&g.language, &p.text, Some(&p.tree), stop));
         let Some(tree) = tree else {
             p.refused = true;
-            return Err(p.grammar.too_long());
+            self.collect(); // The thread may have done it meanwhile.
+            let p = &self.trees[&id];
+            return if p.behind { Err(p.grammar.too_long()) } else { Ok(()) };
         };
         p.behind = false;
         self.replace(id, tree);
         self.changed.push(id);
         self.post(id, true);
+        crate::sys::wake_loop();
         Ok(())
     }
 }
@@ -888,6 +901,11 @@ pub fn free(id: u32) -> bool {
         let Some(p) = s.trees.remove(&id) else { return false };
         if let Some(desk) = &s.desk {
             desk.lock().cancel(id, &desk.stop);
+        }
+        if p.behind {
+            // What was drawn from it would keep the old colours.
+            s.changed.push(id);
+            crate::sys::wake_loop();
         }
         s.bury(p.tree);
         true
@@ -1677,6 +1695,7 @@ pub(crate) mod tests {
         let id = parse("json", utf16("1")).unwrap();
         edit(id, 0, 0, &utf16("1")).unwrap();
         assert!(free(id));
+        settled();
         STATE.with_borrow(|s| s.desk.clone().unwrap())
     }
 
@@ -1824,8 +1843,50 @@ pub(crate) mod tests {
         edit(other, 0, 0, &utf16("d")).unwrap();
         drop(gate);
         until("the other's tree", || !desk.lock().done.is_empty());
-        assert_eq!(settled(), [other]);
+        assert_eq!(settled(), [id, other], "what the freed tree coloured is drawn again too");
         assert_whole(other, "the other tree");
+    }
+
+    /// A tree the thread has finished waits for settled, unless the query needs it: a command's queries read one tree.
+    #[test]
+    fn a_tree_up_to_date_changes_only_between_commands() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(PARSE_LIMIT, HOUR);
+        let id = parse("python", utf16("a = 1\n")).unwrap();
+        edit(id, 0, 0, &utf16("b")).unwrap();
+        let before = nodes(id, 0, 1).unwrap();
+        let number = STATE.with_borrow(|s| s.trees[&id].job.unwrap().number);
+        let tree = Some(grammar("python").unwrap().parse(&utf16("f(x)\n")).unwrap());
+        desk.lock().done.push(Done { id, number, tree });
+        assert_eq!(nodes(id, 0, 1).unwrap(), before);
+        assert_eq!(settled(), [id]);
+        assert_ne!(nodes(id, 0, 1).unwrap(), before);
+    }
+
+    /// Freeing trees never keeps a reparse waiting.
+    #[test]
+    fn a_reparse_has_its_turn_among_trees_to_free() {
+        use_dir(&bundle());
+        let desk = desk();
+        timing(NO_TIME, HOUR);
+        let spare = grammar("json").unwrap().parse(&utf16("1")).unwrap();
+        let id = parse("python", utf16("a = 1\n")).unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let (theirs, end) = (desk.clone(), over.clone());
+        let feeder = std::thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                let mut p = theirs.lock();
+                if p.dead.is_empty() {
+                    p.dead.push(spare.clone());
+                }
+            }
+        });
+        edit(id, 0, 0, &utf16("b")).unwrap();
+        until("its tree", || !desk.lock().done.is_empty());
+        over.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        assert_eq!(settled(), [id]);
     }
 
     /// The thread holds one job a tree however much is typed in however many trees.
