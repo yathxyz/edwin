@@ -100,15 +100,21 @@ export function ops(msg: WireFields): Op[] {
   for (const op of o as unknown[]) if (!Array.isArray(op) || op.length !== 3 || !Number.isInteger(op[0]) || op[0] < 0 || typeof op[1] !== 'string' || typeof op[2] !== 'string') throw bad('an op is [pos, del, ins]');
   return o as Op[];
 }
-/* undo: {g, of?} with g and of strings or integers (R6.15). */
+/* undo: {g, of?, re?}, all strings or integers (R6.15): the group, the group it undoes, or the undo it takes back. */
 export function undo(msg: WireFields): Undo | undefined {
   const u = msg.undo;
   if (u === undefined || u === null) return undefined;
   if (!isObj(u)) throw bad('undo must be an object');
   const ok = (v: unknown): v is string | number => typeof v === 'string' ? Buffer.byteLength(v) <= 64 : Number.isInteger(v);
   if (!ok(u.g)) throw bad('undo.g must be a string or an integer');
-  if (u.of !== undefined && u.of !== null && !ok(u.of)) throw bad('undo.of must be a string or an integer');
-  return u.of === undefined || u.of === null ? { g: u.g as string | number } : { g: u.g as string | number, of: u.of as string | number };
+  const out: Undo = { g: u.g };
+  for (const k of ['of', 're'] as const) {
+    const v = u[k];
+    if (v === undefined || v === null) continue;
+    if (!ok(v)) throw bad(`undo.${k} must be a string or an integer`);
+    out[k] = v;
+  }
+  return out;
 }
 
 /* ---------- message types (§7) ---------- */
@@ -118,7 +124,7 @@ export interface WireMessage { t: string; [k: string]: unknown }
 
 /* An op [pos, del, ins] (R7.5) and an undo group (R6.15). */
 export type Op = [pos: number, del: string, ins: string];
-export interface Undo { g: string | number; of?: string | number }
+export interface Undo { g: string | number; of?: string | number; re?: string | number }
 
 /* Attribution (§7.9, R13.2): a client (frame, cli, web), the disk, the server (a thread) or an agent. */
 export type ByKind = 'frame' | 'cli' | 'web' | 'disk' | 'server' | 'agent';

@@ -7,7 +7,7 @@ import type { FakeSocket, Msg } from './edit-client.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
 
 const OT = createRequire(import.meta.url)('../src/ot.ts') as OTModule;
-type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number } };
+type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number; re?: string | number } };
 
 /* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
 async function replica(t: TestContext, clock: { now(): number } = performance) {
@@ -58,8 +58,8 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     shadow = OT.apply(shadow, ops);
     return entries.length;
   }
-  function peer(ops: EditOp[]) {
-    deliver({ t: 'edits', buf: id, ver: sequence(ops), ops, by: { kind: 'cli', cid: 'peer' } });
+  function peer(ops: EditOp[], undo?: Edit['undo']) {
+    deliver({ t: 'edits', buf: id, ver: sequence(ops), ops, by: { kind: 'cli', cid: 'peer' }, undo });
   }
   function ack() {
     const edit = edits[acked++];
@@ -340,4 +340,15 @@ test('an undo that a change hook refuses, or quits only at its end, is not lost 
   ack();
   Ed.redoStep(b); ack();
   assert.equal(b.text, 'x'); assert.equal(history.current(b), tip);
+});
+
+test('text comes back in its place inside what another writer undid and redid since', async t => {
+  const { Ed, b, edits, ack, peer } = await replica(t);
+  const step = (ops?: EditOp[]) => { Ed.E.cmdSeq++; if (ops) Ed.applyOps(b, ops, 'local'); else Ed.undoStep(b); while (b.inflight) ack(); };
+  peer([[0, '', 'ab']], { g: 1 });
+  step([[1, '', 'X']]); step([[1, 'X', '']]);
+  peer([[0, 'ab', '']], { g: 2, of: 1 }); peer([[0, '', 'ab']], { g: 3, re: 2 });
+  step(); assert.equal(b.text, 'aXb');
+  Ed.E.cmdSeq++; Ed.redoStep(b); ack(); assert.equal(b.text, 'ab');
+  assert.deepEqual(edits.slice(2).map(e => e.undo), [{ g: edits[2].undo.g, of: edits[1].undo.g }, { g: edits[3].undo.g, re: edits[2].undo.g }]);
 });

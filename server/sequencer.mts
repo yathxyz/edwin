@@ -43,7 +43,7 @@ const originOf = (by: By) => (by.kind === 'disk' ? 'disk' : by.kind === 'server'
 interface GuardedResult { rid: number; fingerprint: string; ver: number }
 interface GuardedWriter { seen: number; last?: GuardedResult }
 interface GuardedReceipts { recent: Map<string, GuardedResult>; writers: Map<string, GuardedWriter> }
-const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringify([msg.base, msg.ops, msg.undo.g, msg.undo.of]));
+const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringify([msg.base, msg.ops, msg.undo.g, msg.undo.of, msg.undo.re]));
 const batchLine = ({ ver, cid, seq, by, ops, undo, at, guarded }: HistEntry): BatchLine =>
   ({ t: 'b', ver, cid, seq, by, ops, undo, at, guarded });
 const unsubscribed = (buf: string): ProtoError => new ProtoError('no_buffer', `no subscribed source ${JSON.stringify(buf)}`);
@@ -225,7 +225,7 @@ export class Sequencer {
   private async ackResend(client: Client, sb: SBuf, msg: EditRequest, ver: number, grant: SourceGrant): Promise<void> {
     const entry = sb.history.entries.get(ver)!, { base, seq, ops, undo } = msg;
     const conflict = () => new ProtoError('bad_edit', 'sequence already belongs to a different edit', { buf: sb.id, seq });
-    if (base >= ver || undo?.g !== entry.undo?.g || undo?.of !== entry.undo?.of) throw conflict();
+    if (base >= ver || undo?.g !== entry.undo?.g || undo?.of !== entry.undo?.of || undo?.re !== entry.undo?.re) throw conflict();
     if (base !== ver - 1 || !sameOps(ops, entry.ops)) {
       // A packet may use its initial coordinates or have been transformed during replay.
       // Compare at the boundary where the original actually sequenced, never at today's head.

@@ -284,6 +284,19 @@ test('guarded source replica', { timeout: 5000 }, async t => {
       assert.deepEqual([undo(b), undo(b), undo(b)], ['aBBc1', 'aBBc', 'abc']);
       acks(b, 3);
     });
+    await ctx.test('another one is lost before it comes', async () => {
+      const b = await source('late-second');
+      const first = guarded(b, [[1, 'b', 'BB']]);
+      await lose(b, first.request, first.pending);
+      opened(b.id, 0);
+      const second = guarded(b, [[0, 'a', 'A']]);
+      type(b, '1');
+      await lose(b, second.request, second.pending);
+      sequenced(first.request); acks(b, 1);
+      assert.equal(b.text, 'aBBc1');
+      assert.deepEqual([undo(b), undo(b)], ['aBBc', 'abc']);
+      acks(b, 2);
+    });
     await ctx.test('what was typed is undone before it comes', async () => {
       const b = await source('late-undone');
       const { pending, request } = guarded(b, [[1, 'b', 'BB']]);
