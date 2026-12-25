@@ -56,24 +56,22 @@
        (dynamic-wind
            (lambda () #f)
            (lambda ()
-             (and finish?
-                  (begin
-                    (let* ((start (marker-position first))
-                           (text (and (not (marker-deleted? first)) (< start (point))
-                                      (buffer-substring start (point)))))
-                      (when (and text (not (string-contains text "\n")) (pair? others))
-                        (let ((target (capture-buffer-edit-target)))
-                          (let loop ((rows others) (previous start) (plan '()))
-                            (if (null? rows)
-                                (apply-buffer-edits! (list->vector (reverse plan)) target)
-                                (let* ((row (car rows)) (marker (car row)) (p (marker-position marker)))
-                                  (if (or (marker-deleted? marker) (<= p previous))
-                                      (loop (cdr rows) previous plan)
-                                      (loop (cdr rows) p
-                                            (cons (vector p p (string-append (make-string (cdr row) #\space) text))
-                                                  plan))))))))
-                      (goto-char start))
-                    #t)))
+             (when finish?
+               (let* ((start (marker-position first))
+                      (text (and (not (marker-deleted? first)) (< start (point))
+                                 (buffer-substring start (point)))))
+                 (when (and text (not (string-contains text "\n")) (pair? others))
+                   (let ((target (capture-buffer-edit-target)))
+                     (let loop ((rows others) (previous start) (plan '()))
+                       (if (null? rows)
+                           (apply-buffer-edits! (list->vector (reverse plan)) target)
+                           (let* ((row (car rows)) (marker (car row)) (p (marker-position marker)))
+                             (if (or (marker-deleted? marker) (<= p previous))
+                                 (loop (cdr rows) previous plan)
+                                 (loop (cdr rows) p
+                                       (cons (vector p p (string-append (make-string (cdr row) #\space) text))
+                                             plan))))))))))
+             #f) ; the cursor stays after the typed text and goes back one, as at every end of Insert state
            (lambda () (for-each (lambda (m) (set-marker m #f)) markers))))
      (list->vector markers))))
 

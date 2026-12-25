@@ -19,6 +19,11 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸bcd⏎efg⏎hij⏎', 'C-v · j · C ESC', '‸a⏎e⏎hij⏎'],
     ['a‸bcd⏎efg⏎hij⏎', 'C-v · j · l · Y', 'a‸bcd⏎efg⏎hij⏎', { register: ['"', ['bc\nfg', 'block']] }],
   ],
+  'visual block: ESC after a change steps back as always': [
+    ['a‸bcd⏎efg⏎', 'C-v · j · c ESC', '‸acd⏎eg⏎'],
+    ["‸'", 'C-v · " A c j x ESC', 'j‸x'],
+    ['‸⏎', 'C-v · I RET ESC', '⏎‸⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
