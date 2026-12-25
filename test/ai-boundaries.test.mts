@@ -341,6 +341,7 @@ test('a frame is told how its gptel request ended, also when it failed', async t
     const r = await frame.request({ t: 'call', cmd: 'gptel-send', args: [], ctx: { point: 10 }, buf: 'asked.txt' });
     assert.match(r.msg ?? '', /asking Boundary fixture/, q(r));
     assert.match((await frame.next(m => m.t === 'msg')).text, told);
+    while (await form(frame, '(%gptel-running? (current-buffer))', 'asked.txt') !== '#f'); // The request ends just after it has told.
   }
   assert.deepEqual(other.queue.filter(m => m.t === 'msg'), []);
 });
