@@ -95,6 +95,12 @@ const CAUSES: Record<string, Row[]> = {
     [' a‸ ', '5 i DEL ESC', '‸ '],
     ['‸', '5 i DEL C-d ESC', '‸'],
   ],
+  'insert: C-t and C-d go to whole steps': [
+    ['‸', 'i C-t ESC', ' ‸ '],
+    ['‸   a', 'I C-t ESC', '   ‸ a'],
+    ['‸   a', 'I C-d ESC', ' ‸ a'],
+    ['‸', 'o C-t x ESC', '⏎  ‸x'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

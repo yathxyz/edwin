@@ -925,21 +925,26 @@ brackets of a pair (electric-pair-mode) a line opened between them; elsewhere, a
     (when (>= (point) end) (beginning-of-line))
     (delete-region (point) end)))
 
+(define (evil--shift-while-typing steps)
+  "Move this line's indentation STEPS whole multiples of evil-shift-width, point with it."
+  (let* ((beg (line-beginning-position)) (from-end (- (line-end-position) (point)))
+         (old (save-excursion (evil--first-non-blank) (- (displayed-column-at (point)) (displayed-column-at beg))))
+         (part? (and (negative? steps) (positive? (modulo old evil-shift-width))))
+         (new (max 0 (* evil-shift-width (+ (quotient old evil-shift-width) steps (if part? 1 0))))))
+    (if (evil--empty-line?)
+        (insert (indent--padding 0 new))
+        (indent--shift beg (line-end-position) (- new old) #f))
+    (goto-char (max (line-beginning-position) (- (line-end-position) from-end)))))
+
 (evil-define-command (evil-shift-right-line count)
-  "Indent this line while typing (C-t in Insert state)."
+  "Indent this line to the next multiple of evil-shift-width while typing (C-t in Insert state)."
   (interactive "<c>")
-  (let ((from-end (- (line-end-position) (point))))
-    (if (= (line-beginning-position) (text--content-end (line-end-position)))
-        (insert (indent--padding 0 (* (or count 1) evil-shift-width)))
-        (evil--shift (line-beginning-position) (line-end-position) count #t))
-    (goto-char (- (line-end-position) from-end))))
+  (evil--shift-while-typing (or count 1)))
 
 (evil-define-command (evil-shift-left-line count)
-  "Unindent this line while typing (C-d in Insert state)."
+  "Unindent this line to the multiple of evil-shift-width before while typing (C-d in Insert state)."
   (interactive "<c>")
-  (let ((from-end (- (line-end-position) (point))))
-    (evil--shift (line-beginning-position) (line-end-position) count #f)
-    (goto-char (max (line-beginning-position) (- (line-end-position) from-end)))))
+  (evil--shift-while-typing (- (or count 1))))
 
 ;;;; Surround: ys ds cs, and S in Visual state
 
