@@ -5986,6 +5986,11 @@ function replayMacro(keys: string[], count: number) {
     resumed: dispatchingParkedInput?.resumed, tangleInput, macro: { keys, at: 0, left: count, run: E.macroRun ?? ++macroRuns } });
   wakeUp();
 }
+/* The next key, if it is one typed again (a count, ., a macro) and already known. */
+function nextReplayedKey() {
+  const it = queue[0], k = it?.macro ? it.macro.keys[it.macro.at] : it?.real === false ? it.k : undefined;
+  return k === SENTINEL ? undefined : k;
+}
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
@@ -9572,7 +9577,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

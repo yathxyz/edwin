@@ -24,11 +24,14 @@ function symbolChar(b: EdBuffer) { return Ed.isLisp(b) ? SYM : WORD; }
 /* cape-file: a word with a / in it, or starting with ~ or ., names a file. A link type or key
    before it ([[file:roam/, path=roam/) is not part of the path. */
 const PATH = /[^\s"'()\[\]{}<>`]/u;
+/* No word or path is longer than this. Text that runs on without a break is not read to its start after every key, and
+   nothing completes there. */
+const PREFIX_MAX = 1024;
 function pathPrefixAt(b: EdBuffer): CompletePrefix | null {
   const t = b.rope;
   let s = b.pt;
   const floor = b.restriction?.s ?? 0;
-  while (s > floor && PATH.test(t.at(s - 1)!)) s--;
+  while (s > floor && PATH.test(t.at(s - 1)!)) if (b.pt - --s > PREFIX_MAX) return null;
   let text = t.slice(s, b.pt);
   const k = Math.max(text.lastIndexOf(':'), text.lastIndexOf('='));
   if (k >= 0) { s += k + 1; text = text.slice(k + 1); }
@@ -42,6 +45,7 @@ function wordPrefixAt(b: EdBuffer): CompletePrefix | null {
     const p = s - (s > floor + 1 && EdOT.splitsPair(t, s - 1) ? 2 : 1);
     if (!re.test(t.slice(p, s))) break;
     s = p;
+    if (b.pt - s > PREFIX_MAX) return null;
   }
   return s < b.pt ? { start: s, text: t.slice(s, b.pt) } : null;
 }
@@ -256,6 +260,7 @@ CMD('corfu-insert', '', '', 'Insert the highlighted completion.', async () => { 
 CMD('corfu-quit', '', '', 'Close the completion popup.', () => { close(); return false; });
 
 /* Keys while the popup is open. Other keys close it and are handled as usual. */
+const POPUP_KEYS = new Set(['C-n', '<down>', 'C-p', '<up>', 'TAB', 'RET']);
 const prevBeforeKey = H.beforeKey;
 H.beforeKey = async k => {
   if (E.corfu && !E.mini) {
@@ -270,6 +275,8 @@ const prevPost = H.postCommand;
 H.postCommand = (def, b, failed) => {
   if (prevPost) prevPost(def, b, failed);
   if (E.depth > 0 || E.mini) return;
+  const next = Ed.nextReplayedKey();
+  if (next !== undefined && !POPUP_KEYS.has(next)) return; // it would close the popup before anyone sees it
   const self = L.cmdSym(def) === intern('self-insert-command');
   const st = EC.stateOf(E.current);
   if (self && truthy(L.get('corfu-auto')) && (st === 'insert' || st === null || st === 'emacs')) {

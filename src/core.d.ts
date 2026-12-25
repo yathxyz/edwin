@@ -2169,6 +2169,8 @@ interface EdApi {
   posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
+  /** The next key, if it is one typed again (a count, ., a macro) and already known. */
+  nextReplayedKey(): string | undefined;
   whenIdle(): Promise<void>;
   frameRender(): void;
   windowState(w: EdWindow): EdWindowState;
