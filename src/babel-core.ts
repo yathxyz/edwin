@@ -386,8 +386,8 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
   // INACTIVE is the level of the COMMENT or ARCHIVE subtree being read, which Org does not export.
   let id: string | null = null, header = '', headerStart: number | undefined, level = 0, inactive = 0, drawer = false;
   for (let i = 0; i < ls.length; i++) {
-    const row = ls[i].text, name = /^[ \t]*#\+name:[ \t]*(\S+)[ \t]*$/i.exec(row);
-    if (name) { headerStart ??= ls[i].start; id = name[1]; continue; }
+    const row = ls[i].text, name = /^[ \t]*#\+name:(.*)$/i.exec(row);
+    if (name) { headerStart ??= ls[i].start; id = name[1].trim() || null; continue; }
     const affiliated = /^[ \t]*#\+headers?:[ \t]*(.*)$/i.exec(row);
     if (affiliated) { headerStart ??= ls[i].start; header += ' ' + affiliated[1]; continue; }
     const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row), type = open?.[2].toLowerCase();
@@ -488,7 +488,7 @@ function reserve(budget: Budget, n: number) {
 }
 const expanded = new WeakMap<Parsed, Map<Block, Expansion>>();
 const references = new WeakMap<Parsed, Map<string, Block[]>>();
-function named(parsed: Parsed, ref: string) {
+function namesOf(parsed: Parsed) {
   let names = references.get(parsed);
   if (!names) {
     references.set(parsed, names = new Map());
@@ -502,7 +502,10 @@ function named(parsed: Parsed, ref: string) {
       if (typeof alias === 'string' && alias !== b.id) add(alias, b);
     }
   }
-  const parts = names.get(ref);
+  return names;
+}
+function named(parsed: Parsed, ref: string) {
+  const parts = namesOf(parsed).get(ref);
   if (!parts) throw new BabelError(`noweb: no block named ${ref}`);
   return parts;
 }
@@ -525,7 +528,7 @@ function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>,
     for (let m; (m = re.exec(body));) {
       if (budget?.org) {
         if (/[()]/.test(m[1])) throw new BabelError('Unsupported evaluating Org noweb call');
-        if (/\s/.test(m[1])) continue;
+        if (/\s/.test(m[1]) && !namesOf(parsed).has(m[1])) continue; // `a<<1 + b>>c` is code
       }
       while (lf >= 0 && lf < m.index) { line = lf + 1; lf = body.indexOf('\n', line); }
       put(body.slice(start, m.index), start, 'literal');

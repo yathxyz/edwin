@@ -160,3 +160,9 @@ test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named tex
     assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('in')}`), { 'o.txt': 'in\n' }, title);
   assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
 });
+
+test('Org names may hold spaces, for the block and for the reference', () => {
+  assert.deepEqual(orgFiles(`#+header: :tangle a.txt\n#+name: my part\n#+begin_src text\nblue\ngreen\n#+end_src\n${orgBlock('x\n  <<my part>>', ':tangle o.txt :noweb yes')}`),
+    { 'a.txt': 'blue\ngreen\n', 'o.txt': 'x\n  blue\n  green\n' });
+  assert.deepEqual(orgFiles(orgBlock('x<<1 + y>>2', ':tangle o.txt :noweb yes')), { 'o.txt': 'x<<1 + y>>2\n' }, 'an operator is not a reference');
+});
