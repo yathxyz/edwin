@@ -460,7 +460,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (!this.streamActive || this.status === 'connected') {
       for (const sid of this.facts.keys()) if (!this.sessions.has(sid) && !this.lost.has(sid)) this.facts.delete(sid);
       for (const key of this.announced) {
-        const [sid, epoch, req] = key.split('/'), s = this.sessions.get(sid);
+        const [sid, epoch, req] = key.split('/'), s = this.sessions.get(sid) ?? this.lost.get(sid);
         if (!s || s.createdAt !== Number(epoch) || !s.acp?.pending?.some((p: Json) => p.req === Number(req))) this.announced.delete(key);
       }
       for (const queue of [this.retries, this.factRetries])

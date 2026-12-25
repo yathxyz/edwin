@@ -2290,7 +2290,7 @@ const noDirectory: EdDiskMissingRevision = { kind: 'missing', parent: '' };
 /* The directory that FILE would be in, when it does not exist and this host can make it. */
 function missingDirectory(files: EdHostFiles, file: string) {
   const dir = file.slice(0, file.lastIndexOf('/')) || '/';
-  return files.tree && !files.exists(dir) ? dir : null;
+  return files.tree && !files.handedOnly && !files.exists(dir) ? dir : null;
 }
 // A later explicit visit can adopt a buffer that an undisplayed checked visit owns.
 const privateLocalVisits = new WeakSet<EdBuffer>();

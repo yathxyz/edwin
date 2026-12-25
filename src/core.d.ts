@@ -2669,6 +2669,8 @@ interface EdDiagnosticIdentity { real: string; stamp: string; entry: string; ref
    file they came from: another identity is another file. */
 interface EdFileLines { bytes: Uint8Array; start: number; end: number; size: number; identity: string }
 interface EdHostFiles {
+  /* Only files handed over one by one: nothing else, no directory either, is said to exist. */
+  handedOnly?: true;
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Bounded regular-file read. With EXPECTED, check the opened handle; revision and diskStamp

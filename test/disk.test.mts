@@ -318,6 +318,19 @@ test('a revert survives a restart as the step of the one who asked; an undo with
   assert.equal(fs.readFileSync(p, 'utf8'), 'saved\n');
 });
 
+test('a revert from mixed line ends to CR LF cannot be undone, as CR LF would be written as CR CR LF', async t => {
+  const d = makeDir(), p = path.join(d.dirs.home, 'revert-mixed.txt'), id = '~/revert-mixed.txt';
+  fs.writeFileSync(p, 'a\r\nb\n');
+  const daemon = await startEdwind(d), a = new EditClient(d.cfg.socket);
+  t.after(async () => { a.close(); await stopEdwind(daemon); fs.rmSync(d.root, { recursive: true, force: true }); });
+  await a.connect(); await a.hello(); assert.equal((await a.open(id)).text, 'a\r\nb\n');
+  await a.edit(id, 0, [[0, '', 'x']], { g: 1 });
+  fs.writeFileSync(p, 'a\r\nb\r\n');
+  assert.equal((await a.request({ t: 'revert', buf: id })).value?.saved, true);
+  await a.call('undo', [], {}, id);
+  assert.doesNotMatch((await a.open(id)).text!, /\r/);
+});
+
 test('explicit revert reinterprets bytes; pending save coding and text survive daemon restart', async t => {
   const d = makeDir(), p = path.join(d.dirs.home, 'restart-coding.txt'), id = '~/restart-coding.txt';
   const original = Buffer.from('café\r\n');
