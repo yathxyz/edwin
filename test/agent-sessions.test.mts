@@ -664,6 +664,8 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   hub.emit('session', stays);
   await shows(['stays running', told].sort().join());
   assert.equal((await state()).state, 'running');
+  // The hub says ready only at the start of a stream; the agent can be steered again all the same.
+  await untilRows(c, 'connected'); assert.equal((await state()).steerable, true);
   // Nor does a new stream forget them while the hub behind it is down.
   const handle = hub.handle.bind(hub);
   hub.handle = async (req, res) => {

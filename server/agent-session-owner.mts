@@ -419,7 +419,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       const snapshot = this.status === 'snapshot';
       this.lost = new Map([...this.lost, ...this.known().sessions]); this.sessions.clear();
       this.hubStatus = line(data.status); this.status = `hub ${this.hubStatus}`;
-      if (this.hubStatus === 'up' && !snapshot && this.lost.size) void this.forgetLost().catch(() => {});
+      if (this.hubStatus === 'up' && !snapshot) void this.hubReturned();
     }
     if (name === 'session') { storeRecord(this.sessions, data.sid, data); this.lost.delete(data.sid); }
     if (name === 'session') {
@@ -443,11 +443,12 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (name === 'ready') { this.status = 'connected'; this.last = null; if (this.hubStatus === 'up') this.lost.clear(); }
     this.changed();
   }
-  /** A hub that is up again names what it has in the stream; what it lacks is only not named. */
-  private async forgetLost() {
-    const has = new Set((await this.request('GET', 'sessions')).sessions.map((s: Json) => s.sid));
-    if (this.hubStatus !== 'up') return;
-    for (const sid of this.lost.keys()) if (!has.has(sid)) this.lost.delete(sid);
+  /** A hub that is up again names what it has in the stream, but not what it lacks, nor when it has named all. */
+  private async hubReturned() {
+    const has = await this.request('GET', 'sessions').then(r => new Set(r.sessions.map((s: Json) => s.sid)), () => null);
+    if (this.last || this.status !== 'hub up') return;
+    if (has) for (const sid of this.lost.keys()) if (!has.has(sid)) this.lost.delete(sid);
+    this.status = 'connected';
     this.changed();
   }
   changed() {
