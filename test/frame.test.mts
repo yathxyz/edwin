@@ -1913,6 +1913,17 @@ test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 
   }
 });
 
+test('text typed while the directory of the file is away reaches edwind, and is saved when it is back', { timeout: 60000 }, async () => {
+  const at = path.join(dir.dirs.notes, 'away'); fs.mkdirSync(at);
+  const id = note('away/typed.md', 'safe\n'), b = await sync.open(id); show(b);
+  fs.renameSync(at, at + '.old');
+  await type('Aone'); await keys('ESC'); await settled(b);
+  assert.equal(await serverText(id), 'safeone\n'); assert.equal(setAside(b), 0);
+  fs.renameSync(at + '.old', at);
+  await type(':w\n');
+  await until(() => fs.readFileSync(path.join(at, 'typed.md'), 'utf8') === 'safeone\n', 'saved');
+});
+
 test('a daemon text face reaches late and live frames, but arbitrary Scheme data stays with the owner', async () => {
   const id = note('styled-view.txt', 'abcdef'), c = await client();
   try {

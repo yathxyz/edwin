@@ -808,7 +808,8 @@ export class Buffers {
     return this.auth.agent ? this.auth.agent.readText(real, { coding, known }) : readText(real, { coding, known });
   }
 
-  private checkSavePath(sb: SBuf): string {
+  /* The path a save of SB writes. A journaled EDIT writes no file: it may go on while the directory is away. */
+  private checkSavePath(sb: SBuf, edit = false): string {
     if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
     try {
       this.auth.checkWrite(sb.file);
@@ -816,7 +817,10 @@ export class Buffers {
       const p = this.auth.parseId(sb.file);
       if (p.kind !== 'file' || p.real !== sb.file) throw new Error('the file path changed; visit it again before saving');
       return sb.file;
-    } catch (e) { throw new ProtoError('refused_path', e.message); }
+    } catch (e) {
+      if (edit && e instanceof PathError && e.code === 'no_buffer') return sb.file;
+      throw new ProtoError('refused_path', e.message);
+    }
   }
 
   checkHistoryWrite(sb: SBuf): void { this.checkSourceWrite(sb, undefined, undefined, 'guarded'); }
@@ -849,7 +853,7 @@ export class Buffers {
     const owned = sb.scopedWriter && sb.scopedWriter.file === sb.file && (mode === 'edit' || mode === 'save');
     if (!owned && (mode === 'save' || mode === 'file')) this.checkSavePath(sb);
     if (!recovering && (sb.readOnly || sb.ed.readOnly)) throw new ProtoError('read_only', sb.readOnly || 'The source is read-only');
-    if (!owned && sb.file && (mode === 'edit' || mode === 'guarded')) this.checkSavePath(sb);
+    if (!owned && sb.file && (mode === 'edit' || mode === 'guarded')) this.checkSavePath(sb, true);
     if (ops && this.Ed.planHitsReadOnlyText(sb.ed, ops)) throw new ProtoError('read_only', 'Text is read-only');
   }
 
