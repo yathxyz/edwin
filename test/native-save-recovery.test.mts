@@ -371,7 +371,7 @@ for (const mode of ['direct', 'gen'] as const) test(`the unsaved edits of files 
   assert.deepEqual(left(), [[path.join(root, 'new/fresh.txt'), null, 'draft of old/fresh.txt'], [note, files.stamp(note), 'draft of old/note.txt']]);
 });
 
-for (const mode of ['direct', 'gen'] as const) test(`a buffer and its unsaved edits stay with their file when Dired moves a relative link to it (${mode})`, async t => {
+for (const [mode, alias] of [['direct', false], ['gen', false], ['direct', true]] as const) test(`a buffer and its unsaved edits stay with their file when Dired moves a relative link to it (${mode}${alias ? ', visited through a linked folder' : ''})`, async t => {
   const { root, journal } = fixture(t), { Ed, L, files, recovery } = await localEditor(mode, root);
   t.after(() => recovery.close());
   Ed.host.files = { ...Ed.host.files, tree: {
@@ -382,8 +382,8 @@ for (const mode of ['direct', 'gen'] as const) test(`a buffer and its unsaved ed
     rename: renameSync,
   } };
   const at = (name: string) => path.join(root, name);
-  mkdirSync(at('sub')); writeFileSync(at('note.txt'), 'disk'); writeFileSync(at('sub/note.txt'), 'another'); symlinkSync('note.txt', at('link.txt'));
-  const b = L.call('find-file', [at('link.txt')]);
+  mkdirSync(at('sub')); symlinkSync('.', at('alias')); writeFileSync(at('note.txt'), 'disk'); writeFileSync(at('sub/note.txt'), 'another'); symlinkSync('note.txt', at('link.txt'));
+  const b = L.call('find-file', [at(alias ? 'alias/link.txt' : 'link.txt')]);
   Ed.replaceText(b, 0, b.rope.length, 'draft');
   recovery.flush();
   await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), at('link.txt'), at('sub/link.txt')]);
@@ -473,4 +473,23 @@ test('unsaved edits are offered when a buffer opened unseen is shown, for a dele
   await Ed.whenIdle();
   assert.deepEqual(asked, ['Recover unsaved edits for unseen.txt?']);
   assert.deepEqual([...Ed.windowList()].map((w: { buffer: { text: string } }) => w.buffer.text), ['list\n', 'unsaved']);
+});
+
+test('unsaved edits are offered when a buffer opened unseen is first switched to', async t => {
+  const { root } = fixture(t), at = (n: string) => path.join(root, n), id = randomUUID();
+  const { Ed, L, recovery, files } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  mkdirSync(at('recovery')); writeFileSync(at('unseen.txt'), 'saved\n');
+  writeFileSync(at(`recovery/${id}.lock`), '');
+  writeFileSync(at(`recovery/${id}-${'0'.repeat(64)}.json`), JSON.stringify({ v: 1, file: at('unseen.txt'), stamp: files.stamp(at('unseen.txt')), text: 'unsaved' }) + '\n');
+  const asked: string[] = [];
+  Ed.yesOrNo = async (q: string) => { asked.push(q); return false; };
+  await recovery.start([]);
+  const b = Ed.visit(at('unseen.txt'), false); await Ed.whenIdle();
+  assert.deepEqual(asked, []);
+  for (let i = 0; i < 2; i++) {
+    L.evalText(`(define-command (show-unseen) (interactive) (switch-to-buffer "${b.name}"))`);
+    await Ed.runCommand(L.intern('show-unseen')); await Ed.whenIdle();
+    assert.deepEqual(asked, ['Recover unsaved edits for unseen.txt?']);
+  }
 });

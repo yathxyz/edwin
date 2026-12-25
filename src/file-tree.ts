@@ -211,8 +211,9 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
       for (const b of E.buffers) {
         const file = b.file;
         if (!file || b.shared || H.remoteFiles?.isPath(file)) continue;
-        const n = trueName(file), moved = beneath(n, at), now = moved ? landed + n.slice(at.length) : n;
+        const n = trueName(file), leaf = real(file), moved = beneath(n, at), now = moved ? landed + n.slice(at.length) : n;
         if (beneath(file, src)) open.push([b, to + file.slice(src.length), now]);
+        else if (beneath(leaf, at)) open.push([b, to + leaf.slice(at.length), now]);
         else if (moved) open.push([b, to + n.slice(at.length), now]);
       }
       io(() => t.rename(src, to, listed));

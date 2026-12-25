@@ -41,6 +41,8 @@ const leftFor = new Map<string, string>();
 /* Records asked about at the start or at a visit: that is done once, while recover-unsaved-edits always asks. */
 const asked = new Set<string>();
 let started = false, toldOthers = false;
+/* Buffers visited while no window showed them: they are asked about when one does. */
+const unseen = new WeakSet<EdBuffer>();
 
 function report(error: unknown) {
   const message = Ed.errorText(error);
@@ -270,7 +272,7 @@ async function offer(files?: readonly string[], quiet = files !== undefined) {
 L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved local file edits for crash recovery.');
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
-const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled, logFloor = hooks.logFloor;
+const { edited, visited, wrote, bufferKilled: killed, logFloor, postCommand } = hooks;
 hooks.localSavePending = (b, exact, result) => {
   let active = writing.get(b);
   if (!active) writing.set(b, active = new Set());
@@ -297,7 +299,14 @@ hooks.visited = (b, name, fresh) => {
     const file = H.truename(name);
     bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
   }
-  if (started) Ed.deferCommand(async () => { if (Ed.windowList().some(w => w.buffer === b)) await offer([trueFile(name)]); });
+  if (started) Ed.deferCommand(async () => {
+    if (Ed.windowList().some(w => w.buffer === b)) await offer([trueFile(name)]); else unseen.add(b);
+  });
+};
+hooks.postCommand = (def, b, failed) => {
+  postCommand?.(def, b, failed);
+  for (const { buffer } of Ed.windowList()) if (unseen.delete(buffer) && fileOf(buffer))
+    Ed.deferCommand(() => offer([trueFile(fileOf(buffer)!)]).then(() => {}));
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
