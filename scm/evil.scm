@@ -558,6 +558,21 @@ With COUNT, move to COUNT percent of the way through the buffer."
   #:jump
   (beginning-of-defun (- (or count 1))))
 
+(define (evil--sentence count)
+  (let ((stop (evil--sentence-stop count)))
+    (when (= stop (point)) (signal (if (positive? count) 'end-of-buffer 'beginning-of-buffer)))
+    (goto-char stop)))
+
+(evil-define-motion (evil-forward-sentence count)
+  "Move to the start of the COUNTth next sentence ())."
+  #:jump
+  (evil--sentence (or count 1)))
+
+(evil-define-motion (evil-backward-sentence count)
+  "Move back to the start of the COUNTth sentence (()."
+  #:jump
+  (evil--sentence (- (or count 1))))
+
 (evil-define-motion (evil-forward-paragraph count)
   "Move past the end of the COUNTth paragraph (})."
   #:jump
@@ -697,6 +712,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-word count) "A word and the blanks after it, or before it at the end of a line (aw)." (evil--word-text-object count #f #t))
 (evil-define-text-object (evil-inner-WORD count) "A WORD (iW)." (evil--word-text-object count #t #f))
 (evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-text-object count #t #t))
+(evil-define-text-object (evil-inner-sentence count) "A sentence, or the blanks between two (is)." (evil--sentence-object count #f))
+(evil-define-text-object (evil-a-sentence count) "A sentence and the blanks after it, or before it at the end of a line (as)." (evil--sentence-object count #t))
 (evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph-text-object count #f))
 (evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it, or before it at the end of the text (ap)." (evil--paragraph-text-object count #t))
 (evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-text-object #\( #\) count #f))
@@ -1791,6 +1808,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "t" 'evil-find-char-to        "T" 'evil-find-char-to-backward
   ";" 'evil-repeat-find-char    "," 'evil-repeat-find-char-reverse
   "%" 'evil-jump-item
+  ")" 'evil-forward-sentence    "(" 'evil-backward-sentence
   "}" 'evil-forward-paragraph   "{" 'evil-backward-paragraph
   "[ (" 'evil-previous-open-paren  "] )" 'evil-next-close-paren
   "[ {" 'evil-previous-open-brace  "] }" 'evil-next-close-brace
@@ -1844,7 +1862,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (define-key evil-operator-state-map "a" evil-outer-text-objects-map)
 
 (evil--bind evil-inner-text-objects-map
-  "w" 'evil-inner-word  "W" 'evil-inner-WORD  "p" 'evil-inner-paragraph
+  "w" 'evil-inner-word  "W" 'evil-inner-WORD  "s" 'evil-inner-sentence  "p" 'evil-inner-paragraph
   "(" 'evil-inner-paren ")" 'evil-inner-paren "b" 'evil-inner-paren
   "[" 'evil-inner-bracket "]" 'evil-inner-bracket
   "{" 'evil-inner-curly "}" 'evil-inner-curly "B" 'evil-inner-curly
@@ -1852,7 +1870,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "\"" 'evil-inner-double-quote "'" 'evil-inner-single-quote "`" 'evil-inner-back-quote)
 
 (evil--bind evil-outer-text-objects-map
-  "w" 'evil-a-word  "W" 'evil-a-WORD  "p" 'evil-a-paragraph
+  "w" 'evil-a-word  "W" 'evil-a-WORD  "s" 'evil-a-sentence  "p" 'evil-a-paragraph
   "(" 'evil-a-paren ")" 'evil-a-paren "b" 'evil-a-paren
   "[" 'evil-a-bracket "]" 'evil-a-bracket
   "{" 'evil-a-curly "}" 'evil-a-curly "B" 'evil-a-curly

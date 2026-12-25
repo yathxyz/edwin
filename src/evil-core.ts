@@ -1569,6 +1569,93 @@ D('evil--tags-around', 'POSITION', 'The elements around POSITION, the innermost 
   }
   return L.list(...out);
 });
+/* Sentences as in Vim: one ends at . ! or ?, with any )]"' after it, before a blank or a line end, and at an empty line.
+   Positions are offsets in the accessible text without its last line break. */
+class Sentences {
+  /* The first character of a sentence: before it, over blanks and line ends, stands such an end or an empty line. */
+  static readonly START = /(?=[^ \t\r\n])(?<=(?:[.!?][)\]"']*(?=\s)|(?<![^\n])\r?\n)[ \t\r\n]*)/y;
+  readonly lo: number;
+  readonly text: string;
+  constructor(b: EdBuffer) {
+    this.lo = b.restriction?.s ?? 0;
+    this.text = b.rope.slice(this.lo, b.restriction?.e ?? b.rope.length).replace(/\r?\n$/, '');
+  }
+  lineStart(i: number) { return i === 0 || this.text[i - 1] === '\n'; }
+  lineEnd(i: number) { return i >= this.text.length || this.text[i] === '\n' || this.text[i] === '\r' && this.text[i + 1] === '\n'; }
+  empty(i: number) { return this.lineStart(i) && this.lineEnd(i); }
+  blank(i: number) { return this.text[i] === ' ' || this.text[i] === '\t'; }
+  /* The next and the last character. The end of a line counts as one only on an empty line. */
+  next(i: number) {
+    if (this.lineEnd(i)) return Math.min(this.text.length, i + (this.text[i] === '\r' ? 2 : 1));
+    const k = i + (this.text.codePointAt(i)! > 0xffff ? 2 : 1);
+    return this.lineEnd(k) ? Math.min(this.text.length, k + (this.text[k] === '\r' ? 2 : 1)) : k;
+  }
+  last(i: number) {
+    const before = (k: number) => k - (/\r\n|[\ud800-\udbff][\udc00-\udfff]/.test(this.text.slice(Math.max(0, k - 2), k)) ? 2 : 1);
+    if (i === 0) return 0;
+    const k = before(i);
+    return this.lineEnd(k) && !this.lineStart(k) ? before(k) : k;
+  }
+  firstBlank(i: number) { while (i > 0 && this.blank(this.last(i))) i = this.last(i); return i; }
+  /* Where ) and ( stop next: at a sentence, at the near end of a run of empty lines, and at the ends of the text. */
+  stop(i: number, step: 1 | -1) {
+    const n = this.text.length, first = this.firstBlank(i);
+    /* The blanks before the first sentence of a paragraph belong to it. */
+    if (step > 0 && this.blank(i) && (first === 0 || this.empty(this.last(first)))) {
+      while (this.blank(i)) i = this.next(i);
+      if (this.empty(i)) return i;
+    }
+    for (i += step; i > 0 && i < n; i += step) {
+      Sentences.START.lastIndex = i;
+      if (Sentences.START.test(this.text)) return i;
+      if (this.empty(i) && !this.empty(step > 0 ? this.last(i) : this.next(i))) return i;
+    }
+    return Math.max(0, Math.min(n, i));
+  }
+  /* The last character of the COUNTth part after I, where sentences and the blanks between them are the parts by turns.
+     SENTENCE: the first part is a sentence. */
+  end(i: number, count: number, sentence: boolean) {
+    for (; count > 0; count--, sentence = !sentence) {
+      i = this.stop(i, 1);
+      if (sentence) i = this.firstBlank(i);
+      if (sentence || count === 1) i = this.last(i);
+    }
+    return i;
+  }
+}
+D('evil--sentence-stop', 'COUNT', 'Position of the COUNTth start of a sentence after point, or before it with a negative COUNT; an empty line and the ends of the text count too. With fewer, the last of them.', ([count]: SchemeValue[]) => {
+  const b = cur(), s = new Sentences(b), step = num(count) < 0 ? -1 : 1;
+  let p = Math.min(b.pt - s.lo, s.text.length);
+  for (let n = Math.abs(num(count)); n > 0; n--) p = s.stop(p, step);
+  return p + s.lo + 1;
+});
+D('evil--sentence-object', 'COUNT OUTER', 'COUNT sentences around point, or parts, as the blanks between two sentences are one; with OUTER sentences with their blanks. In Visual state a selection grows by them at the end point is at.', ([n, o]: SchemeValue[]) => {
+  const b = cur(), s = new Sentences(b), at = (k: number) => Math.min(k - s.lo, s.text.length), p = at(b.pt);
+  const outer = truthy(o), count = optNum(n, 1), visual = stateOf(b) === 'visual', after = s.stop(p, 1);
+  const blanks = (from: number, to: number) => { while (from < to && s.blank(from)) from = s.next(from); return from >= to; };
+  const selected = (from: number, to: number, kind: string) => L.list(from + s.lo + 1, to + s.lo + 2, intern(b.visual === 'line' && kind !== 'pair' ? 'line' : 'exclusive'), intern(kind));
+  if (visual && b.mark !== b.pt) {
+    const mark = at(b.mark!);
+    if (p > mark) {
+      const next = s.next(p) === after, inside = !blanks(s.next(p), after);
+      return selected(mark, s.end(next ? after : inside ? s.stop(after, -1) : p, outer ? 2 * count : count, next || inside), 'string');
+    }
+    const before = blanks(s.last(p), after), start = s.stop(after, -1);
+    let c = !before && start === p ? p : after, first = before || start === p;
+    for (let k = outer ? 2 * count : count; k > 0; k--, first = !first) {
+      if (first) c = s.firstBlank(c);
+      if (!first || !outer && !s.blank(c)) c = s.stop(c, -1);
+    }
+    return selected(c, mark, 'string');
+  }
+  const blank = blanks(p, after), parts = outer ? 2 * count : blank ? count - 1 : count;
+  let beg = blank ? s.firstBlank(p) : s.stop(after, -1), end = parts ? s.end(blank ? after : beg, parts, true) : s.last(after);
+  if (outer && blank) { end = s.firstBlank(end); if (s.blank(end)) end = s.last(end); }
+  else if (outer && !s.blank(end)) beg = s.firstBlank(beg);
+  if (visual) return selected(beg, end, 'pair');
+  const [from, to, type] = normalize(b, beg + s.lo, s.next(end) + s.lo, 'exclusive', false);
+  return L.list(from + 1, to + 1, intern(type));
+});
 /* Whether the character at K is escaped: an odd run of backslashes before it. */
 function escaped(t: EdText, k: number) { let n = 0; while (k - n > 0 && t.at(k - n - 1) === '\\') n++; return n % 2 === 1; }
 /* The positions of the two quotes of the string QUOTE delimits around or after point. In a Lisp buffer, for ",
