@@ -49,6 +49,8 @@ test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
   await check('ab\nbb\n', [1, 0], ':%s/\\(^a\\|b$\\)/-/g', { text: '--\nb-\n' });
   await check('ab\ncd\n', [1, 0], ':%s/b$\\n^c/-/', { text: 'a-d\n' });
   await check('aab\n', [1, 0], ':s/\\v^a*(b$)/-/', { text: '-\n' });
+  await check('a\n\n\nb\n', [1, 0], ':%s/a\\n*/-/', { text: '-b\n' });
+  await check('ab\n*c\n', [1, 0], ':%s/\\n*c/-/', { text: 'ab\n*-\n' });
 });
 
 test('\\V and \\M in a Vim pattern make . * [ plain', async () => {

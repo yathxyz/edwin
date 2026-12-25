@@ -36,8 +36,9 @@ const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
 const { bol, eol, lineNo, lineStartOf } = Ed;
 const cur = () => E.current;
 /* How a pattern is read: the last of \v \m \M \V, whether it ignores case, and what stands before the place
-   reached (a * after "start" or "caret" is a plain star, and so is a ^ that is not at a "start"). */
-interface EvilReState { magic: 'v' | 'm' | 'M' | 'V'; icase: boolean; before: 'start' | 'caret' | 'atom' }
+   reached: a * after "start" or "caret" is a plain star, and only after "start" or "newline" is ^ the start
+   of a line. */
+interface EvilReState { magic: 'v' | 'm' | 'M' | 'V'; icase: boolean; before: 'start' | 'newline' | 'caret' | 'atom' }
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
 
@@ -113,7 +114,7 @@ function convert(p: string, st: EvilReState) {
       }
       if (d !== '^' && d !== '$' && d !== '.') {
         const atom = specialAtom(d, st.icase, false);
-        if (atom) { out += atom; if (d === 'n') st.before = 'start'; continue; }
+        if (atom) { out += atom; if (d === 'n') st.before = 'newline'; continue; }
       }
       if (st.magic === 'v') {
         out += /[0-9]/.test(d) || SYNTAX.test(d) ? '\\' + d : d;
@@ -133,11 +134,11 @@ function convert(p: string, st: EvilReState) {
     if (c === '\n' || c === '\r' && p[i + 1] === '\n') { out += newline; i += c === '\r' ? 2 : 1; continue; }
     if (c === '\r') { out += specialAtom('r', false, false); i++; continue; }
     i++;
-    if (c === '^' && (before === 'start' || st.magic === 'v' || st.magic === 'V')) { out += lineStart; st.before = 'caret'; continue; }
+    if (c === '^' && (before === 'start' || before === 'newline' || st.magic === 'v' || st.magic === 'V')) { out += lineStart; st.before = 'caret'; continue; }
     // A $ inside a pattern is a plain dollar: only one at the end, or before \| \& \) or \n, is the end of the line.
     if (c === '$' && (st.magic === 'v' || st.magic === 'V' || /^(\\[cCmMvV])*($|\\[|&)n])/.test(p.slice(i)))) { out += lineEnd; continue; }
     if (c === '.') { out += specialAtom('.', false, false); continue; }
-    if (c === '^' || c === '$' || c === '*' && before !== 'atom') { out += '\\' + c; continue; }
+    if (c === '^' || c === '$' || c === '*' && (before === 'start' || before === 'caret')) { out += '\\' + c; continue; }
     if (st.magic === 'v') {
       if (c === '<' || c === '>') out += c === '<' ? wordStart : wordEnd;
       else if (c === '=') out += '?';
