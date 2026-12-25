@@ -152,3 +152,11 @@ test('Org source inside a quote, a special block or after an unclosed block is e
     assert.deepEqual(orgFiles(`${open}${src}`), { 'o.txt': 'in\n' }, open);
   assert.deepEqual(orgFiles(`#+begin_example\n* Next\n${src}* Last\n#+end_example\n`), { 'o.txt': 'in\n' }, 'a heading ends the example');
 });
+
+test('Org exports nothing from COMMENT and ARCHIVE subtrees, but their named text can be used', () => {
+  for (const title of ['COMMENT old', 'COMMENT', 'TODO [#A] COMMENT old', 'old :ARCHIVE:', 'old  :a:ARCHIVE:b:'])
+    assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('old')}** Kid\n${orgBlock('kid')}* New\n${orgBlock('new')}`), { 'o.txt': 'new\n' }, title);
+  for (const title of ['Comment old', 'COMMENTS', 'old COMMENT', 'ARCHIVE', 'old :ARCHIVED:'])
+    assert.deepEqual(orgFiles(`* ${title}\n${orgBlock('in')}`), { 'o.txt': 'in\n' }, title);
+  assert.deepEqual(orgFiles(`* COMMENT parts\n#+name: part\n${orgBlock('named', '')}* Use\n${orgBlock('<<part>>', ':tangle o.txt :noweb yes')}`), { 'o.txt': 'named\n' });
+});

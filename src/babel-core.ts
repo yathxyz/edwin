@@ -374,6 +374,7 @@ function parse(text: string, bodyMaps?: BodyMaps, planOnly = false): Parsed {
 
 /* Blocks whose text is not read as Org; source inside any other block is exported. */
 const ORG_VERBATIM = new Set(['comment', 'example', 'export', 'verse']);
+const ORG_INACTIVE = /^\*+[ \t]+(?:(?:TODO|DONE)[ \t]+)?(?:\[#.\][ \t]*)?COMMENT(?:[ \t]|$)|[ \t]:(?:[^ \t:]+:)*ARCHIVE:(?:[^ \t:]+:)*[ \t]*$/;
 const orgEnd = (row: string) => /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(row);
 // Org is a tangle-only format. Never pass these blocks to the Markdown
 // execution reader. The supported header subset describes literal output;
@@ -382,7 +383,8 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
   const ls = linesOf(text, true), blocks: Block[] = [];
   const globalHeaders = new Set<string>(), subtreeHeaders = new Set<string>(), scopes: [number, string][] = [];
   const unclosed = new Map<string, number>(); // by type, the row up to which no closer was found
-  let id: string | null = null, header = '', headerStart: number | undefined, level = 0, drawer = false;
+  // INACTIVE is the level of the COMMENT or ARCHIVE subtree being read, which Org does not export.
+  let id: string | null = null, header = '', headerStart: number | undefined, level = 0, inactive = 0, drawer = false;
   for (let i = 0; i < ls.length; i++) {
     const row = ls[i].text, name = /^[ \t]*#\+name:[ \t]*(\S+)[ \t]*$/i.exec(row);
     if (name) { headerStart ??= ls[i].start; id = name[1]; continue; }
@@ -399,6 +401,8 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
         if (closed) i = j - 1; else unclosed.set(type, j);
       } else if (heading) {
         level = heading[1].length; drawer = false;
+        if (level <= inactive) inactive = 0;
+        if (!inactive && ORG_INACTIVE.test(row)) inactive = level;
         while (scopes.length && scopes[scopes.length - 1][0] >= level) subtreeHeaders.delete(scopes.pop()![1]);
       } else if (/^[ \t]*:properties:[ \t]*$/i.test(row)) drawer = true;
       else if (/^[ \t]*:end:[ \t]*$/i.test(row)) drawer = false;
@@ -436,6 +440,7 @@ function parseOrg(text: string, maps?: BodyMaps): Parsed {
           error = `Unsupported Org header ${key} ${raw}`;
         attrs[key.slice(1)] = val;
       }
+      if (inactive) delete attrs.tangle;
       const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = ls[j]?.start ?? text.length;
       const end = ls[j]?.next ?? text.length, contentEnd = fenceContentEnd(text, bodyStart, bodyEnd);
       const openToken = begin + open[1].length, closeToken = bodyEnd + (closer?.[1].length ?? 0);
