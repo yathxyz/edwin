@@ -1216,3 +1216,134 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   }
   for (const k of Object.keys(fromCss)) assert.ok(D.FACES[k], `the class ${k} has a face`);
 });
+
+/* Six words to a line of 40 columns: each line but the last takes WRAPS rows. */
+const wrapping = (count: number, words: number) =>
+  Array.from({ length: count }, (_, i) => `line${i} ` + Array.from({ length: words }, (_, j) => `word${j}`).join(' ')).join('\n') + '\n';
+
+test('scrolling to a line which wraps past the window stops at that line', async () => {
+  const old = size;
+  try {
+    size = { cols: 20, rows: 4 };
+    const b = await show('tall-line.txt', 'text-mode', '\na b\n' + 'long words '.repeat(12) + '\nafter\nthe end\n');
+    draw();
+    b.pt = b.text.indexOf('after') - 40;
+    const m = draw();
+    assert.equal(E.sel.start, b.text.indexOf('long'), 'the line with point is the first one, not one after it');
+    assert.ok(m.cursor, 'the cursor is on the screen');
+  } finally { size = old; }
+});
+
+test('zz puts a point among wrapped lines in the middle of the window', async () => {
+  const old = size;
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-center.txt', 'text-mode', wrapping(30, 22));
+    b.pt = Ed.lineStartB(b, 15);
+    draw();
+    await keys('z z');
+    const y = draw().cursor!.y;
+    assert.ok(y >= 3 && y <= 6, `row ${y} of 12`);
+    await keys('z b');
+    assert.ok(draw().cursor!.y >= 8, 'zb still puts it at the bottom');
+  } finally { size = old; }
+});
+
+test('the wheel scrolls back over wrapped lines and takes point along', async () => {
+  const old = size;
+  const wheel = (dy: number) => { D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy }); draw(); return Ed.lineNoB(E.current, E.sel.start); };
+  try {
+    size = { cols: 40, rows: 14 };
+    const b = await show('wrapped-wheel.txt', 'text-mode', wrapping(40, 22), 0);
+    b.pt = Ed.lineStartB(b, 20);
+    draw(); await keys('z b'); draw();
+    const from = Ed.lineNoB(b, E.sel.start);
+    assert.equal(wheel(-1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(model!.cursor, 'point is on the screen');
+    const p = b.pt;
+    assert.equal(wheel(1), from - 3);
+    assert.equal(wheel(-1), from - 6);
+    assert.ok(b.pt >= E.sel.start && b.pt >= p, 'point stays on the shown text');
+  } finally { size = old; }
+});
+
+test('the wheel leaves a point which stays on the screen beside folded text alone', async () => {
+  const b = await show('fold-wheel.md', 'markdown-mode', Array.from({ length: 30 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  await keys('z M');
+  b.pt = b.text.indexOf('# H9\n'); draw();
+  D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 3, dy: 1 }); draw();
+  assert.equal(E.sel.start, b.text.indexOf('# H3\n'));
+  assert.equal(b.pt, b.text.indexOf('# H9\n'));
+});
+
+test('the completion popup never covers the line it completes', async () => {
+  for (const pos of [0, 5, 7, 9, 14]) {
+    await show('popup-room.txt', 'text-mode', '\n'.repeat(pos) + 'al\n' + '\n'.repeat(20), pos + 2);
+    E.corfu = { start: pos, prefix: 'al', cands: Array.from({ length: 12 }, (_, i) => ({ text: 'alpha' + i, ann: '' })), index: 11, scroll: 0 };
+    const m = draw();
+    assert.match(row(m, m.cursor!.y), /^al +$/, `on row ${m.cursor!.y}`);
+    assert.match(rows(m).join('\n'), / alpha11 /, 'the selected candidate is shown');
+    E.corfu = null;
+  }
+});
+
+test('the completion popup keeps its place over tabs and wide characters', async () => {
+  const popup = async (name: string, below: string) => {
+    await show(name, 'text-mode', 'xxxx al\n' + below, 7);
+    E.corfu = { start: 5, prefix: 'al', cands: [{ text: 'alpha', ann: '' }], index: 0, scroll: 0 };
+    const m = draw(); E.corfu = null;
+    return row(m, 1);
+  };
+  const box = ' alpha' + ' '.repeat(14);
+  assert.equal(await popup('popup-tabs.txt', '\t\t\t\tcode'), ' '.repeat(5) + box + ' '.repeat(7) + 'code' + ' '.repeat(24));
+  // A cluster of four cells cut on either side leaves blanks; the ones beside it stay.
+  assert.equal(await popup('popup-wide.txt', 'ab' + '👩‍💻'.repeat(8) + 'z'), 'ab   ' + box + ' ' + '👩‍💻'.repeat(2) + 'z' + ' '.repeat(25));
+});
+
+test('a segment ends after a character terminals draw at different widths', async () => {
+  await show('clusters.txt', 'text-mode', 'ab 👩‍💻 cd 日本 éf 🇩🇪x');
+  const m = draw();
+  assert.deepEqual(m.lines[0].map(s => [s.x, s.text.trimEnd()]).slice(0, 3), [[0, 'ab 👩‍💻'], [7, ' cd 日本 éf 🇩🇪'], [23, 'x']]);
+});
+
+test('a tab in a candidate or a message shows as a blank', async () => {
+  await show('tabbed-list.txt', 'text-mode', 'all:\n\tcc one\n\tcc two\n');
+  await keys('M-x'); await type('consult-line\n'); await type('cc');
+  const m = draw();
+  assert.match(rows(m).join('\n'), /\n 3  cc two +$/);
+  await keys('C-g');
+  Ed.message('a\tb');
+  assert.match(row(draw(), 15), /^a b +$/);
+});
+
+test('the mode line measures the text which can be shown', async () => {
+  const at = () => / (All|Top|Bot|\d+%) /.exec(row(draw(), 14))![1];
+  const b = await show('percent.md', 'markdown-mode', Array.from({ length: 9 }, (_, i) => `# H${i}\n` + 'body\n'.repeat(20)).join(''));
+  assert.equal(at(), 'Top');
+  await keys('z M');
+  assert.equal(at(), 'All', 'every headline is on the screen');
+  await keys('z R');
+  ev('(narrow-to-region 400 430)');
+  assert.equal(at(), 'All', 'all of the narrowed text is on the screen');
+  ev('(widen)');
+  b.pt = b.rope.length;
+  assert.equal(at(), 'Bot');
+});
+
+test('saving a buffer clears its mark in a frame which is not selected', async () => {
+  const b = await show('two-frames', 'text-mode', 'text\n');
+  let passive!: Model;
+  const other = Ed.makeFrame(null, { buffer: b, backend: { size: backend.size, draw(m: Model) { passive = m; } } });
+  try {
+    Ed.selectFrame(frame);
+    for (const [modified, readOnly, mark] of [[true, false, '**'], [false, false, '--'], [false, true, '%%']] as const) {
+      b.modified = modified; b.readOnly = readOnly;
+      draw();
+      for (const m of [model!, passive]) assert.ok(row(m, 14).includes(`${mark}  two-frames`), row(m, 14));
+    }
+  } finally {
+    b.readOnly = false;
+    Ed.deleteFrame(other);
+  }
+});

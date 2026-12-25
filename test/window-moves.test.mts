@@ -328,3 +328,16 @@ test('resizes that no key repeats are steps of their own to undo', async t => {
   steps.pop();
   for (const step of steps.reverse()) { await keys('C-w u'); assert.deepEqual(at(), step); }
 });
+
+test('closing a window selects the neighbour which takes its room', async t => {
+  const { selected } = await grid(t);
+  for (const [at, to] of [['d', 'c'], ['b', 'a']]) {
+    Ed.selectWindow(Ed.windowList().find((w: Edwin) => w.buffer.name === at));
+    await keys('C-w c');
+    assert.equal(selected(), to, `${at} closed`);
+    await keys('C-w u');
+  }
+  Ed.selectWindow(Ed.windowList().find((w: Edwin) => w.buffer.name === 'c'));
+  await keys('C-w c');
+  assert.equal(selected(), 'd', 'the next one before the one before it, as in Vim');
+});

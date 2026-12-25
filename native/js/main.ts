@@ -416,7 +416,8 @@ globalThis.__native.handlers.gui = json => {
 globalThis.__native.handlers.signal = name => {
   if (exiting) return;
   if (name === 'WINCH' || name === 'CONT') {
-    if (terminalActive) { size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
+    // The terminal may have cut or cleared its text even when the size is the drawn one again.
+    if (terminalActive) { enc!.invalidate(); size = N.ttySize(); if (frame) Ed.display.input(frame, { type: 'resize' }); }
   } else if (name === 'TSTP') Ed.hooks.suspendFrame!();
   else if (name === 'HUP' || name === 'TERM' || name === 'INT' || name === 'QUIT') {
     globalThis.EdNativeRecovery?.flush();
