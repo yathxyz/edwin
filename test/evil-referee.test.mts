@@ -382,6 +382,12 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸a⏎bb⏎cc⏎', "m a · j · ' a · ' ' · ' '", '‸aa⏎bb⏎cc⏎'],
     ['a‸a⏎bb⏎cc⏎', "m a · j · d ' a · ' '", '‸cc⏎', { register: ['"', ['aa\nbb\n', 'line']] }],
   ],
+  ': with a line number after the last goes to the last line': [
+    ['a‸b ', ': 2 RET', '‸ab '],
+    ['a‸ab⏎  cc⏎', ': 2 RET', 'aab⏎  ‸cc⏎'],
+    ['a‸ab⏎cc⏎dd⏎', ': g / c / p RET', 'aab⏎‸cc⏎dd⏎'],
+    ['a‸ab⏎cc⏎dd', ': 9 RET', 'aab⏎cc⏎‸dd'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

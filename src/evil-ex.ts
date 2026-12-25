@@ -234,7 +234,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const command = s.slice(i).replace(/^\s+/, '');
   if (!command || command === '|') {
     if (!range) return;
-    const [, end] = checked(range);
+    // A line after the last one is the last one, for a command that only goes there.
+    const last = Ed.lineNo(b.rope, Ed.lastLineStart(b.rope)), [, end] = checked([Math.min(range[0], last), Math.min(range[1], last)]);
     L.call('evil-set-jump', [b.pt + 1]);
     b.pt = Ed.clampPoint(b, firstNonBlank(b.rope, lineStartOf(b.rope, end)));
     return;
