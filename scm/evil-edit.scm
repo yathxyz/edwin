@@ -365,13 +365,20 @@ On whole lines the first line and its indentation stay."
 
 (put 'evil-replace-region 'input-at-origin #t)
 
+(define (evil--joined-lines beg end type)
+  "How many lines J takes from BEG to END: a block may end on an empty line, which counts too."
+  (max 2 (+ (count-lines beg end)
+            (if (and (eq? type 'block) (> end beg)
+                     (= end (save-excursion (goto-char end) (line-beginning-position))))
+                1 0))))
+
 (evil-define-operator (evil-join-lines beg end type)
   "Join the lines from BEG to END with single spaces (J in Visual state)."
-  (evil--join beg (max 2 (count-lines beg end)) #f))
+  (evil--join beg (evil--joined-lines beg end type) #f))
 
 (evil-define-operator (evil-join-lines-whitespace beg end type)
   "Join the lines from BEG to END, keeping their blanks (gJ in Visual state)."
-  (evil--join beg (max 2 (count-lines beg end)) #t))
+  (evil--join beg (evil--joined-lines beg end type) #t))
 
 (evil-define-operator (evil-delete-whole-lines beg end type register)
   "Delete the whole lines of the range, or a block to the ends of its lines (D and X in Visual state)."

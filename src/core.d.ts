@@ -994,7 +994,7 @@ interface EdBuffer extends SchemeForeign {
   /* the window start it was last shown at (setWindowBuffer) */
   lastStart?: number;
   /* evil-core.ts */
-  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; valid?: () => boolean };
+  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; toEol?: boolean; valid?: () => boolean };
   _lastVer?: number;
   /* sync.ts: a buffer edwind shares */
   shared?: boolean;

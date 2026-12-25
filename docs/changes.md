@@ -38,7 +38,7 @@ The rest:
 **Vim keys and commands**
 
 - Many edge cases do what Vim does: words, paragraphs and `cl` at empty lines and at the last line, `x`, `r` and `R` on emoji and
-  accents, `e` at the last emoji of a word, `gv` and `.` after a selection, also when lines were added, deleted or moved, `p` over
+  accents, `e` at the last emoji of a word, `gv` and `.` after a selection, also when lines were added, deleted or moved or a block went to the line ends, `p` over
   selected lines, `v $` on the last line and at every cursor.
 - A Visual block that crosses a short line keeps its columns; `d` and `c` could take text left of it. In a block `D`, `X` and `C`
   act to the ends of its lines, `Y` copies the block, and `p` puts text on every row. The cursor ends where Vim leaves it.

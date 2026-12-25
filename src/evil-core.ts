@@ -733,6 +733,7 @@ function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
 function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual']>) {
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
+  selection.toEol = visualToEol.has(b);
   b.lastVisual = selection;
   changedVisual = null;
   leftVisual = { b, ver: b.ver, length: b.rope.length, rows: lineNo(b.rope, b.rope.length), ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
@@ -794,6 +795,7 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
   let lo = Math.min(v.mark, v.pt), hi = Math.max(v.mark, v.pt);
   if (!globalThis.EdCursors?.replaying()) { lo = b.marks['<'] ?? lo; hi = b.marks['>'] ?? hi; }
   if (stateOf(b) === 'visual') exitVisual(b);
+  if (v.toEol) visualToEol.add(b); else visualToEol.delete(b);
   if (v.pt < v.mark) [lo, hi] = [hi, lo];
   b.mark = Math.min(lo, b.rope.length); b.pt = Math.min(hi, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;

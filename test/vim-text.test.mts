@@ -431,6 +431,22 @@ test('gv in Visual state swaps the selection with the one before it', async () =
   await check(text, [1, 0], 'v l ESC j 0 v l l g v g v d', { text: 'abcdef\nxyz\n', reg: 'uvw' });
 });
 
+test('gv selects a block to the ends of its lines again', async () => {
+  await check('abcdefgh\nabcd\n', [1, 1], 'C-v j $ y v g v d', { text: 'a\na\n' });
+  await check('abcdefgh\nabcd\n', [1, 1], 'C-v j $ ESC g v d', { text: 'a\na\n' });
+  await check('abcdefgh\nabcd\n', [1, 1], 'C-v j l ESC g v d', { text: 'adefgh\nad\n' });
+});
+
+test('lines put over a block that ends at an empty, unterminated end', async () => {
+  await check('register\nabc\nq', [1, 0], 'y y j l C-v $ j p', { text: 'register\na\nq\nregister' });
+});
+
+test('J and gJ on a block take its empty last line along', async () => {
+  await check('a\nb\n\nc\n', [1, 0], 'C-v 2 j g J', { text: 'ab\nc\n' });
+  await check('a\nb\n\nc\n', [1, 0], 'C-v 2 j J', { text: 'a b\nc\n' });
+  await check('a\nb\n\nc\n', [1, 0], 'C-v j J', { text: 'a b\n\nc\n' });
+});
+
 test('V p over every line puts no empty line above and keeps the final newline', async () => {
   await check('one\n', [1, 0], 'V p', { text: 'before\n', at: [1, 0], reg: 'one\n' });
   await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
