@@ -1171,6 +1171,14 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
   }
   if (b.inflight) addPending(b.inflight);
   for (const q of b.queue) addPending(q);
+  // On the wire a redo is a change like any other. Here OT must know which undo it takes back, to cancel the two:
+  // through a deletion and its return the text would lose its place.
+  const redone = new Map<SharedGroup['key'], SharedGroup['key']>();
+  for (let n: UndoNode<SharedEdge> | null = b.sync.tree.current; n; n = n.parent)
+    if (n.data.group && n.data.inverse) redone.set(n.data.group.key, n.data.inverse.key);
+  items.forEach(({ ops, cid: by, undo }, i) => {
+    if (undo && by === cid && undo.of === undefined && redone.has(undo.g)) items[i] = { ops, cid, undo: { g: undo.g, of: redone.get(undo.g) } };
+  });
   const starts = groups.map(g => {
     if (!g) return -1;
     const first = g.from === null ? pending.get(g.key) : g.from - from;
@@ -1211,7 +1219,7 @@ function planShared(b: SyncBuffer, moves: SharedMove[]): SharedPlan {
         // of the cursors on its two sides.
         cursors = { before: rebaseCursors(saved.after, items, last + 1), after: target };
       }
-      items.push({ ops, undo: tag, cid });
+      items.push({ ops, undo: { g, of: group.key }, cid });
       text = after;
       return { ops, tag, partial, cursors };
     },

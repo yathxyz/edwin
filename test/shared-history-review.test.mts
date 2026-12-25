@@ -214,6 +214,29 @@ test('canceling a staged checkout prevents further groups from being applied', a
   assert.equal(edits.length, 4);
 });
 
+test('undo and redo through several groups put text back inside text that was gone', async t => {
+  const { Ed, b, root, history, edits, peer, ack, append } = await replica(t);
+  const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); ack(); return b.text; };
+  append('abc'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[1, '', 'X'], [3, '', 'Y']], 'local'); ack();
+  append('d'); ack();
+  const tip = history.current(b);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([step(false), step(false), step(false)], ['aXbYc', 'abc', '']);
+    assert.deepEqual([step(true), step(true), step(true)], ['abc', 'aXbYc', 'aXbYcd']);
+  }
+  assert.equal(edits.at(-1)!.undo.of, undefined, 'edwind takes a redo for a change like any other');
+  step(false); step(false); step(false);
+  peer([[0, '', '> ']]);
+  assert.deepEqual([step(true), step(true), step(true)], ['> abc', '> aXbYc', '> aXbYcd']);
+  await history.checkout(b, root);
+  while (b.inflight) ack();
+  assert.equal(b.text, '> ');
+  await history.checkout(b, tip);
+  while (b.inflight) ack();
+  assert.equal(b.text, '> aXbYcd');
+});
+
 /* A change hook that quits at its Nth call from now. */
 const stopAt = (L: Edwin, hook: string, n: number) => L.evalText(`(define left ${n})
   (define (stop . _) (set! left (- left 1)) (when (= left 0) (remove-hook! '${hook} stop) (keyboard-quit)))
