@@ -169,13 +169,18 @@ test('/edit: a slow browser that still takes data stays, one that takes none is 
   const far = [...peers].at(-1)!, line = 'x'.repeat(256 * 1024) + '\n';
   let sent = 0;
   const feed = () => { if (sent < 200) far.write(line, () => { sent++; feed(); }); };
+  // Stops at the message itself: a check from time to time lets a fast machine take all of it in between.
+  const take = (count: number) => new Promise<void>(resolve => {
+    const want = o.got.length + count;
+    o.ws.on('message', function stop() { if (o.got.length < want) return; o.ws.off('message', stop); o.ws.pause(); resolve(); });
+    o.ws.resume();
+  });
   const full = async () => { for (let was = -1; was !== sent;) { was = sent; await new Promise(r => setTimeout(r, 50)); } };
   feed(); await full();
   // Its answer to a ping waits behind more than a minute of data.
   for (let minute = 0; minute < 4; minute++) for (const half of [0, 1]) {
     now += 30_000;
-    const want = o.got.length + 4; o.ws.resume(); await untilSteps(() => o.got.length >= want); o.ws.pause();
-    await full(); ping();
+    await take(4); await full(); ping();
     assert.equal(o.ws.readyState, 1, `open after ${minute} min ${half * 30} s`);
   }
   assert.ok(sent < 200, 'data is still waiting');
