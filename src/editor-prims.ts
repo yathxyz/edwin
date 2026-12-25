@@ -5183,7 +5183,12 @@ function scrollBrowserWindow(w: EdWindow, lines: number) {
     Ed.scrollWindow(w, lines);
     const sel = E.frame && E.frame.sel === w;
     const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    if (sel && !E.mini && (l < l1 || l > l2)) { b.pt = Ed.lineStartB(b, l < l1 ? l1 : l2); if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
+    // Point goes along, or the next draw would scroll the window back to it.
+    if (l < l1 || l > l2) {
+      const pt = Ed.lineStartB(b, l < l1 ? l1 : l2);
+      if (!sel) w.pt = pt;
+      else if (!E.mini) { b.pt = pt; if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
+    }
   }
   Ed.frameRender();
 }
