@@ -700,15 +700,24 @@ With COUNT, move to COUNT percent of the way through the buffer."
   #f)
 
 ;; Put the lines START to STOP at AT, outside them. The lines between are not
-;; rewritten, so the marks and :g targets in them stay.
+;; rewritten, so the :g targets in them stay. Every mark stays on its line.
 (define (evil-ex--move-lines start stop at)
   (let* ((text (buffer-substring start stop)) (body (evil-ex--line-body text))
-         (from (if (string-suffix? "\n" text) start (- start 1))))
+         (from (if (string-suffix? "\n" text) start (- start 1)))
+         (size (+ 1 (string-length body)))
+         (gap (if (eqv? (char-before at) #\newline) 0 1))
+         (marks (evil--marks))
+         (moved (lambda (pos)
+                  (cond ((and (<= start pos) (< pos (+ start size))) (if (< at start) (- pos (- start at)) (+ pos (- at stop) gap)))
+                        ((and (< at start) (<= at pos) (< pos start)) (+ pos size))
+                        ((and (> at stop) (<= stop pos) (< pos (+ at gap))) (- pos size))
+                        (else pos)))))
     (apply-buffer-edits!
      (cond ((= at from) (vector (vector at stop (string-append body "\n"))))
            ((< at start) (vector (vector at at (string-append body "\n")) (vector from stop "")))
            (else (vector (vector start stop "")
-                         (vector at at (if (eqv? (char-before at) #\newline) text (string-append "\n" body)))))))))
+                         (vector at at (if (zero? gap) text (string-append "\n" body)))))))
+    (for-each (lambda (mark) (evil-set-marker (car mark) (moved (cadr mark)))) marks)))
 
 (define (evil-ex--transfer-lines beg end address copy?)
   (let* ((lo (point-min)) (hi (point-max))

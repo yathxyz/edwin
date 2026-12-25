@@ -37,6 +37,19 @@ test(':m leaves the marks and the :g targets of the lines it passes', async () =
   await check('one\ntwo\nthree\n', [2, 1], "m a : 1 m $ RET ' a", { text: 'two\nthree\none\n', at: [1, 0] });
 });
 
+test(':m takes the marks along with the lines it moves', async () => {
+  const text = 'a\nb\nc\nd\n';
+  await check(text, [1, 0], "V j : m SPC ' > + 1 RET g v d", { text: 'c\nd\n', reg: 'a\nb\n' });
+  await check(text, [2, 0], "V j : m SPC ' < - 2 RET g v d", { text: 'a\nd\n', reg: 'b\nc\n' });
+  await check('a\nb\nc', [1, 0], 'V j : m $ RET g v d', { text: 'c', reg: 'a\nb\n' });
+  await check('a\nb\nc', [2, 0], 'V j : m 0 RET g v d', { text: 'a', reg: 'b\nc\n' });
+  await check('xa\nxb\nxc\n', [2, 1], "m a : m 0 RET G ` a x", { text: 'x\nxa\nxc\n', reg: 'b' });
+  await check('xa\nxb\nxc', [2, 0], "m a : m $ RET g g ' a x", { text: 'xa\nxc\nb', reg: 'x' });
+  // The line that the moved one comes before keeps its mark.
+  await check(text, [1, 0], "m a : 3 m 0 RET ' a d d", { text: 'c\nb\nd\n', reg: 'a\n' });
+  await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
+});
+
 test('a Vim pattern takes ^ $ * ] as themselves where Vim does', async () => {
   await check('ax^2 $HOME b\n', [1, 0], ':s/x^2/-/', { text: 'a- $HOME b\n' });
   await check('ax^2 $HOME b\n', [1, 0], ':s/$HOME/-/', { text: 'ax^2 - b\n' });

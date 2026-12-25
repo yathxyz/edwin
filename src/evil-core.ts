@@ -1292,7 +1292,14 @@ D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a coun
 D('evil-set-marker', 'CHAR &optional POS', 'Set mark CHAR at POS (default point).', ([c, p]: SchemeValue[]) => {
   const ch = chr(c), b = cur();
   if (!/^[a-zA-Z`'<>\[\].^]$/.test(ch!)) signal('user-error', `Invalid mark: ${ch}`);
-  b.marks[ch === "'" ? '`' : ch!] = L.absent(p) ? b.pt : num(p) - 1; return false;
+  b.marks[ch === "'" ? '`' : ch!] = L.absent(p) ? b.pt : num(p) - 1;
+  // The command that sets < and > itself has put them where they belong.
+  if ((ch === '<' || ch === '>') && leftVisual?.b === b) leftVisual = null;
+  return false;
+});
+D('evil--marks', '', 'The marks of the current buffer, a list of (NAME POSITION).', () => {
+  const { marks } = cur();
+  return listOf(Object.keys(marks).map(k => L.list(k, marks[k]! + 1)));
 });
 D('evil-get-marker', 'CHAR', 'Position of mark CHAR, or nil.', ([c]: SchemeValue[]) => {
   const ch = chr(c), b = cur(); const v = b.marks[ch === "'" ? '`' : ch!];
