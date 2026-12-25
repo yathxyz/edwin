@@ -1,5 +1,22 @@
 # Edwin release highlights
 
+## 0.32.0
+
+**Vim keys**
+
+- New: `gp` and `gP` leave the cursor after the text they put; `g*` and `g#` search the word also within words; `gI` inserts in the
+  first column; `g0`, `g^` and `g$` move on the displayed row; `gM` goes to the middle of the line and `go` to a character of the
+  buffer; `[(`, `])`, `[{` and `]}` go to the bracket that is open around the cursor; `[[` and `]]` go to top-level forms.
+- A number before `/` or `?` counts matches. It went to the first key typed in the prompt.
+- `n` and `N` go on from a match at the end of a line.
+- A jump that ends where it began is remembered, so `` `` `` and `C-o` come back to it.
+- `:99` goes to the last line when there are fewer, and `:20p` goes to the line it shows.
+- The list of keys after a prefix has letters first.
+
+**Everyday**
+
+- `edwin-front --local` stops cleanly also when it is stopped right after it has printed its link.
+
 ## 0.31.0
 
 **Vim keys**

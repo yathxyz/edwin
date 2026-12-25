@@ -491,13 +491,11 @@ export async function main(argv: string[]): Promise<number | undefined> {
   const local = argv[0] === '--local';
   if (!local && (argv.length !== 2 || argv[0] !== '--config')) { process.stderr.write(USAGE); return 2; }
   const log = makeLog();
-  let front: Front;
+  let front: Front, link: string | null = null;
   try {
     if (local) {
       const f = await startLocal(parseLocal(argv.slice(1)), log);
-      front = f;
-      /* The link goes to the launching terminal only. */
-      process.stdout.write(`Open Edwin with this link (it works once):\n${f.link}\n`);
+      front = f; link = f.link;
     } else front = await start(loadConfig(argv[1]), log);
   } catch (e) { process.stderr.write(`edwin-front: ${e.message}\n`); return 1; }
   const quit = () => {
@@ -507,6 +505,8 @@ export async function main(argv: string[]): Promise<number | undefined> {
   };
   process.once('SIGTERM', quit);
   process.once('SIGINT', quit);
+  /* The link goes to the launching terminal only, and after the handlers: who reads it may stop the program at once. */
+  if (link) process.stdout.write(`Open Edwin with this link (it works once):\n${link}\n`);
   return undefined;
 }
 
