@@ -428,6 +428,19 @@ for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered f
   assert.equal(readFileSync(c, 'utf8'), 'saved\n');
 });
 
+for (const answer of ['C-g', 'n']) test(`${answer} at the question that offers unsaved edits says how to be asked again`, async t => {
+  const { root } = fixture(t), file = path.join(root, 'a.txt'), id = randomUUID(), record = path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`);
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, recovery } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  writeFileSync(file, ''); writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+  writeFileSync(record, JSON.stringify({ v: 1, file, stamp: 'older', text: 'unsaved' }) + '\n');
+  Ed.deferCommand(() => recovery.start([file]));
+  for (let i = 0; i < 200 && !/Recover unsaved/.test(Ed.E.prompt); i++) await new Promise(r => setTimeout(r, 5));
+  Ed.feedKey(answer, true); await Ed.whenIdle();
+  assert.match(Ed.E.echo, /a\.txt.*kept.*M-x recover-unsaved-edits/); assert.ok(existsSync(record));
+});
+
 test('a draft that the visited file no longer holds is recovered beside it', async t => {
   const { root, journal } = fixture(t), file = path.join(root, 'a.txt');
   mkdirSync(path.join(root, 'recovery'));

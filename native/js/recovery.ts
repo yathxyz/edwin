@@ -236,6 +236,8 @@ async function offer(files?: readonly string[], quiet = files !== undefined) {
           const path = H.join(root, name);
           if (!N.lstat(path)) { kept--; continue; }
           if (quiet && asked.has(path)) continue;
+          let file = '';
+          const keep = () => { Ed.message(`Unsaved edits for ${H.label(file)} are kept; M-x recover-unsaved-edits asks again`); Ed.scheduleRender(); };
           try {
             if (files) {
               if (!leftFor.has(path)) {
@@ -245,14 +247,15 @@ async function offer(files?: readonly string[], quiet = files !== undefined) {
               if (!files.includes(leftFor.get(path)!)) { others = true; continue; }
             }
             const journal = decode(path);
+            file = journal.file;
             offered = true;
             asked.add(path);
-            if (!await Ed.yesOrNo(`Recover unsaved edits for ${H.label(journal.file)}?`)) continue;
+            if (!await Ed.yesOrNo(`Recover unsaved edits for ${H.label(file)}?`)) { keep(); continue; }
             await recover(journal);
             N.remove(path);
             kept--; recovered++;
           } catch (e) {
-            if (L.isQuit(e)) return recovered;
+            if (L.isQuit(e)) { keep(); return recovered; }
             report(e);
           }
         }
