@@ -1,6 +1,6 @@
 # Edwin release highlights
 
-## Unreleased
+## 0.31.0
 
 **Vim keys**
 
