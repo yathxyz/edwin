@@ -16,7 +16,7 @@ const native = fileURLToPath(new URL('../native/js/', import.meta.url));
 function transport(image: vm.Context) {
   const inputs = new Map<number, Buffer[]>();
   let next = 0;
-  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, loseRemoval: false, server: '127.0.0.1',
+  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, loseRemoval: false, loseCheck: false, server: '127.0.0.1',
     fault: '' as '' | 'replace-race' | 'no-xattrs' };
   image.crypto = crypto;
   image.__n = {
@@ -76,7 +76,8 @@ if __name__ == '__main__':`), image);
       register(() => { child.stdin.destroy(); child.kill(); }, () => { trace.authorized++; sent = true; child.stdin.end('!'); });
       if (data) { trace.writes++; child.stdin.write(data); } else child.stdin.end();
       const code = await exited;
-      if (data ? sent && trace.loseAck : trace.loseRemoval && command.includes('"remove-recovery"')) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: sent };
+      if (data ? sent && trace.loseAck : trace.loseRemoval && command.includes('"remove-recovery"') ||
+          trace.loseCheck && command.includes('"file-receipt"')) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: sent };
       return { status: 'exited', code, stderr: err, stdoutChunks: chunks, stdoutBytes: size, sshCommitSent: sent };
     },
   };
@@ -174,6 +175,19 @@ for (const mode of ['direct', 'gen'] as const) {
     Ed.insertText(c, 'my '); Ed.setWindowBuffer(c); await reviewedSave();
     assert.equal(await disk('dir', 'three'), 'my three');
     assert.deepEqual((await readdir(root)).sort(), ['dir', 'uno', 'uno~']);
+  });
+
+  test(`${mode}: a buffer whose SSH file was renamed as the connection broke can still be saved and reverted`, async t => {
+    const root = await dir(t), name = (p: string) => '/ssh:fixture:' + path.join(root, p), fs = Ed.hooks.remoteFiles;
+    await writeFile(path.join(root, 'one'), 'one'); await writeFile(path.join(root, 'two'), 'two');
+    const a = await visit(path.join(root, 'one')), b = await visit(path.join(root, 'two')); Ed.insertText(a, 'my ');
+    trace.loseCheck = true; t.after(() => { trace.loseCheck = false; });
+    await fs.rename(name('one'), name('uno')); await fs.rename(name('two'), name('dos'));
+    trace.loseCheck = false; assert.deepEqual([a.file, b.file], [name('uno'), name('dos')]);
+    Ed.setWindowBuffer(a); await reviewedSave();
+    assert.equal(await readFile(path.join(root, 'uno'), 'utf8'), 'my one'); assert.equal(a.modified, false);
+    await writeFile(path.join(root, 'dos'), 'theirs'); Ed.setWindowBuffer(b); await L.call('revert-buffer', []);
+    assert.equal(b.text, 'theirs');
   });
 
   test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {

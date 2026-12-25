@@ -663,7 +663,7 @@ function pinVisit(b: EdBuffer, name: string) {
     } };
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
-  if (old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
+  if (old.route && old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
     signal('file-error', `${printable(name)}: SSH file identity changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
@@ -722,7 +722,7 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
   check();
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  if (old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
+  if (old.receipt.route && old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
     const now = await fileReceipt(ctx, name, check);
     check();
@@ -767,7 +767,10 @@ async function rename(src: string, dst: string, listed?: EdListedFile, register?
       // Only the name and what renaming changes are new. Contents that this buffer has not seen are asked about at the save.
       if (s.receipt === old && s.name === name)
         s.receipt = now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
-    } catch (e) { Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`); }
+    } catch (e) {
+      if (s.receipt === old && s.name === name) s.receipt = { ...old, route: '' }; // Not known, so the next save asks.
+      Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`);
+    }
   }
   return to;
 }
