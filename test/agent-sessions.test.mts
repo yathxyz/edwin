@@ -681,6 +681,27 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   await shows(['stays running', told].sort().join());
 });
 
+test('a hub that restarts does not announce again what an agent waited for before', async t => {
+  const { hub, c } = await reviewFixture(t), handle = hub.handle.bind(hub);
+  const announced = () => c.next(m => m.t === 'msg' && !!m.text?.includes('awaits permission')), again = async () => { hub.emit('session', asks); hub.append('marker', { e: 'permission', toolCall: { title: 'Next' } }); return (await announced()).text; };
+  await c.call('agent-sessions'); await untilRows(c, 'connected');
+  const asks = hub.add('asks'); hub.add('marker'); hub.append('asks', { e: 'permission', toolCall: { title: 'First' } });
+  assert.match((await announced()).text, /Agent asks awaits/);
+  // The hub tells which sessions it has before it names them in the stream.
+  hub.emit('hub', { status: 'down' }); await untilRows(c, 'hub down');
+  hub.emit('hub', { status: 'up' }); await untilRows(c, 'connected');
+  assert.match(await again(), /Agent marker awaits/);
+  // And a stream can begin, and be ready, while the hub is down.
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/stream') return handle(req, res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
+    res.write('event: hub\ndata: {"status":"down"}\n\nevent: ready\ndata: {}\n\n');
+  };
+  for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'hub down');
+  assert.match(await again(), /Agent marker awaits/);
+});
+
 test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old transcript and model reads', async t => {
   const hub = await new FakeAgentHub().start(), dir = makeDir(), tokenFile = path.join(dir.root, 'token');
   fs.writeFileSync(tokenFile, hub.token);
