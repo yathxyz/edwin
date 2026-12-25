@@ -592,6 +592,16 @@ const CAUSES: Record<string, Row[]> = {
   'it on the whole text of an element takes the element, also for one letter or an emoji (Neovim; Evil differs)': [
     ['<b><a>‸x</a></b>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<b><a>x</a></b>', 'char']] }],
   ],
+  ':g with an addressed :p goes to the last line shown': [
+    ['‸hit⏎second⏎third⏎', ': g / h i t / + 1 p RET', 'hit⏎‸second⏎third⏎'],
+    ['‸a⏎hit⏎b⏎', ': g / h i t / 1 p RET', '‸a⏎hit⏎b⏎'],
+    ['‸a⏎hit⏎b⏎', ': g / h i t / p RET', 'a⏎‸hit⏎b⏎'],
+  ],
+  ':g with an addressed :p goes to the last line shown (Neovim; Evil differs)': [
+    ['‸hit⏎second⏎third⏎', ': g / h i t / + 1 , + 2 p RET', 'hit⏎second⏎‸third⏎'],
+    ['‸hit⏎second⏎third⏎hit⏎a⏎  b⏎c⏎', ': g / h i t / + 1 , + 2 p RET', 'hit⏎second⏎third⏎hit⏎a⏎  ‸b⏎c⏎'],
+    ['hit⏎  s‸econd⏎third⏎', ': g / h i t / . , + 1 p RET', 'hit⏎  ‸second⏎third⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

@@ -270,7 +270,8 @@
                          (loop (cdr left) lines (evil-first-non-blank-position end-line) slice)
                          (let ((beg (max (point-min) (%absolute-line-position (vector-ref range 0))))
                                (end (ex--line-end-after end-line)))
-                           (loop (cdr left) (cons (ex--printed-line beg end) lines) last slice)))))))))))
+                           (loop (cdr left) (cons (ex--printed-line beg end) lines)
+                                 (if (= beg end-line at) at (max beg (evil-first-non-blank-position end-line))) slice)))))))))))
 
 (define (ex--global beg end invert?)
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
