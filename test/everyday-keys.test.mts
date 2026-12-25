@@ -126,7 +126,7 @@ test('completion inside a word does not offer that word, whose end it would doub
   open('inside.txt', 'last\nlaaster\n');
   ev('(set! corfu-auto #t)');
   await keys('l l i a');
-  assert.deepEqual(E.corfu?.cands.map(c => c.text), ['laaster']);
+  assert.deepEqual(E.corfu?.cands.map((c: { text: string }) => c.text), ['laaster']);
   await keys('ESC ESC');
   const b = open('alone.txt', 'qzst\n');
   await keys('l l i x'); assert.equal(E.corfu, null);
