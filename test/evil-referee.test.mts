@@ -90,6 +90,11 @@ const CAUSES: Record<string, Row[]> = {
   'visual A on an empty last line stays on it': [
     ['‸⏎⏎', 'j · v · A ) ESC', '⏎‸)⏎'],
   ],
+  'a counted insert ends with ESC': [
+    ['‸a', '7 a DEL ESC', '‸'],
+    [' a‸ ', '5 i DEL ESC', '‸ '],
+    ['‸', '5 i DEL C-d ESC', '‸'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

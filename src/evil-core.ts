@@ -1122,6 +1122,8 @@ H.postCommand = (def, b, failed) => {
     if (cb === b && H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
     E.oneShot = 0;
   }
+  // The keys of a counted insert end with ESC, also when one of them fails.
+  if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
   const cs = stateOf(E.current);
   const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
   if (failed || replay) repeating = null;
