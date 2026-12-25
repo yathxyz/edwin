@@ -471,10 +471,22 @@
 (define (search--sample pattern low high from direction limit)
   (vector-ref (search--probe pattern low high from direction limit) 1))
 
-(define (evil--search-position pattern low high origin direction wrap?)
-  (let ((row (search--first pattern low high (+ origin direction) direction)))
+(define (evil--search-no-stop? at from)
+  "#t if Normal state would not stop at AT: after the last line break, or at the end of the line whose last character is FROM."
+  (save-excursion
+    (goto-char at)
+    (if (bolp) (and (eobp) (not (bobp)))
+        (and from (eolp) (= at (+ from 1))))))
+
+(define (evil--search-position pattern low high origin direction wrap? again?)
+  (define (first-from start from)
+    (let ((row (search--first pattern low high start direction)))
+      (if (and row (evil-normal-state?) (evil--search-no-stop? (vector-ref row 0) from))
+          (first-from (+ (vector-ref row 0) direction) from)
+          row)))
+  (let ((row (first-from (+ origin direction) (and again? origin))))
     (cond (row (cons row #f))
-          (wrap? (let ((wrapped (search--first pattern low high (if (positive? direction) low high) direction)))
+          (wrap? (let ((wrapped (first-from (if (positive? direction) low high) #f)))
                    (and wrapped (cons wrapped #t))))
           (else #f))))
 
@@ -491,7 +503,7 @@
     (let ((pattern (search-compile text 'vim evil-ex-search-case)) (last #f) (wrapped? #f) (at (point)))
       (when remember? (evil-search-state text direction))
       (do ((i (or count 1) (- i 1))) ((<= i 0))
-        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap)))
+        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not remember?))))
           (unless candidate (user-error "E486: Pattern not found: ~a" text))
           (set! last (car candidate))
           (set! at (vector-ref last 0))
@@ -539,13 +551,14 @@
   "Repeat the last search in the other direction (N)." #:jump
   (evil--search (and (pair? counts) (car counts)) #f (- (vector-ref (evil-search-state) 1)) #f))
 
-(define (evil--search-word count direction)
+(define (evil--search-word count direction #!optional anywhere?)
   (let* ((low (max (point-min) (line-beginning-position))) (high (min (point-max) (line-end-position)))
          (word (vim-keyword-bounds (point) low high)))
     (unless word (user-error "E348: No string under cursor"))
     (let ((beg (vector-ref word 0)) (end (vector-ref word 1)))
       (goto-char beg)
-      (evil--search count (string-append "\\<" (buffer-substring beg end) "\\>") direction #t))))
+      (let ((text (buffer-substring beg end)))
+        (evil--search count (if anywhere? text (string-append "\\<" text "\\>")) direction #t)))))
 
 (evil-define-motion (evil-search-word-forward . counts)
   "Search forward for the word under point (*)." #:jump
@@ -553,6 +566,12 @@
 (evil-define-motion (evil-search-word-backward . counts)
   "Search backward for the word under point (#)." #:jump
   (evil--search-word (and (pair? counts) (car counts)) -1))
+(evil-define-motion (evil-search-unbounded-word-forward . counts)
+  "Search forward for the word under point, also within words (g*)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) 1 #t))
+(evil-define-motion (evil-search-unbounded-word-backward . counts)
+  "Search backward for the word under point, also within words (g#)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) -1 #t))
 
 (define (evil--next-match at)
   "Bounds of the match of the last search at AT, else of the next one, as a text object's range."
@@ -585,6 +604,7 @@
 (for-each set-command-cooperative!
           '(evil-search-forward evil-search-backward evil-search-next evil-search-previous
                                 evil-search-word-forward evil-search-word-backward
+                                evil-search-unbounded-word-forward evil-search-unbounded-word-backward
                                 evil-next-match evil-select-next-match))
 
 (define-command (evil-ex-nohighlight)
@@ -655,6 +675,7 @@
 (for-each (lambda (cmd) (put cmd 'list-search-display #t))
           '(isearch-forward isearch-backward occur highlight-all evil-search-forward evil-search-backward
                             evil-search-next evil-search-previous evil-search-word-forward evil-search-word-backward
+                            evil-search-unbounded-word-forward evil-search-unbounded-word-backward
                             evil-next-match evil-select-next-match))
 
 (provide 'search)

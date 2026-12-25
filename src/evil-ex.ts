@@ -234,7 +234,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const command = s.slice(i).replace(/^\s+/, '');
   if (!command || command === '|') {
     if (!range) return;
-    const [, end] = checked(range);
+    // A line after the last one is the last one, for a command that only goes there.
+    const last = Ed.lineNo(b.rope, Math.max(Ed.clampPoint(b, 0), Ed.clampPoint(b, b.rope.length) - 1)), [, end] = checked([Math.min(range[0], last), Math.min(range[1], last)]);
     L.call('evil-set-jump', [b.pt + 1]);
     b.pt = Ed.clampPoint(b, firstNonBlank(b.rope, lineStartOf(b.rope, end)));
     return;
@@ -565,7 +566,9 @@ function prefixBindings(seq: string) {
     if (!(km instanceof Ed.Keymap)) continue;
     for (let k: EdKeymap | null = km; k; k = k.parent) for (const [key, d] of k.map) if (!seen.has(key) && d !== false) seen.set(key, d);
   }
-  return [...seen].sort((a, b) => a[0].localeCompare(b[0]));
+  // Letters first: a long list is cut off at its end.
+  const letter = (key: string) => +/^\p{L}/u.test(key);
+  return [...seen].sort(([a], [b]) => letter(b) - letter(a) || a.localeCompare(b));
 }
 H.look = b => {
   const st = stateOf(b), o: EdLook = {};

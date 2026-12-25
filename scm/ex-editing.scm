@@ -308,12 +308,17 @@
   (ex--global beg end #t))
 
 (define-command (evil-ex-print beg end)
-  "Show the lines in the echo area (:p)."
+  "Show the lines in the echo area (:p). For one line, also go to it."
   (interactive "<L>")
   (let* ((start (max beg (point-min))) (stop (min end (point-max)))
          (text (ex--printed-line start stop))
          (output (ex--output)))
-    (if output (vector-set! output 0 (cons text (vector-ref output 0))) (message "~a" text)))
+    (if output (vector-set! output 0 (cons text (vector-ref output 0)))
+        (begin
+          (when (and (not (= start (line-beginning-position)))
+                     (<= stop (+ 1 (save-excursion (goto-char start) (line-end-position)))))
+            (goto-char (max start (evil-first-non-blank-position start))))
+          (message "~a" text))))
   #f)
 
 (for-each (lambda (cmd) (put cmd 'ex-project #t) (put cmd 'checked-edit-replay #t))
@@ -330,7 +335,7 @@
           (list 'evil-ex-normal 'evil-ex-substitute 'evil-ex-repeat-substitute 'evil-ex-sort
                 'evil-ex-move 'evil-ex-copy 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
                 'evil-delete-char 'evil-delete-backward-char 'self-insert-command 'evil-normal-state
-                'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-append-line
+                'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-insert-0-line 'evil-append-line
                 'evil-open-below 'evil-open-above 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
                 'forward-char 'backward-char 'forward-line 'beginning-of-line 'end-of-line
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
