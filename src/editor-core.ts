@@ -3664,10 +3664,11 @@ function publishWorkspace(plans: WorkspacePlan[], validate?: () => void, beforeP
   if (replay) for (const [b, ops] of replay) excerptReplayBatches.set(tx.sources.get(b)!.ops, ops);
   tx.publish(move);
 }
+/* An edit from elsewhere can take the character that Normal state's point was on; a command puts point right as it ends. */
+function settlePoint(b: EdBuffer) { if (!E.running && !b.visual) hooks.clampPoint?.(b); }
 function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
   if (!out.length) return;
-  // A command puts point right itself as it ends; an edit from elsewhere can take the character it was on.
-  if (origin !== 'local' && !E.running && !b.visual) hooks.clampPoint?.(b);
+  if (origin !== 'local') settlePoint(b);
   hooks.excerptChanged?.(b, out);
   globalThis.EdCursors?.edited(b);
   hooks.applied?.(b, out, origin);
@@ -3918,6 +3919,7 @@ function resetLocalText(b: EdBuffer, rope: Rope, beforeNotify?: () => void) {
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
   if (b._ownerFolds || b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
   if (beforeNotify) beforeNotify();
+  settlePoint(b);
   globalThis.EdCursors?.edited(b);
   hooks.edited?.(b, null);
   hooks.excerptChanged?.(b, null);
