@@ -547,9 +547,8 @@ pub(crate) fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str
     if !m.is_file() || m.file_type().is_symlink() || super::file_revision(&fd)? != entry {
         return Err(Error::other("This host can copy only checked regular files"))
     }
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut out = File::options().create_new(true).write(true).mode(m.mode() & 0o777).open(dst)?;
-    std::io::copy(&mut fd, &mut out).map(|_| ())
+    use std::os::unix::fs::MetadataExt;
+    super::unix::copy_bytes(&mut fd, dst, m.mode() & 0o777)
 }
 pub(crate) use platform::entry_identity;
 #[cfg(test)]
