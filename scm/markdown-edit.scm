@@ -17,22 +17,47 @@
 (define (md-edit--line p) (buffer-substring p (md-edit--eol p)))
 (define (md-edit--ordinary? p) (eq? (markdown-line-context p) 'text))
 
-(define (markdown-list-continuation . literal)
-  "Return #(SIBLING-PREFIX INDENT EMPTY?) at point, or #f. A true argument uses literal Markdown markers even inside a fence."
-  (let* ((p (md-bol (point))) (line (md-edit--line p)) (prefix-only (and (pair? literal) (car literal)))
-         (item (if prefix-only (regexp-match md-edit--literal-item line)
+;; The item at point as #(INDENT MARKER NEXT-MARKER BOX? TEXT-START EMPTY?), or #f.
+(define (md-edit--item literal?)
+  (let* ((p (md-bol (point))) (line (md-edit--line p))
+         (item (if literal? (regexp-match md-edit--literal-item line)
                    (and (not (eq? (markdown-line-context p) 'code)) (markdown-list-match line)))))
     (and item
-         (let* ((indent (cadr item)) (marker (caddr item))
-                (text (if prefix-only (substring line (string-length (car item))) (cadddr item)))
-                (box (regexp-match (if prefix-only md-edit--literal-box md-edit--box) text))
+         (let* ((marker (caddr item))
+                (text (if literal? (substring line (string-length (car item))) (cadddr item)))
+                (box (regexp-match (if literal? md-edit--literal-box md-edit--box) text))
+                (text (if box (substring text (string-length (car box))) text))
                 (number (regexp-match md-edit--numbered marker))
                 (next (if number
                           (format #f "%d~a" (+ (inexact (string->number (cadr number))) 1)
                                   (substring marker (- (string-length marker) 1)))
                           marker)))
-           (vector (string-append indent next (if box " [ ] " " ")) (string-length indent)
-                   (not (regexp-match md-edit--nonblank (if box (substring text (string-length (car box))) text))))))))
+           (vector (cadr item) marker next (and box #t) (+ p (- (string-length line) (string-length text)))
+                   (not (regexp-match md-edit--nonblank text)))))))
+
+(define (md-edit--sibling-prefix item)
+  (string-append (vector-ref item 0) (vector-ref item 2) (if (vector-ref item 3) " [ ] " " ")))
+
+(define (markdown-list-continuation . literal)
+  "Return #(SIBLING-PREFIX INDENT EMPTY?) at point, or #f. A true argument uses literal Markdown markers even inside a fence."
+  (let ((item (md-edit--item (and (pair? literal) (car literal)))))
+    (and item (vector (md-edit--sibling-prefix item) (string-length (vector-ref item 0)) (vector-ref item 5)))))
+
+;; Put an empty sibling above ITEM, which keeps its text and its checkbox. Point goes to the new item if ON-NEW?,
+;; otherwise to the text of the old one.
+(define (md-edit--item-before! item on-new?)
+  (let* ((indent (vector-ref item 0)) (marker (vector-ref item 1)) (next (vector-ref item 2))
+         (from (+ (md-bol (point)) (string-length indent)))
+         (tail (- (vector-ref item 4) from (string-length marker))))
+    (goto-char from)
+    (insert marker (if (vector-ref item 3) " [ ] " " "))
+    (let ((new (point)))
+      (%insert-line-break)
+      (insert indent)
+      (let ((old (point)))
+        (replace-region old (+ old (string-length marker)) next)
+        (goto-char (if on-new? new (+ old (string-length next) tail)))))))
+
 
 (define (md-edit--checkbox-parent p indent)
   (and (> p (point-min))

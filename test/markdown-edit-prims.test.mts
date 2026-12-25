@@ -143,3 +143,30 @@ test('RET does not continue a fenced list or active selection; M-RET recognizes 
   assert.equal(typeAfterReturn('- old', ret, '(set-mark 3)'), '- old\nnew');
   assert.equal(typeAfterReturn('- old', ret, '(set-mark (point))'), '- old\n- new');
 });
+
+/* TEXT with | at point. Undo starts from it. */
+let keyPage = 0;
+function pageAt(text: string, state: 'emacs' | 'insert' | 'normal' = 'insert') {
+  const at = text.indexOf('|');
+  ev(`(switch-to-buffer (get-buffer-create "keys-${++keyPage}.md")) (markdown-mode)
+      (insert ${JSON.stringify(text.replace('|', ''))}) (evil-normal-state) (evil-${state}-state) (goto-char ${at + 1})`);
+  ed.Ed.clearUndo(ed.E.current);
+}
+const marked = () => ed.text().slice(0, ed.point()) + '|' + ed.text().slice(ed.point());
+
+test('RET before a list marker opens a line above the item; at its text, the item keeps its checkbox', async () => {
+  for (const [before, after] of [
+    ['|- foo\n', '\n|- foo\n'],
+    ['- foo\n|  - bar\n', '- foo\n\n|  - bar\n'],
+    ['-| foo\n', '-\n| foo\n'],
+    ['- [| ] foo\n', '- [\n| ] foo\n'],
+    ['- |foo\n', '- \n- |foo\n'],
+    ['9. |foo\n', '9. \n10. |foo\n'],
+    ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
+    ['- [x] fo|o\n', '- [x] fo\n- [ ] |o\n'],
+  ]) {
+    pageAt(before); await ed.keys('RET');
+    assert.equal(marked(), after, before);
+    await ed.keys('ESC u'); assert.equal(ed.text(), before.replace('|', ''));
+  }
+});
