@@ -2,7 +2,8 @@
    atomically, and for a big text a line for each later checkpoint with the edits since the one
    before. A session's lock prevents another Edwin from offering a live buffer as a crash recovery. */
 interface NativeRecovery {
-  offer(quiet?: boolean): Promise<number>;
+  offer(): Promise<number>;
+  start(files?: readonly string[]): Promise<void>;
   flush(): void;
   close(): void;
 }
@@ -30,6 +31,11 @@ const pending = new Map<EdBuffer, boolean>();
 const writing = new WeakMap<EdBuffer, Set<() => boolean>>();
 let owner: { id: string; lock: number } | null = null;
 let timer: number | undefined, offering = false, lastError = '';
+/* The file of each record that another session left; such a record does not change. */
+const leftFor = new Map<string, string>();
+/* Records asked about at the start or at a visit: that is done once, while recover-unsaved-edits always asks. */
+const asked = new Set<string>();
+let started = false, toldOthers = false;
 
 function report(error: unknown) {
   const message = Ed.errorText(error);
@@ -195,10 +201,11 @@ async function recover(journal: Journal) {
   Ed.scheduleRender();
 }
 
-async function offer(quiet = false) {
+/* Offer the records other sessions left. With FILES (true names) ask only about these, and once. */
+async function offer(files?: readonly string[], quiet = files !== undefined) {
   if (offering || !enabled() || N.lstat(root)?.kind !== 'dir') return 0;
   offering = true;
-  let recovered = 0, offered = false;
+  let recovered = 0, offered = false, others = false;
   try {
     const sessions = new Map<string, string[]>();
     for (const [name] of N.readDir(root)) {
@@ -217,9 +224,18 @@ async function offer(quiet = false) {
         for (const name of records.sort()) {
           const path = H.join(root, name);
           if (!N.lstat(path)) { kept--; continue; }
+          if (quiet && asked.has(path)) continue;
           try {
+            if (files) {
+              if (!leftFor.has(path)) {
+                leftFor.set(path, ''); // an unreadable record is reported once
+                leftFor.set(path, decode(path).file);
+              }
+              if (!files.includes(leftFor.get(path)!)) { others = true; continue; }
+            }
             const journal = decode(path);
             offered = true;
+            asked.add(path);
             if (!await Ed.yesOrNo(`Recover unsaved edits for ${H.label(journal.file)}?`)) continue;
             await recover(journal);
             N.remove(path);
@@ -235,6 +251,11 @@ async function offer(quiet = false) {
       }
     }
     if (!offered && !quiet) Ed.message('No unsaved edits to recover');
+    if (others && !toldOthers) {
+      toldOthers = true;
+      Ed.message('An interrupted session left unsaved edits to other files: M-x recover-unsaved-edits');
+      Ed.scheduleRender();
+    }
   } catch (e) { report(e); }
   finally { offering = false; }
   return recovered;
@@ -261,6 +282,7 @@ hooks.visited = (b, name, fresh) => {
   if (!fresh || !enabled() || !fileOf(b)) return;
   const file = H.truename(name);
   bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
+  if (started) Ed.deferCommand(async () => { if (Ed.windowList().some(w => w.buffer === b)) await offer([file]); });
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
@@ -299,7 +321,13 @@ hooks.logFloor = b => Math.min(logFloor?.(b) ?? Infinity, drafts.get(b)?.ver ?? 
 // Suspend and catchable termination need not wait for the debounce timer.
 Ed.host.onSuspend?.(checkpoint);
 globalThis.EdNativeRecovery = {
-  offer, flush: checkpoint,
+  offer: () => offer(), flush: checkpoint,
+  /* At the start ask about FILES, those given to open, or about all when none was. The others are asked about when
+     they are visited. */
+  async start(files) {
+    started = true;
+    await offer(files?.map(f => H.truename(f)), true);
+  },
   close() {
     clearTimeout(timer);
     timer = undefined;

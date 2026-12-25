@@ -869,3 +869,16 @@ test('the palette and project grep use the selected Dired directory, not the wor
   await keys('RET');
   assert.equal(cur().file, file);
 });
+
+test('journal-today makes the journal directory when it is missing, and keeps one that is there', async () => {
+  ev(`(set! notes-directory "${at('other/roam')}")`);
+  try {
+    assert.equal(fs.existsSync(at('other/roam')), false);
+    await keys('<cmd:journal-today>');
+    const file = path.join(at('other/roam/journal'), ev('(journal-day-string)') + '.md');
+    assert.equal(cur().file, file);
+    assert.equal(fs.statSync(path.dirname(file)).isDirectory(), true);
+    await keys('<cmd:journal-today>');
+    assert.equal(cur().file, file);
+  } finally { ev('(set! notes-directory "")'); }
+});

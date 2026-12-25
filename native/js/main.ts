@@ -621,7 +621,7 @@ async function start() {
     } }).EdNativeAi;
     const configDir = nativeAi.install();
     N.load('native/recovery');
-    nativeAi.installImage(configDir, () => Ed.loadUserInit(), restartImage);
+    nativeAi.installImage(configDir, () => { E.startError = Ed.loadUserInit(); }, restartImage);
   }
   screen?.restoreFont(host);
   trace('booted');
@@ -703,7 +703,7 @@ async function start() {
   const recovery = globalThis.EdNativeRecovery;
   // A recovery prompt must read keys inside the command loop, not race its top-level waiter.
   if (recovery) Ed.deferCommand(async () => {
-    await recovery.offer(true);
+    await recovery.start(noFiles ? undefined : opts.files);
     if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);
   });
   else if (opts.funcall !== null) Ed.feedKey(`<cmd:${opts.funcall}>`);

@@ -991,6 +991,28 @@ H.preCommand = (def, b) => {
   if (!E.depth) jumpFrom = E.sel && truthy(get(def, 'evil-jump')) && graphemeEdge(b, b.pt, false) === b.pt
     ? { window: E.sel, b, pt: b.pt, place: jumpOrigin(b, b.pt) } : null;
 };
+/* The places of a buffer's last 100 changes, oldest first (g; and g,). A change near the last one, on its line,
+   takes its place, as in Vim. AT is the entry gone to, or the length of the list after a change. */
+const CHANGES_MAX = 100, CHANGE_COLUMNS = 79;
+const changeLists = new WeakMap<EdBuffer, { places: EdMarker[]; at: number }>();
+function recordChange(b: EdBuffer) {
+  let list = changeLists.get(b);
+  if (!list) changeLists.set(b, list = { places: [], at: 0 });
+  const { places } = list, last = places.at(-1);
+  if (last && Math.abs(last.pos! - b.pt) < CHANGE_COLUMNS && lineNo(b.rope, last.pos!) === lineNo(b.rope, b.pt)) places.pop()!.release();
+  else if (places.length === CHANGES_MAX) places.shift()!.release();
+  places.push(b.marker(b.pt));
+  list.at = places.length;
+}
+D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the change list of the current buffer, back when negative.', ([steps]: SchemeValue[]) => {
+  const b = cur(), list = changeLists.get(b);
+  if (!list) return signal('user-error', 'E664: Changelist is empty');
+  const at = list.at + L.S.int(steps);
+  if (at < 0) signal('user-error', 'E662: At start of changelist');
+  if (at >= list.places.length) signal('user-error', 'E663: At end of changelist');
+  list.at = at;
+  return Ed.clampPoint(b, list.places[at].pos!) + 1;
+});
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
 H.postCommand = (def, b, failed) => {
@@ -1009,7 +1031,7 @@ H.postCommand = (def, b, failed) => {
   if (!failed && origin && origin.window === E.sel && (origin.b !== E.current || origin.pt !== E.current.pt))
     commitJump(origin.window, origin.place, false, false);
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
-  if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) b.marks['.'] = b.pt;
+  if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {

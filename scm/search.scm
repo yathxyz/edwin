@@ -554,9 +554,32 @@
   "Search backward for the word under point (#)." #:jump
   (evil--search-word (and (pair? counts) (car counts)) -1))
 
+(define (evil--next-match)
+  "Bounds of the match of the last search at point, else of the next one, as a text object's range."
+  (let ((text (or (vector-ref (evil-search-state) 0) (user-error "E35: No previous regular expression")))
+        (low (point-min)) (high (point-max)))
+    (let ((pattern (search-compile text 'vim evil-ex-search-case)))
+      (let loop ((from (max low (line-beginning-position))))
+        (let ((row (or (and (<= from high) (search--first pattern low high from 1))
+                       (and evil-search-wrap (search--first pattern low high low 1))
+                       (user-error "E486: Pattern not found: ~a" text))))
+          (let ((beg (vector-ref row 0)) (end (vector-ref row 1)))
+            (if (or (> end (point)) (< beg from))
+                (list beg end 'exclusive)
+                (loop (max end (+ beg 1))))))))))
+
+(evil-define-text-object (evil-next-match count)
+  "The match of the last search at point, or the next one (gn): cgn changes it, and . the one after."
+  (evil--next-match))
+(define-command (evil-select-next-match)
+  "Select the match of the last search at point, or the next one (gn)."
+  (let ((match (evil--next-match)))
+    (evil-select-region (car match) (cadr match))))
+
 (for-each set-command-cooperative!
           '(evil-search-forward evil-search-backward evil-search-next evil-search-previous
-                                evil-search-word-forward evil-search-word-backward))
+                                evil-search-word-forward evil-search-word-backward
+                                evil-next-match evil-select-next-match))
 
 (define-command (evil-ex-nohighlight)
   "Hide search highlighting in the selected window until the next search (:noh)."
@@ -625,6 +648,7 @@
 ;; point. A wait still belongs to the original window and display revision.
 (for-each (lambda (cmd) (put cmd 'list-search-display #t))
           '(isearch-forward isearch-backward occur highlight-all evil-search-forward evil-search-backward
-                            evil-search-next evil-search-previous evil-search-word-forward evil-search-word-backward))
+                            evil-search-next evil-search-previous evil-search-word-forward evil-search-word-backward
+                            evil-next-match evil-select-next-match))
 
 (provide 'search)

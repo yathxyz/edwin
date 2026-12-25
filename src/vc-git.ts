@@ -2439,13 +2439,13 @@ function indexOrigin(b: EdBuffer, v: GitStatus, keyMode = b.keyModeVersion) {
         E.current !== b || frame.tab !== tab || !live() || b.keyModeVersion !== keyMode || !sameRow() || here(b).row !== row) staleStatus();
   } };
 }
-function indexPick(operation: EdIndexOperation, b: EdBuffer, v: GitStatus, t: GitTarget, command: boolean): SchemeValue {
+function indexPick(operation: EdIndexOperation, b: EdBuffer, v: GitStatus, t: GitTarget, command: boolean, pressed = false): SchemeValue {
   const m = v.model, f = t.file, at = indexOrigin(b, v), ver = b.ver;
   if (!f?.diff || !m.indexRevision || t.part !== (operation === 'stage' ? 'unstaged' : 'staged')) return staleStatus();
   const files = [f];
   const range = t.lines?.length ? ` (hunk ${t.hunk! + 1}, diff lines ${t.lines[0] + 1}–${t.lines[t.lines.length - 1] + 1})` : '';
   return Ed.issueWorktreeApply({ operation, repo: v.repo, ...at, path: f.path,
-    file: f.diff, revision: m.indexRevision, hunk: t.hunk,
+    file: f.diff, revision: m.indexRevision, hunk: t.hunk, pressed,
     question: `${operation === 'stage' ? 'Stage' : 'Unstage'} ${named(v, t)}${range}?`,
     diffRevision: JSON.stringify([t.part, m.oid, m.indexRevision, m.places.get(f.path)?.key, f.orig && m.places.get(f.orig)?.key]),
     installed: command ? async installed => {
@@ -2495,10 +2495,14 @@ interface HunkInstall { before: GitModel; target: GitTarget; installed: string |
 class FileSelection { __print() { return '#<git-file-selection>'; } }
 const fileSelections = new WeakMap<FileSelection, { operation: EdIndexOperation; check(): void; run(): Promise<boolean> }>();
 L.D('%git-index-request', 'OPERATION', 'Capture the current status action, including a Visual range, before deferring it.', ([op]: SchemeValue[]) => {
-  const operation = indexOperation(op), b = cur(), v = statusOf(b), t = target(b);
+  const operation = indexOperation(op), b = cur(), v = statusOf(b), typed = Ed.takeFreshKey();
+  /* The device key that ran git-status-stage or -unstage here is the user's consent to a hunk or lines; anything else
+     (Scheme, a macro, a command of the user's own) is asked about. */
+  const pressed = typed?.command === intern('git-status-' + operation) && typed.buffer === b && typed.ver === b.ver && typed.pt === b.pt;
+  const t = target(b);
   if (!t) return false;
   const applicable = (operation === 'unstage') === (t.part === 'staged');
-  if (applicable && t.hunk !== undefined) return [intern('hunk'), indexPick(operation, b, v, t, true)];
+  if (applicable && t.hunk !== undefined) return [intern('hunk'), indexPick(operation, b, v, t, true, pressed)];
   const at = indexOrigin(b, v), key = new FileSelection();
   fileSelections.set(key, { operation, check: at.check, async run() {
     const check = () => Ed.withCommandFrame(at.frame, at.check);

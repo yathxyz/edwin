@@ -2939,13 +2939,13 @@ fn project_file_finder_previews_regular_files_and_skips_unsafe_descendants() {
     std::fs::write(project.join(OsStr::from_bytes(b"raw-probe-\xff.txt")), "RAW PATH EXCERPT\n").unwrap();
     let mut t = Pty::spawn(&project, &["origin.txt"], &[("HOME", d.to_str().unwrap())]);
     t.ready().wait_for(0, b"ORIGIN TEXT");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("alpha", b"ALPHA EXCERPT");
     t.keys_until("\x07", b"Quit");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("beta", b"BETA EXCERPT");
     t.keys_until("\x07", b"Quit");
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("raw-probe", b"RAW PATH EXCERPT");
     assert!(!contains(&t.out, b"again/"));
     if unreadable {
@@ -2972,7 +2972,7 @@ fn project_file_finder_falls_back_to_the_current_directory_not_home_or_its_paren
     std::fs::write(d.join("parent-sentinel.txt"), "MUST NOT READ PARENT\n").unwrap();
     let mut t = Pty::spawn(&cwd, &[], &[("HOME", home.to_str().unwrap())]);
     t.ready();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.keys_until("work", b"FALLBACK EXCERPT");
     t.keys_until("\x7f\x7f\x7f\x7fsentinel\r", b"No match");
     assert!(!contains(&t.out, b"home-sentinel.txt"));
@@ -3000,13 +3000,13 @@ fn project_file_finder_limits_a_flat_200k_entry_directory_and_keeps_keys_respons
     }
     let mut t = Pty::spawn(&project, &[], &[("HOME", d.0.to_str().unwrap())]);
     t.ready();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.wait_for(0, b"bulk-"); // The picker is on screen and has received a batch.
     project_picker_key(&mut t, "%", b"%");
     project_picker_key(&mut t, "\x07", b"Quit");
 
     let reopened = t.out.len();
-    t.keys_until(" pf", b"Find file:");
+    t.keys_until(" pf", b"Find file in ");
     t.wait_for(reopened, b"Showing first 5000 files");
     t.keys_until("\x07", b"Quit");
     t.keys(":q!\r");

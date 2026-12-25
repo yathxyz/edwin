@@ -69,7 +69,7 @@
          (preview (%make-side-preview))
          (choice
           (%read-live-candidates
-           (picker--project-file-prompt (vector-ref inventory 0)) "file" '#(#("" #()))
+           (picker--project-file-prompt (%project-searched-root)) "file" '#(#("" #()))
            (lambda (publish status)
              (let ((cancel (picker--file-stream inventory "Project files" 0 "" publish status)))
                (lambda () (cancel) (preview #f))))
@@ -88,7 +88,17 @@
          (slash (string-index path #\/ first)))
     (and slash (> slash first) (substring path 0 (+ slash 1)))))
 
+(define (picker--project-annotation dir) (if (string=? dir "/") "default project" ""))
+
+(define (picker--read-known-project dirs)
+  (%read-live-candidates
+   "Switch to project: " "project"
+   (vector (vector "" (vector-map (lambda (dir) (vector dir dir dir)) (vector-append dirs (vector "/")))))
+   (lambda (publish status) (lambda () #f))
+   `((order . unfiltered) (annotate . ,picker--project-annotation))))
+
 (define (picker--read-project-folder)
+  "Without files of a machine there are no repositories: the folders of the store are its projects."
   (let* ((seen (make-string-hash-table))
          (count 0)
          (start (vector-ref (%project-inventory #t) 2)))
@@ -110,11 +120,12 @@
               (lambda (truncated? skipped-names skipped-dirs)
                 (when truncated? (status (format #f "Showing first ~a project folders found" count)))
                 #f)))
-     `((order . unfiltered) (annotate . ,(lambda (dir) (if (string=? dir "/") "default project" "")))))))
+     `((order . unfiltered) (annotate . ,picker--project-annotation)))))
 
 (define-command (project-switch-project dir)
-  "Switch to a project (/ for the default workspace), opening a file picker unless its project tab already exists (SPC p p)."
-  (interactive (list (picker--read-project-folder)))
+  "Switch to a project of the recent files (/ for the default workspace), opening a file picker unless its project tab already exists (SPC p p)."
+  (interactive (list (let ((known (%known-projects)))
+                       (if known (picker--read-known-project known) (picker--read-project-folder)))))
   (unless (%switch-project-tab (if (string=? dir "/") #f dir))
     (call-interactively 'project-find-file))
   #f)

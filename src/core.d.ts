@@ -1520,6 +1520,8 @@ interface EdState {
   thisCommand: SchemeValue;
   thisKeys: string;
   cmdSeq: number;
+  /** What went wrong in the user's init.scm: the start's other messages stand below it until the first command. */
+  startError: string | null;
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
@@ -1733,6 +1735,8 @@ interface EdHooks {
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
   recentVisits?: ((verify?: boolean) => string[]) | null;
+  /* the projects FILES belong to, in their order, at most MAX */
+  recentProjects?: ((files: readonly string[], max: number) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean, displayed?: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
@@ -1939,7 +1943,7 @@ interface EdApi {
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
-  /** The device key that started this cooperative command, taken once; undefined after any other start or a change of input target. */
+  /** The device key that started this command, taken once; undefined after any other start or a change of input target. */
   takeFreshKey(): EdFreshKey | undefined;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
@@ -2404,7 +2408,7 @@ interface EdSchemeDevelopment {
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
-  recordDefinitions?: (forms: SchemeValue[]) => void;
+  recordDefinitions?: (forms: SchemeValue[], req: EdSchemeRequest) => void;
   highlight(loc: EdSchemeLocation | null): void;
   sourceOrigin(buf: EdBuffer, offset: number, text: string): EdSchemeLocation;
   visitDebugSource(loc: EdSchemeLocation | null, check?: () => void): Promise<boolean>;

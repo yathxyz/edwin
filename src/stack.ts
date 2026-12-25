@@ -38,6 +38,17 @@ const later = (f: () => void, ms: number) => {
 const readers: (() => void)[] = [];
 const persistent = (f: () => void) => { readers.push(f); f(); };
 Ed.reloadPersistent = () => { for (const f of readers) { try { f(); } catch (e) { console.error(e); } } };
+/* Change the stored text of KEY. Where the storage is shared with other Edwins, UPDATE may run again on what one of
+   them has just written. */
+function rewrite(key: string, update: (value: string | null) => string) {
+  const storage = host.storage;
+  try {
+    if (storage.update) {
+      const committed = storage.update(key, update);
+      if (committed) void committed.catch(e => console.error(e));
+    } else storage.set(key, update(storage.get(key))); // The in-process Node host is synchronous.
+  } catch (e) { console.error(e); }
+}
 const flushAll = () => { for (const run of [...pending]) { try { run(); } catch (e) { console.error(e); } } };
 host.onSuspend(flushAll);
 
@@ -104,20 +115,12 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
     const saved = decode(storage.get(key));
     Ed.prescient.kinds = saved.kinds; Ed.prescient.tick = saved.tick;
   });
-  const write = (update: (value: string | null) => string) => {
-    try {
-      if (storage.update) {
-        const committed = storage.update(key, update);
-        if (committed) void committed.catch(e => console.error(e));
-      } else storage.set(key, update(storage.get(key))); // The in-process Node host is synchronous.
-    } catch (e) { console.error(e); }
-  };
   let choices: [string, string][] = [];
   const flush = later(() => {
     if (!choices.length) return;
     const batch = choices; choices = [];
     if (!truthy(L.get('prescient-persist-mode'))) return;
-    write(text => {
+    rewrite(key, text => {
       const saved = decode(text);
       for (const [kind, candidate] of batch) Ed.prescient.bump(saved, kind, candidate);
       return JSON.stringify(saved);
@@ -127,7 +130,7 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
   D('prescient-forget!', '', 'Empty the prescient frequency table.', () => {
     choices.length = 0;
     Ed.prescient.kinds = Object.create(null); Ed.prescient.tick = 0;
-    write(() => 'null');
+    rewrite(key, () => 'null');
     return false;
   });
 }
@@ -137,10 +140,14 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
    is put back. Here are the stores: edwin:places maps a file to its 0-based point, the least recently visited first;
    edwin:recentf lists files, the most recently visited first. Scheme never names a path, and acts only during an
    event the host reports: a visit or write (find-file-functions, after-write-functions) or the end of a command in a
-   file buffer (save-place-to-alist). The primitives take that event's buffer and act on the file the host named. */
+   file buffer (save-place-to-alist). The primitives take that event's buffer and act on the file the host named.
+   Other Edwins write the same stores: each adds what it recorded since its last write to what is stored by then, and
+   takes over the result, so none erases another's. */
 const STORE_MAX_ENTRIES = 5000, STORE_MAX_PATH = 4096, STORE_MAX_BYTES = 1 << 22;
 const places = new Map<string, number>();
 let recent: string[] = [];
+/* Recorded since the last write: points and visits, the latest last, and the files recentf-cleanup forgot. */
+let newPlaces = new Map<string, number>(), newRecent = new Set<string>(), forgotten = new Set<string>();
 const storable = (f: unknown): f is string => typeof f === 'string' && f !== '' && f.length <= STORE_MAX_PATH;
 /* The UTF-8 length of S. */
 function utf8Length(s: string) {
@@ -154,28 +161,30 @@ function utf8Length(s: string) {
   }
   return n;
 }
-/* A table as stored: { ok: true, v } with the parsed text, { ok: true, v: undefined } when there is none, or
-   { ok: false } when it cannot be read, is not JSON or is larger than STORE_MAX_BYTES. The text checked is the
-   text parsed. */
-function readStore(k: string): { ok: true; v: unknown } | { ok: false } {
-  let text: string | null;
-  try { text = host.storage.get('edwin:' + k); } catch (e) { return { ok: false }; }
-  if (text === null) return mem.has(k) ? { ok: false } : { ok: true, v: undefined };
-  if (text.length > STORE_MAX_BYTES || (text.length * 3 > STORE_MAX_BYTES && utf8Length(text) > STORE_MAX_BYTES)) return { ok: false };
-  try { return { ok: true, v: JSON.parse(text) }; } catch (e) { return { ok: false }; }
+/* The table in TEXT, the stored text of K: NONE when there is none, null when it is not JSON or is larger than
+   STORE_MAX_BYTES. The text checked is the text parsed. */
+function parseStore(k: string, text: string | null, none: object): unknown {
+  if (text === null) return mem.has(k) ? null : none;
+  if (text.length > STORE_MAX_BYTES || (text.length * 3 > STORE_MAX_BYTES && utf8Length(text) > STORE_MAX_BYTES)) return null;
+  try { return JSON.parse(text); } catch (e) { return null; }
 }
-/* A store that cannot be read, or holds the wrong shape, leaves what is in memory as it is: the last sound state is
-   what the next write publishes. Unsound entries in a sound shape are dropped. */
+/* A store that cannot be read, or holds the wrong shape, is null here and leaves what is in memory as it is: the last
+   sound state is what the next write publishes. Unsound entries in a sound shape are dropped. */
+function storedPlaces(text: string | null): [string, number][] | null {
+  const v = parseStore('places', text, {});
+  return v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.entries(v).filter(([f, pt]) => storable(f) && Number.isSafeInteger(pt) && pt >= 0).slice(-STORE_MAX_ENTRIES) : null;
+}
+function storedRecent(text: string | null): string[] | null {
+  const v = parseStore('recentf', text, []);
+  return Array.isArray(v) ? [...new Set((v as unknown[]).filter(storable))].slice(0, STORE_MAX_ENTRIES) : null;
+}
+const putPlaces = (entries: Iterable<[string, number]>) => { for (const [f, pt] of entries) { places.delete(f); places.set(f, pt); } };
 persistent(() => {
-  const p = readStore('places');
-  if (p.ok && (p.v === undefined || (p.v && typeof p.v === 'object' && !Array.isArray(p.v)))) {
-    places.clear();
-    for (const [f, pt] of Object.entries((p.v ?? {}) as object).filter(([f, pt]) => storable(f) && Number.isSafeInteger(pt) && pt >= 0).slice(-STORE_MAX_ENTRIES))
-      places.set(f, pt);
-  }
-  const r = readStore('recentf');
-  if (r.ok && (r.v === undefined || Array.isArray(r.v)))
-    recent = [...new Set(((r.v ?? []) as unknown[]).filter(storable))].slice(0, STORE_MAX_ENTRIES);
+  let p: [string, number][] | null, r: string[] | null;
+  try { p = storedPlaces(host.storage.get('edwin:places')); r = storedRecent(host.storage.get('edwin:recentf')); } catch (e) { return; }
+  if (p) { places.clear(); putPlaces(p); }
+  if (r) recent = r;
 });
 const fsys = (): Partial<EdHostFiles> | null => host.files || null;
 const label = (f: string) => (fsys() && fsys()!.label ? fsys()!.label!(f) : f);
@@ -191,20 +200,38 @@ function limitOf(x: SchemeValue, dflt: number) {
   const n = typeof x === 'number' || typeof x === 'bigint' || typeof x === 'string' || typeof x === 'boolean' ? Number(x) : NaN;
   return Math.max(0, Math.min(STORE_MAX_ENTRIES, Math.floor(n || dflt)));
 }
-/* How many files save-place keeps: the limit Scheme last recorded with. */
-let placesMax = STORE_MAX_ENTRIES;
-/* Drop files deleted from the store and not open in a buffer, then the oldest past the limit and past what fits. */
+/* How many files save-place and recentf keep: the limits Scheme last recorded with. */
+let placesMax = STORE_MAX_ENTRIES, recentMax = STORE_MAX_ENTRIES;
 const savePlaces = later(() => {
-  if (!fsys() && !host.asyncFiles) {
-    const all = new Set(Ed.Store.list());
-    for (const b of E.buffers) if (b.file) all.add(b.file);
-    for (const f of [...places.keys()]) if (!all.has(f)) places.delete(f);
-  }
-  const keys = [...places.keys()], keep = Math.min(placesMax, fitting(keys.slice().reverse()));
-  for (const f of keys.slice(0, keys.length - keep)) places.delete(f);
-  Meta.set('places', Object.fromEntries(places));
-}, 1000);
-const saveRecent = later(() => { recent.length = Math.min(recent.length, fitting(recent)); Meta.set('recentf', recent); }, 500);
+  const added = newPlaces;
+  newPlaces = new Map();
+  rewrite('edwin:places', text => {
+    putPlaces(storedPlaces(text) ?? []); putPlaces(added);
+    /* Drop files deleted from the store and not open in a buffer, then the oldest past the limit and past what fits. */
+    if (!fsys() && !host.asyncFiles) {
+      const all = new Set(Ed.Store.list());
+      for (const b of E.buffers) if (b.file) all.add(b.file);
+      for (const f of [...places.keys()]) if (!all.has(f)) places.delete(f);
+    }
+    const keys = [...places.keys()], keep = Math.min(placesMax, fitting(keys.slice().reverse()));
+    for (const f of keys.slice(0, keys.length - keep)) places.delete(f);
+    const all = Object.fromEntries(places);
+    mem.set('places', all);
+    putPlaces(newPlaces);
+    return JSON.stringify(all);
+  });
+}, 2000);
+const saveRecent = later(() => {
+  const added = [...newRecent].reverse(), gone = forgotten;
+  newRecent = new Set(); forgotten = new Set();
+  rewrite('edwin:recentf', text => {
+    const all = [...new Set([...added, ...storedRecent(text) ?? [], ...recent])].filter(f => !gone.has(f)).slice(0, recentMax);
+    all.length = Math.min(all.length, fitting(all));
+    mem.set('recentf', all);
+    recent = [...new Set([...[...newRecent].reverse(), ...all])];
+    return JSON.stringify(all);
+  });
+}, 500);
 
 /* The event the host is reporting to Scheme: its buffer, the file the host named, and for a visit whether it was
    fresh and where the visit left point. */
@@ -221,14 +248,14 @@ D('%save-place-restore!', 'BUFFER', 'On a fresh visit, put point in BUFFER back 
     const f = storeKey(x, '%save-place-restore!'), b = x as EdBuffer, pt = f === null ? undefined : places.get(f);
     if (pt === undefined || !event!.fresh || b.pt !== event!.pt) return false;
     b.pt = Math.max(0, Math.min(b.rope.length, pt));
-    places.delete(f!); places.set(f!, pt);
+    putPlaces([[f!, pt]]); newPlaces.delete(f!); newPlaces.set(f!, pt);
     return true;
   });
 D('%save-place-record!', 'BUFFER LIMIT', "Remember BUFFER's point for the file of the current visit, write or command, as the most recently visited, keeping LIMIT files (Number(LIMIT), 0 when not a number; at most 5000). #f, recording nothing, outside such an event.",
   ([x, limit]: SchemeValue[]) => {
     const f = storeKey(x, '%save-place-record!'), b = x as EdBuffer;
     if (f === null || !Number.isSafeInteger(b.pt) || b.pt < 0 || b.pt > b.rope.length) return false;
-    places.delete(f); places.set(f, b.pt);
+    putPlaces([[f, b.pt]]); newPlaces.delete(f); newPlaces.set(f, b.pt);
     placesMax = limitOf(limit, 0);
     savePlaces(); return true;
   });
@@ -236,14 +263,18 @@ D('%recentf-record!', 'BUFFER LIMIT', 'Put the file of the current visit or writ
   ([x, limit]: SchemeValue[]) => {
     const f = storeKey(x, '%recentf-record!');
     if (f === null) return false;
-    recent = [f, ...recent.filter(x => x !== f)].slice(0, limitOf(limit, 300));
+    recentMax = limitOf(limit, 300);
+    recent = [f, ...recent.filter(x => x !== f)].slice(0, recentMax);
+    newRecent.delete(f); newRecent.add(f); forgotten.delete(f);
     saveRecent(); return true;
   });
 D('%recentf-cleanup!', '', 'Forget the recent files that no longer exist; remote files are kept. The number forgotten.', () => {
-  const was = recent.length, remote = (f: string) => !!H.remoteFiles?.isPath(f);
+  const was = recent, remote = (f: string) => !!H.remoteFiles?.isPath(f);
   if (fsys() && fsys()!.exists) recent = recent.filter(f => remote(f) || fsys()!.exists!(f));
   else { const all = new Set(Ed.Store.list()); recent = recent.filter(f => remote(f) || all.has(f)); }
-  saveRecent(); return was - recent.length;
+  const left = new Set(recent);
+  for (const f of was) if (!left.has(f)) { forgotten.add(f); newRecent.delete(f); }
+  saveRecent(); return was.length - recent.length;
 });
 
 /* The policy runs with BUFFER current. Whatever it raises, a quit too, is reported, and the visit, save, kill or
@@ -293,6 +324,38 @@ H.recentVisits = (verify = true) => {
   }
   return [...names];
 };
+H.recentProjects = (files, max) => {
+  const fs = Ed.host.files, root = L.get('project-root'), roots = new Set<string>();
+  const configured = typeof root === 'string' && root ? (fs && !H.remoteFiles?.isPath(root) ? fs.resolve(root) : root).replace(/\/?$/, '/') : '';
+  const repos = new Map<string, VcRepo | null>();
+  for (const f of files) {
+    const remote = H.remoteFiles?.isPath(f), path = fs && !remote ? fs.resolve(f) : f;
+    const slash = f.indexOf('/');
+    if (configured && path.startsWith(configured) && typeof root === 'string') roots.add(root);
+    else {
+      const dir = path.slice(0, path.lastIndexOf('/')) || '/';
+      let repo = repos.get(dir);
+      if (fs && !remote && repo === undefined) {
+        repo = Vc.repo(dir);
+        repos.set(dir, repo);
+      }
+      if (repo) {
+        const label = fs!.label(repo.root);
+        roots.add((label === '.' ? repo.root : label).replace(/\/?$/, '/'));
+      } else if (!remote && slash > 0 && !(fs && f.startsWith('~/'))) roots.add(f.slice(0, slash + 1));
+    }
+    if (roots.size === max) break;
+  }
+  return [...roots];
+};
+D('%known-projects', '', 'The projects of the recent files on this machine but the current one, a vector, the latest first; #f where Edwin has no files of a machine.', () => {
+  const fs = host.files, b = cur(), root = L.get('project-root');
+  if (!fs) return false;
+  const file = b.directory && !b.directory.served ? b.directory.dir.replace(/\/*$/, '/-') : b.shared ? null : b.file;
+  const [current] = typeof root === 'string' && root ? [root] : H.recentProjects!([fs.label(file ?? fs.cwd + '/-')], 1);
+  const name = (dir: string) => H.remoteFiles?.isPath(dir) ? dir : fs.resolve(dir).replace(/\/*$/, '/');
+  return H.recentProjects!(H.recentVisits!(false), Infinity).filter(dir => !current || name(dir) !== name(current));
+});
 /* Saved files, the most recently visited first and the rest by name. */
 H.recentFiles = () => {
   const all = Ed.Store.list(), left = new Set(all), out: string[] = [];
@@ -431,6 +494,21 @@ function projectScope(b: EdBuffer, checked = false): EdProjectScope {
   if (explicit || directory) return { kind: 'local', root: explicit ?? directory!.dir };
   const dir = b.file ? dirOf(files.resolve(b.file)) : null;
   return { kind: 'local', root: dir === files.cwd ? null : dir, discover: true };
+}
+
+/* The name of the directory a search of SCOPE goes through, short enough for a prompt. Above a local file that is the project the native scan finds by the
+   same rule (project_root in native/src/natives.rs). Like the scan, it stays off the editor thread. */
+async function searchedRoot({ root, discover }: EdProjectScope): Promise<string | null> {
+  const files = host.files, probe = files?.tree?.probe;
+  if (!discover || !probe) return root;
+  const start = trimDir(files!.resolve(root ?? files!.cwd)), home = files!.resolve('~');
+  const outside = (dir: string) => dir === '/' || (home + '/').startsWith(dir + '/');
+  const named = (dir: string) => dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir;
+  for (let dir = start; !outside(dir); dir = trimDir(dirOf(dir)!)) for (const marker of ['.git', '.jj']) {
+    const kind = (await probe(dir, marker)).entry?.kind;
+    if (kind === 'dir' || kind === 'file') return named(dir);
+  }
+  return outside(start) ? null : named(start);
 }
 
 async function savedProjectFiles(root: string | null, ctx: ProjectScanContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
@@ -1190,10 +1268,9 @@ Ed.blockingEditorPrimitive('%project-grep-edit-results!', 'STREAM', 'Publish an 
     const stream = args[0];
     return Ed.jobs.waitFor(actions(stream).edit(stream), () => Ed.viewStreams.release(stream));
   });
-D('%project-grep-root-label', '', 'Quoted name of the current search root, or #f.', () => {
-  const root = projectScope(cur()).root;
-  return root ? quoteGrepField(root) : false;
-});
+Ed.blockingEditorPrimitive('%project-searched-root', '', 'The name of the directory a project search or file list from this buffer goes through, or #f.',
+  async () => await searchedRoot(projectScope(cur())) ?? false);
+D('%project-grep-field', 'NAME', 'NAME quoted as in a project grep report.', ([name]: SchemeValue[]) => quoteGrepField(str(name)));
 D('%visit-grep-position', 'FILE LINE COL WINDOW RECORD', 'Visit FILE (including an unopened replica) at this explicit line and column.', ([file, line, col, window, record]: SchemeValue[]) => {
   const name = str(file), ln = L.S.int(line), column = L.S.int(col), w = E.sel!;
   if (window && window !== w) return grepStale();

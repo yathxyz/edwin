@@ -235,6 +235,28 @@ test('the stores keep their format: edwin:places maps a file to its 0-based poin
   assert.deepEqual(L.arr(ev('(recentf-list)')).slice(0, 2), ['fmt.txt', 'kept.txt']);
 });
 
+test('what another Edwin wrote to the stores stays there, but for the files forgotten here', async () => {
+  await fresh();
+  write('mine.txt', LINES); write('forgotten.txt', LINES); write('theirs.txt', LINES);
+  await visit('forgotten.txt');
+  await fresh();
+  host.storage.set('edwin:places', JSON.stringify({ ...places(), [abs('theirs.txt')]: 4 }));
+  host.storage.set('edwin:recentf', JSON.stringify([abs('theirs.txt'), ...recent()]));
+  await visit('mine.txt');
+  await keys('j');
+  await fresh();
+  assert.deepEqual(recent().slice(0, 3), [abs('mine.txt'), abs('theirs.txt'), abs('forgotten.txt')]);
+  assert.equal(places()[abs('theirs.txt')], 4); assert.equal(places()[abs('mine.txt')], 4);
+  assert.deepEqual(L.arr(ev('(recentf-list)')).slice(0, 2), ['mine.txt', 'theirs.txt']);
+  await visit('theirs.txt');
+  assert.equal(E.current.pt, 4, 'their place is known here');
+  fs.rmSync(abs('forgotten.txt'));
+  await keys('<cmd:recentf-cleanup>');
+  await fresh();
+  assert.equal(recent().includes(abs('forgotten.txt')), false);
+  assert.deepEqual(recent().slice(0, 2), [abs('theirs.txt'), abs('mine.txt')]);
+});
+
 test('kill-emacs after file visits flushes the stores', async () => {
   await fresh();
   write('quit.txt', LINES);

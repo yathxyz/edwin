@@ -14,7 +14,7 @@ Set `initial-scratch-message` to a string to put it in scratch at startup, or to
 `#f` to leave it empty. Startup settings do not replace scratch text or change
 its mode once the buffer has been edited, even if the edit was undone.
 
-Recent projects are inferred from recent visits, using repository roots where available. A configured `project-root` takes precedence for file finding and project search. Git status uses the Git repository around the working directory. On desktop, Edwin asks the configured `brain` program for today's agenda and next tasks in the background, with a one-second maximum. Missing, signed-out and timed-out Brain clients show only `Brain agenda unavailable.`
+Recent projects are inferred from recent visits, using repository roots where available. `SPC p p` lists all of them but the current one, the latest first. A configured `project-root` takes precedence for file finding and project search. Git status uses the Git repository around the working directory. On desktop, Edwin asks the configured `brain` program for today's agenda and next tasks in the background, with a one-second maximum. Missing, signed-out and timed-out Brain clients show only `Brain agenda unavailable.`
 
 Paste this into `init.scm` to move the project actions to the top, add a section of your own and omit Brain:
 

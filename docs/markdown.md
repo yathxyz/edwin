@@ -161,7 +161,8 @@ virtual name never opens a file. Signature help follows the typing caret.
 In the note or a focused excerpt, `completion-at-point` can apply a server's
 replacement, additional edits (for example an import), and snippet fields.
 Numbered snippet fields are prompted before any text is inserted; `$0` sets
-the final caret inside the expansion.
+the final caret inside the expansion. A function goes in with empty parentheses
+and asks for none of its parameters.
 Use `eglot-rename` for a rename confined to this block and `eglot-code-actions`
 for edit-only actions. Use `eglot-code-action-organize-imports` to request
 import organization from servers that offer it only when asked explicitly.

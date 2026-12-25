@@ -554,6 +554,16 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (interactive "<C>")
   (evil-set-marker char))
 
+(evil-define-command (evil-goto-last-change count)
+  "Go to an older place in this buffer's list of changes (g;)."
+  (interactive "<c>")
+  (goto-char (%change-position (- (or count 1)))))
+
+(evil-define-command (evil-goto-last-change-reverse count)
+  "Go to a newer place in this buffer's list of changes (g,)."
+  (interactive "<c>")
+  (goto-char (%change-position (or count 1))))
+
 (evil-define-motion (evil-goto-mark char)
   "Move to mark CHAR (`).  `` goes back to where the last jump started."
   (interactive "<C>") #:jump
@@ -1190,12 +1200,28 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 
 ;;;; Buffers, files and help
 
-(evil-define-command (evil-write file force)
-  "Save the buffer, or write a copy to FILE (:w)."
+(define (evil--write-to-command beg end command)
+  "Give the text from BEG to END to the shell line COMMAND, where the word % is this buffer's file, and show its output."
+  (shell-command-on-region
+   beg end
+   (regexp-replace (regexp "(^|\\s)%(?=\\s|$)") command
+                   (lambda (word before)
+                     (let ((name (or (buffer-file-name) (user-error "E499: No file name for %"))))
+                       (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
+
+(evil-define-command (evil-write file force #!optional beg end)
+  "Save the buffer, or write a copy to FILE (:w).
+With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
-  (interactive "<f><!>")
-  (cond (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
+  (interactive "<f><!><%>")
+  (cond ((and file (string-prefix? "!" file))
+         (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+        (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
         ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))
+        ((%own-init-file)
+         => (lambda (init)
+              (user-error "~a is Edwin's own; put your settings in ~a (:e ~a), which runs after it"
+                          (buffer-name) init init)))
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
@@ -1222,6 +1248,10 @@ Type :q! to explicitly discard unsaved changes."
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
         (else (kill-buffer))))
+
+(define-command (evil-switch-to-last-file)
+  "Go to the file shown here before this one (C-^ and :e #)."
+  (switch-to-buffer (or (%last-file-buffer) (user-error "E23: No alternate file"))))
 
 (define-command (evil-window-prev)
   "Select the previous window (C-w W)."
@@ -1313,10 +1343,11 @@ Nothing is saved: git and other callers read the status as \"abort\"."
       (message "Edwin lives in this page; close the tab to leave")))
 
 (evil-define-command (evil-edit file force)
-  "Visit FILE (:e).  With no FILE, reload this buffer's file; :e! drops changes."
+  "Visit FILE (:e), or with # the last file.  With no FILE, reload this buffer's file; :e! drops changes."
   #:no-repeat
   (interactive "<f><!>")
-  (cond (file (find-file file))
+  (cond ((equal? file "#") (evil-switch-to-last-file))
+        (file (find-file file))
         ((not (buffer-file-name)) (user-error "E32: No file name"))
         ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
@@ -1418,14 +1449,16 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 
 STATES   Normal: keys are commands.  i a I A o O: Insert state; ESC back.
          v V C-v: Visual (characters, lines, block).  R: Replace.
-         C-z: Emacs state, plain Emacs keys; C-z again returns.
+         C-z: Emacs state, plain Emacs keys; C-z again returns.  Where C-z
+         suspends (a terminal), M-x evil-emacs-state goes there.
 
 MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          gg G :N   f F t T ; ,   %   { }   H M L   + - RET _
          C-d C-u C-f C-b  C-e C-y  zz zt zb    `a 'a ``  C-o TAB
+         g; g, places of changes   gf file named at point   C-^ last file
          A number first repeats a motion: 3w, 5j, 2fx.
 
-SEARCH   /re ?re n N * #     Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
+SEARCH   /re ?re n N * # gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
          :noh hides the highlight.  Smart case unless you :set noic.
 
 OPERATORS take a motion or text object, or act on a selection:
@@ -1457,7 +1490,8 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
          :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
          :tabrename [name]  :tabundo
 
-EX       :w [file]  :q[!]  :wq  :x  :e file  :e!  :sav file  :r file
+EX       :w [file]  :w !cmd  :q[!]  :wq  :x  :e file  :e!  :e #  :sav file
+         :r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :sort :normal :noh
@@ -1539,7 +1573,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("wa[ll]" . evil-write-all) ("qa[ll]" . evil-quit-all) ("wqa[ll]" . evil-save-and-quit-all) ("xa[ll]" . evil-save-and-quit-all)
    ("cq[uit]" . evil-quit-all-with-error-code) ("quita[ll]" . evil-quit-all)
    ("e[dit]" . evil-edit) ("ene[w]" . evil-new-buffer) ("sav[eas]" . evil-save-as) ("r[ead]" . evil-read)
-   ("so[urce]" . evil-source) ("f[ile]" . evil-file-info)
+   ("so[urce]" . evil-source) ("f[ile]" . evil-file-info) ("pw[d]" . evil-ex-print-directory) ("mak[e]" . evil-ex-make)
    ("b[uffer]" . evil-buffer) ("bn[ext]" . evil-next-buffer) ("bp[revious]" . evil-prev-buffer) ("bN[ext]" . evil-prev-buffer)
    ("bd[elete]" . evil-delete-buffer) ("ls" . list-buffers) ("buffers" . list-buffers) ("files" . list-buffers)
    ("s[ubstitute]" . evil-ex-substitute) ("&" . evil-ex-repeat-substitute) ("&&" . evil-ex-repeat-substitute)
@@ -1599,6 +1633,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "v" 'evil-visual-char         "V" 'evil-visual-line          "C-v" 'evil-visual-block
   "K" 'evil-lookup
   "] b" 'evil-next-buffer       "[ b" 'evil-prev-buffer
+  "C-^" 'evil-switch-to-last-file  "C-6" 'evil-switch-to-last-file
+  "g f" 'evil-find-file-at-point
   "C-w s" 'split-window-below   "C-w v" 'split-window-right
   "C-w c" 'delete-window        "C-w q" 'evil-quit
   "C-w o" 'delete-other-windows "C-w n" 'evil-window-new
@@ -1616,9 +1652,11 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-w >" 'evil-window-increase-width   "C-w <" 'evil-window-decrease-width
   "C-w =" 'balance-windows
   "C-w u" 'winner-undo          "C-w C-r" 'winner-redo
-  "C-z" 'evil-emacs-state)
+  "C-z" 'evil-emacs-state
+  "ESC" 'evil-force-normal-state)
 
 (define-key evil-operator-state-map "i" evil-inner-text-objects-map)
+(define-key evil-operator-state-map "g n" 'evil-next-match)
 (define-key evil-operator-state-map "z" 'evil-snipe-s)
 (define-key evil-operator-state-map "Z" 'evil-snipe-S)
 (define-key evil-operator-state-map "a" evil-outer-text-objects-map)
@@ -1643,6 +1681,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "i" 'evil-insert          "a" 'evil-append
   "I" 'evil-insert-line     "A" 'evil-append-line
   "o" 'evil-open-below      "O" 'evil-open-above
+  "g ;" 'evil-goto-last-change "g ," 'evil-goto-last-change-reverse
+  "g n" 'evil-select-next-match
   "g i" 'evil-insert-resume "R" 'evil-enter-replace-state
   "g t" 'evil-tab-next      "g T" 'tab-previous
   "d" 'evil-delete          "c" 'evil-change          "y" 'evil-yank
@@ -1666,8 +1706,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "g v" 'evil-visual-restore
   "g a" 'what-cursor-position
   "C-a" 'evil-increment       "g =" 'evil-increment       "g -" 'evil-decrement
-  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving
-  "ESC" 'evil-force-normal-state)
+  "Z Z" 'evil-save-modified-and-close  "Z Q" 'evil-quit-without-saving)
 
 (evil--bind evil-visual-state-map
   "ESC" 'evil-exit-visual-state  "C-g" 'evil-exit-visual-state
@@ -1682,6 +1721,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "r" 'evil-replace-region  "J" 'evil-join-lines
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)
+(define-key evil-visual-state-map "g n" 'evil-next-match)
 (define-key evil-visual-state-map "a" evil-outer-text-objects-map)
 
 (evil--bind evil-insert-state-map
@@ -1737,6 +1777,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-k" 'git-status-previous-section
   "g j" 'git-status-next-sibling
   "g k" 'git-status-previous-sibling
+  "?" 'git-status-help
   "q" 'quit-window)
 ;; s, u and x stage, unstage and discard the file, hunk or part at point, and
 ;; in Visual state the lines selected within one hunk: bound in Visual state

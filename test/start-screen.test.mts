@@ -119,6 +119,22 @@ test('Enter on a recent project opens the scoped project picker and visits the s
   L.set('project-root', false);
 });
 
+test('SPC p p lists the projects of the recent files but the current one, the latest first', async () => {
+  show(['/w/beta/last.txt', '/w/alpha/deep/first.txt', '/w/alpha/older.txt']);
+  const listed = async () => {
+    Ed.feedKey('<cmd:project-switch-project>'); await Ed.whenIdle();
+    const names = Ed.miniCandidates();
+    await key('C-g');
+    return names;
+  };
+  assert.deepEqual(await listed(), ['beta/', 'alpha/', '/']);
+  await Ed.visit('alpha/older.txt');
+  assert.deepEqual(await listed(), ['beta/', '/']);
+  L.set('project-root', 'beta/');
+  try { assert.deepEqual(await listed(), ['alpha/', '/']); }
+  finally { L.set('project-root', false); }
+});
+
 test('an empty available agenda is distinct from an unavailable Brain', async () => {
   agenda = Promise.resolve(json({ from: HOST_DATE, days: 1, dated: [], overdue: [], next: [] }));
   const screen = show([]);

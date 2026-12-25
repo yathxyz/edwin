@@ -42,7 +42,11 @@
     (string-append dir (if (or (string-null? dir) (string-suffix? "/" dir)) "" "/") "journal/" day ".md")))
 
 (define-command (journal-today)
-  "Open today's Markdown journal file on this frame's file backend."
+  "Open today's Markdown journal file on this frame's file backend, making its directory when it is missing."
   (interactive)
-  (find-file (journal-file-name (journal-day-string))))
+  (let* ((file (journal-file-name (journal-day-string))) (dir (file-path-parent file))
+         (fs (guard (e (#t #f)) (file-backend dir)))) ; a host without directories needs none
+    (when (and fs (not (file-directory? fs dir))) (file-mkdir! fs dir))
+    (find-file file)))
+(set-command-cooperative! 'journal-today)
 (put 'journal-today 'evil-repeat 'abort)

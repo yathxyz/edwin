@@ -1,0 +1,111 @@
+// What a hand trained by Vim types without thinking, on the Node host with real files.
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { excerptFixture } from './excerpt-fixture.mts';
+import { freshFrame } from './frame-runtime.mts';
+
+const { ed, Ed, E, L, ev, files } = await excerptFixture({ checkedFiles: true });
+const keys = ed.keys, type = ed.type;
+const open = (name: string, text?: string) => {
+  const file = files.resolve(name);
+  if (text !== undefined) writeFileSync(file, text);
+  const b = L.call('find-file', [file]);
+  Ed.setWindowBuffer(b); ev('(evil-normal-state)');
+  return b;
+};
+const rest = () => E.current.text.slice(E.current.pt);
+
+test('ESC in a help or list buffer cancels and is no prefix; a real Meta key stays one', async () => {
+  const file = open('escape.txt', 'text\n');
+  ev('(define-command (test-meta) (message "meta")) (global-set-key "M-s-e" \'test-meta)');
+  for (const list of ['list-buffers', 'evil-ex-registers']) {
+    await keys(`<cmd:${list}>`);
+    const b = E.current;
+    assert.notEqual(b, file); assert.equal(ev('(evil-motion-state?)'), true);
+    await keys('2 ESC');
+    assert.equal(E.echo, ''); assert.equal(E.countStr, '');
+    assert.equal(E.current, b); assert.equal(ev('(evil-motion-state?)'), true);
+    await keys('ESC : r e g RET');
+    assert.match(E.current.text, /^Type Name Content/, E.echo);
+    if (list === 'evil-ex-registers') assert.equal(E.current, b);
+    await keys('M-s-e'); assert.equal(E.echo, 'meta');
+    Ed.setWindowBuffer(file);
+  }
+});
+
+test('C-^, C-6 and :e # go to the last file, past lists; with none there is E23', async () => {
+  const one = open('one.txt', 'one\n'), two = open('two.txt', 'two\n');
+  await keys('C-^'); assert.equal(E.current, one);
+  await keys('C-^'); assert.equal(E.current, two);
+  Ed.setWindowBuffer(Ed.getBufferCreate('*list*')); Ed.setWindowBuffer(two);
+  await keys('C-6'); assert.equal(E.current, one);
+  await type(':e #\n'); assert.equal(E.current, two);
+  await type(':pwd\n'); assert.equal(E.echo, files.cwd);
+  assert.equal(files.exists(files.resolve('#')), false);
+});
+
+test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {
+  mkdirSync(files.resolve('src'));
+  writeFileSync(files.resolve('src/part.h'), 'beside\n'); writeFileSync(files.resolve('top.txt'), 'top\n');
+  const b = open('src/main.c', '#include "part.h"\nsee top.txt, or none.txt:3\n');
+  await keys('w w g f'); assert.equal(E.current.text, 'beside\n', E.echo);
+  await keys('C-o'); assert.equal(E.current, b);
+  await keys('j 0 w g f'); assert.equal(E.current.text, 'top\n', E.echo);
+  await keys('C-o'); assert.equal(E.current, b);
+  await keys('$ g f'); assert.equal(E.current, b); assert.match(E.echo, /^E447: Can't find file "3"/);
+  await keys('T n h g f'); assert.match(E.echo, /none\.txt/);
+});
+
+test('g; and g, walk the places of the changes, one for changes near each other', async () => {
+  const b = open('changes.txt', 'a one\nb two\nc three\nd four\n');
+  await keys('g ;'); assert.match(E.echo, /^E664/);
+  await keys('x G'); await keys('A ! ESC'); await keys('A ? ESC'); await keys('g g j 0 x');
+  assert.equal(b.text, ' one\n two\nc three\nd four!?\n');
+  await keys('G g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 4);
+  await keys('g ;'); assert.equal(Ed.lineNo(b.rope, b.pt), 1);
+  await keys('g ;'); assert.match(E.echo, /^E662/);
+  await keys('2 g ,'); assert.equal(Ed.lineNo(b.rope, b.pt), 2);
+  await keys('g ,'); assert.match(E.echo, /^E663/);
+});
+
+test('cgn changes the match at point or the next one, . the one after; dgn deletes it, gn selects it', async () => {
+  const b = open('next.txt', 'cat dog cat dog cat\n');
+  await type('/dog\n'); await keys('g g 0');
+  await keys('c g n'); await type('hen'); await keys('ESC');
+  assert.equal(b.text, 'cat hen cat dog cat\n');
+  await keys('.'); assert.equal(b.text, 'cat hen cat hen cat\n');
+  await keys('u u 0 w l d g n'); assert.equal(b.text, 'cat  cat dog cat\n');
+  await keys('g n'); assert.equal(ev('(evil-visual-state?)'), true);
+  await keys('d'); assert.equal(b.text, 'cat  cat  cat\n');
+  await keys('g n'); assert.match(E.echo, /^E486/);
+});
+
+test('C-o comes back from a note link and from a block reference', async () => {
+  const target = open('Target.md', '# Target\n\nfirst para\n');
+  const from = open('from.md', 'one\ntwo\nsee [[Target]]\nthen ((Target ¶1))\n');
+  for (const word of ['[[Target', '((Target']) {
+    const at = from.pt = from.text.indexOf(word) + 3;
+    await keys('RET'); assert.equal(E.current, target, E.echo);
+    await keys('C-o');
+    assert.equal(E.current, from); assert.equal(from.pt, at);
+  }
+});
+
+test('notes-tasks with nothing to show says what a task is', async () => {
+  ev(`(for-each (lambda (name) (unless (bound? name) (global-set! name (lambda args '()))))
+         '(notes-backlinks notes-grep notes-tasks notes-rebuild notes-find))`);
+  L.call('%install-local-note-commands', []);
+  await keys('<cmd:notes-tasks>');
+  assert.equal(E.current.name, '*Notes Tasks*'); assert.match(E.current.text, /^No tasks\..*- \[ \] TODO/);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`the welcome names a key that toggles Emacs keys, also where C-z suspends (${mode})`, async () => {
+  for (const suspends of [false, true]) {
+    const { Ed, EdHost, L } = freshFrame(mode);
+    if (suspends) Ed.hooks.beforeUserInit = () => L.evalText(`(for-each (lambda (m) (define-key m "C-z" 'suspend-frame)) (list evil-normal-state-map evil-motion-state-map))`);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    assert.match(Ed.getBuffer('*Messages*').text, suspends ? /; M-x evil-toggle-emacs-state toggles Emacs keys/ : /; C-z toggles Emacs keys/);
+  }
+});

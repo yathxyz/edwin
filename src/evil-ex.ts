@@ -275,6 +275,22 @@ D('evil-ex-command', 'NAME [INVOCATION?]', 'Look up Ex NAME. With INVOCATION?, r
 D('evil-ex-name', '', 'The active Ex invocation name or #f.', () => E.ex?.name ?? false);
 D('evil-ex-argument', '', 'Argument of the active Ex invocation or #f.', () => E.ex?.arg ?? false);
 D('evil-ex-bang?', '', 'Does the active Ex invocation have a bang?', () => !!E.ex?.bang);
+CMD('evil-ex-print-directory', '', '', 'Show the directory relative file names start from (:pwd).', () => {
+  Ed.message(Ed.host.files?.cwd ?? signal('user-error', 'No working directory here'));
+});
+/* As Vim's path of "." and "": beside this file, then in the working directory. A dot or comma that ends a
+   sentence is not in the name when no such file exists. */
+CMD('evil-find-file-at-point', '', '', 'Visit the file whose name is at point or next on this line (gf).', async () => {
+  const b = cur(), start = bol(b.rope, b.pt), line = b.rope.slice(start, eol(b.rope, b.pt));
+  const name = [...line.matchAll(/[\p{L}\p{N}/.\-_+,#$%~=@]+/gu)].find(m => start + m.index + m[0].length > b.pt)?.[0];
+  if (!name) return signal('user-error', 'E446: No file name under cursor');
+  const beside = L.call('buffer-directory', [b]);
+  const dirs = /^(\/|~\/)/.test(name) || typeof beside !== 'string' ? [''] : [beside.replace(/\/*$/, '/'), ''];
+  for (const n of new Set([name, name.replace(/[.,]+$/, '')])) for (const dir of dirs)
+    if (n && truthy(await L.call('file-exists-p', [dir + n]))) return await Ed.callWithEditorIO(intern('find-file'), [dir + n]);
+  return signal('user-error', `E447: Can't find file "${name}" in path`);
+});
+put('evil-find-file-at-point', 'evil-jump', true);
 function exCompleter(text: string) {
   const m = /^(\s*(?:%|'<,'>|[.$\d,;+\-]*)\s*)([a-zA-Z]*)(!?)(\s+(.*))?$/.exec(text);
   if (!m) return [];
