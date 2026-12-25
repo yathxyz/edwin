@@ -92,6 +92,19 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.lines().filter(l => l.startsWith('▸')).length, 3, 'the empty prompt has its sign too');
   });
 
+  test(`${mode}: a name cut to its most leaves no half of an emoji`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'n'.repeat(59) + '🙂 made up' });
+      tree.head = { ...tree.head, name: 'n'.repeat(511) + '🙂 made up' };
+      tree.you('Go');
+      return tree;
+    }, 'nnnn');
+    assert.equal(s.E.current.name, `*Agent ${'n'.repeat(59)}*`);
+    s.L.evalText("(define cut-page #f) (agent-read-later (agent-tree--agent (agent-tree--here)) '((children . 0)) (lambda (page) (set! cut-page page)))");
+    await s.settle(); await s.settle();
+    assert.equal((s.L.evalText('cut-page') as Runtime)[5][0], 'n'.repeat(511));
+  });
+
   test(`${mode}: calls, failures and what the model had are cut at the window's edge in wide letters too`, async t => {
     const letters = ['漢字', '한글', 'かな', '🙂', 'plain '], long = (l: string) => l.repeat(200);
     const s = await open(t, mode, hub => {
