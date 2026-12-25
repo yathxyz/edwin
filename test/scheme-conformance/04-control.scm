@@ -37,3 +37,8 @@
   (let ((p (make-parameter 'outside)))
     (guard (e ((eq? (p) 'outside) 'outside) (else 'inside))
       (parameterize ((p 'inside)) (raise 'test)))))
+(check "parameterize changes nothing when a converter raises" '(raised outside outside)
+  (let* ((p (make-parameter 'outside))
+         (q (make-parameter 'outside (lambda (x) (if (eq? x 'bad) (raise 'raised) x))))
+         (r (guard (e (#t e)) (parameterize ((p 'inside) (q 'bad)) 'entered))))
+    (list r (p) (q))))

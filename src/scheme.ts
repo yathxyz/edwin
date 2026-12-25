@@ -2019,9 +2019,9 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const bs = arr(a[0]).map(b => { const bb = arr(b); return [comp(bb[0], scope, false), comp(bb[1], scope, false)]; });
       const run = body((x.cdr as Pair).cdr, scope, false);
       return env => {
-        const ps = bs.map(([pc, vc]): [Param, SchemeValue] => { const p = pc(env); if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize'); return [p, vc(env)]; });
+        const ps = bs.map(([pc, vc]): [Param, SchemeValue] => { const p = pc(env); if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize'); const v = vc(env); return [p, p.converter ? callProc(p.converter, [v]) : v]; });
         const old = ps.map(([p]) => p.value);
-        for (const [p, v] of ps) p.value = p.converter ? callProc(p.converter, [v]) : v;
+        for (const [p, v] of ps) p.value = v;
         try { return run(env); } finally { ps.forEach(([p], i) => { p.value = old[i]; }); }
       };
     }
@@ -3026,11 +3026,12 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         for (const [pc, vc] of bs) {
           const p = pc.d ? pc(env) : yield* pc(env);
           if (!(p instanceof Param)) throw typeErr('parameter', p, 'parameterize');
-          ps.push([p, vc.d ? vc(env) : yield* vc(env)]);
+          const v = vc.d ? vc(env) : yield* vc(env);
+          ps.push([p, p.converter ? yield* applyG(p.converter, [v]) : v]);
         }
         const dyn = TS.dyn, base = dyn.length;
         try {
-          for (const [p, v] of ps) { const nv = p.converter ? yield* applyG(p.converter, [v]) : v; dyn.push(p, p.value, nv); p.value = nv; }
+          for (const [p, v] of ps) { dyn.push(p, p.value, v); p.value = v; }
           return run.d ? run(env) : yield* run(env);
         }
         finally { for (let i = dyn.length - 3; i >= base; i -= 3) (dyn[i] as Param).value = dyn[i + 1]; dyn.length = base; }
