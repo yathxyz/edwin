@@ -807,18 +807,22 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
 D('evil-visual-range', '[KEEP]', 'Selection as (BEG END TYPE). Leave Visual state unless KEEP is true.', ([keep]: SchemeValue[]) => {
   const [s, e, t] = visualRange(cur(), !truthy(keep)); return L.list(s + 1, e + 1, intern(t));
 });
-D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE. Return RANGE.', ([r]: SchemeValue[]) => {
+D('evil--left-selection-start', '', 'Start of the selection this command took from Visual state, or #f.', () => {
+  const b = cur();
+  return leftVisual?.b === b && b.marks['<']! + 1;
+});
+D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE, a list (BEG END TYPE [ALONE]); with ALONE, select RANGE only. Return RANGE.', ([r]: SchemeValue[]) => {
   const b = cur(), a = arr(r);
   if (stateOf(b) !== 'visual' || a.length < 2) return r;
   let s = (a[0] as number) - 1, e = (a[1] as number) - 1;
   const type = a[2] instanceof Sym ? a[2].name : 'exclusive';
-  if (e <= s) return r;
-  const single = b.mark === b.pt;
-  if (!single) { s = Math.min(s, b.mark!, b.pt); e = Math.max(e, graphemeEdge(b, Math.max(b.mark!, b.pt), true)); }
   /* The selection takes the object's type, so a( from linewise Visual selects the list, not its lines. */
-  if (type === 'line') b.visual = 'line';
-  else if (b.visual === 'line') b.visual = 'char';
-  b.mark = graphemeEdge(b, s, false); b.pt = graphemeEdge(b, Math.max(s, e - 1), false); E.keepMark = true;
+  b.visual = type === 'line' ? 'line' : 'char';
+  if (e <= s) return r;
+  const single = b.mark === b.pt, backward = b.pt < b.mark!;
+  if (!single && a.length < 4) { s = Math.min(s, b.mark!, b.pt); e = Math.max(e, graphemeEdge(b, Math.max(b.mark!, b.pt), true)); }
+  const first = graphemeEdge(b, s, false), last = graphemeEdge(b, Math.max(s, e - 1), false);
+  [b.mark, b.pt] = backward ? [last, first] : [first, last]; E.keepMark = true;
   return r;
 });
 
@@ -1171,7 +1175,9 @@ H.postCommand = (def, b, failed) => {
   if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
     const c = E.dotCand; E.dotCand = null;
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
-    if (!failed && !abort && (replay || c.keys.length) && Ed.changedSince(c.buf, c.startVer)) E.dotLast = replay ?? finishDot(c);
+    // An operator, or ~, is repeated also when it found nothing to change here.
+    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
+    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
   }
   // A refused command did not place point. In particular a layout restore that
   // lost its buffer during a prompt must not normalize the old window's point.
@@ -1182,10 +1188,10 @@ H.postCommand = (def, b, failed) => {
   E.blockCols = null;
   E.countStr = ''; E.register = null;
 };
-CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change.', ([count]: SchemeValue[]) => {
+CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change, unless it was made in Visual state.', ([count]: SchemeValue[]) => {
   const d = E.dotLast as EvilDot;
   if (!d) signal('user-error', 'Nothing to repeat');
-  const n = count === false ? d.count : count as number;
+  const n = count === false || d.vis ? d.count : count as number;
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
   const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };

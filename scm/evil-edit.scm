@@ -39,6 +39,51 @@
                       (else (let ((before (and (> beg lo) (blank? (- beg 1)) (start-of-run beg))))
                               (list (if (and before (> before lo)) before beg) stop 'exclusive))))))))))))
 
+;; In Visual state an object that is selected already is followed by the next one, on the side of point.
+(define (evil--more-words count big outer)
+  "The characters selected and COUNT more words, or #f if the word at point is not selected as a whole."
+  (and (eq? (evil-visual-kind) 'char) (not (= (mark) (point)))
+       (let* ((range (evil-visual-range #t)) (beg (car range)) (end (cadr range))
+              (p (point)) (back? (< p (mark)))
+              (lo (max (point-min) (line-beginning-position)))
+              (hi (min (point-max) (text--content-end (line-end-position))))
+              (left (evil--class-run-boundary (+ p 1) lo big)) (right (evil--class-run-boundary p hi big))
+              (edge? (lambda (p) (if back? (<= p lo) (>= p hi))))
+              (blank? (lambda (p) (= (evil--cls (if back? (- p 1) p) big) 0)))
+              (run (lambda (p) (evil--class-run-boundary p (if back? lo hi) big))))
+         (and (<= beg left) (>= end right)
+              (not (and outer (= beg left) (= end right))) ; aw first takes the blanks beside the word
+              (let loop ((n count) (stop (if back? beg end)))
+                (if (or (= n 0) (edge? stop))
+                    (if back? (list stop end 'exclusive) (list beg stop 'exclusive))
+                    (let ((next (run stop)))
+                      (loop (- n 1)
+                            (if (and outer (not (edge? next)) (or (blank? stop) (blank? next)))
+                                (run next)
+                                next)))))))))
+
+(define (evil--word-text-object count big outer)
+  (or (evil--more-words (or count 1) big outer) (evil--word-object count big outer)))
+
+(define (evil--more-paragraphs count outer)
+  "The lines selected and COUNT more paragraphs, or #f if the one at point is not selected as a whole."
+  (and (eq? (evil-visual-kind) 'line)
+       (let* ((range (evil-visual-range #t)) (beg (car range)) (end (cadr range))
+              (back? (< (point) (mark))) (here (evil--paragraph 1 #f)))
+         (and (<= beg (car here)) (>= end (cadr here))
+              (not (and outer (= beg (car here)) (= end (cadr here))))
+              (save-excursion
+                (goto-char (if back? beg end))
+                (dotimes (_ (if outer (* 2 count) count))
+                  (let* ((edge? (if back? bobp eobp))
+                         (blank? (lambda () (save-excursion (when back? (forward-line -1)) (evil--blank-line?))))
+                         (kind (blank?)))
+                    (while (and (not (edge?)) (eq? (blank?) kind)) (forward-line (if back? -1 1)))))
+                (if back? (list (point) end 'line) (list beg (point) 'line)))))))
+
+(define (evil--paragraph-text-object count outer)
+  (or (evil--more-paragraphs (or count 1) outer) (evil--paragraph count outer)))
+
 (define (evil--block-text rows)
   (string-join (map (lambda (r) (buffer-substring (car r) (cdr r))) rows) "\n"))
 
@@ -192,23 +237,28 @@
               (let ((r (evil--pair-object open close 1 outer)))
                 (and r (>= (car r) at) r))))))
 
+(define (evil--alone range)
+  "RANGE as an object that takes the place of the selection in Visual state."
+  (and range (append range '(alone))))
+
 (define (evil--pair-text-object open close count outer)
   (let* ((count (or count 1)) (mark (mark))
          (r (or (evil--pair-object open close count outer)
                 (evil--next-pair-object open close count outer))))
-    (if (and r mark (evil-visual-state?) (not (= mark (point))))
-        (let* ((range (evil-visual-range #t))
-               (line? (eq? (caddr range) 'line))
-               (beg (if line? (car range) (min mark (point))))
-               (end (if line? (cadr range) (+ (max mark (point)) 1))))
-          (let scan ((n 1))
-            (let ((q (evil--pair-object open close n outer)))
-              (and q
-                   (if (and (<= (car q) beg) (>= (cadr q) end)
-                            (or (< (car q) beg) (> (cadr q) end)))
-                       (if (= count 1) q (evil--pair-object open close (+ n count -1) outer))
-                       (scan (+ n 1)))))))
-        r)))
+    (evil--alone
+     (if (and r mark (evil-visual-state?) (not (= mark (point))))
+         (let* ((range (evil-visual-range #t))
+                (line? (eq? (caddr range) 'line))
+                (beg (if line? (car range) (min mark (point))))
+                (end (if line? (cadr range) (+ (max mark (point)) 1))))
+           (let scan ((n 1))
+             (let ((q (evil--pair-object open close n outer)))
+               (cond ((not q) r) ; no pair around the selection: the one at point, or after it
+                     ((and (<= (car q) beg) (>= (cadr q) end)
+                           (or (< (car q) beg) (> (cadr q) end)))
+                      (if (= count 1) q (evil--pair-object open close (+ n count -1) outer)))
+                     (else (scan (+ n 1)))))))
+         r))))
 
 (define (evil--quote-object quote-char outer)
   (let ((pair (quote-pair-at quote-char (point))))
@@ -223,6 +273,13 @@
                        (goto-char a)
                        (skip-chars-backward " \t" (max (point-min) (line-beginning-position)))
                        (list (point) (+ z 1) 'exclusive)))))))))
+
+(define (evil--quote-text-object quote-char outer)
+  (let ((r (evil--quote-object quote-char outer)) (mark (mark)))
+    ;; A selection with the whole string in it stays as it is.
+    (if (and r mark (evil-visual-state?) (<= (min mark (point)) (car r)) (>= (+ (max mark (point)) 1) (cadr r)))
+        r
+        (evil--alone r))))
 
 ;;;; Operators
 
@@ -241,12 +298,12 @@
   #:no-repeat
   (interactive "<R><x>")
   (evil--yank beg end type register)
-  (if (eq? type 'line)
-      (when (< beg (line-beginning-position))
-        (let ((col (current-column)))
-          (goto-char beg)
-          (move-to-column col)))
-      (goto-char beg)))
+  (cond ((not (eq? type 'line)) (goto-char beg))
+        ((evil--left-selection-start) => goto-char)
+        ((< beg (line-beginning-position))
+         (let ((col (current-column)))
+           (goto-char beg)
+           (move-to-column col)))))
 
 (evil-define-operator (evil-delete beg end type register)
   "Delete the text from BEG to END, saving it in REGISTER (d)."
@@ -494,5 +551,6 @@ On whole lines the first line and its indentation stay."
   (interactive "<c>")
   (let ((beg (point)) (end (evil--characters-end count)))
     (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
+(put 'evil-invert-char 'evil-operator #t)
 
 (provide 'evil-edit)
