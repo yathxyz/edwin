@@ -323,6 +323,15 @@ test('an answer that is complete stays where it is in the chat, so that its read
   assert.match((await frame.open(id)).text!, /\nAssistant:\nRecorded reply\n$/);
 });
 
+test('a chat shows its new summary, also when that shares half an emoji with what it replaces', async t => {
+  const c = await connect(t), id = value(await c.call('ai-chat-new-view', ['Emoji']));
+  for (const [first, summary] of [['one 🤔', 'both 🔔'], ['first', 'both 😀'], ['second', 'both 😁']]) {
+    await form(c, `(let* ((s (ai-chat-session)) (cut (ai-append! s 'message (ai-message 'user ${q(first)}))))
+      (ai-append! s 'message (ai-message 'user "kept")) (ai-compact! s cut ${q(summary)}))`, id);
+    assert.equal((await c.open(id)).text, `AI chat — Emoji\n\nContext:\n${summary}\n\nYou:\nkept\n`);
+  }
+});
+
 test('a frame is told how its gptel request ended, also when it failed', async t => {
   const frame = await connect(t, 'frame'), other = await connect(t, 'frame');
   fs.writeFileSync(note('asked.txt'), 'Say hello');
