@@ -364,6 +364,13 @@ On whole lines the first line and its indentation stay."
        (apply-buffer-edits! (list->vector edits) target)
        (goto-char (caar rows))))))
 
+(define (evil--mark-change beg end change)
+  "Run CHANGE on the text from BEG to END, and set the marks [ and ] to its first and last character."
+  (let ((stop (copy-marker end)))
+    (change)
+    (evil--publish-range-markers! beg (max beg (- (marker-position stop) 1)))
+    (set-marker stop #f)))
+
 (define (evil--shift beg end count right #!optional type)
   "Shift the lines or block from BEG to END by COUNT steps of evil-shift-width."
   (let ((columns (* (or count 1) evil-shift-width (if right 1 -1))))
@@ -375,12 +382,12 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-shift-right beg end type count)
   "Indent the lines from BEG to END by evil-shift-width columns (>)."
   (interactive "<R><c>")
-  (evil--shift beg end count #t type))
+  (evil--mark-change beg end (lambda () (evil--shift beg end count #t type))))
 
 (evil-define-operator (evil-shift-left beg end type count)
   "Remove evil-shift-width columns of indentation from the lines (<)."
   (interactive "<R><c>")
-  (evil--shift beg end count #f type))
+  (evil--mark-change beg end (lambda () (evil--shift beg end count #f type))))
 
 (evil-define-operator (evil-indent beg end type)
   "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
@@ -422,8 +429,10 @@ On whole lines the first line and its indentation stay."
           '(evil-fill evil-fill-and-keep-point))
 
 (define (evil--case beg end type convert)
-  (if (eq? type 'block) (evil--transform-block beg end convert)
-      (case--region beg end convert beg)))
+  (evil--mark-change beg end
+                     (lambda ()
+                       (if (eq? type 'block) (evil--transform-block beg end convert)
+                           (case--region beg end convert beg)))))
 
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."
@@ -559,13 +568,17 @@ On whole lines the first line and its indentation stay."
           (delete-region (point) (save-excursion (skip-chars-forward " \t") (point)))
           (evil-newline-and-indent)
           (when (evil--blank-line?) (delete-region (line-beginning-position) (point))))
-        (begin (insert (make-string n char)) (backward-char 1)))))
+        (let ((beg (point)))
+          (insert (make-string n char))
+          (evil--publish-range-markers! beg (- (point) 1))
+          (backward-char 1)))))
 
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
   (let ((beg (point)) (end (evil--characters-end count)))
-    (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
+    (evil--mark-change beg end
+                       (lambda () (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))))
 (put 'evil-invert-char 'evil-operator #t)
 
 (provide 'evil-edit)

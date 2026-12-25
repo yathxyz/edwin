@@ -648,6 +648,35 @@ const CAUSES: Record<string, Row[]> = {
     ['a‸b cd ef⏎gh ij kl⏎', ': g / . / n o r m SPC f SPC ; r _ RET', 'ab cd_ef⏎gh ij‸_kl⏎'],
     ['a‸b cd⏎gh ij⏎', ': g / . / n o r m SPC W y w 0 P RET', 'cdab cd⏎i‸jgh ij⏎', { register: ['"', ['ij', 'char']] }],
   ],
+  'the mark ] after a delete is where the text went': [
+    ['ab c‸d ef gh⏎ij⏎', 'd w · 0 · ` ]', 'ab c‸ef gh⏎ij⏎', { register: ['"', ['d ', 'char']] }],
+    ['ab⏎c‸d⏎ef⏎gh⏎', 'd d · 0 · ` ]', 'ab⏎‸ef⏎gh⏎', { register: ['"', ['cd\n', 'line']] }],
+    ['f(a‸b cd) e⏎', 'd i ( · 0 · ` ]', 'f(‸) e⏎', { register: ['"', ['ab cd', 'char']] }],
+    ['ab‸cdefgh⏎', '3 x · 0 · ` ]', 'ab‸fgh⏎', { register: ['"', ['cde', 'char']] }],
+    ['a‸bc⏎de⏎', "D · ' ]", '‸a⏎de⏎', { register: ['"', ['bc', 'char']] }],
+    ['ab‸cd⏎ef⏎gh⏎', 'v j d · 0 · ` ]', 'ab‸gh⏎', { register: ['"', ['cd\nef\n', 'char']] }],
+    ['ab‸cdefgh⏎', 'c w x ESC · 0 · ` ]', 'ab‸x⏎', { register: ['"', ['cdefgh', 'char']] }],
+  ],
+  'the mark ] after a delete is where the text went (Evil; Neovim differs)': [
+    ['ab‸cd efgh⏎', 'c w x y z ESC · 0 · ` ]', 'ab‸xyz efgh⏎', { register: ['"', ['cd', 'char']] }],
+  ],
+  'the marks [ and ] stand around a change of case, letters or indentation': [
+    ['ab‸cd efgh⏎', 'r x · $ · ` [', 'ab‸xd efgh⏎'],
+    ['ab‸cd efgh⏎', '~ · $ · ` [', 'ab‸Cd efgh⏎'],
+    ['ab‸cd efgh⏎', 'g U w · $ · ` [', 'ab‸CD efgh⏎'],
+    ['ab‸cd efgh⏎', 'g U w · 0 · ` ]', 'abCD‸ efgh⏎'],
+    ['ab‸cd efgh⏎', 'g U U · 0 · ` ]', 'ABCD EFG‸H⏎'],
+    ['ab‸cd efgh⏎', 'g ? ? · $ · ` [', '‸nopq rstu⏎'],
+    ['ab‸cd⏎ef⏎gh⏎', '> j · G · ` ]', '  abcd⏎  e‸f⏎gh⏎'],
+    ['ab‸cd⏎ef⏎gh⏎', '> > · G · ` ]', '  abc‸d⏎ef⏎gh⏎'],
+  ],
+  'the marks [ and ] stand around a change of case, letters or indentation (Neovim; Evil differs)': [
+    ['ab‸cd efgh⏎', '3 r x · 0 · ` ]', 'abxx‸xefgh⏎'],
+  ],
+  'the marks [ and ] stand around a change of case, letters or indentation (Evil; Neovim differs)': [
+    ['    ab‸cd⏎ef⏎gh⏎', '< < · G · ` [', '‸  abcd⏎ef⏎gh⏎'],
+    ['ab‸cd⏎ef⏎gh⏎', '> j · G · ` [', '‸  abcd⏎  ef⏎gh⏎'],
+  ],
   'marks stay on their letters when the case or the letters change': [
     ['abc‸d efgh⏎', 'm b · 0 · R x y z x y z ESC · 0 · ` b', 'xyz‸xyzfgh⏎'],
     ['abc‸d efgh⏎', 'm b · 0 · R x y DEL ESC · 0 · ` b', 'xbc‸d efgh⏎'],
