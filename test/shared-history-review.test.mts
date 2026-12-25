@@ -246,6 +246,74 @@ test('text replaced by the same text does not keep an earlier change from being 
   assert.deepEqual([step(true), step(true)], ['one ', 'one two']);
 });
 
+test('a word taken out and typed again does not keep an earlier change from being undone', async t => {
+  type Replica = Awaited<ReturnType<typeof replica>>;
+  const start = 'abc\nabd\n';
+  const again = ({ Ed, b }: Replica, ...ops: EditOp[]) => { Ed.E.cmdSeq++; for (const op of ops) Ed.applyOps(b, [op], 'local'); };
+  const cases: [string, string, (r: Replica) => void][] = [
+    ['replaceText', start, r => { r.Ed.E.cmdSeq++; r.Ed.replaceText(r.b, 0, 3, 'abc'); }],
+    ['letter by letter', start, r => again(r, [0, 'abc', ''], [0, '', 'a'], [1, '', 'b'], [2, '', 'c'])],
+    ['others write before it meanwhile', 'X' + start, r => { again(r, [0, 'abc', '']); r.ack(); r.peer([[0, '', 'X']]); r.Ed.applyOps(r.b, [[1, '', 'abc']], 'local'); }],
+    ['others write after it meanwhile', 'abc\nXabd\n', r => { again(r, [0, 'abc', '']); r.ack(); r.peer([[1, '', 'X']]); r.Ed.applyOps(r.b, [[0, '', 'abc']], 'local'); }],
+  ];
+  for (const [name, text, change] of cases) await t.test(name, async st => {
+    const r = await replica(st), { Ed, b, ack, append } = r;
+    const settle = () => { while (b.inflight) ack(); return b.text; };
+    const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); return settle(); };
+    append(start); ack();
+    change(r);
+    assert.equal(settle(), text);
+    const others = text.replace(start, '').replace(/[^X]/g, '');
+    assert.equal(step(false), others, 'nothing of the first change stays');
+    assert.equal(step(true), text);
+    assert.equal(step(false), others);
+  });
+  for (const [name, keys] of [['r with the same letter', 'r a'], ['cw with the same word', 'c w a b c ESC']]) await t.test(name, async st => {
+    const { Ed, b, ack, append } = await replica(st);
+    append(start); ack(); Ed.setWindowBuffer(b); Ed.E.current = b; b.pt = 0;
+    const type = async (typed: string) => { for (const key of typed.split(' ')) { Ed.feedKey(key); await Ed.whenIdle(); } while (b.inflight) ack(); return b.text; };
+    assert.equal(await type(keys), start);
+    assert.equal(await type('u'), '');
+    assert.equal(await type('C-r'), start);
+  });
+});
+
+test('of a word typed again with a letter more, undo takes out that letter only', async t => {
+  const { Ed, b, ack, peer, append } = await replica(t);
+  append('abc'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'abc', '']], 'local'); Ed.applyOps(b, [[0, '', 'abcd']], 'local');
+  while (b.inflight) ack();
+  peer([[1, 'b', '']]);
+  Ed.E.cmdSeq++; Ed.undoStep(b); ack();
+  assert.equal(b.text, 'ac', 'what another writer took out stays out');
+  Ed.E.cmdSeq++; Ed.undoStep(b); ack();
+  assert.equal(b.text, '');
+});
+
+test('a word typed again is undone whole when others write in it before the step has arrived', async t => {
+  const { Ed, b, ack, peer, append } = await replica(t);
+  const undo = () => { Ed.E.cmdSeq++; Ed.undoStep(b); while (b.inflight) ack(); return b.text; };
+  append('abc'); ack();
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'ab', '']], 'local'); ack();
+  peer([[1, '', 'Y']]);
+  Ed.applyOps(b, [[0, '', 'ab']], 'local'); ack();
+  Ed.applyOps(b, [[2, '', 'd']], 'local');
+  peer([[1, '', 'X']]); ack();
+  assert.equal(b.text, 'aXbdcY');
+  assert.deepEqual([undo(), undo()], ['aXbcY', 'XY']);
+});
+
+test('undo and redo after a save leave the buffer modified', async t => {
+  const { Ed, b, socket, ack, append } = await replica(t);
+  const saved = () => { socket.onmessage!({ data: JSON.stringify({ t: 'meta', buf: b.id, ver: b.sver, modified: false }) }); assert.equal(b.modified, false); };
+  append('one'); ack(); saved();
+  for (const go of ['undoStep', 'redoStep']) {
+    Ed.E.cmdSeq++; Ed[go](b);
+    assert.equal(b.modified, true, go);
+    ack(); saved();
+  }
+});
+
 test('a change is redone however often the one before it was undone and redone', async t => {
   const { Ed, b, ack, append } = await replica(t);
   const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };
