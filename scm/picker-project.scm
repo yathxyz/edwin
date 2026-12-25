@@ -69,7 +69,7 @@
          (preview (%make-side-preview))
          (choice
           (%read-live-candidates
-           (picker--project-file-prompt (vector-ref inventory 0)) "file" '#(#("" #()))
+           (picker--project-file-prompt (%project-searched-root)) "file" '#(#("" #()))
            (lambda (publish status)
              (let ((cancel (picker--file-stream inventory "Project files" 0 "" publish status)))
                (lambda () (cancel) (preview #f))))

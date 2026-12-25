@@ -433,6 +433,21 @@ function projectScope(b: EdBuffer, checked = false): EdProjectScope {
   return { kind: 'local', root: dir === files.cwd ? null : dir, discover: true };
 }
 
+/* The name of the directory a search of SCOPE goes through, short enough for a prompt. Above a local file that is the project the native scan finds by the
+   same rule (project_root in native/src/natives.rs). Like the scan, it stays off the editor thread. */
+async function searchedRoot({ root, discover }: EdProjectScope): Promise<string | null> {
+  const files = host.files, probe = files?.tree?.probe;
+  if (!discover || !probe) return root;
+  const start = trimDir(files!.resolve(root ?? files!.cwd)), home = files!.resolve('~');
+  const outside = (dir: string) => dir === '/' || (home + '/').startsWith(dir + '/');
+  const named = (dir: string) => dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir;
+  for (let dir = start; !outside(dir); dir = trimDir(dirOf(dir)!)) for (const marker of ['.git', '.jj']) {
+    const kind = (await probe(dir, marker)).entry?.kind;
+    if (kind === 'dir' || kind === 'file') return named(dir);
+  }
+  return outside(start) ? null : named(start);
+}
+
 async function savedProjectFiles(root: string | null, ctx: ProjectScanContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
   const storage = host.storage, prefix = root && root !== '/' ? trimDir(root) + '/' : '';
   const seen = new Set<string>();
@@ -1190,10 +1205,9 @@ Ed.blockingEditorPrimitive('%project-grep-edit-results!', 'STREAM', 'Publish an 
     const stream = args[0];
     return Ed.jobs.waitFor(actions(stream).edit(stream), () => Ed.viewStreams.release(stream));
   });
-D('%project-grep-root-label', '', 'Quoted name of the current search root, or #f.', () => {
-  const root = projectScope(cur()).root;
-  return root ? quoteGrepField(root) : false;
-});
+Ed.blockingEditorPrimitive('%project-searched-root', '', 'The name of the directory a project search or file list from this buffer goes through, or #f.',
+  async () => await searchedRoot(projectScope(cur())) ?? false);
+D('%project-grep-field', 'NAME', 'NAME quoted as in a project grep report.', ([name]: SchemeValue[]) => quoteGrepField(str(name)));
 D('%visit-grep-position', 'FILE LINE COL WINDOW RECORD', 'Visit FILE (including an unopened replica) at this explicit line and column.', ([file, line, col, window, record]: SchemeValue[]) => {
   const name = str(file), ln = L.S.int(line), column = L.S.int(col), w = E.sel!;
   if (window && window !== w) return grepStale();
