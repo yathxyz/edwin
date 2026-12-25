@@ -162,6 +162,12 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev('(string-format "%02d|%03d|%05.1f|%04x|%4d|%-4d|%d" 3 -3 2.5 255 7 7 0)'), '"03|-03|002.5|00ff|   7|7   |0"');
   });
 
+  test('a circular list given for a proper one is an error, not endless', () => {
+    run('(define ring (list 1 2 3)) (set-cdr! (cddr ring) ring)');
+    for (const text of ['(length ring)', '(reverse ring)', '(append ring 1)', '(map 1+ ring)', '(last-pair ring)', '(apply + ring)'])
+      assert.throws(() => run(text), e => e instanceof S.SchemeError && e.kind === 'wrong-type-argument', text);
+    assert.equal(ev("(list (last-pair '(1 2 . 3)) (length (iota 1100000)))"), '((2 . 3) 1100000)');
+  });
 
   test('exact-integer-sqrt ends for integers of any size', () => {
     for (const n of ['0', '1', '15', '16', '17', '(- (expt 2 53) 1)', '(expt 10 101)', '(- (expt 10 400) 1)']) {

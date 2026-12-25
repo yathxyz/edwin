@@ -307,7 +307,10 @@ function mkchar(code: number) { let c = chars.get(code); if (!c) { c = new Char(
 function cons(a: SchemeValue, b: SchemeValue) { return new Pair(a, b); }
 function list(...xs: SchemeValue[]) { let r: Pair | Nil = NIL; for (let i = xs.length - 1; i >= 0; i--) r = new Pair(xs[i], r); return r; }
 function listOf(arr: readonly SchemeValue[], tail?: SchemeValue): SchemeValue { let r: SchemeValue = tail === undefined ? NIL : tail; for (let i = arr.length - 1; i >= 0; i--) r = new Pair(arr[i], r); return r; }
-function arr(x: SchemeValue) { const out: SchemeValue[] = []; while (x instanceof Pair) { out.push(x.car); x = x.cdr; } if (x !== NIL) throw new SchemeError('wrong-type-argument', 'Expected a proper list', x); return out; }
+function arr(x: SchemeValue) { const out: SchemeValue[] = []; let left = LONG_LIST; while (x instanceof Pair) { out.push(x.car); x = x.cdr; if (--left === 0) finite(x); } if (x !== NIL) throw new SchemeError('wrong-type-argument', 'Expected a proper list', x); return out; }
+/* A list this long is looked at once for a cycle, which would otherwise fill the memory. */
+const LONG_LIST = 1 << 20;
+function finite(x: SchemeValue) { if (properLength(x) === Infinity) throw new SchemeError('wrong-type-argument', 'Expected a proper list, got a circular one'); }
 /* Infinity for a circular spine, -1 for an improper one. Advance the tortoise every other pair. */
 function properLength(x: SchemeValue) {
   let slow = x, n = 0;
@@ -3619,7 +3622,7 @@ D('list-copy', 'obj', 'Copy the pairs along the spine of OBJ, sharing its final 
   return first;
 });
 D('last', 'list', 'The last element.', ([l]) => { const a = arr(l); if (!a.length) throw err('last: empty list'); return a[a.length - 1]; });
-D('last-pair', 'list', 'The last pair.', ([l]) => { let c = l; while (c instanceof Pair && c.cdr instanceof Pair) c = c.cdr; return c; });
+D('last-pair', 'list', 'The last pair.', ([l]) => { finite(l); let c = l; while (c instanceof Pair && c.cdr instanceof Pair) c = c.cdr; return c; });
 D('first', 'list', 'The first element.', ([l]) => car(l));
 D('second', 'list', 'The second element.', ([l]) => car(cdr(l)));
 D('third', 'list', 'The third element.', ([l]) => car(cdr(cdr(l))));
