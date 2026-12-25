@@ -537,6 +537,7 @@ function unboundSet(box: Box, name: string, v: SchemeValue) {
 
 /* ---------- reader ---------- */
 const DELIM = /[\s()\[\]"';`,]/;
+const LINE_JOIN = /[ \t]*\r?\n[ \t]*/y;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
 /* Every pair gets a location relative to the selected text's origin. */
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
@@ -587,8 +588,11 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
           s += String.fromCodePoint(code);
           i = src[j] === ';' ? j + 1 : j;
         }
-        else if (e === '\n') { while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++; }
-        else s += e;
+        else {
+          // A backslash, blanks, a line end and the next line's indentation stand for nothing.
+          LINE_JOIN.lastIndex = i - 1;
+          if (LINE_JOIN.test(src)) i = LINE_JOIN.lastIndex; else s += e;
+        }
         start = i;
       } else i++;
     }
@@ -652,12 +656,12 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       if (d === '\\') return readChar();
       if (d === 't' || d === 'f') { let j = i + 1; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 1, j); i = j; if (tok === 't' || tok === 'true') return true; if (tok === 'f' || tok === 'false') return false; throw new SchemeError('read-error', 'Bad # syntax: #' + tok); }
       if (d === ':') { i += 2; let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const name = src.slice(i, j); i = j; return intern(':' + name); }
-      if (d === 'x' || d === 'b' || d === 'o' || d === 'd' || d === 'e' || d === 'i') {
+      if (/[xbodei]/i.test(d)) {
         let j = i + 2; while (j < src.length && !DELIM.test(src[j])) j++;
-        const tok = src.slice(i + 2, j); i = j;
-        const n = d === 'x' || d === 'b' || d === 'o' ? parseRadix(tok, d === 'x' ? 16 : d === 'b' ? 2 : 8) : d === 'i' ? ((v: SchemeNumber | false) => v === false ? false : inexact(v))(parseNumber(tok)) : parseNumber(tok);
-        if (n === false) throw new SchemeError('read-error', 'Bad number: #' + d + tok);
-        return d === 'e' ? exactOf(n) : n;
+        const tok = src.slice(i, j); i = j;
+        const n = parseNumber(tok);
+        if (n === false) throw new SchemeError('read-error', 'Bad number: ' + tok);
+        return n;
       }
       if (d === '!') { let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 2, j); i = j; if (tok === 'eof') return EOF; if (tok === 'unspecific' || tok === 'void') return UNSPEC; if (tok === 'default' || tok === 'optional' || tok === 'rest' || tok === 'key') return intern('#!' + tok); return form(); }
       throw new SchemeError('read-error', 'Bad # syntax');
@@ -666,10 +670,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (src[i] === '|') return intern(readString('|'));
     while (j < src.length && !DELIM.test(src[j])) j++;
     const raw = src.slice(i, j), tok = foldCase ? foldString(raw) : raw; i = j;
-    if (/^[+-]?\d+$/.test(tok)) { const n = Number(tok); return n <= MAXS && n >= -MAXS ? n : BigInt(tok); }
-    if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(tok)) return Number(tok);
-    if (/^[+-]?\d+\/\d+$/.test(tok)) { const [a, b] = tok.split('/'); return Number(a) / Number(b); }
-    if (tok === '+inf.0') return Infinity; if (tok === '-inf.0') return -Infinity; if (tok === '+nan.0') return NaN;
+    const n = parseNumber(tok);
+    if (n !== false) return n;
+    if (tok === '.') throw new SchemeError('read-error', 'Unexpected .');
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
@@ -3359,19 +3362,37 @@ function exactOf(x: SchemeValue): SchemeNumber {
 }
 const inexact = (x: SchemeValue) => typeof x === 'bigint' ? Number(x) : numx(x, 'inexact') as number;
 const isNumber = (x: SchemeValue): x is SchemeNumber => typeof x === 'number' || typeof x === 'bigint';
-function parseNumber(t: string): SchemeNumber | false {
-  if (/^[+-]?\d+$/.test(t)) { const n = Number(t); return n <= MAXS && n >= -MAXS ? n : BigInt(t[0] === '+' ? t.slice(1) : t); }
-  if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t)) return Number(t);
-  if (/^[+-]?\d+\/\d+$/.test(t)) { const [p, q] = t.split('/'); return div(parseNumber(p), parseNumber(q)); }
-  if (t === '+inf.0') return Infinity; if (t === '-inf.0') return -Infinity; if (t === '+nan.0' || t === '-nan.0') return NaN;
-  return false;
+const RADIX: { [prefix: string]: number } = { b: 2, o: 8, d: 10, x: 16 };
+function parseNumber(t: string, radix = 10): SchemeNumber | false {
+  if (t[0] === '#') {
+    // One radix and one exactness prefix, in either order.
+    const m = /^#(?:([bodx])(?:#([ei]))?|([ei])(?:#([bodx]))?)([^#]+)$/i.exec(t);
+    if (!m) return false;
+    const r = m[1] || m[4], e = m[2] || m[3];
+    const n = parseNumber(m[5], r ? RADIX[r.toLowerCase()] : radix);
+    return n === false || !e ? n : /e/i.test(e) ? exactOf(n) : inexact(n);
+  }
+  if (radix === 10 && !/^[-+.\d]/.test(t)) return false;
+  const n = parseInteger(t, radix);
+  if (n !== false) return n;
+  const ratio = /^([^/]+)\/([^/+-]+)$/.exec(t);
+  if (ratio) {
+    const p = parseInteger(ratio[1], radix), q = parseInteger(ratio[2], radix);
+    return p !== false && !!q && div(p, q);
+  }
+  if (/^[+-]inf\.0$/i.test(t)) return t[0] === '-' ? -Infinity : Infinity;
+  if (/^[+-]nan\.0$/i.test(t)) return NaN;
+  return radix === 10 && /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) && Number(t);
 }
-function parseRadix(t: string, r: number): SchemeNumber | false {
-  if (r === 10) return parseNumber(t);
+function parseInteger(t: string, radix: number): SchemeNumber | false {
+  if (radix === 10) {
+    if (!/^[+-]?\d+$/.test(t)) return false;
+    const n = Number(t); return n <= MAXS && n >= -MAXS ? n : BigInt(t);
+  }
   const m = /^([+-]?)([0-9a-z]+)$/i.exec(t);
   if (!m) return false;
-  let b = 0n; const R = BigInt(r);
-  for (const ch of m[2].toLowerCase()) { const d = parseInt(ch, 36); if (d >= r) return false; b = b * R + BigInt(d); }
+  let b = 0n; const R = BigInt(radix);
+  for (const ch of m[2]) { const d = parseInt(ch, 36); if (d >= radix) return false; b = b * R + BigInt(d); }
   return norm(m[1] === '-' ? -b : b);
 }
 const roundEven = (x: number) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r; };
@@ -3442,7 +3463,7 @@ D('inexact->exact', 'x', 'X as an exact integer when it is an integer.', ([x]) =
 D('exact', 'x', 'X as an exact integer when it is an integer.', ([x]) => exactOf(x));
 D('inexact', 'x', 'X as a float.', ([x]) => inexact(x));
 D('number->string', 'n [radix]', 'Printed form of N.', ([n, r]) => r === undefined || r === 10 ? write(numx(n, 'number->string')) : numx(n, 'number->string').toString(int(r, 'number->string')));
-D('string->number', 's [radix]', 'The number S names, or #f.', ([s, r]) => { const t = str(s, 'string->number').trim(); return r !== undefined && r !== 10 ? parseRadix(t, int(r, 'string->number')) : parseNumber(t); });
+D('string->number', 's [radix]', 'The number S names, or #f.', ([s, r]) => { return parseNumber(str(s, 'string->number').trim(), r === undefined ? 10 : int(r, 'string->number') as number); });
 D('random', '[n]', 'Random integer below N, or a float in [0,1).', ([n]) => {
   if (n === undefined) return Math.random();
   if (typeof n === 'bigint') { let b = 0n; const words = n.toString(16).length / 8 + 2; for (let i = 0; i < words; i++) b = (b << 32n) | BigInt(Math.floor(Math.random() * 2 ** 32)); return norm(b % n); }
