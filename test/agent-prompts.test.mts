@@ -402,6 +402,10 @@ test('answering a form puts the windows back as they were, and a request whose t
   show(Ed.getBufferCreate('*Other work*')); const other = E.current;
   await keys('C-c a !'); await press(/^Name it/, 'a'); await mini('Alice'); await press(/^Send these values\?/, 'y');
   assert.equal(E.current, other); assert.equal(Ed.windowList().length, 1);
+  // A buffer that was killed meanwhile cannot come back; the answer is told all the same.
+  const next = ask(); await pending('beta', next.seq);
+  await keys('C-c a !'); await press(/^Name it/, 'a'); L.call('kill-buffer', [other]); await mini('Bob'); await press(/^Send these values\?/, 'y');
+  assert.equal(E.echo, 'Agent request answered');
   const options = [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }];
   const plain = hub.append('alpha', { e: 'permission', toolCall: { title: 'Read' }, options }), long = hub.append('beta', { e: 'permission', toolCall: { title: 'cd /project\nmake  page \n' }, options });
   await pending('beta', long.seq, 2);
