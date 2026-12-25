@@ -300,7 +300,7 @@ L.D('agent-tree-columns', '', 'How many columns the window that shows the curren
   const w = E.sel?.buffer === E.current ? E.sel : Ed.allWindows().find(w => w.buffer === E.current);
   return w && Ed.display.textColumns(w) || 80;
 });
-L.D('agent-clip', 'TEXT COLUMNS', 'The line TEXT at most COLUMNS wide, cut with an ellipsis.', ([text, columns]: SchemeValue[]) => Ed.display.clip(L.S.str(text, 'agent-clip'), columns as number));
+L.D('agent-clip', 'TEXT COLUMNS', 'The line TEXT at most COLUMNS wide, cut with an ellipsis.', ([text, columns]: SchemeValue[]) => Ed.display.clip(L.S.str(text, 'agent-clip'), L.S.num(columns, 'agent-clip')));
 /* TEXT as lines of (CHARACTER, FACE), its Markdown read by the editor's own lexer and its marks taken away. */
 type Inked = { ch: string; face: string }[];
 function inked(given: string): Inked[] {

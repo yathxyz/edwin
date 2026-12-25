@@ -22,6 +22,13 @@
 - A `storage.json` that is a symbolic link stays one.
 - Renaming to another file system says what to do instead.
 
+**Agents and AI chats**
+
+- A wrong value in an agent's form is asked again, with the reason; what you answered before is kept. It ended the whole form.
+- When an AI answer ends, the cursor stays where you are if you went elsewhere meanwhile.
+- Lines with Chinese, Japanese or Korean characters or emoji fit the window of the agent tree.
+- A note that stays unsaved no longer makes the notes refresh every ten seconds.
+
 **Everyday**
 
 - `edwin-front --local` stops cleanly also when it is stopped right after it has printed its link.
