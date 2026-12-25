@@ -2,9 +2,10 @@
    program's tree-sitter (host.syntax, over native/src/syntax.rs) parses a buffer's text once; after that it is
    given only what changed. The buffer's edit log says what: spanOf joins every edit since the tree's version into
    one span (the text before it and after it unchanged), and that span alone crosses to the native side, which
-   tells the tree of the edit and parses again from it, reusing what the edit left alone. A reparse that takes
-   longer than a key may goes on in the native side's thread: highlighting draws from the old tree until then, and
-   changed has the new one drawn. Every other query waits for the new tree.
+   tells the tree of the edit and parses again from it, reusing what the edit left alone. A parse, the first or a
+   later one, that takes longer than a key may goes on in the native side's thread: highlighting draws from the old
+   tree until then (plain when there is none), and changed has the new one drawn. Every other query waits for the
+   new tree.
 
    A whole parse instead when the log no longer reaches back to the tree's version (trimmed or forgotten), when
    the grammar changes, or when an edit is refused. Killing a buffer frees its tree and any source block trees it
@@ -32,7 +33,8 @@ function forget(b: EdBuffer, k: Kept) {
 }
 
 /* B's tree with GRAMMAR, told of every edit up to B's version: its number for the host's queries, null when there
-   is no tree-sitter. Throws what a whole parse throws. */
+   is no tree-sitter. Throws what a whole parse throws. A view of a fence is parsed anew after each edit (invalidate),
+   so that parse is waited for: its colours would go at every key. */
 function tree(b: EdBuffer, grammar: string, budget?: EdLexBudget): number | null {
   const syn = Ed.host.syntax;
   if (!syn || retired.has(b)) return null;
@@ -56,7 +58,7 @@ function tree(b: EdBuffer, grammar: string, budget?: EdLexBudget): number | null
   if (k) forget(b, k);
   if (budget) budget.remaining -= b.rope.length;
   const text = budget ? b.rope.slice() : b.rope.toString();
-  const id = syn.parse(grammar, text);
+  const id = syn.parse(grammar, text, !!b.excerpt);
   kept.set(b, { syn, grammar, tree: id, ver: b.ver, len: text.length });
   return id;
 }
@@ -119,10 +121,9 @@ function classes(grammar: string, names: string[]) {
   return c;
 }
 
-/* Buffers past this many characters are not highlighted (tree-sitter's whole parse of one is bounded at 1 s, and
-   a redraw must not wait for it); nor are shown lines past MAX_SHOWN characters (a minified file's one line: its
-   query, sort and fill would cost each keystroke time in proportion to the line); nor is a buffer whose tree or
-   query failed, for that grammar. */
+/* Buffers past this many characters are not highlighted (a tree takes many times the memory of its text); nor are
+   shown lines past MAX_SHOWN characters (a minified file's one line: its query, sort and fill would cost each
+   keystroke time in proportion to the line); nor is a buffer whose tree or query failed, for that grammar. */
 const MAX_CHARS = 4 * 1024 * 1024, MAX_SHOWN = 64 * 1024;
 const failed = new WeakMap<EdBuffer, string>();
 
@@ -190,16 +191,21 @@ const LISP_DIALECTS: Partial<Record<string, string>> = {
    text, so a block that moved (an edit above it) or that another buffer also has is not parsed again; a block
    edited in place (the same buffer, its body at the same position) tells its old tree of the edit, as a buffer's
    tree is told. A block whose parse failed is kept as failed (tree null) until it is pushed out, so it is
-   not parsed again on every draw. A block over BLOCK_MAX characters is not highlighted. */
-const BLOCK_TREES = 32, BLOCK_MAX = 32 * 1024;
-type BlockTree = { syn: EdHostSyntax; grammar: string; text: string; tree: number | null; b: EdBuffer; body: number };
+   not parsed again on every draw. A block over BLOCK_MAX characters is not highlighted.
+
+   A new block's parse is waited for (BLOCK_MAX bounds it) in two cases. When a tree drawn less than BLOCK_AGE ms ago
+   must make room: more blocks shown at once than are kept would else push each other out as their trees come, with a
+   redraw each time, for ever. And in a buffer that is not in the list: changed cannot reach what was made from it (an
+   agent's prose). */
+const BLOCK_TREES = 32, BLOCK_MAX = 32 * 1024, BLOCK_AGE = 10_000;
+type BlockTree = { syn: EdHostSyntax; grammar: string; text: string; tree: number | null; b: EdBuffer; body: number; at: number };
 const blocks = new Map<string, BlockTree>();
 function forgetBlock(key: string, k: BlockTree) {
   blocks.delete(key);
   if (k.tree !== null) k.syn.free(k.tree);
 }
 function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string, text: string) {
-  const key = grammar + '\u0000' + text;
+  const key = grammar + '\u0000' + text, now = Date.now();
   let k = blocks.get(key);
   if (k && k.syn !== syn) { forgetBlock(key, k); k = undefined; }
   if (k) {
@@ -208,7 +214,7 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
     let old: BlockTree | undefined;
     for (const [ok, o] of blocks)
       if (o.b === b && o.body === body && o.grammar === grammar && o.syn === syn && o.tree !== null) { old = o; blocks.delete(ok); break; }
-    k = { syn, grammar, text, tree: null, b, body };
+    k = { syn, grammar, text, tree: null, b, body, at: now };
     if (old) {
       let pre = 0;
       const n = Math.min(old.text.length, text.length);
@@ -220,9 +226,13 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
         k.tree = old.tree;
       } catch (e) { syn.free(old.tree!); /* refused: a whole parse below */ }
     }
-    if (k.tree === null) try { k.tree = syn.parse(grammar, text); } catch (e) { /* kept as failed */ }
+    if (k.tree === null) {
+      const oldest = blocks.size >= BLOCK_TREES ? blocks.values().next().value : undefined;
+      const wait = !!oldest && now - oldest.at < BLOCK_AGE || !Ed.E.buffers.includes(b);
+      try { k.tree = syn.parse(grammar, text, wait); } catch (e) { /* kept as failed */ }
+    }
   }
-  k.b = b; k.body = body;
+  k.b = b; k.body = body; k.at = now;
   blocks.set(key, k);
   for (const [ok, o] of blocks) {
     if (blocks.size <= BLOCK_TREES) break;
@@ -251,7 +261,7 @@ function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from
   }
 }
 
-/* The host replaced TREES by themselves: what was drawn from them is drawn again. */
+/* The host made or replaced TREES by itself: what was drawn from them, or without them, is drawn again. */
 function changed(trees: number[]) {
   const ids = new Set(trees);
   for (const [b, k] of kept) if (ids.delete(k.tree)) { b._sxl = undefined; failed.delete(b); }
@@ -929,6 +939,7 @@ function indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: In
 const H = Ed.hooks, prevLexSeg = H.lexSeg;
 H.lexSeg = (b, from, to, seg, budget) => {
   const grammar = Ed.host.syntax && !b.minibuf ? grammarOf(b.mode) : null;
+  if (!grammar && kept.has(b)) invalidate(b); // The mode changed.
   if (grammar && failed.get(b) !== grammar && b.rope.length <= MAX_CHARS && to - from <= MAX_SHOWN) {
     const c = b._sxl as Lex | undefined;
     if (c && c.ver === b.ver && c.grammar === grammar) {

@@ -32,7 +32,12 @@ const require = createRequire(import.meta.url);
 const fc = require('fast-check'); // any: fast-check's types are not resolvable from edwin/ (it lives in tools/node_modules)
 
 /* The stand-in: trees by number, each its grammar and text; what crossed is counted. */
-type Tree = { grammar: string; text: string };
+type Tree = { grammar: string; text: string; late: boolean };
+/* While SLOW, a tree whose parse is not waited for has no highlights until it comes (arrive); LATE has what
+   Ed.syntax.changed is to be told then, those freed before too. */
+let slow = false;
+const late = new Set<number>();
+const arrive = () => { const ids = [...late]; late.clear(); for (const id of ids) if (trees.has(id)) trees.get(id)!.late = false; Ed.syntax.changed(ids); };
 const trees = new Map<number, Tree>();
 let next = 0;
 /* SPANS: the range of each indents query, in order. */
@@ -50,7 +55,11 @@ let nd: ((text: string, start: number, end: number) => number[]) | null = null;
    null: a grammar with no indents query. */
 let ind: ((text: string, start: number, end: number) => { names: string[]; captures: number[] }) | null = null;
 const syntax = {
-  parse(grammar: string, text: string) { calls.parse++; trees.set(++next, { grammar, text }); return next; },
+  parse(grammar: string, text: string, wait?: boolean) {
+    calls.parse++; trees.set(++next, { grammar, text, late: slow && !wait });
+    if (slow && !wait) late.add(next);
+    return next;
+  },
   edit(id: number, pos: number, del: number, ins: string) {
     const t = trees.get(id);
     if (!t) throw new Error(`no syntax tree ${id}`);
@@ -72,7 +81,7 @@ const syntax = {
     if (kind !== 'highlights' || !hl) throw new Error(`${t.grammar} has no "${kind}" query`);
     calls.query++;
     calls.highlighted += end - start;
-    return { names: hl.names, captures: hl.of(t.text, start, end) };
+    return { names: hl.names, captures: t.late ? [] : hl.of(t.text, start, end) };
   },
   nodes(id: number, start: number, end: number) {
     const t = trees.get(id);
@@ -82,7 +91,7 @@ const syntax = {
     calls.query++;
     return nd(t.text, start, end);
   },
-  free(id: number) { return trees.delete(id); },
+  free(id: number) { return trees.delete(id); }, // one that is late is told of all the same (free in syntax.rs)
 };
 const host = createHost({ workers: false }) as NodeHost & { syntax?: typeof syntax };
 const Ed: Edwin = loadEdwin(host);
@@ -323,6 +332,52 @@ test('a tree the host replaced by itself is asked again and the frame drawn, wit
   hl = null;
 });
 
+/* The frames drawn until no tree is on its way: DRAW draws one. */
+const settle = (draw: () => void) => {
+  const render = Ed.scheduleRender;
+  let frames = 0, wanted = true;
+  Ed.scheduleRender = () => { wanted = true; };
+  try {
+    for (; wanted; frames++) {
+      assert.ok(frames < 50, 'it draws for ever');
+      wanted = false;
+      draw();
+      if (late.size) arrive();
+    }
+  } finally { Ed.scheduleRender = render; }
+  return frames;
+};
+
+test('a first parse the host goes on with: plain, then the colours without a key; edits, a kill and a new mode meanwhile', () => {
+  host.syntax = syntax; reset(); slow = true;
+  try {
+    hl = { names: ['number'], of: t => { const at = t.indexOf('1'); return [0, at, at + 1, 0]; } };
+    const b = inMode('python-mode', 'x = 1\n');
+    assert.deepEqual(faces(b), []);
+    Ed.replaceText(b, 0, 0, 'yy'); // the same tree is told of it
+    assert.deepEqual([faces(b), calls.parse, calls.edit], [[], 1, 1]);
+    tree(b);
+    assert.equal(settle(() => faces(b)), 2);
+    assert.deepEqual([faces(b), calls.parse], [[['nu', '1']], 1]);
+    // Nothing of it stays when the buffer is killed or gets a mode without a grammar.
+    const killed = inMode('python-mode', 'x = 1\n'), plain = inMode('python-mode', 'x = 1\n'), before = trees.size;
+    faces(killed); faces(plain);
+    assert.equal(trees.size, before + 2);
+    Ed.closeServerBuffer(killed);
+    Ed.switchMajorMode(plain, 'text-mode');
+    assert.equal(faces(plain), null);
+    assert.equal(trees.size, before);
+    assert.ok(settle(() => faces(plain)) <= 2);
+    assert.equal(trees.size, before);
+    // Another grammar: the first one's parse is dropped, the second's drawn.
+    Ed.switchMajorMode(plain, 'python-mode'); faces(plain);
+    Ed.switchMajorMode(plain, 'js-mode'); faces(plain);
+    assert.equal(trees.size, before + 1);
+    settle(() => faces(plain));
+    assert.deepEqual(faces(plain), [['nu', '1']]);
+  } finally { slow = false; late.clear(); hl = null; }
+});
+
 test('without host.syntax, in a mode with no grammar, after a failure and past the size bound the lexers before it answer', () => {
   reset();
   const b = inMode('python-mode', 'x = 1\n');
@@ -523,6 +578,39 @@ test('Markdown fences: an edit in a block crosses to its tree; a block moved or 
   assert.equal(calls.parse, 101);
   assert.ok(trees.size <= held + 32 && trees.size >= 32, `${trees.size} trees kept, ${held} before`);
   hl = null;
+});
+
+test('Markdown fences: blocks whose first parse goes on in the host get their faces, and the drawing ends, with more of them than trees are kept too', t => {
+  host.syntax = syntax; reset(); slow = true;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    hl = wordsQuery(['def']);
+    for (const count of [3, 40, 100]) {
+      t.mock.timers.tick(60_000);
+      const b = inMode('markdown-mode', Array.from({ length: count }, (_, i) => `~~~python\ndef slow${count}_${i}(): pass\n~~~\n`).join(''));
+      const other = inMode('markdown-mode', b.text.replaceAll('slow', 'other'));
+      const got: number[] = [];
+      settle(() => { got.push(blockFaces(b).length, blockFaces(other).length); });
+      assert.ok(got[0] < count, 'plain at first');
+      assert.deepEqual(got.slice(-2), [count, count]);
+      assert.ok(liveTrees().filter(t => /slow|other/.test(t.text)).length <= 32);
+    }
+    // What nothing draws again has its faces at once: a buffer not in the list.
+    const b = Ed.newFileBuffer(' *not listed*');
+    b.rope.reset('~~~python\ndef unlisted(): pass\n~~~\n'); b.mode = 'markdown-mode';
+    assert.deepEqual(blockFaces(b), [[KW, 'def']]);
+  } finally { slow = false; late.clear(); hl = null; }
+});
+
+test('a view of a fence, parsed anew after each edit, keeps its colours', () => {
+  host.syntax = syntax; reset(); slow = true;
+  try {
+    hl = wordsQuery(['def']);
+    const note = inMode('markdown-mode', '~~~python\ndef view(): pass\n~~~\n');
+    const view = Ed.makeFenceExcerpt(note, note.rope.indexOf('view'), '*view*');
+    Ed.switchMajorMode(view, 'python-mode');
+    assert.deepEqual(faces(view), [['kw', 'def']]);
+  } finally { slow = false; late.clear(); hl = null; }
 });
 
 test('Markdown fences: killing the owner frees its live tree', () => {
