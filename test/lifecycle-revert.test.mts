@@ -173,6 +173,39 @@ test('a shared revert reads the file that another program put under the name', a
   await until(() => b.text === 'replacement\n' && !b.modified, 'the text of the new file');
 });
 
+test('a shared revert is an undo step of the one who asked, and an edit by the disk for everyone else', async t => {
+  const { author, peer, oracle, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'shared-undo.txt', path = join(dir.dirs.notes, id); note(id, 'saved\n');
+  const b = await author.sync.open(id), p = await peer.sync.open(id); author.show(b); peer.show(p, 5);
+  await author.key('X'); await until(() => p.text === 'Xsaved\n', 'the author’s edit');
+  p.pt = p.text.length - 1; await peer.key('Y'); await until(() => b.text === 'XsavedY\n', 'the peer’s edit');
+  const revert = async (f: typeof author) => {
+    const reverting = f.command('revert-buffer');
+    await until(() => /Discard edits/.test(f.Ed.E.prompt ?? ''), 'the question');
+    await Promise.all([f.key('y'), reverting]);
+  };
+  await revert(author);
+  await until(() => b.text === 'saved\n' && p.text === 'saved\n' && !b.modified, 'the text of the file');
+  await peer.command('undo');
+  await until(() => /nothing left of that change/.test(peer.Ed.E.echo ?? ''), 'nothing of the peer’s is left');
+  assert.equal(p.text, 'saved\n');
+  await author.command('undo');
+  await until(() => p.text === 'XsavedY\n', 'what the author discarded');
+  assert.equal(b.text, 'XsavedY\n');
+  await author.command('undo-redo'); await until(() => p.text === 'saved\n', 'the revert again');
+  await author.command('undo'); await until(() => p.text === 'XsavedY\n', 'and back');
+  await author.command('undo'); await until(() => p.text === 'savedY\n', 'the author’s own edit before it');
+  const writers = (await oracle.request({ t: 'call', buf: id, cmd: 'list-writers', args: [] })).value;
+  assert.ok(writers.every((w: { kind: string }) => w.kind !== 'disk'), JSON.stringify(writers));
+  // Text read in another coding would be written in the wrong one.
+  writeFileSync(path, Buffer.from('caf\xe9\n', 'latin1'));
+  await until(() => b.meta?.diskChanged || b.text === 'caf\xe9\n', 'the file changed');
+  await revert(author); await until(() => b.text === 'caf\xe9\n', 'the Latin-1 text');
+  await author.command('undo'); await until(() => /No further undo information/.test(author.Ed.E.echo ?? ''), 'nothing to undo');
+  assert.equal(b.text, 'caf\xe9\n');
+});
+
 test('a daemon Scheme close distinguishes an unchanged visit from its vanished backing file', async t => {
   const { oracle, dir, note, stop } = await sharedFrames();
   t.after(stop);

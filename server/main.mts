@@ -484,7 +484,10 @@ export class Server {
       case 'list-writers': {
         const sb = B.get((buf || args[0]) as string), seen = new Map();
         B.checkHistoryWrite(sb);
-        for (const b of sb.history.entries.values()) seen.set(b.by.cid ?? JSON.stringify(b.by), b.by);
+        for (const b of sb.history.entries.values()) {
+          const key = b.by.cid ?? JSON.stringify(b.by);
+          if (b.by.kind !== 'disk' || !seen.has(key)) seen.set(key, b.by); // a revert is by the disk, for the writer who asked
+        }
         return { value: [...seen.values()] };
       }
       case 'kill-buffer': {
