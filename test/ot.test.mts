@@ -300,6 +300,9 @@ test('an undo after others undid, redid or retyped the same letters', () => {
     ['a step of two batches that takes the letter out and types its own', 'b', 'a', ['A', 1, [[0, '', 'a']]], ['C', 2, [[1, 'b', '']]], ['C', 2, [[1, '', 'a'], [0, 'a', '']]]],
     ['a step of two batches around another’s', 'ba', 'aba', ['A', 1, [[2, '', 'a']]], ['C', 3, [[2, 'a', 'xa']]], ['B', 2, [[1, 'a', 'ab']]], ['C', 3, [[4, 'a', 'a'], [3, 'x', 'b'], [0, 'b', '']]], ['B', 4, [[0, 'ab', 'a']], { of: 2 }]],
     ['a step of three batches that takes the letter out and puts it back', 'a', 'by12', ['A', 1, [[1, '', 'y']]], ['C', 2, [[0, 'a', 'b']]], ['B', 1, [[2, '', '1']]], ['C', 2, [[1, 'y', '']]], ['B', 2, [[2, '', '2']]], ['C', 2, [[1, '', 'y']]]],
+    ['the letter replaced, and the same letter typed after it', '', 'zy', ['A', 1, [[0, '', 'y']]], ['C', 2, [[0, 'y', ''], [0, '', 'z'], [1, '', 'y']]]],
+    ['half of what was typed over a letter replaced', 'ab', 'abpq', ['A', 1, [[1, 'b', ''], [1, '', 'y'], [2, '', 'x']]], ['C', 2, [[2, 'x', 'pq']]]],
+    ['another’s change and its undo, with a letter put in front between', 'abc', 'zabc', ['A', 1, [[2, 'c', 'x']]], ['C', 2, [[2, 'x', 'y']]], ['B', 3, [[0, '', 'z']]], ['C', 4, [[3, 'y', 'x']], { of: 2 }]],
   ];
   rows.push(['a step of four batches around another’s', 'xyz', 'xxz', ['A', 1, [[1, 'y', '']]], ['A', 1, [[1, '', 'y']]], ['C', 2, [[2, '', 'yx'], [1, 'yy', '']]], ['A', 1, [[1, 'x', '']]], ['A', 1, [[1, '', 'b']]]]);
   rows.push(['70 batches between a change and its undo', 'z', 'z' + 'p'.repeat(70), ['A', 1, [[0, '', 'w']]], ['B', 1, [[0, '', 'Q']]],
@@ -338,4 +341,11 @@ test('a marker stays beside the text it stood beside, for each place and type', 
   for (const type of ['before', 'after'] as const) assert.deepEqual(at(type, 2, 0), [0, 1, 2, 2, 2, 3, 4]);
   assert.deepEqual(at('before', 0, 3), [0, 1, 2, 6, 7, 8, 9]);
   assert.deepEqual(at('after', 0, 3), [0, 1, 5, 6, 7, 8, 9]);
+});
+test('edits beside one another become one, whatever their order', () => {
+  // edwind keeps this form. As two edits, "z" typed and "y" replaced by "y", an undo would take the second for no change.
+  const joined = (text: string, ops: EditOp[]) => OT.toOps(OT.fromOps(ops, text.length), text);
+  assert.deepEqual(joined('y', [[0, 'y', ''], [0, '', 'z'], [1, '', 'y']]), [[0, 'y', 'zy']]);
+  assert.deepEqual(joined('y', [[0, '', 'z'], [1, 'y', ''], [1, '', 'y']]), [[0, 'y', 'zy']]);
+  assert.deepEqual(joined('abcd', [[1, 'b', ''], [1, 'c', ''], [1, '', 'x'], [2, '', 'w']]), [[1, 'bc', 'xw']]);
 });
