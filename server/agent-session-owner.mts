@@ -177,6 +177,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   factReads = new Map<string, Promise<void>>();
   hubStatus = 'unknown';
   streamActive = false;
+  /** A stream is replacing the records with its snapshot; until that is whole, the views keep what they show. */
+  private refilling = false;
   registryRevision = 0;
   #secrets = new Set<string>();
   private readonly host: AgentSessionHost<Published>;
@@ -312,6 +314,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (this.stopped || gen !== this.generation) return;
     let reason = 'last known records', readyAt = 0;
     let op: HttpOperation | undefined, deadline: ReturnType<typeof setTimeout> | undefined;
+    let last: Pick<this, 'sessions' | 'observed'> | undefined;
     try {
       const info = await this.request('GET', 'info');
       if (this.stopped || gen !== this.generation) return;
@@ -328,7 +331,9 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (res.status !== 200) throw new Error('Agent hub refused the stream');
       // Every connection is an authoritative snapshot, including observed removals while offline.
       this.streamActive = true; this.registryRevision++;
-      this.sessions.clear(); this.observed.clear(); this.status = 'snapshot'; this.changed();
+      last = { sessions: this.sessions, observed: this.observed };
+      this.refilling = this.sessions.size + this.observed.size > 0;
+      this.sessions = new Map(); this.observed = new Map(); this.status = 'snapshot'; this.changed();
       let event = '', bytes = 0, chunk: string | null;
       const parts: string[] = [], data: string[] = [];
       while ((chunk = await res.next()) !== null && !this.stopped && gen === this.generation) {
@@ -359,6 +364,10 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       if (op) this.cancelHttp(op);
     }
     if (this.stopped || gen !== this.generation) return;
+    if (this.refilling) { // cut off before its end: what it did not name is still the last that is known
+      this.sessions = new Map([...last!.sessions, ...this.sessions]); this.observed = new Map([...last!.observed, ...this.observed]);
+      this.refilling = false;
+    }
     this.streamActive = false; this.status = `offline (${reason})`; this.changed();
     if (readyAt && Date.now() - readyAt >= 5000) this.reconnectAttempt = 0;
     const delay = Math.min(5000, Math.round(retryDelay(this.reconnectAttempt) * (0.75 + Math.random() * 0.5)));
@@ -424,11 +433,12 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (name === 'gone' && this.sessions.get(data.sid)?.createdAt === data.epoch) this.sessions.delete(data.sid);
     if (name === 'observed') storeRecord(this.observed, data.id, data);
     if (name === 'observed_gone') this.observed.delete(data.id);
-    if (name === 'ready') this.status = 'connected';
+    if (name === 'ready') { this.status = 'connected'; this.refilling = false; }
     this.changed();
   }
   changed() {
-    if (this.listOpened) void this.queueList().catch(() => {});
+    if (this.refilling) return;
+    this.redrawList();
     for (const sid of this.transcripts.keys()) this.publishState(sid);
     if (!this.streamActive || this.status === 'connected') {
       for (const sid of this.facts.keys()) if (!this.sessions.has(sid)) this.facts.delete(sid);
@@ -440,6 +450,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         for (const sid of queue.keys()) if (!this.sessions.has(sid)) this.clearRetry(queue, sid);
     }
   }
+  private redrawList() { if (this.listOpened && !this.refilling) void this.queueList().catch(() => {}); }
   scheduleFacts(sid: string) {
     const s = this.sessions.get(sid), f = this.facts.get(sid);
     if (!this.factRetries.has(sid) && s?.kind === 'acp' && (!f || f.epoch !== s.createdAt || f.head !== (s.acp?.headSeq || 0)))
@@ -469,7 +480,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
           if (Array.isArray(e.update?.configOptions)) f.model = modelOf(e.update.configOptions);
         }
         f.head = reply.head; this.facts.set(sid, f);
-        if (this.listOpened) void this.queueList().catch(() => {});
+        this.redrawList();
         if ((current.acp?.headSeq || 0) === f.head || current.acp?.headSeq === s.acp?.headSeq) break;
       } while (!this.stopped);
     })().catch(e => {
@@ -479,7 +490,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         if (e instanceof EpochDisagreement) this.deferRead(this.factRetries, sid, attempt, () => {
           if (valid()) void this.refreshFacts(sid, attempt + 1).catch(() => {});
         });
-        void this.queueList().catch(() => {});
+        this.redrawList();
       }
       throw e;
     }).finally(() => { if (this.factReads.get(sid) === work) this.factReads.delete(sid); });
