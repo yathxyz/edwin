@@ -9091,7 +9091,7 @@ function modelineElement(w: EdWindow, c: string) {
   const mq = (w._mq || (w._mq = {})) as Record<string, EcTextEl>;
   return mq[c] || (mq[c] = w.ml!.querySelector<EcTextEl>('.' + c)!);
 }
-function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = s; el._t = s; } }
+function putText(el: EcTextEl, s: string) { if (el._t !== s) { el.textContent = drawn(s); el._t = s; } }
 const jobMarks = new WeakMap<EdWindow, { layer: HTMLElement; marks: EcTextEl[] }>();
 const paintedJobActivity = new WeakSet<EdWindow>();
 function renderJobActivity(w: EdWindow) {
@@ -9164,7 +9164,7 @@ function putStyle(el: HTMLElement, key: string, value: string) {
    (isearch, ex and minibuffer typing) keep it. The resize observer redraws in between. */
 function setEcho(echo: EcEcho, s: string, html: boolean) {
   if (echo._e === s && echo._eh === html) return false;
-  if (html) echo.innerHTML = s; else echo.textContent = s;
+  if (html) echo.innerHTML = s; else echo.textContent = drawn(s);
   echo._e = s; echo._eh = html; echo._dirty = true;
   return true;
 }
