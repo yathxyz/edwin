@@ -801,7 +801,7 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
       (goto-char beg)
       ;; A hit can look like EOF even when the counted line is hidden.
       (when list? (evil--list-line-end lines))
-      (let ((first (line-beginning-position)))
+      (let ((first (%physical-line-start)))
         (when (and suffix (block-comment-continuation? first open close))
           (user-error "Cannot toggle lines inside a block comment"))
         (let scan ((s first) (left lines) (rows '()) (uncomment? #t))

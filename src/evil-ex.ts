@@ -9,8 +9,9 @@ const EdVimRegexAtoms = (() => {
   const lineStart = '(?:^|(?<=\\n))', lineEnd = '(?:$|(?=\\r\\n)|(?<!\\r)(?=\\n))';
   const newline = '(?:\\r\\n|(?<!\\r)\\n)', guard = '(?!\\r?\\n)';
   const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const guarded = new RegExp(escape('(?:') + '(?:' + escape(newline + '|') + ')?' + escape(guard) +
-    String.raw`\[(?:\\[\s\S]|[^\]\\])*\]\)`, 'y');
+  // One character class, by itself or with the case of the text.
+  const charClass = String.raw`\[(?:\\[\s\S]|[^\]\\])*\]`, exact = String.raw`\(\?-i:${charClass}\)`;
+  const guarded = new RegExp(`${exact}|${escape('(?:')}(?:${escape(newline + '|')})?${escape(guard)}(?:${charClass}|${exact})\\)`, 'y');
   const assertions = [lineStart, lineEnd, wordStart, wordEnd];
   return {
     keyword, wordStart, wordEnd, lineStart, lineEnd, newline,
@@ -35,9 +36,10 @@ const bool = (b: unknown) => !!b, T = true;
 const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
 const { bol, eol, lineNo, lineStartOf } = Ed;
 const cur = () => E.current;
-/* How a pattern is read: the last of \v \m \M \V, whether it ignores case, and what stands before the place
-   reached (a * after "start" or "caret" is a plain star, and so is a ^ that is not at a "start"). */
-interface EvilReState { magic: 'v' | 'm' | 'M' | 'V'; icase: boolean; before: 'start' | 'caret' | 'atom' }
+/* How a pattern is read: the last of \v \m \M \V, whether it ignores case, which of \c and \C it holds (\c
+   counts when it holds both), and what stands before the place reached: a * after "start" or "caret" is a
+   plain star, and only after "start" or "newline" is ^ the start of a line. */
+interface EvilReState { magic: 'v' | 'm' | 'M' | 'V'; icase: boolean; flag: '' | 'c' | 'C'; before: 'start' | 'newline' | 'caret' | 'atom' }
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
 
@@ -99,7 +101,7 @@ function convert(p: string, st: EvilReState) {
       const d = p[i + 1]; i += 2;
       if (d === undefined) { out += '\\\\'; break; }
       if (d === 'v' || d === 'm' || d === 'M' || d === 'V') { st.magic = d; st.before = before; continue; }
-      if (d === 'c' || d === 'C') { st.before = before; continue; }
+      if (d === 'c' || d === 'C') { if (st.flag !== 'c') st.flag = d; st.before = before; continue; }
       if (d === '_') {
         const code = p[i++];
         const r = code === '[' ? bracket(p, i - 1, st.icase, true) : null;
@@ -113,7 +115,7 @@ function convert(p: string, st: EvilReState) {
       }
       if (d !== '^' && d !== '$' && d !== '.') {
         const atom = specialAtom(d, st.icase, false);
-        if (atom) { out += atom; if (d === 'n') st.before = 'start'; continue; }
+        if (atom) { out += atom; if (d === 'n') st.before = 'newline'; continue; }
       }
       if (st.magic === 'v') {
         out += /[0-9]/.test(d) || SYNTAX.test(d) ? '\\' + d : d;
@@ -133,11 +135,11 @@ function convert(p: string, st: EvilReState) {
     if (c === '\n' || c === '\r' && p[i + 1] === '\n') { out += newline; i += c === '\r' ? 2 : 1; continue; }
     if (c === '\r') { out += specialAtom('r', false, false); i++; continue; }
     i++;
-    if (c === '^' && (before === 'start' || st.magic === 'v' || st.magic === 'V')) { out += lineStart; st.before = 'caret'; continue; }
+    if (c === '^' && (before === 'start' || before === 'newline' || st.magic === 'v' || st.magic === 'V')) { out += lineStart; st.before = 'caret'; continue; }
     // A $ inside a pattern is a plain dollar: only one at the end, or before \| \& \) or \n, is the end of the line.
     if (c === '$' && (st.magic === 'v' || st.magic === 'V' || /^(\\[cCmMvV])*($|\\[|&)n])/.test(p.slice(i)))) { out += lineEnd; continue; }
     if (c === '.') { out += specialAtom('.', false, false); continue; }
-    if (c === '^' || c === '$' || c === '*' && before !== 'atom') { out += '\\' + c; continue; }
+    if (c === '^' || c === '$' || c === '*' && (before === 'start' || before === 'caret')) { out += '\\' + c; continue; }
     if (st.magic === 'v') {
       if (c === '<' || c === '>') out += c === '<' ? wordStart : wordEnd;
       else if (c === '=') out += '?';
@@ -150,13 +152,8 @@ function convert(p: string, st: EvilReState) {
   }
   return out;
 }
-const reCache = new Map<string, RegExp>();
-function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 'user-error') {
-  const key = pat + '\u0000' + pr(mode);
-  if (reCache.has(key)) return reCache.get(key)!;
-  const flag = pat.match(/\\[\s\S]/g)?.findLast(x => x === '\\c' || x === '\\C');
-  const icase = flag ? flag === '\\c' : mode === intern('insensitive') || mode !== intern('sensitive') && !/[A-Z]/.test(pat.replace(/\\(?:[_%][\s\S]|[\s\S])/g, ''));
-  const st: EvilReState = { magic: 'm', icase, before: 'start' };
+function convertWhole(pat: string, icase: boolean): [string, EvilReState['flag']] {
+  const st: EvilReState = { magic: 'm', icase, flag: '', before: 'start' };
   let source;
   const zs = pat.indexOf('\\zs'), ze = pat.indexOf('\\ze');
   if (zs >= 0 || ze >= 0) {
@@ -164,6 +161,15 @@ function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 
     const pre = zs >= 0 ? pat.slice(0, zs) : '', main = pat.slice(zs >= 0 ? a + 3 : 0, z), post = ze >= 0 ? pat.slice(z + 3) : '';
     source = (pre ? `(?<=${convert(pre, st)})` : '') + convert(main, st) + (post ? `(?=${convert(post, st)})` : '');
   } else source = convert(pat, st);
+  return [source, st.flag];
+}
+const reCache = new Map<string, RegExp>();
+function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 'user-error') {
+  const key = pat + '\u0000' + pr(mode);
+  if (reCache.has(key)) return reCache.get(key)!;
+  let icase = mode === intern('insensitive') || mode !== intern('sensitive') && !/[A-Z]/.test(pat.replace(/\\(?:[_%][\s\S]|[\s\S])/g, ''));
+  let [source, flag] = convertWhole(pat, icase);
+  if (flag && icase !== (flag === 'c')) { icase = !icase; [source] = convertWhole(pat, icase); }
   let re!: RegExp;
   try { re = new RegExp(source, 'gu' + (icase ? 'i' : '')); }
   catch (e) { signal(condition, `E383: Invalid search string: ${pat}`); }

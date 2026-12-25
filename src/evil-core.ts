@@ -25,7 +25,7 @@ let insertOrigin = 0;
 Ed.onFrameEvent(ev => { if (ev.type === 'input-target-invalidated') insertOrigin++; });
 /* The size of the Visual selection a change was made on, to select it again on repeat. */
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number; toEol: boolean }
-const blockToEol = new WeakSet<EdBuffer>();
+const visualToEol = new WeakSet<EdBuffer>();
 /* The last change, for dot repeat (E.dotLast). */
 interface EvilDot { vis: EvilVisShape | null; keys: string[]; count: number | null; reg: string | null }
 
@@ -690,7 +690,7 @@ function visualBounds(b: EdBuffer): EdRange {
   if (b.visual === 'block') {
     const source = Ed.inlineSource(b);
     if (source) return inlineBlockBounds(b, source, a, p);
-    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = blockToEol.has(b);
+    const ca = cellColumn(t, a), cp = cellColumn(t, p), eolEdge = visualToEol.has(b);
     const c1 = eolEdge ? ca : Math.min(ca, cp), c2 = eolEdge ? Infinity : Math.max(ca, cp);
     const l1 = bol(t, s), l2 = bol(t, e);
     const beg = scanCells(t, l1, Ed.physicalContentEnd(t, eol(t, l1)), 0, c1)[0];
@@ -705,7 +705,7 @@ function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number):
   const outside = () => signal('user-error', 'The displayed block crosses the logical fence body');
   const x = Ed.excerptSourcePoint(b, a), y = Ed.excerptSourcePoint(b, p), t = source.rope;
   if (x === null || y === null) return outside();
-  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = blockToEol.has(source);
+  const cx = cellColumn(t, x), cy = cellColumn(t, y), eolEdge = visualToEol.has(source);
   const c1 = eolEdge ? cx : Math.min(cx, cy), c2 = eolEdge ? Infinity : Math.max(cx, cy);
   const l1 = bol(t, Math.min(x, y)), l2 = bol(t, Math.max(x, y)), rows: [number, number][] = [];
   for (let ls = l1; ls <= l2; ls = eol(t, ls) + 1) {
@@ -734,17 +734,25 @@ function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
   b.lastVisual = selection;
-  leftVisual = { b, ver: b.ver, ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
+  changedVisual = null;
+  leftVisual = { b, ver: b.ver, length: b.rope.length, rows: lineNo(b.rope, b.rope.length), ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
 }
+/* The marks < and > as [NAME, LINE, COLUMN], and the version, length and last line of the text they are in. */
+interface EvilLeftVisual { b: EdBuffer; ver: number; length: number; rows: number; ends: [string, number, number][] }
 /* A command that leaves Visual state and changes the text keeps the lines and columns that were selected, as in Vim:
-   after V j > the marks < and > are on both lines. From then on they move with the text. */
-let leftVisual: { b: EdBuffer; ver: number; ends: [string, number, number][] } | null = null;
+   after V j > the marks < and > are on both lines. Where it adds or takes lines they go along with the text, and
+   only the columns stay. From then on they move with the text. */
+let leftVisual: EvilLeftVisual | null = null;
+/* The same after such a change, with the version the change made, for an undo that comes next. */
+let changedVisual: EvilLeftVisual | null = null;
 function settleVisual(b: EdBuffer, failed: unknown) {
   if (leftVisual?.b !== b) return;
-  const { ver, ends } = leftVisual, t = b.rope;
+  const left = leftVisual, { ver, rows, ends } = left, t = b.rope;
   leftVisual = null;
-  if (!failed && b.ver !== ver) for (const [k, line, col] of ends) {
-    const s = lineStartOf(t, Math.min(line, lineNo(t, t.length)));
+  if (failed || b.ver === ver) return;
+  changedVisual = { ...left, ver: b.ver };
+  for (const [k, line, col] of ends) {
+    const s = lineNo(t, t.length) === rows ? lineStartOf(t, line) : bol(t, b.marks[k]!);
     b.marks[k] = graphemeEdge(b, Math.min(s + col, eol(t, s)), false);
   }
 }
@@ -758,7 +766,7 @@ function exitVisual(b: EdBuffer) {
 }
 function enterVisual(b: EdBuffer, type: EvilVisualType) {
   const st = stateOf(b);
-  if (type === 'block') blockToEol.delete(Ed.inlineSource(b) ?? b);
+  if (type === 'block' || st !== 'visual') visualToEol.delete(Ed.inlineSource(b) ?? b);
   if (st === 'visual') {
     if (b.visual === type) { setState(b, 'normal'); return; }
     b.visual = type; E.echo = VIS_ECHO[type]; return;
@@ -782,10 +790,10 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
     b.lastVisual = undefined;
     return signal('user-error', 'The previous fence selection is no longer here');
   }
-  if (stateOf(b) === 'visual') exitVisual(b);
   // The marks < and > moved with the text since; those of the other cursors are not kept.
   let lo = Math.min(v.mark, v.pt), hi = Math.max(v.mark, v.pt);
   if (!globalThis.EdCursors?.replaying()) { lo = b.marks['<'] ?? lo; hi = b.marks['>'] ?? hi; }
+  if (stateOf(b) === 'visual') exitVisual(b);
   if (v.pt < v.mark) [lo, hi] = [hi, lo];
   b.mark = Math.min(lo, b.rope.length); b.pt = Math.min(hi, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
@@ -1053,7 +1061,7 @@ H.preCommand = (def, b) => {
       // Up to the far side of a wide character, not to its first cell.
       const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
       E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
-        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: b.visual === 'block' ? blockToEol.has(owner) : b.visual === 'char' && e >= Ed.physicalContentEnd(t, eol(t, e)) };
+        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
     }
   }
   // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
@@ -1088,10 +1096,10 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
 H.postCommand = (def, b, failed) => {
-  if (!failed && b.visual === 'block' && truthy(get(def, 'evil-motion-type'))) {
+  if (!failed && b.visual && truthy(get(def, 'evil-motion-type'))) {
     const owner = Ed.inlineSource(b) ?? b;
-    if (def === intern('evil-end-of-line')) blockToEol.add(owner);
-    else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
+    if (def === intern('evil-end-of-line')) visualToEol.add(owner);
+    else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
   }
   if (E.depth > 0) return;
   settleVisual(b, failed);
@@ -1183,8 +1191,10 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
 
 /* ---------- undo, marks and jumps ---------- */
 CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
-  const b = cur();
+  const b = cur(), visual = changedVisual;
+  const undone = visual?.b === b && visual.ver === b.ver;
   for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b);
+  if (undone && b.rope.length === visual.length) for (const [k, line, col] of visual.ends) b.marks[k] = lineStartOf(b.rope, line) + col;
   if (!b.excerptList) clampNormal(b);
   return false;
 });
@@ -1294,7 +1304,14 @@ D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a coun
 D('evil-set-marker', 'CHAR &optional POS', 'Set mark CHAR at POS (default point).', ([c, p]: SchemeValue[]) => {
   const ch = chr(c), b = cur();
   if (!/^[a-zA-Z`'<>\[\].^]$/.test(ch!)) signal('user-error', `Invalid mark: ${ch}`);
-  b.marks[ch === "'" ? '`' : ch!] = L.absent(p) ? b.pt : num(p) - 1; return false;
+  b.marks[ch === "'" ? '`' : ch!] = L.absent(p) ? b.pt : num(p) - 1;
+  // The command that sets < and > itself has put them where they belong.
+  if ((ch === '<' || ch === '>') && leftVisual?.b === b) leftVisual = null;
+  return false;
+});
+D('evil--marks', '', 'The marks of the current buffer, a list of (NAME POSITION).', () => {
+  const { marks } = cur();
+  return listOf(Object.keys(marks).map(k => L.list(k, marks[k]! + 1)));
 });
 D('evil-get-marker', 'CHAR', 'Position of mark CHAR, or nil.', ([c]: SchemeValue[]) => {
   const ch = chr(c), b = cur(); const v = b.marks[ch === "'" ? '`' : ch!];

@@ -336,8 +336,9 @@ never runs past the last word's end onto the final newline."
     (if (eobp)
         (goto-char start)
         (let ((c (evil--cls #f big)))
-          (while (and (< (+ (point) 1) (point-max)) (= (evil--cls (+ (point) 1) big) c))
-            (forward-char 1))))))
+          (let loop ((last (point)))
+            (forward-char 1)
+            (if (and (not (eobp)) (= (evil--cls #f big) c)) (loop (point)) (goto-char last)))))))
 
 (define (evil--backward-word-begin-1 big)
   (unless (bobp) (backward-char 1))
@@ -699,16 +700,32 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (goto-char start))
   #f)
 
+;; The text from START to STOP without its last line break, and that break: the
+;; one before START when the last line of the buffer has none.
+(define (evil-ex--lines start stop)
+  (let* ((text (buffer-substring start stop)) (ended? (string-suffix? "\n" text))
+         (break (%line-terminator (max (point-min) (- (if ended? stop start) 1)))))
+    (values (if ended? (substring text 0 (- (string-length text) (string-length break))) text) break)))
+
 ;; Put the lines START to STOP at AT, outside them. The lines between are not
-;; rewritten, so the marks and :g targets in them stay.
+;; rewritten, so the :g targets in them stay. Every mark stays on its line.
 (define (evil-ex--move-lines start stop at)
-  (let* ((text (buffer-substring start stop)) (body (evil-ex--line-body text))
-         (from (if (string-suffix? "\n" text) start (- start 1))))
-    (apply-buffer-edits!
-     (cond ((= at from) (vector (vector at stop (string-append body "\n"))))
-           ((< at start) (vector (vector at at (string-append body "\n")) (vector from stop "")))
-           (else (vector (vector start stop "")
-                         (vector at at (if (eqv? (char-before at) #\newline) text (string-append "\n" body)))))))))
+  (let-values (((body break) (evil-ex--lines start stop)))
+    (let* ((size (+ (string-length body) (string-length break)))
+           (from (- stop size))
+           (gap (if (eqv? (char-before at) #\newline) 0 (string-length break)))
+           (marks (evil--marks))
+           (moved (lambda (pos)
+                    (cond ((and (<= start pos) (< pos (+ start size))) (if (< at start) (- pos (- start at)) (+ pos (- at stop) gap)))
+                          ((and (< at start) (<= at pos) (< pos start)) (+ pos size))
+                          ((and (> at stop) (<= stop pos) (< pos (+ at gap))) (- pos size))
+                          (else pos)))))
+      (apply-buffer-edits!
+       (cond ((= at from) (vector (vector at stop (string-append body break))))
+             ((< at start) (vector (vector at at (string-append body break)) (vector from stop "")))
+             (else (vector (vector start stop "")
+                           (vector at at (if (zero? gap) (string-append body break) (string-append break body)))))))
+      (for-each (lambda (mark) (evil-set-marker (car mark) (moved (cadr mark)))) marks))))
 
 (define (evil-ex--transfer-lines beg end address copy?)
   (let* ((lo (point-min)) (hi (point-max))
@@ -727,11 +744,10 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (when (> count 0)
       (let ((at (if (= target bottom) hi (max lo (%absolute-line-position (+ target 1))))))
         (cond (copy?
-               (let* ((body (evil-ex--line-body (buffer-substring start stop)))
-                      (text (if (or (= at lo) (< at hi) (eqv? (char-before at) #\newline))
-                                (string-append body "\n")
-                                (string-append "\n" body))))
-                 (replace-region at at text)))
+               (let-values (((body break) (evil-ex--lines start stop)))
+                 (replace-region at at (if (or (= at lo) (< at hi) (eqv? (char-before at) #\newline))
+                                           (string-append body break)
+                                           (string-append break body)))))
               ((or (< at start) (> at stop)) (evil-ex--move-lines start stop at)))))
     (let ((landing (if (and (not copy?) (>= target last)) target (+ target count))))
       (goto-char (%absolute-line-position (max top landing) #t))))
@@ -784,13 +800,14 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (let ((eol (line-end-position)) (start (point)))
     (beginning-of-line)
     (let loop ()
-      (cond ((not (re-search-forward "0[xX][0-9a-fA-F]+\\|0[bB][01]+\\|-?[0-9]+" eol #t))
+      (cond ((not (re-search-forward "-?\\(0[xX][0-9a-fA-F]+\\|0[bB][01]+\\)\\|-?[0-9]+" eol #t))
              (goto-char start)
              (user-error "No number on this line"))
             ((<= (point) start) (loop))
             (else
-             (let ((b (match-beginning 0)) (new (evil--number-plus (match-string 0) n)))
-               (replace-match new)
+             ;; A minus before 0x or 0b is not a part of the number.
+             (let* ((group (if (match-beginning 1) 1 0)) (b (match-beginning group)) (new (evil--number-plus (match-string group) n)))
+               (replace-region b (match-end group) new)
                (goto-char (+ b (string-length new) -1))))))))
 
 (evil-define-command (evil-increment count)
