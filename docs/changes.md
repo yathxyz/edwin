@@ -46,7 +46,8 @@ The rest:
 **What you see**
 
 - The wheel moves by three rows of the screen, also inside a long wrapped line, and point stays in the window.
-- Completion inside a word no longer offers that same word. Its popup no longer covers the line you complete, and keeps its place over tabs and wide characters.
+- Completion inside a word no longer offers that same word. Its popup no longer covers the line you complete, and keeps its
+  place over tabs and wide characters.
 - The terminal is repainted after every size change, and its cursor stays on its character after flags and joined emoji.
 - The mode line's All, Top and Bot count only text that folds and narrowing leave visible.
 - Saving a buffer clears its modified mark in every frame.
@@ -66,11 +67,15 @@ The rest:
 - RET and M-RET no longer split the marker of a list item or heading, and a checked item keeps its checkbox. `[-]` toggles to done,
   counts see past blank lines and code, and indenting a selection leaves blank lines empty.
 - Moving or adding a heading in a narrowed text keeps the next heading on its own line.
-- Inserted links work for file names with any blank or a `%`, and for labels with brackets.
+- Inserted links work for file names with any blank, `%` or `#`, and for labels with brackets. A link after an escaped bracket
+  works too.
 - Editing a Brain task keeps the indentation of its first line.
 - Org export drops the quoting comma of indented rows, takes source out of quote, center and special blocks and after an
   unclosed block, leaves out COMMENT and ARCHIVE subtrees, takes names with spaces, keeps name and headers past captions
-  and attributes, and names Emacs Lisp files `.el`.
+  and attributes, and names Emacs Lisp files `.el`. It knows the file's own task words, lets a `#+header:` row win over the
+  block's own arguments, and keeps tabs in indented blocks.
+- An Org source block without `#+end_src` is refused; it took the code below the next heading too. A row of code that starts with
+  `* ` needs a comma before it, as in Org.
 
 **Scheme**
 
