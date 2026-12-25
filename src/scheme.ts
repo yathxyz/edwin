@@ -3675,8 +3675,8 @@ D('partition', 'pred list', 'Two values: elements satisfying PRED and the rest.'
 D('reduce', 'f init list', 'Combine the elements of LIST with F from the left; INIT for an empty list.', ([f, init, l]) => { const a = arr(l); if (!a.length) return init; let acc = a[0]; for (let i = 1; i < a.length; i++) acc = callProc(f, [a[i], acc]); return acc; });
 const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
 D('fold', 'f init list . lists', 'Left fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
-D('fold-left', 'f init list', 'Left fold: (f acc elem).', ([f, init, l]) => { let acc = init; for (const x of arr(l)) acc = callProc(f, [acc, x]); return acc; });
-D('fold-right', 'f init list', 'Right fold: (f elem acc).', ([f, init, l]) => { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = callProc(f, [a[i], acc]); return acc; });
+D('fold-left', 'f init list . lists', 'Left fold: (f acc elem).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)), n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [acc, ...as.map(a => a[i])]); return acc; });
+D('fold-right', 'f init list . lists', 'Right fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); let acc = init; for (let i = minLen(as) - 1; i >= 0; i--) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
 D('find', 'pred list', 'First element satisfying PRED, or #f.', ([p, l]) => { for (const x of arr(l)) if (callProc(p, [x]) !== false) return x; return false; });
 D('find-tail', 'pred list', 'First tail whose car satisfies PRED, or #f.', ([p, l]) => { let c = l; while (c instanceof Pair) { if (callProc(p, [c.car]) !== false) return c; c = c.cdr; } return false; });
 D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
@@ -4482,8 +4482,8 @@ G('fold', function* ([f, init, ...ls]) {
   }
   return acc;
 });
-G('fold-left', function* ([f, init, l]) { let acc = init; for (const x of arr(l)) acc = yield* applyG(f, [acc, x]); return acc; });
-G('fold-right', function* ([f, init, l]) { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = yield* applyG(f, [a[i], acc]); return acc; });
+G('fold-left', function* ([f, init, ...ls]) { const as = ls.map(l => arr(l)), n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = yield* applyG(f, [acc, ...as.map(a => a[i])]); return acc; });
+G('fold-right', function* ([f, init, ...ls]) { const as = ls.map(l => arr(l)); let acc = init; for (let i = minLen(as) - 1; i >= 0; i--) acc = yield* applyG(f, [...as.map(a => a[i]), acc]); return acc; });
 G('find', function* ([p, l]) { for (const x of arr(l)) if ((yield* applyG(p, [x])) !== false) return x; return false; });
 G('find-tail', function* ([p, l]) { let c = l; while (c instanceof Pair) { if ((yield* applyG(p, [c.car])) !== false) return c; c = c.cdr; } return false; });
 G('any', function* ([p, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = yield* applyG(p, as.map(a => a[i])); if (v !== false) return v; } return false; });

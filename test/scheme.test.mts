@@ -154,6 +154,11 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev("'(#\\a #\\x41 #\\x #\\( #\\Space #\\λ)"), '(#\\a #\\A #\\x #\\( #\\space #\\λ)');
   });
 
+  test('fold-left and fold-right take several lists, as fold does', () => {
+    assert.equal(ev("(list (fold-left cons 'z '(a b)) (fold-right cons 'z '(a b)))"), '(((z . a) . b) (a b . z))');
+    assert.equal(ev("(list (fold-left list 0 '(1 2 3) '(4 5)) (fold-right list 0 '(1 2 3) '(4 5)))"), '(((0 1 4) 2 5) (1 4 (2 5 0)))');
+  });
+
   test('sort! sorts a vector in place', () => {
     assert.equal(ev('(let* ((v (vector 3 1 2)) (r (sort! v <))) (list v (eq? v r) (sort! (list 2 1) <)))'), '(#(1 2 3) #t (1 2))');
   });
