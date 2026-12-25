@@ -187,6 +187,13 @@ const CAUSES: Record<string, Row[]> = {
     ['⏎‸⏎', 'g E', '‸⏎⏎'],
     ['‸⏎⏎', 'd E', '‸'],
   ],
+  'operators over a blank last line': [
+    ['‸⏎ ', 'd W', '‸ '],
+    ['‸⏎⏎', 'd 3 $', '‸'],
+    ['‸a⏎', 'y 2 W', '‸a⏎', { register: ['"', ['a', 'char']] }],
+    ['‸)', '3 > {', '‸)'],
+    ['‸⏎a', '> a W', '‸⏎  a'],
+  ],
   'visual: iw, aw, ip and ap again take the next one along': [
     ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
     ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],

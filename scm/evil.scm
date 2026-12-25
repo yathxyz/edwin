@@ -489,6 +489,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-motion (evil-backward-paragraph count)
   "Move before the start of the COUNTth previous paragraph ({)."
   #:jump
+  (when (bobp) (signal 'beginning-of-buffer))
   (dotimes (_ (or count 1))
     (beginning-of-line)
     (when (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
