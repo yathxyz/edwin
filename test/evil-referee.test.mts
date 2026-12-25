@@ -561,6 +561,28 @@ const CAUSES: Record<string, Row[]> = {
     ['abcdefg‸hij⏎⇥xy⏎', 'C-v j · d', 'abcdefg‸j⏎y⏎'],
     ['a‸bcdefghij⏎⇥xy⏎', 'C-v j · d', 'a‸j⏎y⏎'],
   ],
+  'tags with blanks around =, and names with a slash': [
+    ['<a h = ">">x‸y</a>⏎', 'd i t', '<a h = ">">‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<a h=>x‸y</a>⏎', 'd i t', '<a h=>‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<a/h>x‸y</a>⏎', 'd i t', '<a/h>x‸y</a>⏎'],
+    ['<a/>x‸y</a>⏎', 'd i t', '<a/>x‸y</a>⏎'],
+    ['<a⏎h>x‸y</a>⏎', 'd i t', '<a⏎h>‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<b><c><c>x‸y</a></b>⏎', 'd i t', '<b>‸</b>⏎', { register: ['"', ['<c><c>xy</a>', 'char']] }],
+  ],
+  'tags with blanks around =, and names with a slash (Neovim; Evil differs)': [
+    ["<a h = '>'>x‸y</a>⏎", 'd i t', "<a h = '>'>‸</a>⏎", { register: ['"', ['xy', 'char']] }],
+    ["<a h= '>'>x‸y</a>⏎", 'd i t', "<a h= '>'>‸</a>⏎", { register: ['"', ['xy', 'char']] }],
+  ],
+  'is and as with counts beyond the end': [
+    ['A. B. C‸.⏎', 'v h 9 9 i s d', '‸⏎', { register: ['"', ['A. B. C.', 'char']] }],
+    ['A. B. C‸.⏎', 'v h 4 a s d', '‸⏎', { register: ['"', ['A. B. C.', 'char']] }],
+  ],
+  'is and as with counts beyond the end (Neovim; Evil differs)': [
+    ['‸A.   ⏎', 'd 9 9 i s', '‸   ⏎', { register: ['"', ['A.', 'char']] }],
+    ['‸A.   ⏎', 'd 9 8 i s', '‸⏎', { register: ['"', ['A.   ', 'char']] }],
+    ['A. ‸B. C.⏎', 'd 9 9 a s', 'A‸.⏎', { register: ['"', [' B. C.', 'char']] }],
+    ['A.  ‸B.  C.⏎', 'v l 9 9 i s d', 'A. ‸ ⏎', { register: ['"', ['B.  C.', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
@@ -606,4 +628,23 @@ test('n with one match, at the end of the line the cursor is on, goes round to i
   assert.match(E.echo, /continuing at TOP/);
   await run(['a‸b', '/ $ RET · N', 'a‸b']);
   assert.match(E.echo, /continuing at BOTTOM/);
+});
+
+/* Read once for each tag, or once more for each count, these take from half a minute to hours. */
+test('texts full of tags that nothing closes, and counts beyond the end of the text, take no time', async () => {
+  const start = performance.now();
+  for (const text of ['<a>'.repeat(66_000) + '‸x' + '</b>'.repeat(50_000), `${'<'}${'a'.repeat(400_000)}<b>‸x</b>`, `<a '"='`.repeat(60_000) + '‸x'])
+    await run([text, 'd i t', '']);
+  assert.equal(stateOf(E.current), 'normal');
+  for (const typed of ['9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 )', 'd 1 0 0 0 0 0 i s', 'v l 1 0 0 0 0 0 i s d', 'v h 1 0 0 0 0 0 i s d'])
+    await run(['A. B‸.' + ' '.repeat(100_000), typed, '']);
+  const took = performance.now() - start;
+  assert.ok(took < 10_000, `${Math.round(took)} ms`);
+});
+
+test('is and as take the same of a text with CR LF line ends', async () => {
+  for (const [text, typed] of [['‸A.⏎B.⏎', 'd i s'], ['‸A.⏎B.⏎', 'v i s d'], ['x. ‸A.⏎B.⏎', 'd i s'], ['a⏎‸⏎⏎⏎b.⏎', 'd i s'], ['‸A. B.⏎C.⏎', 'd a s'], ['a‸.  ⏎⏎b.⏎', 'd 2 i s']] as const) {
+    const [lf] = await run([text, typed, '']), [crlf] = await run([text.replaceAll('⏎', '\r\n'), typed, '']);
+    assert.equal(crlf.replaceAll('\r', ''), lf, `${text}  ${typed}`);
+  }
 });

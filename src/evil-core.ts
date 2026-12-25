@@ -1553,18 +1553,45 @@ D('evil--unmatched-delimiter', 'OPEN CLOSE COUNT', 'Position of the COUNTth OPEN
   scan(run ? step > 0 ? run[1] : run[0] - 1 : p + step, min, max, real);
   return found < 0 ? false : found + 1;
 });
-/* An opening tag as (NAME, ATTRIBUTES), where a quoted value may hold any character, or a closing tag as (, , NAME). */
-const TAG = /<([^/\s<>!?"=][^/\s<>"=]*)((?:"[^"]*"|='[^']*'|=(?!')>?|[^<>"=])*?)>|<\/([^\s<>]+)\s*>/g;
+/* An opening tag up to the end of its NAME, or a closing tag as (, NAME). */
+const TAG = /<(?:([^/\s<>!?"=][^/\s<>"=]*)(?=[\s>])|\/([^\s<>]+)\s*>)/g;
+/* Where the opening tag whose name ends at FROM ends, or -1. A > in a quoted value is no end, nor is that of => if one
+   comes after it. KNOWN holds the answers by the place of each quote passed: two tags that come to the same quote go on
+   alike, so a text full of tags that never end is read once and not once for each of them. */
+function tagEnd(text: string, from: number, known: Map<number, number>) {
+  const mark = /["<>]|=(?:\s*'|>)/g, passed: [number, number][] = [];
+  let arrow = -1, end = -1, m: RegExpExecArray | null;
+  mark.lastIndex = from;
+  while ((m = mark.exec(text)) && m[0] !== '<') {
+    if (m[0] === '>') { end = m.index + 1; break; }
+    if (m[0] === '=>') { arrow = mark.lastIndex; continue; }
+    const quote = mark.lastIndex - 1, before = known.get(quote);
+    if (before !== undefined) { end = before; break; }
+    passed.push([quote, arrow]);
+    const close = text.indexOf(text[quote], quote + 1);
+    if (close < 0) break;
+    mark.lastIndex = close + 1;
+  }
+  for (const [quote, seen] of passed) known.set(quote, end >= 0 || arrow === seen ? end : arrow);
+  return end >= 0 ? end : arrow;
+}
 D('evil--tags-around', 'POSITION', 'The elements around POSITION, the innermost first, each #(BEG INNER-BEG INNER-END END). A tag that nothing closes, or that closes nothing, is no element. O(accessible text).', ([position]: SchemeValue[]) => {
   const b = cur(), lo = b.restriction?.s ?? 0, text = b.rope.slice(lo, b.restriction?.e ?? b.rope.length), p = num(position) - 1 - lo;
-  const opened: { name: string; beg: number; end: number }[] = [], out: SchemeValue[] = [];
-  for (const m of text.matchAll(TAG)) {
-    const end = m.index + m[0].length;
-    if (m[3] === undefined) { if (!m[2].endsWith('/')) opened.push({ name: m[1].toLowerCase(), beg: m.index, end }); continue; }
-    const name = m[3].toLowerCase(), k = opened.findLastIndex(o => o.name === name);
-    if (k < 0) continue;
-    const o = opened[k];
-    opened.length = k;
+  const opened: { name: string; beg: number; end: number }[] = [], open = new Map<string, number>(), known = new Map<number, number>(), out: SchemeValue[] = [];
+  TAG.lastIndex = 0;
+  for (let m; (m = TAG.exec(text));) {
+    const name = (m[1] ?? m[2]).toLowerCase(), many = open.get(name) ?? 0;
+    if (m[1] !== undefined) {
+      const end = tagEnd(text, TAG.lastIndex, known);
+      if (end < 0) continue;
+      TAG.lastIndex = end;
+      if (text[end - 2] !== '/') { opened.push({ name, beg: m.index, end }); open.set(name, many + 1); }
+      continue;
+    }
+    if (!many) continue;
+    let o;
+    do { o = opened.pop()!; open.set(o.name, open.get(o.name)! - 1); } while (o.name !== name);
+    const end = TAG.lastIndex;
     if (o.beg <= p && p < end) out.push([o.beg, o.end, m.index, end].map(x => x + lo + 1));
   }
   return L.list(...out);
@@ -1617,6 +1644,7 @@ class Sentences {
   end(i: number, count: number, sentence: boolean) {
     for (; count > 0; count--, sentence = !sentence) {
       i = this.stop(i, 1);
+      if (i === this.text.length && count > 2) count = 2 - count % 2; // from here on the parts are the last two by turns
       if (sentence) i = this.firstBlank(i);
       if (sentence || count === 1) i = this.last(i);
     }
@@ -1626,7 +1654,11 @@ class Sentences {
 D('evil--sentence-stop', 'COUNT', 'Position of the COUNTth start of a sentence after point, or before it with a negative COUNT; an empty line and the ends of the text count too. With fewer, the last of them.', ([count]: SchemeValue[]) => {
   const b = cur(), s = new Sentences(b), step = num(count) < 0 ? -1 : 1;
   let p = Math.min(b.pt - s.lo, s.text.length);
-  for (let n = Math.abs(num(count)); n > 0; n--) p = s.stop(p, step);
+  for (let n = Math.abs(num(count)); n > 0; n--) {
+    const next = s.stop(p, step);
+    if (next === p) break;
+    p = next;
+  }
   return p + s.lo + 1;
 });
 D('evil--sentence-object', 'COUNT OUTER', 'COUNT sentences around point, or parts, as the blanks between two sentences are one; with OUTER sentences with their blanks. In Visual state a selection grows by them at the end point is at.', ([n, o]: SchemeValue[]) => {
@@ -1642,7 +1674,7 @@ D('evil--sentence-object', 'COUNT OUTER', 'COUNT sentences around point, or part
     }
     const before = blanks(s.last(p), after), start = s.stop(after, -1);
     let c = !before && start === p ? p : after, first = before || start === p;
-    for (let k = outer ? 2 * count : count; k > 0; k--, first = !first) {
+    for (let k = outer ? 2 * count : count; k > 0 && c > 0; k--, first = !first) {
       if (first) c = s.firstBlank(c);
       if (!first || !outer && !s.blank(c)) c = s.stop(c, -1);
     }
