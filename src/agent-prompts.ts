@@ -57,12 +57,13 @@ H.bufferMeta = (b, locals, ver) => {
 
 if (steer) {
 const FIELD_TYPES = ['string', 'boolean', 'array', 'number', 'integer'];
-/* A value the field does not take is asked again, with the reason before the field's name. */
-async function fieldValue(name: string, schema: Json, required: boolean): Promise<unknown> {
+/* A value the field does not take is asked again, with the reason before the field's name. LAST is the answers the
+   user went back to change: each is proposed, a skipped field to be skipped again. */
+async function fieldValue(name: string, schema: Json, required: boolean, last?: Json): Promise<unknown> {
   const label = `${schema.title || name}${required ? '' : ' (optional, blank skips)'} [${schema.type || 'string'}]: `;
   if (schema.type === 'boolean') {
     const choices = required ? ['true', 'false'] : ['true', 'false', 'skip'];
-    const v = await Ed.readMini(label, '', () => choices, { require: true }); return v === 'skip' ? undefined : v === 'true';
+    const v = await Ed.readMini(label, String(last?.[name] ?? (last ? 'skip' : '')), () => choices, { require: true }); return v === 'skip' ? undefined : v === 'true';
   }
   const parse = (v: string) => {
     if (schema.type === 'array') {
@@ -74,10 +75,11 @@ async function fieldValue(name: string, schema: Json, required: boolean): Promis
     return v.trim() && Number.isFinite(n) && (schema.type === 'number' || Number.isInteger(n)) ? n : undefined;
   };
   const choices = Array.isArray(schema.enum) ? schema.enum.map(String) : null;
-  let v = schema.default === undefined ? '' : typeof schema.default === 'string' ? schema.default : JSON.stringify(schema.default);
+  const start = last ? last[name] : schema.default;
+  let v = start === undefined ? '' : typeof start === 'string' ? start : JSON.stringify(start);
   for (let why = '';;) {
     if (choices && !required) {
-      const selected = await Ed.readMini(why + label, 'Skip field', () => ['Skip field', ...choices.map(v => 'Use: ' + v)], { require: true });
+      const selected = await Ed.readMini(why + label, last?.[name] === undefined ? 'Skip field' : 'Use: ' + last[name], () => ['Skip field', ...choices.map(v => 'Use: ' + v)], { require: true });
       if (selected === 'Skip field') return undefined;
       v = selected.slice(5);
     } else {
@@ -132,15 +134,19 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       const action = (['accept', 'decline', 'cancel'] as const)[await freshChoice(q.message || 'Elicitation', [['a', 'Accept'], ['d', 'Decline'], ['c', 'Cancel']], check)];
       const response: Json = { action };
       if (action === 'accept' && !q.url) {
-        const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], fields = Object.entries(schema.properties || {}) as [string, Json][], content: Json = {};
+        const schema = q.requestedSchema || q.schema || {}, required = schema.required || [], fields = Object.entries(schema.properties || {}) as [string, Json][];
         for (const [, { type }] of fields) if (type && !FIELD_TYPES.includes(type)) signal('user-error', `Unsupported elicitation field type: ${type}`);
-        for (const [name, field] of fields) {
-          const value = await fieldValue(name, field, required.includes(name)); if (value !== undefined) content[name] = value;
+        for (let last: Json | undefined;;) {
+          const content: Json = {};
+          for (const [name, field] of fields) {
+            const value = await fieldValue(name, field, required.includes(name), last); if (value !== undefined) content[name] = value;
+          }
+          // Typed field values are not fresh input: the user confirms the displayed content with a key.
+          const review = shown('*Agent Elicitation Answer*', content);
+          if (await Ed.yesOrNo('Send these values?', review, true)) { response.content = content; break; }
+          if (!fields.length) { Ed.message('Agent request not answered'); return false; }
+          last = Object.assign(Object.create(null) as Json, content); // a field may be called constructor
         }
-        response.content = content;
-        // Typed field values are not fresh input: the user confirms the displayed content with a key.
-        const review = shown('*Agent Elicitation Answer*', content);
-        if (!await Ed.yesOrNo('Send these values?', review, true)) { Ed.message('Agent request not answered'); return false; }
       }
       await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);
     } else signal('user-error', 'Unknown pending request type');

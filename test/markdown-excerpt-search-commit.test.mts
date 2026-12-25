@@ -30,7 +30,7 @@ test('an atomic splice that cannot fit in history is refused before publication'
   const b = fresh('x');
   await keys('A ! ESC');
   const before = b.ver;
-  assert.throws(() => ev('(apply-buffer-edits! (vector (vector 1 1 (make-string 4194304))) )'), /undo budget/i);
+  assert.throws(() => ev('(apply-buffer-edits! (vector (vector 1 1 (make-string 67108864))) )'), /undo budget/i);
   assert.equal(b.ver, before);
   assert.equal(b.text, 'x!');
   await keys('u');

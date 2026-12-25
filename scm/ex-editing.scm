@@ -270,7 +270,8 @@
                          (loop (cdr left) lines (evil-first-non-blank-position end-line) slice)
                          (let ((beg (max (point-min) (%absolute-line-position (vector-ref range 0))))
                                (end (ex--line-end-after end-line)))
-                           (loop (cdr left) (cons (ex--printed-line beg end) lines) last slice)))))))))))
+                           (loop (cdr left) (cons (ex--printed-line beg end) lines)
+                                 (if (= beg end-line at) at (max beg (evil-first-non-blank-position end-line))) slice)))))))))))
 
 (define (ex--global beg end invert?)
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
@@ -308,16 +309,16 @@
   (ex--global beg end #t))
 
 (define-command (evil-ex-print beg end)
-  "Show the lines in the echo area (:p). For one line, also go to it."
+  "Show the lines in the echo area (:p) and go to the last of them. The line at point alone leaves point."
   (interactive "<L>")
   (let* ((start (max beg (point-min))) (stop (min end (point-max)))
          (text (ex--printed-line start stop))
          (output (ex--output)))
     (if output (vector-set! output 0 (cons text (vector-ref output 0)))
         (begin
-          (when (and (not (= start (line-beginning-position)))
-                     (<= stop (+ 1 (save-excursion (goto-char start) (line-end-position)))))
-            (goto-char (max start (evil-first-non-blank-position start))))
+          (let ((last (max start (save-excursion (goto-char (max start (- stop 1))) (line-beginning-position)))))
+            (unless (= start last (line-beginning-position))
+              (goto-char (max start (evil-first-non-blank-position last)))))
           (message "~a" text))))
   #f)
 
@@ -341,4 +342,27 @@
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
                 'evil-next-visual-line 'evil-previous-visual-line 'evil-first-non-blank
                 'evil-beginning-of-line 'evil-end-of-line 'evil-forward-word-begin 'evil-forward-word-end
-                'evil-backward-word-begin 'evil-backward-word-end))
+                'evil-backward-word-begin 'evil-backward-word-end
+                'evil-forward-WORD-begin 'evil-forward-WORD-end 'evil-backward-WORD-begin 'evil-backward-WORD-end
+                'evil-last-non-blank 'evil-goto-column 'evil-goto-first-line 'evil-goto-line
+                'evil-find-char 'evil-find-char-backward 'evil-find-char-to 'evil-find-char-to-backward
+                'evil-repeat-find-char 'evil-repeat-find-char-reverse 'evil-jump-item
+                'evil-forward-sentence 'evil-backward-sentence 'evil-forward-paragraph 'evil-backward-paragraph
+                'evil-previous-open-paren 'evil-next-close-paren 'evil-previous-open-brace 'evil-next-close-brace
+                'evil-next-line-first-non-blank 'evil-previous-line-first-non-blank 'evil-next-line-1-first-non-blank
+                'evil-inner-word 'evil-inner-WORD 'evil-inner-sentence 'evil-inner-paragraph 'evil-inner-paren
+                'evil-inner-bracket 'evil-inner-curly 'evil-inner-angle 'evil-inner-tag 'evil-inner-double-quote
+                'evil-inner-single-quote 'evil-inner-back-quote
+                'evil-a-word 'evil-a-WORD 'evil-a-sentence 'evil-a-paragraph 'evil-a-paren
+                'evil-a-bracket 'evil-a-curly 'evil-an-angle 'evil-a-tag 'evil-a-double-quote
+                'evil-a-single-quote 'evil-a-back-quote
+                'evil-shift-right 'evil-shift-left 'evil-upcase 'evil-downcase 'evil-invert-case 'evil-rot13
+                'evil-paste-after 'evil-paste-before 'evil-paste-after-cursor-after 'evil-paste-before-cursor-after
+                'evil-join 'evil-join-whitespace 'evil-substitute 'evil-change-whole-line 'evil-yank-line
+                'evil-increment 'evil-decrement
+                'evil-visual-char 'evil-visual-line 'evil-visual-block 'evil-exit-visual-state
+                'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
+                'evil-replace-region 'evil-join-lines 'evil-join-lines-whitespace 'evil-delete-whole-lines
+                'evil-yank-whole-lines 'evil-change-whole-lines 'evil-visual-change-line
+                ;; These two type keys: each command they type is looked up here again.
+                'evil-repeat 'evil-execute-macro))

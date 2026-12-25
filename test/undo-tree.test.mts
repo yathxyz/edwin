@@ -83,27 +83,59 @@ test('a same-text replacement preserves the undo parent and both redo branches',
   await ed.keys('u'); ed.eval('(undo-redo 2)'); assert.equal(b.text, 'xz'); assert.equal(tree.current(b), right);
 });
 
-test('large replacements cannot retain over-budget log deltas even with the revision pinned', async t => {
+test('the edit log is let go by size, but not while a command may still need it for its undo step', async t => {
   await ed.type(':e tree-large-log.txt\n');
-  const b = ed.E.current, cap = 4 * 1024 * 1024;
-  b.text = 'a'.repeat(cap / 2 - 1);
-  b.pin = b.ver;
-  try {
-    for (const ch of ['b', 'c', 'd']) {
-      b.text = ch.repeat(cap / 2 - 1);
-      assert.ok(b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0) <= cap);
-    }
-    const origin = b.ver, large = 'e'.repeat(8 * 1024 * 1024);
-    ed.L.CMD('history-test-large-replace', '', '', '', () => { b.text = large; return false; });
-    t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
-    await ed.Ed.runCommand(ed.L.intern('history-test-large-replace'));
-    assert.equal(b.text, large);
-    assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
-    assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
-    await insert('A!');
-    await ed.keys('u');
-    assert.equal(b.text, large, 'undo capture resumes after an oversized group');
-  } finally { b.pin = Infinity; }
+  const b = ed.E.current, cap = 4 * 1024 * 1024, units = () => b.log.reduce((n: number, e: { del: string; ins: string }) => n + e.del.length + e.ins.length, 0);
+  t.after(() => { ed.Ed.clearEditLog(b); b.text = ''; ed.Ed.clearEditLog(b); });
+  for (const ch of ['a', 'b', 'c', 'd']) { b.text = ch.repeat(cap / 2 - 1); ed.Ed.captureSaveRevision(b); assert.ok(units() <= cap); }
+  ed.Ed.clearEditLog(b); b.text = '';
+  await insert('ione');
+  const run = async (...texts: string[]) => {
+    ed.L.CMD('history-test-replace', '', '', '', () => { for (const text of texts) b.text = text; return false; });
+    await ed.Ed.runCommand(ed.L.intern('history-test-replace'));
+    assert.ok(b.text === texts.at(-1));
+  };
+  const large = ['e', 'f'].map(ch => ch.repeat(2 * cap));
+  await run(...large);
+  await ed.keys('u'); assert.ok(b.text === 'one', 'a step over the size of the log is kept whole');
+  await ed.keys('C-r'); assert.ok(b.text === large[1]);
+  await ed.keys('u'); await ed.keys('u'); assert.equal(b.text, '');
+  await ed.keys('C-r');
+  const origin = b.ver, larger = ['g', 'h'].map(ch => ch.repeat(9 * cap));
+  await run(...larger);
+  assert.match(ed.E.echo, /tree-large-log.txt: this change was too large to keep for undo; earlier changes cannot be undone either/);
+  assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
+  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
+  await insert('A!');
+  await ed.keys('u');
+  assert.ok(b.text === larger[1], 'undo goes on after a step that could not be kept');
+});
+
+/* On LINES lines: what is typed, and whether it is a step of its own beside the lines (5000iab and a long Insert session are). */
+const LINES = 5000, manyEdits: [name: string, act: () => Promise<void>][] = [
+  [':%norm Ax', () => ed.type(':%norm Ax\n')],
+  ['ggVGJ', () => ed.type('ggVGJ')],
+  [':%s', () => ed.type(':%s/line/row and more/\n')],
+  [':g', () => ed.type(':g/line/d\n')],
+  ['5000iab', () => insert(`${LINES}iab`)],
+  ['5000oab', () => insert(`${LINES}oab`)],
+  ['a long Insert session', () => insert('i' + 'ab '.repeat(LINES / 2))],
+];
+for (const [name, act] of manyEdits) test(`${name} with thousands of edits is one step, and the steps before it stay`, async () => {
+  await ed.type(`:e many-${manyEdits.findIndex(m => m[0] === name)}.txt\n`);
+  const b = ed.E.current, text = Array.from({ length: LINES }, (_, i) => `a line ${i}\n`).join('');
+  b.text = text; ed.Ed.clearEditLog(b); b.pt = 0;
+  await insert('ione '); const one = b.text;
+  await ed.type('dd'); const two = b.text, from = b.ver;
+  await act();
+  const after = b.text;
+  assert.ok(after !== two); assert.ok(b.ver - from > 4096 || name === ':g' || name === 'ggVGJ', `${b.ver - from} edits`);
+  for (let i = 0; i < 2; i++) {
+    await ed.keys('u'); assert.ok(b.text === two, 'undo: ' + ed.E.echo);
+    await ed.keys('u'); assert.ok(b.text === one, 'the step before: ' + ed.E.echo);
+    await ed.keys('u'); assert.ok(b.text === text, 'the first step: ' + ed.E.echo);
+    await ed.keys('C-r'); await ed.keys('C-r'); await ed.keys('C-r'); assert.ok(b.text === after, 'redo: ' + ed.E.echo);
+  }
 });
 
 test('a step put between two states keeps the branches, their order and the default redo', () => {
@@ -135,15 +167,14 @@ function listed(t: Edwin): string[] {
   assert.equal(t.nodes().length, rows.length);
   return rows.map(r => r.name);
 }
-/* A tree with one state, a way to add a step of so many edits and letters, and the steps the tree has let go. */
+/* A tree with one state, a way to add a step of so many letters, and the steps the tree has let go. */
 function newTree() {
   const gone: string[] = [], t = new (globalThis as Edwin).EdUndoTree('start', (name: string) => gone.push(name));
-  return { t, gone, step(name: string, edits = 1, letters = 1) { const n = t.append(name); t.addWeight(edits, letters); return n; } };
+  return { t, gone, step(name: string, letters = 1) { const n = t.append(name); t.addWeight(letters); return n; } };
 }
 
-for (const [what, whole] of [['edits', 4096], ['letters', 4 * 1024 * 1024]] as const) test(`steps are kept up to ${whole} ${what}, and one more lets only the oldest go`, () => {
-  const { t, gone, step } = newTree(), quarter = whole / 4;
-  const add = (name: string, n: number) => what === 'edits' ? step(name, n, 0) : step(name, 0, n);
+test('steps are kept up to 32 Mi letters, one more lets only the oldest go, and the newest stays at any size', () => {
+  const { t, gone, step: add } = newTree(), whole = 32 * 1024 * 1024, quarter = whole / 4;
   for (const name of ['a', 'b', 'c', 'd']) add(name, quarter);
   assert.deepEqual(listed(t), ['start', 'a', 'b', 'c', 'd']);
   add('e', 1);
@@ -153,6 +184,10 @@ for (const [what, whole] of [['edits', 4096], ['letters', 4 * 1024 * 1024]] as c
   add('g', 1);
   assert.deepEqual(listed(t), ['b', 'c', 'd', 'e', 'f', 'g']);
   assert.deepEqual(gone, ['a', 'b']);
+  add('huge', 2 * whole);
+  assert.deepEqual(listed(t), ['g', 'huge']);
+  add('h');
+  assert.deepEqual(listed(t), ['huge', 'h']);
 });
 
 test('past 501 states the side branches of the oldest go first, each as a whole, then the oldest itself', () => {
@@ -250,4 +285,226 @@ test('a text many edits back is worked out by the source of its function alone, 
   let text = 'hello world';
   for (const [pos, del, ins] of ops) text = text.slice(0, pos) + ins + text.slice(pos + del);
   for (const again of [false, true]) assert.equal(await ctx.replayHistory('hello world', ops), text, again ? 'asked again' : 'asked first');
+});
+
+test('u inside a command that has changed the text is refused, and no step is lost', async () => {
+  await ed.type(':e normal-undo.txt\n');
+  const b = ed.E.current;
+  await insert('ione'); await insert('A two'); await insert('A three');
+  await ed.type(':normal xu\n');
+  assert.match(ed.E.echo, /Cannot undo inside a command/); assert.equal(b.text, 'one two thre');
+  for (const text of ['one two three', 'one two', 'one', '']) { await ed.keys('u'); assert.equal(b.text, text); }
+  await ed.keys('C-r'); await ed.keys('C-r'); assert.equal(b.text, 'one two');
+  await ed.type(':normal u\n'); assert.equal(b.text, 'one', 'before any change it undoes');
+  await ed.keys('C-r'); assert.equal(b.text, 'one two');
+});
+
+test('a very large step stays when what was typed before it does not fit beside it', async () => {
+  await ed.type(':e large-undo.txt\n');
+  const b = ed.E.current;
+  await insert('ione');
+  ed.eval('(kill-new (make-string 3000000 #\\a))'); await ed.type('p');
+  ed.eval('(kill-new (make-string 63000000 #\\b))'); await ed.type('p');
+  assert.equal(b.text.length, 66_000_003);
+  await ed.keys('u'); assert.equal(b.text.length, 3_000_003);
+  await ed.keys('C-r'); assert.equal(b.text.length, 66_000_003);
+});
+
+for (const count of [100, 9000]) test(`${count} edits by a command in a text beside its own, or by a timer, are one step`, async () => {
+  await ed.type(`:e side-${count}.txt\n`);
+  const a = ed.E.current;
+  await insert('ione'); await insert('A two');
+  const edit = `(with-current-buffer "side-${count}.txt" (let loop ((i 0)) (when (< i ${count}) (goto-char 1) (insert "x") (loop (+ i 1)))))`;
+  ed.eval(`(define-command (edit-beside) "Edit another text." (interactive) ${edit}) (global-set-key "<f9>" 'edit-beside)`);
+  await ed.type(`:e other-${count}.txt\n`); await insert('iother');
+  await ed.keys('<f9>');
+  assert.ok(a.text === 'x'.repeat(count) + 'one two', ed.E.echo);
+  await ed.keys('u'); assert.equal(ed.E.current.text, '', 'the text of the command has no step of it');
+  await ed.type(`:e side-${count}.txt\n`); assert.equal(ed.E.current, a);
+  const back = async () => {
+    await ed.keys('u'); assert.equal(a.text, 'one two');
+    await ed.keys('C-r'); assert.ok(a.text === 'x'.repeat(count) + 'one two'); await ed.keys('u');
+    await ed.keys('u'); assert.equal(a.text, 'one');
+    await ed.keys('C-r'); assert.equal(a.text, 'one two');
+  };
+  await back();
+  ed.Ed.runTimer(() => ed.eval(edit)); assert.equal(a.text.length, count + 7);
+  await back();
+});
+
+test('what :normal changed in another text keeps the steps of it', async () => {
+  await ed.type(':e beside-a.txt\n');
+  const a = ed.E.current;
+  await insert('ione'); await insert('A two');
+  await ed.type(':vsplit beside-b.txt\n'); await insert('ib');
+  const b = ed.E.current; assert.notEqual(a, b);
+  ed.eval('(define-command (go-beside) "Go to the other window." (interactive) (other-window 1)) (define-key evil-normal-state-map "Q" (quote go-beside))');
+  await ed.type(':normal xQxx\n');
+  assert.equal(b.text, ''); assert.equal(a.text, 'one t'); assert.equal(ed.E.current, a);
+  await ed.keys('u'); assert.equal(a.text, 'one two');
+  await ed.keys('u'); assert.equal(a.text, 'one'); await ed.keys('C-r');
+  await ed.type('Q'); assert.equal(ed.E.current, b); await ed.keys('u'); assert.equal(b.text, 'b');
+});
+
+test('edits in another text keep their steps beside a step made in the background, an undo in the current text and a save', async () => {
+  const { Ed, E } = ed;
+  await ed.type(':e side-a.txt\n');
+  const a = E.current;
+  await insert('ione');
+  const say = (text: string) => ed.eval(`(with-current-buffer "side-a.txt" (goto-char (point-max)) (insert "${text}"))`);
+  await ed.type(':e side-b.txt\n'); await insert('ib');
+  const b = E.current;
+  const command = async (f: () => void) => {
+    const { L } = ed;
+    L.D('side-test-act', '', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (side-test) "Act." (interactive) (side-test-act))');
+    await Ed.runCommand(L.intern('side-test'));
+  };
+  const steps = async (...texts: string[]) => {
+    Ed.setWindowBuffer(a);
+    for (const text of texts) { await ed.keys('u'); assert.equal(a.text, text, E.echo); }
+    for (let i = 0; i < texts.length; i++) await ed.keys('C-r');
+    Ed.setWindowBuffer(b);
+  };
+  await command(() => { say(' 2'); Ed.applyBackgroundEdits(a, [[0, '', '#']]); say(' 3'); });
+  assert.equal(a.text, '#one 2 3'); await steps('#one 2', 'one 2', 'one', '');
+  await command(() => { say(' 4'); Ed.undoStep(b); });
+  assert.equal(b.text, ''); assert.equal(a.text, '#one 2 3 4'); await steps('#one 2 3', '#one 2');
+  await command(() => { say(' x'); Ed.undoStep(a); });
+  assert.equal(a.text, '#one 2 3 4', 'an undo of the edit in the same command'); await steps('#one 2 3', '#one 2');
+  let saved: (clean: boolean) => void = () => {};
+  await command(() => { say(' 5'); saved = Ed.captureSaveRevision(a); say(' 6'); saved(true); });
+  assert.equal(a.modified, true);
+  Ed.setWindowBuffer(a);
+  await ed.keys('u'); assert.equal(a.text, '#one 2 3 4 5'); assert.equal(a.modified, false, 'the saved text');
+  await ed.keys('u'); assert.equal(a.text, '#one 2 3 4'); assert.equal(a.modified, true);
+});
+
+test('a timer that edits the text of a waiting command keeps its steps and those of the command', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e waiting.txt\n'); await insert('ione'); await ed.keys('C-x C-s');
+  const b = E.current; assert.equal(b.modified, false, E.echo);
+  let go = () => {};
+  L.D('wait-test-act', '[INTERACTIVE]', 'Act.', () => {
+    Ed.insertText(b, ' 1');
+    return new Promise<false>(resolve => { go = () => { Ed.insertText(b, ' 3'); resolve(false); }; });
+  });
+  ed.eval('(define-command (wait-test) "Act." (interactive) (goto-char (point-max)) (wait-test-act))');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(b.text, 'one 1');
+  Ed.runTimer(() => Ed.insertText(b, ' 2'));
+  go(); await done;
+  assert.equal(b.text, 'one 1 2 3');
+  const texts: [string, boolean][] = [];
+  for (let i = 0; i < 4; i++) { await ed.keys('u'); texts.push([b.text, b.modified]); }
+  assert.deepEqual(texts, [['one 1 2', true], ['one 1', true], ['one', false], ['', true]]);
+});
+
+test('an undo by a timer in one text keeps what the timer changed in another', async () => {
+  const { Ed, E } = ed;
+  await ed.type(':e timer-a.txt\n'); await insert('ione'); const a = E.current;
+  await ed.type(':e timer-b.txt\n'); await insert('itwo'); const b = E.current;
+  Ed.runTimer(() => { ed.eval('(with-current-buffer "timer-a.txt" (goto-char (point-max)) (insert " more"))'); Ed.undoStep(b); });
+  assert.equal(b.text, ''); assert.equal(a.text, 'one more');
+  Ed.setWindowBuffer(a);
+  await ed.keys('u'); assert.equal(a.text, 'one'); await ed.keys('u'); assert.equal(a.text, '');
+});
+
+for (const n of [1, 9000]) test(`${n} edits by code outside any command, or by a callback, are a step and keep the steps before`, async () => {
+  const { Ed, E } = ed;
+  await ed.type(`:e outside-${n}.txt\n`); await insert('ione'); const b = E.current;
+  const code = `(with-current-buffer "outside-${n}.txt" (goto-char (point-max)) (do ((i 0 (+ i 1))) ((= i ${n})) (insert "x")))`;
+  const more = 'x'.repeat(n);
+  ed.eval(code); // as an AI tool's or edwinctl's
+  assert.equal(b.text, 'one' + more);
+  await insert('A!');
+  await ed.keys('u'); assert.ok(b.text === 'one' + more); await ed.keys('u'); assert.equal(b.text, 'one', E.echo);
+  ed.eval(code);
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo);
+  await ed.type(`:e outside-other-${n}.txt\n`); await insert('itwo'); const other = E.current;
+  Ed.runCallback(() => ed.eval(code)); // as a process filter's
+  Ed.setWindowBuffer(b); assert.equal(b.text, 'one' + more);
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo); await ed.keys('u'); assert.equal(b.text, '');
+  await ed.keys('C-r');
+  // In the middle of an insertion it is a part of that.
+  await ed.type('Aab'); ed.eval(code); await ed.type('c'); await ed.keys('ESC');
+  await ed.keys('u'); assert.equal(b.text, 'one', E.echo); await ed.keys('u'); assert.equal(b.text, '');
+  Ed.setWindowBuffer(other); await ed.keys('u'); assert.equal(other.text, '');
+});
+
+/* What each `u` shows, from the end of a command that does FIRST, waits while a timer does BESIDE, and then does LAST in a saved
+   file with TEXT; VIEWED: its undo tree was looked at before. */
+async function waiting(name: string, text: string, viewed: boolean, first: (b: Edwin) => void, beside: (b: Edwin) => void, last: (b: Edwin) => void) {
+  const { Ed, E, L } = ed;
+  await ed.type(`:e ${name}.txt\n`); await insert('i' + text); await ed.keys('C-x C-s');
+  const b = E.current; Ed.clearUndo(b); assert.equal(b.text, text); assert.equal(b.modified, false);
+  if (viewed) tree.nodes(b);
+  let go = () => {};
+  L.D('wait-test-act', '', 'Act.', () => { first(b); return new Promise<false>(resolve => { go = () => { last(b); resolve(false); }; }); });
+  ed.eval('(define-command (wait-test) "Act." (interactive) (wait-test-act))');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => beside(b)); go(); await done;
+  const shown: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    shown.push(b.text + (b.modified ? ' changed' : ''));
+    try { Ed.undoStep(b); } catch (e) { assert.match((e as Error).message, /Already at oldest/); break; }
+  }
+  return shown;
+}
+test('a text without steps, looked at or not, gets those of a command that waits and of a timer', async () => {
+  const add = (s: string) => (b: Edwin) => { ed.Ed.insertText(b, s); };
+  for (const viewed of [false, true])
+    assert.deepEqual(await waiting('wait-new-' + viewed, 'o', viewed, add('A'), add('B'), () => {}), ['ABo changed', 'Ao changed', 'o']);
+});
+test('a command that takes back what a timer wrote while it waited keeps the steps before', async () => {
+  const nothing = () => {}, put = (b: Edwin, ch: string) => { ed.Ed.editText(b, 0, 1, ch); b.modified = true; };
+  assert.deepEqual(await waiting('wait-back', 'ab', true, nothing, b => { put(b, 'x'); }, b => { put(b, 'a'); }),
+    ['ab changed', 'xb changed', 'ab']);
+  assert.deepEqual(await waiting('wait-checked', 'ab', true, nothing, b => { put(b, 'x'); }, b => {
+    put(b, 'a'); ed.eval('(apply-buffer-edits! (vector (vector 1 2 "z")))');
+  }), ['zb changed', 'xb changed', 'ab']);
+});
+test('typing after an edit from outside is a step of its own', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e typed-beside.txt\n'); const b = E.current;
+  const type = async (ch: string) => { L.set('last-command-event', L.mkchar(ch)); ed.eval('(goto-char (point-max))'); await Ed.runCommand(L.intern('self-insert-command'), ch); };
+  await type('a'); ed.eval('(goto-char (point-max)) (insert "x")'); await type('b');
+  assert.equal(b.text, 'axb');
+  Ed.undoStep(b); assert.equal(b.text, 'ax'); Ed.undoStep(b); assert.equal(b.text, 'a');
+});
+
+test('typing after a callback wrote in the current text is a step of its own', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e typed-callback.txt\n'); const b = E.current;
+  const type = async (ch: string) => { b.pt = b.rope.length; L.set('last-command-event', L.mkchar(ch)); await Ed.runCommand(L.intern('self-insert-command'), ch); };
+  await type('a'); await type('a'); b.pt = 2; Ed.runCallback(() => Ed.insertText(b, 'x')); await type('b'); await type('b');
+  assert.equal(b.text, 'aaxbb');
+  for (const text of ['aax', 'aa', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
+});
+test('a second timer in an insertion keeps the step in which a command took back the first one', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e two-timers.txt\n'); await insert('iab'); const b = E.current;
+  const put = (ch: string) => { Ed.editText(b, 0, 1, ch); };
+  let go = () => {};
+  L.D('wait-test-act', '', 'Act.', () => new Promise<false>(resolve => { go = () => { put('a'); resolve(false); }; }));
+  ed.eval('(define-command (wait-test) "Act." (interactive) (wait-test-act))');
+  await ed.type('i');
+  const done = Ed.runCommand(L.intern('wait-test'));
+  await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => put('x')); go(); await done;
+  Ed.runTimer(() => put('y')); await ed.keys('ESC');
+  assert.equal(b.text, 'yb');
+  for (const text of ['ab', 'xb', 'ab', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
+});
+test('undo to where a command cleared the history does not count as saved', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e cleared.txt\n'); await insert('ia'); await ed.keys('C-x C-s'); const b = E.current;
+  assert.equal(b.modified, false);
+  L.D('clear-test-act', '', 'Act.', () => { b.pt = b.rope.length; Ed.insertText(b, 'b'); Ed.clearUndo(b); Ed.insertText(b, 'c'); return false; });
+  ed.eval('(define-command (clear-test) "Act." (interactive) (clear-test-act))');
+  await Ed.runCommand(L.intern('clear-test'));
+  assert.equal(b.text, 'abc'); Ed.undoStep(b);
+  assert.equal(b.text, 'ab'); assert.equal(b.modified, true);
 });

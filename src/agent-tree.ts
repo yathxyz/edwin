@@ -11,7 +11,9 @@ interface Agent { id: string; agent?: string; name: string; __print(): string }
 const agents = new WeakSet<object>(), api = () => Ed.agentSessions;
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
-const text = (x: unknown, most = 4096) => (typeof x === 'string' ? x.slice(0, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
+/* The first MOST units of S, no half of a surrogate pair at the cut. */
+const cut = (s: string, most: number) => s.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
+const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
 const line = (x: unknown) => text(x, 512).replace(/\s+/g, ' ').trim();
 const number = (x: unknown): number | false => (typeof x === 'number' && Number.isFinite(x) ? x : false);
 const some = (x: unknown): string | false => line(x) || false;
@@ -122,7 +124,7 @@ if (steer) {
     mailbox(a);
     let b = [...letters].find(([b, l]) => Ed.bufferLive(b) && address(l) === to)?.[0];
     if (!b) {
-      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${fork.after.slice(0, 60).trim()}*` : `*Message to ${a.name.slice(0, 60).trim()}*`])));
+      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${cut(fork.after, 60).trim()}*` : `*Message to ${cut(a.name, 60).trim()}*`])));
       const kept = drafts.get(to) ?? (given ? L.S.str(given[3], 'agent-compose') : '');
       drafts.delete(to); // This buffer has it now; what it holds when it is killed is the next one.
       b.rope.reset(kept); b.pt = kept.length;
@@ -145,7 +147,7 @@ if (steer) {
     free();
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
-    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${l.fork.after.slice(0, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
     sending.add(to);
     const reply = await (l.fork ? send('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : send('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
     // Meanwhile the text may have been changed, or its window closed and opened again: only what was sent goes.
@@ -181,7 +183,7 @@ L.D('json-lines-pretty', 'TEXT', 'TEXT, one JSON value to a line, with line brea
     return out + '\n';
   }).join('\n'));
 L.D('agent-tree-buffer', 'AGENT', 'A new buffer for the history of AGENT, in agent-tree-mode.', ([x]: SchemeValue[]) => {
-  const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [`*Agent ${agentOf(x).name.slice(0, 60).trim()}*`])));
+  const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [`*Agent ${cut(agentOf(x).name, 60).trim()}*`])));
   return Ed.agentSurface.show(b, 'agent-tree-mode');
 });
 L.D('agent-context-buffer', '', 'The buffer *Agent Context*, emptied, in agent-context-mode.', () => {

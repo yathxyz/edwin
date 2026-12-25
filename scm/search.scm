@@ -193,7 +193,7 @@
          (quit #f) (n 0) (last-line 0) (lines 0))
     (define (record row line)
       (when edits
-        (when (>= n 65536) (user-error "Too many replacements; use a smaller range"))
+        (when (>= n 262144) (user-error "Too many replacements; use a smaller range"))
         (let ((saved (if retain (retain row) row)))
           (set! capture-cost (+ capture-cost (search--capture-cost saved)))
           (when (> capture-cost search--replacement-budget)

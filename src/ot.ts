@@ -23,6 +23,7 @@ class OTError extends Error {
   declare code: string;
   constructor(code: string, msg: string) { super(msg); this.code = code; }
 }
+const UNDO_OP_CHUNK = 64;
 const isHigh = (c: number) => c >= 0xD800 && c <= 0xDBFF;
 const isLow = (c: number) => c >= 0xDC00 && c <= 0xDFFF;
 /* True when POS lies between the halves of a surrogate pair (R7.8). TEXT is a string or a rope. */
@@ -50,9 +51,21 @@ function checkOp(text: EdText, op: EdOTOp) {
 /* Apply OPS in order to TEXT (a string), checking each (R7.7). */
 function apply(text: EdText, ops: EdOTOp[]) {
   if (!Array.isArray(ops)) throw new OTError('bad_edit', 'ops is not an array');
-  let t = String(text);
-  for (const op of ops) t = applyOp(t, op);
-  return t;
+  return ops.length ? applySteps(String(text), ops, false, false).next().value as string : String(text);
+}
+/* The same, with OPS inverted, last first, when REVERSE. When SLICED it yields between subsets of OPS. */
+function* applySteps(text: string, ops: EdOTOp[], reverse: boolean, sliced: boolean): Generator<void, string> {
+  // Each op on a string copies all of it; where this module is loaded alone there is no rope.
+  const rope = ops.length > UNDO_OP_CHUNK && root.Rope ? new root.Rope(text) : null;
+  for (let i = 0; i < ops.length; i++) {
+    if (sliced && i && i % UNDO_OP_CHUNK === 0) yield;
+    let op = ops[i];
+    if (reverse) { const [p, del, ins] = ops[ops.length - 1 - i]; op = [p, ins, del]; }
+    if (!rope) { text = applyOp(text, op); continue; }
+    checkOp(rope, op);
+    rope.splice(op[0], op[1].length, op[2]);
+  }
+  return rope ? rope.toString() : text;
 }
 /* Check OPS against TEXT without building the result for a string: the length and the pieces are what
    a rope-backed buffer needs. Returns the length after the ops. */
@@ -127,14 +140,20 @@ function fromOps(ops: EdOTOp[], len: number) {
       return retain(out, len - pos);
     }
   }
-  let o: EdTextOperation | null = null, cur = len;
+  const lengths: number[] = [];
+  let cur = len;
   for (const [pos, d, ins] of ops) {
     if (pos < 0 || pos + d.length > cur) throw new OTError('bad_edit', `position ${pos} is outside the text (length ${cur})`);
-    const s = single(pos, d.length, ins, cur);
-    o = o ? compose(o, s) : s;
+    lengths.push(cur);
     cur += ins.length - d.length;
   }
-  return o || retain(Op(), len);
+  // By halves, for the same reason.
+  const all = (from: number, to: number): EdTextOperation => {
+    if (to - from === 1) { const [pos, d, ins] = ops[from]; return single(pos, d.length, ins, lengths[from]); }
+    const mid = (from + to) >> 1;
+    return compose(all(from, mid), all(mid, to));
+  };
+  return ops.length ? all(0, ops.length) : retain(Op(), len);
 }
 /* Operation O as sequential ops against TEXT, the text it applies to (a string or a rope); del is read
    from TEXT. A delete and an insert at one place merge into one replacement op (R6.12). */
@@ -290,30 +309,28 @@ function* reduceSeq(items: EdOTBatch[], T: string, skip: OTGroup, first: number,
   const normalized = yield* walk(items, T, null, first, sliced);
   return yield* walk(normalized.out, T, skip, 0, sliced);
 }
-const UNDO_OP_CHUNK = 64;
 /* The foreground planner normally yields between history batches. Large batches also yield
    between subsets of their primitive operations. Each compose/transform is still atomic. */
-function* undoApply(text: string, ops: EdOTOp[], reverse: boolean): Generator<void, string> {
-  for (let i = 0; i < ops.length; i++) {
-    if (i && i % UNDO_OP_CHUNK === 0) yield;
-    if (reverse) {
-      const [p, del, ins] = ops[ops.length - 1 - i];
-      text = applyOp(text, [p, ins, del]);
-    } else text = applyOp(text, ops[i]);
-  }
-  return text;
-}
 function* undoOperation(ops: EdOTOp[], len: number, reverse: boolean): Generator<void, EdTextOperation> {
-  let op: EdTextOperation | undefined;
+  // Parts in order, each of more chunks than the next: only parts of as many chunks are composed, so no part is
+  // gone through once per chunk after it.
+  const parts: { op: EdTextOperation; chunks: number }[] = [];
   for (let i = 0; i < ops.length; i += UNDO_OP_CHUNK) {
     if (i) yield;
     const next = reverse
       ? invert(ops.slice(Math.max(0, ops.length - i - UNDO_OP_CHUNK), ops.length - i))
       : ops.slice(i, i + UNDO_OP_CHUNK);
-    const chunk = fromOps(next, op ? op.targetLen : len);
-    op = op ? compose(op, chunk) : chunk;
+    let part = { op: fromOps(next, parts.at(-1)?.op.targetLen ?? len), chunks: 1 };
+    while (parts.at(-1)?.chunks === part.chunks) {
+      const before = parts.pop()!;
+      yield;
+      part = { op: compose(before.op, part.op), chunks: 2 * part.chunks };
+    }
+    parts.push(part);
   }
-  return op || retain(Op(), len);
+  let op = parts.pop()?.op;
+  while (parts.length) { yield; op = compose(parts.pop()!.op, op!); }
+  return op ?? retain(Op(), len);
 }
 function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: number, sliced: boolean): Generator<void, OTWalk> {
   const out: EdOTBatch[] = [], texts: string[] = [];
@@ -322,7 +339,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
     if (sliced) yield;
     const b = items[i];
     const large = sliced && b.ops.length > UNDO_OP_CHUNK;
-    const after = large ? yield* undoApply(real, b.ops, false) : apply(real, b.ops);
+    const after = large ? yield* applySteps(real, b.ops, false, true) : apply(real, b.ops);
     if (inGroup(b, skip)) {
       const inv = large ? yield* undoOperation(b.ops, after.length, true) : fromOps(invert(b.ops), after.length);
       pending = pending ? compose(inv, pending) : inv;
@@ -360,7 +377,7 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
         if (deletes(pp) < was) partial = true;
         const ops = toOps(bp, red);
         texts.push(red); out.push({ ops, cid: b.cid, undo });
-        red = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(red, ops, false) : apply(red, ops);
+        red = sliced && ops.length > UNDO_OP_CHUNK ? yield* applySteps(red, ops, false, true) : apply(red, ops);
         pending = pp;
       } else { texts.push(red); out.push({ ops: b.ops, cid: b.cid, undo }); red = after; }
     }
@@ -400,7 +417,7 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
   for (let i = history.length - 1; i >= first; i--) {
     if (sliced) yield;
     const { ops, cid, undo } = history[i];
-    before = sliced && ops.length > UNDO_OP_CHUNK ? yield* undoApply(before, ops, true) : apply(before, invert(ops));
+    before = sliced && ops.length > UNDO_OP_CHUNK ? yield* applySteps(before, ops, true, true) : apply(before, invert(ops));
     const group = undo ? { cid, g: undo.g } : null;
     if (i > first && inGroup(history[i - 1], group)) continue;
     if (!isUndo(history[i])) {
@@ -441,7 +458,7 @@ function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
 /* One UTF-8 NDJSON frame, including its newline: the budget for a checked plan,
    sequenced publication and an otherwise empty client's edit queue. */
 const editWireBytes = 4 * 1024 * 1024;
-const OT = { editWireBytes, OTError, apply, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
+const OT = { editWireBytes, OTError, apply, applySteps, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
 if (typeof module !== 'undefined' && module.exports) module.exports = OT;
 root.EdOT = OT;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

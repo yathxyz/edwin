@@ -115,8 +115,8 @@ D('eobp', '', 'Non-nil at the end of the buffer.', () => bool(cur().pt === (cur(
 D('bolp', '', 'Non-nil at the beginning of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.s ?? 0) || b.rope.at(b.pt - 1) === '\n'); });
 D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return bool(b.pt === (b.restriction?.e ?? b.rope.length) || b.rope.at(b.pt) === '\n'); });
 function physicalLineEdge(n: SchemeValue, edge: typeof Ed.bol) {
-  const b = cur(), save = b.pt;
-  forwardLine(b, optNum(n, 1) - 1);
+  const b = cur(), save = b.pt, lines = optNum(n, 1) - 1;
+  if (lines) forwardLine(b, lines);
   const at = edge(b.rope, b.pt) + 1;
   b.pt = save;
   return at;
@@ -2294,6 +2294,15 @@ function missingDirectory(files: EdHostFiles, file: string) {
   const dir = file.slice(0, file.lastIndexOf('/')) || '/';
   return files.tree && !files.handedOnly && !files.exists(dir) ? dir : null;
 }
+/* What stands above FILE where a directory should: then FILE can never be made. */
+function fileAbove(files: EdHostFiles, file: string) {
+  if (!files.tree || files.handedOnly) return null;
+  for (let at = file.lastIndexOf('/'); at > 0; at = file.lastIndexOf('/', at - 1)) {
+    const above = file.slice(0, at), e = files.tree.entry(files.truename(above));
+    if (e) return e.kind === 'file' || e.kind === 'other' ? above : null;
+  }
+  return null;
+}
 // A later explicit visit can adopt a buffer that an undisplayed checked visit owns.
 const privateLocalVisits = new WeakSet<EdBuffer>();
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
@@ -2316,6 +2325,8 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const diskRevision = typeof snapshot === 'object' && snapshot && 'diskRevision' in snapshot ? snapshot.diskRevision : undefined;
     const content = snapshot && typeof snapshot === 'object' && !('rope' in snapshot || 'text' in snapshot) ? null : snapshot;
     if (checked?.existingOnly && content === null) return signal('file-error', `${name}: no file at indexed location`);
+    const above = content === null && files ? fileAbove(files, file) : null;
+    if (above) return signal('file-error', `${name}: ${Stack.displayPath(fileLabel(above))} is not a directory`);
     const label = read || host.asyncFiles ? fileLabel(file) : name, mode = Ed.modeFor(name);
     const b = Ed.newFileBuffer(label);
     Ed.registerBuffer(b);

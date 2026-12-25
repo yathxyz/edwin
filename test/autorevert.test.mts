@@ -86,6 +86,21 @@ test('another program\'s write updates an unmodified buffer and keeps point on i
   Ed.closeServerBuffer(b);
 });
 
+test("a re-read leaves Normal state's cursor on a character of its line", async () => {
+  const reread = async (name: string, text: string, pt: number, now: string | Uint8Array) => {
+    const b = visit(at(name), text);
+    await keys('ESC'); b.pt = pt;
+    replace(at(name), now); assert.equal(look(), 1);
+    Ed.closeServerBuffer(b);
+    return [b.text.length, b.pt];
+  };
+  assert.deepEqual(await reread('end1.txt', 'one two', 6, 'one'), [3, 2], 'the end of the text went');
+  assert.deepEqual(await reread('end2.txt', 'one two', 6, 'one 2'), [5, 4], 'it became shorter');
+  assert.deepEqual(await reread('end3.txt', 'one\ntwo\n', 6, 'one\nt\n'), [6, 4]);
+  assert.deepEqual(await reread('end4.txt', 'one\ntwo', 6, 'other'), [5, 4]);
+  assert.deepEqual(await reread('end5.txt', 'one two', 6, new Uint8Array([0, 255])), [2, 1], 'now a binary file');
+});
+
 test('auto-revert updates the file format even when decoded text is unchanged and protects binary data', () => {
   const file = at('encoded.txt'), text = 'café\n', codec = globalThis.EdFileCodec;
   const le: EdFileFormat = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false };

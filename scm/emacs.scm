@@ -196,6 +196,16 @@ minibuffer aside."
            (text--low-surrogate? (string-ref text index)))
       (- index 1) index))
 
+(define (text--same-length-edits beg end text)
+  "Edits that put TEXT in place of the text from BEG to END, as long as it, parted at Evil's marks so that each stays there."
+  (let loop ((from beg) (cuts (sort (filter (lambda (p) (< beg p end)) (map cadr (evil--marks))) <)) (edits '()))
+    (let* ((to (if (null? cuts) end (car cuts)))
+           (edits (if (= from to) edits (cons (vector from to (substring text (- from beg) (- to beg))) edits))))
+      (if (null? cuts) (reverse edits) (loop to (cdr cuts) edits)))))
+
+(define (text--replacement-edits beg end text)
+  (if (= (string-length text) (- end beg)) (text--same-length-edits beg end text) (list (vector beg end text))))
+
 (define (case--region start end convert #!optional place)
   (call-with-checked-text-write
    (lambda ()
@@ -216,7 +226,7 @@ minibuffer aside."
                   (suf (if (= (case--slice-edge old stop) stop) suffix (- suffix 1)))
                   (mapped (and place (if (>= place (+ beg old-len)) (+ place (- new-len old-len)) place))))
              (apply-buffer-edits!
-              (vector (vector (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf))))
+              (list->vector (text--replacement-edits (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf))))
               target (lambda () (goto-char (grapheme-start-position (or mapped (point)))))))))))
   #f)
 

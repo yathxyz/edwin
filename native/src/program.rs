@@ -225,6 +225,7 @@ pub fn start(
     timeout: Duration,
     ssh: Option<u32>,
     output_file: Option<PathBuf>,
+    agent: bool,
 ) -> io::Result<u32> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
@@ -242,7 +243,7 @@ pub fn start(
         let worker = thread::Builder::new()
             .name("edwin-program".into())
             .spawn(move || {
-                let mut status = run(program, args, input, started, timeout, &state, ssh);
+                let mut status = run(program, args, input, started, timeout, &state, ssh, agent);
                 if let Some(dst) = output_file {
                     let mut pending = state.pending.lock().unwrap();
                     let stdout = std::mem::take(&mut pending.output[0]);
@@ -355,6 +356,7 @@ fn run(
     timeout: Duration,
     state: &Shared,
     ssh: Option<u32>,
+    agent: bool,
 ) -> Status {
     let remaining = || {
         if state.cancelled.load(Ordering::Relaxed) {
@@ -404,6 +406,9 @@ fn run(
     } else {
         let mut command = platform::command(&program);
         command.args(args);
+        if agent {
+            command.env("BRAIN_AGENT", "1"); // brain then acts as an agent, not with the owner's sign-in
+        }
         run_command(Ok(command), input, Stdin::CloseAfterInput, &remaining, state)
     }
 }
@@ -662,7 +667,7 @@ mod tests {
             let mut input = Input::default();
             input.push(bytes.to_vec());
             let id = start("cat".into(), vec![], Some(Arc::new(input)),
-                Duration::from_secs(3), None, Some(dst.clone())).unwrap();
+                Duration::from_secs(3), None, Some(dst.clone()), false).unwrap();
             let end = Instant::now() + Duration::from_secs(5);
             while !PROGRAMS.with_borrow(|p| p.runs[&id].worker.is_finished()) {
                 assert!(Instant::now() < end, "program worker did not finish");

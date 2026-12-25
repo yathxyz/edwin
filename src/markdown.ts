@@ -1188,13 +1188,20 @@ function tableCells(text: string) {
 }
 /* Text of a pipe row, which no quote, heading or list item is. */
 const pipeRowText = (line: string) => { const text = line.trim(); return /^(?:>|#{1,6}\s|(?:[-*+]|\d+[.)])\s)/.test(text) ? '' : text; };
+/* What a line says behind its quote marks. */
+const unquoted = (line: string) => line.replace(/^\s*(?:>\s*)*/, '').trimEnd();
+const quoteDepth = (line: string) => /^\s*(?:>\s*)*/.exec(line)![0].replace(/\s/g, '').length;
 /* The run of pipe rows asked about last: filling asks about every line of a table. */
 const pipeRuns = new WeakMap<EdBuffer, { ver: number; start: number; end: number; table: boolean }>();
-/* Is the line at LS in a table: a run of pipe rows with a delimiter row, or one that starts with a pipe? */
+/* Is the line at LS in a table, or one in a quote: a run of pipe rows, as deep in quotes, with a delimiter row, or one that starts with a pipe? */
 function inTable(b: EdBuffer, ls: number) {
   const r = b.rope, known = pipeRuns.get(b);
   if (known && known.ver === b.ver && known.start <= ls && ls < known.end) return known.table;
-  const row = (s: number) => { const text = pipeRowText(r.slice(s, eol(r, s))); return tablePipe(text) >= 0 ? text : ''; };
+  const depth = quoteDepth(r.slice(ls, eol(r, ls)));
+  const row = (s: number) => {
+    const line = r.slice(s, eol(r, s)), text = pipeRowText(unquoted(line));
+    return tablePipe(text) >= 0 && quoteDepth(line) === depth ? text : '';
+  };
   let text = row(ls), start = ls, end = ls, table = false;
   if (!text) return false;
   const see = () => { table ||= text[0] === '|' || TABLE_DELIM_RE.test(text); };
@@ -1203,11 +1210,14 @@ function inTable(b: EdBuffer, ls: number) {
   pipeRuns.set(b, { ver: b.ver, start, end, table });
   return table;
 }
-D('markdown-verbatim-line?', 'POSITION', 'Is the line at POSITION one whose line breaks have a meaning in Markdown: of a table, a fenced code block with its delimiters, or the front matter?', ([p]: SchemeValue[]) => {
+D('markdown-verbatim-line?', 'POSITION', 'Is the line at POSITION one whose line breaks have a meaning in Markdown: a heading with its underline, a rule, or a line of a table, a fenced code block with its delimiters, or the front matter?', ([p]: SchemeValue[]) => {
   const b = cur();
   if (!isMd(b)) return false;
-  const ls = bol(b.rope, num(p) - 1);
-  return ls <= frontMatterEnd(b) || !!fenceAt(fenceCache(b).ranges, ls) || inTable(b, ls);
+  const ls = bol(b.rope, num(p) - 1), le = eol(b.rope, ls), line = b.rope.slice(ls, le), text = unquoted(line);
+  const next = le < b.rope.length ? b.rope.slice(le + 1, eol(b.rope, le + 1)) : '';
+  const under = quoteDepth(next) === quoteDepth(line) ? unquoted(next) : null;
+  return ls <= frontMatterEnd(b) || !!fenceAt(fenceCache(b).ranges, ls) || /^#{1,6}\s/.test(text) || HR_RE.test(text) || rx('notes-md-setext-regexp').test(text) ||
+    setextLevel(text, under, rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), fenceRegexp(b)) > 0 || inTable(b, ls);
 });
 D('markdown-table-rows', 'POSITION', 'Lex the accessible pipe-row run at POSITION. Return #(START END ROW INDENT ROWS) with a zero-based ROW index, each row #(delimiter? cells widths), or #f.', ([pos]: SchemeValue[]) => {
   const b = cur(), r = b.rope;

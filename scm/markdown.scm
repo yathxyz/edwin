@@ -34,12 +34,13 @@ empty item outdent it or end the list; before an item's marker, and elsewhere, a
            (if (>= (string-length (vector-ref item 0)) 2)
                (delete-region start (+ start 2))
                (replace-region start end "")))
-          ((< (point) (vector-ref item 4))
+          ((> (point) (vector-ref item 4)) (%insert-line-break) (insert (md-edit--sibling-prefix item)))
+          ((or (= (point) (vector-ref item 4)) (and (vector-ref item 3) (eqv? (char-after (point)) #\[)))
+           (md-edit--item-before! item #f))
+          (else
            ;; The indentation left of point is written again, or the item would leave its parent.
            (let* ((indent (vector-ref item 0)) (n (min (string-length indent) (- (point) (md-bol (point))))))
-             (%insert-line-break) (insert (substring indent 0 n))))
-          ((= (point) (vector-ref item 4)) (md-edit--item-before! item #f))
-          (else (%insert-line-break) (insert (md-edit--sibling-prefix item))))))
+             (%insert-line-break) (insert (substring indent 0 n)))))))
 
 (define-command (markdown-insert-tab)
   "Align a table, indent a list item, or use ordinary indentation."

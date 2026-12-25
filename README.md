@@ -511,10 +511,9 @@ Edwin cancels a CLI search when its input is superseded. JSON replies with trunc
 UTF-8 stdout are refused. Ordinary CLI timeouts may include a short stderr
 excerpt; journal diagnostics do not quote the service response.
 
-The visible agenda refreshes automatically. With the standard CLI, standalone open tasks
-use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTTP) and
-`BRAIN_TOKEN_FILE`, or `BRAIN_OWNER_TOKEN_FILE` with `--owner`. Custom CLI adapters can expose
-`tasks --offset` instead. See [standalone Brain configuration](docs/standalone.md#brain).
+The visible agenda refreshes automatically. What you do in Edwin runs the Brain client as you, with
+its sign-in; programs that an AI tool starts have `BRAIN_AGENT=1` in their environment, with which
+the client acts as an agent. See [standalone Brain configuration](docs/standalone.md#brain).
 
 `SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
 The Node prompt also accepts Brain task references such as `task:20261201-151207`

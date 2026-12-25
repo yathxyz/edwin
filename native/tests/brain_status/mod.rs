@@ -3,54 +3,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-#[test]
-fn standalone_agenda_paginates_and_follows_external_changes() {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
-
-    struct Fixture(Child);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let dir = setup("brain-agenda-pages");
-    let path = brain_path(&dir);
-    let token = dir.join("brain-token");
-    fs::write(&token, "fixture-brain-task-token\n").unwrap();
-    fs::write(dir.join("tasks.mjs"), include_str!("tasks.mjs")).unwrap();
-    let mut fixture = Fixture(Command::new("node").arg("tasks.mjs").current_dir(&dir)
-        .env("HOME", &dir).stdout(Stdio::piped()).spawn().unwrap());
-    let mut url = String::new();
-    BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut url).unwrap();
-    assert!(url.starts_with("http://127.0.0.1:"));
-
-    let mut t = Pty::spawn(&dir, &["-nw"], &[
-        ("PATH", path.to_str().unwrap()),
-        ("BRAIN_URL", url.trim()),
-        ("BRAIN_TOKEN_FILE", token.to_str().unwrap()),
-    ]);
-    t.ready().keys_until("\x1bxbrain-agenda\r", b"all open tasks");
-    t.keys("t");
-    t.wait_for(0, b"Open tasks (201)");
-    go(&mut t, "Original page two task");
-    dump(&mut t);
-    assert!(read(dir.join("row.out")).contains("task:20261201-151208 TODO Original page two task"));
-
-    let from = t.out.len();
-    fs::write(dir.join("tasks-revised"), "").unwrap();
-    t.wait_for(from, b"Revised page two task");
-    t.keys("\x18W");
-    t.wait_until("the revised task at the preserved agenda point", |_| {
-        fs::read_to_string(dir.join("row.out")).ok()
-            .filter(|row| row.contains("task:20261201-151208 NEXT Revised page two task"))
-    });
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
 /// C-h, C-j, C-k and C-l, then C-w x, L, > and c, typed in the agenda. `fixture-window` says which window of how many is
 /// selected, and its columns.
 #[test]
@@ -230,7 +182,7 @@ fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
     dump(&mut t);
     let rows = read(dir.join("status.out"));
     assert!(rows.contains("Captured from standalone") && rows.contains("Added from standalone"));
-    argv(&dir, r#"["--json","tasks","--state=open","--limit=200"]"#);
+    argv(&dir, r#"["--json","tasks","--state=open","--limit=2001"]"#);
     action(&mut t, " maa", b"Overdue agenda task");
     assert!(read(dir.join("calls")).lines().any(|line| {
         line.starts_with(r#"["--json","agenda","--from="#) && line.ends_with(r#""--days=7"]"#)

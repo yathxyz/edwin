@@ -263,7 +263,7 @@ export function installStandalonePi(owner: AiOwner, models: AiModels, boundary: 
                       else {
                         if (buf && (target() !== buf || (buf.file || null) !== file || buf.ver !== ver)) throw error('The reviewed Pi tool target changed');
                         if (g) { recheck(prepared.scope, g); captured.set(g.input, g); }
-                        const value = yield* S.applyG(tool.proc, [toolJsonScheme(S, args, true)]);
+                        const value = yield* Ed.asAgentG(S.applyG(tool.proc, [toolJsonScheme(S, args, true)]));
                         answer = { text: typeof value === 'string' ? value : S.write(value), error: false };
                       }
                     }

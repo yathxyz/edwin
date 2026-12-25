@@ -96,6 +96,26 @@ test('run returns the output, the error and the exit status; the argv is never a
   assert.equal(timed.timedOut, true); assert.equal(timed.signal, 'TERM'); assert.equal(timed.code, null);
 });
 
+test('a program an AI tool starts has BRAIN_AGENT=1, one started otherwise has not, also between the steps of the tool', async () => {
+  const ask = () => Ed.proc.run(['sh', '-c', 'printf "%s" "${BRAIN_AGENT-none}"'], { env: { BRAIN_AGENT: null } }).then((r: { out: string }) => r.out);
+  assert.equal(await ask(), 'none');
+  assert.equal(await Ed.asAgent(ask), '1');
+  assert.throws(() => Ed.asAgent(() => { throw new Error('tool failed'); }), /tool failed/);
+  assert.equal(await ask(), 'none');
+  let ended = false;
+  const tool = Ed.asAgentG((function* (): Generator<unknown, unknown[], unknown> {
+    try { const first = yield ask(); let caught = ''; try { yield ask(); } catch (e) { caught = (e as Error).message; } return [first, caught, ask()]; } finally { ended = true; }
+  })());
+  const first = tool.next(); assert.equal(await ask(), 'none');
+  assert.equal(await first.value, '1');
+  assert.equal(await tool.next('one').value, '1');
+  const last = tool.throw(new Error('two')); assert.equal(last.done, true);
+  assert.deepEqual([last.value[0], last.value[1], await last.value[2]], ['one', 'two', '1']); assert.ok(ended);
+  let closed = false;
+  const stopped = Ed.asAgentG((function* () { try { yield 1; } finally { closed = true; } })());
+  stopped.next(); stopped.return(undefined); assert.ok(closed, 'a tool that is stopped runs its cleanup');
+});
+
 test('spawn streams the output as it comes, takes input, and is killed', async () => {
   const out: string[] = [];
   const p = Ed.proc.spawn(['cat'], { onOut: (s: string) => out.push(s) });

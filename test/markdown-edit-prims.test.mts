@@ -164,7 +164,10 @@ test('RET before a list marker opens a line above the item; at its text, the ite
     ['- |foo\n', '- \n- |foo\n'],
     ['9. |foo\n', '9. \n10. |foo\n'],
     ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
+    ['- |[x] foo\n', '- [ ] \n- |[x] foo\n'],
+    ['  1. |[ ] \n', '  1. [ ] \n  2. |[ ] \n'],
     ['- [x] fo|o\n', '- [x] fo\n- [ ] |o\n'],
+    ['- [x] fo|[o]\n', '- [x] fo\n- [ ] |[o]\n'],
   ]) {
     pageAt(before); await ed.keys('RET');
     assert.equal(marked(), after, before);
@@ -189,6 +192,11 @@ test('M-RET before the text of an item or a heading inserts the sibling above it
     ['|3) foo\n', '3) |\n4) foo\n'],
     ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
     ['- [x] foo|\n', '- [x] foo\n- [ ] |\n'],
+    ['> - a|\n', '> - a\n> - |\n'],
+    ['> - a|b\n', '> - a\n> - |b\n'],
+    ['> > 1. [x] a|\n', '> > 1. [x] a\n> > 2. [ ] |\n'],
+    ['|> - foo\n', '> - |\n> - foo\n'],
+    ['> - |foo\n', '> - \n> - |foo\n'],
     ['#|# foo\nbody\n', '## |\n## foo\nbody\n'],
     ['##| foo\nbody\n', '## |\n## foo\nbody\n'],
     ['## |foo\nbody\n', '## \n## |foo\nbody\n'],

@@ -680,7 +680,7 @@ defTool('eval_scheme', 'Evaluate Scheme code in the editor and return the printe
     if (!await confirmInLoop('Run the reviewed Scheme code once?', signal, preview)) return 'The user declined.';
     if (!modelSchemeEnabled() || signal?.aborted || !alive(b)) return 'Scheme invocation was withdrawn.';
     const previous = E.current;
-    try { E.current = b; return L.write(L.evalText(code)); }
+    try { E.current = b; return L.write(Ed.asAgent(() => L.evalText(code))); }
     catch (e) { throw new Error(Ed.errorText(e)); }
     finally { E.current = previous; }
   });

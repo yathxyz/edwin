@@ -2,7 +2,7 @@
 
 (define (evil--finish-yank text beg end kind delete)
   (let ((lines (+ (- (length (string-split text #\newline)) 1) (if (eq? kind 'block) 1 0))))
-    (evil--publish-range-markers! (min (point-max) beg) (min (point-max) (max beg (- end 1))) (not delete))
+    (evil--publish-range-markers! (min (point-max) beg) (min (point-max) (if delete beg (max beg (- end 1)))) (not delete))
     (when (> lines 2)
       (cond ((eq? kind 'block) (message "block of ~a lines ~a" lines (if delete "deleted" "yanked")))
             (delete (message "~a fewer lines" lines))

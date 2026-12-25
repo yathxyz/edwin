@@ -3671,6 +3671,11 @@ function shortestList(ls: SchemeValue[], who: string) {
 function nextListRow(ls: SchemeValue[]) {
   return ls.map((l, i) => { const p = l as Pair; ls[i] = p.cdr; return p.car; });
 }
+/* The arguments of each call of a procedure over LS, read before the first call. */
+function callRows(ls: SchemeValue[], who: string): SchemeValue[][] {
+  if (ls.length === 1) return arr(ls[0]).map(x => [x]);
+  return Array.from({ length: shortestList(ls, who) }, () => nextListRow(ls));
+}
 D('map', 'f list . lists', 'Apply F to each element; collect the results.', ([f, ...ls]) => {
   if (ls.length === 1) {
     const out = arr(ls[0]);
@@ -3686,8 +3691,8 @@ D('for-each', 'f list . lists', 'Apply F to each element for effect.', ([f, ...l
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) callProc(f, nextListRow(ls)); }
   return UNSPEC;
 });
-D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(callProc(f, [x]))) out.push(y); return listOf(out); });
-D('filter-map', 'f list', 'Results of F that are not #f.', ([f, l]) => listOf(arr(l).map(x => callProc(f, [x])).filter(v => v !== false)));
+D('append-map', 'f list . lists', 'Append the lists returned by F.', ([f, ...ls]) => { const out: SchemeValue[] = []; for (const row of callRows(ls, 'append-map')) for (const y of arr(callProc(f, row))) out.push(y); return listOf(out); });
+D('filter-map', 'f list . lists', 'Results of F that are not #f.', ([f, ...ls]) => listOf(callRows(ls, 'filter-map').map(row => callProc(f, row)).filter(v => v !== false)));
 D('filter', 'pred list', 'Elements satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) !== false)));
 D('remove', 'pred list', 'Elements not satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) === false)));
 D('partition', 'pred list', 'Two values: elements satisfying PRED and the rest.', ([p, l]) => { const a: SchemeValue[] = [], b: SchemeValue[] = []; for (const x of arr(l)) (callProc(p, [x]) !== false ? a : b).push(x); return new Values([listOf(a), listOf(b)]); });
@@ -3700,7 +3705,7 @@ D('find', 'pred list', 'First element satisfying PRED, or #f.', ([p, l]) => { fo
 D('find-tail', 'pred list', 'First tail whose car satisfies PRED, or #f.', ([p, l]) => { let c = l; while (c instanceof Pair) { if (callProc(p, [c.car]) !== false) return c; c = c.cdr; } return false; });
 D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
 D('every', 'pred list . lists', '#f if any element fails PRED, else the last result.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = callProc(p, as.map(a => a[i])); if (v === false) return false; } return v; });
-D('count', 'pred list', 'Number of elements satisfying PRED.', ([p, l]) => arr(l).filter(x => callProc(p, [x]) !== false).length);
+D('count', 'pred list . lists', 'Number of elements satisfying PRED.', ([p, ...ls]) => callRows(ls, 'count').filter(row => callProc(p, row) !== false).length);
 D('take', 'list k', 'The first K elements.', ([l, k]) => listOf(arr(l).slice(0, int(k, 'take'))));
 D('drop', 'list k', 'LIST without the first K elements.', ([l, k]) => { let c = l; for (let i = 0; i < int(k, 'drop'); i++) c = cdr(c); return c; });
 D('take-while', 'pred list', 'Leading elements satisfying PRED.', ([p, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) { if (callProc(p, [x]) === false) break; out.push(x); } return listOf(out); });
@@ -4475,8 +4480,8 @@ G('for-each', function* ([f, ...ls]) {
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) yield* applyG(f, nextListRow(ls)); }
   return UNSPEC;
 });
-G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(yield* applyG(f, [x]))) out.push(y); return listOf(out); });
-G('filter-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { const v = yield* applyG(f, [x]); if (v !== false) out.push(v); } return listOf(out); });
+G('append-map', function* ([f, ...ls]) { const out: SchemeValue[] = []; for (const row of callRows(ls, 'append-map')) for (const y of arr(yield* applyG(f, row))) out.push(y); return listOf(out); });
+G('filter-map', function* ([f, ...ls]) { const out: SchemeValue[] = []; for (const row of callRows(ls, 'filter-map')) { const v = yield* applyG(f, row); if (v !== false) out.push(v); } return listOf(out); });
 for (const name of ['filter', 'remove']) {
   const keepTrue = name === 'filter';
   G(name, function* ([p, l]) {
@@ -4508,7 +4513,7 @@ G('find', function* ([p, l]) { for (const x of arr(l)) if ((yield* applyG(p, [x]
 G('find-tail', function* ([p, l]) { let c = l; while (c instanceof Pair) { if ((yield* applyG(p, [c.car])) !== false) return c; c = c.cdr; } return false; });
 G('any', function* ([p, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = yield* applyG(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
 G('every', function* ([p, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = yield* applyG(p, as.map(a => a[i])); if (v === false) return false; } return v; });
-G('count', function* ([p, l]) { let n = 0; for (const x of arr(l)) if ((yield* applyG(p, [x])) !== false) n++; return n; });
+G('count', function* ([p, ...ls]) { let n = 0; for (const row of callRows(ls, 'count')) if ((yield* applyG(p, row)) !== false) n++; return n; });
 G('take-while', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { if ((yield* applyG(p, [x])) === false) break; out.push(x); } return listOf(out); });
 G('drop-while', function* ([p, l]) { let c = l; while (c instanceof Pair && (yield* applyG(p, [c.car])) !== false) c = c.cdr; return c; });
 G('apply', function* ([f, ...a]) { return new TailCall(f, a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []); });

@@ -420,6 +420,24 @@ test('a wrong value in a form asks that field again with the reason, and keeps t
   await keys('C-c a !'); await press(/^Odd form/, 'c');
 });
 
+test('n at "Send these values?" asks the fields again, each answer proposed, a skipped one skipped', async () => {
+  await frame();
+  const properties = { name: { type: 'string' }, note: { type: 'string', default: 'none' }, count: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } }, ok: { type: 'boolean' }, also: { type: 'boolean' },
+    color: { type: 'string', enum: ['red', 'blue'] }, size: { type: 'string', enum: ['s', 'm'] }, shape: { type: 'string', enum: ['round', 'flat'] }, constructor: { type: 'boolean' } };
+  const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: { type: 'object', required: ['name', 'count', 'tags', 'ok', 'shape'], properties } } });
+  await pending('beta', request.seq);
+  await keys('C-c a !'); await press(/^Supply form/, 'a');
+  for (const input of ['Alise', '', '2', '["one"]', 'false', 'skip', 'Use: blue', 'Skip field', 'flat', 'skip']) await mini(input);
+  const calls = hub.calls.length;
+  await press(/^Send these values\?/, 'n');
+  const proposed: string[] = [];
+  for (let i = 0; i < 10; i++) { await until(() => E.mini, 'the field again'); proposed.push(E.minibuf.text); if (i) await keys('RET'); else await mini('Alice'); }
+  assert.deepEqual(proposed, ['Alise', '', '2', '["one"]', 'false', 'skip', 'Use: blue', 'Skip field', 'flat', 'skip']);
+  assert.equal(hub.calls.slice(calls).filter(c => c.method === 'POST').length, 0);
+  await press(/^Send these values\?/, 'y');
+  assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action: 'accept', content: { name: 'Alice', count: 2, tags: ['one'], ok: false, color: 'blue', shape: 'flat' } });
+});
+
 test('answering a form puts the windows back as they were, and a request whose title has several lines can be chosen', async () => {
   await frame();
   const ask = () => hub.append('beta', { e: 'elicitation', request: { message: 'Name it', requestedSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } } } });

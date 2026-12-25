@@ -581,7 +581,7 @@ const proc: EdHostProc = {
 
 /* ---------- tree-sitter: the natives of native/src/syntax.rs, for Ed.syntax (src/syntax.ts) ---------- */
 const syntax: EdHostSyntax = {
-  parse: (grammar, text) => N.synParse!(grammar, text),
+  parse: (grammar, text, wait) => N.synParse!(grammar, text, wait),
   edit: (tree, pos, del, ins) => N.synEdit!(tree, pos, del, ins),
   query: (tree, kind, start, end, matches) => N.synQuery!(tree, kind, start, end, matches),
   nodes: (tree, start, end) => N.synNodes!(tree, start, end),
@@ -622,7 +622,7 @@ function runProgram(program: string, args: string[], input: string | number | nu
   outputFile?: string, sshGeneration?: number, rawStdout = false, stagedWrite = false, streamStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = N.programStart(program, args, input, timeoutMs, sshGeneration, outputFile); }
+  try { id = N.programStart(program, args, input, timeoutMs, sshGeneration, outputFile, !!globalThis.Ed.agentEnv()); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
   const stdoutChunks: string[] | undefined = sshGeneration === undefined || streamStdout ? undefined : [];

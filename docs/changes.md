@@ -1,5 +1,65 @@
 # Edwin release highlights
 
+## 0.33.0
+
+**Undo**
+
+- One command is one undo step however many edits it makes. A command with more than 4096 edits (`:%norm`, `J` or `:s` on
+  thousands of lines, a very long stay in Insert state) could not be undone, and the steps before it were lost, without a message.
+- A step may hold 64 million characters, and a buffer keeps older steps up to 32 million. A larger step is told in the message line.
+- A shared buffer undoes and redoes such a command in a moment too. A change too large to send, more than 4 MiB made as one, is refused before
+  it changes anything; its text went to an offline copy.
+- `:s` replaces up to 262,144 matches at once, four times as many as before. `J` on 100,000 lines takes a second or two instead of a minute.
+- What a command, a timer, a program's output or an AI tool's code changes in a text other than the current one is an undo step there.
+  The steps that text had were lost. A command that waits for an answer while a timer changes its text keeps the steps too.
+- `u` inside a `:norm` that has already changed the text is refused with a message; it emptied the undo history.
+- edwind no longer takes back a part of a command of which it does not have the beginning any more.
+- `u` after `:norm Ax` takes back that `:norm` alone. A whole `:norm` is one step in a shared buffer too.
+
+**Vim keys**
+
+- New: `it` and `at` take the text between two tags, or the element with its tags; `(` and `)` go by sentences, and `is` and `as`
+  take one.
+- `}` and `{` stop at a line with only blanks.
+- `:1,2p` goes to the last line it shows, also after `:g`.
+- `yk` and other copies of whole lines leave the cursor where it was.
+- `j` and `k` into the middle of a tab land after it.
+- `.` repeats the last change made by `:norm` or a macro. `:g` with `:norm` shifts, puts, joins, selects and repeats.
+- The marks `[` and `]` stand around the last change. Marks stay on their letters when `gU`, `~`, `r` or `R` changes them.
+- A Visual block goes to the far side of the tab or wide letter at its corner.
+
+**Everyday**
+
+- Opening a big source file no longer stops the keys for up to a second: the text shows at once, the colours when they are
+  ready. Files that needed more than a second had no colours; they have them now.
+- When another writer or a re-read of the file takes the letter under the cursor, Normal state's cursor goes to the last letter of its
+  line. It stood behind it until the next key.
+
+**Files**
+
+- Visiting a path below a file says that it is no directory. It opened a new file that could never be saved.
+
+**Markdown and notes**
+
+- `gq`, `SPC y w` and wrapping while typing leave headings, rules and tables in quotes as they are.
+- RET directly before a checkbox opens an empty item above; it tore the box off its item. M-RET in a list in a quote stays in the
+  quote.
+- **Changed:** `tangle=yes` and `:tangle yes` name a bash block's file `.bash` and a zsh block's `.zsh`, as Emacs does. Both were `.sh`;
+  name the file yourself to keep that.
+
+**Agents and Scheme**
+
+- `n` at "Send these values?" goes back to the form with your answers in it. It threw them away.
+- `filter-map`, `append-map` and `count` take several lists.
+
+**Brain**
+
+- **Changed:** in desktop Edwin the list of open tasks and the journal go through the `brain` program too, like all the rest, and so
+  with your own sign-in. They used the token in `BRAIN_TOKEN_FILE`, which is your agents'. A `--owner` in `brain-program` is no
+  longer needed and has no meaning of its own; take it out.
+- A program that an AI tool starts has `BRAIN_AGENT=1` in its environment, so a `brain` in it acts as an agent. So has an AI program
+  or agent that you start with a review.
+
 ## 0.32.0
 
 **Vim keys**

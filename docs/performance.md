@@ -365,6 +365,37 @@ taken back left wrong colours. So once nothing was edited for half a second the 
 that tree is taken where it differs. A key stops that parse. It costs one whole parse per pause (0.05 to
 0.7 s of one processor for the files above) and, while it runs, the memory of a second tree.
 
+### Opening a big source file
+
+Until 0.33.0 a file's first parse, which reads all of it, ran where keys are handled, and one that needed more than a
+second was given up: the file had no colours. Now the first parse goes the way of the others: tried for 5 ms, then
+the thread goes on with it. The text is plain until its tree is there, then the colours come without a key. A file
+of up to about 500 lines is parsed within the 5 ms and has its colours in the first drawing, as before.
+
+How long the parse and the colours of the first 50 lines hold the keys, and when the colours of the file are there; median of
+7 in ms, the parser code alone without the editor around it (December 2026, load about 15):
+
+|File|Lines|0.32: keys held|Now: keys held|Now: colours there|
+|---|---:|---:|---:|---:|
+|miniaudio.h|92,621|761|5.4|880|
+|made-up C|200,000|987, 2 of 7 given up|6.3|1035|
+|avx512f.rs|62,616|329|7.3|396|
+|checker.ts (TypeScript)|52,220|288|6.8|306|
+|test_driver.py|31,020|164|6.8|161|
+|perl-packages.nix (nixpkgs)|29,313|104|7.0|109|
+|btree.c (SQLite)|11,466|84|5.8|79|
+|lodash.js|17,209|40|6.6|47|
+|sds.c|1,496|14|5.3|19|
+
+- Edits made meanwhile are told to the new tree when it comes, and it is parsed again from there.
+- A command that must be exact waits for the first parse too, for at most one second; if that is not enough it says so,
+  and works once the tree is there.
+- The thread takes the newest waiting parse first. Only a file that is drawn, or that a command asks about, is parsed at
+  all, so the files a session restores without showing them wait for nothing and hold up nothing; the file just
+  shown waits for the one parse that is running.
+- A first parse that takes the thread more than 20 s is given up for good: the text stays plain until it is opened again.
+- A block of code in a note is at most 32 Ki characters, so its first parse is waited for, as before.
+
 ### One very long line
 
 A wrapped line was laid out as one object per character of the whole line at every draw, to show a few rows.

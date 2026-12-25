@@ -1268,6 +1268,7 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  again?: boolean; // Typed again by a command, as . and a counted insertion do: no part of a new change.
   frame?: EdFrame | null;
   generation?: number;
   resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
@@ -1659,6 +1660,8 @@ interface EdHooks {
   brainChanged?: (took?: Record<string, unknown>) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
+  /** Refuse edits made as one that a shared buffer could not send, or not undo, before they change anything. */
+  checkAtomicEdit?: (b: EdBuffer, edits: readonly { pos: number; del: number; ins: string }[]) => void;
   interruptEvaluation?: () => void;
   /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
   hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void, input?: string | null, outputFile?: string) =>
@@ -1679,11 +1682,6 @@ interface EdHooks {
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
-  /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
-  brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
-  /* The caller holds this identity only for one journal visit, save, or related-record copy. */
-  brainJournal?: (program: SchemeValue[]) => ((op: JournalOp | 'brain-journal-copy' | 'brain-note-set',
-    args: Record<string, unknown> | string) => Promise<BrainReply>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAgentSessions?: {
     call(cmd: string, args: unknown[]): Promise<unknown>;
@@ -1856,6 +1854,10 @@ interface EdApi {
   diffLines: RopeConstructor['diffLines'];
   applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
   withOrigin<T>(origin: unknown, f: () => T): T;
+  /* run an AI tool's work: the programs it starts get BRAIN_AGENT=1 (agentEnv adds it to ENV meanwhile) */
+  asAgent<T>(f: () => T): T;
+  asAgentG<T>(body: Generator<SchemeValue, T, SchemeValue>): Generator<SchemeValue, T, SchemeValue>;
+  agentEnv(env?: Record<string, string | null>): Record<string, string | null> | undefined;
   runHookSafely(name: string, args?: SchemeValue[]): void;
   removeHookEverywhere(name: string, f: SchemeValue): void;
   /* buffer-local variables and modes */
@@ -1978,6 +1980,8 @@ interface EdApi {
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
+  checkWritableText(b: EdBuffer, s: number, e: number): void;
+  UNDO_INSIDE: string;
   insertText(b: EdBuffer, s: string): void;
   yankText(s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;
@@ -2609,12 +2613,13 @@ interface EdHostProc {
   kill(id: number, signal?: EdProcSignal): boolean;
 }
 /* tree-sitter in the desktop program (host-native.ts over native/src/syntax.rs), trees by number: parse TEXT with
-   the bundle's GRAMMAR, an edit of a tree's text (DEL code units at POS replaced by INS) and its reparse, the
-   captures of the grammar's KIND query between two string indices (as synQuery gives them, MATCHES asking for
-   the match of each), the nodes holding a range (expreg), free. The highlights captures may be those of before the
-   last edits, at their places now; Ed.syntax.changed is told when they are to be asked for again */
+   the bundle's GRAMMAR (with WAIT its highlights are there at once), an edit of a tree's text (DEL code units at POS
+   replaced by INS) and its reparse, the captures of the grammar's KIND query between two string indices (as synQuery
+   gives them, MATCHES asking for the match of each), the nodes holding a range (expreg), free. The highlights
+   captures may be those of before the last edits, at their places now, or none while a first parse goes on;
+   Ed.syntax.changed is told when they are to be asked for again */
 interface EdHostSyntax {
-  parse(grammar: string, text: string): number;
+  parse(grammar: string, text: string, wait?: boolean): number;
   edit(tree: number, pos: number, del: number, ins: string): void;
   query(tree: number, kind: string, start: number, end: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   /* the named nodes holding START..END, innermost first, out to the root, each extent once: [start, end, ...] */
@@ -2877,6 +2882,7 @@ interface EdOTApi {
   OTError: SchemeClass<EdOTError, [code: string, msg: string]>;
   apply(text: string, ops: EdOTOp[]): string;
   applyOp(text: string, op: EdOTOp): string;
+  applySteps(text: string, ops: EdOTOp[], reverse: boolean, sliced: boolean): Generator<void, string>;
   checkOp(text: EdText, op: EdOTOp): void;
   check(text: string, ops: EdOTOp[]): number;
   invert(ops: EdOTOp[]): EdOTOp[];
@@ -3181,6 +3187,7 @@ interface EvilCoreApi {
   readRange(): Promise<EdRange>;
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
+  typeNormally(keys: string[]): Promise<void>;
   clampNormal(b: EdBuffer): void;
   graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
   replacedBefore(b: EdBuffer): EdReplaced | undefined;
@@ -3678,7 +3685,7 @@ interface EdNatives extends EdNativeFileDecoder {
   treePreflight(op: EdDiredOperation, src: string, dst: string | null, parent: string, entry: string): void;
   treeRemove(dir: string, identity: string, name: string, recursive: boolean, entry?: string): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
-  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string): number;
+  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string, agent?: boolean): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
   sshCommitAuthorize(id: number): void;
@@ -3741,10 +3748,10 @@ interface EdNatives extends EdNativeFileDecoder {
      true also matches, a number per capture its match's captures share); synNodes gives the extents of the
      named nodes holding START..END, innermost first, two numbers each. Each throws
      why it cannot (no such grammar, a library that does not load, an ABI version tree-sitter does not read, a
-     parse or query past 1 s). The highlights may come from a tree not yet parsed from the last edits; the rest
-     waits for that parse */
+     parse or query past 1 s). The highlights may come from a tree not yet parsed from the last edits, and there are
+     none before the first parse is done, for which synParse waits only with WAIT; the rest waits for the parse */
   synLoad?(name: string): string[];
-  synParse?(name: string, text: string): number;
+  synParse?(name: string, text: string, wait?: boolean): number;
   synQuery?(tree: number, kind: string, start?: number, end?: number, matches?: boolean): { names: string[]; captures: number[]; matches?: number[] };
   synNodes?(tree: number, start: number, end?: number): number[];
   synFree?(tree: number): boolean;

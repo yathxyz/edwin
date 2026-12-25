@@ -189,6 +189,10 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (when (and (>= (point) limit) (not (evil-operator-state?))) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
+(define (evil--after-tab p beg column)
+  "P, or the place after the tab at P if COLUMN of the row from BEG is inside that tab."
+  (if (and (eqv? (char-after p) #\tab) (< (- (displayed-column-at p) (displayed-column-at beg)) column)) (+ p 1) p))
+
 (define (evil--line-move count #!optional noerror kind)
   (let ((n (motion--count count)) (kind (or kind 'visible)))
     (unless (zero? n)
@@ -207,8 +211,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
              (end (vector-ref row 1)))
         (if (= short n)
             (unless noerror (motion--boundary n))
-            (let* ((p (if (eq? goal 'end) end (vector-ref row 4)))
-                   (beg (vector-ref row 0))
+            (let* ((beg (vector-ref row 0))
+                   (p (if (eq? goal 'end) end (evil--after-tab (vector-ref row 4) beg (vector-ref row 3))))
                    (last-char (and (= p end) (> end beg)
                                    (or (equal? end (vector-ref row 2))
                                        (evil-normal-state?) (evil-motion-state?)))))
@@ -300,10 +304,11 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (goto-char (if (> end beg) (grapheme-offset-position end -1 beg) beg))))
 
 (evil-define-motion (evil-percentage-of-line count)
-  "Move to the character COUNT percent of the way through the line, or to the middle (gM)."
-  (let ((beg (line-beginning-position)))
-    (goto-char (grapheme-start-position
-                (+ beg (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100))))))
+  "Move to the column COUNT percent of the line's length, or to its middle (gM). As in Evil, a tab counts as one."
+  (let* ((beg (line-beginning-position))
+         (column (quotient (* (- (line-end-position) beg) (min 100 (or count 50))) 100)))
+    (move-to-column column)
+    (goto-char (evil--after-tab (point) beg column))))
 
 (evil-define-motion (evil-goto-char count)
   "Move to the COUNTth character of the buffer; Vim counts bytes (go)."
@@ -558,12 +563,27 @@ With COUNT, move to COUNT percent of the way through the buffer."
   #:jump
   (beginning-of-defun (- (or count 1))))
 
+(define (evil--sentence count)
+  (let ((stop (evil--sentence-stop count)))
+    (when (= stop (point)) (signal (if (positive? count) 'end-of-buffer 'beginning-of-buffer)))
+    (goto-char stop)))
+
+(evil-define-motion (evil-forward-sentence count)
+  "Move to the start of the COUNTth next sentence ())."
+  #:jump
+  (evil--sentence (or count 1)))
+
+(evil-define-motion (evil-backward-sentence count)
+  "Move back to the start of the COUNTth sentence (()."
+  #:jump
+  (evil--sentence (- (or count 1))))
+
 (evil-define-motion (evil-forward-paragraph count)
   "Move past the end of the COUNTth paragraph (})."
   #:jump
   (dotimes (_ (or count 1))
-    (while (and (not (eobp)) (evil--empty-line?)) (forward-line 1))
-    (while (and (not (eobp)) (not (evil--empty-line?))) (forward-line 1))))
+    (while (and (not (eobp)) (evil--blank-line?)) (forward-line 1))
+    (while (and (not (eobp)) (not (evil--blank-line?))) (forward-line 1))))
 
 (evil-define-motion (evil-backward-paragraph count)
   "Move before the start of the COUNTth previous paragraph ({)."
@@ -571,9 +591,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (when (bobp) (signal 'beginning-of-buffer))
   (dotimes (_ (or count 1))
     (beginning-of-line)
-    (when (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
-    (while (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
-    (while (and (not (bobp)) (not (evil--empty-line?))) (forward-line -1))))
+    (while (and (not (bobp)) (evil--blank-line?)) (forward-line -1))
+    (while (and (not (bobp)) (not (evil--blank-line?))) (forward-line -1))))
 
 (define (evil--screen-line edge count)
   (let* ((rows (window-visible-line-ranges)) (size (length rows))
@@ -697,6 +716,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-word count) "A word and the blanks after it, or before it at the end of a line (aw)." (evil--word-text-object count #f #t))
 (evil-define-text-object (evil-inner-WORD count) "A WORD (iW)." (evil--word-text-object count #t #f))
 (evil-define-text-object (evil-a-WORD count) "A WORD and the blanks after it (aW)." (evil--word-text-object count #t #t))
+(evil-define-text-object (evil-inner-sentence count) "A sentence, or the blanks between two (is)." (evil--sentence-object count #f))
+(evil-define-text-object (evil-a-sentence count) "A sentence and the blanks after it, or before it at the end of a line (as)." (evil--sentence-object count #t))
 (evil-define-text-object (evil-inner-paragraph count) "A paragraph, or a run of blank lines (ip)." (evil--paragraph-text-object count #f))
 (evil-define-text-object (evil-a-paragraph count) "A paragraph and the blank lines after it, or before it at the end of the text (ap)." (evil--paragraph-text-object count #t))
 (evil-define-text-object (evil-inner-paren count) "The text inside ( and ) (i( or ib)." (evil--pair-text-object #\( #\) count #f))
@@ -707,6 +728,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-text-object (evil-a-curly count) "The text with its { and } (a{ or aB)." (evil--pair-text-object #\{ #\} count #t))
 (evil-define-text-object (evil-inner-angle count) "The text inside < and > (i<)." (evil--pair-text-object #\< #\> count #f))
 (evil-define-text-object (evil-an-angle count) "The text with its < and > (a<)." (evil--pair-text-object #\< #\> count #t))
+(evil-define-text-object (evil-inner-tag count) "The text between an opening tag and its closing tag (it)." (evil--tag-text-object count #f))
+(evil-define-text-object (evil-a-tag count) "An element, the text with its two tags (at)." (evil--tag-text-object count #t))
 (evil-define-text-object (evil-inner-double-quote count) "The text inside double quotes (i\"): in Lisp the string point is in, else the next on this line." (evil--quote-text-object #\" #f))
 (evil-define-text-object (evil-a-double-quote count) "A double-quoted string and the blanks after it (a\")." (evil--quote-text-object #\" #t))
 (evil-define-text-object (evil-inner-single-quote count) "The text inside single quotes on this line (i')." (evil--quote-text-object #\' #f))
@@ -726,7 +749,9 @@ With COUNT, move to COUNT percent of the way through the buffer."
                  (first (char-after next))
                  (last (char-before eol))
                  (space? (and (not raw) first (not (memv first '(#\newline #\return #\))))
-                              (not (= eol (line-beginning-position))) (not (memv last '(#\space #\tab))))))
+                              last (not (memv last '(#\space #\tab #\newline)))
+                              ;; The joined line grows: look for its start only where the character before cannot tell.
+                              (or (not (eqv? last #\return)) (not (= eol (line-beginning-position)))))))
             (replace-region eol next (if space? " " ""))
             (goto-char eol)
             (loop (- left 1)))))))
@@ -1593,8 +1618,9 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (evil-define-command (evil-ex-put beg end register bang)
   "Paste the text of REGISTER on a new line below the last addressed line; with a bang above it (:pu)."
   (interactive "<L><x><!>")
-  (goto-char (max beg (min (- end 1) (point-max))))
-  (evil--paste (evil-get-register register) 'line 1 (not bang)))
+  (let ((text (evil-get-register register)))
+    (goto-char (max beg (min (- end 1) (point-max))))
+    (evil--paste text 'line 1 (not bang))))
 
 (put 'evil-ex-put 'evil-ex-line-0 #t)
 
@@ -1789,6 +1815,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "t" 'evil-find-char-to        "T" 'evil-find-char-to-backward
   ";" 'evil-repeat-find-char    "," 'evil-repeat-find-char-reverse
   "%" 'evil-jump-item
+  ")" 'evil-forward-sentence    "(" 'evil-backward-sentence
   "}" 'evil-forward-paragraph   "{" 'evil-backward-paragraph
   "[ (" 'evil-previous-open-paren  "] )" 'evil-next-close-paren
   "[ {" 'evil-previous-open-brace  "] }" 'evil-next-close-brace
@@ -1842,19 +1869,19 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (define-key evil-operator-state-map "a" evil-outer-text-objects-map)
 
 (evil--bind evil-inner-text-objects-map
-  "w" 'evil-inner-word  "W" 'evil-inner-WORD  "p" 'evil-inner-paragraph
+  "w" 'evil-inner-word  "W" 'evil-inner-WORD  "s" 'evil-inner-sentence  "p" 'evil-inner-paragraph
   "(" 'evil-inner-paren ")" 'evil-inner-paren "b" 'evil-inner-paren
   "[" 'evil-inner-bracket "]" 'evil-inner-bracket
   "{" 'evil-inner-curly "}" 'evil-inner-curly "B" 'evil-inner-curly
-  "<" 'evil-inner-angle ">" 'evil-inner-angle
+  "<" 'evil-inner-angle ">" 'evil-inner-angle "t" 'evil-inner-tag
   "\"" 'evil-inner-double-quote "'" 'evil-inner-single-quote "`" 'evil-inner-back-quote)
 
 (evil--bind evil-outer-text-objects-map
-  "w" 'evil-a-word  "W" 'evil-a-WORD  "p" 'evil-a-paragraph
+  "w" 'evil-a-word  "W" 'evil-a-WORD  "s" 'evil-a-sentence  "p" 'evil-a-paragraph
   "(" 'evil-a-paren ")" 'evil-a-paren "b" 'evil-a-paren
   "[" 'evil-a-bracket "]" 'evil-a-bracket
   "{" 'evil-a-curly "}" 'evil-a-curly "B" 'evil-a-curly
-  "<" 'evil-an-angle ">" 'evil-an-angle
+  "<" 'evil-an-angle ">" 'evil-an-angle "t" 'evil-a-tag
   "\"" 'evil-a-double-quote "'" 'evil-a-single-quote "`" 'evil-a-back-quote)
 
 (evil--bind evil-normal-state-map

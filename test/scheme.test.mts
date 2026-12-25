@@ -200,6 +200,15 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev("(list (max 1 2.5 -3) (min 4 2 3) (vector-append #(1 #(2)) #() #(3)))"), '(2.5 2 #(1 #(2) 3))');
   });
 
+  test('filter-map, append-map and count walk several lists to the end of the shortest', () => {
+    assert.equal(ev("(filter-map (lambda (a b) (and (< a b) (- b a))) '(1 5 2) '(3 4 9 0))"), '(2 7)');
+    assert.equal(ev("(append-map list '(1 2) '(a b c))"), '(1 a 2 b)');
+    assert.equal(ev("(count < '(1 5 2) '(3 4 9 0))"), '2');
+    assert.equal(ev("(let ((ring (list 0 10))) (set-cdr! (cdr ring) ring) (list (count < '(1 2 3) ring) (filter-map + '(1 2 3) ring)))"), '(1 (1 12 3))');
+    assert.equal(ev("(list (filter-map (lambda (a) (and (odd? a) a)) '(1 2 3)) (append-map list '()) (count odd? '(1 2 3)))"), '((1 3) () 2)');
+    assert.throws(() => ev("(count < '(1 2) '(3 4 . 5))"), /list/i);
+  });
+
   test('sequence ranges reject bad indices instead of clamping, before mutating', () => {
     // R7RS says these are errors, but does not require implementations to signal them.
     for (const form of [

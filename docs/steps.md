@@ -9471,7 +9471,7 @@ hub does not verify the displayed request on acceptance: a replaced question can
 
 `agent-session-answer` shows the request, then reads one key while it stays displayed: a digit for a
 permission option (`0` cancels the request), `a`/`d`/`c` to accept, decline or cancel an elicitation,
-and `y`/`n` to send the typed form values. Only a physical key in that frame, or a trusted click on
+and `y` to send the typed form values or `n` to go through them again, each proposed as typed. Only a physical key in that frame, or a trusted click on
 the echo-area choice, counts. A Scheme program, an unread key or a replayed keyboard macro is refused
 with “Confirmation requires fresh input”. A request with more than nine options must be answered on
 the hub. Revive is refused: the hub's revive route cannot be bound to an incarnation.

@@ -399,7 +399,7 @@ export class Agents {
               }
             }
             if (file && canonical) self.recordFile(access, file, canonical);
-            const r = yield* S.applyG(tool.proc, [jsonToScheme(S, args)]);
+            const r = yield* self.server.Ed.asAgentG(S.applyG(tool.proc, [jsonToScheme(S, args)]));
             job.resolve({ text: typeof r === 'string' ? r : S.write(r), error: false });
           } catch (e) {
             if (context?.cancelled || e instanceof S.Unwind || e instanceof S.Interrupt || e instanceof Aborted) {

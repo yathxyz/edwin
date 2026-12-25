@@ -168,10 +168,7 @@
         (rows (evil--block-ranges beg end)))
     (apply-buffer-edits!
      (list->vector
-      (filter-map (lambda (r)
-                    (and (< (car r) (cdr r))
-                         (vector (car r) (cdr r) (f (buffer-substring (car r) (cdr r))))))
-                  rows))
+      (append-map (lambda (r) (text--replacement-edits (car r) (cdr r) (f (buffer-substring (car r) (cdr r))))) rows))
      target)
     (goto-char (caar rows))))
 
@@ -242,16 +239,21 @@
   "RANGE as an object that takes the place of the selection in Visual state: a pair or a string."
   (and range (append range (list kind))))
 
+(define (evil--object-selection #!optional single?)
+  "The selection an object grows from in Visual state, as (BEG END), or #f while it is one character unless SINGLE?."
+  (let ((mark (mark)))
+    (and mark (evil-visual-state?) (or single? (not (= mark (point))))
+         (let ((range (evil-visual-range #t)))
+           (if (eq? (caddr range) 'line) range
+               (list (min mark (point)) (grapheme-offset-position (max mark (point)) 1 (point-max))))))))
+
 (define (evil--pair-text-object open close count outer)
-  (let* ((count (or count 1)) (mark (mark))
+  (let* ((count (or count 1)) (selection (evil--object-selection))
          (r (or (evil--pair-object open close count outer)
                 (evil--next-pair-object open close count outer))))
     (evil--alone
-     (if (and r mark (evil-visual-state?) (not (= mark (point))))
-         (let* ((range (evil-visual-range #t))
-                (line? (eq? (caddr range) 'line))
-                (beg (if line? (car range) (min mark (point))))
-                (end (if line? (cadr range) (+ (max mark (point)) 1))))
+     (if (and r selection)
+         (let ((beg (car selection)) (end (cadr selection)))
            (let scan ((n 1))
              (let ((q (evil--pair-object open close n outer)))
                (cond ((not q) r) ; no pair around the selection: the one at point, or after it
@@ -261,6 +263,21 @@
                      (else (scan (+ n 1)))))))
          r)
      'pair)))
+
+(define (evil--tag-text-object count outer)
+  "The text of the COUNTth element around point, with its tags if OUTER. A selection grows to the element around it,
+and from the whole text of an element to its tags."
+  (let ((count (or count 1)) (selection (evil--object-selection)) (chosen (evil--object-selection #t)))
+    (define (around? tag) ; as in Vim, with the < of the closing tag
+      (and (< (vector-ref tag 0) (car selection)) (<= (- (cadr selection) 1) (vector-ref tag 2))))
+    (define (text? tag)
+      (and chosen (= (vector-ref tag 1) (car chosen)) (= (vector-ref tag 2) (cadr chosen))))
+    (let find ((tags (let ((all (evil--tags-around (point)))) (if selection (filter around? all) all))) (n count))
+      (cond ((null? tags) #f)
+            ((> n 1) (find (cdr tags) (- n 1)))
+            ((or outer (and (= count 1) (text? (car tags))))
+             (evil--alone (list (vector-ref (car tags) 0) (vector-ref (car tags) 3) 'exclusive) 'pair))
+            (else (evil--alone (list (vector-ref (car tags) 1) (vector-ref (car tags) 2) 'exclusive) 'pair))))))
 
 (define (evil--quote-object quote-char outer)
   (let ((pair (quote-pair-at quote-char (point))))
@@ -301,11 +318,7 @@
   (interactive "<R><x>")
   (evil--yank beg end type register)
   (cond ((not (eq? type 'line)) (goto-char beg))
-        ((evil--left-selection-start) => goto-char)
-        ((< beg (line-beginning-position))
-         (let ((col (current-column)))
-           (goto-char beg)
-           (move-to-column col)))))
+        ((evil--left-selection-start) => goto-char)))
 
 (evil-define-operator (evil-delete beg end type register)
   "Delete the text from BEG to END, saving it in REGISTER (d)."
@@ -351,6 +364,16 @@ On whole lines the first line and its indentation stay."
        (apply-buffer-edits! (list->vector edits) target)
        (goto-char (caar rows))))))
 
+(define (evil--mark-change beg end change)
+  "Run CHANGE on the text from BEG to END, and set the marks [ and ] to its first and last character."
+  (let ((stop (copy-marker end)))
+    (dynamic-wind
+        (lambda () #f)
+        (lambda ()
+          (change)
+          (evil--publish-range-markers! beg (max beg (- (marker-position stop) 1))))
+        (lambda () (set-marker stop #f)))))
+
 (define (evil--shift beg end count right #!optional type)
   "Shift the lines or block from BEG to END by COUNT steps of evil-shift-width."
   (let ((columns (* (or count 1) evil-shift-width (if right 1 -1))))
@@ -362,12 +385,12 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-shift-right beg end type count)
   "Indent the lines from BEG to END by evil-shift-width columns (>)."
   (interactive "<R><c>")
-  (evil--shift beg end count #t type))
+  (evil--mark-change beg end (lambda () (evil--shift beg end count #t type))))
 
 (evil-define-operator (evil-shift-left beg end type count)
   "Remove evil-shift-width columns of indentation from the lines (<)."
   (interactive "<R><c>")
-  (evil--shift beg end count #f type))
+  (evil--mark-change beg end (lambda () (evil--shift beg end count #f type))))
 
 (evil-define-operator (evil-indent beg end type)
   "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
@@ -409,8 +432,10 @@ On whole lines the first line and its indentation stay."
           '(evil-fill evil-fill-and-keep-point))
 
 (define (evil--case beg end type convert)
-  (if (eq? type 'block) (evil--transform-block beg end convert)
-      (case--region beg end convert beg)))
+  (evil--mark-change beg end
+                     (lambda ()
+                       (if (eq? type 'block) (evil--transform-block beg end convert)
+                           (case--region beg end convert beg)))))
 
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."
@@ -436,7 +461,7 @@ On whole lines the first line and its indentation stay."
   (interactive "<R><edit-char>")
   (let ((replace (lambda (s) (evil--overwrite-characters s char))))
     (if (eq? type 'block) (evil--transform-block beg end replace target)
-        (begin (apply-buffer-edits! (vector (vector beg end (replace (buffer-substring beg end))))
+        (begin (apply-buffer-edits! (list->vector (text--replacement-edits beg end (replace (buffer-substring beg end))))
                                     (or target (capture-buffer-edit-target)))
                (goto-char beg)))))
 
@@ -546,13 +571,17 @@ On whole lines the first line and its indentation stay."
           (delete-region (point) (save-excursion (skip-chars-forward " \t") (point)))
           (evil-newline-and-indent)
           (when (evil--blank-line?) (delete-region (line-beginning-position) (point))))
-        (begin (insert (make-string n char)) (backward-char 1)))))
+        (let ((beg (point)))
+          (insert (make-string n char))
+          (evil--publish-range-markers! beg (- (point) 1))
+          (backward-char 1)))))
 
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
   (let ((beg (point)) (end (evil--characters-end count)))
-    (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
+    (evil--mark-change beg end
+                       (lambda () (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))))
 (put 'evil-invert-char 'evil-operator #t)
 
 (provide 'evil-edit)
