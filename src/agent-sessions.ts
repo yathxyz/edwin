@@ -105,17 +105,7 @@ const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
 const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
 // One line at most CAP columns wide, cut with an ellipsis.
-function cell(value: string, cap: number): string {
-  const text = label(value).replace(/\s+/g, ' ').trim();
-  let width = 0, at = 0, keep = 0;
-  for (const ch of text) {
-    const next = width + Ed.display.charWidth(ch.codePointAt(0)!);
-    if (next > cap) return text.slice(0, keep) + '…';
-    width = next; at += ch.length;
-    if (width < cap) keep = at;
-  }
-  return text;
-}
+const cell = (value: string, cap: number) => Ed.display.clip(label(value).replace(/\s+/g, ' ').trim(), cap);
 function rowsOf(value: Wire): Row[] {
   return (Array.isArray(value.rows) ? value.rows.slice(0, MAX_ROWS) : []).filter(r => object(r) && (typeof r.sid === 'string' || typeof r.observedId === 'string')).map((r: Wire) => {
     const sid = typeof r.sid === 'string' ? r.sid : undefined, observedId = sid === undefined ? r.observedId as string : undefined;

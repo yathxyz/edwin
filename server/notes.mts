@@ -100,6 +100,8 @@ export class Notes extends NotesIndex {
   /* Called after every change of the index (changed()). */
   declare onChange: (() => void)[];
   private skippedNames = 0;
+  /* The version of each buffer whose text the index has. */
+  private indexed = new WeakMap<SBuf, number>();
   constructor(server: Server) {
     const root = server.cfg.notesDir, realRoot = server.auth.realNotesDir();
     super(
@@ -236,7 +238,8 @@ export class Notes extends NotesIndex {
     const id = this.noteIdOf(sb);
     if (!id || !this.server.buffers.byJid.has(sb.jid)) return Promise.resolve();
     if (sb.ed.fileFormat?.binary) { if (this.files.delete(id)) this.changed(); return Promise.resolve(); }
-    return this.job({ t: 'parse', items: [{ id, text: sb.text, mtimeMs: -1 }] });
+    const ver = sb.ver;
+    return this.job({ t: 'parse', items: [{ id, text: sb.text, mtimeMs: -1 }] }).then(() => { this.indexed.set(sb, ver); });
   }
   /* Re-parse SB now, in this thread: after an edit the server itself made, so the next read sees it. */
   indexBufferNow(sb: SBuf) {
@@ -247,6 +250,7 @@ export class Notes extends NotesIndex {
     const rec = parseFile(id, sb.text, this.G);
     rec.file.mtime = null;
     this.apply([{ id, mtimeMs: -1, size: sb.text.length, rec, fromBuffer: true }]);
+    this.indexed.set(sb, sb.ver);
   }
   /* A buffer's file was saved or seen on disk unchanged from the buffer: key its entry by the disk state so
      a restart need not parse it again. */
@@ -317,7 +321,7 @@ export class Notes extends NotesIndex {
     if (this.stopped) return { files: 0, parsed: 0, ms: 0 };
     if (skippedNames && skippedNames !== this.skippedNames) this.log.warn('notes', { skippedNames, reason: 'non-UTF-8 paths edwind cannot address' });
     this.skippedNames = skippedNames;
-    const seen = new Set<string>(), items: ParseItem[] = [];
+    const seen = new Set<string>(), items: ParseItem[] = [], buffers: [SBuf, number][] = [];
     let reused = 0;
     for (const f of scanned) {
       seen.add(f.id);
@@ -325,8 +329,11 @@ export class Notes extends NotesIndex {
       const sb = this.bufferFor(f.id);
       if (sb?.ed.fileFormat?.binary) continue;
       /* An open buffer is the truth for its file: parse its text when the entry is missing or the buffer holds
-         unsaved changes (a journal replayed at start). */
-      if (sb) { if (!e || sb.modified) items.push({ id: f.id, text: sb.text, mtimeMs: -1 }); else reused++; continue; }
+         unsaved changes that were not indexed (a journal replayed at start). */
+      if (sb) {
+        if (!e || sb.modified && (full || this.indexed.get(sb) !== sb.ver)) { items.push({ id: f.id, text: sb.text, mtimeMs: -1 }); buffers.push([sb, sb.ver]); } else reused++;
+        continue;
+      }
       if (full || !e || e.fromBuffer || e.mtimeMs !== f.mtimeMs || e.size !== f.size) items.push({ id: f.id, file: path.join(this.root, f.id) });
       else reused++;
     }
@@ -339,6 +346,7 @@ export class Notes extends NotesIndex {
     const chunks: ParseItem[][] = [];
     for (let i = 0; i < items.length; i += PARSE_CHUNK) chunks.push(items.slice(i, i + PARSE_CHUNK));
     await Promise.all(chunks.map(c => this.job({ t: 'parse', items: c })));
+    for (const [sb, ver] of buffers) this.indexed.set(sb, ver);
     return { files: scanned.length, parsed: items.length, reused, ms: Date.now() - t0 };
   }
   sweep(): Promise<RefreshResult> {

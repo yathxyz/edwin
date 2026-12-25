@@ -268,6 +268,7 @@ test('tabs reach the next stop of 8, wide characters take two cells, control cha
   assert.ok(row(m, 1).startsWith('日本x'));
   assert.equal(D.strWidth('日本'), 4);
   assert.equal(D.charWidth('́'.codePointAt(0)), 0);
+  assert.deepEqual([['字字字', 6], ['字字字', 5], ['字字字', 4], ['a🙂b', 3], ['e\u0301e\u0301', 1], ['', 0]].map(([s, n]) => D.clip(s, n)), ['字字字', '字字…', '字…', 'a…', '…', '']);
   assert.equal(row(m, 2).slice(0, 3), '^Az');
   const p = D.posAt(frame, 4, 1);
   assert.deepEqual([p.area, p.pos], ['text', 6], 'the cell after the two wide characters is x');

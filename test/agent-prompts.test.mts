@@ -395,6 +395,31 @@ test('form elicitation preserves primitive types and arrays; decline/cancel and 
   assert.ok(!child.logs.includes(hub.token));
 });
 
+test('a wrong value in a form asks that field again with the reason, and keeps the fields before it', async () => {
+  await frame();
+  const properties = { name: { type: 'string' }, count: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } }, size: { type: 'number' } };
+  const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: { type: 'object', required: ['name', 'count', 'tags'], properties } } });
+  await pending('beta', request.seq);
+  await keys('C-c a !'); await press(/^Supply form/, 'a');
+  await mini('Alice');
+  for (const wrong of ['two', '2.5', '']) {
+    await mini(wrong);
+    assert.equal(E.mini?.prompt, 'count needs an integer: count [integer]: '); assert.equal(E.minibuf.text, wrong, 'the value is there to correct');
+  }
+  await mini('2');
+  for (const wrong of ['one', '[1]']) { await mini(wrong); assert.equal(E.mini?.prompt, 'tags needs a JSON string array: tags [array]: '); }
+  await mini('["one"]');
+  await mini('big'); assert.match(E.mini?.prompt ?? '', /^size needs a number: size \(optional, blank skips\)/); await mini('');
+  await press(/^Send these values\?/, 'y');
+  assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action: 'accept', content: { name: 'Alice', count: 2, tags: ['one'] } });
+  // A field that cannot be answered here is told before anything is asked.
+  const other = hub.append('beta', { e: 'elicitation', request: { message: 'Odd form', requestedSchema: { type: 'object', properties: { name: { type: 'string' }, where: { type: 'object' } } } } });
+  await pending('beta', other.seq);
+  await keys('C-c a !'); await press(/^Odd form/, 'a');
+  assert.ok(!E.mini); assert.match(E.echo, /Unsupported elicitation field type: object/);
+  await keys('C-c a !'); await press(/^Odd form/, 'c');
+});
+
 test('answering a form puts the windows back as they were, and a request whose title has several lines can be chosen', async () => {
   await frame();
   const ask = () => hub.append('beta', { e: 'elicitation', request: { message: 'Name it', requestedSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } } } });
