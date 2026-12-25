@@ -12,7 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay, pauseVcRun } from './vc-test-helpers.mts';
+import { afterReplay, operationOver, pauseVcRun } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
@@ -91,10 +91,9 @@ const macroYes = async () => {
   await Ed.whenIdle();
   assert.match(lastMessage(), /Confirmation requires fresh input in this frame/);
 };
-/* The operation done: a message said since MARK that is not the one saying it started, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const done = async (mark: number) => {
-  await until(() => !proc.running().length && Ed.getBuffer('*Messages*').text.slice(mark).split('\n').some((l: string) => l && !l.endsWith('… (see *vc-process*)')), 'the operation\'s message');
+  await until(() => operationOver(proc, mark), 'the operation\'s message');
 };
 /* An argv's part after the runner's fixed switches; the jj calls since N whose subcommand starts with FIRST. */
 const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'bookmark', 'git'].includes(a)))

@@ -1,6 +1,6 @@
 ;;; Markdown edits over accessible lines; the host supplies lexer facts and editor I/O.
 
-(define md-edit--literal-item (regexp "^(\\s*)([-*+]|\\d+[.)])\\s+"))
+(define md-edit--literal-item (regexp "^(\\s*(?:>\\s*)*)([-*+]|\\d+[.)])\\s+"))
 (define md-edit--numbered (regexp "^([0-9]+)"))
 (define md-edit--box (regexp "^\\[[ xX-]\\](?:[ \\t]+|$)"))
 (define md-edit--literal-box (regexp "^\\[[ xX-]\\]\\s+"))
@@ -18,7 +18,8 @@
 (define (md-edit--line p) (buffer-substring p (md-edit--eol p)))
 (define (md-edit--ordinary? p) (eq? (markdown-line-context p) 'text))
 
-;; The item at point as #(INDENT MARKER NEXT-MARKER BOX? TEXT-START EMPTY?), or #f.
+;; The item at point as #(INDENT MARKER NEXT-MARKER BOX? TEXT-START EMPTY?), or #f. If LITERAL?, the marks of a quote
+;; around the item belong to INDENT.
 (define (md-edit--item literal?)
   (let* ((p (md-bol (point))) (line (md-edit--line p))
          (item (if literal? (regexp-match md-edit--literal-item line)
@@ -44,12 +45,12 @@
   (let ((item (md-edit--item (and (pair? literal) (car literal)))))
     (and item (vector (md-edit--sibling-prefix item) (string-length (vector-ref item 0)) (vector-ref item 5)))))
 
-;; Put an empty sibling above ITEM, which keeps its text and its checkbox. Point goes to the new item if ON-NEW?,
-;; otherwise to the text of the old one.
+;; Put an empty sibling above ITEM, which keeps its text and its checkbox. Point goes to the new item if ON-NEW?;
+;; otherwise, being behind the marker, it stays in the old one.
 (define (md-edit--item-before! item on-new?)
   (let* ((indent (vector-ref item 0)) (marker (vector-ref item 1)) (next (vector-ref item 2))
          (from (+ (md-bol (point)) (string-length indent))) (to (+ from (string-length marker)))
-         (tail (- (vector-ref item 4) to))
+         (tail (- (point) to))
          (new (string-append marker (if (vector-ref item 3) " [ ] " " ")))
          (text (string-append new (%line-terminator) indent next)))
     (replace-region from to text)

@@ -123,6 +123,16 @@ test('fill-region in one visible occurrence publishes one source undo group', as
   } finally { ev('(set! fill-column 70)'); }
 });
 
+test('gq leaves headings, rules and quoted tables of a Markdown buffer alone', async () => {
+  const text = (end: string) => '# aa bb cc dd ee\n## ff gg\n## hh\naa bb cc dd' + end + '\n\naa bb cc dd ee\n===\naa bb\n***\ncc\n\n> ### aa bb cc dd\n> aa bb\n> cc\n\n> | a | b |\n> |---|---|\n> | c | dd ee ff |\n';
+  const b = buffer(text(' ee')); b.name = 'fill.md';
+  ev('(markdown-mode) (evil-normal-state) (setq-local fill-column 12)');
+  await keys('g g g q G');
+  assert.equal(b.text, text('\nee').replace('> aa bb\n> cc\n', '> aa bb cc\n'), E.echo);
+  b.text = '# aa bb cc'; b.pt = 10; ev('(evil-emacs-state) (auto-fill-mode 1)');
+  await type(' dd ee'); assert.equal(b.text, '# aa bb cc dd ee');
+});
+
 test('gq leaves tables, fenced code and front matter of a Markdown buffer alone', async () => {
   const kept = {
     front: '---\ntitle: a b\ntags: c d\n---\n',

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc, type ProcExit } from './fake-proc.mts';
-import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities, operationOver } from './vc-test-helpers.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -96,10 +96,9 @@ const until = async (ok: () => boolean, what: string) => {
 /* The minibuffer's prompt once it asks, and a y-or-n question's. */
 const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt) === p, `the prompt ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
-/* The command done: a message said since MARK, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const done = async (mark: number) => {
-  await until(() => Ed.getBuffer('*Messages*').text.length > mark && !proc.running().length, 'the command\'s message');
+  await until(() => operationOver(proc, mark), 'the command\'s message');
   await Ed.vcDisplayCheck(E.current);
 };
 /* Answer the minibuffer with TEXT, then wait for the command to end. */

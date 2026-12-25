@@ -945,6 +945,20 @@ test('za toggles exact owner ranges without an outline; clear and edits forget e
   assert.deepEqual(Ed.getBufferFolds(b), []);
 });
 
+test("another writer's edit leaves Normal state's cursor on a character; Insert's and Visual's stay", async () => {
+  await fresh();
+  const { Ed } = ed, b = ed.E.current;
+  const remote = async (text: string, pt: number, keys: string, op: [number, string, string]) => {
+    await ed.keys('ESC ESC'); b.text = text; b.pt = pt; if (keys) await ed.keys(keys);
+    Ed.applyOps(b, [op], 'remote'); return b.pt;
+  };
+  assert.equal(await remote('one\ntwo\n', 2, '', [2, 'e', '']), 1, 'the last character of the line went');
+  assert.equal(await remote('one\ntwo\n', 0, '', [0, 'one', '']), 0, 'an empty line');
+  assert.equal(await remote('one\ntwo\n', 6, '', [4, 'two\n', '']), 0, 'the last line went');
+  assert.equal(await remote('one\ntwo\n', 2, 'a', [0, '', 'x']), 4, 'behind the line in Insert');
+  assert.equal(await remote('one\ntwo\n', 1, 'v $', [0, '', 'x']), 4, 'on the newline in Visual');
+});
+
 test('Scheme: define a command, bind it, run it from a key', async () => {
   await fresh();
   await ed.type('ione two'); await ed.keys('ESC');

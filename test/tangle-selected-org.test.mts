@@ -150,6 +150,11 @@ test(':tangle yes names Emacs Lisp output .el', () => {
   assert.deepEqual(orgFiles('#+begin_src emacs-lisp :tangle yes\n(a)\n#+end_src\n#+begin_src elisp :tangle yes\n(b)\n#+end_src\n'), { 'n.el': '(a)\n\n(b)\n' });
 });
 
+test(':tangle yes names a shell block after its shell, as Emacs does', () => {
+  assert.deepEqual(orgFiles(['sh', 'bash', 'zsh'].map(l => `#+begin_src ${l} :tangle yes\necho ${l}\n#+end_src\n`).join('')),
+    { 'n.sh': 'echo sh\n', 'n.bash': 'echo bash\n', 'n.zsh': 'echo zsh\n' });
+});
+
 test('Org source inside a quote, a special block or after an unclosed block is exported; verbatim blocks hide theirs', () => {
   const src = orgBlock('in');
   for (const type of ['quote', 'center', 'details'])

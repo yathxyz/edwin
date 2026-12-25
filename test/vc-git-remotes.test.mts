@@ -14,7 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay, installVcPathIdentities, pauseVcRun } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities, operationOver, pauseVcRun } from './vc-test-helpers.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -79,14 +79,10 @@ const question = async (p: string | RegExp) => {
   const ok = () => typeof p === 'string' ? E.prompt === p + ' (y or n) ' : p.test(E.prompt ?? '');
   await until(ok, `the question ${p} (now ${JSON.stringify(E.prompt)})`);
 };
-/* The operation done: a message said since MARK that is not one of an operation under way (it started, it waits on the
-   remote, its trust was declined), every child ended. The outcome is said a while after the last child, once the
-   views are read again. */
-const UNDER_WAY = /… \(see \*vc-process\*\)$|: waiting on the remote, .* cancels it$|^Trust declined/;
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const since = (mark: number): string => Ed.getBuffer('*Messages*').text.slice(mark);
 const done = async (mark: number) => {
-  await until(() => !proc.running().length && !Vc().busy.size && since(mark).split('\n').some((l: string) => l && !UNDER_WAY.test(l)), 'the operation\'s message');
+  await until(() => !Vc().busy.size && operationOver(proc, mark), 'the operation\'s message');
   await Ed.vcDisplayCheck(E.current);
 };
 const Vc = () => (globalThis as unknown as { Vc: Edwin }).Vc;

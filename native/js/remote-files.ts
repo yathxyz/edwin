@@ -35,10 +35,12 @@ function tick() {
 }
 const validToken = (v: unknown): v is Version => v === null || typeof v === 'string';
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+/* The receipt of a new file whose directory does not exist. */
+const noDirectory = (r: Receipt) => r.route === '' && r.token === null;
 function validReceipt(v: unknown): v is Receipt {
   if (!v || typeof v !== 'object') return false;
   const r = v as Receipt;
-  return hash(r.route) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
+  return (hash(r.route) || noDirectory(r)) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
     (r.token === null ? r.digest === null && r.identity === null && r.links === 0 && !r.readOnly
       : typeof r.token === 'string' && !!r.token && typeof r.identity === 'string' && !!r.identity && r.links > 0 && hash(r.digest));
 }
@@ -47,6 +49,8 @@ function validGrepProof(v: unknown): v is GrepProof {
 }
 const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
   a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
+/* Is the file as it was at receipt A? A new file stays one when somebody has made its directory. */
+const unchangedSince = (a: Receipt, b: Receipt) => sameReceipt(a, b) || noDirectory(a) && b.token === null;
 const states = new WeakMap<EdBuffer, State>();
 const DISCONNECTED = 'SSH disconnected', AUTO_FAILED = 'SSH auto-save failed';
 const connections = new Map<string, Connection>();
@@ -423,7 +427,8 @@ async function open(name: string, display: boolean, background: boolean,
     const show = destination.current();
     if (show) {
       Ed.setWindowBuffer(b);
-      if (r.receipt.token === null) Ed.message('(New remote file)');
+      if (r.receipt.token === null)
+        Ed.message(noDirectory(r.receipt) ? `(New remote file; the directory ${Stack.displayPath(parent(name))} does not exist yet)` : '(New remote file)');
       if (background) Ed.runHookSafely('window-configuration-change-hook', []);
     }
     const notice = Ed.fileNotice(b);
@@ -464,7 +469,7 @@ function armAutoSave(b: EdBuffer, s: State, wait = 1) {
   if (!Number.isFinite(delay) || delay <= 0) return;
   s.timer = setTimeout(async () => {
     s.timer = undefined;
-    if (states.get(b) !== s || b.file !== s.name || !E.buffers.includes(b) || !b.modified) return;
+    if (states.get(b) !== s || b.file !== s.name || !E.buffers.includes(b) || !b.modified || noDirectory(s.receipt)) return;
     if (s.saving || s.autoJob) { armAutoSave(b, s); return; }
     if (!s.auto) {
       const a = address(s.name), suffix = crypto.randomUUID();
@@ -674,11 +679,13 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
   validate();
   const rev = await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, validate));
   requireWriteReceipt(name, rev);
-  if (same) checkLocation(name, same.receipt, rev);
+  const make = noDirectory(rev) ? parent(name) : '';
+  if (same && !make) checkLocation(name, same.receipt, rev);
   if (rev.links > 1) return signal('file-error', `${printable(name)}: refusing to replace a multiply linked SSH file`);
-  const changed = same ? !sameReceipt(same.receipt, rev) : rev.token !== null;
+  const changed = same ? !unchangedSince(same.receipt, rev) : rev.token !== null;
   const reason = [changed ? same ? 'changed on disk' : 'already exists' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
-  const question = reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
+  const question = make ? `The directory ${Stack.displayPath(make)} does not exist; make it and save ${bufferLabel(name)}?`
+    : reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
   const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
   return { question, commit(check) {
     const ver = b.ver, dirty = b.dirtyGeneration, format = b.fileFormat;
@@ -695,7 +702,14 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
       if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
       if (old) old.saving = true;
       try {
-        const receipt = await saveChecked(ctx, name, b.rope.fork(), format, rev, backup, dispatch, same);
+        let to = rev;
+        if (make) {
+          await request<boolean>(ctx, make, 'mkdir', undefined, null, undefined, dispatch);
+          to = await fileReceipt(ctx, name, dispatch);
+          if (noDirectory(to) || to.token !== null)
+            return signal('file-error', `${printable(name)}: appeared on disk before it was saved; disk contents kept`);
+        }
+        const receipt = await saveChecked(ctx, name, b.rope.fork(), format, to, backup, dispatch, same);
         if (visit.current()) {
           b.file = name;
           const s = same ?? use(b, name, { receipt });
@@ -913,7 +927,7 @@ const fs: EdRemoteFiles = {
   async verify(b) {
     const s = states.get(b), name = b.file!, check = pinnedRoute(name);
     const r = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
-    const ok = !!s && states.get(b) === s && b.file === s.name && sameReceipt(s.receipt, r);
+    const ok = !!s && states.get(b) === s && b.file === s.name && unchangedSince(s.receipt, r);
     if (s) s.mark = ok ? undefined : 'SSH file changed';
     return ok;
   },

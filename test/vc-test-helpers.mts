@@ -14,6 +14,16 @@ export async function afterReplay(proc: { replaying(): boolean }): Promise<void>
   while (proc.replaying()) await setTimeout(0, undefined, { signal });
 }
 
+/** The operation is over: every child ended, and the last message since MARK is not one of an operation under way (it
+ * started, it waits on the remote, its trust was declined). The outcome is said a while after the last child, once the
+ * views are read again. */
+const UNDER_WAY = /… \(see \*vc-process\*\)$|: waiting on the remote, .* cancels it$|^Trust declined/;
+export function operationOver(proc: { running(): unknown[] }, mark: number): boolean {
+  const { Ed } = globalThis as unknown as { Ed: Edwin };
+  const last = Ed.getBuffer('*Messages*').text.slice(mark).trimEnd().split('\n').at(-1);
+  return !!last && !UNDER_WAY.test(last) && !proc.running().length;
+}
+
 /** Hold a background command before its dispatch checks, without replacing the real child. */
 export function pauseVcRun(matches: (args: string[]) => boolean) {
   const { Vc } = globalThis as unknown as { Vc: Edwin };
