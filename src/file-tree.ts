@@ -219,6 +219,8 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
         const old = b.file!;
         Ed.retargetLocalFile(b, file);
         if ((b.name === old || b.name === Ed.fileLabel(old)) && !Ed.getBuffer(Ed.fileLabel(file))) b.name = Ed.fileLabel(file);
+        try { H.localFileRenamed?.(b, f.truename(file), b.disk?.stamp ?? null); }
+        catch (e) { Ed.message(`File moved, but edit recovery could not be updated: ${Ed.errorText(e)}`); }
       }
     },
     async copy(from, dst, listed) {

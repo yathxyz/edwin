@@ -1333,7 +1333,7 @@ Ed.lifecycleOps.rename = (b, options, ctx) => {
     const next = fileLabel(dst);
     if (b.name === label && (label === src || label === fileLabel(src)) && !Ed.getBuffer(next)) b.name = next;
     let warning = durabilityWarning;
-    try { Ed.hooks.localFileRenamed?.(b, dst, receipt); }
+    try { Ed.hooks.localFileRenamed?.(b, dst, receipt.stamp); }
     catch (e) {
       const recovery = `File moved, but edit recovery could not be updated: ${e instanceof Error ? e.message : Ed.errorText(e)}`;
       warning = warning ? `${warning}. ${recovery}` : recovery;
