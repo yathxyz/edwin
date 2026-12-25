@@ -349,6 +349,9 @@ only):
 |validation.go (Kubernetes), 5369|backtick|2.7|39 / 28|9.5 / 9.6|
 |acme.sh, 1|`x`|3.6|82 / 83|9.2 / 9.1|
 
+Measured again on the merged tree at a load of 15 to 17, 0.31.0 against 0.32.0: `}` 409 against 8.9 ms, the backtick in
+lodash.js 106 against 8.5, `#` 62 against 9.6, `*` after `/` 35 against 8.2.
+
 The new colours follow after what the parse takes: about 0.4 s for the first line of the table, 0.1 s or less for the
 others.
 
