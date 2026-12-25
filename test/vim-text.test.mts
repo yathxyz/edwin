@@ -81,6 +81,15 @@ test('\\u \\l and [[:upper:]] look at the case of the text in a search that igno
   await check('xFoo\n', [1, 0], ':s/\\_Sfo/-/', { text: '-o\n' });
 });
 
+test('a search for \\u \\l or [[:upper:]] needs no worker', () => {
+  Ed.setWindowBuffer(Ed.getBufferCreate(`vim-${++buffers}`));
+  ed.eval('(insert "ab\nCd\n")');
+  for (const [pattern, at] of [['\\u', 4], ['\\l', 1], ['[[:upper:]]', 4], ['\\L', 4], ['\\_u', 3]] as const) {
+    const [, rows] = ed.eval(`(search-next (search-open (search-compile ${JSON.stringify(pattern)} 'vim 'smart) 1 (point-max) 1 1) 1 1000)`);
+    assert.equal(rows[0][0], at, pattern);
+  }
+});
+
 test('\\v takes {-} and {,2}, and \\v} is a brace', async () => {
   await check('aabab\n', [1, 0], ':s/\\v.{-}b/-/', { text: '-ab\n' });
   await check('aaab\n', [1, 0], ':s/\\va{,2}/-/', { text: '-ab\n' });

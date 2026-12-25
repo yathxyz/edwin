@@ -9,8 +9,9 @@ const EdVimRegexAtoms = (() => {
   const lineStart = '(?:^|(?<=\\n))', lineEnd = '(?:$|(?=\\r\\n)|(?<!\\r)(?=\\n))';
   const newline = '(?:\\r\\n|(?<!\\r)\\n)', guard = '(?!\\r?\\n)';
   const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const guarded = new RegExp(escape('(?:') + '(?:' + escape(newline + '|') + ')?' + escape(guard) +
-    String.raw`\[(?:\\[\s\S]|[^\]\\])*\]\)`, 'y');
+  // One character class, by itself or with the case of the text.
+  const charClass = String.raw`\[(?:\\[\s\S]|[^\]\\])*\]`, exact = String.raw`\(\?-i:${charClass}\)`;
+  const guarded = new RegExp(`${exact}|${escape('(?:')}(?:${escape(newline + '|')})?${escape(guard)}(?:${charClass}|${exact})\\)`, 'y');
   const assertions = [lineStart, lineEnd, wordStart, wordEnd];
   return {
     keyword, wordStart, wordEnd, lineStart, lineEnd, newline,
