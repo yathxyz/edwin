@@ -242,13 +242,13 @@
   "RANGE as an object that takes the place of the selection in Visual state: a pair or a string."
   (and range (append range (list kind))))
 
-(define (evil--object-selection)
-  "The selection an object grows from in Visual state, as (BEG END), or #f while it is one character."
+(define (evil--object-selection #!optional single?)
+  "The selection an object grows from in Visual state, as (BEG END), or #f while it is one character unless SINGLE?."
   (let ((mark (mark)))
-    (and mark (evil-visual-state?) (not (= mark (point)))
+    (and mark (evil-visual-state?) (or single? (not (= mark (point))))
          (let ((range (evil-visual-range #t)))
            (if (eq? (caddr range) 'line) range
-               (list (min mark (point)) (+ (max mark (point)) 1)))))))
+               (list (min mark (point)) (grapheme-offset-position (max mark (point)) 1 (point-max))))))))
 
 (define (evil--pair-text-object open close count outer)
   (let* ((count (or count 1)) (selection (evil--object-selection))
@@ -270,11 +270,11 @@
 (define (evil--tag-text-object count outer)
   "The text of the COUNTth element around point, with its tags if OUTER. A selection grows to the element around it,
 and from the whole text of an element to its tags."
-  (let ((count (or count 1)) (selection (evil--object-selection)))
+  (let ((count (or count 1)) (selection (evil--object-selection)) (chosen (evil--object-selection #t)))
     (define (around? tag) ; as in Vim, with the < of the closing tag
       (and (< (vector-ref tag 0) (car selection)) (<= (- (cadr selection) 1) (vector-ref tag 2))))
     (define (text? tag)
-      (and selection (= (vector-ref tag 1) (car selection)) (= (vector-ref tag 2) (cadr selection))))
+      (and chosen (= (vector-ref tag 1) (car chosen)) (= (vector-ref tag 2) (cadr chosen))))
     (let find ((tags (let ((all (evil--tags-around (point)))) (if selection (filter around? all) all))) (n count))
       (cond ((null? tags) #f)
             ((> n 1) (find (cdr tags) (- n 1)))

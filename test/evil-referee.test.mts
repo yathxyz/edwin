@@ -583,6 +583,15 @@ const CAUSES: Record<string, Row[]> = {
     ['A. ‸B. C.⏎', 'd 9 9 a s', 'A‸.⏎', { register: ['"', [' B. C.', 'char']] }],
     ['A.  ‸B.  C.⏎', 'v l 9 9 i s d', 'A. ‸ ⏎', { register: ['"', ['B.  C.', 'char']] }],
   ],
+  'it on the whole text of an element takes the element, also for one letter or an emoji': [
+    ['<a>‸x</a>⏎', 'v i t d', '‸⏎', { register: ['"', ['<a>x</a>', 'char']] }],
+    ['<a>‸😀</a>⏎', 'v i t d', '‸⏎', { register: ['"', ['<a>😀</a>', 'char']] }],
+    ['<a>‸x😀</a>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<a>x😀</a>', 'char']] }],
+    ['<a>‸xy</a>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<a>xy</a>', 'char']] }],
+  ],
+  'it on the whole text of an element takes the element, also for one letter or an emoji (Neovim; Evil differs)': [
+    ['<b><a>‸x</a></b>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<b><a>x</a></b>', 'char']] }],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
