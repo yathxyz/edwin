@@ -145,7 +145,7 @@ Ed.blockingEditorPrimitive('agent-visit-location', 'VIEW SEQ INDEX', 'Visit loca
 });
 L.D('%agent-show-diff', 'VIEW SEQ TEXT', 'Show TEXT, the diffs of tool SEQ in VIEW, in its read-only Markdown buffer (internal).', ([x, seq, text]: SchemeValue[]) => {
   const { v } = viewOf(x), b = Ed.getBufferCreate(`*Agent Diff: ${v.sid}: ${count(seq)}*`);
-  b.mode = 'markdown-mode'; b.text = L.S.str(text); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
+  b.mode = 'agent-diff-mode'; b.text = L.S.str(text); b.readOnly = true; b.modified = false; Ed.clearUndo(b); b.pt = 0; b.evilState = 'motion';
   Ed.popToBuffer(b, true); Ed.scheduleRender(); return false;
 });
 /* A draft's target from a view of this frame: the incarnation it displays, never a reported session. */
@@ -165,6 +165,7 @@ function recalled(x: SchemeValue): { sid: string; epoch: number; seq: number } {
 }
 
 Ed.modeParents.set(MODE, 'markdown-mode'); Ed.MODE_NAMES[MODE] = 'Agent Transcript';
+Ed.modeParents.set('agent-diff-mode', 'markdown-mode'); Ed.MODE_NAMES['agent-diff-mode'] = 'Agent Diff';
 CMD(MODE, '', '', 'Use structural read-only agent transcript commands and Markdown fontification.', () => {
   const b = E.current; Ed.switchMajorMode(b, MODE); b.readOnly = true; b.evilState = 'motion'; return false;
 });

@@ -249,6 +249,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /needle-2/); assert.deepEqual(opened(), ['Prompt 1', 'Working 1', 'Prompt 2', 'Working 2', 'Prompt 3'], 'staying there kept it open');
   });
 
+  test(`${mode}: a hit that is read late does not take point away from a later choice`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' });
+      tree.you('First'); tree.tool('Read', 'needle-1.ts', 'x'); long(tree, 60, 6); tree.you('Last'); tree.says('Newest'); return tree;
+    });
+    const request = s.owner.request, start = s.here(), before = s.text(); let release: (() => void) | undefined;
+    s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (a[1].includes('node=') && !release) await new Promise<void>(r => { release = r; }); return r; };
+    for (const k of ['/', ...'needle-1']) s.Ed.feedKey(k, true, undefined, true);
+    for (let i = 0; i < 400 && !release; i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(release, 'the hit is outside the part held'); s.Ed.feedKey('C-g', true, undefined, true); await new Promise(r => setTimeout(r, 50));
+    release(); await s.settle(); await s.settle();
+    assert.equal(s.here(), start); assert.equal(s.text(), before);
+  });
+
   test(`${mode}: J shows the stored records as they are, Y copies them byte for byte`, async t => {
     const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); tree.says('Reading.'); tree.tool('Read', 'a.ts', 'hi\nyo'); return tree; });
     s.go('Reading.'); await s.press('Y');
@@ -401,6 +415,31 @@ for (const mode of ['direct', 'gen'] as const) {
     s.go('Turn 2 step 1'); await s.press('F', ...'go on', 'ESC'); const fork = s.E.current; await send(); s.L.evalText('(insert "more ")');
     await answered(); assert.ok(s.E.current === fork, s.E.current.name); assert.match(fork.text, /more /); assert.match(s.E.echo, /The new session started; what is written now is kept/);
     await s.press('Z', 'Q');
+  });
+
+  test(`${mode}: a message that Workbench forgot while it was away is still told to be unknown`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
+    await s.press('P'); await s.press(...'hi', 'ESC', 'C-c', 'C-c'); assert.match(s.text(), /You: hi\n +sent; the agent has not asked for it yet/);
+    const request = s.owner.request; s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('/messages')) throw new Error('the hub is away'); return request(...a); };
+    await s.tick(); await s.tick(); assert.match(s.text(), /You: hi/, 'it stays while Workbench is away');
+    s.owner.request = request; s.fake.messages.get('o_x')!.messages = []; await s.tick(); await s.tick();
+    assert.match(s.text(), /You: hi\n +unknown: Workbench was restarted before the agent took it/);
+  });
+
+  test(`${mode}: what became of a message to a helper is still told after Workbench was away`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }); hub.report('o_y', { title: 'Look at fonts', parent: 'o_x' });
+      tree.you('Go'); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_y', agent: undefined }); return tree;
+    });
+    s.go('◆'); await s.press('P'); await s.press(...'hi', 'ESC');
+    const request = s.owner.request; let away = 0;
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('/messages')) { away++; throw new Error('the hub is away'); } return request(...a); };
+    s.L.evalText('(define plain-timer run-with-timer) (set! run-with-timer (lambda (wait again f) (plain-timer 0.01 again f)))');
+    await s.press('C-c', 'C-c');
+    const until = async (f: () => unknown) => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(f(), s.text()); };
+    await until(() => away); assert.match(s.text(), /You to .*: hi\n +sent; the agent has not asked for it yet/);
+    const m = s.fake.messages.get('o_y')!.messages[0]; m.agent = { state: 'handed', at: Date.now() }; s.owner.request = request;
+    await until(() => /You to .*: hi\n +handed to the agent/.test(s.text()));
   });
 
   test(`${mode}: each row of the record accounts for one message`, async t => {

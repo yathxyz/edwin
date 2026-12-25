@@ -59,6 +59,12 @@ before(async () => {
     }
     Models.prototype.singleRoundG = recorded;
     Models.prototype.infillG = recorded;
+    Models.prototype.completeG = function* (b, req, hooks) {
+      hooks.checkSend();
+      if (b.endpoint.endsWith('/fails')) throw new Error('Recorded transport interruption');
+      yield* hooks.onTextG('Recorded reply');
+      return { text: 'Recorded reply', truncated: false, model: 'fixture', tier: 'default', usage: { input: 1, output: 1 }, rounds: 1 };
+    };
   `);
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined, NODE_OPTIONS: `--import=${fixture.href}` } });
 });
@@ -306,6 +312,28 @@ test('an imported pi turn stays out of the next remote prompt', async t => {
   assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session)
     "Fresh question" ${backend('after-import')})) 'reason)`, id), 'done');
   assert.deepEqual(records('after-import').map(r => r.messages), [[{ role: 'user', content: 'Fresh question' }]]);
+});
+
+test('an answer that is complete stays where it is in the chat, so that its reader keeps his place', async t => {
+  const frame = await connect(t, 'frame'), id = value(await frame.call('ai-chat-new-view', ['Kept place']));
+  await frame.open(id);
+  assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session) "Fresh question" ${backend('kept-place')})) 'reason)`, id), 'done');
+  const ops = frame.queue.filter(m => m.t === 'edits' && m.buf === id).flatMap(m => m.ops as [number, string, string][]);
+  assert.ok(ops.some(([, , ins]) => ins.includes('Recorded reply'))); assert.ok(!ops.some(([, del]) => del.includes('Recorded reply')), q(ops));
+  assert.match((await frame.open(id)).text!, /\nAssistant:\nRecorded reply\n$/);
+});
+
+test('a frame is told how its gptel request ended, also when it failed', async t => {
+  const frame = await connect(t, 'frame'), other = await connect(t, 'frame');
+  fs.writeFileSync(note('asked.txt'), 'Say hello');
+  assert.equal((await frame.open('asked.txt')).error, null);
+  for (const [route, told] of [['answers', /^gptel: fixture answered/], ['fails', /^gptel: AI request failed/]] as const) {
+    await form(frame, `(begin (ai-register-backend! ${backend(route, "'()", 'anthropic', true)}) (set! gptel-backend "Boundary fixture"))`);
+    const r = await frame.request({ t: 'call', cmd: 'gptel-send', args: [], ctx: { point: 10 }, buf: 'asked.txt' });
+    assert.match(r.msg ?? '', /asking Boundary fixture/, q(r));
+    assert.match((await frame.next(m => m.t === 'msg')).text, told);
+  }
+  assert.deepEqual(other.queue.filter(m => m.t === 'msg'), []);
 });
 
 test('a failed round drops the streamed reply but retains its input in replayed history', async t => {

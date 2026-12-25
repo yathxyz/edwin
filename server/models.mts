@@ -45,7 +45,7 @@ import type { LookupFunction } from 'node:net';
 import type { Server, Log, Lisp, SchemeValue, ModelsConfig } from './main.mts';
 import type { Client } from './session.mts';
 import type { WireMessage } from './proto.mts';
-import type { SchemeGen } from './threads.mts';
+import type { SchemeGen, Thread } from './threads.mts';
 import { installAi } from './ai-daemon.mts';
 import { checkModelUrl, Credential, DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend,
   isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, modelHttpError, ProviderModels,
@@ -784,13 +784,13 @@ export class Models {
           }
           yield* boundary.finishLegacy(prepared, r.truncated ? 'length' : 'done', check);
           const result = self.resultAlist(r);
-          if (done) yield* S.applyG(done, [result]);
+          if (done) yield* tellG(server, principal, S.applyG(done, [result]));
           return foreground ? result : r.text;
         } catch (e) {
           if (e instanceof S.Unwind || e instanceof S.Interrupt || e instanceof Aborted) throw e;
           const error = e instanceof S.SchemeError ? e : new S.SchemeError('error', 'AI request failed', []);
           failure = { error };
-          if (fail) yield* S.applyG(fail, [error]);
+          if (fail) yield* tellG(server, principal, S.applyG(fail, [error]));
           return false;
         }
       }, { kind: 'background', name: label, buffer: typeof owner === 'string' ? null : owner, by: { kind: 'agent', agent: `gptel:${b.name}` }, debugOnError: false });
@@ -844,6 +844,13 @@ export class Models {
     }
     this.streams.clear();
   }
+}
+/** Run BODY, a callback on a background thread, and show the message it leaves in the frame that ASKED. */
+export function* tellG(server: Server, asked: Thread | null, body: SchemeGen): Gen<void> {
+  const { E } = server.Ed;
+  E.echo = '';
+  yield* body;
+  if (E.echo && asked?.client) asked.client.send({ t: 'msg', frame: asked.frame?.id, level: 'info', text: E.echo });
 }
 const joinRounds = (a: string, b: string) => (a && b ? a + '\n\n' + b : a || b || '');
 const roundText = (m: PiAssistant) => m.content.map(c => (c.type === 'text' ? c.text : '')).join('');

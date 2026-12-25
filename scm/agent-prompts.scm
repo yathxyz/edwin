@@ -210,6 +210,7 @@ successful destinations are removed from it durably."
       (insert (if (null? names) "No named prompts have been saved.\n"
                   (apply string-append (map (lambda (n) (string-append (vector-ref n 1) "\n")) names))))
       (goto-char (point-min))
+      (special-mode)
       (set-buffer-read-only! #t))
     (pop-to-buffer buf))
   #f)
