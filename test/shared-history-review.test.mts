@@ -303,6 +303,17 @@ test('a word typed again is undone whole when others write in it before the step
   assert.deepEqual([undo(), undo()], ['aXbcY', 'XY']);
 });
 
+test('undo and redo after a save leave the buffer modified', async t => {
+  const { Ed, b, socket, ack, append } = await replica(t);
+  const saved = () => { socket.onmessage!({ data: JSON.stringify({ t: 'meta', buf: b.id, ver: b.sver, modified: false }) }); assert.equal(b.modified, false); };
+  append('one'); ack(); saved();
+  for (const go of ['undoStep', 'redoStep']) {
+    Ed.E.cmdSeq++; Ed[go](b);
+    assert.equal(b.modified, true, go);
+    ack(); saved();
+  }
+});
+
 test('a change is redone however often the one before it was undone and redone', async t => {
   const { Ed, b, ack, append } = await replica(t);
   const step = (redo: boolean) => { Ed.E.cmdSeq++; Ed[redo ? 'redoStep' : 'undoStep'](b); while (b.inflight) ack(); return b.text; };

@@ -1122,7 +1122,8 @@ function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
 }
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
-  try { Ed.applyOps(b, ops, 'local'); } finally { b.sync.pendingUndo = null; }
+  try { Ed.applyOps(b, ops, 'local'); }
+  finally { b.sync.pendingUndo = null; if (undo.changed) b.modified = true; }
   b.pt = Math.min(ops[0][0] + ops[0][2].length, b.rope.length);
   H.clampPoint?.(b);
 }
