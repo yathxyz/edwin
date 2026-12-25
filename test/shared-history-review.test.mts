@@ -461,3 +461,42 @@ test('a change hook that undoes during an undo loses no text: redo brings all of
   assert.equal(b.text, '');
   assert.deepEqual(calls, []);
 });
+
+test('a whole :normal is one step of a shared buffer, however many commands it types', async t => {
+  const { Ed, L, b, root, history, peer, ack, append } = await replica(t);
+  append('abc\nabc\nabc\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)');
+  const keys = async (typed: string) => {
+    for (const key of typed.split(' ')) Ed.feedKey(key);
+    await Ed.whenIdle(); while (b.inflight) ack();
+  };
+  const start = history.current(b), text = b.text;
+  assert.notEqual(start, root);
+  for (const [typed, after] of [
+    ['n o r m SPC x A z', 'bcz\nabc\nabc\n'], ['% n o r m SPC x', 'bc\nbc\nbc\n'], ['% n o r m SPC x A z', 'bcz\nbcz\nbcz\n'],
+    ['g / a / n o r m SPC x A z', 'bcz\nbcz\nbcz\n'], ['n o r m SPC x f q x', 'bc\nabc\nabc\n'],
+  ]) {
+    b.pt = 0;
+    await keys(`: ${typed} RET`);
+    assert.equal(b.text, after, typed);
+    await keys('u');
+    assert.equal(b.text, text, `one undo of :${typed}`);
+    assert.equal(history.current(b), start);
+    await keys('C-r');
+    assert.equal(b.text, after, `one redo of :${typed}`);
+    await keys('u');
+  }
+  b.pt = 0;
+  await keys(': n o r m SPC x A y RET'); await keys(': n o r m SPC x A z RET');
+  assert.equal(b.text, 'bcz\nabc\nabc\n');
+  await keys('u');
+  assert.equal(b.text, 'bcy\nabc\nabc\n', 'a second :normal is a step of its own');
+  await keys('A x y ESC');
+  await keys('u');
+  assert.equal(b.text, 'bcy\nabc\nabc\n', 'and so is what is typed after it');
+  peer([[0, '', 'new\n']]);
+  await keys('u');
+  assert.equal(b.text, `new\n${text}`, 'what another writer adds in between stays');
+  await keys('C-r');
+  assert.equal(b.text, 'new\nbcy\nabc\nabc\n');
+});
