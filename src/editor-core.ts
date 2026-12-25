@@ -7615,7 +7615,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   L.set('last-command-event', ch ? L.mkchar(ch) : (keys ? intern(keys) : false));
   E.thisCommand = L.cmdSym(def);
   E.thisKeys = keys || '';
-  E.cmdSeq++;
+  if (!E.suppressUndo) E.cmdSeq++;
   if (!E.mini && E.depth === 0) { E.echo = ''; E.startError = null; }
   E.miniFlash = '';
   const before = snap(b), wasActive = b.markActive, pin = b.pin;
