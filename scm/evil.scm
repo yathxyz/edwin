@@ -246,17 +246,22 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
           (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line
                 evil-visual-char evil-visual-line evil-visual-block))
 
+(define (evil--row-first-non-blank)
+  "Move to the first non-blank character, whose column j and k keep from here."
+  (evil--first-non-blank)
+  (unless (evil-operator-state?) (window-goal-column 'visible (displayed-column-at (point)))))
+
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
   #:type line
   (evil--line-move (or count 1))
-  (evil--first-non-blank))
+  (evil--row-first-non-blank))
 
 (evil-define-motion (evil-previous-line-first-non-blank count)
   "Move up COUNT lines, to the first non-blank character (-)."
   #:type line
   (evil--line-move (- (or count 1)))
-  (evil--first-non-blank))
+  (evil--row-first-non-blank))
 
 (evil-define-motion (evil-next-line-1-first-non-blank count)
   "Move down COUNT - 1 lines, to the first non-blank character (_)."

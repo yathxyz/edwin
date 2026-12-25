@@ -200,6 +200,9 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ --', '~ · .', ' -‸-'],
     ['‸aa', 'x · < i p · .', '‸a'],
   ],
+  'RET and + begin a new column for j and k': [
+    ['[‸ ⏎⏎', 'RET · k', '‸[ ⏎⏎'],
+  ],
   'visual: iw, aw, ip and ap again take the next one along': [
     ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
     ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],
