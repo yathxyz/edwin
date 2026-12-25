@@ -676,10 +676,22 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
-  return { form, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
+  return { form, location: (off: number) => new SrcLoc(info, off), get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) { const r = reader(src, opts, foldCase), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
+/* Every datum in SRC. An error in a named source tells the line: that of the unfinished form if SRC
+   ends too early, else where the reader stopped. */
+function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
+  const r = reader(src, opts, foldCase), out: SchemeValue[] = [];
+  let start = 0;
+  try { while (!r.done) { start = r.pos; out.push(r.form()); } }
+  catch (e) {
+    if (!(e instanceof SchemeError)) throw e;
+    const early = e.kind === 'end-of-file', loc = r.location(early ? start : r.pos - 1);
+    throw loc.file ? new SchemeError(e.kind, `${e.message}${early ? ' in the form' : ''} at ${loc.file}:${loc.line}`, e.irritants) : e;
+  }
+  return out;
+}
 function readInput(src: string): SchemeInputStatus {
   const r = reader(src);
   try {
@@ -1223,9 +1235,9 @@ class Scope {
   constructor(parent: Scope | null, names: Iterable<SchemeValue>) {
     this.parent = parent; if (parent) parent.frameMayEscape = true;
     this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null;
-    let k = 1; for (const n of names) this.names.set(n, k++); this.size = k; if (scan) scan.scopes.add(this);
+    let k = 1; for (const n of names) this.names.set(checkId(n), k++); this.size = k; if (scan) scan.scopes.add(this);
   }
-  add(name: SchemeValue) { const k = this.size++; this.names.set(name, k); return k; }
+  add(name: SchemeValue) { checkId(name); const k = this.size++; this.names.set(name, k); return k; }
 }
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
@@ -1253,6 +1265,7 @@ function strip(x: SchemeValue): SchemeValue {
   return x;
 }
 function isId(x: SchemeValue): x is SchId { return x instanceof Sym || x instanceof Alias; }
+function checkId(x: SchemeValue) { if (!isId(x)) throw new SchemeError('syntax-error', 'Expected a variable name, got ' + write(strip(x))); return x; }
 function auxiliary(id: SchemeValue, scope: Scope | null, keyword: Sym) {
   return isId(id) && globalId(id) === keyword && !lookup(scope, id);
 }
@@ -1467,7 +1480,9 @@ function compiledExpansion(x: Pair, scope: Scope | null): SchExpansion | undefin
     const m = macroFor(scope, x.car);
     if (!m) return undefined;
     if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
+    const outer = compiling; if (x instanceof ReadPair) compiling = x;
     const exp = expandMacro(m, x, scope);
+    compiling = outer;
     if (exp instanceof Pair && !(exp instanceof ReadPair) && !expandedLocations.has(exp)) {
       const l = pairLocation(x); if (l) expandedLocations.set(exp, l);
     }
@@ -1756,7 +1771,7 @@ function compRef(id: SchemeValue, scope: Scope | null): SchNode {
 }
 /* The store of a value into ID (a define or a set!): (env, value) -> the form's value. */
 function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: string | null = null): (env: SchFrame | null, v: SchemeValue) => SchemeValue {
-  const r = lookup(scope, id);
+  const r = lookup(scope, checkId(id));
   if (scan) scan.refs.push([id, r]);
   if (r && r.macro) throw new SchemeError('syntax-error', 'Cannot assign to a macro: ' + (baseName(id) as Sym).name);
   if (r) {
@@ -1859,11 +1874,12 @@ function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
 function comp(x: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return K(baseName(x)); return compRef(x, scope); }
   if (!(x instanceof Pair)) return K(constantValue(x));
+  const outer = compiling; if (x instanceof ReadPair) compiling = x;
   const exp = compiledExpansion(x, scope);
-  if (exp) return comp(exp.form, scope, tail);
-  const sf = special(scope, x.car);
-  if (sf) return compSpecial(sf, x, scope, tail);
-  return compCall(x, scope, tail);
+  const sf = exp ? null : special(scope, x.car);
+  const c = exp ? comp(exp.form, scope, tail) : sf ? compSpecial(sf, x, scope, tail) : compCall(x, scope, tail);
+  compiling = outer;
+  return c;
 }
 function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean): SchNode {
   const a = arr(x.cdr);
@@ -2614,10 +2630,12 @@ function* unboundRefG(box: Box, name: string): SchemeGen {
 function compG(x: SchemeValue, scope: Scope | null, tail: boolean): SchGNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return D1(K(baseName(x))); return compRefG(x, scope); }
   if (!(x instanceof Pair)) return D1(K(constantValue(x)));
+  const outer = compiling; if (x instanceof ReadPair) compiling = x;
   const loc = livePass?.instrument ? pairLocation(x) : undefined;
   const exp = compiledExpansion(x, scope);
   const sf = exp ? null : special(scope, x.car);
   const c = exp ? compG(exp.form, scope, tail) : sf ? compSpecialG(sf, x, scope, tail) : compCallG(x, scope, tail);
+  compiling = outer;
   return loc && sf !== 'break' ? stepNode(c, loc, scope) : c;
 }
 function compRefG(id: SchemeValue, scope: Scope | null): SchGNode {
@@ -3188,10 +3206,25 @@ const hooks: SchHooks = { isQuit: null, output: null, errorOutput: null, readFil
 
 /* ---------- evaluation entry points ---------- */
 let steps = 0;
+/* The innermost form read from a source that is being compiled. */
+let compiling: ReadPair | null = null;
+/* Run BUILD, which compiles a form. An error in the form itself tells where that is; it is no failure of
+   the call noted last. An error a macro's procedure raised has the stack of its call already. */
+function compiled<T>(build: () => T): T {
+  const outer = compiling;
+  compiling = null;
+  try { return build(); }
+  catch (e) {
+    if (!(e instanceof SchemeError) || conditionData.get(e)!.shadow) throw e;
+    siteProc = null;
+    const loc = (compiling as ReadPair | null)?.location();
+    throw loc?.file ? new SchemeError(e.kind, `${e.message} at ${loc.file}:${loc.line}:${loc.col}`, e.irritants) : e;
+  } finally { compiling = outer; }
+}
 function evalForm(form: SchemeValue): SchemeValue {
   if (GEN || tracedNames.size) return driveSync(evalFormG(form));
   const s = sp;
-  try { const c = comp(form, null, false); return c(null); } catch (e) { return unwound(e, s); }
+  try { const c = compiled(() => comp(form, null, false)); return c(null); } catch (e) { return unwound(e, s); }
 }
 /* Evaluate FORM in ENV (an Environment): definitions bind in ENV's own frame. */
 function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
@@ -3199,13 +3232,13 @@ function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
   if (env === undefined || env === null || env === GLOBAL_ENV) return evalForm(form);
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'eval');
   const s = sp;
-  try { const c = body(new Pair(form, NIL), env.scope, false); return c(env.frame); } catch (e) { return unwound(e, s); }
+  try { const c = compiled(() => body(new Pair(form, NIL), env.scope, false)); return c(env.frame); } catch (e) { return unwound(e, s); }
 }
 /* The same as generators, for a thread (generator mode). */
 function compileEvalG(form: SchemeValue, env?: Environment) {
   const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0 || !GEN && TS.canSuspend;
   const instrument = !!stepper && stepper.mode !== 'continue';
-  const build = () => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false);
+  const build = () => compiled(() => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false));
   if (!cooperative) return build();
   const pass: LivePass = { recipe: {}, replay: false, cooperative, instrument };
   const run = withLivePass(pass, build);

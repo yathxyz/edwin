@@ -254,6 +254,28 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(S.sourceLocation(S.gref('car')), null);
   });
 
+  test('an error in the text of a source tells where it is', () => {
+    const cases: [string, string, string][] = [
+      ['(define a 1)\n\n(define (f x)\n  (car x)\n\n(define b 2)\n', 'end-of-file', 'Unexpected end of input in the form at broken.scm:3'],
+      ['(define a 1)\n(define s "abc)\n', 'end-of-file', 'Unexpected end of input in the form at broken.scm:2'],
+      ['(define a 1)\n(define b 2))\n', 'read-error', 'Unexpected ) at broken.scm:2'],
+      ['(define (f x)\n  (car x))\n(f (list 1))\n(define (g x)\n  (if))\n', 'syntax-error', 'if: too few forms in (if) at broken.scm:5:2'],
+      ['(define (g x)\n  (let ((y 1))\n    (let (z 5) z)))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:3:4'],
+      ['(define-syntax one (syntax-rules () ((_ a) a)))\n(define (h)\n  (one 1 2))\n', 'syntax-error', 'No matching syntax rule for (one 1 2) at broken.scm:3:2'],
+      ['(begin 1\n  (set! 5 1))\n', 'syntax-error', 'Expected a variable name, got 5 at broken.scm:2:2'],
+    ];
+    for (const [text, kind, message] of cases) {
+      files.set('broken.scm', text);
+      assert.throws(() => run('(load "broken.scm")'), e => {
+        assert.ok(e instanceof S.SchemeError);
+        assert.equal(e.kind, kind); assert.equal(S.errorMessage(e), message);
+        return true;
+      });
+      // The call made last, here f's of car, did not fail and is not on the error's stack.
+      assert.equal(ev('(guard (e (#t (condition/report-string e))) (load "broken.scm"))'), JSON.stringify(message));
+    }
+  });
+
   test('R4.7 hash tables: chars are their own keys; weak tables', async () => {
     assert.equal(ev('(let ((h (make-hash-table))) (hash-table-set! h #\\a 1) (hash-table-set! h "c97" 2) (list (hash-table-ref/default h #\\a #f) (hash-table-ref/default h "c97" #f) (hash-table-count h) (char? (car (hash-table-keys h)))))'), '(1 2 2 #t)');
     assert.equal(ev('(let ((h (make-weak-hash-table)) (k (list 1))) (hash-table-set! h k \'obj) (hash-table-set! h 7 \'num) (hash-table-set! h "s" \'str) (list (hash-table-ref/default h k #f) (hash-table-ref/default h 7 #f) (hash-table-count h) (weak-hash-table? h) (hash-table? h) (begin (hash-table-delete! h k) (hash-table-count h))))'), '(obj num 3 #t #t 2)');
