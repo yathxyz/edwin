@@ -433,6 +433,12 @@ test('R6.19–R6.21 server undo: own newest group, undo-global, undo-writer, par
   assert.equal((await a.open(id)).text, 'base\n');
   const msg = await b.next(m => m.t === 'msg' && /partial/.test(m.text));
   assert.match(msg.text, /changed by cli/);
+  // B deletes all of what A inserts: A's undo changes nothing, and says so.
+  const ver = (await a.open(id)).ver!;
+  await a.edit(id, ver, [[0, '', 'XYZ']], { g: 4 });
+  await b.edit(id, ver + 1, [[0, 'XYZ', '']], { g: 3 });
+  assert.equal((await a.call('undo', [], {}, id)).msg, 'Undo (nothing left of that change)');
+  assert.equal((await a.open(id)).text, 'base\n');
   a.close(); b.close();
 });
 

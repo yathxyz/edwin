@@ -332,9 +332,10 @@ function* walk(items: EdOTBatch[], T: string, skip: OTGroup | null, first: numbe
     /* An undo of a group whose batches all lie in out cancels with them, and so does a redo (re) with the undo it
        takes back: the real text after it is the reduced text without that group. Only the first pass (no skip, so pending is null) meets these.
        The tag alone proves nothing: another writer chose it, the group may have begun before the walk, and an
-       insertion can come back on the other side of its neighbour. So the batch must be that very undo. */
+       insertion can come back on the other side of its neighbour. So the batch must be that very undo. One that
+       changed nothing takes nothing back: others had removed the group's text, and their undo may still bring it. */
     const undoes = b.undo?.of ?? b.undo?.re;
-    if (!pending && undoes !== undefined) {
+    if (!pending && undoes !== undefined && b.ops.length) {
       const g = { cid: b.undo!.ofCid === undefined ? b.cid : b.undo!.ofCid, g: undoes };
       const j = out.findIndex(x => inGroup(x, g));
       if (j >= 0) {

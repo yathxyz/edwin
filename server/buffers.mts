@@ -289,7 +289,7 @@ export interface BufferListEntry { id: string; name: string; mode: string; modif
 export interface OpenOptions { rid?: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
-export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
+export interface UndoResult { ver: number; partial: boolean; empty: boolean; of: string | number; by: By }
 interface CompactionJob { recover: boolean; done: Promise<void> }
 
 export class Buffers {
@@ -1340,30 +1340,33 @@ export class Buffers {
       if (review && JSON.stringify(review.disk.revision) !== JSON.stringify(r.disk.revision)) {
         throw new ProtoError('stale_base', `${sb.file}: changed on disk since review; not reverted`);
       }
-      await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
+      await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, { cid: grant?.client.cid });
       return { buf: sb.id, ver: sb.ver, saved: true };
     });
   }
   /* Make text NEW as one sequenced batch by BY (a line-then-character diff, R8.12). */
-  async replaceText(sb: SBuf, newText: string, by: By, opts?: { plain?: boolean; sourceWrite?: true }): Promise<HistEntry | null> {
+  async replaceText(sb: SBuf, newText: string, by: By, opts?: { plain?: boolean; sourceWrite?: true; undo?: UndoTag }): Promise<HistEntry | null> {
     const old = sb.text;
     if (old === newText) return null;
     const ops: Op[] = opts?.plain ? [[0, old, newText]] : diffOps(old, newText);
-    const entry = opts?.sourceWrite ? this.seq.applySourceBatch(sb, ops, by) : this.seq.applyBatch(sb, ops, by);
+    const entry = opts?.sourceWrite ? this.seq.applySourceBatch(sb, ops, by) : this.seq.applyBatch(sb, ops, by, { undo: opts?.undo });
     await this.seq.commit(sb, entry, null, opts?.sourceWrite);
     return entry;
   }
 
   /* ---------- disk changes (R8.12–R8.14) ---------- */
-  private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined, explicitRevert = false): Promise<void> {
+  private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined, explicitRevert?: { cid?: string | null }): Promise<void> {
     const state = { disk: r.disk, writeCoding, explicitSaveThrough: sb.fileState?.explicitSaveThrough };
     const binary = r.disk.format.binary;
     // On a binary transition, clients and indexing hooks must see the format before the new text.
     const previous = sb.ed.fileFormat;
     if (binary && !previous?.binary) { sb.ed.fileFormat = r.disk.format; this.setDiskReadOnly(sb, r); }
     let loadedVer = sb.ver;
+    // Whoever asked for a revert may undo it. What was read in another coding would then be written in the wrong one.
+    const cid = !binary && !previous?.binary && (!previous || previous.encoding === r.disk.format.encoding) ? explicitRevert?.cid : undefined;
     try {
-      const replace = this.replaceText(sb, text, DISK_BY, { plain: binary || previous?.binary });
+      const replace = this.replaceText(sb, text, cid ? { ...DISK_BY, cid } : DISK_BY,
+        { plain: binary || previous?.binary, undo: cid ? { g: 'revert-' + (sb.ver + 1) } : undefined });
       loadedVer = sb.ver;
       if (explicitRevert && sb.requiresExplicitSave) state.explicitSaveThrough = loadedVer;
       await Promise.all([replace, this.recordFileState(sb, state)]);
@@ -1715,7 +1718,7 @@ export class Buffers {
        computations whoever asked for it. */
     const entry = this.seq.applySourceBatch(sb, r.ops, by, { cid, undo: { g: 'undo-' + sb.ver + '-' + randomId(4), of: g.undo!.g, ofCid: g.cid } }, grant);
     await this.seq.commit(sb, entry, null);
-    return { ver: entry.ver, partial: r.partial, of: g.undo!.g, by: g.by };
+    return { ver: entry.ver, partial: r.partial, empty: !r.ops.length, of: g.undo!.g, by: g.by };
   }
 
   async shutdown(): Promise<void> {

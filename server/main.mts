@@ -477,14 +477,17 @@ export class Server {
         }
         const r = await B.undoWhere(sb, pick, me, client.cid, grant);
         if (!r) return { value: false, msg: 'No further undo information' };
-        const msg = r.partial ? `Undo (partial: changed by ${r.by && r.by.kind})` : 'Undo';
-        for (const c of sb.clients) if (c !== client) c.sendBulkish({ t: 'msg', text: msg, level: 'info' });
+        const msg = r.empty ? 'Undo (nothing left of that change)' : r.partial ? `Undo (partial: changed by ${r.by && r.by.kind})` : 'Undo';
+        if (!r.empty) for (const c of sb.clients) if (c !== client) c.sendBulkish({ t: 'msg', text: msg, level: 'info' });
         return { value: { buf: sb.id, ver: r.ver, partial: r.partial }, msg };
       }
       case 'list-writers': {
         const sb = B.get((buf || args[0]) as string), seen = new Map();
         B.checkHistoryWrite(sb);
-        for (const b of sb.history.entries.values()) seen.set(b.by.cid ?? JSON.stringify(b.by), b.by);
+        for (const b of sb.history.entries.values()) {
+          const key = b.by.cid ?? JSON.stringify(b.by);
+          if (b.by.kind !== 'disk' || !seen.has(key)) seen.set(key, b.by); // a revert is by the disk, for the writer who asked
+        }
         return { value: [...seen.values()] };
       }
       case 'kill-buffer': {
