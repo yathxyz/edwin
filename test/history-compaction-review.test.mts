@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 import type { EdwindChild } from './edit-client.mts';
 import type { JournalHeader, JournalLine } from '../server/journal.mts';
+import type { Op } from '../server/proto.mts';
 
 async function waitForFile(file: string, child: EdwindChild): Promise<void> {
   const deadline = Date.now() + 15000;
@@ -93,6 +94,45 @@ test('compaction keeps acknowledging writes, moves and anchors while staging and
       { id: 'prefix', pos: tailPos, label: 'prefix' }, { id: 'tail', pos: tailPos + 1, label: 'tail' },
     ]);
     assert.equal((await reopened.open(from)).moved, to);
+  } finally {
+    client?.close();
+    if (child) await stopEdwind(child, 'SIGKILL');
+    fs.rmSync(dir.root, { recursive: true, force: true });
+  }
+});
+
+test('a command of which edwind no longer keeps the beginning is not undone in part, also after compaction and a restart', { timeout: 60000 }, async () => {
+  const dir = makeDir(), id = '~/cut.md', source = path.join(dir.dirs.home, 'cut.md');
+  const journalDir = path.join(dir.dirs.state, 'buffers'), old = Date.now() - 2 * 24 * 60 * 60 * 1000;
+  let child: EdwindChild | undefined, client: EditClient | undefined;
+  const connect = async () => {
+    child = await startEdwind(dir); client = new EditClient(dir.cfg.socket, { kind: 'frame' });
+    await client.connect(); await client.hello();
+    return client;
+  };
+  const stop = async () => { client!.close(); await stopEdwind(child!); };
+  try {
+    fs.writeFileSync(source, '\n');
+    await (await connect()).open(id); await stop();
+    const file = path.join(journalDir, fs.readdirSync(journalDir).find(f => /^[a-f0-9]+\.jsonl$/.test(f))!);
+    // The writer typed "one" in two parts. edwind keeps 10,000 old versions, and with them only the second part.
+    const by = { kind: 'cli', cid: 'writer' }, typed: Op[] = [[0, '', 'o'], [1, '', 'ne']];
+    fs.appendFileSync(file, Array.from({ length: 10_001 }, (_, i) => JSON.stringify({ t: 'b', ver: i + 1, at: old + i,
+      ...i < 2 ? { cid: 'writer', seq: i + 1, by, undo: { g: 1 }, ops: [typed[i]] } : { cid: null, seq: null, by: { kind: 'server' }, ops: [[0, '', 'x']] } }) + '\n').join(''));
+    const text = 'x'.repeat(9999) + 'one\n';
+    const undo = async (c: EditClient) => {
+      assert.equal((await c.open(id)).text, text);
+      const r = await c.call('undo-writer', [{ cid: 'writer' }], {}, id);
+      assert.equal(r.error, undefined); assert.equal(r.value, false); assert.equal(r.msg, 'No further undo information');
+    };
+    let c = await connect();
+    await undo(c);
+    assert.equal((await c.request({ t: 'save', buf: id })).value.saved, true);
+    await stop();
+    const header = JSON.parse(fs.readFileSync(file, 'utf8').split('\n', 1)[0]) as JournalHeader;
+    assert.equal(header.base.ver, 1, 'compacted'); assert.deepEqual(header.cut, [2]);
+    c = await connect(); await undo(c);
+    await stop();
   } finally {
     client?.close();
     if (child) await stopEdwind(child, 'SIGKILL');

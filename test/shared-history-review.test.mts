@@ -9,10 +9,9 @@ import type { EditOp, OTModule } from './ot-sim.mts';
 const OT = createRequire(import.meta.url)('../src/ot.ts') as OTModule;
 type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number; re?: string | number } };
 
-/* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
-async function replica(t: TestContext, clock: { now(): number } = performance) {
+type Hooks = { edit?: (m: Edit) => void; turn?: () => void };
+function runtime(clock: { now(): number } = performance, hooks: Hooks = {}) {
   const host = createHost({ configDir: null, workers: false });
-  const hooks: { edit?: (m: Edit) => void; turn?: () => void } = {};
   const timer: typeof setTimeout = setTimeout;
   const ctx = vm.createContext({
     EdHost: host, console, performance: clock, queueMicrotask, clearTimeout, TextEncoder, TextDecoder,
@@ -24,7 +23,11 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     const { text, filename } = coreSource(name);
     vm.runInContext(text, ctx, { filename });
   }
-  const { Ed, L, EdHistory: history } = ctx as { Ed: Edwin; L: Edwin; EdHistory: Edwin };
+  return { host, ...ctx as { Ed: Edwin; L: Edwin; EdHistory: Edwin } };
+}
+/* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
+async function replica(t: TestContext, clock?: { now(): number }) {
+  const hooks: Hooks = {}, { host, Ed, L, EdHistory: history } = runtime(clock, hooks);
   Ed.boot({ host, served: true });
   const id = 'replica.txt';
   const edits: Edit[] = [], calls: string[] = [];
@@ -529,4 +532,48 @@ test('a change of case with marks in it is one step of a shared buffer, and spar
   assert.equal(b.text, 'ONE TWxO THREE FOUR\n');
   await keys('u');
   assert.equal(b.text, 'one two three fourx\n', 'the letter another writer put into the changed text goes behind it, as after any replacement');
+});
+
+test('u inside a command that has changed the text is refused in a shared buffer too', async t => {
+  const { Ed, b, append } = await replica(t);
+  append('one'); append(' two');
+  Ed.E.cmdSeq++;
+  const { pin } = b; b.pin = b.ver;
+  try {
+    append(' three', true);
+    assert.throws(() => Ed.undoStep(b), /Cannot undo inside a command/);
+  } finally { b.pin = pin; }
+  assert.equal(b.text, 'one two three');
+  Ed.undoStep(b); assert.equal(b.text, 'one two');
+  Ed.undoStep(b); assert.equal(b.text, 'one');
+});
+
+test('colours edwind sent move with a local edit once, not again at its answer', async t => {
+  const { Ed, b, socket, ack, append } = await replica(t);
+  append('one two'); ack();
+  socket.onmessage!({ data: JSON.stringify({ t: 'meta', buf: b.id, ver: b.sver, textFaces: [[4, 7, 'git-section']] }) });
+  Ed.applyOps(b, [[0, '', 'a ']], 'local');
+  const spans = () => JSON.stringify(b.serverFaces.map((r: { s: number; e: number }) => [r.s, r.e]));
+  assert.equal(spans(), '[[6,9]]');
+  ack(); assert.equal(spans(), '[[6,9]]');
+});
+
+test('a page loaded again between the parts of a command keeps no step of the rest alone', async t => {
+  /* What the page that takes over from FIRST undoes while edwind is away. */
+  async function reloaded(first: Awaited<ReturnType<typeof replica>>) {
+    const { Ed } = runtime();
+    void Ed.bootServed({ pending: JSON.parse(JSON.stringify(first.Ed.sync.exportPending())), transport: () => ({ close() {}, send() {} }) });
+    t.after(() => Ed.sync.shutdown());
+    const b = Ed.sync.buffers.get(first.b.id), text = b.text;
+    let refused = '';
+    try { Ed.undoStep(b); } catch (e) { refused = Ed.errorText(e); }
+    return [text, b.text, refused];
+  }
+  const first = await replica(t);
+  first.append('kept '); first.ack();
+  first.append('one'); first.append('two', true); first.ack();
+  assert.ok(first.b.inflight, 'the second part waits');
+  assert.deepEqual(await reloaded(first), ['kept onetwo', 'kept onetwo', 'No further undo information']);
+  first.ack(); first.append('three'); first.append('four', true);
+  assert.deepEqual(await reloaded(first), ['kept onetwothreefour', 'kept onetwo', ''], 'a command that waits whole is a step');
 });

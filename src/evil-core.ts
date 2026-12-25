@@ -957,9 +957,10 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     for (let k = 0; k < Math.max(1, optNum(n, 1)); k++) {
       const over = b.pt < Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)) && ch !== '\n' ? graphemeEdge(b, b.pt, true) : b.pt;
       if (E.ins) E.ins.replaced.push({ at: b.pt, old: over > b.pt ? b.rope.slice(b.pt, over) : null });
-      const gone = over - b.pt;
+      const at = b.pt;
+      Ed.checkWritableText(b, at, over);
       Ed.insertText(b, ch); // first, so that a mark on the next letter stays there
-      if (gone) Ed.deleteText(b, b.pt, b.pt + gone);
+      if (over > at) Ed.deleteText(b, at + ch.length, over + ch.length);
     }
     return false;
   });
@@ -1622,7 +1623,7 @@ D('evil--tags-around', 'POSITION', 'The elements around POSITION, the innermost 
     const end = TAG.lastIndex;
     if (o.beg <= p && p < end) out.push([o.beg, o.end, m.index, end].map(x => x + lo + 1));
   }
-  return L.list(...out);
+  return listOf(out);
 });
 /* Sentences as in Vim: one ends at . ! or ?, with any )]"' after it, before a blank or a line end, and at an empty line.
    Positions are offsets in the accessible text without its last line break. */

@@ -1980,6 +1980,8 @@ interface EdApi {
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
+  checkWritableText(b: EdBuffer, s: number, e: number): void;
+  UNDO_INSIDE: string;
   insertText(b: EdBuffer, s: string): void;
   yankText(s: string): void;
   deleteText(b: EdBuffer, s: number, e: number): string;

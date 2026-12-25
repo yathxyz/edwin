@@ -367,9 +367,12 @@ On whole lines the first line and its indentation stay."
 (define (evil--mark-change beg end change)
   "Run CHANGE on the text from BEG to END, and set the marks [ and ] to its first and last character."
   (let ((stop (copy-marker end)))
-    (change)
-    (evil--publish-range-markers! beg (max beg (- (marker-position stop) 1)))
-    (set-marker stop #f)))
+    (dynamic-wind
+     (lambda () #f)
+     (lambda ()
+       (change)
+       (evil--publish-range-markers! beg (max beg (- (marker-position stop) 1))))
+     (lambda () (set-marker stop #f)))))
 
 (define (evil--shift beg end count right #!optional type)
   "Shift the lines or block from BEG to END by COUNT steps of evil-shift-width."

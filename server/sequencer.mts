@@ -214,6 +214,13 @@ export class Sequencer {
           (h.entries.size <= HIST_MIN_BATCHES || now - b.at <= HIST_MIN_MS)) break;
       h.drop(b);
       if (b.cid !== null && b.seq !== null) {
+        // Only a client sends one undo group in several batches, one after the other.
+        for (let ver = b.ver + 1; b.undo && ver <= sb.ver; ver++) {
+          const next = h.entries.get(ver)!;
+          if (next.cid !== b.cid || next.seq === null) continue;
+          if (next.undo?.g === b.undo.g) next.cut = true;
+          break;
+        }
         const m = sb.seqIndex.get(b.cid);
         if (m) { m.delete(b.seq); if (!m.size) sb.seqIndex.delete(b.cid); }
       }
@@ -424,11 +431,11 @@ export class Sequencer {
   }
 
   /* The ops that undo GROUP ({cid, g}) of SB through its retained history (R6.19): {ops, partial}, or
-     null when the group is not in the retained history. */
+     null when the group is not, or not whole, in the retained history. */
   undoOps(sb: SBuf, group: UndoGroup): { ops: Op[]; partial: boolean } | null {
     let first: number | undefined;
     for (const b of sb.history.entries.values()) {
-      if (b.cid === group.cid && b.undo?.g === group.g) { first = b.ver; break; }
+      if (b.cid === group.cid && b.undo?.g === group.g) { if (!b.cut) first = b.ver; break; }
     }
     if (first === undefined) return null;
     const history = [];

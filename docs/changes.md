@@ -10,6 +10,9 @@
 - A shared buffer undoes and redoes such a command in a moment too. A change too large to send, more than 4 MiB made as one, is refused before
   it changes anything; its text went to an offline copy.
 - `:s` replaces up to 262,144 matches at once, four times as many as before. `J` on 100,000 lines takes a second or two instead of a minute.
+- What a command or a timer changes in a text other than the current one is an undo step there. The steps that text had were lost.
+- `u` inside a `:norm` that has already changed the text is refused with a message; it emptied the undo history.
+- edwind no longer takes back a part of a command of which it does not have the beginning any more.
 - `u` after `:norm Ax` takes back that `:norm` alone. A whole `:norm` is one step in a shared buffer too.
 
 **Vim keys**

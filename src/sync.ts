@@ -76,7 +76,7 @@ type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease; cancel?: EdPromptCancel };
-type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
+type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[]; begun?: SharedGroup['key'] };
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
@@ -562,6 +562,7 @@ function finishSnap(b: SyncBuffer) {
   // A full snapshot can replace the source but cannot prove who edited it.
   if (s.guarded) s.guarded.deferred = undefined;
   s.faces = undefined; s.futureFaces = undefined; s.facesVer = undefined;
+  const begun = begunGroup(b);
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   s.pendingGroups.clear();
   if (s.replicaVer === b.ver && (b.inflight || b.queue.length) && sameJournal && snap.ver === b.sver && snap.text === String(s.sverText)) {
@@ -569,7 +570,7 @@ function finishSnap(b: SyncBuffer) {
        with versions we have not seen, equal text does not prove that the batch in flight was never applied. */
     s.awaitingSnap = false;
     b.hist = [];
-    restorePendingGroups(b);
+    restorePendingGroups(b, begun);
     s.anchorsServer = []; applyMeta(b, snap.meta || {}, snap.ver);
     statusChanged();
     return;
@@ -1032,6 +1033,12 @@ function checkHistoryIdle(b: SyncBuffer) {
   if (b.sync.guarded && !b.sync.guarded.installed)
     signal('user-error', `${b.name}: wait for the pending guarded edit before changing source history`);
 }
+/* Before a move through the history: not in a command that has changed the text here, whose step is still being made. */
+function checkHistoryMove(b: SyncBuffer) {
+  checkHistoryIdle(b);
+  const s = b.sync;
+  if (b.pin < b.ver && s.g !== undefined && s.gCmd === E.cmdSeq) signal('user-error', Ed.UNDO_INSIDE);
+}
 function guardHistoryCurrent(b: SyncBuffer, { tree, move: { node, undo }, group }: GuardHistory) {
   return b.sync.tree === tree &&
     (undo ? tree.current === node && node.data.group === group : tree.current === node.parent && node.data.inverse === group);
@@ -1244,6 +1251,14 @@ function batchFits(b: SyncBuffer, ops: EdOTOp[]) {
   // A position in the undo can have a digit more.
   return editLineFits(JSON.stringify({ t: 'edit', buf: b.id, base: b.sver, seq: 0, ops, undo: { g: 0, of: 0 } }) + ' '.repeat(ops.length + 128));
 }
+function checkSharedStep(b: SyncBuffer, ops: EdOTOp[], undo: boolean) {
+  if (!batchFits(b, ops)) L.signal('user-error', `This change is too large to ${undo ? 'undo' : 'redo'} in a shared buffer`);
+}
+const priorCheckEdit = Ed.hooks.checkEdit;
+Ed.hooks.checkEdit = (b, pos, del, ins) => {
+  priorCheckEdit?.(b, pos, del, ins);
+  if (sync.applying !== b && E.editOrigin === 'local') Ed.hooks.checkAtomicEdit!(b, [{ pos, del, ins }]);
+};
 Ed.hooks.checkAtomicEdit = (b, edits) => {
   if (!sync.started || !b.shared) return;
   let units = 0;
@@ -1253,7 +1268,7 @@ Ed.hooks.checkAtomicEdit = (b, edits) => {
     L.signal('user-error', 'This change is too large for a shared buffer; use a smaller range');
 };
 function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, partial, cursors }: SharedStep) {
-  if (!batchFits(b, ops)) L.signal('user-error', `This change is too large to ${undo ? 'undo' : 'redo'} in a shared buffer`);
+  checkSharedStep(b, ops, undo);
   const s = b.sync;
   s.g = undefined;
   const group = tag ? pendingShared(b, tag.g) : null;
@@ -1320,7 +1335,7 @@ async function planSharedRoute(plan: SharedPlan, length: number, check?: () => v
 }
 async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly aborted: boolean }) {
   const s = b.sync, tree = s.tree, moves = sharedMoves(tree, id);
-  checkHistoryIdle(b);
+  checkHistoryMove(b);
   if (!moves.length) return;
   const { sock, state } = sync, { sver, id: buf } = b, { historyEpoch } = s;
   let expected = tree.current, version = b.ver, applied = 0;
@@ -1342,6 +1357,7 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   // A single large group is still atomic, just like a direct undo.
   const steps = await planSharedRoute(planShared(b, moves), moves.length, check);
   check();
+  for (const [i, { ops }] of steps.entries()) checkSharedStep(b, ops, moves[i].undo);
   for (let i = 0; i < moves.length; i++) {
     if (i) {
       await nextSharedTurn();
@@ -1355,7 +1371,7 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   }
 }
 function undoShared(b: SyncBuffer) {
-  checkHistoryIdle(b);
+  checkHistoryMove(b);
   Ed.checkRO(b);
   const tree = b.sync.tree;
   while (tree.current.parent && groupAvailable(b, tree.current.data.group)) {
@@ -1366,7 +1382,7 @@ function undoShared(b: SyncBuffer) {
   return false;
 }
 function redoShared(b: SyncBuffer, branch?: number) {
-  checkHistoryIdle(b);
+  checkHistoryMove(b);
   const current = b.sync.tree.current;
   const node = branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
@@ -1457,8 +1473,8 @@ function anchorsChanged(b: SyncBuffer) {
   }
   if (s.faces?.length || b.serverFaces) {
     let visible = s.faces;
-    if (visible?.length && (b.inflight || b.queue.length)) {
-      visible = visible.map(run => ({ ...run }));
+    if (visible?.length) {
+      visible = visible.map(run => ({ ...run })); // a local edit moves these alone
       if (b.inflight) shiftFaces(visible, b.inflight.ops);
       for (const q of b.queue) shiftFaces(visible, q.ops);
     }
@@ -3005,17 +3021,22 @@ function resolveRef(addr: string) {
 /* Unsent edits across a runtime reload (R7.19, R6.10): exportPending() before, pending: in bootServed after. */
 function exportPending() {
   const out: SyncPending[] = [];
-  for (const b of sync.buffers.values()) if (b.inflight || b.queue.length) out.push({ buf: b.id, sver: b.sver, incarnation: b.sync.incarnation, sverText: String(b.sync.sverText), seq: ordinarySeq, inflight: b.inflight, queue: b.queue });
+  for (const b of sync.buffers.values()) if (b.inflight || b.queue.length) out.push({ buf: b.id, sver: b.sver, incarnation: b.sync.incarnation, sverText: String(b.sync.sverText), seq: ordinarySeq, inflight: b.inflight, queue: b.queue, begun: begunGroup(b) });
   return out.length && sync.cid && resumeCredential
     ? { buffers: out, writer: sync.cid, resume: resumeCredential, guardHigh, groups: groupCount } satisfies SyncTransfer
     : out;
 }
-function restorePendingGroups(b: SyncBuffer) {
+/* The undo group that edwind has a part of while the rest waits here. */
+function begunGroup(b: SyncBuffer) {
+  for (const { key, from } of b.sync.pendingGroups.values()) if (from !== null) return key;
+}
+/* BEGUN, whose first edits this replica no longer has, is left out: a part is no step, and edwind undoes the whole. */
+function restorePendingGroups(b: SyncBuffer, begun?: SharedGroup['key']) {
   const { inflight, queue } = b;
   for (const batch of inflight ? [inflight, ...queue] : queue) {
     const { g } = batch.undo;
     if (typeof g === 'number') groupCount = Math.max(groupCount, g);
-    recordShared(b, g);
+    if (g !== begun) recordShared(b, g);
   }
 }
 function importPending(list: (SyncPending | null)[]) {
@@ -3032,7 +3053,7 @@ function importPending(list: (SyncPending | null)[]) {
     let text = acknowledged; if (b.inflight) text = OT.apply(text, b.inflight.ops); for (const q of b.queue) text = OT.apply(text, q.ops);
     installReplicaText(b, text);
     b.readOnly = false;
-    restorePendingGroups(b);
+    restorePendingGroups(b, p.begun);
   }
 }
 

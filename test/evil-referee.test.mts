@@ -846,3 +846,13 @@ test('a change of case is one undo step with marks in it, and 1 MB with every ma
   await keys('u');
   assert.equal(b.text, text);
 });
+
+test('a letter that is read-only is not typed over in part, nor changed in case, and no marker is left', async () => {
+  await run(['‸abcdef', 'ESC', '']);
+  const b = E.current;
+  L.evalText("(put-text-property 3 5 'read-only #t)");
+  await keys('R X Y Z'); assert.match(E.echo, /read-only/); assert.equal(b.text, 'XYcdef'); await keys('ESC');
+  const { size } = b.markers;
+  for (let i = 0; i < 3; i++) { await keys('0 g ~ $'); assert.match(E.echo, /read-only/); }
+  assert.equal(b.text, 'XYcdef'); assert.equal(b.markers.size, size);
+});

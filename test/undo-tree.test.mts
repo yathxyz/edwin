@@ -286,3 +286,62 @@ test('a text many edits back is worked out by the source of its function alone, 
   for (const [pos, del, ins] of ops) text = text.slice(0, pos) + ins + text.slice(pos + del);
   for (const again of [false, true]) assert.equal(await ctx.replayHistory('hello world', ops), text, again ? 'asked again' : 'asked first');
 });
+
+test('u inside a command that has changed the text is refused, and no step is lost', async () => {
+  await ed.type(':e normal-undo.txt\n');
+  const b = ed.E.current;
+  await insert('ione'); await insert('A two'); await insert('A three');
+  await ed.type(':normal xu\n');
+  assert.match(ed.E.echo, /Cannot undo inside a command/); assert.equal(b.text, 'one two thre');
+  for (const text of ['one two three', 'one two', 'one', '']) { await ed.keys('u'); assert.equal(b.text, text); }
+  await ed.keys('C-r'); await ed.keys('C-r'); assert.equal(b.text, 'one two');
+  await ed.type(':normal u\n'); assert.equal(b.text, 'one', 'before any change it undoes');
+  await ed.keys('C-r'); assert.equal(b.text, 'one two');
+});
+
+test('a very large step stays when what was typed before it does not fit beside it', async () => {
+  await ed.type(':e large-undo.txt\n');
+  const b = ed.E.current;
+  await insert('ione');
+  ed.eval('(kill-new (make-string 3000000 #\\a))'); await ed.type('p');
+  ed.eval('(kill-new (make-string 63000000 #\\b))'); await ed.type('p');
+  assert.equal(b.text.length, 66_000_003);
+  await ed.keys('u'); assert.equal(b.text.length, 3_000_003);
+  await ed.keys('C-r'); assert.equal(b.text.length, 66_000_003);
+});
+
+for (const count of [100, 9000]) test(`${count} edits by a command in a text beside its own, or by a timer, are one step`, async () => {
+  await ed.type(`:e side-${count}.txt\n`);
+  const a = ed.E.current;
+  await insert('ione'); await insert('A two');
+  const edit = `(with-current-buffer "side-${count}.txt" (let loop ((i 0)) (when (< i ${count}) (goto-char 1) (insert "x") (loop (+ i 1)))))`;
+  ed.eval(`(define-command (edit-beside) "Edit another text." (interactive) ${edit}) (global-set-key "<f9>" 'edit-beside)`);
+  await ed.type(`:e other-${count}.txt\n`); await insert('iother');
+  await ed.keys('<f9>');
+  assert.ok(a.text === 'x'.repeat(count) + 'one two', ed.E.echo);
+  await ed.keys('u'); assert.equal(ed.E.current.text, '', 'the text of the command has no step of it');
+  await ed.type(`:e side-${count}.txt\n`); assert.equal(ed.E.current, a);
+  const back = async () => {
+    await ed.keys('u'); assert.equal(a.text, 'one two');
+    await ed.keys('C-r'); assert.ok(a.text === 'x'.repeat(count) + 'one two'); await ed.keys('u');
+    await ed.keys('u'); assert.equal(a.text, 'one');
+    await ed.keys('C-r'); assert.equal(a.text, 'one two');
+  };
+  await back();
+  ed.Ed.runTimer(() => ed.eval(edit)); assert.equal(a.text.length, count + 7);
+  await back();
+});
+
+test('what :normal, or a command that waits for an answer, changed in another text keeps the steps of it', async () => {
+  await ed.type(':e beside-a.txt\n');
+  const a = ed.E.current;
+  await insert('ione'); await insert('A two');
+  await ed.type(':vsplit beside-b.txt\n'); await insert('ib');
+  const b = ed.E.current; assert.notEqual(a, b);
+  ed.eval('(define-command (go-beside) "Go to the other window." (interactive) (other-window 1)) (define-key evil-normal-state-map "Q" (quote go-beside))');
+  await ed.type(':normal xQxx\n');
+  assert.equal(b.text, ''); assert.equal(a.text, 'one t'); assert.equal(ed.E.current, a);
+  await ed.keys('u'); assert.equal(a.text, 'one two');
+  await ed.keys('u'); assert.equal(a.text, 'one'); await ed.keys('C-r');
+  await ed.type('Q'); assert.equal(ed.E.current, b); await ed.keys('u'); assert.equal(b.text, 'b');
+});

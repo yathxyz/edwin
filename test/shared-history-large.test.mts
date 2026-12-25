@@ -66,3 +66,25 @@ test('a change too large to send, or to undo, as one is refused with a message a
   await ed.keys('u'); assert.match(ed.E.echo, /too large to undo in a shared buffer/); assert.ok(b.text === many);
   assert.ok(text.length < many.length);
 });
+
+test('one deletion or insertion too large to send is refused before it changes the text', async () => {
+  const { b, settled } = await open('too-large-one.txt', 2);
+  const other = await client();
+  let { ver } = await other.open('too-large-one.txt');
+  for (let i = 0; i < 3; i++) ver = (await other.edit('too-large-one.txt', ver!, [[0, '', 'long\n'.repeat(400_000)]], { g: i })).ver;
+  other.close(); await until('text of the other', () => b.text.length > 6_000_000);
+  const { text } = b;
+  await ed.type('ggdG'); assert.match(ed.E.echo, /too large for a shared buffer/); assert.ok(b.text === text);
+  await ed.type('dd'); assert.ok(b.text === text.slice(5)); await settled();
+  ed.eval('(kill-new (make-string 5000000 #\\a))');
+  await ed.type('p'); assert.match(ed.E.echo, /too large for a shared buffer/); assert.ok(b.text === text.slice(5)); await settled();
+});
+
+test(':normal xu is refused in a shared buffer, and no step is lost', async () => {
+  const { b, text, settled } = await open('normal-undo.txt', 3);
+  await ed.type('ione '); await ed.keys('ESC'); await settled();
+  await ed.type(':normal xu\n');
+  assert.match(ed.E.echo, /Cannot undo inside a command/); await settled();
+  await ed.keys('u'); assert.equal(b.text, 'one ' + text);
+  await ed.keys('u'); assert.equal(b.text, text); await settled();
+});
