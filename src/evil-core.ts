@@ -990,13 +990,15 @@ function textToKeys(text: string) {
   }
   return out;
 }
-// Synthetic replay keys are not recorded as a new change. Publish a count
+// Keys that . types again are not recorded as a new change; those of a macro or :normal are. Publish a count
 // or register override only if their completed change would qualify for dot.
 let repeating: { dot: EvilDot; keys: string[]; read: number } | null = null;
+let typedAgain = false; // the last key, by . or a counted insertion
 H.recordKey = it => {
+  typedAgain = !!it.again;
   if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
-  if (E.dotCand && it.real) E.dotCand.keys.push(it.k);
+  if (E.dotCand && !it.again) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
 };
 H.beforeKey = async k => {
@@ -1009,8 +1011,8 @@ H.beforeKey = async k => {
     if (b === cur() && (k === 'ESC' || k === 'C-g')) return true;
   }
   const b = cur(), st = stateOf(b);
-  if (E.depth === 0 && !E.dotCand && (st === 'normal' || st === 'visual'))
-    E.dotCand = { keys: E.lastKeyReal ? [k] : [], startVer: b.ver, buf: b, startState: st, cmd: null, vis: null };
+  if (E.depth === normalDepth && !E.dotCand && (st === 'normal' || st === 'visual'))
+    E.dotCand = { keys: E.lastKeyReal || !typedAgain ? [k] : [], startVer: b.ver, buf: b, startState: st, cmd: null, vis: null };
   if (st !== 'normal' && st !== 'visual' && st !== 'motion') return false;
   if (/^[1-9]$/.test(k) || (k === '0' && E.countStr)) { E.countStr += k; E.prefixArg = +E.countStr!; return true; }
   if (k === '"') {
@@ -1149,6 +1151,29 @@ D('%change-position', 'STEPS', 'Position of the change STEPS entries on in the c
 });
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
+/* After a command: the change it ended, if it did, is the one that . repeats. */
+function settleDot(failed: boolean) {
+  const cs = stateOf(E.current);
+  const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
+  if (failed || replay) repeating = null;
+  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
+    const c = E.dotCand; E.dotCand = null;
+    const abort = get(c.cmd, 'evil-repeat') === intern('abort');
+    // An operator, or ~, is repeated also when it found nothing to change here.
+    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
+    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
+  }
+}
+let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
+/* Type the keys of :normal: they are changes of their own, and an insertion they leave open ends as with ESC. */
+async function typeNormally(keys: string[]) {
+  const outer = E.dotCand, depth = normalDepth;
+  E.dotCand = null; normalDepth = E.depth + 1;
+  try {
+    await Ed.executeKeys(keys);
+    if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
+  } finally { E.dotCand = outer; normalDepth = depth; }
+}
 H.postCommand = (def, b, failed) => {
   if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
     const owner = Ed.inlineSource(b) ?? b;
@@ -1157,6 +1182,7 @@ H.postCommand = (def, b, failed) => {
   }
   if (E.depth > 0) {
     if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
+    if (E.depth === normalDepth) { settleDot(failed); E.countStr = ''; E.register = null; }
     return;
   }
   settleVisual(b, failed);
@@ -1180,15 +1206,7 @@ H.postCommand = (def, b, failed) => {
   // The keys of a counted insert end with ESC, also when one of them fails.
   if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
   const cs = stateOf(E.current);
-  const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
-  if (failed || replay) repeating = null;
-  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
-    const c = E.dotCand; E.dotCand = null;
-    const abort = get(c.cmd, 'evil-repeat') === intern('abort');
-    // An operator, or ~, is repeated also when it found nothing to change here.
-    const edits = truthy(get(c.cmd, 'evil-operator')) || Ed.changedSince(c.buf, c.startVer);
-    if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
-  }
+  settleDot(failed);
   // A refused command did not place point. In particular a layout restore that
   // lost its buffer during a prompt must not normalize the old window's point.
   if (!failed && (cs === 'normal' || cs === 'motion')) clampNormal(E.current);
@@ -1862,5 +1880,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();
