@@ -135,6 +135,20 @@ describe(`Edwin Scheme (${MODE})`, () => {
     throwsKind('(vector-ref (vector 1) (expt 2 80))', 'range-error');
   });
 
+  test('exact-integer-sqrt ends for integers of any size', () => {
+    for (const n of ['0', '1', '15', '16', '17', '(- (expt 2 53) 1)', '(expt 10 101)', '(- (expt 10 400) 1)']) {
+      assert.equal(ev(`(let-values (((s r) (exact-integer-sqrt ${n})))
+                         (and (= ${n} (+ (* s s) r)) (<= 0 r (* 2 s))))`), '#t', n);
+    }
+  });
+
+  test('procedures take as many arguments and elements as a long list has', () => {
+    assert.equal(ev('(let ((l (iota 200000))) (list (apply max l) (apply min l)))'), '(199999 0)');
+    assert.equal(ev("(length (append-map (lambda (x) (iota 200000)) '(1 2)))"), '400000');
+    assert.equal(ev('(vector-length (apply vector-append (make-list 200000 (vector 1 (vector 2)))))'), '400000');
+    assert.equal(ev("(list (max 1 2.5 -3) (min 4 2 3) (vector-append #(1 #(2)) #() #(3)))"), '(2.5 2 #(1 #(2) 3))');
+  });
+
   test('sequence ranges reject bad indices instead of clamping, before mutating', () => {
     // R7RS says these are errors, but does not require implementations to signal them.
     for (const form of [

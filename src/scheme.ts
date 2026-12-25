@@ -3434,9 +3434,8 @@ function minmax(a: SchemeValue[], who: string, isMax: boolean) {
   }
   return inexactSeen && typeof m === 'bigint' ? Number(m) : m;
 }
-const allNumbers = (a: SchemeValue[]): a is number[] => { for (let i = 0; i < a.length; i++) if (typeof a[i] !== 'number') return false; return true; };
-D('min', 'x . xs', 'Smallest argument.', a => allNumbers(a) && a.length ? Math.min(...a) : minmax(a, 'min', false));
-D('max', 'x . xs', 'Largest argument.', a => allNumbers(a) && a.length ? Math.max(...a) : minmax(a, 'max', true));
+D('min', 'x . xs', 'Smallest argument.', a => minmax(a, 'min', false));
+D('max', 'x . xs', 'Largest argument.', a => minmax(a, 'max', true));
 D('gcd', '. ns', 'Greatest common divisor.', a => a.reduce<SchemeNumber>((g, v) => gcd2(g, intx(v, 'gcd')), 0));
 D('lcm', '. ns', 'Least common multiple.', a => a.reduce<SchemeNumber>((l, v) => { intx(v, 'lcm'); if (l === 0 || v === 0) return 0; return absx(mul(quotient(l, gcd2(l, v as SchemeNumber), 'lcm'), v, 'lcm')); }, 1));
 for (const [n, f] of [['floor', Math.floor], ['ceiling', Math.ceil], ['round', roundEven], ['truncate', Math.trunc]] as [string, (x: number) => number][])
@@ -3445,10 +3444,10 @@ for (const [n, f] of [['sqrt', Math.sqrt], ['exp', Math.exp], ['sin', Math.sin],
   D(n, 'x', `${n[0].toUpperCase() + n.slice(1)} of X.`, ([x]) => f(num(x, n)));
 D('exact-integer-sqrt', 'n', 'Two values: the integer square root S of N and N - S^2.', ([n]) => {
   intx(n, 'exact-integer-sqrt'); if ((n as SchemeNumber) < 0) throw typeErr('non-negative integer', n, 'exact-integer-sqrt');
-  let s = BigInt(Math.floor(Math.sqrt(Number(n))));
+  // Newton's steps from a power of two at or above the root come down to it.
   const N = big(n);
-  while (s * s > N) s--;
-  while ((s + 1n) * (s + 1n) <= N) s++;
+  let s = 1n << BigInt(N.toString(16).length * 2);
+  for (let next: bigint; s && (next = (s + N / s) / 2n) < s;) s = next;
   return new Values([norm(s), norm(N - s * s)]);
 });
 D('log', 'x [base]', 'Natural logarithm, or the logarithm in BASE.', ([x, b]) => b === undefined ? Math.log(num(x, 'log')) : Math.log(num(x, 'log')) / Math.log(num(b, 'log')));
@@ -3626,19 +3625,20 @@ D('for-each', 'f list . lists', 'Apply F to each element for effect.', ([f, ...l
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) callProc(f, nextListRow(ls)); }
   return UNSPEC;
 });
-D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(callProc(f, [x]))); return listOf(out); });
+D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(callProc(f, [x]))) out.push(y); return listOf(out); });
 D('filter-map', 'f list', 'Results of F that are not #f.', ([f, l]) => listOf(arr(l).map(x => callProc(f, [x])).filter(v => v !== false)));
 D('filter', 'pred list', 'Elements satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) !== false)));
 D('remove', 'pred list', 'Elements not satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) === false)));
 D('partition', 'pred list', 'Two values: elements satisfying PRED and the rest.', ([p, l]) => { const a: SchemeValue[] = [], b: SchemeValue[] = []; for (const x of arr(l)) (callProc(p, [x]) !== false ? a : b).push(x); return new Values([listOf(a), listOf(b)]); });
 D('reduce', 'f init list', 'Combine the elements of LIST with F from the left; INIT for an empty list.', ([f, init, l]) => { const a = arr(l); if (!a.length) return init; let acc = a[0]; for (let i = 1; i < a.length; i++) acc = callProc(f, [a[i], acc]); return acc; });
-D('fold', 'f init list . lists', 'Left fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
+const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
+D('fold', 'f init list . lists', 'Left fold: (f elem acc).', ([f, init, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let acc = init; for (let i = 0; i < n; i++) acc = callProc(f, [...as.map(a => a[i]), acc]); return acc; });
 D('fold-left', 'f init list', 'Left fold: (f acc elem).', ([f, init, l]) => { let acc = init; for (const x of arr(l)) acc = callProc(f, [acc, x]); return acc; });
 D('fold-right', 'f init list', 'Right fold: (f elem acc).', ([f, init, l]) => { let acc = init; const a = arr(l); for (let i = a.length - 1; i >= 0; i--) acc = callProc(f, [a[i], acc]); return acc; });
 D('find', 'pred list', 'First element satisfying PRED, or #f.', ([p, l]) => { for (const x of arr(l)) if (callProc(p, [x]) !== false) return x; return false; });
 D('find-tail', 'pred list', 'First tail whose car satisfies PRED, or #f.', ([p, l]) => { let c = l; while (c instanceof Pair) { if (callProc(p, [c.car]) !== false) return c; c = c.cdr; } return false; });
-D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
-D('every', 'pred list . lists', '#f if any element fails PRED, else the last result.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = callProc(p, as.map(a => a[i])); if (v === false) return false; } return v; });
+D('any', 'pred list . lists', 'First non-#f result of PRED, or #f.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) { const v = callProc(p, as.map(a => a[i])); if (v !== false) return v; } return false; });
+D('every', 'pred list . lists', '#f if any element fails PRED, else the last result.', ([p, ...ls]) => { const as = ls.map(l => arr(l)); const n = minLen(as); let v: SchemeValue = true; for (let i = 0; i < n; i++) { v = callProc(p, as.map(a => a[i])); if (v === false) return false; } return v; });
 D('count', 'pred list', 'Number of elements satisfying PRED.', ([p, l]) => arr(l).filter(x => callProc(p, [x]) !== false).length);
 D('take', 'list k', 'The first K elements.', ([l, k]) => listOf(arr(l).slice(0, int(k, 'take'))));
 D('drop', 'list k', 'LIST without the first K elements.', ([l, k]) => { let c = l; for (let i = 0; i < int(k, 'drop'); i++) c = cdr(c); return c; });
@@ -3831,7 +3831,7 @@ D('vector-copy!', 'to at from [start end]', 'Copy elements of FROM into TO, star
   else for (let i = start; i < end; i++) dest[k + (i - start)] = src[i];
   return UNSPEC;
 });
-D('vector-append', '. vs', 'The vectors joined.', a => ([] as SchemeValue[]).concat(...a.map(v => vec(v))));
+D('vector-append', '. vs', 'The vectors joined.', a => a.flatMap(v => vec(v)));
 D('vector-grow', 'v n', 'A copy of V with room for N elements.', ([v, n]) => { const c = vec(v).slice(); c.length = n as number; return c; });
 D('subvector', 'v start end', 'Part of V.', ([v, a, b]) => vec(v).slice(a as number, b as number));
 D('vector-binary-search', 'v key compare', 'Element matching KEY by COMPARE, or #f.', ([v, k, c]) => { let lo = 0, hi = vec(v).length - 1; while (lo <= hi) { const m = (lo + hi) >> 1, r = callProc(c, [k, (v as SchemeValue[])[m]]); if (r === 0) return (v as SchemeValue[])[m]; if ((r as number) < 0) hi = m - 1; else lo = m + 1; } return false; });
@@ -4354,7 +4354,6 @@ D('regexp-quote', 's', 'S with regexp metacharacters escaped.', ([s]) => str(s).
 const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => {
   const p = gref(name) as SchemeProcedure; p.gen = gen; p.slicesCalls = true;
 };
-const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
 G('map', function* ([f, ...ls]) {
   if (ls.length === 1) {
     const out = arr(ls[0]);
@@ -4370,7 +4369,7 @@ G('for-each', function* ([f, ...ls]) {
   else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) yield* applyG(f, nextListRow(ls)); }
   return UNSPEC;
 });
-G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(yield* applyG(f, [x]))); return listOf(out); });
+G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) for (const y of arr(yield* applyG(f, [x]))) out.push(y); return listOf(out); });
 G('filter-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { const v = yield* applyG(f, [x]); if (v !== false) out.push(v); } return listOf(out); });
 for (const name of ['filter', 'remove']) {
   const keepTrue = name === 'filter';
