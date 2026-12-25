@@ -123,7 +123,7 @@ g.L = {
   truthy, absent, get, set, magic, defvar, toFn, fnOrNull, cmdSym, cmdName, isCommand, prop, put, call, apply, resetOps, runHook, hookFns, hooking, addHook, removeHook,
   liveCallback,
   chr, code, mkchar, commandNames, functionNames, variableNames, D, CMD, alias, evalText, read: S.read, readAll: S.readAll, ev: S.evalForm,
-  errorMessage: S.errorMessage, isList: S.isList, car: S.car, cdr: S.cdr, cons: S.cons, list: S.list, equal: S.equal,
+  errorMessage: S.errorMessage, Escape: S.Escape, isList: S.isList, car: S.car, cdr: S.cdr, cons: S.cons, list: S.list, equal: S.equal,
 };
 }
 runtimeModule(globalThis);
