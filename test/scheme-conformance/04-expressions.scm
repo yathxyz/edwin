@@ -39,3 +39,8 @@
   (list `(1 `(2 ,@(3 ,(+ 1 3))))
         `(1 `(2 ,@(3 ,@(list 4 5))))
         `(1 `(2 ,@(list ,(cons 'unquote-splicing '((list 4 5))))))))
+(check "a splice fills the operands of an unquote one level further out"
+  '((1 `(2 (unquote 3 4))) (1 `(2 (unquote-splicing 3 4))) `(unquote-splicing a b))
+  (let ((x '(3 4))) (list `(1 `(2 ,,@x)) `(1 `(2 ,@,@x)) ``(unquote-splicing a b))))
+(check "an unquote without an operand is data" '((unquote) (1 unquote) `,unquote)
+  (list `(unquote) `(1 unquote) ``,unquote))

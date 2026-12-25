@@ -5450,6 +5450,7 @@ function ding() { if (E.frame && E.frame.backend) { if (E.frame.backend.bell) E.
 function errorText(e: unknown) {
   if (e instanceof SchemeError) return L.errorMessage(e);
   if (e instanceof L.S.Raise) return L.S.liveErrorMessage(e);
+  if (e instanceof L.Escape) return 'Escape procedure called outside its extent';
   if (e instanceof RangeError) return 'Recursion too deep (stack overflow)';
   console.error(e);
   return 'Internal error: ' + (e && (e as Error).message);

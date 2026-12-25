@@ -647,6 +647,7 @@ interface LispApi {
   readAll(src: string, file?: string | null): SchemeValue[];
   ev(form: SchemeValue): SchemeValue;
   errorMessage(e: unknown): string;
+  Escape: SchemeApi['Escape'];
   isList(x: SchemeValue): boolean;
   car(x: SchemeValue): SchemeValue;
   cdr(x: SchemeValue): SchemeValue;

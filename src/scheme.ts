@@ -544,13 +544,14 @@ const LINE_JOIN = /[ \t]*\r?\n[ \t]*/y;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
 /* Every pair gets a location relative to the selected text's origin. */
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
-  let i = 0;
+  let i = 0, comment = -1;   // where the outermost comment that is being read begins, or -1
   const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col, opts?.binding);
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
       if (src[i] === ';') { while (i < src.length && src[i] !== '\n') i++; continue; }
       if (src[i] === '#' && src[i + 1] === '|') {
+        const outer = comment; if (outer < 0) comment = i;
         let d = 1; i += 2;
         while (i < src.length && d) {
           if (src[i] === '|' && src[i + 1] === '#') { d--; i += 2; }
@@ -558,9 +559,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
           else i++;
         }
         if (d) eof();
-        continue;
+        comment = outer; continue;
       }
-      if (src[i] === '#' && src[i + 1] === ';') { i += 2; form(); continue; }
+      if (src[i] === '#' && src[i + 1] === ';') { const outer = comment; if (outer < 0) comment = i; i += 2; form(); comment = outer; continue; }
       if (src[i] === '#' && src[i + 1] === '!') {
         const directive = src.startsWith('#!fold-case', i) ? '#!fold-case' : '#!no-fold-case';
         const end = i + directive.length;
@@ -625,12 +626,12 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       skip();
       if (i >= src.length) eof();
       if (src[i] === close) { i++; return located(items, offs, start, NIL); }
-      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i]}`);
+      if (src[i] === ')' || src[i] === ']') throw new SchemeError('read-error', `Unexpected ${src[i++]}`);
       if (src[i] === '.' && (i + 1 >= src.length || DELIM.test(src[i + 1])) && items.length) {
         i++; const tail = form(); skip();
         if (i >= src.length) eof();
-        if (src[i] !== close) throw new SchemeError('read-error', 'Bad dotted list');
-        i++; return located(items, offs, start, tail);
+        if (src[i++] !== close) throw new SchemeError('read-error', 'Bad dotted list');
+        return located(items, offs, start, tail);
       }
       offs.push(i);
       items.push(form());
@@ -666,7 +667,7 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
         return n;
       }
       if (d === '!') { let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 2, j); i = j; if (tok === 'eof') return EOF; if (tok === 'unspecific' || tok === 'void') return UNSPEC; if (tok === 'default' || tok === 'optional' || tok === 'rest' || tok === 'key') return intern('#!' + tok); return form(); }
-      throw new SchemeError('read-error', 'Bad # syntax');
+      i++; throw new SchemeError('read-error', 'Bad # syntax');
     }
     let j = i;
     if (src[i] === '|') return intern(readString('|'));
@@ -678,19 +679,19 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
-  return { form, location: (off: number) => new SrcLoc(info, off), get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
+  return { form, location: (off: number) => new SrcLoc(info, off), get comment() { return comment; }, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-/* Every datum in SRC. An error in a named source tells the line: that of the unfinished form if SRC
-   ends too early, else where the reader stopped. */
+/* Every datum in SRC. An error in a named source tells the line: that of the unfinished comment or form
+   if SRC ends too early, else where the reader stopped. */
 function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
   const r = reader(src, opts, foldCase), out: SchemeValue[] = [];
   let start = 0;
   try { while (!r.done) { start = r.pos; out.push(r.form()); } }
   catch (e) {
     if (!(e instanceof SchemeError)) throw e;
-    const early = e.kind === 'end-of-file', loc = r.location(early ? start : r.pos - 1);
-    throw loc.file ? new SchemeError(e.kind, `${e.message}${early ? ' in the form' : ''} at ${loc.file}:${loc.line}`, e.irritants) : e;
+    const early = e.kind === 'end-of-file', loc = r.location(!early ? r.pos - 1 : r.comment < 0 ? start : r.comment);
+    throw loc.file ? new SchemeError(e.kind, `${e.message}${!early ? '' : r.comment < 0 ? ' in the form' : ' in the comment'} at ${loc.file}:${loc.line}`, e.irritants) : e;
   }
   return out;
 }
@@ -1518,8 +1519,13 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
 function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
   const recipe = livePass?.recipe;
   if (livePass?.replay && recipe?.included?.has(x)) return recipe.included.get(x);
-  const forms = [];
-  for (const f of paths) { const file = str(strip(f), foldCase ? 'include-ci' : 'include'); forms.push(...readAll(readFileText(file), file, foldCase)); }
+  const forms = [], form = compiling;
+  for (const f of paths) {
+    const file = str(strip(f), foldCase ? 'include-ci' : 'include'), text = readFileText(file);
+    compiling = null;   // an error in TEXT tells its own place
+    forms.push(...readAll(text, file, foldCase));
+    compiling = form;
+  }
   const body = listOf(forms);
   if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
   return body;
@@ -1851,14 +1857,17 @@ function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
 }
 function qq(x: SchemeValue, scope: Scope | null, depth: number): SchNode {
   if (x instanceof Pair) {
-    const head = isId(x.car) ? baseName(x.car) : null;
+    const head = isId(x.car) && x.cdr instanceof Pair ? baseName(x.car) : null;
     if (head === S.unquote && depth === 1) return comp((x.cdr as Pair).car, scope, false);
-    if (depth > 1 && (head === S.unquote || head === S['unquote-splicing'])) { const inner = qq((x.cdr as Pair).car, scope, depth - 1); return env => list(head, inner(env)); }
-    if (head === S.quasiquote) { const inner = qq((x.cdr as Pair).car, scope, depth + 1); return env => list(S.quasiquote, inner(env)); }
+    // The rest is a list of its own: ``(1 ,,@x) splices into the inner unquote.
+    if (head === S.quasiquote || head === S.unquote || head === S['unquote-splicing'] && depth > 1) {
+      const rest = qq(x.cdr, scope, head === S.quasiquote ? depth + 1 : depth - 1);
+      return env => new Pair(head, rest(env));
+    }
     // Build the list, splicing where needed.
     const parts: { splice?: SchNode; one?: SchNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
-      if (isId(c.car) && baseName(c.car) === S.unquote) break; // dotted unquote: `(a . ,b)
+      if (isId(c.car) && c.cdr instanceof Pair && baseName(c.car) === S.unquote) break; // dotted unquote: `(a . ,b)
       const item = c.car;
       if (item instanceof Pair && isId(item.car) && baseName(item.car) === S['unquote-splicing'] && depth === 1) parts.push({ splice: comp((item.cdr as Pair).car, scope, false) });
       else parts.push({ one: qq(item, scope, depth) });
@@ -2773,13 +2782,13 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
 function mapG(c: SchGNode, f: (v: SchemeValue) => SchemeValue): SchGNode { if (c.d) return D1(env => f(c(env))); return function* (env) { return f(yield* c(env)); }; }
 function qqG(x: SchemeValue, scope: Scope | null, depth: number): SchGNode {
   if (x instanceof Pair) {
-    const head = isId(x.car) ? baseName(x.car) : null;
+    const head = isId(x.car) && x.cdr instanceof Pair ? baseName(x.car) : null;
     if (head === S.unquote && depth === 1) return compG((x.cdr as Pair).car, scope, false);
-    if (depth > 1 && (head === S.unquote || head === S['unquote-splicing'])) return mapG(qqG((x.cdr as Pair).car, scope, depth - 1), v => list(head, v));
-    if (head === S.quasiquote) return mapG(qqG((x.cdr as Pair).car, scope, depth + 1), v => list(S.quasiquote, v));
+    if (head === S.quasiquote || head === S.unquote || head === S['unquote-splicing'] && depth > 1)
+      return mapG(qqG(x.cdr, scope, head === S.quasiquote ? depth + 1 : depth - 1), v => new Pair(head, v));
     const parts: { splice: boolean; c: SchGNode }[] = []; let c: SchemeValue = x;
     while (c instanceof Pair) {
-      if (isId(c.car) && baseName(c.car) === S.unquote) break;
+      if (isId(c.car) && c.cdr instanceof Pair && baseName(c.car) === S.unquote) break;
       const item = c.car;
       if (item instanceof Pair && isId(item.car) && baseName(item.car) === S['unquote-splicing'] && depth === 1) parts.push({ splice: true, c: compG((item.cdr as Pair).car, scope, false) });
       else parts.push({ splice: false, c: qqG(item, scope, depth) });
@@ -3219,15 +3228,16 @@ let steps = 0;
 /* The innermost form read from a source that is being compiled. */
 let compiling: ReadPair | null = null;
 /* Run BUILD, which compiles a form. An error in the form itself tells where that is; it is no failure of
-   the call noted last. An error a macro's procedure raised has the stack of its call already. */
+   the call noted last, unless that is the eval which was given a form without a place. An error a macro's
+   procedure raised has the stack of its call already. */
 function compiled<T>(build: () => T): T {
-  const outer = compiling;
+  const outer = compiling, by = siteProc, at = site;
   compiling = null;
   try { return build(); }
   catch (e) {
     if (!(e instanceof SchemeError) || conditionData.get(e)!.shadow) throw e;
-    siteProc = null;
     const loc = (compiling as ReadPair | null)?.location();
+    site = at; siteProc = loc?.file || by !== globals.get('eval')!.value ? null : by;
     throw loc?.file ? new SchemeError(e.kind, `${e.message} at ${loc.file}:${loc.line}:${loc.col}`, e.irritants) : e;
   } finally { compiling = outer; }
 }
@@ -3967,18 +3977,19 @@ D('hash-table-copy', 'table', 'A copy with the same key comparison.', ([t]) => {
 pred('procedure?', x => typeof x === 'function' || x instanceof Param);
 D('values', '. xs', 'Return several values.', a => a.length === 1 ? a[0] : new Values(a));
 D('call-with-values', 'producer consumer', 'Call CONSUMER with the values PRODUCER returns.', ([p, c]) => { const v = callProc(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
-interface EscapeTag { thread: ThreadState | null }
-/* A procedure that returns from the call/ec that owns TAG, while that call runs in this thread. */
+interface EscapeTag { ended: boolean }
+/* A procedure that returns from the call/ec that owns TAG. That call can wait in another thread for a
+   command of this one, whose failure it then sees, so only its end makes the escape an error. */
 const escapeProcedure = (tag: EscapeTag) => named(args => {
-  if (tag.thread !== TS) throw new SchemeError('control-error', tag.thread ? 'The call this escape returns from is in another thread' : 'The call this escape returns from has ended');
+  if (tag.ended) throw new SchemeError('control-error', 'The call this escape returns from has ended');
   throw new Escape(tag, args);
 }, 'escape');
 D('call/ec', 'f', 'Call F with an escape procedure that returns from this call.', ([f]) => {
-  const tag: EscapeTag = { thread: TS };
+  const tag: EscapeTag = { ended: false };
   const s = sp;
   try { return callProc(f, [escapeProcedure(tag)]); }
   catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
-  finally { tag.thread = null; }
+  finally { tag.ended = true; }
 });
 gdef('call-with-escape-continuation', gref('call/ec'));
 gdef('call-with-current-continuation', gref('call/ec'));
@@ -4503,11 +4514,11 @@ G('hash-table-update!', function* ([t, k, f, d]) { const cur = ht(t).get(k); if 
 G('hash-table-update!/default', function* ([t, k, f, d]) { const cur = ht(t).get(k); (t as Map<SchemeValue, SchemeValue>).set(k, yield* applyG(f, [cur === undefined ? d : cur])); return UNSPEC; });
 G('call-with-values', function* ([p, c]) { const v = yield* applyG(p, []); return new TailCall(c, v instanceof Values ? v.vals : [v]); });
 G('call/ec', function* ([f]) {
-  const tag: EscapeTag = { thread: TS };
+  const tag: EscapeTag = { ended: false };
   const s = sp;
   try { return yield* applyG(f, [escapeProcedure(tag)]); }
   catch (e) { if (e instanceof Escape && e.tag === tag) { sp = s; return e.vals.length === 1 ? e.vals[0] : new Values(e.vals); } throw e; }
-  finally { tag.thread = null; }
+  finally { tag.ended = true; }
 });
 G('dynamic-wind', function* ([b, t, a]) {
   yield* applyG(b, []);
