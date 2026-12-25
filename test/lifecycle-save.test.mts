@@ -198,4 +198,10 @@ test('a file whose directory was deleted and made again is saved after a review'
     assert.match(b.text, /more/); assert.equal(readFileSync(file, 'utf8'), b.text);
     L.call('kill-buffer', [b]); rmSync(dir, { recursive: true }); rmSync(dir + '-old', { recursive: true });
   }
+  // A link in the new directory leads to a file that the question would not name.
+  const target = files.resolve('linked.txt');
+  mkdirSync(dir); writeFileSync(file, 'same bytes'); writeFileSync(target, 'same bytes');
+  const b = visit(file); renameSync(dir, dir + '-old'); mkdirSync(dir); symlinkSync(target, file);
+  await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', ''); assert.match(E.echo, /identity changed/);
+  assert.equal(readFileSync(target, 'utf8'), 'same bytes'); assert.ok(b.modified);
 });

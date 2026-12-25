@@ -183,6 +183,18 @@ test(':e! after another program replaced the file reads it, and u brings the dis
   L.call('kill-buffer', [b]);
 });
 
+test('what a change hook adds to text read from the disk is not taken as saved', async () => {
+  const b = visit(at('hook.txt'), 'one\n'), file = at('hook.txt');
+  b.pt = 0; await keys('x'); await keys('x'); replace(file, 'other\n');
+  E.current = b; ev(`(setq-local after-change-functions (list (lambda (start end length)
+    (setq-local after-change-functions '()) (goto-char (point-max)) (insert "!"))))`);
+  await keys(':'); await type('e!'); await keys('RET');
+  if (E.prompt) await keys('y');
+  assert.equal(b.text, 'other\n!'); assert.equal(b.modified, true);
+  Ed.markSaved(b);
+  L.call('kill-buffer', [b]);
+});
+
 test('a --private session and the temporary directory are never looked at', async () => {
   host.private = true;
   try {

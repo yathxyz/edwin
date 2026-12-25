@@ -2883,7 +2883,8 @@ function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromLi
     if (identity !== undefined && (revision.kind !== 'file' || revision.identity !== identity))
       return signal('file-error', `${file}: visited file identity changed; not writing through an alias`);
     const moved = !!baseline && !sameDiskLocation(baseline, revision), replaced = moved && baseline.parent !== revision.parent;
-    if (moved && (fromList || !replaced)) return signal('file-error', `${file}: file identity changed; revisit its source`);
+    const linked = revision.kind === 'file' && revision.location !== revision.parent;
+    if (moved && (fromList || !replaced || linked)) return signal('file-error', `${file}: file identity changed; revisit its source`);
     if (!replaced && baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
       return signal('file-error', `${file}: link count changed; revisit its source`);
     const changed = baseline ? !sameDiskRevision(baseline, revision) : visited || revision.kind !== 'missing';
@@ -4431,10 +4432,10 @@ function autoRevert() {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
     } else {
       if (differentFormat && disk && nextCoding) b.fileFormat = { encoding: nextCoding.encoding, bom: nextCoding.bom, eol: disk.eol, binary: disk.binary };
-      if (differentText) Ed.takeDiskText(b, target);
-      if (target === text && !codingPending) {
+      const exact = !differentText || Ed.takeDiskText(b, target);
+      if (exact && target === text && !codingPending) {
         if (dirty || differentText) Ed.markSaved(b);
-      } else if (savedText !== text) Ed.invalidateSaved(b);
+      } else if (!exact || savedText !== text) Ed.invalidateSaved(b);
     }
     if (!codingPending) b.fileCodingVersion = undefined;
     else if (codingOnly) b.fileCodingVersion = b.ver;
@@ -5175,10 +5176,10 @@ function scrollBrowserWindow(w: EdWindow, lines: number) {
   if (!globalThis.EdSideDiff?.scroll(w, lines)) {
     Ed.scrollWindow(w, lines);
     const sel = E.frame && E.frame.sel === w;
-    const b = w.buffer, l = Ed.lineNoB(b, sel ? b.pt : w.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
+    const b = w.buffer, l = Ed.vLineNo(b, sel ? b.pt : w.pt), l1 = Ed.vLineNo(b, w.start), l2 = l1 + (w.rows || 20) - 1;
     // Point goes along, or the next draw would scroll the window back to it.
     if (l < l1 || l > l2) {
-      const pt = Ed.lineStartB(b, l < l1 ? l1 : l2);
+      const pt = Ed.vLineStart(b, l < l1 ? l1 : l2);
       if (!sel) w.pt = pt;
       else if (!E.mini) { b.pt = pt; if (Ed.hooks.clampPoint) Ed.hooks.clampPoint(b); }
     }

@@ -490,3 +490,15 @@ test('narrowing an empty file cannot authorize removal of its parent sticky bit'
   assert.throws(() => saveAtomic(file, 'local', disk.format, disk), /baseline|changed/);
   assert.equal(fs.statSync(file).size, 0);
 });
+
+for (const waits of [false, true]) test(`a revert ${waits ? 'of an edit that waits for an explicit save is no undo step, which would save it by itself' : 'is an undo step of the one who asked'}`, checked, async t => {
+  const { B, sb, edit } = fixture(t); await edit();
+  if (waits) sb.lastGuardedSaveVersion = sb.ver;
+  const client = { cid: 'C', buffers: new Set([sb]), server: {}, send() {}, sendBulkish() {} } as unknown as Client;
+  const frame = { client } as EditorFrame, grant = { client, generation: 'test' };
+  sb.clients.add(client); sb.grants.set(client, grant);
+  const { permit } = await B.prepareRevert(sb, frame, grant, { buf: sb.id, file: sb.file!, incarnation: sb.incarnation, base: sb.ver });
+  await B.commitRevert(sb, frame, grant, permit);
+  assert.equal(sb.text, 'original\n');
+  assert.equal([...sb.history.entries.values()].at(-1)!.by.cid, waits ? undefined : 'C');
+});

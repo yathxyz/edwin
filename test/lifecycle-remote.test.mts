@@ -174,6 +174,10 @@ for (const mode of ['direct', 'gen'] as const) {
     Ed.insertText(c, 'my '); Ed.setWindowBuffer(c); await reviewedSave();
     assert.equal(await disk('dir', 'three'), 'my three');
     assert.deepEqual((await readdir(root)).sort(), ['dir', 'uno', 'uno~']);
+    // So does a file whose permissions somebody changed before the rename.
+    await chmod(path.join(root, 'uno'), 0o600); Ed.insertText(a, 'still ');
+    await fs.rename(name('uno'), name('eins')); Ed.setWindowBuffer(a); await reviewedSave();
+    assert.equal(await disk('eins'), 'my still one');
   });
 
   test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {

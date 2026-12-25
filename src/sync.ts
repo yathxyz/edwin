@@ -102,7 +102,7 @@ interface SyncBufState extends EdBufferSync {
   replicaVer?: number;
   awaitingSnap?: boolean;
   untrackedLocal?: boolean;
-  setAside?: number; // how often edits that edwind refused were set aside
+  setAside?: string; // the buffer with the edits that were set aside last
   incarnation?: string;
   openedOn?: EdTransport;
   guarded?: GuardRequest;
@@ -895,7 +895,7 @@ function divergence(b: SyncBuffer, why: string) {
   b.sync.replicaVer = undefined;
   console.warn('edwin sync: divergence on', b.id, why);
   Ed.message(`${b.name}: ${why}; reloading it from edwind`);
-  if (offlineCopy(b, 'diverged', why)) b.sync.setAside = (b.sync.setAside ?? 0) + 1;
+  offlineCopy(b, 'diverged', why);
   discardPending(b);
   reopen(b, why, { snap: true });
 }
@@ -909,6 +909,7 @@ function offlineCopy(b: SyncBuffer, code: 'snapshot' | 'diverged' | 'read-only' 
   b.sync.untrackedLocal = false;
   const name = String(L.call('generate-new-buffer-name', [`${b.name}~offline-${timeTag()}`])); // Two in one second are two buffers.
   const nb = Ed.getBufferCreate(name);
+  b.sync.setAside = name;
   nb.text = b.rope.toString(); nb.modified = true; nb.mode = b.mode;
   Ed.message(`${b.name}: your unsent edits are kept in ${name} (${reason})`);
   /* For a page that shows neither the echo area nor the buffer list. BASE: the last text edwind acknowledged. */
@@ -1258,7 +1259,7 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
     else if (undo) {
       let from = Infinity, to = 0;
       for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
-      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, b.pt, from, to);
+      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, Math.min(from, b.pt), from, to);
       H.clampPoint?.(b);
     }
   }
@@ -2544,11 +2545,11 @@ async function saveShared(b: SyncBuffer, issued?: () => boolean): Promise<boolea
   const { setAside } = b.sync;
   try {
     const r = await save(b);
-    if (b.sync.setAside !== setAside) return signal('file-error', `${b.name}: saved without the edits that were set aside just now`);
     if (r.error) {
       b.modified = true; b.saveError = r.error.report;
       return signal('file-error', `${b.name}: ${r.error.report}`);
     }
+    if (b.sync.setAside !== setAside) return signal('file-error', `${b.name}: saved without your last edits, which are in ${b.sync.setAside}`);
     Ed.message(`Wrote ${b.file || b.id}`);
     return false;
   } finally { b.saving = false; Ed.scheduleRender(); }

@@ -385,4 +385,9 @@ test('undo puts the cursor back where it was before the command, also when other
   await Ed.whenIdle(); while (b.inflight) ack();
   await keys('u');
   assert.equal(shown(), 'ab cd ef\none\ntwo\nthree\n|four\n', 'a change far away is shown');
+  b.pt = 0;
+  for (const key of [':', '4', 'd', 'RET']) Ed.feedKey(key);
+  await Ed.whenIdle(); while (b.inflight) ack();
+  await keys('u');
+  assert.equal(shown(), 'ab cd ef\none\ntwo\n|three\nfour\n', 'at its first character');
 });

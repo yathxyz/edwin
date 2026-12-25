@@ -1362,8 +1362,9 @@ export class Buffers {
     const previous = sb.ed.fileFormat;
     if (binary && !previous?.binary) { sb.ed.fileFormat = r.disk.format; this.setDiskReadOnly(sb, r); }
     let loadedVer = sb.ver;
-    // Whoever asked for a revert may undo it. What was read in another coding would then be written in the wrong one.
-    const cid = !binary && !previous?.binary && (!previous || previous.encoding === r.disk.format.encoding) ? explicitRevert?.cid : undefined;
+    /* Whoever asked for a revert may undo it. What was read in another coding would then be written in the wrong one,
+       and edits that wait for an explicit save would be saved by themselves. */
+    const cid = !sb.requiresExplicitSave && !binary && !previous?.binary && (!previous || previous.encoding === r.disk.format.encoding) ? explicitRevert?.cid : undefined;
     try {
       const replace = this.replaceText(sb, text, cid ? { ...DISK_BY, cid } : DISK_BY,
         { plain: binary || previous?.binary, undo: cid ? { g: 'revert-' + (sb.ver + 1) } : undefined });

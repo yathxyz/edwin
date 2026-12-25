@@ -479,6 +479,19 @@ for (const mode of ['direct', 'gen'] as const) test(`recovered edits are saved i
   assert.deepEqual(journal().format, { encoding: 'utf-8', bom: false, eol: 'crlf', binary: false });
 });
 
+test('a recovered choice of encoding is not lost when the text is what the file holds', async t => {
+  const { root, journal } = fixture(t), file = path.join(root, 'choice.txt'); writeFileSync(file, 'same\n');
+  const crashed = await localEditor('direct', root), b = crashed.L.call('find-file', [file]);
+  crashed.L.call('set-buffer-file-coding-system', [crashed.L.intern('utf-16le')]);
+  crashed.Ed.insertText(b, 'x'); crashed.Ed.deleteText(b, 0, 1); crashed.recovery.flush();
+  assert.equal(journal().format.encoding, 'utf-16le');
+  const { Ed, recovery } = await localEditor('direct', root);
+  t.after(() => { recovery.close(); crashed.recovery.close(); });
+  Ed.yesOrNo = async () => true; await recovery.offer();
+  const again = Ed.findLocalFile(file);
+  assert.equal(again.fileFormat.encoding, 'utf-16le'); assert.equal(again.modified, true);
+});
+
 test('unsaved edits are offered when a buffer opened unseen is shown, for a deleted file through a link, and stay in its window', async t => {
   const { root } = fixture(t), at = (n: string) => path.join(root, n);
   mkdirSync(at('recovery')); mkdirSync(at('dir'));

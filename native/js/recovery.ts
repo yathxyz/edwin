@@ -192,7 +192,8 @@ async function recover(journal: Journal) {
     catch (e) { if (L.isQuit(e)) throw e; }
   }
   // Text that is still what the file holds needs no recovery; the file can have changed under the buffer.
-  if (b && !b.modified && b.disk?.stamp === N.fileStamp(file) && b.rope.length === text.length && b.text === text) return;
+  const now = b?.fileFormat, sameFormat = !format || !!now && now.encoding === format.encoding && now.bom === format.bom && now.eol === format.eol;
+  if (b && sameFormat && !b.modified && b.disk?.stamp === N.fileStamp(file) && b.rope.length === text.length && b.text === text) return;
   const separate = !b || !current() || !!b.fileFormat?.binary;
   if (separate) {
     const name = `*Recovered ${H.label(file)}*`;

@@ -3,6 +3,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inStandalonePage } from './standalone.mts';
 
+test('the wheel over a fold keeps the point of a window that is not selected on a line that shows', async t => {
+  const result = await inStandalonePage(t, `
+    const { E } = Ed, b = Ed.getBufferCreate('fold.txt');
+    b.text = Array.from({ length: 200 }, (_, i) => 'row ' + i).join('\\n'); b.pt = 0;
+    Ed.setWindowBuffer(b); E.current = b;
+    for (const k of ['C-w', 's']) { Ed.feedKey(k); await Ed.whenIdle(); }
+    Ed.setBufferFolds(b, [{ s: Ed.eol(b.rope, 0), e: Ed.eol(b.rope, Ed.lineStartB(b, 100)) }]);
+    const other = Ed.windowList().find(w => w !== E.sel), frame = () => new Promise(done => win.requestAnimationFrame(() => win.requestAnimationFrame(done)));
+    other.start = other.pt = Ed.lineStartB(b, 101); Ed.render(); await frame();
+    other.view.dispatchEvent(new win.WheelEvent('wheel', { deltaY: -Ed.metrics(other).lh, bubbles: true, cancelable: true }));
+    await frame(); Ed.render(); await frame();
+    return JSON.stringify({ top: Ed.lineNoB(b, other.start), point: Ed.lineNoB(b, other.pt) });
+  `);
+  assert.deepEqual(JSON.parse(result), { top: 1, point: 101 });
+});
+
 test('the wheel scrolls a window that is not selected, and takes its own point along', async t => {
   const result = await inStandalonePage(t, `
     const { E } = Ed, b = Ed.getBufferCreate('wheel.txt');

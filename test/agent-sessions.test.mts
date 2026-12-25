@@ -666,8 +666,27 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   assert.equal((await state()).state, 'running');
   // The hub says ready only at the start of a stream; the agent can be steered again all the same.
   await untilRows(c, 'connected'); assert.equal((await state()).steerable, true);
+  // An answer from before it went down once more says nothing about what it has now.
+  const handle = hub.handle.bind(hub), first = Promise.withResolvers<void>(), old = JSON.stringify({ sessions: [stays] });
+  let asked = 0;
+  hub.add('later'); hub.emit('session', hub.sessions.get('later')!);
+  await shows(['later idle', 'stays running', told].sort().join());
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/sessions' || asked++) return handle(req, res);
+    await first.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(old);
+  };
+  hub.emit('hub', { status: 'down' }); hub.emit('hub', { status: 'up' });
+  for (let i = 0; i < 300 && !asked; i++) await sleep(10);
+  hub.emit('hub', { status: 'down' }); await untilRows(c, 'hub down');
+  const second = Promise.withResolvers<void>();
+  const next = hub.handle; hub.handle = async (req, res) => { if (req.url === '/v1/sessions') await second.promise; return next(req, res); };
+  hub.emit('hub', { status: 'up' }); await untilRows(c, 'hub up');
+  first.resolve(); await sleep(200);
+  assert.equal((await rowsOf(c)).status, 'hub up'); await shows(['later offline', 'stays offline', told].sort().join());
+  hub.sessions.delete('later'); hub.emit('session', stays); second.resolve();
+  await untilRows(c, 'connected'); await shows(['stays running', told].sort().join());
+  hub.handle = handle;
   // Nor does a new stream forget them while the hub behind it is down.
-  const handle = hub.handle.bind(hub);
   hub.handle = async (req, res) => {
     if (req.url !== '/v1/stream') return handle(req, res);
     res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));

@@ -749,9 +749,20 @@ async function transfer(op: string, src: string, dst: string, listed?: EdListedF
 }
 /* Buffers follow the file or directory that is renamed, as they do on this machine. */
 async function rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
-  const to = await transfer('rename', src, dst, listed, register) as string, { authority } = address(src);
-  const from = src.replace(/\/+$/, ''), moved: [b: EdBuffer, s: State][] = [];
-  const follow = (name: string) => name === from || name.startsWith(from + '/') ? authority + to.replace(/\/+$/, '') + name.slice(from.length) : name;
+  const from = src.replace(/\/+$/, ''), affected = (name: string) => name === from || name.startsWith(from + '/');
+  const check = (b: EdBuffer, name: string, route = pinnedRoute(name)) =>
+    Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => fileReceipt(ctx, name, route)));
+  // The rename changes a file's version itself: what others changed before can only be seen now.
+  const unchanged = new Set<Receipt>();
+  for (const b of [...E.buffers]) {
+    const s = states.get(b);
+    if (!s || b.file !== s.name || !affected(s.name)) continue;
+    const { name, receipt } = s;
+    try { if (sameReceipt(await check(b, name), receipt)) unchanged.add(receipt); }
+    catch (e) { if (L.isQuit(e)) throw e; }
+  }
+  const to = await transfer('rename', src, dst, listed, register) as string, { authority } = address(src), moved: [b: EdBuffer, s: State][] = [];
+  const follow = (name: string) => affected(name) ? authority + to.replace(/\/+$/, '') + name.slice(from.length) : name;
   for (const b of E.buffers) {
     const s = states.get(b), name = s?.name;
     if (!name || b.file !== name || follow(name) === name) continue;
@@ -761,12 +772,12 @@ async function rename(src: string, dst: string, listed?: EdListedFile, register?
     moved.push([b, s]);
   }
   for (const [b, s] of moved) {
-    const { name, receipt: old } = s, route = pinnedRoute(name);
+    const { name, receipt: old } = s;
     try {
-      const now = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => fileReceipt(ctx, name, route)));
-      // Only the name and what renaming changes are new. Contents that this buffer has not seen are asked about at the save.
+      const now = await check(b, name);
+      // What this buffer has not seen is asked about at the save.
       if (s.receipt === old && s.name === name)
-        s.receipt = now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
+        s.receipt = unchanged.has(old) && now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
     } catch (e) { Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`); }
   }
   return to;

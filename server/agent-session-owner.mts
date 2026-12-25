@@ -181,6 +181,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   private last: Pick<this, 'sessions' | 'observed'> | null = null;
   /** Sessions of the hub from before it went down, until it says whether it still has them. */
   private lost = new Map<string, Json>();
+  private hubStarts = 0;
   registryRevision = 0;
   #secrets = new Set<string>();
   private readonly host: AgentSessionHost<Published>;
@@ -445,8 +446,9 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   }
   /** A hub that is up again names what it has in the stream, but not what it lacks, nor when it has named all. */
   private async hubReturned() {
+    const start = ++this.hubStarts;
     const has = await this.request('GET', 'sessions').then(r => new Set(r.sessions.map((s: Json) => s.sid)), () => null);
-    if (this.last || this.status !== 'hub up') return;
+    if (start !== this.hubStarts || this.last || this.status !== 'hub up') return;
     if (has) for (const sid of this.lost.keys()) if (!has.has(sid)) this.lost.delete(sid);
     this.status = 'connected';
     this.changed();

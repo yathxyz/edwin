@@ -3935,7 +3935,7 @@ function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot,
   }));
   if (!beforeNotify) markSaved(b);
 }
-/* Make B's text TEXT, as read from the disk, in one undo step of its own. */
+/* Make B's text TEXT, as read from the disk, in one undo step of its own. False when a change hook made it another. */
 function takeDiskText(b: EdBuffer, text: string) {
   flushPendingUndo(b);
   const before = snap(b), pin = b.pin;
@@ -3944,6 +3944,7 @@ function takeDiskText(b: EdBuffer, text: string) {
     applyLineDiff(b, text, 'disk');
     recordUndo(b, before, false);
   } finally { b.pin = pin; }
+  return b.rope.length === text.length && b.text === text;
 }
 /* Reload B from FILE, which undo takes back. Text read in another coding cannot come back, as it would be written in
    the wrong one, nor can a byte view: then the undo history goes, and the answer is true if there was one. */
@@ -3956,8 +3957,8 @@ function revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot |
     releaseExcerpt(b); // its views too, even when the text is the same
     b.restriction = undefined;
     if (format) b.fileFormat = { encoding: format.encoding, bom: format.bom, eol: format.eol, binary: false };
-    takeDiskText(b, 'rope' in file ? file.rope.toString() : file.text);
-    markSaved(b);
+    if (takeDiskText(b, 'rope' in file ? file.rope.toString() : file.text)) markSaved(b);
+    else { invalidateSaved(b); b.modified = true; }
     scheduleRender();
   }
   return had && !(b as Buffer)._history?.tree;
