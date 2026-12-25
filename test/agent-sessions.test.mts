@@ -719,6 +719,11 @@ test('a hub that restarts does not announce again what an agent waited for befor
   for (const res of hub.streams) res.destroy();
   await untilRows(c, 'hub down');
   assert.match(await again(), /Agent marker awaits/);
+  // Closing the agent's transcript does not answer it.
+  hub.handle = handle; for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'connected');
+  await c.call('agent-session-open', ['asks']); await c.call('kill-buffer', ['name:*Agent: asks*']);
+  assert.match(await again(), /Agent marker awaits/);
 });
 
 test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old transcript and model reads', async t => {

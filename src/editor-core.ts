@@ -9031,7 +9031,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     syncLines(view, lines);
     if (view.firstElementChild) (view.firstElementChild as HTMLElement).style.marginTop = '';
     w.lastLine = lineNoB(b, last);
-    w.rows = rows;
+    w.rows = windowRows(w);
   } else {
   const pictures = globalThis.EdDrawing?.active(b);
   if (selected && E.recenter) w._wrapStart = undefined;
@@ -9106,7 +9106,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     }
   }
   const shown = Math.min(lastLine - startLine + 1, lines.length);
-  w.lastLine = shown > 0 ? lineNoB(b, lines[shown - 1].o) : 0; w.rows = rows;
+  w.lastLine = shown > 0 ? lineNoB(b, lines[shown - 1].o) : 0; w.rows = windowRows(w);
   }
   view._lines = lines;
   if (w.onVisibleRows) w.onVisibleRows(pageTextRows(w, view, m));

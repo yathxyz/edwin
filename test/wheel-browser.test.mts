@@ -40,6 +40,9 @@ test('the wheel scrolls a window that is not selected, and takes its own point a
       other.view.style.flex = 'none'; other.view.style.height = 8 * lh + cut + 'px'; Ed.E.sizeGen++;
       other.start = Ed.lineStartB(b, 61); other.pt = Ed.lineStartB(b, 62); Ed.render(); await frame();
       up.push(await lines(other, -20 * lh));
+      const bottom = other.view.getBoundingClientRect().bottom;
+      const whole = [...other.view.children].filter(line => line.getBoundingClientRect().bottom <= bottom).length;
+      if (other.rows !== whole) up.push([other.rows, whole]);
     }
     other.view.style.flex = other.view.style.height = ''; Ed.E.sizeGen++;
     await lines(other, 0);

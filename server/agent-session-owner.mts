@@ -408,7 +408,6 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const sid = transcript[1];
     this.discardTranscript(sid);
     if (!this.listOpened) this.facts.delete(sid);
-    for (const key of this.announced) if (key.startsWith(sid + '/')) this.announced.delete(key);
   }
   event(name: string, data: Json) {
     if ((name === 'session' || name === 'gone') && !validSid(data?.sid) ||
