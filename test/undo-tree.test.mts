@@ -555,3 +555,23 @@ test('undo to where a command cleared the history does not count as saved', asyn
   assert.equal(b.text, 'abc'); Ed.undoStep(b);
   assert.equal(b.text, 'ab'); assert.equal(b.modified, true);
 });
+
+test('a macro counts as one state, and goes from the oldest end a step at a time', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}), step = (name: string, run?: number) => { t.append(name, run); t.addWeight(0); };
+  for (let i = 0; i < 1000; i++) step('a', 1);
+  for (let i = 0; i < 499; i++) step('b');
+  assert.equal(t.nodes().length, 1500); assert.equal(t.root.data, 'start');
+  step('b');
+  assert.equal(t.nodes().length, 1500); assert.equal(t.root.run, 1, 'its first step is gone');
+  step('b');
+  assert.equal(t.nodes().length, 501); assert.equal(t.root.data, 'b', 'then all of them');
+  assert.equal(t.macro(true), null);
+});
+
+test('of a history with a bound the oldest steps go, also those of the macro that runs', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}, 100);
+  for (let i = 0; i < 150; i++) { t.append('a', 7); t.addWeight(0); }
+  assert.equal(t.nodes().length, 100);
+  const macro = t.macro(true)!;
+  assert.equal(macro.to, t.root); assert.equal(macro.to.run, macro.run, 'only its last part is left');
+});

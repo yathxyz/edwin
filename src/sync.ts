@@ -80,14 +80,14 @@ type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: 
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number; groups: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
-/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the change. */
+/* ONE cursor: undo goes back to it as in a buffer of one's own (Ed.undoPoint), and redo goes to the first character that changes. */
 type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number; one?: boolean };
 /* A group's first sequenced version is unknown until its first ack. */
-type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors };
+type SharedGroup = { key: string | number; from: number | null; cursors?: SharedCursors; epoch?: number }; // historyEpoch when it was begun
 type SharedEdge = { group: SharedGroup | null; inverse: SharedGroup | null };
 const sharedTree = () => new EdUndoTree<SharedEdge>({ group: null, inverse: null }, e => {
   e.group = e.inverse = null;
-});
+}, 10_500);
 type OpenWaiter = PromiseWithResolvers<SyncBuffer> & { buffer: SyncBuffer };
 interface SyncBufState extends EdBufferSync {
   tree: UndoTree<SharedEdge>;
@@ -99,6 +99,7 @@ interface SyncBufState extends EdBufferSync {
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; parts: { ops: EdOTOp[]; asked: boolean }[] } | null;
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
+  stopped?: { at: UndoNode<SharedEdge>; ver: number; undo: boolean; plain: ReturnType<typeof plainSteps> }; // a walk, by C-g
   /* The visible version tracked by snap, local OT and sequenced edits, not by arbitrary text writers. */
   replicaVer?: number;
   awaitingSnap?: boolean;
@@ -1115,7 +1116,7 @@ H.planGuardedHistory = (b, undo, branch) => planGuardedHistory(b as SyncBuffer, 
 
 /* ---------- undo (R6.15-R6.19) ---------- */
 function pendingShared(b: SyncBuffer, key: SharedGroup['key']): SharedGroup {
-  const group = { key, from: null };
+  const group = { key, from: null, epoch: b.sync.historyEpoch };
   b.sync.pendingGroups.set(key, group);
   return group;
 }
@@ -1127,13 +1128,15 @@ function recordShared(b: SyncBuffer, key: SharedGroup['key'], from?: number) {
     return;
   }
   if (from !== undefined) s.g = undefined;
-  appendShared(b, from === undefined ? pendingShared(b, key) : { key, from });
+  if (from === undefined) appendShared(b, pendingShared(b, key), Ed.timerActive ? undefined : E.macroRun);
+  else appendShared(b, { key, from });
 }
-function appendShared(b: SyncBuffer, group: SharedGroup) {
+function appendShared(b: SyncBuffer, group: SharedGroup, run?: number) {
   const tree = b.sync.tree;
-  tree.append({ group, inverse: null });
+  tree.append({ group, inverse: null }, run);
   tree.addWeight(0);
 }
+H.endInsertGroup = b => { if (b.sync) (b as SyncBuffer).sync.g = undefined; };
 H.finishCursorUndo = (buffer, command) => {
   const b = buffer as SyncBuffer, s = b.sync, one = !command.cursors;
   const at = (pt: number): EdCursorSnapshot => ({ window: 0, positions: [{ pt, mark: null, markActive: false, visual: null }] });
@@ -1295,10 +1298,11 @@ function applySharedStep(b: SyncBuffer, { node, undo }: SharedMove, { ops, tag, 
   if (group && cursors) {
     group.cursors = { ...cursors, ver: b.ver };
     if (!cursors.one) globalThis.EdCursors?.restore(b, cursors.after);
-    else if (undo) {
+    else {
       let from = Infinity, to = 0;
       for (const [pos, del, ins] of ops) { from = Math.min(from, pos); to = Math.max(to, pos + del.length) + ins.length - del.length; }
-      b.pt = Ed.undoPoint(b, cursors.after.positions[0].pt, Math.min(from, b.pt), from, to);
+      const now = b.rope.slice(from, to), old = OT.apply(now, OT.invert(ops).map(([pos, del, ins]): EdOTOp => [pos - from, del, ins]));
+      b.pt = Ed.undoPoint(b, undo ? cursors.after.positions[0].pt : undefined, Ed.firstChange(b.rope, from, String(old), now), from, to);
       H.clampPoint?.(b);
     }
   }
@@ -1371,6 +1375,76 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
     applied++;
   }
 }
+/* The undo or redo of a step of a macro is its own edits reversed, as long as nothing else has happened to the text: then
+   it need not be brought through the history, which would take a time that grows with the steps after it. BATCHES has the
+   edits of a step, the last batch first. */
+const PLAIN_OPS = 128;
+function plainStep(b: SyncBuffer, group: SharedGroup, batches: EdOTOp[][], undo: boolean): SharedStep {
+  const g = ++groupCount, r = b.rope, saved = group.cursors, nothing: SharedStep = { ops: [], tag: null, partial: null };
+  let op = OT.fromOps([], r.length);
+  for (const ops of batches) op = OT.compose(op, OT.fromOps(OT.invert(ops.filter(([, del, ins]) => del !== ins)), op.targetLen));
+  const ops = OT.toOps(op, r);
+  if (!ops.length) return nothing;
+  let s = r.length, e = 0, grown = 0;
+  for (const [pos, del, ins] of ops) { s = Math.min(s, pos); e = Math.max(e, pos + del.length - grown); grown += ins.length - del.length; }
+  if (!grown) {
+    const text = r.slice(s, e);
+    if (OT.apply(text, ops.map(([pos, del, ins]): EdOTOp => [pos - s, del, ins])) === text) return nothing;
+  }
+  return { ops, tag: undo ? { g, of: group.key } : { g, re: group.key }, partial: null,
+    cursors: saved && { before: rebaseCursors(saved.after, []), after: rebaseCursors(saved.before, []), one: saved.one } };
+}
+/* The steps from the current one towards TO that plainStep may take: they are the end of the history, each is there from
+   its beginning, and no edit has come from edwind since it was begun. */
+function plainSteps(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean) {
+  const steps = new Map<SharedGroup, EdOTOp[][]>(), { tree, historyEpoch } = b.sync, { hist } = b;
+  const pending = b.inflight ? [b.inflight, ...b.queue] : b.queue;
+  let i = hist.length + pending.length;
+  const batch = () => (i > hist.length ? pending[i - hist.length - 1] : hist[i - 1]?.cid === sync.cid ? hist[i - 1] : undefined);
+  for (let n = tree.current; n !== to;) {
+    if (!undo) n = n.preferred!;
+    const group = undo ? n.data.group : n.data.inverse;
+    if (undo) n = n.parent!;
+    if (!group) continue; // it changed nothing
+    const batches: EdOTOp[][] = [];
+    let ops = 0;
+    for (let q = batch(); q?.undo?.g === group.key; q = batch()) { batches.push(q.ops); ops += q.ops.length; i--; }
+    if (!batches.length || ops > PLAIN_OPS || group.epoch !== historyEpoch || group.from !== null && hist[i]?.ver !== group.from) break;
+    steps.set(group, batches);
+  }
+  return steps;
+}
+async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean, abort: { readonly aborted: boolean }) {
+  const s = b.sync, { tree, stopped } = s;
+  // A walk that C-g stopped goes on, if the text is still the one it left.
+  const plain = stopped?.at === tree.current && stopped.ver === b.ver && stopped.undo === undo ? stopped.plain : plainSteps(b, to, undo);
+  s.stopped = undefined;
+  let version = b.ver;
+  E.noUndo = true;
+  for (let until = performance.now() + 8; tree.current !== to;) {
+    checkHistoryMove(b);
+    Ed.checkRO(b);
+    const node = undo ? tree.current : tree.current.preferred!, group = undo ? node.data.group : node.data.inverse;
+    if (undo && !groupAvailable(b, group)) signal('user-error', 'Only the last part of the macro can be undone');
+    const batches = group && b.ver === version && group.epoch === s.historyEpoch && plain.get(group);
+    if (batches) {
+      const step = plainStep(b, group, batches, undo);
+      version += step.ops.length;
+      applySharedStep(b, { node, undo }, step);
+    } else {
+      shortSharedMove(b, { node, undo }); // and so are the steps after it, since b.ver has moved on
+    }
+    if (performance.now() < until) continue;
+    const at = tree.current;
+    await nextSharedTurn();
+    if (abort.aborted) {
+      if (b.ver === version) s.stopped = { at, ver: version, undo, plain };
+      L.quit(true);
+    }
+    if (!b.shared || b.sync !== s || s.tree !== tree || tree.current !== at) signal('user-error', `${undo ? 'Undo' : 'Redo'} stopped: the history changed`);
+    until = performance.now() + 8;
+  }
+}
 function undoShared(b: SyncBuffer) {
   checkHistoryMove(b);
   Ed.checkRO(b);
@@ -1408,6 +1482,11 @@ globalThis.EdSharedHistory = {
     return plan.text;
   },
   checkout: (buffer, id, abort) => checkoutShared(buffer as SyncBuffer, id, abort),
+  macro(b, undo) {
+    const { tree } = (b as SyncBuffer).sync;
+    return undo && !groupAvailable(b as SyncBuffer, tree.current.data.group) ? null : tree.macro(undo); // edwind has older ones
+  },
+  walk: (b, to, undo, abort) => walkShared(b as SyncBuffer, to as UndoNode<SharedEdge>, undo, abort),
 };
 
 /* ---------- meta, anchors (R9.12), presence (R9.13) ---------- */

@@ -5632,7 +5632,7 @@ async function withKeyOrigin<T>(read: () => Promise<T>): Promise<T> {
 }
 
 const SENTINEL = '\u0000end-of-keys';
-type MacroFrame = { keys: string[]; at: number; left: number };
+type MacroFrame = { keys: string[]; at: number; left: number; run: number };
 let queue: (EdQueuedKey & { macro?: MacroFrame })[] = [];
 // Keep physical typeahead until the user returns to its frame, without selecting
 // that frame to run background commands. Macros, prompt answers and stale targets
@@ -5986,12 +5986,25 @@ function pushSentinel(keys: string[]) {
 }
 // Each iteration owns exactly the register's keys. Only a dispatcher at a command boundary
 // may finish the frame; a character, motion, prefix or label reader cannot borrow the next key.
+let macroRuns = 0;
+/* RUN: of the macro whose keys are typed from now on. An insertion that goes on after the macro is another step. */
+function setMacroRun(run?: number) {
+  if (run === E.macroRun) return;
+  flushPendingUndo(E.current);
+  hooks.endInsertGroup?.(E.current);
+  E.macroRun = run;
+}
 function replayMacro(keys: string[], count: number) {
   if (!keys.length || count <= 0 || globalThis.EdCursors?.secondary()) return;
   const tangleInput = replayRecipe ?? captureRecipeInput();
   queue.unshift({ k: '', real: false, frame: E.frame, generation: dispatchingParkedInput?.generation ?? selectionGeneration,
-    resumed: dispatchingParkedInput?.resumed, tangleInput, macro: { keys, at: 0, left: count } });
+    resumed: dispatchingParkedInput?.resumed, tangleInput, macro: { keys, at: 0, left: count, run: E.macroRun ?? ++macroRuns } });
   wakeUp();
+}
+/* The next key, if it is one typed again (a count, ., a macro) and already known. */
+function nextReplayedKey() {
+  const it = queue[0], k = it?.macro ? it.macro.keys[it.macro.at] : it?.real === false ? it.k : undefined;
+  return k === SENTINEL ? undefined : k;
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
@@ -6076,6 +6089,8 @@ async function nextKey(opts?: KeyReadOpts) {
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       if (it.commandOrigin) it.commandPoint = E.current.pt;
+      if (macro) setMacroRun(macro.run);
+      else if (it.real) setMacroRun(); // keys that a command of the macro types again are of its run
       check?.(it.k);
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
@@ -6089,6 +6104,7 @@ async function nextKey(opts?: KeyReadOpts) {
       E.idle = true;
       for (const r of idleWaiters.splice(0)) r();
     }
+    setMacroRun();
     keyReader = reader;
     await new Promise<void>(r => { wake = r; });
     if (keyReader === reader) keyReader = null;
@@ -6812,7 +6828,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
     tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
-      cursors: before.cursors && after ? { before: before.cursors, after } : undefined });
+      cursors: before.cursors && after ? { before: before.cursors, after } : undefined }, timerActive ? undefined : E.macroRun);
   }
   let units = before.cursorUnits ?? 0;
   if (!captured) for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units = undoEntryUnits(units, e); }
@@ -6961,6 +6977,13 @@ function checkoutLinked(link: WorkspaceLink, undo: boolean, abort?: { readonly a
   publishWorkspace(members.map(m => m.plan), () => { for (const m of members) m.check(); }, undefined, replay,
     () => { for (const m of members) m.move(); });
 }
+/* The first character that differs since OLD at S became NOW in the text R; text only put back or only taken out is where it was. */
+function firstChange(r: Rope, s: number, old: string, now: string) {
+  const grown = now.length - old.length, end = old && now ? Math.min(r.length, r.length - grown) : s;
+  let p = s;
+  while (p < end && (p < s + old.length ? old.charCodeAt(p - s) : r.charCodeAt(p + grown)) === r.charCodeAt(p)) p++;
+  return excerptGap(r, p) ? p : p - 1;
+}
 /* Where the undo of a change from S to E puts point: back at ORIGIN, where it was before the command, if that is on a
    line of the change or next to one; else at the change itself, so that one out of sight is shown. */
 function undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number) {
@@ -7025,14 +7048,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
-    // Go to the first character that differs; text only put back or only taken out is where it was.
-    const len = r.length, end = oldMid && text ? Math.min(oldLen, len) : pre, oe = oldLen - suf;
-    while (point < end) {
-      const before = point < oe ? oldMid.charCodeAt(point - pre) : r.charCodeAt(point - oldLen + len);
-      if (before !== r.charCodeAt(point)) break;
-      point++;
-    }
-    if (!excerptGap(r, point)) point--;
+    point = firstChange(r, pre, oldMid, text);
   }
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
@@ -7519,6 +7535,13 @@ globalThis.EdHistory = {
     return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
   },
   checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id, undefined, abort)),
+  macro(b, undo) {
+    if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.macro(b, undo);
+    const { tree } = localTree(b), macro = tree.macro(undo);
+    if (!macro) return null;
+    const { up, down } = tree.path(macro.to);
+    return up.some(n => n.data.link) || down.some(n => n.data.link) ? null : macro; // a linked edit is undone alone
+  },
 };
 
 /* ---------- the command loop ---------- */
@@ -9570,11 +9593,11 @@ globalThis.Ed = {
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, firstChange, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; }, get inCommand() { return E.cmdSeq === commandStep; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

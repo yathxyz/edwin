@@ -1552,6 +1552,7 @@ interface EdState {
   /* set by editor-core as it runs */
   /* who makes the edit being applied: local, remote, server, agent, disk */
   editOrigin: string;
+  macroRun?: number; // of the macro (@) whose keys are typed now, the outermost one
   avy?: { win: EdWindow; labels: Map<number, string> } | null;
   /* the line pulse-momentary-highlight lights: buffer B, line start LS, since T */
   pulse?: { b: EdBuffer; ls: number; t: number } | null;
@@ -1703,6 +1704,7 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
+  endInsertGroup?: (b: EdBuffer) => void; // what is typed on is another step
   cancelStaleFenceModal?: () => boolean;
   finishFenceModal?: (view: EdBuffer, owner: EdBuffer, accepted: boolean, selection?: EdBuffer['lastVisual']) => void;
   sexpEnd?: ((b: EdBuffer) => number) | null;
@@ -2137,6 +2139,7 @@ interface EdApi {
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
+  firstChange(r: Rope, s: number, old: string, now: string): number;
   undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
@@ -2165,6 +2168,8 @@ interface EdApi {
   posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
+  /** The next key, if it is one typed again (a count, ., a macro) and already known. */
+  nextReplayedKey(): string | undefined;
   whenIdle(): Promise<void>;
   frameRender(): void;
   windowState(w: EdWindow): EdWindowState;

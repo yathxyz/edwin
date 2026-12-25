@@ -1279,24 +1279,40 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
   });
 
 /* ---------- undo, marks and jumps ---------- */
-CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
+/* One u or C-r: a step, or all steps of a macro. For a key of that macro each of its commands is a step. */
+function historyStep(b: EdBuffer, undo: boolean): void | Promise<void> {
+  const macro = b.excerpt || b.excerptList ? null : EdHistory.macro(b, undo);
+  if (!macro || macro.run === E.macroRun) return void (undo ? Ed.undoStep(b) : Ed.redoStep(b));
+  const { to, run } = macro, done = () => { if (undo && to.run === run) Ed.message('Only the last part of the macro can be undone'); };
+  if (!b.shared) {
+    const last = undo ? to.preferred! : to.parent!; // the step at the end is taken alone, for the cursor
+    void EdHistory.checkout(b, last.id);
+    undo ? Ed.undoStep(b) : Ed.redoStep(b);
+    return done();
+  }
+  const abort = { aborted: false }, off = Ed.onForegroundQuit(() => abort.aborted = true, E.frame ?? E.implicit), { ver } = b;
+  return globalThis.EdSharedHistory!.walk(b, to, undo, abort).finally(off)
+    .then(() => (undo && b.ver === ver ? historyStep(b, true) : done())); // like a single u, past what changed nothing
+}
+function historySteps(b: EdBuffer, undo: boolean, count: number): SchemeValue | Promise<SchemeValue> {
+  while (count-- > 0) {
+    const long = historyStep(b, undo);
+    if (long) return long.then(() => { clampNormal(b); return historySteps(b, undo, count); });
+    if (!b.excerptList) clampNormal(b); // now, as the next step may be refused
+  }
+  return false;
+}
+CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes. A macro is one change.', ([n]: SchemeValue[]) => {
   const b = cur(), visual = changedVisual;
   const undone = visual?.b === b && visual.ver === b.ver;
-  for (let k = 0; k < optNum(n, 1); k++) {
-    Ed.undoStep(b);
-    if (!b.excerptList) clampNormal(b); // now, as the next step may be refused
-  }
-  if (undone && b.rope.length === visual.length) for (const [k, line, col] of visual.ends) b.marks[k] = lineStartOf(b.rope, line) + col;
-  return false;
+  const finish = () => {
+    if (undone && b.rope.length === visual.length) for (const [k, line, col] of visual.ends) b.marks[k] = lineStartOf(b.rope, line) + col;
+    return false;
+  };
+  const done = historySteps(b, true, optNum(n, 1));
+  return done instanceof Promise ? done.then(finish) : finish();
 });
-CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => {
-  const b = cur();
-  for (let k = 0; k < optNum(n, 1); k++) {
-    Ed.redoStep(b);
-    if (!b.excerptList) clampNormal(b); // now, as the next step may be refused
-  }
-  return false;
-});
+CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes. A macro is one change.', ([n]: SchemeValue[]) => historySteps(cur(), false, optNum(n, 1)));
 type JumpPoint = Omit<EdJumpEntry, 'marker'> & { marker: Pick<EdMarker, 'buffer' | 'pos'> };
 function inaccessibleJump(): never { return signal('user-error', 'Jump target is not accessible'); }
 function checkedJumpGap(b: EdBuffer, p: number) {

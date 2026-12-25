@@ -7,6 +7,8 @@ interface UndoNode<T> {
   at: number;
   data: T;
   units: number;
+  /** The run of a macro (@) that made the step. Its steps are one for u and C-r. */
+  run?: number;
   /** Position in retained preorder, depth and number of branching ancestors. */
   ordinal: number;
   depth: number;
@@ -29,7 +31,9 @@ interface UndoTree<T> {
   find(id: number): UndoNode<T> | undefined;
   nodes(): UndoNodeInfo[];
   entries(attached: () => boolean): UndoMetadataCursor;
-  append(data: T): UndoNode<T>;
+  append(data: T, run?: number): UndoNode<T>;
+  /** Where u, or C-r, goes if its next step is one of a macro: past all the steps of that run which are left. */
+  macro(undo: boolean): { to: UndoNode<T>; run: number } | null;
   /** Put a step with DATA between NODE, the current state or one before it, and its parent. */
   insert(node: UndoNode<T>, data: T): void;
   move(node: UndoNode<T>): void;
@@ -43,17 +47,22 @@ interface HistoryAccess {
   current(b: EdBuffer): number;
   text(b: EdBuffer, id: number): Promise<string>;
   checkout(b: EdBuffer, id: number, abort?: { readonly aborted: boolean }): void | Promise<void>;
+  macro(b: EdBuffer, undo: boolean): { to: UndoNode<unknown>; run: number } | null;
 }
 declare var EdHistory: HistoryAccess;
-declare var EdSharedHistory: HistoryAccess | undefined;
+declare var EdSharedHistory: HistoryAccess & {
+  /** To TO, a step of the tree at a time: other writers can go on. */
+  walk(b: EdBuffer, to: UndoNode<unknown>, undo: boolean, abort: { readonly aborted: boolean }): Promise<void>;
+} | undefined;
 type HistoryReplayOp = [pos: number, del: number, ins: string];
 declare var replayHistory: (text: string, ops: HistoryReplayOp[]) => Promise<string>;
-declare var EdUndoTree: new <T>(data: T, forgetEdge: (data: T) => void) => UndoTree<T>;
+declare var EdUndoTree: new <T>(data: T, forgetEdge: (data: T) => void, steps?: number) => UndoTree<T>;
 (function () {
 'use strict';
 let next = 0;
 const STATES = 501, UNITS = 32 * 1024 * 1024;
 const info = (n: UndoNode<unknown>): UndoNodeInfo => ({ id: n.id, parent: n.parent?.id ?? null, preferred: n.preferred?.id ?? null, at: n.at });
+const starts = (n: UndoNode<unknown>) => Number(n.run === undefined || n.parent?.run !== n.run);
 class Tree<T> implements UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
@@ -62,9 +71,12 @@ class Tree<T> implements UndoTree<T> {
   private base = 0;
   private generation = 0;
   private units = 0;
+  private states = 1; // the steps of a macro are one
   private forgetEdge: (data: T) => void;
-  constructor(data: T, forgetEdge: (data: T) => void) {
+  private steps: number;
+  constructor(data: T, forgetEdge: (data: T) => void, steps = Infinity) {
     this.forgetEdge = forgetEdge;
+    this.steps = steps;
     this.current = this.root = this.make(null, data);
     this.order.push(this.root);
   }
@@ -105,8 +117,10 @@ class Tree<T> implements UndoTree<T> {
       n.lane = n.parent ? n.parent.lane + Number(n.parent.children.length > 1) : 0;
     }
   }
-  append(data: T) {
+  append(data: T, run?: number) {
     const n = this.make(this.current, data);
+    n.run = run;
+    this.states += starts(n);
     this.current.children.push(n);
     if (this.order.at(-1) === this.current) this.order.push(n);
     else {
@@ -124,7 +138,9 @@ class Tree<T> implements UndoTree<T> {
     n.at = node.at;
     parent.children[parent.children.indexOf(node)] = n;
     parent.preferred = n;
+    this.states += 1 - starts(node);
     n.children.push(node); n.preferred = node; node.parent = n;
+    this.states += starts(node);
     const start = node.ordinal - this.base;
     this.order.splice(start, 0, n);
     let i = start + 1;
@@ -149,6 +165,14 @@ class Tree<T> implements UndoTree<T> {
     down.reverse();
     return { up, down };
   }
+  macro(undo: boolean) {
+    let n = undo ? this.current : this.current.preferred;
+    const run = n?.run;
+    if (!n || run === undefined || undo && !n.parent) return null;
+    if (undo) while (n.run === run && n.parent) n = n.parent;
+    else while (n.preferred?.run === run) n = n.preferred;
+    return { to: n, run };
+  }
   addWeight(units: number) {
     this.current.units += units; this.units += units;
     this.limit();
@@ -160,11 +184,12 @@ class Tree<T> implements UndoTree<T> {
   }
   private drop(n: UndoNode<T>) {
     for (const child of n.children) this.drop(child);
+    this.states -= starts(n);
     this.release(n);
     this.index.delete(n.id);
   }
   private limit() {
-    while (this.index.size > STATES || this.units > UNITS) {
+    while (this.states > STATES || this.index.size > this.steps || this.units > UNITS) {
       const old = this.root, keep = old.preferred;
       if (!keep || keep === this.current && old.children.length === 1) return;
       const other = old.children.find(child => child !== keep);
@@ -177,7 +202,9 @@ class Tree<T> implements UndoTree<T> {
         continue;
       }
       this.index.delete(old.id);
+      this.states -= 1 + starts(keep);
       this.release(keep); keep.parent = null; this.root = keep;
+      this.states++;
       this.order.shift(); this.base++; this.generation++;
     }
   }
