@@ -26,6 +26,8 @@ Ed.onFrameEvent(ev => { if (ev.type === 'input-target-invalidated') insertOrigin
 /* The size of the Visual selection a change was made on, to select it again on repeat. */
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number; toEol: boolean }
 const visualToEol = new WeakSet<EdBuffer>();
+/* The selection that evil-select-region made; it holds what it was told to, also the final newline. */
+let selectedRegion: { b: EdBuffer; mark: number; pt: number } | null = null;
 /* The last change, for dot repeat (E.dotLast). */
 interface EvilDot { vis: EvilVisShape | null; keys: string[]; count: number | null; reg: string | null }
 
@@ -725,7 +727,8 @@ function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
   const whole = editing && b.visual === 'line' && listWholeLines(b, first, last);
   const r: EdRange = whole ? [...whole, 'line'] : visualBounds(b);
   // v$ on the last line stops before the final newline: there is no next line to join.
-  if (b.visual === 'char' && r[1] === (b.restriction?.e ?? b.rope.length) && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
+  const told = selectedRegion?.b === b && selectedRegion.mark === b.mark && selectedRegion.pt === b.pt;
+  if (!told && b.visual === 'char' && r[1] === (b.restriction?.e ?? b.rope.length) && r[1] > r[0] && b.rope.at(r[1] - 1) === '\n')
     r[1] = Math.max(r[0], Ed.physicalContentEnd(b.rope, r[1] - 1));
   if (exit) setState(b, 'normal');
   return r;
@@ -767,6 +770,7 @@ function exitVisual(b: EdBuffer) {
 }
 function enterVisual(b: EdBuffer, type: EvilVisualType) {
   const st = stateOf(b);
+  selectedRegion = null;
   if (type === 'block' || st !== 'visual') visualToEol.delete(Ed.inlineSource(b) ?? b);
   if (st === 'visual') {
     if (b.visual === type) { setState(b, 'normal'); return; }
@@ -1433,6 +1437,7 @@ D('evil-select-region', 'BEG END', 'Select the text from BEG to END in character
   const b = cur(); const beg = num(s) - 1, end = Math.max(beg, num(e) - 2);
   if (stateOf(b) !== 'visual') { b.mark = beg; b.pt = end; b.markActive = true; b.visual = 'char'; setState(b, 'visual'); }
   else { b.mark = beg; b.pt = end; b.visual = 'char'; }
+  selectedRegion = { b, mark: beg, pt: end };
   E.keepMark = true; return false;
 });
 D('evil--jump-item', '', 'Position of the bracket matching the first bracket at or after point on this line, or nil.', () => {

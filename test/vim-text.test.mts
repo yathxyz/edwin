@@ -447,6 +447,12 @@ test('J and gJ on a block take its empty last line along', async () => {
   await check('a\nb\n\nc\n', [1, 0], 'C-v j J', { text: 'a b\n\nc\n' });
 });
 
+test('SPC v up to the last line takes its line break along, as on any other line', async () => {
+  await check('one\ntwo\n', [2, 0], 'SPC v SPC v d', { text: 'one\n' });
+  await check('one\ntwo\n', [1, 0], 'SPC v SPC v d', { text: 'two\n' });
+  await check('one\ntwo\n', [2, 0], 'SPC v SPC v ESC v $ d', { text: 'one\ntw\n' });
+});
+
 test('V p over every line puts no empty line above and keeps the final newline', async () => {
   await check('one\n', [1, 0], 'V p', { text: 'before\n', at: [1, 0], reg: 'one\n' });
   await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
