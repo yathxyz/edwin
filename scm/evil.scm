@@ -577,8 +577,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
   "Move past the end of the COUNTth paragraph (})."
   #:jump
   (dotimes (_ (or count 1))
-    (while (and (not (eobp)) (evil--empty-line?)) (forward-line 1))
-    (while (and (not (eobp)) (not (evil--empty-line?))) (forward-line 1))))
+    (while (and (not (eobp)) (evil--blank-line?)) (forward-line 1))
+    (while (and (not (eobp)) (not (evil--blank-line?))) (forward-line 1))))
 
 (evil-define-motion (evil-backward-paragraph count)
   "Move before the start of the COUNTth previous paragraph ({)."
@@ -586,9 +586,8 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (when (bobp) (signal 'beginning-of-buffer))
   (dotimes (_ (or count 1))
     (beginning-of-line)
-    (when (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
-    (while (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
-    (while (and (not (bobp)) (not (evil--empty-line?))) (forward-line -1))))
+    (while (and (not (bobp)) (evil--blank-line?)) (forward-line -1))
+    (while (and (not (bobp)) (not (evil--blank-line?))) (forward-line -1))))
 
 (define (evil--screen-line edge count)
   (let* ((rows (window-visible-line-ranges)) (size (length rows))

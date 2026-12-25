@@ -503,6 +503,24 @@ const CAUSES: Record<string, Row[]> = {
     ['ab. c‸d. ef gh. ij', 'v 3 i s · y', 'ab. ‸cd. ef gh. ij', { register: ['"', ['cd. ef gh.', 'char']] }],
     ['ab. c‸d. ef gh. ij', 'y i s · w · .', 'ab. cd‸. ef gh. ij', { register: ['"', ['cd.', 'char']] }],
   ],
+  '} and { stop at a line with only blanks': [
+    ['ab⏎ ‸ ⏎cd⏎⏎ef⏎', '}', 'ab⏎  ⏎cd⏎‸⏎ef⏎'],
+    ['ab⏎  ⏎ ‸ ⏎cd⏎', '{', '‸ab⏎  ⏎  ⏎cd⏎'],
+    ['‸ab⏎ ', '}', 'ab⏎‸ '],
+    ['ab⏎  ⏎c‸d⏎ef⏎  ⏎', 'd i p', 'ab⏎  ⏎ ‸ ⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+    ['ab⏎  ⏎c‸d⏎ef⏎  ⏎gh⏎', 'd a p', 'ab⏎  ⏎‸gh⏎', { register: ['"', ['cd\nef\n  \n', 'line']] }],
+    ['ab⏎⏎‸cd⏎ef⏎⏎gh⏎', 'v } · y', 'ab⏎⏎‸cd⏎ef⏎⏎gh⏎', { register: ['"', ['cd\nef\n\n', 'char']] }],
+  ],
+  '} and { stop at a line with only blanks (Evil; Neovim differs)': [
+    ['‸ab⏎  ⏎cd⏎', '}', 'ab⏎‸  ⏎cd⏎'],
+    ['ab⏎  ⏎c‸d⏎', '{', 'ab⏎‸  ⏎cd⏎'],
+    ['‸ab⏎  ⏎cd⏎', 'd }', ' ‸ ⏎cd⏎', { register: ['"', ['ab\n', 'line']] }],
+    ['ab⏎  ⏎c‸d⏎', 'd {', 'ab⏎‸d⏎', { register: ['"', ['  \nc', 'char']] }],
+    ['‸ab⏎  ⏎cd⏎ ⇥ ⏎ef⏎', '2 }', 'ab⏎  ⏎cd⏎‸ ⇥ ⏎ef⏎'],
+    ['ab⏎⏎  ⏎cd⏎  ⏎⏎e‸f⏎', '2 {', 'ab⏎⏎‸  ⏎cd⏎  ⏎⏎ef⏎'],
+    ['  ⏎  ⏎c‸d⏎', '{', '  ⏎‸  ⏎cd⏎'],
+    ['‸ab⏎  ⏎', '}', 'ab⏎‸  ⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
