@@ -13,9 +13,20 @@
 - `:99` goes to the last line when there are fewer, and `:20p` goes to the line it shows.
 - The list of keys after a prefix has letters first.
 
+**Files and edwind**
+
+- When edwind's list of buffers is damaged, edwind starts all the same: it puts the file aside, says where, and reads your buffers from
+  their journals. It refused to start.
+- After a full disk, a buffer without a file takes edits again by itself, and a failed autosave is tried again, both within half a
+  minute.
+- A `storage.json` that is a symbolic link stays one.
+- Renaming to another file system says what to do instead.
+
 **Everyday**
 
 - `edwin-front --local` stops cleanly also when it is stopped right after it has printed its link.
+- A browser on a slow connection is no longer closed while data still arrives.
+- Timers more than 24 days ahead no longer go off at once.
 
 ## 0.31.0
 
