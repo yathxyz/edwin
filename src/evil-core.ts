@@ -811,16 +811,20 @@ D('evil--left-selection-start', '', 'Start of the selection this command took fr
   const b = cur();
   return leftVisual?.b === b && b.marks['<']! + 1;
 });
-D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE, a list (BEG END TYPE [ALONE]); with ALONE, select RANGE only. Return RANGE.', ([r]: SchemeValue[]) => {
+D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE, a list (BEG END TYPE [ALONE]); with ALONE, pair or string, select RANGE only. Return RANGE.', ([r]: SchemeValue[]) => {
   const b = cur(), a = arr(r);
   if (stateOf(b) !== 'visual' || a.length < 2) return r;
   let s = (a[0] as number) - 1, e = (a[1] as number) - 1;
   const type = a[2] instanceof Sym ? a[2].name : 'exclusive';
-  /* The selection takes the object's type, so a( from linewise Visual selects the list, not its lines. */
-  b.visual = type === 'line' ? 'line' : 'char';
+  const alone = a[3] instanceof Sym ? a[3].name : null;
+  if (e <= s && alone) return r; // nothing between the two
+  /* The selection takes the object's type, so a( from linewise Visual selects the list, not its lines. As in Vim a
+     word or a string leaves a block a block. */
+  if (type === 'line') b.visual = 'line';
+  else if (b.visual === 'line' || alone === 'pair') b.visual = 'char';
   if (e <= s) return r;
   const single = b.mark === b.pt, backward = b.pt < b.mark!;
-  if (!single && a.length < 4) { s = Math.min(s, b.mark!, b.pt); e = Math.max(e, graphemeEdge(b, Math.max(b.mark!, b.pt), true)); }
+  if (!single && !alone) { s = Math.min(s, b.mark!, b.pt); e = Math.max(e, graphemeEdge(b, Math.max(b.mark!, b.pt), true)); }
   const first = graphemeEdge(b, s, false), last = graphemeEdge(b, Math.max(s, e - 1), false);
   [b.mark, b.pt] = backward ? [last, first] : [first, last]; E.keepMark = true;
   return r;

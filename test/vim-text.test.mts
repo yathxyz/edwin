@@ -458,3 +458,18 @@ test('V p over every line puts no empty line above and keeps the final newline',
   await check('one\ntwo\n', [2, 0], 'y y V k p', { text: 'two\n', at: [1, 0] });
   await check('one', [1, 0], 'V p', { text: 'before' });
 });
+
+test('a word or a string leaves a Visual block a block, and an empty pair leaves it alone', async () => {
+  const visual = async (text: string, at: [number, number], keys: string, end: [number, number]) => {
+    const b = await check(text, at, keys, { text, at: end });
+    const got = [b.visual, b.mark];
+    await ed.keys('ESC');
+    return got;
+  };
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 1], 'C-v i w', [1, 1]), ['block', 0]);
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 1], 'C-v j i w', [2, 2]), ['block', 1]);
+  assert.deepEqual(await visual('aa bb\ncc dd\n', [1, 0], 'C-v j a w', [2, 2]), ['block', 0]);
+  assert.deepEqual(await visual('"ab" c\n', [1, 2], 'C-v i "', [1, 2]), ['block', 1]);
+  assert.deepEqual(await visual('()\n', [1, 0], 'C-v i (', [1, 0]), ['block', 0]);
+  assert.deepEqual(await visual('()\n', [1, 0], 'V i (', [1, 0]), ['line', 0]);
+});

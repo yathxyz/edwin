@@ -221,6 +221,11 @@ const CAUSES: Record<string, Row[]> = {
     ['‸x (ab) y⏎', 'v · l · l · l · i (', 'x (a‸b) y⏎', { state: 'visual-char', mark: 3 }],
     ['‸x "ab" y⏎', 'v · l · i "', 'x "a‸b" y⏎', { state: 'visual-char', mark: 3 }],
   ],
+  'visual block: a pair makes it characters, a paragraph lines': [
+    ['(a‸b) c⏎', 'C-v · i (', '(a‸b) c⏎', { state: 'visual-char', mark: 1 }],
+    ['(a‸b) c⏎', 'C-v · a (', '(ab‸) c⏎', { state: 'visual-char', mark: 0 }],
+    ['a‸a⏎⏎b⏎', 'C-v · a p · d', '‸b⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
