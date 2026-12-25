@@ -260,6 +260,19 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev('(hash-table->alist wt)'), '((1 . one))');
   });
 
+  test('a hash table walk visits the entries there were when it began', () => {
+    for (const walk of ['(hash-table-walk h f)', '(hash-for-each f h)', '(hash-map->list f h)']) {
+      assert.equal(ev(`(let* ((h (make-equal-hash-table)) (seen '())
+                              (f (lambda (k v)
+                                   (set! seen (cons k seen))
+                                   (if (> k 9) (error "visits a new entry"))
+                                   (hash-table-set! h (+ k 2) v))))
+                         (hash-table-set! h 0 'a) (hash-table-set! h 1 'b)
+                         ${walk}
+                         (list (reverse seen) (hash-table-count h)))`), '((0 1) 4)', walk);
+    }
+  });
+
   test('equal hash tables use structural keys, including through updates and copies', () => {
     assert.equal(ev(`(let* ((a (list "x" (vector 2))) (b (list "x" (vector 2)))
                             (t (make-equal-hash-table)) (identity (make-strong-eqv-hash-table)))
