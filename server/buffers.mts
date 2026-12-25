@@ -253,7 +253,7 @@ export class SBuf {
     if (this.autosave) clearTimeout(this.autosave);
     this.autosave = setTimeout(() => {
       this.autosave = null;
-      if (this.modified && !this.readOnly && !this.diskChanged && !this.requiresExplicitSave)
+      if (this.modified && !this.readOnly && !this.diskChanged && !this.requiresExplicitSave && this.owner.autosaves(this))
         this.owner.save(this, undefined, { automatic: true }).catch(e => {
           if (e.code === 'stale_base') return;
           this.owner.log.warn('autosave', { buf: this.id, error: e.code || e.message });
@@ -452,6 +452,7 @@ export class Buffers {
         if (sb) this.index.set(sb.indexEntry());
       } catch (err) { this.log.error('reload', { jid, error: err.message }); }
     }
+    this.index.rebuilt();
   }
   private async reloadOne(jid: string, e?: IndexEntry, skip?: (e: Pick<IndexEntry, 'id' | 'file'>) => boolean): Promise<SBuf | undefined> {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');

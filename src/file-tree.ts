@@ -219,7 +219,7 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
       try { t.rename(src, to, listed); }
       catch (e) {
         const why = (e as Error).message; // the system's words, Unix or Windows
-        signal('file-error', /cross-device link|different disk drive/.test(why) ? 'Cannot rename to another file system; copy it, then delete it' : why);
+        signal('file-error', /cross-device link|different disk drive/i.test(why) ? 'Cannot rename to another file system; copy it, then delete it' : why);
       }
       for (const [b, spelled, now] of open) {
         const old = b.file!, file = trueName(spelled) === now ? spelled : now;

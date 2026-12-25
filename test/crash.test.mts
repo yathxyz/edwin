@@ -133,6 +133,23 @@ for (const [damage, text] of [['empty', ''], ['cut', '{"format":1,"buffers":[{"j
     assert.deepEqual(fs.readdirSync(state).filter(f => f.startsWith('index.json.')), aside); assert.doesNotMatch(child.logs, /error reload .*index\.json/);
   });
 
+test('edwind killed while it replaces a damaged index reads every journal again', async t => {
+  const dir = makeDir(), index = path.join(dir.dirs.state, 'index.json'), empty = 'name:empty';
+  let child = await startEdwind(dir);
+  t.after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello(); await a.open(empty, { create: true });
+  await stopEdwind(child, 'SIGKILL');
+  fs.writeFileSync(index, '{');
+  child = await startEdwind(dir, { env: { EDWIND_FAULT: 'skip-index-timer' } });
+  await stopEdwind(child, 'SIGKILL');
+  assert.equal(fs.readFileSync(index, 'utf8'), '{');
+  child = await startEdwind(dir);
+  const b = new EditClient(dir.cfg.socket); await b.connect(); await b.hello();
+  assert.equal((await b.open(empty)).error, null);
+  b.close(); await stopEdwind(child);
+  assert.equal(JSON.parse(fs.readFileSync(index, 'utf8')).buffers.length, 1);
+});
+
 test('an index of a newer edwind still refuses the start, and stays as it is', async t => {
   const dir = makeDir(), index = path.join(dir.dirs.state, 'index.json'), newer = '{"format":99,"rows":{}}';
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
