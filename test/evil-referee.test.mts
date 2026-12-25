@@ -335,6 +335,19 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a b a b a b⏎', 'd 2 f b', '‸ a b⏎', { register: ['"', ['a b a b', 'char']] }],
     ['‸ab ab ab⏎', '3 / a b RET', '‸ab ab ab⏎'],
   ],
+  'n goes on from a match at the end of a line': [
+    ['‸(a⏎⏎', '/ $ RET · n', '(a⏎‸⏎'],
+    ['‸(a⏎⏎', '/ $ RET', '(‸a⏎⏎'],
+    ['‸ab⏎cd⏎ef⏎', '/ $ RET · n · n', 'ab⏎cd⏎e‸f⏎'],
+    ['‸ab⏎cd⏎ef', '/ ^ RET · n · n', '‸ab⏎cd⏎ef'],
+    ['‸⏎⏎⏎', '/ $ RET', '⏎‸⏎⏎'],
+    ['‸ab', '/ $ RET', 'a‸b'],
+    ['a‸b', '/ $ RET', 'a‸b'],
+    ['a‸b', '/ $ RET · n', 'a‸b'],
+    ['‸ab⏎c⏎⏎d⏎', '/ $ RET · n · n', 'ab⏎c⏎‸⏎d⏎'],
+    ['‸ab⏎cd⏎', '/ b $ RET · n', 'a‸b⏎cd⏎'],
+    ['‸a a⏎b⏎a a⏎', '/ a $ RET · n', 'a a⏎b⏎a ‸a⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });

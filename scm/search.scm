@@ -471,10 +471,22 @@
 (define (search--sample pattern low high from direction limit)
   (vector-ref (search--probe pattern low high from direction limit) 1))
 
-(define (evil--search-position pattern low high origin direction wrap?)
-  (let ((row (search--first pattern low high (+ origin direction) direction)))
+(define (evil--search-no-stop? at from)
+  "#t if Normal state would not stop at AT: after the last line break, or at the end of the line whose last character is FROM."
+  (save-excursion
+    (goto-char at)
+    (if (bolp) (and (eobp) (not (bobp)))
+        (and from (eolp) (= at (+ from 1))))))
+
+(define (evil--search-position pattern low high origin direction wrap? again?)
+  (define (first-from start)
+    (let ((row (search--first pattern low high start direction)))
+      (if (and row (evil-normal-state?) (evil--search-no-stop? (vector-ref row 0) (and again? origin)))
+          (first-from (+ (vector-ref row 0) direction))
+          row)))
+  (let ((row (first-from (+ origin direction))))
     (cond (row (cons row #f))
-          (wrap? (let ((wrapped (search--first pattern low high (if (positive? direction) low high) direction)))
+          (wrap? (let ((wrapped (first-from (if (positive? direction) low high))))
                    (and wrapped (cons wrapped #t))))
           (else #f))))
 
@@ -491,7 +503,7 @@
     (let ((pattern (search-compile text 'vim evil-ex-search-case)) (last #f) (wrapped? #f) (at (point)))
       (when remember? (evil-search-state text direction))
       (do ((i (or count 1) (- i 1))) ((<= i 0))
-        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap)))
+        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not remember?))))
           (unless candidate (user-error "E486: Pattern not found: ~a" text))
           (set! last (car candidate))
           (set! at (vector-ref last 0))
