@@ -441,7 +441,7 @@ impl<'a> Target<'a> {
             // and staging work. Creation is exclusive; replacement is not conditional.
             self.verify_parent()?;
             let approved = original.map(|meta| self.open_bound(false, meta)).transpose()?;
-            stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)?;
+            stage.publish(&self.dir, &file, self.name, original).map_err(missing_or_switched)?;
             Ok((content, approved))
         })();
         #[cfg(test)]
@@ -450,14 +450,19 @@ impl<'a> Target<'a> {
         }
         let (content, approved) = match result {
             Ok(committed) => committed,
-            Err(e) => { stage.discard(&self.dir, file)?; return Err(e) }
+            Err(e) => {
+                let discarded = stage.discard(&self.dir, file);
+                // After publication the staging directory can hold another program's file, which stays.
+                if !e.get_ref().is_some_and(|e| e.is::<PublishedError>()) { discarded?; }
+                return Err(e)
+            }
         };
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
         sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
         if let Some(approved) = approved {
-            // Ordinary replacement consumes the approved inode's sole link. This detects some
-            // races without moving aside or attempting to restore any unapproved occupant.
+            // Replacement consumes the approved inode's sole link. This detects some races where
+            // the file system cannot swap the two files.
             let prior = metadata(&approved).map_err(published("replaced entry could not be verified"))?;
             if prior.links != 0 {
                 return Err(published("destination displacement detected")(Error::other("the approved file still has a name")));
@@ -1163,6 +1168,7 @@ mod tests {
         fs::write(&path, b"visited").unwrap();
         let visit = revision(&path);
         let (target, keep) = (path.clone(), old.clone());
+        LINK_FALLBACK.set(true);
         BEFORE_REPLACE.set(Some(Box::new(move || {
             fs::rename(&target, keep).unwrap();
             fs::write(target, b"external").unwrap();
@@ -1171,6 +1177,27 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"draft");
         assert_eq!(fs::read(&old).unwrap(), b"visited");
         assert!(matches!(saved, Err(e) if e.get_ref().is_some_and(|e| e.is::<PublishedError>())));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_replacing_save_gives_a_later_file_its_name_back() {
+        let root = test_directory("replace-swap");
+        let path = root.join("note");
+        fs::write(&path, b"visited").unwrap();
+        let visit = Arc::new(revision(&path));
+        let (target, same) = (path.clone(), Arc::clone(&visit));
+        // Another editor saves the same visited version after this one's last look at it.
+        BEFORE_REPLACE.set(Some(Box::new(move || std::thread::spawn(move || {
+            write_checked_disk(&target, b"the first save", expected(&same), 1024, false, false).unwrap();
+        }).join().unwrap())));
+        let error = write_checked_disk(&path, b"the second", expected(&visit), 1024, false, false).err().unwrap();
+        assert!(!error.get_ref().is_some_and(|e| e.is::<PublishedError>()), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"the first save");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        write_checked_disk(&path, b"again", expected(&revision(&path)), 1024, false, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"again");
         fs::remove_dir_all(root).unwrap();
     }
 
