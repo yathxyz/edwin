@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
 const { ed, Ed, E, L, ev, files } = await excerptFixture({ checkedFiles: true });
+const kind = (p: string) => { const s = statSync(p, { throwIfNoEntry: false }); return s && { kind: s.isDirectory() ? 'dir' : 'file' }; };
+Ed.host.files.tree = { entry: kind, mkdir: (p: string) => mkdirSync(p, { recursive: true }) };
 ev('(global-auto-revert-mode 0)');
 function visit(file: string) {
   const b = L.call('find-file', [file]); Ed.setWindowBuffer(b); ev('(evil-emacs-state)');
@@ -146,4 +148,35 @@ test('a later dirty generation revokes dispatch and a delayed receipt cannot mar
     assert.ok(b.modified);
     assert.equal(readFileSync(file, 'utf8'), dispatched ? 'local original' : 'original');
   }
+});
+
+test('a file in a directory that does not exist is visited as new, and saving asks before it makes the directory', async () => {
+  const file = files.resolve('nodir/deeper/new.txt'), dir = files.resolve('nodir');
+  for (const command of ['find-file', 'evil-edit']) {
+    L.call(command, command === 'find-file' ? [file] : [file, false]);
+    assert.equal(E.current.file, file); assert.match(E.echo, /New file.*deeper does not exist/);
+    L.call('kill-buffer', [E.current]); assert.equal(Ed.bufferAtFile(file, false), null);
+  }
+  const b = visit(file);
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /deeper does not exist/);
+  await ed.keys('n'); assert.equal(existsSync(dir), false); assert.ok(b.modified);
+  await ed.keys('C-x C-s'); await ed.keys('y'); assert.match(E.echo, /Wrote/);
+  assert.equal(readFileSync(file, 'utf8'), 'local '); assert.equal(b.modified, false);
+  Ed.insertText(b, 'more '); await ed.keys('C-x C-s');
+  assert.equal(readFileSync(file, 'utf8'), 'local more ');
+});
+
+test('a file that appears in the missing directory before the save is not overwritten unseen', async t => {
+  const dir = files.resolve('appears'), file = files.resolve('appears/x.txt');
+  // The desktop program reads and checks files on another thread.
+  Ed.host.files.readForVisit = async (name: string) => files.readWithRevision(name);
+  Ed.host.files.diskStateAsync = async (name: string, hint?: EdDiskFileRevision) => files.diskState(name, false, hint);
+  t.after(() => { delete Ed.host.files.readForVisit; delete Ed.host.files.diskStateAsync; });
+  await L.call('find-file', [file]); assert.match(E.echo, /appears does not exist/);
+  const b = visit(file), theirs = () => { mkdirSync(dir, { recursive: true }); writeFileSync(file, 'theirs'); };
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /does not exist/);
+  theirs(); await ed.keys('y');
+  assert.equal(readFileSync(file, 'utf8'), 'theirs'); assert.ok(b.modified);
+  await ed.keys('C-x C-s'); assert.match(E.prompt, /already exists/);
+  await ed.keys('y'); assert.equal(readFileSync(file, 'utf8'), 'local ');
 });
