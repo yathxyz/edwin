@@ -303,11 +303,10 @@
     (define (pad depth) (make-string (* 2 depth) #\space))
     (define (dim s) (cons s 'dired-dim))
     (define (sign fold) (case fold ((open) (dim "▾ ")) ((closed) (dim "▸ ")) (else "  ")))
-    (define (size pieces) (apply + (map (lambda (p) (string-length (if (pair? p) (car p) p))) pieces)))
+    (define (size pieces) (apply + (map (lambda (p) (display-string-column (if (pair? p) (car p) p))) pieces)))
     ;; One line: LEAD, as much of TEXT as fits, TAIL.
     (define (one lead text face tail)
-      (let* ((room (max 12 (- width (size lead) (size tail)))) (text (agent-tree--one-line text))
-             (said (if (> (string-length text) room) (string-append (substring text 0 (- room 1)) "…") text)))
+      (let ((said (agent-clip (agent-tree--one-line text) (max 12 (- width (size lead) (size tail))))))
         (append lead (list (if face (cons said face) said)) tail)))
     ;; Every line of TEXT, the first after LEAD, words without a face of their own in FACE.
     (define (flow lead text face plain? tail) (flow-in width lead text face plain? tail))
@@ -430,7 +429,7 @@
     ;; What somebody said: whole when open, else its first line.
     (define (saying n depth open? from face)
       (let* ((key (agent-entry-key n))
-             (long? (or (agent-entry-more? n) (> (string-length (words n)) (- width (* 2 depth) 2 (string-length from))) (string-index (words n) #\newline)))
+             (long? (or (agent-entry-more? n) (string-index (words n) #\newline) (> (display-string-column (words n)) (- width (* 2 depth) 2 (string-length from)))))
              (fold (and long? (if (agent-tree--open? t key (agent-tree--kept t key (list n)) keep open?) 'open 'closed))))
         (emit! key depth 'row fold (list n) (list (words n) from)
                (lambda ()
@@ -1078,8 +1077,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
     (define (dim s) (cons s 'dired-dim))
     (define (ink s face) (if face (cons s face) s))
     (define (one lead text face)
-      (let ((text (agent-tree--one-line text)) (room (max 12 (- width (string-length lead)))))
-        (list (dim lead) (ink (if (> (string-length text) room) (string-append (substring text 0 (- room 1)) "…") text) face))))
+      (list (dim lead) (ink (agent-clip (agent-tree--one-line text) (max 12 (- width (display-string-column lead)))) face)))
     (define (flow text face) (map (lambda (l) (map (lambda (p) (ink (if (pair? p) (car p) p) face)) l)) (agent-prose text width #t)))
     (define (entry n)
       (let ((time (agent-tree--clock (agent-entry-at n))) (text (agent-entry-text n)))

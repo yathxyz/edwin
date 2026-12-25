@@ -92,6 +92,26 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.lines().filter(l => l.startsWith('▸')).length, 3, 'the empty prompt has its sign too');
   });
 
+  test(`${mode}: calls, failures and what the model had are cut at the window's edge in wide letters too`, async t => {
+    const letters = ['漢字', '한글', 'かな', '🙂', 'plain '], long = (l: string) => l.repeat(200);
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }); tree.forks = true;
+      tree.head = { ...tree.head, name: long('漢字'), trail: [{ name: long('漢字'), observed: 'o_y' }] } as typeof tree.head;
+      tree.you('Go');
+      for (const l of letters) { tree.says(long(l)); tree.tool('Bash', long(l), long(l), true); }
+      tree.says('Next.'); for (const l of letters) tree.tool('Read', l.repeat(12), 'fine');
+      return tree;
+    });
+    const check = (columns: number) => assert.deepEqual(s.lines().filter(l => s.Ed.display.strWidth(l) > columns), []);
+    check(100);
+    const cut = s.lines().filter(l => /Bash: .*…/.test(l));
+    assert.equal(cut.length, letters.length, s.text());
+    for (const l of cut) assert.ok(s.Ed.display.strWidth(l) >= 95, `the line is filled: ${l}`);
+    for (const l of letters) assert.ok(s.text().includes(`Read: ${l.repeat(12).trim()}  1s`), 'what fits is not cut');
+    s.go('Next.'); await s.press('C'); assert.equal(s.E.current.name, '*Agent Context*', s.E.echo);
+    check(s.L.evalText('(agent-tree-columns)') as number);
+  });
+
   test(`${mode}: failures, questions and running calls are seen without opening anything`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
