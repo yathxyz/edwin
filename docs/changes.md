@@ -25,8 +25,8 @@ The rest:
 **Undo**
 
 - In a shared buffer, undo and redo always bring back exactly the text that was there: also inside text that was undone too, after
-  several rounds of undo and redo, after an edit that changed nothing, when a change hook edits or stops the change, and when
-  edwind confirms an edit late.
+  several rounds of undo and redo by you or another writer, after an edit that changed nothing, when a change hook stops the
+  change, and when edwind confirms edits late.
 - The last undo step is kept when another Edwin is writing its history as you quit. A stuck settings lock no longer keeps Edwin
   from quitting.
 - Edwin says once when settings cannot be saved, saves them by itself once the file is repaired, and no longer alters a
@@ -45,12 +45,21 @@ The rest:
 
 **What you see**
 
-- Point stays in the window among long wrapped lines, and the wheel scrolls back over them.
-- The completion popup no longer covers the line you complete, and keeps its place over tabs and wide characters.
+- The wheel moves by three rows of the screen, also inside a long wrapped line, and point stays in the window.
+- Completion inside a word no longer offers that same word. Its popup no longer covers the line you complete, and keeps its place over tabs and wide characters.
 - The terminal is repainted after every size change, and its cursor stays on its character after flags and joined emoji.
-- The mode line's All, Top, Bot and percentage count only text that folds and narrowing leave visible.
+- The mode line's All, Top and Bot count only text that folds and narrowing leave visible.
 - Saving a buffer clears its modified mark in every frame.
 - Invisible characters that turn the text around them are drawn as a mark, so a line reads as it is stored.
+
+**Files**
+
+- Saving keeps a file's owner, group and access list; where a new file could not have them, the file is written in place.
+- A file changed on disk while you edit it is no longer merged so that two lines run together at its end.
+- Unsaved edits are still recovered after their file or its folder was renamed in Dired.
+- A copy in Dired that fails leaves nothing under the new name, and in a folder called `~` new, renamed and copied files stay there.
+- Auto-saving a file over SSH goes on after a connection was lost in the middle of an auto-save.
+- NixOS: edwind no longer starts for system accounts, where it failed for want of a home and with it the switch to a new system.
 
 **Notes and Org**
 
