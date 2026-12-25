@@ -289,7 +289,7 @@ export interface BufferListEntry { id: string; name: string; mode: string; modif
 export interface OpenOptions { rid?: string; since?: number; incarnation?: string; h?: number; create?: boolean; boundedBytes?: number }
 export interface VisitInfo { buf: string; readOnly: string | false }
 export interface RenameResult { ok: true; src: string; dst: string; from: string; to: string; dir?: true }
-export interface UndoResult { ver: number; partial: boolean; of: string | number; by: By }
+export interface UndoResult { ver: number; partial: boolean; empty: boolean; of: string | number; by: By }
 interface CompactionJob { recover: boolean; done: Promise<void> }
 
 export class Buffers {
@@ -1715,7 +1715,7 @@ export class Buffers {
        computations whoever asked for it. */
     const entry = this.seq.applySourceBatch(sb, r.ops, by, { cid, undo: { g: 'undo-' + sb.ver + '-' + randomId(4), of: g.undo!.g, ofCid: g.cid } }, grant);
     await this.seq.commit(sb, entry, null);
-    return { ver: entry.ver, partial: r.partial, of: g.undo!.g, by: g.by };
+    return { ver: entry.ver, partial: r.partial, empty: !r.ops.length, of: g.undo!.g, by: g.by };
   }
 
   async shutdown(): Promise<void> {
