@@ -1783,7 +1783,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "Y" 'evil-yank-whole-lines
   "S" 'evil-change-whole-lines  "R" 'evil-change-whole-lines  "C" 'evil-visual-change-line
   "p" 'evil-visual-paste    "P" 'evil-visual-paste-keep
-  "r" 'evil-replace-region  "J" 'evil-join-lines
+  "r" 'evil-replace-region  "J" 'evil-join-lines      "g J" 'evil-join-lines-whitespace
   "u" 'evil-downcase        "U" 'evil-upcase          "~" 'evil-invert-case)
 (define-key evil-visual-state-map "i" evil-inner-text-objects-map)
 (define-key evil-visual-state-map "g n" 'evil-select-next-match)

@@ -369,6 +369,10 @@ On whole lines the first line and its indentation stay."
   "Join the lines from BEG to END with single spaces (J in Visual state)."
   (evil--join beg (max 2 (count-lines beg end)) #f))
 
+(evil-define-operator (evil-join-lines-whitespace beg end type)
+  "Join the lines from BEG to END, keeping their blanks (gJ in Visual state)."
+  (evil--join beg (max 2 (count-lines beg end)) #t))
+
 (evil-define-operator (evil-delete-whole-lines beg end type register)
   "Delete the whole lines of the range, or a block to the ends of its lines (D and X in Visual state)."
   (interactive "<R><x>")

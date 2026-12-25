@@ -37,6 +37,11 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a', 'C-v · " _ P', '‸', { register: ['"', null] }],
     ['x y a‸b⏎cd⏎', 'y y · V · P', '‸x y ab⏎cd⏎', { register: ['"', ['x y ab\n', 'line']] }],
   ],
+  'visual g J joins without blanks': [
+    ['‸a⏎b⏎', 'V · j · g J', 'a‸b⏎'],
+    ['‸a⏎ b⏎', 'v · j · g J', 'a‸ b⏎'],
+    ['‸a⏎  b⏎c⏎d⏎', 'v · 2 j · g J · .', 'a  bc‸d⏎'],
+  ],
   'visual: h, j, k and l may stand on the end of the line': [
     ['‸a', 'v · l', 'a‸', { state: 'visual-char', mark: 0 }],
     ['a⏎a‸ ', 'v · k', 'a‸⏎a ', { state: 'visual-char', mark: 3 }],
