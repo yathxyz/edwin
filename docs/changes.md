@@ -10,6 +10,7 @@
 - A command that undoes and then writes, one that clears the history on the way, and one that waits while a timer writes: what
   comes after is a step, and the steps before it stay.
 - `C-r` in a shared buffer puts the cursor on the first character that changed, as in one of your own.
+- `C-r` in a shared buffer passes over a step that changed nothing, as `u` does.
 
 **Shared buffers**
 

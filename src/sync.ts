@@ -1427,13 +1427,13 @@ function plainSteps(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean) {
   }
   return steps;
 }
+/* Whether it changed anything itself; others may have written meanwhile. */
 async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean, abort: { readonly aborted: boolean }) {
   const s = b.sync, { tree, stopped } = s;
   // A walk that C-g stopped goes on, if the text is still the one it left.
   const plain = stopped?.at === tree.current && stopped.ver === b.ver && stopped.undo === undo ? stopped.plain : plainSteps(b, to, undo);
   s.stopped = undefined;
-  const from = b.ver;
-  let version = from;
+  let version = b.ver, changed = false;
   E.noUndo = true;
   for (let until = performance.now() + 8; tree.current !== to;) {
     checkHistoryMove(b);
@@ -1444,10 +1444,9 @@ async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean
     if (batches) {
       const step = plainStep(b, group, batches, undo);
       version += step.ops.length;
-      applySharedStep(b, { node, undo }, step, b.ver !== from);
-    } else {
-      shortSharedMove(b, { node, undo }, b.ver !== from); // and so are the steps after it, since b.ver has moved on
-    }
+      applySharedStep(b, { node, undo }, step, changed);
+      if (step.tag) changed = true;
+    } else if (shortSharedMove(b, { node, undo }, changed)) changed = true; // and so are the steps after it, since b.ver has moved on
     if (performance.now() < until) continue;
     const at = tree.current;
     await nextSharedTurn();
@@ -1458,6 +1457,7 @@ async function walkShared(b: SyncBuffer, to: UndoNode<SharedEdge>, undo: boolean
     if (!b.shared || b.sync !== s || s.tree !== tree || tree.current !== at) signal('user-error', `${undo ? 'Undo' : 'Redo'} stopped: the history changed`);
     until = performance.now() + 8;
   }
+  return changed;
 }
 /* Undo and redo pass over a step that changes nothing, unless its BRANCH was asked for. With MACROS they stop before a
    macro that they come to so, and return true: the caller takes it as one step. */
@@ -1480,7 +1480,7 @@ function redoShared(b: SyncBuffer, branch?: number, macros = false) {
   if (!node) return signal('user-error', branch === undefined ? 'Already at newest change' : 'No such redo branch');
   Ed.checkRO(b);
   for (; node; node = node.preferred) {
-    if (shortSharedMove(b, { node, undo: false }) || branch !== undefined) return false;
+    if (shortSharedMove(b, { node, undo: false }) || branch !== undefined || tree.current !== node) return false;
     if (macros && tree.macro(false)) return true;
   }
   return signal('user-error', 'Already at newest change');

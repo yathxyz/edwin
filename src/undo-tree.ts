@@ -52,8 +52,8 @@ interface HistoryAccess {
 }
 declare var EdHistory: HistoryAccess;
 declare var EdSharedHistory: HistoryAccess & {
-  /** To TO, a step of the tree at a time: other writers can go on. */
-  walk(b: EdBuffer, to: UndoNode<unknown>, undo: boolean, abort: { readonly aborted: boolean }): Promise<void>;
+  /** To TO, a step of the tree at a time: other writers can go on. Whether that changed the text. */
+  walk(b: EdBuffer, to: UndoNode<unknown>, undo: boolean, abort: { readonly aborted: boolean }): Promise<boolean>;
 } | undefined;
 type HistoryReplayOp = [pos: number, del: number, ins: string];
 declare var replayHistory: (text: string, ops: HistoryReplayOp[]) => Promise<string>;

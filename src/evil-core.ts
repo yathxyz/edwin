@@ -1281,17 +1281,18 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
 /* ---------- undo, marks and jumps ---------- */
 /* One u or C-r: a step, or all steps of a macro. For a key of that macro each of its commands is a step. */
 function historyStep(b: EdBuffer, undo: boolean): void | Promise<void> {
-  const macro = b.excerpt || b.excerptList ? null : EdHistory.macro(b, undo);
-  if (!macro || macro.run === E.macroRun)
-    return (undo ? Ed.undoStep(b, true) : Ed.redoStep(b, undefined, true)) === true ? historyStep(b, undo) : undefined;
+  const next = () => (b.excerpt || b.excerptList ? null : EdHistory.macro(b, undo));
+  let macro = next();
+  for (; !macro || macro.run === E.macroRun; macro = next())
+    if ((undo ? Ed.undoStep(b, true) : Ed.redoStep(b, undefined, true)) !== true) return;
   const { to, run } = macro, done = () => { if (undo && to.run === run) Ed.message('Only the last part of the macro can be undone'); };
   if (!b.shared) {
     void EdHistory.checkout(b, to.id, undefined, true);
     return done();
   }
-  const abort = { aborted: false }, off = Ed.onForegroundQuit(() => abort.aborted = true, E.frame ?? E.implicit), { ver } = b;
+  const abort = { aborted: false }, off = Ed.onForegroundQuit(() => abort.aborted = true, E.frame ?? E.implicit);
   return globalThis.EdSharedHistory!.walk(b, to, undo, abort).finally(off)
-    .then(() => (b.ver === ver ? historyStep(b, undo) : done())); // like a single step, past what changed nothing
+    .then(changed => (changed ? done() : historyStep(b, undo))); // like a single step, past what changed nothing
 }
 function historySteps(b: EdBuffer, undo: boolean, count: number): SchemeValue | Promise<SchemeValue> {
   while (count-- > 0) {
