@@ -494,3 +494,8 @@ test('ESC ends a counted o once when the buffer turned read-only meanwhile', asy
   await ed.keys('x');
   assert.equal(b.text, '  one\n \n', 'Normal state again');
 });
+
+test('DEL in Replace state takes a CR LF back as one', async () => {
+  await check('ab\r\ncd', [1, 1], 'R RET DEL ESC', { text: 'ab\r\ncd', at: [1, 0] });
+  await check('ab\r\ncd', [1, 1], 'R x RET y DEL DEL DEL ESC', { text: 'ab\r\ncd', at: [1, 0] });
+});

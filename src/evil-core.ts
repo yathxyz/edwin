@@ -867,7 +867,7 @@ D('evil--line-opened', '[START]', 'Tell the Insert session that a command just m
   if (!ins) return false;
   const text = b.rope.slice(bol(b.rope, b.pt), Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt)));
   ins.indented = /^[ \t]+$/.test(text) ? { text, keys: ins.keys.length } : null;
-  if (stateOf(b) === 'replace' && !L.absent(start)) for (let at = num(start) - 1; at < b.pt; at++) ins.replaced.push({ at, old: null });
+  if (stateOf(b) === 'replace' && !L.absent(start)) for (let at = num(start) - 1; at < b.pt; at += b.rope.slice(at, at + 2) === '\r\n' ? 2 : 1) ins.replaced.push({ at, old: null });
   return false;
 });
 function leaveInsert(b: EdBuffer) {
@@ -957,10 +957,10 @@ L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) 
     return false;
   });
 }
-/* What the character before point, which may be a surrogate pair, was typed over in this Replace state. */
+/* What the character before point, which may be a surrogate pair or CR LF, was typed over in this Replace state. */
 function replacedBefore(b: EdBuffer) {
   if (b.pt <= 0) return undefined;
-  const at = b.pt - [...b.rope.slice(Math.max(0, b.pt - 2), b.pt)].at(-1)!.length;
+  const before = b.rope.slice(Math.max(0, b.pt - 2), b.pt), at = b.pt - (before === '\r\n' ? 2 : [...before].at(-1)!.length);
   return E.ins?.replaced.findLast(typed => typed.at === at);
 }
 CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore the character that was replaced.', () => {
