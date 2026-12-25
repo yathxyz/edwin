@@ -198,6 +198,7 @@ test('a successful Evil delete publishes the same text in a list and its real so
 
 for (const [label, keys, result] of [
   ['delete', 'C-v j d', 'bc\nde\n'],
+  ['delete to the line ends', 'l C-v j D', 'a\na\n'],
   ['case', 'C-v j g U', 'Abc\nAde\n'],
   ['replace', 'C-v j r X', 'Xbc\nXde\n'],
   ['put', '" a p', 'aKbc\naLde\n'],
@@ -219,6 +220,15 @@ for (const [label, keys, result] of [
     assert.equal(other.text, 'XYZ');
   });
 }
+
+for (const key of ['c', 'C']) test(`Visual block ${key} in a list is refused and changes nothing`, async () => {
+  const text = 'abc\nade\n', { source, list } = hit('block-change', text, 0, text.length);
+  show(list);
+  await ed.keys(`l C-v j ${key}`);
+  assert.match(E.echo, /Visit the source/);
+  assert.equal(source.text, text);
+  await ed.keys('ESC');
+});
 
 for (const refusal of ['seam', 'source hook', 'read-only text'] as const) {
   test(`refused visual block delete (${refusal}) publishes neither text nor yank`, async () => {
