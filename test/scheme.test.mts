@@ -149,6 +149,10 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(ev('(list (digit->char 7) (digit->char 12 16) (digit->char 12) (digit->char -1) (digit->char 3 99))'), '(#\\7 #\\c #f #f #f)');
   });
 
+  test('a character name that does not exist is a read-error', () => {
+    for (const text of ['#\\foo', '(list #\\newlin)', '#\\x110000']) assert.throws(() => S.readAll(text), e => e instanceof S.SchemeError && e.kind === 'read-error', text);
+    assert.equal(ev("'(#\\a #\\x41 #\\x #\\( #\\Space #\\λ)"), '(#\\a #\\A #\\x #\\( #\\space #\\λ)');
+  });
 
 
 

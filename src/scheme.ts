@@ -606,10 +606,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (j === i) { const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp); }
     const tok = src.slice(i, j);
     if ([...tok].length === 1) { i = j; return mkchar(tok.codePointAt(0)!); }
-    if (tok[0] === 'x' && /^x[0-9a-fA-F]+$/.test(tok)) { i = j; return mkchar(parseInt(tok.slice(1), 16)); }
-    const lc = tok.toLowerCase();
-    if (NAMED_CHARS[lc] !== undefined) { i = j; return mkchar(NAMED_CHARS[lc]); }
-    const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp);
+    const code = /^x[0-9a-fA-F]+$/.test(tok) ? parseInt(tok.slice(1), 16) : NAMED_CHARS[tok.toLowerCase()];
+    if (!(code <= 0x10ffff)) throw new SchemeError('read-error', 'Unknown character #\\' + tok);
+    i = j; return mkchar(code);
   }
   function located(items: SchemeValue[], offs: number[], start: number, tail: SchemeValue) {
     let p = tail;
