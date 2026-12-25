@@ -202,7 +202,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
   });
 
-  test(`${mode}: an SSH revert reads the file put under the name`, async t => {
+  test(`${mode}: an SSH revert reads the file put under the name, as one undo step`, async t => {
     const root = await dir(t), file = path.join(root, 'notes');
     await writeFile(file, 'original'); const b = await visit(file);
     Ed.insertText(b, 'local ');
@@ -210,6 +210,11 @@ for (const mode of ['direct', 'gen'] as const) {
     const p = await prepare(b, 'revert');
     await apply(p, await accept(p, L.call('%buffer-lifecycle-question', [p])));
     assert.equal(b.text, 'replacement'); assert.equal(b.modified, false);
+    Ed.undoStep(b); assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
+    Ed.redoStep(b); assert.equal(b.text, 'replacement'); assert.equal(b.modified, false);
+    await writeFile(file, Buffer.from('caf\xe9', 'latin1')); await L.call('revert-buffer', []);
+    assert.equal(b.text, 'caf\xe9'); assert.match(Ed.E.echo ?? '', /Reloaded.*; the undo history is gone/);
+    assert.throws(() => Ed.undoStep(b), /oldest change/);
   });
 
   test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, async t => {

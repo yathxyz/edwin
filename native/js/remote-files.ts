@@ -711,10 +711,10 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
     const now = await fileReceipt(ctx, name, check);
     check();
     if (!sameReceipt(r.receipt, now)) return signal('file-error', 'SSH file changed before reverting');
-    Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
+    const lost = Ed.revertDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
     use(b, name, r);
     await removeRecovery(ctx, old);
-    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);
+    Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}${lost ? '; the undo history is gone' : ''}`);
     return false;
   }) };
 }

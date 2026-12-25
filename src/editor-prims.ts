@@ -2484,9 +2484,10 @@ type RevertSnapshot = EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFile
 function staleRevert(name: string): never {
   return signal('file-error', `${name}: file or directory changed before revert; buffer unchanged`);
 }
-function finishRevert(b: EdBuffer, name: string) {
+function finishRevert(b: EdBuffer, name: string, file: Parameters<typeof Ed.revertDiskFile>[1]) {
+  const lost = Ed.revertDiskFile(b, file);
   b.fileCodingVersion = undefined; b.marks = {};
-  Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`); return false;
+  Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded${lost ? '; the undo history is gone' : ''}`); return false;
 }
 function acceptReadCoding(b: EdBuffer, coding: EdFileCoding | undefined, revision: string | undefined) {
   if (coding && revision !== undefined) localReadCoding.set(b, { coding, revision });
@@ -2528,10 +2529,9 @@ async function prepareBrowserRevert(files: EdHostAsyncFiles, b: EdBuffer, name: 
   return { async commit() {
     await receipt.verify();
     ctx.check();
-    Ed.installDiskFile(b, file);
+    const result = finishRevert(b, name, file);
     b.browserRevision = revision;
     acceptReadCoding(b, coding, revision);
-    const result = finishRevert(b, name);
     await globalThis.EdBrowserRecovery?.discard(b);
     return result;
   } };
@@ -2552,9 +2552,9 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     if (text === null) return signal('file-error', `No such file: ${name}`);
     return { commit() {
       if (host.storage !== storage || Ed.Store.revision(name) !== revision || Ed.Store.get(name) !== text) return staleRevert(name);
-      Ed.resetLocalText(b, new globalThis.Rope(text)); Ed.markSaved(b);
+      finishRevert(b, name, { text });
       Ed.noteStoredFile(b, name);
-      return finishRevert(b, name);
+      return false;
     } };
   }
   const previous = b.disk?.revision;
@@ -2570,10 +2570,10 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
       ctx.check();
       if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||
           expected.stamp !== now.stamp) return staleRevert(name);
-      Ed.installDiskFile(b, snapshot);
+      finishRevert(b, name, snapshot);
       acceptReadCoding(b, coding, snapshot.revision);
       noteDisk(b, undefined, now);
-      return finishRevert(b, name);
+      return false;
     };
     return { commit: () => files.diskStateAsync ? files.diskStateAsync(name, expected, ctx.onCancel).then(install)
       : install(files.diskState ? files.diskState(name, false, expected) : files.readWithRevision!(name).diskRevision) };
@@ -4396,14 +4396,7 @@ function autoRevert() {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
     } else {
       if (differentFormat && disk && nextCoding) b.fileFormat = { encoding: nextCoding.encoding, bom: nextCoding.bom, eol: disk.eol, binary: disk.binary };
-      if (differentText) {
-        const before = Ed.snap(b), pin = b.pin;
-        b.pin = Math.min(pin, before.ver);
-        try {
-          Ed.applyLineDiff(b, target, 'disk');
-          Ed.recordUndo(b, before, false);
-        } finally { b.pin = pin; }
-      }
+      if (differentText) Ed.takeDiskText(b, target);
       if (target === text && !codingPending) {
         if (dirty || differentText) Ed.markSaved(b);
       } else if (savedText !== text) Ed.invalidateSaved(b);

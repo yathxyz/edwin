@@ -1990,6 +1990,8 @@ interface EdApi {
   getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
   setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
   shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
+  takeDiskText(b: EdBuffer, text: string): void;
+  revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }): boolean;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;

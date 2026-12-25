@@ -3935,6 +3935,33 @@ function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot,
   }));
   if (!beforeNotify) markSaved(b);
 }
+/* Make B's text TEXT, as read from the disk, in one undo step of its own. */
+function takeDiskText(b: EdBuffer, text: string) {
+  flushPendingUndo(b);
+  const before = snap(b), pin = b.pin;
+  b.pin = Math.min(pin, before.ver);
+  try {
+    applyLineDiff(b, text, 'disk');
+    recordUndo(b, before, false);
+  } finally { b.pin = pin; }
+}
+/* Reload B from FILE, which undo takes back. Text read in another coding cannot come back, as it would be written in
+   the wrong one, nor can a byte view: then the undo history goes, and the answer is true if there was one. */
+function revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }) {
+  flushPendingUndo(b);
+  const had = b.modified || !!(b as Buffer)._history?.tree, old = b.fileFormat, format = 'rope' in file ? file.format : 'encoding' in file ? file : null;
+  if (format && (format.binary || old?.binary || old && old.encoding !== format.encoding))
+    installDiskFile(b, file as EdDecodedFile | EdLocalFileSnapshot);
+  else {
+    releaseExcerpt(b); // its views too, even when the text is the same
+    b.restriction = undefined;
+    if (format) b.fileFormat = { encoding: format.encoding, bom: format.bom, eol: format.eol, binary: false };
+    takeDiskText(b, 'rope' in file ? file.rope.toString() : file.text);
+    markSaved(b);
+    scheduleRender();
+  }
+  return had && !(b as Buffer)._history?.tree;
+}
 const fileNotice = (b: EdBuffer) => b.fileFormat?.binary ? 'Binary file opened read-only (byte view)' : null;
 /* Redisplay in the next frame, once for any number of changes. */
 let renderQueued = false, pendingRender: 'full' | 'jobs' | undefined;
@@ -9429,7 +9456,7 @@ globalThis.Ed = {
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
-  resetLocalText, installDiskFile, fileNotice,
+  resetLocalText, installDiskFile, takeDiskText, revertDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
   setFileVisitIdentity: (b, identity) => (b as Buffer).setFileVisitIdentity(identity),
