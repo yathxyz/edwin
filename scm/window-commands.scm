@@ -415,10 +415,17 @@
 (define-command (evil-scroll-line-to-bottom)
   "Scroll so the line with point is at the bottom (zb)."
   (recenter-point 'bottom))
-(define-command (recenter #!optional arg)
-  "Scroll so that the line with point is in the middle of the window."
-  (interactive "P")
-  (recenter-point 'center))
+(define-command (recenter #!optional arg repaint)
+  "Scroll so that the line with point is in the middle of the window, and draw the screen anew.
+With a number: on that line of the window, from 0; a negative one counts from the bottom. C-u alone only scrolls."
+  (interactive "P\np")
+  (when (and repaint (not arg)) (repaint-screen!))
+  ;; A linked comparison owns its rows: there point can only go to the middle.
+  (if (or (not (or (number? arg) (eq? arg '-))) (scroll-linked-windows! 0 #f))
+      (recenter-point 'center)
+      (let* ((target (capture-buffer-edit-target)) (rows (window-row-count)) (n (prefix-numeric-value arg))
+             (line (max 0 (min (- rows 1) (if (negative? n) (+ rows n) n)))))
+        (window-text-start target (vector-ref (motion--row target (point) (- line) 'screen 'edge) 0)))))
 (alias! 'recenter-top-bottom 'recenter)
 
 (define-command (read-only-mode)

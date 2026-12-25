@@ -61,7 +61,7 @@ pub(crate) fn preflight_listed(op: &str, src: &std::path::Path, dst: Option<&std
     if let Some(to) = dst {
         let dir = parent_of(to)?;
         access(dir, write_dir)?;
-        if op == "rename" && fs::metadata(dir)?.dev() != m.dev() { return Err(Error::other("Cannot rename across filesystems")) }
+        if op == "rename" && fs::metadata(dir)?.dev() != m.dev() { return Err(Error::other("Cannot rename to another file system; copy it (C), then delete it here (D)")) }
     }
     Ok(())
 }

@@ -157,6 +157,25 @@ for (const mode of ['direct', 'gen'] as const) {
     await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
   });
 
+  test(`${mode}: open SSH buffers move with the file or directory that is renamed`, async t => {
+    const root = await dir(t), sub = path.join(root, 'sub'), one = path.join(root, 'one'), fs = Ed.hooks.remoteFiles;
+    const name = (...p: string[]) => '/ssh:fixture:' + path.join(root, ...p), disk = (...p: string[]) => readFile(path.join(root, ...p), 'utf8');
+    await mkdir(sub); await writeFile(one, 'one'); await writeFile(path.join(sub, 'two'), 'two'); await writeFile(path.join(sub, 'three'), 'three');
+    const a = await visit(one), b = await visit(path.join(sub, 'two')), c = await visit(path.join(sub, 'three')), other = await visit(one + '-not');
+    Ed.insertText(a, 'my '); Ed.insertText(b, 'my ');
+    await fs.rename(name('one'), name('uno'));
+    await writeFile(path.join(sub, 'three'), 'theirs');
+    await fs.rename(name('sub'), name('dir'));
+    assert.deepEqual([a.file, b.file, c.file, other.file], [name('uno'), name('dir', 'two'), name('dir', 'three'), name('one-not')]);
+    assert.equal(a.name, 'uno'); assert.ok(a.modified && b.modified);
+    for (const x of [a, b]) { Ed.setWindowBuffer(x); await save(); assert.equal(x.modified, false); }
+    assert.equal(await disk('uno'), 'my one'); assert.equal(await disk('dir', 'two'), 'my two');
+    // Bytes that no buffer has seen still ask.
+    Ed.insertText(c, 'my '); Ed.setWindowBuffer(c); await reviewedSave();
+    assert.equal(await disk('dir', 'three'), 'my three');
+    assert.deepEqual((await readdir(root)).sort(), ['dir', 'uno', 'uno~']);
+  });
+
   test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, async t => {
     const root = await dir(t), data = path.join(root, 'multi-frame');
     const text = ('x'.repeat(65531) + '\u{1d11e}\r\n').repeat(17);
@@ -318,6 +337,31 @@ for (const mode of ['direct', 'gen'] as const) {
     await settled('copy after the removal', async () => (await copies()).length);
     await save();
     assert.equal(await readFile(file, 'utf8'), 'one two three '); assert.deepEqual(await copies(), []);
+  });
+
+  test(`${mode}: a recovery copy is written again after a failure, and after somebody deleted it`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const holds = async (text: string) => {
+      for (let i = 0; i < 300; i++) {
+        const [copy] = await copies();
+        if (copy && await readFile(path.join(root, copy), 'utf8') === text) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+      assert.fail(`no recovery copy holds ${text}: ${await copies()} ${Ed.E.echo}`);
+    };
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.fault = ''; });
+    trace.fault = 'no-xattrs'; Ed.insertText(b, 'one ');
+    const failed = () => !!Ed.hooks.look(b, null).extra?.includes('auto-save failed');
+    const until = async (now: boolean) => { for (let i = 0; i < 300 && failed() !== now; i++) await new Promise(r => setTimeout(r, 10)); assert.equal(failed(), now); };
+    await until(true); assert.deepEqual(await copies(), []);
+    trace.fault = '';
+    await holds('one '); await until(false);
+    await rm(path.join(root, (await copies())[0])); Ed.insertText(b, 'two ');
+    await holds('one two ');
+    await save(); assert.deepEqual(await copies(), []); assert.equal(await readFile(file, 'utf8'), 'one two ');
   });
 
   test(`${mode}: a recovery copy that another program went on with after a lost acknowledgement is left alone`, async t => {

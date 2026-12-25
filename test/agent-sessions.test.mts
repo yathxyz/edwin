@@ -644,6 +644,41 @@ test('a stream that comes back keeps the list and an open transcript as they wer
   late.resolve(); assert.match(JSON.stringify(await opening), /was removed/); assert.deepEqual(await seen(), ['stays', 'idle']);
 });
 
+test('a hub that restarts leaves the sessions known in the list, marked as offline, until it says which it still has', async t => {
+  const { hub, c } = await reviewFixture(t, stub => { stub.add('stays').state = 'running'; stub.add('ends'); stub.report('told', { title: 'Reported' }); });
+  await c.call('agent-sessions'); await untilRows(c, 'connected');
+  const id = (await c.call('agent-session-open', ['stays'])).value as string;
+  const seen = async () => (await rowsOf(c)).rows.map(r => `${r.sid ?? r.observedId} ${r.state}`).sort().join();
+  const state = async () => (await c.open(id)).meta!.locals.agentState;
+  const shows = async (rows: string) => { for (let i = 0; i < 300 && await seen() !== rows; i++) await sleep(10); assert.equal(await seen(), rows); };
+  const before = await seen(), { epoch } = await state(), told = before.split(',').find(r => r.startsWith('told'))!;
+  assert.equal(before, ['ends idle', 'stays running', told].sort().join());
+  hub.emit('hub', { status: 'down' });
+  await shows(['ends offline', 'stays offline', told].sort().join());
+  assert.equal((await rowsOf(c)).status, 'hub down');
+  assert.deepEqual([(await state()).state, (await state()).epoch, (await state()).steerable], ['offline', epoch, false]);
+  // It is back without one of them, and names the other only later.
+  const stays = hub.sessions.get('stays')!; hub.sessions.delete('ends');
+  hub.emit('hub', { status: 'up' });
+  await shows(['stays offline', told].sort().join());
+  hub.emit('session', stays);
+  await shows(['stays running', told].sort().join());
+  assert.equal((await state()).state, 'running');
+  // Nor does a new stream forget them while the hub behind it is down.
+  const handle = hub.handle.bind(hub);
+  hub.handle = async (req, res) => {
+    if (req.url !== '/v1/stream') return handle(req, res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); hub.streams.add(res); res.on('close', () => hub.streams.delete(res));
+    res.write('event: hub\ndata: {"status":"down"}\n\nevent: ready\ndata: {}\n\n');
+  };
+  for (const res of hub.streams) res.destroy();
+  await untilRows(c, 'hub down');
+  await shows('stays offline');
+  hub.handle = handle;
+  for (const res of hub.streams) res.destroy();
+  await shows(['stays running', told].sort().join());
+});
+
 test('AS-C2/C3: lower-head replacement incarnation wins over in-flight old transcript and model reads', async t => {
   const hub = await new FakeAgentHub().start(), dir = makeDir(), tokenFile = path.join(dir.root, 'token');
   fs.writeFileSync(tokenFile, hub.token);

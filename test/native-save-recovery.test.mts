@@ -42,6 +42,7 @@ async function localEditor(mode: 'direct' | 'gen', root: string, beforeRecovery?
   return { Ed, L, files, native, recovery: recovery.EdNativeRecovery, image };
 }
 
+const plain = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
 function fixture(t: TestContext) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'edwin-recovery-save-')), dir = path.join(root, 'recovery');
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -121,7 +122,7 @@ for (const mode of ['direct', 'gen'] as const) test(`a text is in its recovery r
     expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, beforeInPlace: () => void) => inImage(async () => {
     const stamp = files.stamp(name);
     check(); beforeInPlace();
-    assert.deepEqual(journal(), { file: name, stamp, v: 1, text: rope.toString() });
+    assert.deepEqual(journal(), { file: name, stamp, v: 1, text: rope.toString(), format: plain });
     if (fail) throw new Error('no space');
     return files.writeChecked(name, rope.toString(), format, expected, allowReadOnly);
   }) };
@@ -257,7 +258,7 @@ for (const mode of ['direct', 'gen'] as const) test(`undo during a native save f
   assert.equal(files.read(file), 'B');
   assert.equal(b.modified, true, 'undoing to the previous disk revision no longer leaves the buffer clean');
   recovery.flush();
-  assert.deepEqual(journal(), { file, stamp: files.stamp(file), v: 1, text: 'A' });
+  assert.deepEqual(journal(), { file, stamp: files.stamp(file), v: 1, text: 'A', format: plain });
 
   redo(); assert.equal(b.text, 'B'); assert.equal(b.modified, false);
   recovery.flush(); assert.equal(journal(), null);
@@ -275,7 +276,7 @@ for (const mode of ['direct', 'gen'] as const) test(`undo during a native save f
   undo(); Ed.clearUndo(b); write.gate.resolve(); await detached;
   assert.equal(files.read(file), 'D'); assert.equal(b.text, 'B again'); assert.equal(b.modified, true);
   recovery.flush();
-  assert.deepEqual(journal(), { file, stamp: files.stamp(file), v: 1, text: 'B again' });
+  assert.deepEqual(journal(), { file, stamp: files.stamp(file), v: 1, text: 'B again', format: plain });
 
   const restarted = await localEditor(mode, root), restored = restarted.Ed.makeFrame(null, frameOptions);
   t.after(() => { restarted.recovery.close(); restored.destroy(); });
@@ -329,11 +330,11 @@ for (const mode of ['direct', 'gen'] as const) {
       if (outcome === 'unconfirmed') assert.match(Ed.E.echo ?? '', /durability unconfirmed.*test directory sync failed/);
       if (outcome === 'journal failure') {
         assert.match(Ed.E.echo ?? '', /moved.*recovery.*test journal write failed/i);
-        assert.deepEqual(journal(), { file, stamp: actual!.stamp, v: 1, text: 'old draft' });
+        assert.deepEqual(journal(), { file, stamp: actual!.stamp, v: 1, text: 'old draft', format: plain });
         native.writePrivateState = write;
         recovery.flush();
       }
-      assert.deepEqual(journal(), { file: dst, stamp: actual!.stamp, v: 1, text: 'latest draft' },
+      assert.deepEqual(journal(), { file: dst, stamp: actual!.stamp, v: 1, text: 'latest draft', format: plain },
         'a durable journal for the latest draft is already bound to the checked destination');
       assert.deepEqual(b.disk.revision, actual);
 
@@ -387,7 +388,7 @@ for (const [mode, alias] of [['direct', false], ['gen', false], ['direct', true]
   Ed.replaceText(b, 0, b.rope.length, 'draft');
   recovery.flush();
   await Ed.callWithEditorIO(L.intern('file-rename!'), [L.call('file-backend', [root]), at('link.txt'), at('sub/link.txt')]);
-  assert.deepEqual(journal(), { file: at('note.txt'), stamp: files.stamp(at('note.txt')), v: 1, text: 'draft' });
+  assert.deepEqual(journal(), { file: at('note.txt'), stamp: files.stamp(at('note.txt')), v: 1, text: 'draft', format: plain });
   assert.equal(b.file, at('note.txt'));
   Ed.yesOrNo = async () => assert.fail('the file did not change');
   await Ed.saveLocalFile(b, false);
@@ -427,6 +428,19 @@ for (const mode of ['direct', 'gen'] as const) test(`unsaved edits are offered f
   assert.equal(readFileSync(c, 'utf8'), 'saved\n');
 });
 
+for (const answer of ['C-g', 'n']) test(`${answer} at the question that offers unsaved edits says how to be asked again`, async t => {
+  const { root } = fixture(t), file = path.join(root, 'a.txt'), id = randomUUID(), record = path.join(root, 'recovery', `${id}-${'0'.repeat(64)}.json`);
+  mkdirSync(path.join(root, 'recovery'));
+  const { Ed, recovery } = await localEditor('direct', root), frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => { recovery.close(); frame.destroy(); });
+  writeFileSync(file, ''); writeFileSync(path.join(root, 'recovery', id + '.lock'), '');
+  writeFileSync(record, JSON.stringify({ v: 1, file, stamp: 'older', text: 'unsaved' }) + '\n');
+  Ed.deferCommand(() => recovery.start([file]));
+  for (let i = 0; i < 200 && !/Recover unsaved/.test(Ed.E.prompt); i++) await new Promise(r => setTimeout(r, 5));
+  Ed.feedKey(answer, true); await Ed.whenIdle();
+  assert.match(Ed.E.echo, /a\.txt.*kept.*M-x recover-unsaved-edits/); assert.ok(existsSync(record));
+});
+
 test('a draft that the visited file no longer holds is recovered beside it', async t => {
   const { root, journal } = fixture(t), file = path.join(root, 'a.txt');
   mkdirSync(path.join(root, 'recovery'));
@@ -445,6 +459,24 @@ test('a draft that the visited file no longer holds is recovered beside it', asy
   left(); await recovery.offer();
   assert.equal(Ed.getBuffer('*Recovered a.txt*')?.text, 'draft');
   assert.equal(journal().text, 'draft'); assert.equal(files.read(file), 'newer text');
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`recovered edits are saved in the encoding and with the line ends of their file (${mode})`, async t => {
+  const { root, journal } = fixture(t), file = path.join(root, 'old.txt'), latin = (s: string) => Buffer.from(s, 'latin1');
+  writeFileSync(file, latin('caf\xe9\r\n'));
+  const crashed = await localEditor(mode, root);
+  crashed.Ed.insertText(crashed.L.call('find-file', [file]), 'my '); crashed.recovery.flush();
+  assert.equal(journal().text, 'my café\n');
+  const { Ed, L, recovery } = await localEditor(mode, root);
+  t.after(() => { recovery.close(); crashed.recovery.close(); });
+  Ed.yesOrNo = async () => true;
+  writeFileSync(file, 'theirs'); await recovery.offer();
+  const b = Ed.getBuffer('*Recovered old.txt*'), copy = path.join(root, 'copy.txt');
+  Ed.setWindowBuffer(b); await L.call('write-file', [copy]);
+  assert.deepEqual(readFileSync(copy), latin('my caf\xe9\r\n')); assert.equal(readFileSync(file, 'utf8'), 'theirs');
+  // A new encoding is part of the unsaved work.
+  L.call('set-buffer-file-coding-system', [L.intern('utf-8')]); Ed.insertText(b, 'again '); recovery.flush();
+  assert.deepEqual(journal().format, { encoding: 'utf-8', bom: false, eol: 'crlf', binary: false });
 });
 
 test('unsaved edits are offered when a buffer opened unseen is shown, for a deleted file through a link, and stay in its window', async t => {

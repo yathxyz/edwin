@@ -1186,6 +1186,29 @@ function tableCells(text: string) {
   if (p < text.length) cells.push(text.slice(p).trim());
   return cells;
 }
+/* Text of a pipe row, which no quote, heading or list item is. */
+const pipeRowText = (line: string) => { const text = line.trim(); return /^(?:>|#{1,6}\s|(?:[-*+]|\d+[.)])\s)/.test(text) ? '' : text; };
+/* The run of pipe rows asked about last: filling asks about every line of a table. */
+const pipeRuns = new WeakMap<EdBuffer, { ver: number; start: number; end: number; table: boolean }>();
+/* Is the line at LS in a table: a run of pipe rows with a delimiter row, or one that starts with a pipe? */
+function inTable(b: EdBuffer, ls: number) {
+  const r = b.rope, known = pipeRuns.get(b);
+  if (known && known.ver === b.ver && known.start <= ls && ls < known.end) return known.table;
+  const row = (s: number) => { const text = pipeRowText(r.slice(s, eol(r, s))); return tablePipe(text) >= 0 ? text : ''; };
+  let text = row(ls), start = ls, end = ls, table = false;
+  if (!text) return false;
+  const see = () => { table ||= text[0] === '|' || TABLE_DELIM_RE.test(text); };
+  for (; text; text = end <= r.length ? row(end) : '') { see(); end = eol(r, end) + 1; }
+  while (start > 0 && (text = row(bol(r, start - 1)))) { see(); start = bol(r, start - 1); }
+  pipeRuns.set(b, { ver: b.ver, start, end, table });
+  return table;
+}
+D('markdown-verbatim-line?', 'POSITION', 'Is the line at POSITION one whose line breaks have a meaning in Markdown: of a table, a fenced code block with its delimiters, or the front matter?', ([p]: SchemeValue[]) => {
+  const b = cur();
+  if (!isMd(b)) return false;
+  const ls = bol(b.rope, num(p) - 1);
+  return ls <= frontMatterEnd(b) || !!fenceAt(fenceCache(b).ranges, ls) || inTable(b, ls);
+});
 D('markdown-table-rows', 'POSITION', 'Lex the accessible pipe-row run at POSITION. Return #(START END ROW INDENT ROWS) with a zero-based ROW index, each row #(delimiter? cells widths), or #f.', ([pos]: SchemeValue[]) => {
   const b = cur(), r = b.rope;
   let lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
@@ -1216,9 +1239,8 @@ D('markdown-table-rows', 'POSITION', 'Lex the accessible pipe-row run at POSITIO
   let previousText = '', previous: [boolean, string[], number[]] | null = null;
   const row = (s: number, e: number) => {
     if (s <= front || fenceAt(fences, s)) return null;
-    const text = r.slice(s, e).trim();
+    const text = pipeRowText(r.slice(s, e));
     if (text === previousText) return previous;
-    if (/^(?:>|#{1,6}\s|(?:[-*+]|\d+[.)])\s)/.test(text)) return null;
     const cells = tableCells(text);
     if (!cells.length) return null;
     previousText = text;
