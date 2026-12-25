@@ -76,6 +76,28 @@ test('R7.7, R7.8: bad edits are refused', () => {
   assert.throws(() => OT.apply('a😀b', [[1, '\uD83D', '']]), (e: Error & { code?: string }) => e.code === 'bad_edit');
   assert.equal(OT.apply('a😀b', [[1, '😀', '🧪']]), 'a🧪b');
 });
+test('R7.8: the first and the last character of two units are whole; units beside their range are single', () => {
+  for (const [text, whole] of [
+    ['\u{10000}', true], ['\u{103FF}', true], ['\u{10FC00}', true], ['\u{10FFFF}', true],
+    ['\uD7FF\uDC00', false], ['\uE000\uDC00', false], ['\uD800\uDBFF', false], ['\uD800\uE000', false], ['\uDC00\uDC00', false],
+  ] as [string, boolean][]) {
+    const name = Array.from({ length: 2 }, (_, i) => text.charCodeAt(i).toString(16)).join(' ');
+    assert.equal(OT.splitsPair(text, 1), whole, name);
+    for (const op of [[1, '', 'x'], [1, text[1], ''], [0, text[0], '']] as EditOp[]) {
+      if (whole) assert.throws(() => OT.check(text, [op]), /splits a surrogate pair/, name); else assert.equal(OT.check(text, [op]), 2 + op[2].length - op[1].length, name);
+    }
+  }
+});
+test('R7.8: an insertion may stand beside half of a pair, but not complete it', () => {
+  const H = '\uD83D', L = '\uDE00';
+  for (const [text, op] of [
+    [H, [1, '', L]], ['a' + H, [2, '', L + 'b']], [H + 'a', [1, 'a', L]], [L, [0, '', H]], [L + 'a', [0, '', 'b' + H]], ['a' + L, [0, 'a', H]],
+  ] as [string, EditOp][]) assert.throws(() => OT.check(text, [op]), { code: 'bad_edit', message: `the insertion at ${op[0]} splits a surrogate pair` }, JSON.stringify([text, op]));
+  for (const [text, op] of [
+    [H, [1, '', 'x']], [H, [0, '', 'x']], [L, [0, '', 'x']], [L, [1, '', 'x']], [H, [0, '', H]], [H, [1, '', H]], [L, [0, '', L]], [L, [1, '', L]],
+    [H, [0, '', L]], [L, [1, '', H]], ['a', [0, '', L]], ['a', [1, '', L]], ['a', [0, '', H]], ['a', [1, '', H]], [H + 'a', [1, 'a', '']], ['a' + L, [0, 'a', '']],
+  ] as [string, EditOp][]) assert.equal(OT.check(text, [op]), text.length + op[2].length - op[1].length, JSON.stringify([text, op]));
+});
 test('R7.14 hash: FNV-1a over UTF-16 units, the same for a rope', () => {
   assert.equal(OT.hash(''), 0x811c9dc5);
   assert.equal(OT.hash('a'), ((0x811c9dc5 ^ 0x61) * 0x01000193) >>> 0);
