@@ -31,3 +31,6 @@
          (suite-set! alias 3) (list (suite-cell? a) (suite-cell? 'x) (suite-value a) (suite-value b))))
 (check "case-insensitive include reads in lexical context" '(12 "AbC" #\A)
        (let ((input 12) (answer #f)) (include-ci "fixtures/folded.scm") answer))
+(check "the result expressions of do are in tail position" 'done
+  (let loop ((n 100000))
+    (do ((i 0 (+ i 1))) ((= i 1) (if (= n 0) 'done (loop (- n 1)))))))

@@ -1973,7 +1973,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       const inits = specs.map(s => comp(s.init, scope, false));
       const steps = specs.map(s => s.step === null ? null : comp(s.step, inner, false));
       const endSpec = arr(a[1]);
-      const test = comp(endSpec[0], inner, false), result = body((a[1] as Pair).cdr, inner, false);
+      const test = comp(endSpec[0], inner, false), result = body((a[1] as Pair).cdr, inner, tail);
       const cmds = body(((x.cdr as Pair).cdr as Pair).cdr, inner, false);
       return env => {
         let frame = new Array(inner.size); frame[0] = env;
@@ -2954,7 +2954,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const inits = specs.map(s => compG(s.init, scope, false));
       const steps = specs.map(s => s.step === null ? null : compG(s.step, inner, false));
       const endSpec = arr(a[1]);
-      const test = compG(endSpec[0], inner, false), result = bodyG((a[1] as Pair).cdr, inner, false);
+      const test = compG(endSpec[0], inner, false), result = bodyG((a[1] as Pair).cdr, inner, tail);
       const cmds = bodyG(((x.cdr as Pair).cdr as Pair).cdr, inner, false);
       if (test.d && result.d && cmds.d && steps.every(c => c === null || c.d)) {
         /* Every part is direct: the loop runs in a plain function until it ends or the slice is over. */
