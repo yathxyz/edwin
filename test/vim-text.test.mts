@@ -279,6 +279,14 @@ test('undo and redo go to the changed place among equal characters and lines', a
   await check('aaab\n', [1, 0], '2 x u C-r', { text: 'ab\n', at: [1, 0] });
 });
 
+test('undo and redo leave point before a changed emoji, not inside it', async () => {
+  const b = await check('a😀b\n', [1, 1], 'r 😁', { text: 'a😁b\n' });
+  ed.eval("(evil-emacs-state) (call-interactively 'undo)");
+  assert.deepEqual([b.text, b.pt], ['a😀b\n', 1]);
+  ed.eval("(call-interactively 'undo-redo)");
+  assert.deepEqual([b.text, b.pt], ['a😁b\n', 1]);
+});
+
 test('C-a keeps leading zeros, counts in hexadecimal and binary, and takes no number behind the cursor', async () => {
   await check('IMG_007\n', [1, 0], 'C-a', { text: 'IMG_008\n', at: [1, 6] });
   await check('099 -01\n', [1, 1], 'C-a', { text: '100 -01\n' });

@@ -6902,6 +6902,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
       if (before !== r.charCodeAt(point)) break;
       point++;
     }
+    if (!excerptGap(r, point)) point--;
   }
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
