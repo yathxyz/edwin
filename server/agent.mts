@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { Aborted, jsonToScheme } from './threads.mts';
 import { canonicalJson, copyJson, isJsonObject } from './ai-tool-schema.mts';
 import type { JsonObject } from './ai-tool-schema.mts';
-import { isLoopback } from './models.mts';
+import { isLoopback, tellG } from './models.mts';
 import type { Server, Lisp, EdBuffer, SchemeValue } from './main.mts';
 import type { Backend, Models, PiAssistant } from './models.mts';
 import type { SchemeGen, Thread } from './threads.mts';
@@ -313,9 +313,9 @@ export class Agents {
             const usage = s.messages.filter(m => (m as PiAssistant).role === 'assistant').slice(-1)[0] as PiAssistant | undefined;
             if (job.error) {
               const error = job.error instanceof S.SchemeError ? job.error : new S.SchemeError('error', self.models.messageOf(job.error), []);
-              failure = { error }; yield* S.applyG(handler, [sym('error'), error]); return false;
+              failure = { error }; yield* tellG(self.server, principal, S.applyG(handler, [sym('error'), error])); return false;
             }
-            yield* S.applyG(handler, [sym('done'), jsonToScheme(S, { model, tier, 'input-tokens': usage?.usage?.input || 0, 'output-tokens': usage?.usage?.output || 0, messages: s.messages.length })]);
+            yield* tellG(self.server, principal, S.applyG(handler, [sym('done'), jsonToScheme(S, { model, tier, 'input-tokens': usage?.usage?.input || 0, 'output-tokens': usage?.usage?.output || 0, messages: s.messages.length })]));
             return true;
           }
           if (job.kind === 'event') {
@@ -413,7 +413,7 @@ export class Agents {
         }
       } catch (e) {
         if (!context?.cancelled) throw e;
-        if (owner && self.server.Ed.E.buffers.includes(owner)) yield* S.applyG(handler, [sym('error'), e]);
+        if (owner && self.server.Ed.E.buffers.includes(owner)) yield* tellG(self.server, principal, S.applyG(handler, [sym('error'), e]));
         return false;
       } finally {
         if (s.agent) s.agent.abort();
