@@ -14,6 +14,8 @@ interface State {
   name: string; authority: string; receipt: Receipt; backedUp: boolean;
   readCoding?: EdFileCoding;
   timer?: number; auto?: string; autoToken?: Version; autoSent?: Partial<CopySent>; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
+  /** Recovery copies that failed since the last good one. */
+  autoFailed?: { times: number; error: string };
 }
 interface CopySent { rope: Rope; format: EdFileFormat | undefined }
 interface RemoteStat { token: Version; dir: boolean }
@@ -46,6 +48,7 @@ function validGrepProof(v: unknown): v is GrepProof {
 const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
   a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
 const states = new WeakMap<EdBuffer, State>();
+const DISCONNECTED = 'SSH disconnected', AUTO_FAILED = 'SSH auto-save failed';
 const connections = new Map<string, Connection>();
 let generation = 0;
 
@@ -71,7 +74,7 @@ const connection = (a: Address) => {
 function offline(a: Address) {
   for (const b of E.buffers) {
     const s = states.get(b);
-    if (s?.authority === a.authority) s.mark = 'SSH disconnected';
+    if (s?.authority === a.authority) s.mark = DISCONNECTED;
   }
   Ed.scheduleRender();
 }
@@ -436,8 +439,8 @@ async function open(name: string, display: boolean, background: boolean,
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
 L.defvar('auto-save-default', true, 'Write a private recovery sibling for changed SSH buffers after idle edits.');
 L.defvar('remote-auto-save-delay', 5, 'Seconds after the last edit before auto-saving an SSH buffer.');
-/** The version of our recovery copy. The host is asked for it while autoSent says that a write (of that text) or a
-    removal may or may not have happened. A copy that holds anything else is somebody's who went on in it. */
+/** The version of our recovery copy. The host is asked for it after a failure, while autoSent says that a write (of that
+    text, if any) or a removal may or may not have happened. A copy that holds anything else is somebody's who went on in it. */
 async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
   if (!s.autoSent) return s.autoToken;
   const { meta: { receipt: { token } }, data } = await request<ReadHeader>(ctx, path, 'read');
@@ -453,11 +456,11 @@ async function recoveryToken(ctx: EdJobContext, s: State, path: string) {
   s.autoSent = undefined;
   return s.autoToken = token;
 }
-function armAutoSave(b: EdBuffer, s: State) {
+function armAutoSave(b: EdBuffer, s: State, wait = 1) {
   clearTimeout(s.timer);
   s.timer = undefined;
   if (!L.truthy(L.get('auto-save-default'))) return;
-  const delay = Number(L.get('remote-auto-save-delay'));
+  const delay = Number(L.get('remote-auto-save-delay')) * wait;
   if (!Number.isFinite(delay) || delay <= 0) return;
   s.timer = setTimeout(async () => {
     s.timer = undefined;
@@ -478,12 +481,24 @@ function armAutoSave(b: EdBuffer, s: State) {
         s.autoToken = meta.token;
       } catch (e) {
         if (e instanceof L.SchemeError && e.kind === 'file-outcome-unknown') s.autoSent = sent;
+        else s.autoSent ??= {};
         throw e;
       } finally { if (input !== undefined) N.sshInputDrop(input); }
     });
-    try { await job.promise; }
-    catch (e) { if (job.state !== 'cancelled') { if (s.mark !== 'SSH disconnected') s.mark = 'SSH auto-save failed'; Ed.message(Ed.errorText(e)); Ed.scheduleRender(); } }
-    finally { s.autoJob = undefined; }
+    try {
+      await job.promise;
+      s.autoFailed = undefined;
+      if (s.mark === AUTO_FAILED || s.mark === DISCONNECTED) { s.mark = undefined; Ed.scheduleRender(); }
+    } catch (e) {
+      if (job.state === 'cancelled') return;
+      if (s.mark !== DISCONNECTED) s.mark = AUTO_FAILED;
+      const error = Ed.errorText(e), times = (s.autoFailed?.times ?? 0) + 1;
+      if (s.autoFailed?.error !== error) Ed.message(error);
+      s.autoFailed = { times, error };
+      Ed.scheduleRender();
+      // Again without waiting for an edit, but ever more seldom.
+      if (s.timer === undefined) armAutoSave(b, s, Math.min(2 ** times, 64));
+    } finally { s.autoJob = undefined; }
   }, delay * 1000);
 }
 const prevEdited = H.edited;

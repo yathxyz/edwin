@@ -324,6 +324,31 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(await readFile(file, 'utf8'), 'one two three '); assert.deepEqual(await copies(), []);
   });
 
+  test(`${mode}: a recovery copy is written again after a failure, and after somebody deleted it`, async t => {
+    const root = await dir(t), file = path.join(root, 'draft');
+    await writeFile(file, ''); const b = await visit(file);
+    const copies = async () => (await readdir(root)).filter(n => n.startsWith('#draft.'));
+    const holds = async (text: string) => {
+      for (let i = 0; i < 300; i++) {
+        const [copy] = await copies();
+        if (copy && await readFile(path.join(root, copy), 'utf8') === text) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+      assert.fail(`no recovery copy holds ${text}: ${await copies()} ${Ed.E.echo}`);
+    };
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); trace.fault = ''; });
+    trace.fault = 'no-xattrs'; Ed.insertText(b, 'one ');
+    const failed = () => !!Ed.hooks.look(b, null).extra?.includes('auto-save failed');
+    const until = async (now: boolean) => { for (let i = 0; i < 300 && failed() !== now; i++) await new Promise(r => setTimeout(r, 10)); assert.equal(failed(), now); };
+    await until(true); assert.deepEqual(await copies(), []);
+    trace.fault = '';
+    await holds('one '); await until(false);
+    await rm(path.join(root, (await copies())[0])); Ed.insertText(b, 'two ');
+    await holds('one two ');
+    await save(); assert.deepEqual(await copies(), []); assert.equal(await readFile(file, 'utf8'), 'one two ');
+  });
+
   test(`${mode}: a recovery copy that another program went on with after a lost acknowledgement is left alone`, async t => {
     const root = await dir(t), file = path.join(root, 'draft');
     await writeFile(file, ''); const b = await visit(file);
