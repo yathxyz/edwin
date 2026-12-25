@@ -15,6 +15,26 @@
 
 - Opening a big source file no longer stops the keys for up to a second: the text shows at once, the colours when they are
   ready. Files that needed more than a second had no colours; they have them now.
+- When another writer or a re-read of the file takes the letter under the cursor, Normal state's cursor goes to the last letter of its
+  line. It stood behind it until the next key.
+
+**Files**
+
+- A new file in a missing directory can be visited over SSH too; saving asks before it makes the directory.
+- Visiting a path below a file says that it is no directory. It opened a new file that could never be saved.
+
+**Markdown and notes**
+
+- `gq`, `SPC y w` and wrapping while typing leave headings, rules and tables in quotes as they are.
+- RET directly before a checkbox opens an empty item above; it tore the box off its item. M-RET in a list in a quote stays in the
+  quote.
+- **Changed:** `tangle=yes` and `:tangle yes` name a bash block's file `.bash` and a zsh block's `.zsh`, as Emacs does. Both were `.sh`;
+  name the file yourself to keep that.
+
+**Agents and Scheme**
+
+- `n` at "Send these values?" goes back to the form with your answers in it. It threw them away.
+- `filter-map`, `append-map` and `count` take several lists.
 
 ## 0.32.0
 
