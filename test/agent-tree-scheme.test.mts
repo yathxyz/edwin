@@ -11,8 +11,8 @@ type Runtime = any; // any: Edwin's core (src) is outside this program's types
 async function open(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => FakeTree, name = 'Page work') {
   const s = await setup(t, mode, hub => { const tree = fill(hub); tree.head = { name, state: 'running', trail: [], ...tree.head, ...(tree.head.name === 'Made up' ? { name } : {}) }; });
   const { Ed, E, L } = s;
-  // Its timer would keep the test's process running.
-  t.after(() => { for (const b of [...E.buffers]) if (/^\*(?:Agent|Message) /.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
+  // Its timer and the watch of a message, which goes on asking while no hub answers, would keep the test's process running.
+  t.after(() => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message) /.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
   const text = () => E.current.text as string, lines = () => text().split('\n').map(l => l.trimEnd());
   const press = async (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); await s.settle(); await s.settle(); };
   const here = () => { const b = E.current; return lines()[Ed.lineNoB(b, b.pt) - 1]; };

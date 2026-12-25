@@ -56,24 +56,26 @@ async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: 
   return true;
 }
 
-/* Copy the directory SRC to DST, which must not exist. A copy that fails is removed again. */
+/* Copy the directory SRC to DST, which must not exist. The copy is made under a name of its own and gets DST's
+   when it is whole, so that one that fails can be removed again without a file somebody else put into DST. */
 async function copyDirectory(src: string, dst: string, mode: number): Promise<void> {
-  await fs.promises.mkdir(dst, 0o700);
+  const tmp = await fs.promises.mkdtemp(path.join(path.dirname(dst), '.edwind-copy-')), fd = fs.openSync(tmp, directoryFlags);
   try {
-    await fs.promises.cp(src, dst, { recursive: true, force: false, verbatimSymlinks: true });
-    await fs.promises.chmod(dst, mode);
+    await fs.promises.cp(src, tmp, { recursive: true, force: false, verbatimSymlinks: true });
+    await fs.promises.chmod(tmp, mode);
+    await fs.promises.rename(tmp, dst);
   } catch (e) {
-    await discardCopy(dst).catch(left => { throw new ProtoError('bad_request', `${osMessage(e)}; part of the copy is still in ${dst} (${osMessage(left)})`); });
+    await emptyCopy(anchoredDirectories ? anchorOf(fd) : tmp).then(() => fs.promises.rmdir(tmp))
+      .catch(left => { throw new ProtoError('bad_request', `${osMessage(e)}; part of the copy is still in ${tmp} (${osMessage(left)})`); });
     throw e;
-  }
+  } finally { fs.closeSync(fd); }
 }
-async function discardCopy(dir: string | Buffer): Promise<void> {
+async function emptyCopy(dir: string | Buffer): Promise<void> {
   await fs.promises.chmod(dir, 0o700); // The copy of a read-only directory is read-only.
   for (const item of await fs.promises.readdir(dir, { encoding: 'buffer', withFileTypes: true })) {
     const p = Buffer.concat([Buffer.from(dir), Buffer.from('/'), item.name]);
-    await (item.isDirectory() ? discardCopy(p) : fs.promises.unlink(p));
+    if (item.isDirectory()) { await emptyCopy(p); await fs.promises.rmdir(p); } else await fs.promises.unlink(p);
   }
-  await fs.promises.rmdir(dir);
 }
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set

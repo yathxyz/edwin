@@ -40,11 +40,14 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     const buffer = view.buffer;
     if (!buffer) return;
     const old = buffer.text, text = display(view);
+    const inPair = (part: string, i: number) => /[\uDC00-\uDFFF]/.test(part.charAt(i)); // An edit may not cut a pair.
     let at = 0, end = 0;
     while (at < old.length && at < text.length && old.charCodeAt(at) === text.charCodeAt(at)) at++;
+    if (inPair(old, at) || inPair(text, at)) at--;
     // What follows the change is kept, and with it the place of a reader there.
     const most = Math.min(old.length, text.length) - at;
     while (end < most && old.charCodeAt(old.length - end - 1) === text.charCodeAt(text.length - end - 1)) end++;
+    if (inPair(old, old.length - end)) end--;
     if (at + end < old.length || at + end < text.length) buffers.editChat(buffer, at, old.length - end - at, text.slice(at, text.length - end));
   }
   function viewFor(session: SchemeValue, explicit?: EdBuffer): View {

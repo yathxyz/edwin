@@ -1913,6 +1913,17 @@ test('an edit edwind refuses is kept aside, and the buffer goes on', { timeout: 
   }
 });
 
+test('a too large edit whose connection ends at once is set aside once, with what was typed meanwhile', { timeout: 60000 }, async () => {
+  const id = note('large-offline.md', 'safe\n'), b = await sync.open(id), sock = sync.sock; show(b);
+  Ed.applyOps(b, [[0, '', 'x'.repeat(5 << 20)]], 'local');
+  sock.onclose!(); sock.close();
+  await sleep(20); assert.equal(sync.state, 'offline');
+  for (const key of 'abc') Ed.applyOps(b, [[0, '', key]], 'local');
+  await until(() => sync.state === 'online' && b.text === 'safe\n', 'edwind\'s text again', 15000);
+  await settled(b); assert.equal(setAside(b), 1);
+  assert.match(E.buffers.find((x: EdwinCore) => x.name.startsWith(`${b.name}~offline-`)).text, /^cbax+safe\n$/);
+});
+
 test('text typed while the directory of the file is away reaches edwind, and is saved when it is back', { timeout: 60000 }, async () => {
   const at = path.join(dir.dirs.notes, 'away'); fs.mkdirSync(at);
   const id = note('away/typed.md', 'safe\n'), b = await sync.open(id); show(b);

@@ -348,6 +348,17 @@ test('the settings file is replaced whole, and has what changed just before edwi
   assert.equal(fs.readFileSync(before, 'utf8'), old);
 });
 
+test('--primitives leaves the settings and the socket of a running edwind alone', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  const child = await startEdwind(dir), kept = '{"kept":"yes"}';
+  fs.writeFileSync(file, kept);
+  readPrimitiveRegistry(dir);
+  assert.equal(fs.readFileSync(file, 'utf8'), kept);
+  const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
+  a.close(); await stopEdwind(child);
+});
+
 test('R16.7 a journal write that fails after its bytes landed is truncated, so a restart never replays a refused edit', async () => {
   const dir = makeDir();
   fs.writeFileSync(path.join(dir.dirs.notes, 'p.md'), 'text\n');
@@ -505,3 +516,16 @@ for (const target of ['state', 'markdown', 'receipt'] as const) {
     }
   });
 }
+
+test('stored settings that edwind cannot read are kept beside the new ones', async t => {
+  const dir = makeDir(), file = path.join(dir.dirs.state, 'storage.json');
+  t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
+  for (const [text, mode] of [['{"project-trust:/a":"yes",}', 0o600], ['{"project-trust:/a":"yes"}', 0o000]] as const) {
+    fs.rmSync(file, { force: true });
+    fs.writeFileSync(file, text); fs.chmodSync(file, mode);
+    await stopEdwind(await startEdwind(dir));
+    fs.chmodSync(file + '.unread', 0o600);
+    assert.equal(fs.readFileSync(file + '.unread', 'utf8'), text);
+    assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')));
+  }
+});

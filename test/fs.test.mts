@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AgentAuthority } from '../server/agent-files.mts';
 import { Fs } from '../server/fs.mts';
+import { Authority } from '../server/paths.mts';
 import { makeDir, nodeFlags, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
 import type { Server } from '../server/main.mts';
@@ -248,6 +249,20 @@ test('fs-copy: a directory that cannot be copied whole leaves nothing at the des
   assert.equal((await call('fs-copy', { src: '~/cpfail/tree', dst: '~/cpfail/copy' })).t, 'result', 'and can be tried again');
   assert.deepEqual([fs.statSync(at('cpfail/copy')).mode & 0o777, fs.statSync(at('cpfail/copy/a')).mode & 0o777], [0o750, 0o555]);
   for (const d of ['tree', 'copy']) fs.chmodSync(at(`cpfail/${d}/a`), 0o755);
+});
+
+test('fs-copy: a directory copy that fails removes only what it made', async t => {
+  put('cprace/tree/first.md');
+  const cp = fs.promises.cp;
+  t.after(() => { fs.promises.cp = cp; });
+  fs.promises.cp = async (from, to, options) => {
+    await cp(from, to, options); put('cprace/copy/own.md', 'written meanwhile');
+    throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+  };
+  const direct = new Fs({ buffers: { auth: new Authority(dir.cfg), all: () => [] } } as unknown as Server);
+  await assert.rejects(direct.copy(at('cprace/tree'), at('cprace/copy')), /no space left/);
+  assert.equal(fs.readFileSync(at('cprace/copy/own.md'), 'utf8'), 'written meanwhile');
+  assert.deepEqual(fs.readdirSync(at('cprace')).sort(), ['copy', 'tree']);
 });
 
 test('fs-copy: serves a second command before an ordinary recursive copy finishes', async () => {

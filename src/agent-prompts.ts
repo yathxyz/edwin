@@ -135,7 +135,10 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       }
       await rpc('agent-session-elicitation', [chosen.sid, { ...captured, response }]);
     } else signal('user-error', 'Unknown pending request type');
-  } finally { L.call('%window-configuration-restore!', [previous]); }
+  } finally {
+    // A buffer killed or a tab left meanwhile cannot come back; that says nothing about the answer.
+    try { L.call('%window-configuration-restore!', [previous]); } catch { /* the windows stay */ }
+  }
   Ed.message('Agent request answered'); return false;
 });
 }

@@ -667,8 +667,11 @@ function sendEdit(b: SyncBuffer) {
   const line = JSON.stringify({ t: 'edit', buf: b.id, base: f.base, seq: f.seq, ops: f.ops, undo: wireUndo(f.undo) });
   if (editLineFits(line)) { send(line); return; }
   // Answered here as edwind would, once the command that made the edit is over: of a line past its limit edwind
-  // reads neither the buffer nor the seq, and the browser's connection ends.
-  setTimeout(() => onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' }), 0);
+  // reads neither the buffer nor the seq, and the browser's connection ends. Without a connection the edit waits,
+  // and is answered when it is sent again.
+  setTimeout(() => {
+    if (sync.state === 'online') onError({ t: 'error', buf: b.id, seq: f.seq, code: 'too_large', msg: 'the edit is too large to share' });
+  }, 0);
 }
 function sendNextQueued(b: SyncBuffer) {
   const q = b.queue.shift();
