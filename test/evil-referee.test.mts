@@ -1,6 +1,6 @@
 // Edwin's Vim keys against real Evil and real Neovim: the shortest cases of the differences the key referee found
 // (random texts and keys typed into all three editors). Every expected result is what Evil (28 July 2026) on Emacs 31 and Neovim
-// 0.13 both gave, except where the name says Neovim. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
+// 0.13 both gave, except where the name says whose it is. ‸ is the cursor, ⏎ a newline, ⇥ a tab, and · ends a command.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startEdwin, type Edwin } from './headless.mts';
@@ -431,6 +431,177 @@ const CAUSES: Record<string, Row[]> = {
     ['‸ab⏎⏎', '9 9 g o', 'ab⏎‸⏎'],
     ['‸ab⏎cd⏎', 'v 9 9 g o · y', '‸ab⏎cd⏎', { register: ['"', ['ab\ncd', 'char']] }],
   ],
+  'it and at take the text between two tags': [
+    ['<a>x‸y</a>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x‸y</a>', 'd a t', '‸', { register: ['"', ['<a>xy</a>', 'char']] }],
+    ['<a>x‸y</a>', 'c i t z ESC', '<a>‸z</a>', { register: ['"', ['xy', 'char']] }],
+    ['‸<a>xy</a>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>xy</a‸>', 'd i t', '<a>‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['q ‸ <a>xy</a>', 'd i t', 'q ‸ <a>xy</a>'],
+    ['<a>xy</a> q‸q', 'd a t', '<a>xy</a> q‸q'],
+    ['<a>x<b>y‸z</b>w</a>', 'd 2 i t', '<a>‸</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a>x</a>‸b<a>y</a>', 'd i t', '<a>x</a>‸b<a>y</a>'],
+    ['<a><a>x</a>y‸z<a>w</a></a>', 'd i t', '<a>‸</a>', { register: ['"', ['<a>x</a>yz<a>w</a>', 'char']] }],
+    ['<a>⏎x‸y⏎</a>⏎', 'y i t', '<a‸>⏎xy⏎</a>⏎', { register: ['"', ['\nxy\n', 'char']] }],
+    ['<a>⏎<b>⏎x‸y⏎</b>⏎</a>⏎', 'd a t', '<a>⏎‸</a>⏎', { register: ['"', ['<b>\nxy\n</b>\n', 'line']] }],
+    ['<a h="x>y">z‸w</a>', 'd i t', '<a h="x>y">‸</a>', { register: ['"', ['zw', 'char']] }],
+    ['<a⏎ h="u">x‸y</a>', 'd i t', '<a⏎ h="u">‸</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x<br/>y‸z<br></b></A>', 'd i t', '<a>‸</A>', { register: ['"', ['x<br/>yz<br></b>', 'char']] }],
+    ['a < b‸c > d', 'd i t', 'a < b‸c > d'],
+    ['<a>x‸y</a> <a>pq</a>', 'd i t · 8 l · .', '<a></a> <a>‸</a>', { register: ['"', ['pq', 'char']] }],
+    ['<a>x‸y</a>', 'V i t · y', '<a>‸xy</a>', { register: ['"', ['xy', 'char']] }],
+    ['<a>x<b>y‸zq</b>w</a>', 'v l l i t · y', '<a>x<b>‸yzq</b>w</a>', { register: ['"', ['yzq', 'char']] }],
+    ['<a>x<b>y‸zq</b>w</a>', 'v h h a t · y', '<a>x‸<b>yzq</b>w</a>', { register: ['"', ['<b>yzq</b>', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t i t · y', '<a>x‸<b>yz</b>w</a>', { register: ['"', ['<b>yz</b>', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v a t a t · y', '‸<a>x<b>yz</b>w</a>', { register: ['"', ['<a>x<b>yz</b>w</a>', 'char']] }],
+  ],
+  'it and at take the text between two tags (Neovim; Evil differs)': [
+    ['<‸a></a>', 'd i t', '<a>‸</a>'],
+    ['<‸a></a>', 'c i t z ESC', '<a>‸z</a>'],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t i t i t · y', '<a>‸x<b>yz</b>w</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a>x<b>y‸z</b>w</a>', 'v i t 2 i t · y', '<a>‸x<b>yz</b>w</a>', { register: ['"', ['x<b>yz</b>w', 'char']] }],
+    ['<a><b>x</a>‸y</b>', 'd i t', '<a><b>x</a>‸y</b>'],
+    ["<a h='>'>x‸y</a>", 'd i t', "<a h='>'>‸</a>", { register: ['"', ['xy', 'char']] }],
+    ['<a h=u/v>x‸y</a>', 'd i t', '<a h=u/v>‸</a>', { register: ['"', ['xy', 'char']] }],
+  ],
+  'it and at take the text between two tags (Evil; Neovim differs)': [
+    ['⏎‸  <a>xy</a>⏎', 'd i t', '⏎‸  <a>xy</a>⏎'],
+    ['<a >x‸y</a >', 'd i t', '<a >‸</a >', { register: ['"', ['xy', 'char']] }],
+  ],
+  '( and ) go by sentences, is and as take them': [
+    ['ab‸ cd.  ef⏎gh. ij', ')', 'ab cd.  ‸ef⏎gh. ij'],
+    ['‸ab.c d... e', ')', 'ab.c d... ‸e'],
+    ['ab c‸d⏎⏎ef. gh⏎', ')', 'ab cd⏎‸⏎ef. gh⏎'],
+    ['ab cd⏎‸⏎ef. gh⏎', ')', 'ab cd⏎⏎‸ef. gh⏎'],
+    ['ab. c‸d', ')', 'ab. c‸d'],
+    ['ab. ‸cd ef. gh', '(', '‸ab. cd ef. gh'],
+    ['ab⏎⏎‸cd. ef⏎', '(', 'ab⏎‸⏎cd. ef⏎'],
+    ['ab.  c‸d ef.  gh.', 'd i s', 'ab.  ‸  gh.', { register: ['"', ['cd ef.', 'char']] }],
+    ['ab.  c‸d ef.  gh.', 'd a s', 'ab.  ‸gh.', { register: ['"', ['cd ef.  ', 'char']] }],
+    ['ab.‸  cd ef.  gh.', 'd i s', 'ab.‸cd ef.  gh.', { register: ['"', ['  ', 'char']] }],
+    ['ab.‸  cd ef.  gh.', 'd a s', 'ab.‸  gh.', { register: ['"', ['  cd ef.', 'char']] }],
+  ],
+  '( and ) go by sentences, is and as take them (Neovim; Evil differs)': [
+    ['‸ab cd. ef gh! ij', ')', 'ab cd. ‸ef gh! ij'],
+    ['ab cd‸. ef', ')', 'ab cd. ‸ef'],
+    ['‸ab. "cd ef?" gh.) ij', '3 )', 'ab. "cd ef?" gh.) ‸ij'],
+    ['ab. cd e‸f. gh', '(', 'ab. ‸cd ef. gh'],
+    ['ab. cd⏎⏎‸⏎ef⏎', '(', 'ab. ‸cd⏎⏎⏎ef⏎'],
+    ['‸ab. cd. ef', 'd )', '‸cd. ef', { register: ['"', ['ab. ', 'char']] }],
+    ['ab. cd‸ ef. gh', 'd (', 'ab. ‸ ef. gh', { register: ['"', ['cd', 'char']] }],
+    ['ab. cd. ef. g‸h', '2 (', 'ab. cd. ‸ef. gh'],
+    ['ab. cd. e‸f.', 'd a s', 'ab. cd‸.', { register: ['"', [' ef.', 'char']] }],
+    ['a‸b. cd. ef. gh', 'd 3 i s', '‸ ef. gh', { register: ['"', ['ab. cd.', 'char']] }],
+    ['a‸b. cd. ef. gh', 'd 2 a s', '‸ef. gh', { register: ['"', ['ab. cd. ', 'char']] }],
+    ['ab. c‸d⏎ef. gh⏎', 'c i s z ESC', 'ab. ‸z gh⏎', { register: ['"', ['cd\nef.', 'char']] }],
+    ['ab cd.⏎e‸f gh.⏎ij⏎', 'd a s', 'ab cd.⏎‸ij⏎', { register: ['"', ['ef gh.\n', 'line']] }],
+    ['ab. c‸d. ef gh. ij', 'v i s · y', 'ab. ‸cd. ef gh. ij', { register: ['"', ['cd.', 'char']] }],
+    ['ab. c‸d. ef gh. ij', 'v i s i s i s · y', 'ab. ‸cd. ef gh. ij', { register: ['"', ['cd. ef gh.', 'char']] }],
+    ['ab. c‸d. ef gh. ij', 'v a s a s · y', 'ab. ‸cd. ef gh. ij', { register: ['"', ['cd. ef gh. ', 'char']] }],
+    ['ab. cd. ef g‸h. ij', 'v h i s i s · y', 'ab. cd.‸ ef gh. ij', { register: ['"', [' ef gh', 'char']] }],
+    ['ab. cd. ef g‸h. ij', 'v h a s · y', 'ab. cd.‸ ef gh. ij', { register: ['"', [' ef gh', 'char']] }],
+    ['ab. c‸d. ef gh. ij', 'v 3 i s · y', 'ab. ‸cd. ef gh. ij', { register: ['"', ['cd. ef gh.', 'char']] }],
+    ['ab. c‸d. ef gh. ij', 'y i s · w · .', 'ab. cd‸. ef gh. ij', { register: ['"', ['cd.', 'char']] }],
+  ],
+  '} and { stop at a line with only blanks': [
+    ['ab⏎ ‸ ⏎cd⏎⏎ef⏎', '}', 'ab⏎  ⏎cd⏎‸⏎ef⏎'],
+    ['ab⏎  ⏎ ‸ ⏎cd⏎', '{', '‸ab⏎  ⏎  ⏎cd⏎'],
+    ['‸ab⏎ ', '}', 'ab⏎‸ '],
+    ['ab⏎  ⏎c‸d⏎ef⏎  ⏎', 'd i p', 'ab⏎  ⏎ ‸ ⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+    ['ab⏎  ⏎c‸d⏎ef⏎  ⏎gh⏎', 'd a p', 'ab⏎  ⏎‸gh⏎', { register: ['"', ['cd\nef\n  \n', 'line']] }],
+    ['ab⏎⏎‸cd⏎ef⏎⏎gh⏎', 'v } · y', 'ab⏎⏎‸cd⏎ef⏎⏎gh⏎', { register: ['"', ['cd\nef\n\n', 'char']] }],
+  ],
+  '} and { stop at a line with only blanks (Evil; Neovim differs)': [
+    ['‸ab⏎  ⏎cd⏎', '}', 'ab⏎‸  ⏎cd⏎'],
+    ['ab⏎  ⏎c‸d⏎', '{', 'ab⏎‸  ⏎cd⏎'],
+    ['‸ab⏎  ⏎cd⏎', 'd }', ' ‸ ⏎cd⏎', { register: ['"', ['ab\n', 'line']] }],
+    ['ab⏎  ⏎c‸d⏎', 'd {', 'ab⏎‸d⏎', { register: ['"', ['  \nc', 'char']] }],
+    ['‸ab⏎  ⏎cd⏎ ⇥ ⏎ef⏎', '2 }', 'ab⏎  ⏎cd⏎‸ ⇥ ⏎ef⏎'],
+    ['ab⏎⏎  ⏎cd⏎  ⏎⏎e‸f⏎', '2 {', 'ab⏎⏎‸  ⏎cd⏎  ⏎⏎ef⏎'],
+    ['  ⏎  ⏎c‸d⏎', '{', '  ⏎‸  ⏎cd⏎'],
+    ['‸ab⏎  ⏎', '}', 'ab⏎‸  ⏎'],
+  ],
+  ':p over several lines goes to the last of them (Neovim; Evil differs)': [
+    ['a‸b⏎cd⏎ef⏎', ': 1 , 2 p RET', 'ab⏎‸cd⏎ef⏎'],
+    ['ab⏎  cd⏎ef‸g⏎', ': 1 , 2 p RET', 'ab⏎  ‸cd⏎efg⏎'],
+    ['ab⏎  c‸d⏎ef⏎', ': 1 , 2 p RET', 'ab⏎  ‸cd⏎ef⏎'],
+    ['a‸b⏎cd⏎  ef', ': % p RET', 'ab⏎cd⏎  ‸ef'],
+    ['a‸b⏎cd⏎ef⏎', 'V j : p RET', 'ab⏎‸cd⏎ef⏎'],
+  ],
+  'a yank of whole lines leaves the cursor': [
+    ['ab⏎cd⏎e‸f⏎', "m a · g g · j · l · y ' a", 'ab⏎c‸d⏎ef⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y b', 'ab⏎‸cd⏎ef⏎', { register: ['"', ['c', 'char']] }],
+    ['ab⏎c‸d⏎ef⏎', 'V k y', 'a‸b⏎cd⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y j', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+  ],
+  'a yank of whole lines leaves the cursor (Evil; Neovim differs)': [
+    ['ab⏎c‸d⏎ef⏎', 'y k', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y 2 k', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['ab⏎c‸d⏎ef⏎', 'y -', 'ab⏎c‸d⏎ef⏎', { register: ['"', ['ab\ncd\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y g g', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['ab⏎cd⏎e‸f⏎', 'y i p', 'ab⏎cd⏎e‸f⏎', { register: ['"', ['ab\ncd\nef\n', 'line']] }],
+    ['{⏎cd⏎e‸f⏎}⏎', 'y i {', '{⏎cd⏎e‸f⏎}⏎', { register: ['"', ['cd\nef\n', 'line']] }],
+  ],
+  'j and k into a tab land after it': [
+    ['⇥ab⏎‸cd⏎', 'k', '‸⇥ab⏎cd⏎'],
+    ['⇥⏎cde‸f⏎', 'k', '‸⇥⏎cdef⏎'],
+    ['c‸d⏎⇥ab⏎cd⏎', 'j · j', 'cd⏎⇥ab⏎c‸d⏎'],
+    ['⇥ab⏎cde‸f⏎', '$ · k · j', '⇥ab⏎cde‸f⏎'],
+  ],
+  'j and k into a tab land after it (Evil; Neovim differs)': [
+    ['⇥ab⏎c‸d⏎', 'k', '⇥‸ab⏎cd⏎'],
+    ['⇥ab⏎cdefghi‸j⏎', 'k', '⇥‸ab⏎cdefghij⏎'],
+    ['⇥⇥ab⏎cdefghijkl‸m⏎', 'k', '⇥⇥‸ab⏎cdefghijklm⏎'],
+    ['  ⇥ab⏎cde‸f⏎', 'k', '  ⇥‸ab⏎cdef⏎'],
+    ['⇥ab⏎cd⏎ef‸g⏎', '2 k', '⇥‸ab⏎cd⏎efg⏎'],
+    ['⇥ab⏎cd‸ef⏎', 'g k', '⇥‸ab⏎cdef⏎'],
+    ['⇥ab⏎cd‸ef⏎', 'v k · d', '⇥‸f⏎', { register: ['"', ['ab\ncde', 'char']] }],
+    ['cd‸ef⏎⇥ab⏎', 'C-v j · A X ESC', 'cdef     ‸X⏎⇥aXb⏎'],
+    ['abcd‸efghijk⏎a⇥xy⏎', 'C-v j · A z ESC', 'abcdefghi‸zjk⏎a⇥xzy⏎'],
+    ['abcdefg‸hij⏎⇥xy⏎', 'C-v j · d', 'abcdefg‸j⏎y⏎'],
+    ['a‸bcdefghij⏎⇥xy⏎', 'C-v j · d', 'a‸j⏎y⏎'],
+  ],
+  'tags with blanks around =, and names with a slash': [
+    ['<a h = ">">x‸y</a>⏎', 'd i t', '<a h = ">">‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<a h=>x‸y</a>⏎', 'd i t', '<a h=>‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<a/h>x‸y</a>⏎', 'd i t', '<a/h>x‸y</a>⏎'],
+    ['<a/>x‸y</a>⏎', 'd i t', '<a/>x‸y</a>⏎'],
+    ['<a⏎h>x‸y</a>⏎', 'd i t', '<a⏎h>‸</a>⏎', { register: ['"', ['xy', 'char']] }],
+    ['<b><c><c>x‸y</a></b>⏎', 'd i t', '<b>‸</b>⏎', { register: ['"', ['<c><c>xy</a>', 'char']] }],
+  ],
+  'tags with blanks around =, and names with a slash (Neovim; Evil differs)': [
+    ["<a h = '>'>x‸y</a>⏎", 'd i t', "<a h = '>'>‸</a>⏎", { register: ['"', ['xy', 'char']] }],
+    ["<a h= '>'>x‸y</a>⏎", 'd i t', "<a h= '>'>‸</a>⏎", { register: ['"', ['xy', 'char']] }],
+  ],
+  'is and as with counts beyond the end': [
+    ['A. B. C‸.⏎', 'v h 9 9 i s d', '‸⏎', { register: ['"', ['A. B. C.', 'char']] }],
+    ['A. B. C‸.⏎', 'v h 4 a s d', '‸⏎', { register: ['"', ['A. B. C.', 'char']] }],
+  ],
+  'is and as with counts beyond the end (Neovim; Evil differs)': [
+    ['‸A.   ⏎', 'd 9 9 i s', '‸   ⏎', { register: ['"', ['A.', 'char']] }],
+    ['‸A.   ⏎', 'd 9 8 i s', '‸⏎', { register: ['"', ['A.   ', 'char']] }],
+    ['A. ‸B. C.⏎', 'd 9 9 a s', 'A‸.⏎', { register: ['"', [' B. C.', 'char']] }],
+    ['A.  ‸B.  C.⏎', 'v l 9 9 i s d', 'A. ‸ ⏎', { register: ['"', ['B.  C.', 'char']] }],
+  ],
+  'it on the whole text of an element takes the element, also for one letter or an emoji': [
+    ['<a>‸x</a>⏎', 'v i t d', '‸⏎', { register: ['"', ['<a>x</a>', 'char']] }],
+    ['<a>‸😀</a>⏎', 'v i t d', '‸⏎', { register: ['"', ['<a>😀</a>', 'char']] }],
+    ['<a>‸x😀</a>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<a>x😀</a>', 'char']] }],
+    ['<a>‸xy</a>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<a>xy</a>', 'char']] }],
+  ],
+  'it on the whole text of an element takes the element, also for one letter or an emoji (Neovim; Evil differs)': [
+    ['<b><a>‸x</a></b>⏎', 'v i t i t d', '‸⏎', { register: ['"', ['<b><a>x</a></b>', 'char']] }],
+  ],
+  ':g with an addressed :p goes to the last line shown': [
+    ['‸hit⏎second⏎third⏎', ': g / h i t / + 1 p RET', 'hit⏎‸second⏎third⏎'],
+    ['‸a⏎hit⏎b⏎', ': g / h i t / 1 p RET', '‸a⏎hit⏎b⏎'],
+    ['‸a⏎hit⏎b⏎', ': g / h i t / p RET', 'a⏎‸hit⏎b⏎'],
+  ],
+  ':g with an addressed :p goes to the last line shown (Neovim; Evil differs)': [
+    ['‸hit⏎second⏎third⏎', ': g / h i t / + 1 , + 2 p RET', 'hit⏎second⏎‸third⏎'],
+    ['‸hit⏎second⏎third⏎hit⏎a⏎  b⏎c⏎', ': g / h i t / + 1 , + 2 p RET', 'hit⏎second⏎third⏎hit⏎a⏎  ‸b⏎c⏎'],
+    ['hit⏎  s‸econd⏎third⏎', ': g / h i t / . , + 1 p RET', 'hit⏎  ‸second⏎third⏎'],
+  ],
 };
 
 const { Ed, E, L, keys, eval: ev } = await startEdwin({ workers: false });
@@ -476,4 +647,23 @@ test('n with one match, at the end of the line the cursor is on, goes round to i
   assert.match(E.echo, /continuing at TOP/);
   await run(['a‸b', '/ $ RET · N', 'a‸b']);
   assert.match(E.echo, /continuing at BOTTOM/);
+});
+
+/* Read once for each tag, or once more for each count, these take from half a minute to hours. */
+test('texts full of tags that nothing closes, and counts beyond the end of the text, take no time', async () => {
+  const start = performance.now();
+  for (const text of ['<a>'.repeat(66_000) + '‸x' + '</b>'.repeat(50_000), `${'<'}${'a'.repeat(400_000)}<b>‸x</b>`, `<a '"='`.repeat(60_000) + '‸x'])
+    await run([text, 'd i t', '']);
+  assert.equal(stateOf(E.current), 'normal');
+  for (const typed of ['9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 )', 'd 1 0 0 0 0 0 i s', 'v l 1 0 0 0 0 0 i s d', 'v h 1 0 0 0 0 0 i s d'])
+    await run(['A. B‸.' + ' '.repeat(100_000), typed, '']);
+  const took = performance.now() - start;
+  assert.ok(took < 10_000, `${Math.round(took)} ms`);
+});
+
+test('is and as take the same of a text with CR LF line ends', async () => {
+  for (const [text, typed] of [['‸A.⏎B.⏎', 'd i s'], ['‸A.⏎B.⏎', 'v i s d'], ['x. ‸A.⏎B.⏎', 'd i s'], ['a⏎‸⏎⏎⏎b.⏎', 'd i s'], ['‸A. B.⏎C.⏎', 'd a s'], ['a‸.  ⏎⏎b.⏎', 'd 2 i s']] as const) {
+    const [lf] = await run([text, typed, '']), [crlf] = await run([text.replaceAll('⏎', '\r\n'), typed, '']);
+    assert.equal(crlf.replaceAll('\r', ''), lf, `${text}  ${typed}`);
+  }
 });

@@ -270,7 +270,8 @@
                          (loop (cdr left) lines (evil-first-non-blank-position end-line) slice)
                          (let ((beg (max (point-min) (%absolute-line-position (vector-ref range 0))))
                                (end (ex--line-end-after end-line)))
-                           (loop (cdr left) (cons (ex--printed-line beg end) lines) last slice)))))))))))
+                           (loop (cdr left) (cons (ex--printed-line beg end) lines)
+                                 (if (= beg end-line at) at (max beg (evil-first-non-blank-position end-line))) slice)))))))))))
 
 (define (ex--global beg end invert?)
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
@@ -308,16 +309,16 @@
   (ex--global beg end #t))
 
 (define-command (evil-ex-print beg end)
-  "Show the lines in the echo area (:p). For one line, also go to it."
+  "Show the lines in the echo area (:p) and go to the last of them. The line at point alone leaves point."
   (interactive "<L>")
   (let* ((start (max beg (point-min))) (stop (min end (point-max)))
          (text (ex--printed-line start stop))
          (output (ex--output)))
     (if output (vector-set! output 0 (cons text (vector-ref output 0)))
         (begin
-          (when (and (not (= start (line-beginning-position)))
-                     (<= stop (+ 1 (save-excursion (goto-char start) (line-end-position)))))
-            (goto-char (max start (evil-first-non-blank-position start))))
+          (let ((last (max start (save-excursion (goto-char (max start (- stop 1))) (line-beginning-position)))))
+            (unless (= start last (line-beginning-position))
+              (goto-char (max start (evil-first-non-blank-position last)))))
           (message "~a" text))))
   #f)
 
