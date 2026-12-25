@@ -1519,8 +1519,13 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
 function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
   const recipe = livePass?.recipe;
   if (livePass?.replay && recipe?.included?.has(x)) return recipe.included.get(x);
-  const forms = [];
-  for (const f of paths) { const file = str(strip(f), foldCase ? 'include-ci' : 'include'); forms.push(...readAll(readFileText(file), file, foldCase)); }
+  const forms = [], form = compiling;
+  for (const f of paths) {
+    const file = str(strip(f), foldCase ? 'include-ci' : 'include'), text = readFileText(file);
+    compiling = null;   // an error in TEXT tells its own place
+    forms.push(...readAll(text, file, foldCase));
+    compiling = form;
+  }
   const body = listOf(forms);
   if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
   return body;
