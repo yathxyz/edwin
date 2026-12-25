@@ -1327,6 +1327,12 @@ test('the mode line measures the text which can be shown', async () => {
   ev('(narrow-to-region 400 430)');
   assert.equal(at(), 'All', 'all of the narrowed text is on the screen');
   ev('(widen)');
+  for (const [lines, place] of [[14, 'All'], [40, 'Bot']] as const) {
+    ev(`(narrow-to-region 1 ${Ed.lineStartB(b, lines + 1) + 1})`);
+    E.sel.start = Ed.lineStartB(b, lines - 13); b.pt = Ed.lineStartB(b, lines);
+    assert.equal(at(), place, `the last of ${lines} whole lines is on the last row`);
+    ev('(widen)');
+  }
   b.pt = b.rope.length;
   assert.equal(at(), 'Bot');
 });
