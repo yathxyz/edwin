@@ -574,7 +574,8 @@ export async function exportAll(cfg: Config, dir: string, log: Log): Promise<num
   fs.mkdirSync(dir, { recursive: true });
   let n = 0;
   for (const sb of server.buffers.all()) {
-    const name = sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
+    let name = sb.file ? sb.file.replace(/^\//, '').replace(/\//g, '%2F') : sb.id.replace(/[/:]/g, '%2F');
+    if (Buffer.byteLength(name) > 255) name = sha256(name).slice(0, 16) + '…' + name.slice(-60); // too long for a file
     fs.writeFileSync(path.join(dir, name), sb.text, { mode: 0o600 }); n++;
   }
   await server.buffers.shutdown();

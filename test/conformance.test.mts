@@ -474,6 +474,9 @@ test('R7.8 shutting_down: a stopping edwind tells its clients and exits cleanly'
 test('R15.12 edwind --check verifies the journals; --export writes the buffers', async () => {
   const id = note('chk.md', 'c\n');
   const a = await client(); await a.open(id);
+  // In the export each / of the path takes three characters: this name is too long for a file.
+  const deep = Array(80).fill('d').join('/'); fs.mkdirSync(path.join(dir.dirs.notes, deep), { recursive: true });
+  await a.open(note(deep + '/deep.md', 'deep\n'));
   // The edit ack follows the journal append; the offline reader needs no extra settling time.
   assert.equal((await a.edit(id, 0, [[0, '', 'C ']])).t, 'ack'); a.close();
   const run = (args: string[]) => new Promise<RunResult>(resolve => { const p = spawn(process.execPath, [LAUNCH, '--config', dir.file, ...args], { env: edwindEnv(dir) }); let out = ''; p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('close', code => resolve({ code, out })); });
@@ -487,6 +490,7 @@ test('R15.12 edwind --check verifies the journals; --export writes the buffers',
   const files = fs.readdirSync(dirOut);
   assert.ok(files.some(f => f.endsWith('chk.md')));
   assert.equal(fs.readFileSync(path.join(dirOut, files.find(f => f.endsWith('chk.md'))!), 'utf8'), 'C c\n');
+  assert.equal(fs.readFileSync(path.join(dirOut, files.find(f => f.endsWith('deep.md'))!), 'utf8'), 'deep\n');
 });
 
 test('R16.17 limits: 500 open buffers, a flood of edits and a deep recursion leave edwind serving', async () => {
