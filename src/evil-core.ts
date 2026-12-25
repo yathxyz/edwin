@@ -733,17 +733,18 @@ function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual
   b.marks['<'] = Math.min(selection.mark, selection.pt);
   b.marks['>'] = Math.max(selection.mark, selection.pt);
   b.lastVisual = selection;
-  leftVisual = { b, ver: b.ver, ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
+  leftVisual = { b, ver: b.ver, rows: lineNo(b.rope, b.rope.length), ends: (['<', '>'] as const).map(k => [k, lineNo(b.rope, b.marks[k]!), b.marks[k]! - bol(b.rope, b.marks[k]!)]) };
 }
 /* A command that leaves Visual state and changes the text keeps the lines and columns that were selected, as in Vim:
-   after V j > the marks < and > are on both lines. From then on they move with the text. */
-let leftVisual: { b: EdBuffer; ver: number; ends: [string, number, number][] } | null = null;
+   after V j > the marks < and > are on both lines. Where it adds or takes lines they go along with the text, and
+   only the columns stay. From then on they move with the text. */
+let leftVisual: { b: EdBuffer; ver: number; rows: number; ends: [string, number, number][] } | null = null;
 function settleVisual(b: EdBuffer, failed: unknown) {
   if (leftVisual?.b !== b) return;
-  const { ver, ends } = leftVisual, t = b.rope;
+  const { ver, rows, ends } = leftVisual, t = b.rope;
   leftVisual = null;
   if (!failed && b.ver !== ver) for (const [k, line, col] of ends) {
-    const s = lineStartOf(t, Math.min(line, lineNo(t, t.length)));
+    const s = lineNo(t, t.length) === rows ? lineStartOf(t, line) : bol(t, b.marks[k]!);
     b.marks[k] = graphemeEdge(b, Math.min(s + col, eol(t, s)), false);
   }
 }

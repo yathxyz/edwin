@@ -367,6 +367,12 @@ test('gv selects the same lines again after they were changed or moved', async (
   await check('abc\ndef\n', [2, 2], 'v h ESC g g x g v d', { text: 'bc\nd\n', reg: 'ef' });
 });
 
+test('gv after a Visual change that added or took lines selects what is left of them', async () => {
+  const text = 'ab cd\n\nef gh\nij kl\n\nmn op\nq\n';
+  await check(text, [1, 0], 'V j d g v d', { text: 'ij kl\n\nmn op\nq\n', reg: 'ef gh\n' });
+  await check(text, [3, 0], 'V j J g v d', { text: 'ab cd\n\n\nmn op\nq\n' });
+});
+
 test('gv in Visual state swaps the selection with the one before it', async () => {
   const text = 'abcdef\nuvwxyz\n';
   await check(text, [1, 0], 'v l ESC j 0 v l l g v d', { text: 'cdef\nuvwxyz\n', reg: 'ab' });
