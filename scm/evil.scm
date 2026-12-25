@@ -441,7 +441,9 @@ at the start of the next one, as in Vim."
                           ((and repeat till) (grapheme-offset-position p -1 lo))
                           (else p)))
              (hit (buffer-find-string needle entry bound n)))
-        (unless hit (signal 'search-failed needle))
+        (unless hit
+          (unless repeat (set! evil-last-find (list char forward till)))
+          (signal 'search-failed needle))
         (let ((at (grapheme-start-position hit)))
           (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))
         (set! evil-this-type (if forward 'inclusive 'exclusive))

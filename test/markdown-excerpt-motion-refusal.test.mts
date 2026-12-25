@@ -22,14 +22,16 @@ test('overshooting character motion refuses without moving in either direction',
   assert.equal(b.pt, 1);
 });
 
-test('a missed find leaves the prior history and type for semicolon', async () => {
+test('a missed find is the one that semicolon repeats, and leaves point, text and type as they were', async () => {
   const b = buffer('a x x', true);
   await keys('f x');
-  const previous = state();
+  const [, type] = state();
   await keys('f z'); assert.match(E.echo, /Search failed/i);
   assert.equal(b.pt, 2);
-  assert.deepEqual(state(), previous);
-  await keys(';'); assert.equal(b.pt, 4, E.echo);
+  assert.deepEqual(state()[1], type);
+  await keys(';'); assert.match(E.echo, /Search failed/i); assert.equal(b.pt, 2);
+  await keys('0 d f z'); assert.match(E.echo, /Search failed/i);
+  assert.equal(b.text, 'a x x'); assert.equal(b.pt, 0); assert.equal(b.evilState, 'normal');
 });
 
 test('a hit without an accessible grapheme does not publish history or type', () => {

@@ -203,6 +203,11 @@ const CAUSES: Record<string, Row[]> = {
   'RET and + begin a new column for j and k': [
     ['[‸ ⏎⏎', 'RET · k', '‸[ ⏎⏎'],
   ],
+  'f F t T that find nothing are remembered': [
+    ['‸(x', 'F x · ,', '(‸x'],
+    ['‸aa', 'F a · g _ · ;', '‸aa'],
+    ['‸ o', 'F o · ,', ' ‸o'],
+  ],
   'visual: iw, aw, ip and ap again take the next one along': [
     ['‸aa bb cc dd⏎', 'v · i w · i w', 'aa‸ bb cc dd⏎', { state: 'visual-char', mark: 0 }],
     ['‸aa bb cc dd⏎', 'v · i w · 2 i w', 'aa b‸b cc dd⏎', { state: 'visual-char', mark: 0 }],
