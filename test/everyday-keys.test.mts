@@ -99,6 +99,17 @@ test('gn in Visual state extends the selection to the end of the next match', as
   await keys('d'); assert.equal(b.text, ' c\n');
 });
 
+test('gn searches a line once, however many matches stand before point', async () => {
+  const b = open('many.txt', 'x' + 'ab'.repeat(500) + ' ab\n');
+  await type('/[ab]b\n');
+  ev('(define searches 0) (define search-open-original search-open) (define (search-open . args) (set! searches (+ searches 1)) (apply search-open-original args))');
+  try {
+    await keys('$ d g n');
+    assert.equal(b.text, 'x' + 'ab'.repeat(500) + ' \n', E.echo);
+    assert.equal(ev('searches'), 1);
+  } finally { ev('(define search-open search-open-original)'); }
+});
+
 test('C-o comes back from a note link and from a block reference', async () => {
   const target = open('Target.md', '# Target\n\nfirst para\n');
   const from = open('from.md', 'one\ntwo\nsee [[Target]]\nthen ((Target ¶1))\n');
