@@ -444,3 +444,14 @@ test('undo puts the cursor back where it was before the command, also when other
   await keys('u');
   assert.equal(shown(), 'ab cd ef\none\ntwo\n|three\nfour\n', 'at its first character');
 });
+
+test('a change hook that undoes during an undo loses no text: redo brings all of it back', async t => {
+  const { Ed, L, b, ack, append } = await replica(t);
+  Ed.setWindowBuffer(b); Ed.E.current = b;
+  const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; try { Ed[name](b); } catch { /* refused, or at an end */ } while (b.inflight) ack(); };
+  for (const letter of ['a', 'b', 'c']) { append(letter); ack(); }
+  L.evalText("(define (undo-more . _) (remove-hook! 'before-change-functions undo-more) (undo)) (add-hook! 'before-change-functions undo-more)");
+  step('undoStep');
+  for (let i = 0; i < 4; i++) step('redoStep');
+  assert.equal(b.text, 'abc');
+});
