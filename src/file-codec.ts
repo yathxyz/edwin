@@ -136,6 +136,10 @@ function withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdF
     eol: format?.eol ?? 'lf', binary: false,
   };
 }
-globalThis.EdFileCodec = { decode, encode, encodingError, preview, withCoding, install: installFileCodec };
+/* Can TEXT of a file read in the format FROM be written in the format TO, now that the file has that one? Not when TO
+   turns the line breaks of a mixed text, which are literal CR LF, into CR CR LF. */
+const canTake = (text: string, from: EdFileFormat | undefined, to: EdFileFormat) => !to.binary && (!from ||
+  !from.binary && from.encoding === to.encoding && !(from.eol === 'lf' && to.eol === 'crlf' && text.includes('\r\n')));
+globalThis.EdFileCodec = { decode, encode, encodingError, preview, withCoding, canTake, install: installFileCodec };
 }
 installFileCodec();

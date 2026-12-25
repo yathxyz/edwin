@@ -20,5 +20,6 @@ declare var EdFileCodec: {
   encodingError(text: string, encoding: EdFileEncoding): string | null;
   preview(bytes: Uint8Array, capped: boolean): string | null;
   withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdFileFormat;
+  canTake(text: string, from: EdFileFormat | undefined, to: EdFileFormat): boolean;
   install(): void; // self-contained codec initializer, also used by native worker tasks
 };

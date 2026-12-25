@@ -3945,12 +3945,12 @@ function takeDiskText(b: EdBuffer, text: string) {
     recordUndo(b, before, false);
   } finally { b.pin = pin; }
 }
-/* Reload B from FILE, which undo takes back. Text read in another coding cannot come back, as it would be written in
-   the wrong one, nor can a byte view: then the undo history goes, and the answer is true if there was one. */
+/* Reload B from FILE, which undo takes back. Text that cannot be written in the format of FILE cannot come back, nor
+   can a byte view: then the undo history goes, and the answer is true if there was one. */
 function revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }) {
   flushPendingUndo(b);
-  const had = b.modified || !!(b as Buffer)._history?.tree, old = b.fileFormat, format = 'rope' in file ? file.format : 'encoding' in file ? file : null;
-  if (format && (format.binary || old?.binary || old && old.encoding !== format.encoding))
+  const had = b.modified || !!(b as Buffer)._history?.tree, format = 'rope' in file ? file.format : 'encoding' in file ? file : null;
+  if (format && !globalThis.EdFileCodec.canTake(b.rope.toString(), b.fileFormat, format))
     installDiskFile(b, file as EdDecodedFile | EdLocalFileSnapshot);
   else {
     releaseExcerpt(b); // its views too, even when the text is the same

@@ -79,6 +79,12 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     const lf = await prompt(path); Ed.feedKey('y', true); await lf.done;
     assert.equal(b.fileFormat.eol, 'lf'); assert.match(Ed.E.echo ?? '', /reloaded$/);
     Ed.undoStep(b); assert.equal(b.text, 'xcaf\xe9\n', 'line ends are only written, so they do not matter');
+    const mixed = join(root, 'mixed.txt'); writeFileSync(mixed, 'a\r\nb\n');
+    const m = visit(mixed); Ed.insertText(m, 'x'); writeFileSync(mixed, 'a\r\nb\r\n');
+    const crlf = await prompt(mixed); Ed.feedKey('y', true); await crlf.done;
+    assert.equal(m.text, 'a\nb\n'); assert.match(Ed.E.echo ?? '', /undo history is gone/);
+    assert.throws(() => Ed.undoStep(m), /oldest change/, 'its CR LF would be written as CR CR LF');
+    Ed.setWindowBuffer(b);
     writeFileSync(path, Buffer.from([0, 1, 2, 0]));
     const bytes = await prompt(path); Ed.feedKey('y', true); await bytes.done;
     assert.equal(b.fileFormat.binary, true); assert.equal(b.readOnly, true);
