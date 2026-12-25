@@ -70,6 +70,14 @@ test(':so of a configuration file runs it and records nothing; what no file keep
   assert.deepEqual(entries(), ['(define image-c 1)', '(define image-d 1)']);
 });
 
+test(':so of a configuration file records what the image has an older value of: that value would win at the next start', async () => {
+  const before = entries();
+  await type(`:e ${init}\n`);
+  E.current.text = '(define image-a 3)\n(define image-d 2)\n';
+  await type(':so\n');
+  assert.deepEqual(entries(), [...before, '(define image-d 2)']);
+});
+
 test('the shipped init.scm leads to the own one: :so records none of it, :w names the file to write', async () => {
   const before = entries(), shipped = E.buffers.find((b: { shippedConfig?: string }) => b.shippedConfig === 'init.scm');
   shipped.file = null; // as the desktop program shows it
