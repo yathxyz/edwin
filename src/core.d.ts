@@ -3028,6 +3028,8 @@ interface EdInlineImagePlacement { id: number; x: number; y: number; w: number; 
 interface EdDisplayBackend {
   size(): { cols: number; rows: number } | null;
   draw(model: EdDisplayModel): void;
+  /* Draw the next model whole: something else may have written to the screen. */
+  repaint?(): void;
   bell?(): void;
   theme?: 'light' | 'dark' | null;
   tty?: boolean;

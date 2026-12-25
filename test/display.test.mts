@@ -36,8 +36,8 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const ev = (src: string) => { L.resetOps(); return L.evalText(src); };
 ev('(set! display-line-numbers #f)');   // init.scm turns them on; the test of the gutter turns them on again
 
-let size = { cols: 60, rows: 16 }, model: Model | null = null, bells = 0, selectedDraws = 0;
-const backend = { size: () => size, draw: (m: Model) => { model = m; selectedDraws++; }, bell: () => { bells++; } };
+let size = { cols: 60, rows: 16 }, model: Model | null = null, bells = 0, repaints = 0, selectedDraws = 0;
+const backend = { size: () => size, draw: (m: Model) => { model = m; selectedDraws++; }, bell: () => { bells++; }, repaint: () => { repaints++; } };
 const frame = Ed.makeFrame(null, { backend });
 frame.focused = true;
 const draw = () => { Ed.render(); return model!; };
@@ -343,6 +343,27 @@ test('a window taller than its buffer view scrolls to keep point; lastLine and r
   m = draw();
   assert.equal(m.cursor!.y, 7, 'recentered');
   assert.match(row(m, 14), /L50 C0 +\d+%/);
+});
+
+test('C-l repaints the screen; its argument is the line of the window for point', async () => {
+  const text = Array.from({ length: 100 }, (_, i) => 'line ' + (i + 1)).join('\n');
+  const b = await show('d5.txt', 'text-mode', text, 0);
+  b.pt = text.indexOf('line 50');
+  draw();
+  const y = async (k: string) => { repaints = 0; await keys(k); return draw().cursor!.y; };
+  ev('(evil-emacs-state)');
+  assert.equal(await y('C-l'), 7); assert.equal(repaints, 1, 'the screen is drawn anew');
+  assert.equal(await y('C-u 3 C-l'), 3); assert.equal(repaints, 0, 'with an argument it only scrolls');
+  assert.equal(await y('C-u 0 C-l'), 0);
+  assert.equal(await y('C-u - 2 C-l'), 12, 'a negative one counts from the bottom');
+  assert.equal(await y('C-u C-l'), 7); assert.equal(repaints, 0, 'C-u alone only scrolls');
+  ev('(recenter 90)');
+  assert.equal(draw().cursor!.y, 13, 'a line past the window is its last');
+  ev('(recenter)');
+  assert.equal(repaints, 0, 'a command that recenters does not repaint');
+  b.text = 'x'.repeat(150) + '\nlast'; b.pt = 151;
+  assert.equal(await y('C-u 1 C-l'), 1, 'a wrapped line above takes its rows');
+  ev('(evil-normal-state)');
 });
 
 test('splits: side by side windows have a divider, stacked ones share the height; each has a modeline', async () => {

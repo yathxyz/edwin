@@ -157,6 +157,11 @@ D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center o
   return false;
 });
 
+D('repaint-screen!', '', 'Draw the whole screen of the selected frame anew, also what seems unchanged.', () => {
+  E.frame?.backend?.repaint?.(); Ed.scheduleRender();
+  return false;
+});
+
 /* A revision-pinned text row, independent of cursor paint and overlay rows. */
 const ROW_WORK = 4096, ROW_SEGMENT = 8192, DENSE_ROW_LIMIT = 131072;
 const physical = intern('physical'), visible = intern('visible'), screen = intern('screen'), edgeOnly = intern('edge');

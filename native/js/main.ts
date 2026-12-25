@@ -266,6 +266,7 @@ let backend: EdDisplayBackend = gui ? screen!.backend : {
   tty: true,
   size: () => ({ cols: Math.max(8, size![0]), rows: Math.max(3, size![1]) }),
   draw: m => { if (terminalActive) N.ttyWrite(enc!.draw(m)); },
+  repaint: () => enc!.invalidate(),
   bell: () => out(enc!.bell()),
 };
 /* The theme: EDWIN_THEME, else what the terminal reports (the desktop's, in the window), else COLORFGBG, else
