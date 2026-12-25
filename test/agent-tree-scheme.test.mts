@@ -403,6 +403,31 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('Z', 'Q');
   });
 
+  test(`${mode}: a message that Workbench forgot while it was away is still told to be unknown`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
+    await s.press('P'); await s.press(...'hi', 'ESC', 'C-c', 'C-c'); assert.match(s.text(), /You: hi\n +sent; the agent has not asked for it yet/);
+    const request = s.owner.request; s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('/messages')) throw new Error('the hub is away'); return request(...a); };
+    await s.tick(); await s.tick(); assert.match(s.text(), /You: hi/, 'it stays while Workbench is away');
+    s.owner.request = request; s.fake.messages.get('o_x')!.messages = []; await s.tick(); await s.tick();
+    assert.match(s.text(), /You: hi\n +unknown: Workbench was restarted before the agent took it/);
+  });
+
+  test(`${mode}: what became of a message to a helper is still told after Workbench was away`, async t => {
+    const s = await open(t, mode, hub => {
+      const tree = hub.report('o_x', { title: 'Page work' }); hub.report('o_y', { title: 'Look at fonts', parent: 'o_x' });
+      tree.you('Go'); tree.helper(tree.tool('Agent', 'Look at fonts'), 'Look at fonts', { observed: 'o_y', agent: undefined }); return tree;
+    });
+    s.go('◆'); await s.press('P'); await s.press(...'hi', 'ESC');
+    const request = s.owner.request; let away = 0;
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('/messages')) { away++; throw new Error('the hub is away'); } return request(...a); };
+    s.L.evalText('(define plain-timer run-with-timer) (set! run-with-timer (lambda (wait again f) (plain-timer 0.01 again f)))');
+    await s.press('C-c', 'C-c');
+    const until = async (f: () => unknown) => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(f(), s.text()); };
+    await until(() => away); assert.match(s.text(), /You to .*: hi\n +sent; the agent has not asked for it yet/);
+    const m = s.fake.messages.get('o_y')!.messages[0]; m.agent = { state: 'handed', at: Date.now() }; s.owner.request = request;
+    await until(() => /You to .*: hi\n +handed to the agent/.test(s.text()));
+  });
+
   test(`${mode}: each row of the record accounts for one message`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 1, 1); return tree; });
