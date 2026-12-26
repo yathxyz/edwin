@@ -1095,7 +1095,19 @@ H.recordKey = it => {
 };
 /* An insertion that is to call back when it ends belongs to the window it began in. */
 const insertMoved = () => !!E.ins?.finish && E.ins.finish.origin !== insertOrigin;
+let begun = { ins: 0, dot: 0 }; // how many keys the insertion and the change had before the last command
+/* The keys of that command are not typed again. */
+function forgetCommand() {
+  if (E.ins) E.ins.keys.length = Math.min(E.ins.keys.length, begun.ins);
+  if (E.dotCand) E.dotCand.keys.length = Math.min(E.dotCand.keys.length, begun.dot);
+}
+let kept = false, cancelled = false; // what became of the last command that did not run to its end
+/* A key that fails in the copies of a counted insertion failed also when it was typed, and the text went on after it. */
+H.keepReplay = quit => { cancelled = quit; return kept = !quit && !!E.ins?.replaying; };
 H.beforeKey = async k => {
+  cancelled = false;
+  const before = (keys: string[] = []) => Math.max(0, keys.length - (typedAgain ? 0 : 1)); // K itself is among them
+  begun = { ins: before(E.ins?.keys), dot: before(E.dotCand?.keys) };
   if (!E.mini && E.ins && insertMoved()) {
     const b = E.ins.buffer;
     endInsertion();
@@ -1300,6 +1312,7 @@ async function typeNormally(keys: string[]) {
   E.ins = null; E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null; E.oneShot = 0;
   try {
     await Ed.executeKeys(keys);
+    if (cancelled) forgetCommand(); // the keys ended within it
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
   } finally {
     try { endInsertion(); } // one that failed keys left
@@ -1336,8 +1349,9 @@ H.postCommand = (def, b, failed) => {
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
   settleOneShot(def, b);
-  // The keys of a counted insert end with ESC, also when one of them fails.
-  if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
+  // An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed.
+  if (failed && !kept && typedAgain && !typedRuns.length && H.inSession!(E.current)) Ed.unreadKeys(['ESC']);
+  kept = false;
   // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
   if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
   const cs = stateOf(E.current);

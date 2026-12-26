@@ -6018,6 +6018,8 @@ function nextReplayedKey() {
   return k === SENTINEL ? undefined : k;
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
+/* Whether the keys queued after one that failed are typed all the same. */
+const keepsReplay = (e: unknown) => !!hooks.keepReplay?.(L.isQuit(e));
 /* Keys typed again would keep the input backend waiting until the last one: a macro that runs itself has none. */
 const REPLAY_TURN = 100; // ms
 let keyLoops = 0; // of executeKeys
@@ -7896,7 +7898,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
       else if (!excerpt.failed && excerpt.source.ver !== revision) editedExcerptRevision = excerpt.source.ver;
     }
   }
-  catch (e) { if (excerpt) excerpt.failed = true; failed = true; reportError(e); flushReplay(); }
+  catch (e) { if (excerpt) excerpt.failed = true; failed = true; reportError(e); if (!keepsReplay(e)) flushReplay(); }
   finally {
     if (list && !outerList) { list.sealed = true; discardListDraft(list); }
     if (excerpt && !outerExcerpt) {
@@ -8142,10 +8144,12 @@ async function executeKeys(keys: string[]) {
       if (k === SENTINEL) break;
       try { await dispatch(k, undefined, opts.event); }
       catch (e) {
+        const keep = keepsReplay(e);
         if (!replay) reportError(e);
         else if (replay.failed || endReplay || !(e instanceof SchemeError) || refusals.has(e)) throw e;
         else if (L.isQuit(e)) { if (!L.isQuietQuit(e)) throw e; } // a quiet one: the keys ended within a command
-        else { replay.failedLines++; replay.failure ??= errorText(e); }
+        else if (!keep) { replay.failedLines++; replay.failure ??= errorText(e); }
+        if (keep) continue;
         while (queue.length && queue[0].k !== SENTINEL) queue.shift();
       }
     }

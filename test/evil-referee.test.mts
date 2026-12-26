@@ -233,6 +233,19 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abc⏎abd⏎', ': g / a / n o r m SPC x d i RET · .', 'bc⏎‸d⏎'],
     ['‸a()⏎', ': g / a / n o r m SPC ~ % X y i " RET', 'A‸)⏎'],
   ],
+  'a key that fails in an insertion fails in its copies too, and they go on (Neovim); . stops there, in Normal state': [
+    ['‸⏎', '2 i C-r a w ESC', 'w‸w⏎'],
+    ['‸⏎', '2 i w C-r a x ESC', 'wxw‸x⏎'],
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-r a y RET', 'ZZ‸Z⏎'],
+    ['‸ab⏎', 'i C-r z x ESC · .', '‸xab⏎'],
+    ['‸a b⏎', 'i C-o f z x ESC · .', '‸xa b⏎'],
+    ['‸ab⏎', 'x · i C-o . Z ESC', '‸Z⏎'],
+  ],
+  ':norm: of a command that its keys leave unfinished nothing is repeated': [
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-v RET', 'ZZ‸Z⏎'], // Neovim quotes the ESC that ends the insertion
+    ['‸⏎', ': n o r m SPC 2 A Z C-v C-v RET · .', 'ZZZ‸Z⏎'],
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-r RET', 'ZZ‸Z⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
