@@ -277,7 +277,7 @@
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
          (regexp (vector-ref parsed 0))
          (text (if (and regexp (not (string-null? regexp))) regexp (vector-ref (evil-search-state) 0)))
-         (suffix (string-trim (vector-ref parsed 1)))
+         (suffix (string-trim-left (vector-ref parsed 1))) ; a blank at the end may be a key of :normal
          (command (if (string-null? suffix) "p" suffix))
          (low (max beg (point-min))) (high (min end (point-max)))
          (address (ex--parse-range command #f))

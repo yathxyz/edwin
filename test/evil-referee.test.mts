@@ -196,6 +196,10 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 O z RET', 'z⏎z⏎foo⏎bar⏎z⏎‸z⏎foo⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 o z RET', 'foo⏎z⏎z⏎bar⏎foo⏎z⏎‸z⏎'],
   ],
+  ':g … :norm keeps a blank at the end of its keys': [
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC A SPC RET', 'foo ⏎bar⏎foo‸ ⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / d SPC RET', '‸bar⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
