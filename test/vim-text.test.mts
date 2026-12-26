@@ -5,7 +5,7 @@ import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
-const { Ed, E } = ed, EC = (globalThis as typeof globalThis & { EvilCore: Edwin }).EvilCore;
+const { Ed, E, L } = ed, EC = (globalThis as typeof globalThis & { EvilCore: Edwin }).EvilCore;
 await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.ready;
 
 interface Outcome { text?: string; at?: [number, number]; reg?: string }
@@ -88,6 +88,28 @@ async function during(macro: string, keys: string, meanwhile: (b: Edwin) => void
   await ed.keys(keys);
   return b;
 }
+test('an insertion that is to call back when it ends does so in its own buffer, and is not gone back to from another window', { timeout: 20_000 }, async () => {
+  ed.eval(`(define test-ends '())
+    (define (test-ended what) (set! test-ends (cons (list what (buffer-name)) test-ends)) #f)
+    (define (test-exit) (test-ended 'exit))
+    (define-command (test-insert) (interactive) (evil-insert-state 1 #f test-ended (vector)))
+    (add-hook! 'evil-insert-state-exit-hook test-exit)`);
+  const c = other();
+  let b: Edwin;
+  const long = ['<cmd:test-insert>', ...Array(99_999).fill('Z')];
+  const start = async (keys: string, macro: string[], meanwhile: () => void) => {
+    ed.eval("(set! test-ends '())"); E.registers = { a: { text: '', type: 'char', keys: macro } };
+    b = Ed.getBufferCreate(`vim-${++buffers}`); Ed.setWindowBuffer(b); b.text = 'abcd\n'; b.pt = 0; b.evilState = 'normal';
+    setTimeout(meanwhile, 20);
+    await ed.keys(keys);
+    return ed.eval('test-ends');
+  };
+  let ends = L.pr(await start(': n o r m SPC @ a RET', long, () => { Ed.setWindowBuffer(c); }));
+  assert.equal(ends, `((exit ${b.name}) (#f ${b.name}))`); assert.equal(E.current, c);
+  ends = L.pr(await start('<cmd:test-insert> C-o @ a', ['l', 'h', '@', 'a'], () => { ed.eval('(split-window-below)'); ed.eval('(other-window 1)'); Ed.feedKey('C-g'); }));
+  assert.equal(ends, `((#f ${b.name}))`); assert.deepEqual([b.evilState, E.ins, b.text], ['normal', null, 'abcd\n']);
+  ed.eval("(remove-hook! 'evil-insert-state-exit-hook test-exit) (delete-other-windows)");
+});
 const other = (text = 'bbb\n') => { const b = Ed.getBufferCreate(`vim-${++buffers}`); b.text = text; b.pt = 0; b.evilState = 'normal'; return b; };
 
 test('what comes while a macro runs: C-g in the draft of :g, typed keys, another window, a timer', { timeout: 20_000 }, async () => {

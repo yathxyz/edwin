@@ -872,15 +872,24 @@ function enterInsert(b: EdBuffer, count?: number, open?: boolean, finish: EdInse
   setState(b, 'insert');
   E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null, left: null };
 }
+/* Call F with B current, which another window may have replaced while keys were typed. */
+function inBuffer(b: EdBuffer, f: () => void) {
+  const from = E.current;
+  if (b === from || !Ed.bufferLive(b)) return f();
+  E.current = b;
+  try { f(); } finally { E.current = from; }
+}
 function cancelInsert() {
   const ins = E.ins; E.ins = null;
-  if (ins?.finish) L.callProc(ins.finish.callback, [false]);
+  if (ins?.finish) inBuffer(ins.buffer, () => L.callProc(ins.finish!.callback, [false]));
 }
 /* End the insertion, which may be in another buffer than the current one, without the key that would. */
 function endInsertion() {
   const b = E.ins?.buffer;
-  try { cancelInsert(); }
-  finally { if (b && (stateOf(b) === 'insert' || stateOf(b) === 'replace')) { setState(b, 'normal'); clampNormal(b); } }
+  if (b) inBuffer(b, () => {
+    try { cancelInsert(); }
+    finally { if (stateOf(b) === 'insert' || stateOf(b) === 'replace') { setState(b, 'normal'); clampNormal(b); } }
+  });
 }
 D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. COUNT repeats the inserted text on exit; OPEN repeats it on new lines. FINISH receives #f if cancelled or #t on exit; a true result keeps point as set by FINISH. ANCHORS track positions during the session.',
   ([c, o, f, anchors]: SchemeValue[]) => {
@@ -1084,11 +1093,12 @@ H.recordKey = it => {
   if (E.dotCand && !it.again && !typedRuns.length) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
 };
+/* An insertion that is to call back when it ends belongs to the window it began in. */
+const insertMoved = () => !!E.ins?.finish && E.ins.finish.origin !== insertOrigin;
 H.beforeKey = async k => {
-  if (!E.mini && E.ins?.finish && E.ins.finish.origin !== insertOrigin) {
+  if (!E.mini && E.ins && insertMoved()) {
     const b = E.ins.buffer;
-    cancelInsert();
-    if (stateOf(b) === 'insert' || stateOf(b) === 'replace') setState(b, 'normal');
+    endInsertion();
     E.oneShot = 0; typedRuns.length = 0; E.dotCand = null;
     Ed.message('Insert session cancelled: its window changed');
     if (b === cur() && (k === 'ESC' || k === 'C-g')) return true;
@@ -1277,7 +1287,7 @@ function endLeftInsert() { if (E.ins && !H.inSession!(E.ins.buffer)) cancelInser
 H.replayEnded = () => {
   if (E.ins?.replaying) endInsertion(); // its count goes with the ESC at the end
   if (!typedRuns.length) return false;
-  const back = typedRuns[0].buffer === cur() && stateOf(cur()) === 'normal';
+  const back = typedRuns[0].buffer === cur() && stateOf(cur()) === 'normal' && !insertMoved();
   typedRuns.length = back ? 1 : 0; E.oneShot = 0;
   if (back) Ed.unreadKeys([INSERT_AGAIN]); else endLeftInsert();
   return back;
