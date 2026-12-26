@@ -1189,6 +1189,7 @@ test('Replace types over the same letter when a change hook puts text before it'
 test(':g … :norm says once on how many lines its keys failed, and a refused command cancels all of it', async () => {
   for (const [typed, text, said] of [
     ['x f x x', 'oo⏎bar⏎‸o⏎oo⏎', 'Keys failed on 2 lines: Search failed: x'], ['f a x', 'foo⏎bar⏎fox⏎‸foo⏎', 'Keys failed on 3 lines: Search failed: a'],
+    ['x r C-v C-a', 'oo⏎bar⏎ox⏎oo⏎', 'Keys failed on 3 lines: Non-character input event: C-a'],
     ['x u', '‸foo⏎bar⏎fox⏎foo⏎', 'evil-undo is not available in a checked buffer replay']]) {
     await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
     assert.equal(E.current.text, text.replace('‸', '').replaceAll('⏎', '\n')); assert.equal(E.echo, said);

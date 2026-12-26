@@ -6505,7 +6505,7 @@ async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: read
     if (token && confirmationToken(token.frame) !== token) changedConfirmation(token);
     if (k === 'C-g' || k === 'ESC') quietQuit();
     const ch = keyChar(k);
-    if (ch === null) signal('error', 'Non-character input event: ' + k);
+    if (ch === null) signal('user-error', 'Non-character input event: ' + k);
     return L.mkchar(ch!);
   } finally {
     hide();
