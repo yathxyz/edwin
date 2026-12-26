@@ -764,6 +764,48 @@ test('u and C-r pass over a step that changes nothing, and take a macro beside i
   while (b.inflight) ack();
 });
 
+test('what another writes while u or C-r passes over a macro that changed nothing is not taken for the step', async t => {
+  let now = 0, slow = 0;
+  const { Ed, L, b, hooks, peer, ack, append } = await replica(t, { now: () => (now += slow) });
+  append('abcdef\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  await keys('x q a r b q 5 0 @ a x'); while (b.inflight) ack();
+  await keys('u'); assert.equal(b.text, 'bcdef\n'); while (b.inflight) ack();
+  let wrote = 0;
+  const meanwhile = async (typed: string) => {
+    slow = 1; hooks.turn = () => { hooks.turn = undefined; wrote++; peer([[b.text.length, '', '漢']]); };
+    await keys(typed); slow = 0; hooks.turn = undefined; while (b.inflight) ack();
+    return b.text;
+  };
+  assert.equal(await meanwhile('u'), 'abcdef\n漢'); assert.equal(wrote, 1);
+  await keys('C-r'); assert.equal(b.text, 'bcdef\n漢');
+  assert.equal(await meanwhile('C-r'), 'cdef\n漢漢'); assert.equal(wrote, 2);
+});
+
+test('u in a macro passes over its commands that changed nothing', async t => {
+  const { Ed, L, b, ack, append } = await replica(t);
+  append('bbcdef\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  await keys('q a r b q q c x 1 0 0 @ a u q'); assert.equal(b.text, 'bbcdef\n');
+  await keys('@ c'); assert.equal(b.text, 'bbcdef\n');
+  while (b.inflight) ack();
+});
+
+test('C-r ends where a change hook writes, though the step itself changed nothing', async t => {
+  const { Ed, L, b, ack, append } = await replica(t);
+  append('abcdef\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  await keys('x r b x u u C-r'); assert.equal(b.text, 'bcdef\n');
+  L.evalText(`(define (note . _) (remove-hook! 'after-change-functions note) (with-current-buffer "${b.name}" (goto-char (point-max)) (insert "!")))
+    (add-hook! 'after-change-functions note)`); // the first text to change is *Messages*
+  await keys('C-r'); assert.equal(b.text, 'bcdef\n!');
+  await keys('u'); assert.equal(b.text, 'bcdef\n');
+  while (b.inflight) ack();
+});
+
 /* The undo of a macro takes its edits back directly while nothing else happened to the text, else through the history. */
 /* RUN with editors that are let go right after it. */
 async function briefly(run: (t: Pick<TestContext, 'after'>) => Promise<void>) {
