@@ -2729,17 +2729,17 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
   const atOrigin = (check: () => void) => Ed.withCommandFrame(owner, check);
   const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name }], frame });
   if (reply.error) return Ed.userErrorInFrame(owner, reply.error.report, 'file-error');
-  const id = (reply.value as { id?: string } | null)?.id;
-  if (!id) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
+  const { id, entry } = reply.value as { id: string | null; entry: unknown };
+  if (!id && entry) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
   atOrigin(origin);
-  const target = await sync.open(id, { create: true });
+  const target = id ? await sync.open(id, { create: true }) : await sync.openInNewDirectory(name);
   atOrigin(origin);
   if (!target?.shared || !target.file || target.readOnly || target !== source && target.modified || target.meta?.diskChanged)
     return Ed.userErrorInFrame(owner, `Cannot write ${name}: the server buffer is unavailable, read-only or modified`, 'file-error');
   const replace = target !== source, file = target.file, incarnation = target.sync?.incarnation;
   const receipt = await sync.prepareSaveAs(target, name, replace, frame, () => atOrigin(origin));
   atOrigin(origin);
-  const live = () => sync.buffers.get(id) === target && target.file === file && target.sync?.incarnation === incarnation;
+  const live = () => sync.buffers.get(target.id as string) === target && target.file === file && target.sync?.incarnation === incarnation;
   return {
     question: visit && replace && receipt.exists ? `${Stack.displayPath(receipt.path)} already exists on the server. Overwrite it?` : undefined,
     serverFrame: owner,

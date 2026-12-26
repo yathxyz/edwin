@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { sharedFrames, until } from './excerpt-list-shared-fixture.mts';
@@ -40,7 +40,7 @@ async function fixture(t: TestContext, fault?: string) {
     };
     return commit.promise;
   }
-  return { author, oracle, a, b, source, target, copy, id, file, published, approve, holdCommit };
+  return { home: dir.dirs.home, author, oracle, a, b, source, target, copy, id, file, published, approve, holdCommit };
 }
 
 for (const race of ['client', 'disk'] as const) test(`server save-as leaves only ${race} changes when its approved target changes`, async t => {
@@ -57,6 +57,27 @@ for (const race of ['client', 'disk'] as const) test(`server save-as leaves only
   assert.equal(readFileSync(f.file, 'utf8'), race === 'client' ? original : 'external\n');
   if (race === 'client') assert.equal(f.copy.text, 'peer ' + original);
   assert.ok(f.source.modified);
+});
+
+test('a new file on the server in a directory that does not exist is visited once the directory is made', async t => {
+  const f = await fixture(t), { Ed } = f.author, dir = join(f.home, 'new', 'deep'), file = join(dir, 'x.txt');
+  const visit = async (answer: string) => {
+    f.author.show(f.source); Ed.hooks.readFileName = () => Promise.resolve(file); const visited = f.author.command('find-file');
+    await until(() => /new\/deep does not exist; make it\?/.test(Ed.E.prompt ?? ''), 'the question');
+    Ed.feedKey(answer, true); await visited;
+  };
+  await visit('n'); await until(() => /does not exist$/.test(Ed.E.echo), 'the refusal'); assert.equal(existsSync(dir), false); assert.equal(Ed.E.current, f.source);
+  await visit('y'); await until(() => Ed.E.current !== f.source, 'the visit'); const b = Ed.E.current;
+  assert.equal(b.name, 'x.txt'); assert.match(Ed.E.echo, /^Made .*new\/deep$/); assert.ok(b.shared); assert.equal(existsSync(file), false);
+  Ed.insertText(b, 'mine\n'); await f.author.command('save-buffer');
+  await until(() => existsSync(file) && readFileSync(file, 'utf8') === 'mine\n', 'the save');
+  // The same for a text written to such a name.
+  const other = join(dir, '..', 'other', 'y.txt');
+  f.author.show(f.source); Ed.hooks.readFileName = () => Promise.resolve(other);
+  const saving = f.author.command('write-file');
+  await until(() => /new\/other does not exist; make it\?/.test(Ed.E.prompt ?? ''), 'the question of write-file');
+  Ed.feedKey('y', true); await saving;
+  await until(() => existsSync(other) && readFileSync(other, 'utf8') === replacement, 'the write');
 });
 
 test('server save-as cannot follow a name retargeted after approval', async t => {

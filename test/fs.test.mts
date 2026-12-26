@@ -131,7 +131,7 @@ test('fs-list and fs-stat: a directory above a refused path lists and names it; 
   assert.equal((await call('fs-stat', { path: '~/ls/to-file' })).value.id, '~/ls/a.md');
   assert.equal((await call('fs-stat', { path: path.join(dir.dirs.notes, 'n.md') })).value.id, 'n.md');
   assert.deepEqual((await call('fs-stat', { path: '~/ls/none' })).value, { path: fs.realpathSync(at('ls')) + '/none', id: '~/ls/none', entry: null });
-  assert.equal((await call('fs-stat', { path: '~/nowhere/none' })).code, 'bad_request', 'no parent');
+  assert.deepEqual((await call('fs-stat', { path: '~/nowhere/none' })).value, { path: at('nowhere/none'), id: null, entry: null }, 'no parent');
   // Reads reach outside the writable paths, as opening a file does.
   assert.deepEqual((await call('fs-list', { dir: outside })).value.entries.map((e: Msg) => e.name), ['o.md']);
 });

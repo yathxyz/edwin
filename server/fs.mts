@@ -649,9 +649,17 @@ export class Fs {
 
   /* fs-stat [{path}]: what PATH names. path is its real place, the last component left as written; entry is
      null when nothing is there; id is the buffer id a visit of it opens (a link and its target name one buffer,
-     R6.1), also for a file yet to be made, and null for a directory. */
+     R6.1), also for a file yet to be made, and null for a directory and for a name in a directory that does not exist. */
   stat(p: unknown, parent = false): { path: string; id: string | null; entry: FsEntry | null; identity?: string } {
-    const abs = lexicalPath(this.auth, p), real = realEntry(abs);
+    const abs = lexicalPath(this.auth, p);
+    let real: string;
+    try { real = realEntry(abs); }
+    catch (e) {
+      let dir: fs.Stats | undefined;
+      try { dir = fs.statSync(path.dirname(abs), { throwIfNoEntry: false }); } catch { throw e; }
+      if (dir || parent) throw e;
+      return { path: abs, id: null, entry: null };
+    }
     if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
     let entry: FsEntry | null;
     try { entry = entryOf(real, path.basename(real)); } catch (e) { throw bad(e); }

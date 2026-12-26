@@ -2485,6 +2485,16 @@ function remoteInterrupt() {
 }
 
 /* ---------- files in served mode: visit, save, revert, kill ---------- */
+/* A new file outside the notes in a directory that does not exist: edwind makes a buffer only where its file can be. */
+async function openInNewDirectory(name: string) {
+  const dir = name.slice(0, name.lastIndexOf('/'));
+  if (!await Ed.yesOrNo(`The directory ${Stack.displayPath(dir)} does not exist; make it?`)) return signal('file-error', `${dir} does not exist`);
+  const made = await call({ cmd: 'fs-mkdir', args: [{ path: dir }] });
+  if (made.error) return signal('file-error', made.error.report);
+  Ed.message(`Made ${Stack.displayPath(dir)}`);
+  const at = await call({ cmd: 'fs-stat', args: [{ path: name }] }); // edwind's own name of the file
+  return open((at.value as { id?: string } | undefined)?.id ?? name, { create: true });
+}
 function visit(name: string, display = true, background = false, options?: { existingOnly: true }): SyncBuffer | null | Promise<SyncBuffer | false> {
   const id = String(name), destination = Ed.beginFileVisit(display, background);
   const existing = (sync.buffers.get(id) || E.buffers.find(b => b.shared && (b.id === id || b.file === id))) as SyncBuffer | undefined;
@@ -2495,8 +2505,11 @@ function visit(name: string, display = true, background = false, options?: { exi
     return existing;
   }
   const job = Ed.jobs.start({ name: `Open ${Ed.fileLabel(id)}`, owner: destination.origin, kind: 'network', foreground: display && !background },
-    ctx => open(id, { create: !options?.existingOnly, register: ctx.onCancel }));
-  const opened = (background || !display ? job.promise : Ed.jobs.wait(job)).then(b => {
+    ctx => open(id, { create: !options?.existingOnly, register: ctx.onCancel }).catch(e => {
+      if (e.code !== 'no_buffer' || options?.existingOnly || !display || !/[^/]\//.test(id)) throw e;
+      return null; // its directory does not exist
+    }));
+  const arrived = (b: SyncBuffer) => {
     const show = destination.current();
     if (show) {
       Ed.setWindowBuffer(b);
@@ -2507,6 +2520,12 @@ function visit(name: string, display = true, background = false, options?: { exi
     if (show) { const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     Ed.scheduleRender();
     return b;
+  };
+  const opened = (background || !display ? job.promise : Ed.jobs.wait(job)).then(b => {
+    if (b) return arrived(b);
+    if (!background) return openInNewDirectory(id).then(arrived);
+    Ed.deferCommand(async () => { if (destination.current()) arrived(await openInNewDirectory(id)); });
+    return false as const;
   });
   if (!background) return opened.catch(e => {
     if (options?.existingOnly || L.isQuit(e)) throw e;
@@ -3160,7 +3179,7 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
+Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
   save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootFrame = bootFrame;
 Ed.bootServed = bootServed;
