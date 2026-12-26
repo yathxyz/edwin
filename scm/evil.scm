@@ -1790,7 +1790,7 @@ EDITING  x X s S C D Y   p P gp gP ]p [p   r R   J gJ   ~   u C-r   .   C-a g- n
 VISUAL   o swaps ends   I A insert on every line of a block
          p replaces     r replaces each character   u U ~ case   J joins
 
-INSERT   C-w delete word   C-u delete to indentation   C-r a paste
+INSERT   C-w delete word   C-u delete to indentation   C-r a paste   C-v the next key as it is
          C-t C-d shift line   C-o one Normal command
 
 WINDOWS  C-h C-j C-k C-l (or C-w h j k l) go left, down, up, right
@@ -1956,7 +1956,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-e" 'evil-scroll-line-down  "C-y" 'evil-scroll-line-up
   "z z" 'evil-scroll-line-to-center  "z t" 'evil-scroll-line-to-top
   "z b" 'evil-scroll-line-to-bottom
-  "v" 'evil-visual-char         "V" 'evil-visual-line          "C-v" 'evil-visual-block
+  "v" 'evil-visual-char         "V" 'evil-visual-line          "C-v" 'evil-visual-block    "C-q" 'evil-visual-block
   "K" 'evil-lookup
   "] b" 'evil-next-buffer       "[ b" 'evil-prev-buffer
   "C-^" 'evil-switch-to-last-file  "C-6" 'evil-switch-to-last-file
@@ -2059,12 +2059,19 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-w" 'evil-delete-backward-word
   "C-u" 'evil-delete-back-to-indentation
   "C-r" 'evil-paste-from-register
+  "C-v" 'quoted-insert          "C-q" 'quoted-insert
   "C-o" 'evil-execute-in-normal-state
   "C-t" 'evil-shift-right-line
   "C-d" 'evil-shift-left-line
   "TAB" 'indent-for-tab-command
   "C-SPC" 'completion-at-point
   "C-z" 'evil-emacs-state)
+
+;; What is typed after : and / may hold the characters of any key.
+(define minibuffer-ex-map (make-sparse-keymap))
+(define minibuffer-vim-search-map (make-sparse-keymap))
+(for-each (lambda (map) (evil--bind map "C-v" 'quoted-insert "C-q" 'quoted-insert))
+          (list minibuffer-ex-map minibuffer-vim-search-map))
 
 (evil--bind evil-replace-state-map
   "DEL" 'evil-replace-backspace)

@@ -5364,7 +5364,7 @@ function activeMaps(b?: EdBuffer | null) {
   b = b || E.current;
   hooks.prepareBuffer?.(b);
   const out: EdKeymap[] = [];
-  if (b.minibuf && E.mini) { const m = KM('minibuffer-local-map'); if (m) out.push(m); }
+  if (b.minibuf && E.mini) for (const name of [`minibuffer-${E.mini.opts.kind}-map`, 'minibuffer-local-map']) { const m = KM(name); if (m) out.push(m); }
   const diff = globalThis.EdSideDiff?.keys(b);
   if (diff) out.push(diff);
   if (hooks.stateMaps) out.push(...hooks.stateMaps(b));
