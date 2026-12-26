@@ -11,6 +11,15 @@
 - The name of a file can no longer become part of the command after `:w !`.
 - A file name that begins with `!` is a file for `:w %…`, `:wq` and `:x`, never a command. Completion offers it as `./!name`.
 - An Ex command that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them.
+- `:g/…/norm` goes on with the next line when a key fails, as `:%norm` does, and says at the end on how many lines keys failed. One such
+  line cancelled everything. Keys that end within a command, as in `:g/a/norm x3d`, cancelled everything too, without a word; now only that
+  command is dropped. `C-g` still cancels all of it.
+- `:g/…/norm` takes `m`, `R`, `gi`, `o` and `O` with a count, and `I` and `A` on a Visual block. It keeps a blank at the end of the keys, and
+  `v$d` and a block with `$` reach the end of the line.
+- `da)`, `ci{` and their like on a bracket that is never closed do nothing. They took the next pair after it, also from a later line.
+- An insertion with a count is repeated whole also when a key in it found nothing, as `C-r` with an empty register does. `.` over such an
+  insertion no longer stays in Insert state.
+- `w`, `b` and `e` stop between an emoji and punctuation.
 
 ## 0.35.0
 
