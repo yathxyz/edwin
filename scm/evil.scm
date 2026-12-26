@@ -1672,6 +1672,7 @@ MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          A number first repeats a motion: 3w, 5j, 2fx.
 
 SEARCH   /re ?re n N * # g* g# gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
+         /re/e  /re/s-1  ?re?b+2 end, start or beside it   /re/+1 lines
          :noh hides the highlight.  Smart case unless you :set noic.
 
 OPERATORS take a motion or text object, or act on a selection:
