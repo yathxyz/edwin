@@ -1873,6 +1873,29 @@ function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] 
   }
   return out;
 }
+D('evil--block-overwrite', 'BEG END CHAR', 'The block from BEG to END filled with CHAR, a list of #(LINE-BEG LINE-END TEXT) after the blanks before the first CHAR. What stands beside the block stays in its column.', ([s, e, c]: SchemeValue[]) => {
+  const b = cur(), t = b.rope, beg = num(s) - 1, end = num(e) - 1, block = E.blockCols, ch = chr(c)!;
+  const known = block?.buffer === b && block.beg === beg && block.end === end ? block : null;
+  const edges = [cellColumn(t, beg), cellColumn(t, Math.max(beg, end - 1))];
+  const c1 = known?.rows ? 0 : known?.c1 ?? Math.min(...edges), c2 = known?.rows ? Infinity : known?.c2 ?? Math.max(...edges);
+  const cells = Math.max(1, Ed.display.strWidth(ch));
+  let indent: number | undefined;
+  const rows = blockRanges(b, beg, end).map(([a, z]) => {
+    let col = cellColumn(t, a), out = '';
+    // Of a tab or a wide letter on the edge, the part outside the block becomes blanks.
+    const before = a < z ? Math.max(0, c1 - col) : 0;
+    indent ??= before;
+    out += ' '.repeat(before);
+    for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(a, z))) {
+      const next = scanCells(segment, 0, segment.length, col, Infinity)[1];
+      const covered = Math.min(next, c2 + 1) - Math.max(col, c1);
+      out += ch.repeat(ch === '\n' ? 1 : Math.max(1, Math.floor(covered / cells))) + ' '.repeat(Math.max(0, next - c2 - 1));
+      col = next;
+    }
+    return [a + 1, z + 1, out];
+  });
+  return new L.Pair(indent ?? 0, listOf(rows));
+});
 D('evil--block-left-column', 'BEG END', 'Displayed column of the left edge of the block from BEG to END.', ([beg, end]: SchemeValue[]) => {
   const b = cur(), block = E.blockCols, s = num(beg) - 1, e = num(end) - 1;
   return block?.buffer === b && block.beg === s && block.end === e ? block.c1 :

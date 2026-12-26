@@ -111,6 +111,19 @@ const CAUSES: Record<string, Row[]> = {
     ['‸か́な漢 x⏎', 'd i w', '‸漢 x⏎'],
     ['‸é́a x⏎', 'd i w', '‸ x⏎'],
   ],
+  'visual block: r over a tab or a wide letter fills its width, and what stands beside the block keeps its column': [
+    ['‸a⇥b⏎cdefghijkl⏎', 'l C-v r x', 'a‸xxxxxxxb⏎cdefghijkl⏎'],
+    ['‸a漢b⏎cdef⏎', 'l C-v r x', 'a‸xxb⏎cdef⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j l r x', 'ab‸xxefghijkl⏎a xx    b⏎abxxefghijkl⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x · .', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
+    ['‸a⇥b⏎cd⏎', 'l C-v j $ r x', 'a‸xxxxxxxx⏎cx⏎'],
+    ['‸ab⏎⏎abcdefghijkl⏎', 'l C-v j j r x', 'a‸x⏎⏎axcdefghijkl⏎'],
+  ],
+  'visual block: r over a part of a wide letter leaves a blank for the rest (Neovim; Evil counts letters)': [
+    ['‸abcd⏎a漢b⏎abcd⏎', 'l l C-v j j r x', 'ab‸xd⏎a xb⏎abxd⏎'],
+    ['‸abcd⏎a漢b⏎abcd⏎', 'C-v j j l r x', '‸xxcd⏎xx b⏎xxcd⏎'],
+  ],
   'C-o : norm goes back to inserting (Neovim; Evil stays in Normal state)': [
     ['‸abc def⏎', 'A C-o : n o r m SPC x RET z ESC', 'abc de‸z⏎'],
     ['‸abc def⏎', 'R C-o : n o r m SPC w x RET z ESC', 'abc ‸zf⏎'],
