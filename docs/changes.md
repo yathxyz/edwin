@@ -16,6 +16,10 @@
   command is dropped. `C-g` still cancels all of it.
 - `:g/…/norm` takes `m`, `R`, `gi`, `o` and `O` with a count, and `I` and `A` on a Visual block. It keeps a blank at the end of the keys, and
   `v$d` and a block with `$` reach the end of the line.
+- `:g/…/norm` and `:%norm` no longer skip a line whose text an earlier line's keys changed, as `gUj` does. `:g` starts each line in its
+  first column.
+- The `:` line takes a bracket or a quote as typed. It added the other half, so `:norm f(d` ran `f(d)` and deleted a sentence.
+- `;` and `,` among the keys of `:norm` repeat the `f` or `t` of an operator before them, as in `dfx;`.
 - `da)`, `ci{` and their like on a bracket that is never closed do nothing. They took the next pair after it, also from a later line.
 - An insertion with a count is repeated whole also when a key in it found nothing, as `C-r` with an empty register does. `.` over such an
   insertion no longer stays in Insert state.

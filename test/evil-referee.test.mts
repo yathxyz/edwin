@@ -260,6 +260,19 @@ const CAUSES: Record<string, Row[]> = {
     ['‸(a (b) c', 'v a )', '‸(a (b) c', { state: 'visual-char', mark: 0 }],
     ['(‸a (b) c', 'd i )', '(a (‸) c'],
   ],
+  ':g … :norm and :norm go on with a line that an earlier one changed but left there (Neovim)': [
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC g ~ j RET', 'FOO⏎‸foo⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': 1 , 2 n o r m SPC g ~ j RET', 'FOO⏎‸foo⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC V j ~ A y RET', 'FOOy⏎foo‸y⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC j c c n e w RET', 'foo⏎new⏎ne‸w⏎'],
+    ['‸foo⏎foo⏎foo⏎', ': g / f o o / n o r m SPC j d d RET', 'foo⏎‸foo⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC J x RET', 'foo‸foo⏎bar⏎'],
+    ['‸ab⏎cd⏎ef⏎', ': g / [ a c ] / n o r m SPC ~ > j RET', '  Ab⏎    ‸cd⏎  ef⏎'], // each starts in the first column
+  ],
+  '; repeats the f or t of an operator also among the keys of :norm': [
+    ['‸axbxcx⏎', ': n o r m SPC d f x ; x RET', 'b‸cx⏎'],
+    ['‸axbxcx⏎', ': g / a / n o r m SPC d f x ; x RET', 'b‸cx⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
@@ -1179,6 +1192,15 @@ test(':g … :norm says once on how many lines its keys failed, and a refused co
     await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
     assert.equal(E.current.text, text.replace('‸', '').replaceAll('⏎', '\n')); assert.equal(E.echo, said);
   }
+});
+test('the : line takes a bracket or a quote as typed: no other half is put after it', async () => {
+  ev('(set! electric-pair-enabled #t)');
+  try {
+    for (const [typed, text] of [['n o r m SPC f ( d', 'foo(a, b) x. y\nend\n'], ['s / a / "', 'foo(", b) x. y\nend\n'], ['s / ( / [ /', 'foo[a, b) x. y\nend\n']]) {
+      await run(['‸foo(a, b) x. y⏎end⏎', `: ${typed} RET`, '']); assert.equal(E.current.text, text, typed);
+    }
+    await keys(': f ( DEL'); assert.equal(E.minibuf!.text, 'f'); await keys('C-g');
+  } finally { ev('(set! electric-pair-enabled #f)'); }
 });
 test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
   await run(['‸ab⏎cd⏎', 'x', '']);

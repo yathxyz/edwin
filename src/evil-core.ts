@@ -1280,8 +1280,14 @@ function startDot(def: SchemeValue, b: EdBuffer) {
       width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
   }
 }
+/* What ; and , repeat after an operator with f or t: that motion, once the operator is done. */
+function publishMotion(failed: boolean) {
+  const publication = operatorMotionPublication; operatorMotionPublication = false;
+  if (!failed && publication) L.apply(publication);
+}
 H.replayCommand = (def, draft, when) => {
   if (when === 'before') { startDot(def, draft); return; }
+  publishMotion(when === 'failed');
   if (when === 'after') {
     noteLineEnd(def, draft);
     if (stateOf(draft) === 'normal') clampNormal(draft);
@@ -1387,6 +1393,7 @@ function noteLineEnd(def: SchemeValue, b: EdBuffer) {
   else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
 }
 H.postCommand = (def, b, failed) => {
+  publishMotion(!!failed);
   if (!failed) noteLineEnd(def, b);
   if (E.depth > 0) {
     if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
@@ -1394,8 +1401,6 @@ H.postCommand = (def, b, failed) => {
     return;
   }
   settleVisual(b, failed);
-  const publication = operatorMotionPublication; operatorMotionPublication = false;
-  if (!failed && publication) L.apply(publication);
   finishVisual?.(failed); finishVisual = undefined;
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';

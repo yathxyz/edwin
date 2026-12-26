@@ -202,25 +202,34 @@
     (unwind-protect
      (begin
        ;; Target the original first character, not a copy inserted at its gap.
-       ;; The newline before it tells whether the line was joined to another.
+       ;; The newline before it tells whether the line was joined to another. A
+       ;; line that keeps its two newlines is there, whatever became of its text.
        (for-each (lambda (row)
-                   (let ((beg (vector-ref row 0)))
-                     (set! markers (cons (cons (copy-marker beg #t) (copy-marker (max (point-min) (- beg 1)))) markers))))
+                   (let* ((beg (vector-ref row 0)) (end (vector-ref row 3))
+                          (next (and (pair? markers) (cadar markers)))) ; the last line comes first
+                     (set! markers (cons (list (copy-marker beg #t) (copy-marker (max (point-min) (- beg 1)) #t)
+                                               (if (and next (= (marker-position next) end)) next (copy-marker end #t)))
+                                         markers))))
                  targets)
        (let replay ((left markers) (slice (+ (performance-now) 4)))
          (unless (null? left)
-           (let ((mark (caar left)) (newline (cdar left)))
-             (unless (or (marker-deleted? mark)
-                         (and (marker-deleted? newline)
-                              (not (save-excursion (goto-char mark) (bolp)))))
-               (goto-char (marker-position mark))
+           (let* ((mark (caar left)) (newline (cadar left)) (joined? (marker-deleted? newline))
+                  (at (cond ((not (marker-deleted? mark))
+                             ;; An earlier line's keys may have put text before that character.
+                             (save-excursion (goto-char mark)
+                                             (and (or (not joined?) (bolp)) (line-beginning-position))))
+                            ((or joined? (marker-deleted? (caddar left))) #f)
+                            (else (+ (marker-position newline) 1)))))
+             (set-marker mark #f) (set-marker newline #f)
+             (when at
+               (goto-char at)
                (evil-ex-execute command)))
            (cond ((null? (cdr left)) #f)
                  ((>= (performance-now) slice)
                   (yield-editor-input)
                   (replay (cdr left) (+ (performance-now) 4)))
                  (else (replay (cdr left) slice))))))
-     (for-each (lambda (pair) (set-marker (car pair) #f) (set-marker (cdr pair) #f)) markers))))
+     (for-each (lambda (line) (for-each (lambda (m) (set-marker m #f)) line)) markers))))
 
 (define (ex--physical-end-line)
   (line-number-at-pos (+ (buffer-size #f #t) 1) #t))

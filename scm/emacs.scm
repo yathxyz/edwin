@@ -197,11 +197,22 @@ minibuffer aside."
       (- index 1) index))
 
 (define (text--same-length-edits beg end text)
-  "Edits that put TEXT in place of the text from BEG to END, as long as it, parted at Evil's marks so that each stays there."
-  (let loop ((from beg) (cuts (sort (filter (lambda (p) (< beg p end)) (map cadr (evil--marks))) <)) (edits '()))
-    (let* ((to (if (null? cuts) end (car cuts)))
-           (edits (if (= from to) edits (cons (vector from to (substring text (- from beg) (- to beg))) edits))))
-      (if (null? cuts) (reverse edits) (loop to (cdr cuts) edits)))))
+  "Edits that put TEXT in place of the text from BEG to END, as long as it, parted at Evil's marks so that each stays there.
+The line breaks stay too: a line that keeps its breaks is still the line that :g or :norm is to visit."
+  (let ((old (buffer-substring beg end)))
+    (let loop ((from beg) (cuts (sort (filter (lambda (p) (< beg p end)) (map cadr (evil--marks))) <)) (edits '()))
+      (let ((i (- from beg)))
+        (cond ((= from end) (reverse edits))
+              ((and (pair? cuts) (<= (car cuts) from)) (loop from (cdr cuts) edits))
+              ((and (memv (string-ref old i) '(#\newline #\return)) (eqv? (string-ref old i) (string-ref text i)))
+               (loop (+ from 1) cuts edits))
+              (else
+               (let* ((newline (string-search-forward "\n" old i))
+                      (line-end (cond ((not newline) end)
+                                      ((and (> newline i) (eqv? (string-ref old (- newline 1)) #\return)) (+ beg newline -1))
+                                      (else (+ beg newline))))
+                      (to (min (max line-end (+ from 1)) (if (pair? cuts) (car cuts) end))))
+                 (loop to cuts (cons (vector from to (substring text i (- to beg))) edits)))))))))
 
 (define (text--replacement-edits beg end text)
   (if (= (string-length text) (- end beg)) (text--same-length-edits beg end text) (list (vector beg end text))))

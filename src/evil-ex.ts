@@ -547,12 +547,22 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
   const savedEx = E.ex, command = E.thisCommand; E.ex = null;
   try {
     if (!lines) { await EC.typeNormally(keys); finish(); return false; }
-    const t = b.rope, marks: EdTempMarker[] = [];
+    const t = b.rope, marks: EdTempMarker[] = [], breaks: (EdTempMarker & { type: 'after' })[] = [];
     let ls = lineStartOf(t, lines[0]);
-    for (let l = lines[0]; l <= lines[1]; l++) { const m = { pos: ls }; b.temps.add(m); marks.push(m); const le = eol(t, ls); if (le >= t.length) break; ls = le + 1; }
+    /* The start of each line, and the line break before each and after the last. */
+    breaks.push({ pos: Math.max(0, ls - 1), type: 'after' });
+    for (let l = lines[0]; l <= lines[1]; l++) { const le = eol(t, ls); marks.push({ pos: ls }); breaks.push({ pos: le, type: 'after' }); if (le >= t.length) break; ls = le + 1; }
+    for (const m of [...marks, ...breaks]) b.temps.add(m);
     try {
-      for (const m of marks) { b.temps.delete(m); if (m.dead) continue; b.pt = m.pos; await EC.typeNormally(keys); finish(); }
-    } finally { for (const m of marks) b.temps.delete(m); }
+      for (const [i, m] of marks.entries()) {
+        b.temps.delete(m);
+        // A line that keeps its two breaks is there, whatever became of its text.
+        if (m.dead && (breaks[i].dead || breaks[i + 1].dead)) continue;
+        b.pt = m.dead ? breaks[i].pos + 1 : m.pos;
+        b.temps.delete(breaks[i]);
+        await EC.typeNormally(keys); finish();
+      }
+    } finally { for (const m of [...marks, ...breaks]) b.temps.delete(m); }
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; E.thisCommand = command; }
   return false;
 });
