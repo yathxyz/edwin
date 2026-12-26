@@ -334,7 +334,7 @@
 ;; Only buffer-local commands can run against a private replay draft.
 (for-each (lambda (cmd) (when (bound? cmd) (put cmd 'checked-edit-replay #t)))
           (list 'evil-ex-normal 'evil-ex-substitute 'evil-ex-repeat-substitute 'evil-ex-sort
-                'evil-ex-move 'evil-ex-copy 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
+                'evil-ex-move 'evil-ex-copy 'evil-ex-left 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
                 'evil-delete-char 'evil-delete-backward-char 'self-insert-command 'evil-normal-state
                 'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-insert-0-line 'evil-append-line
                 'evil-open-below 'evil-open-above 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
@@ -357,7 +357,7 @@
                 'evil-a-bracket 'evil-a-curly 'evil-an-angle 'evil-a-tag 'evil-a-double-quote
                 'evil-a-single-quote 'evil-a-back-quote
                 'evil-shift-right 'evil-shift-left 'evil-upcase 'evil-downcase 'evil-invert-case 'evil-rot13
-                'evil-paste-after 'evil-paste-before 'evil-paste-after-cursor-after 'evil-paste-before-cursor-after
+                'evil-paste-after 'evil-paste-before 'evil-paste-after-indented 'evil-paste-before-indented 'evil-paste-after-cursor-after 'evil-paste-before-cursor-after
                 'evil-join 'evil-join-whitespace 'evil-substitute 'evil-change-whole-line 'evil-yank-line
                 'evil-increment 'evil-decrement
                 'evil-visual-char 'evil-visual-line 'evil-visual-block 'evil-exit-visual-state

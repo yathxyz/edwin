@@ -1699,6 +1699,26 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 
 (put 'evil-ex-put 'evil-ex-line-0 #t)
 
+(evil-define-command (evil-ex-mark beg end name)
+  "Set mark NAME at the start of the text of the last addressed line (:mark a, :ka)."
+  #:no-repeat
+  (interactive "<L><a>")
+  (cond ((not name) (user-error "E471: Argument required"))
+        ((> (string-length name) 1) (user-error "E488: Trailing characters: ~a" name)))
+  (evil-set-marker name (evil-first-non-blank-position (max beg (min (- end 1) (point-max))))))
+
+(evil-define-command (evil-ex-left beg end columns)
+  "Indent the lines from BEG to END by COLUMNS, or not at all (:left)."
+  #:no-repeat
+  (interactive "*<L><a>")
+  (let ((column (if columns (string->number columns) 0)))
+    (unless (and (exact-integer? column) (>= column 0)) (user-error "E474: Invalid argument: ~a" columns))
+    (evil--mark-change beg end
+                       (lambda ()
+                         (indent--shift beg end column #t)
+                         (goto-char beg)
+                         (evil--first-non-blank)))))
+
 (evil-define-command (evil-lookup)
   "Describe the symbol at point (K). In a code fence with a language server, ask for hover documentation."
   #:no-repeat
@@ -1744,7 +1764,7 @@ OPERATORS take a motion or text object, or act on a selection:
 TEXT OBJECTS  iw aw iW aW ip ap  i( a( ib  i[ a[  i{ a{ iB  i< a<
          i\" a\" i' a' i` a`         e.g. ciw, da(, yap, >ip, gUiw
 
-EDITING  x X s S C D Y   p P gp gP   r R   J gJ   ~   u C-r   .   C-a g- numbers
+EDITING  x X s S C D Y   p P gp gP ]p [p   r R   J gJ   ~   u C-r   .   C-a g- numbers
          \"a before a command uses register a; \"A appends to it.
          qa ... q records a macro into a; @a plays it; @@ again.
          ma sets mark a.  gv reselects.  gi inserts where you left off.
@@ -1773,6 +1793,7 @@ EX       :w [file]  :w !cmd  :q[!]  :wq [file]  :x  :e file  :e!  :sav file
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :normal :noh
+         :mark a, :ka mark a line  :left [columns] indents by so much, or 0
          :sort[!] [iunr] [/re/]  by what follows re, or with r by re itself
          :set nu rnu wrap ic scs hls ws sw=4  :reg  :marks  :so
          :cn :cp :cc N next, previous, Nth error (M-g n, M-g p)
@@ -1862,6 +1883,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    (">" . evil-shift-right) ("<" . evil-shift-left) ("m[ove]" . evil-ex-move) ("t" . evil-ex-copy) ("co[py]" . evil-ex-copy)
    ("p[rint]" . evil-ex-print) ("sor[t]" . evil-ex-sort) ("noh[lsearch]" . evil-ex-nohighlight) ("se[t]" . evil-ex-set)
    ("reg[isters]" . evil-ex-registers) ("di[splay]" . evil-ex-registers) ("marks" . evil-ex-marks)
+   ("ma[rk]" . evil-ex-mark) ("k" . evil-ex-mark) ("le[ft]" . evil-ex-left)
    ("u[ndo]" . evil-undo) ("red[o]" . evil-redo) ("h[elp]" . evil-help)
    ("tabnew" . evil-ex-tab-new) ("tabe[dit]" . evil-ex-tab-new) ("tabc[lose]" . evil-ex-tab-close)
    ("tabn[ext]" . evil-ex-tab-next) ("tabp[revious]" . evil-ex-tab-previous) ("tabN[ext]" . evil-ex-tab-previous)
@@ -1978,6 +2000,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C" 'evil-change-line     "D" 'evil-delete-line     "Y" 'evil-yank-line
   "p" 'evil-paste-after     "P" 'evil-paste-before
   "g p" 'evil-paste-after-cursor-after  "g P" 'evil-paste-before-cursor-after
+  "] p" 'evil-paste-after-indented      "[ p" 'evil-paste-before-indented
+  "] P" 'evil-paste-before-indented     "[ P" 'evil-paste-before-indented
   "r" 'evil-replace-char    "~" 'evil-invert-char
   "J" 'evil-join            "g J" 'evil-join-whitespace
   "u" 'evil-undo            "C-r" 'evil-redo

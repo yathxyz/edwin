@@ -212,8 +212,8 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
-// :!COMMAND takes its entire tail as the shell line.
-const commandName = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
+// :!COMMAND takes its entire tail as the shell line; :kx is :k x.
+const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;

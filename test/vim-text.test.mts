@@ -50,6 +50,33 @@ test(':m takes the marks along with the lines it moves', async () => {
   await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
 });
 
+test(']p and [p paste lines with the indentation of the line at point', async () => {
+  const text = 'a\n  b\n    c\n\n    d\n';
+  await check(text, [2, 0], 'y j G ] p', { text: text + '    b\n      c\n', at: [6, 4] });
+  await check(text, [2, 0], 'y j G [ p', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n', at: [5, 4] });
+  await check(text, [2, 0], 'y j G ] P', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n' });
+  await check(text, [3, 0], 'y 2 j g g 2 ] p', { text: 'a\nc\n\nd\nc\n\nd\n  b\n    c\n\n    d\n', at: [2, 0] });
+  await check(text, [2, 0], 'y j g g ] p u', { text });
+  await check(text, [2, 0], 'y y G ] p .', { text: text + '    b\n    b\n' });
+  await check('\tb\r\n  c', [1, 0], 'y y j ] p', { text: '\tb\r\n  c\r\n  b' });
+  await check('ab  c\n', [1, 0], 'y w $ ] p', { text: 'ab  cab  \n' });
+  await check(text, [2, 0], 'y y 3 G V ] p', { text: 'a\n  b\n    b\n\n    d\n', reg: '    c\n' });
+});
+
+test(':k and :mark set a mark at the text of a line, :left sets the indentation', async () => {
+  const text = 'a\n  b\n    c\n   \n\td\n';
+  await check(text, [1, 0], '0 : 3 k x RET ` x', { at: [3, 4] });
+  await check(text, [3, 1], '0 : k SPC x RET g g ` x', { at: [3, 4] });
+  await check(text, [1, 0], "0 : 2 m a r k SPC x RET : ' x d RET", { text: 'a\n    c\n   \n\td\n' });
+  await check(text, [1, 0], '0 : 1 , 3 m a SPC x RET ` x', { at: [3, 4] });
+  for (const [line, error] of [['k', /^E471/], ['k xy', /^E488/], ['mark 1', /Invalid mark/], ['left x', /^E474/], ['left -1', /^E474/]] as const) {
+    await check(text, [1, 0], `:${line}`, { text }); assert.match(E.echo, error, line);
+  }
+  await check(text, [3, 2], ':left', { text: 'a\n  b\nc\n   \n\td\n', at: [3, 0] });
+  await check(text, [1, 0], ':%left 2', { text: '  a\n  b\n  c\n  \n  d\n' });
+  await check(text, [1, 0], ':g/[bd]/le', { text: 'a\nb\n    c\n   \nd\n' });
+});
+
 test(':sort /pattern/ compares what follows the match, and with r the match itself', async () => {
   const text = 'b2 x10\na3 x9\nc1 x2\nzz\nyy\n';
   await check(text, [1, 0], ':%sort /x/', { text: 'zz\nyy\nb2 x10\nc1 x2\na3 x9\n', at: [1, 0] });
