@@ -7720,7 +7720,6 @@ async function replayKeysCommand(def: SchemeValue, keys?: string) {
   d.pin.validate();
   E.lastCommand = E.thisCommand;
   if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
-  hooks.clampPoint?.(d.draft);
   hooks.replayCommand?.(def, d.draft, true);
 }
 async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, guard?: () => void) {

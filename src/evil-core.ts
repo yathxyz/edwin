@@ -1192,6 +1192,8 @@ function startDot(def: SchemeValue, b: EdBuffer) {
 }
 H.replayCommand = (def, draft, done) => {
   if (!done) { startDot(def, draft); return; }
+  noteLineEnd(def, draft);
+  if (stateOf(draft) === 'normal') clampNormal(draft);
   settleDot(false);
   E.countStr = ''; E.register = null; // each command has its own
 };
@@ -1269,12 +1271,15 @@ async function typeNormally(keys: string[]) {
     typedRuns.splice(0, Infinity, ...runs);
   }
 }
+/* After $ a selection reaches the end of each of its lines, until another motion than j or k. */
+function noteLineEnd(def: SchemeValue, b: EdBuffer) {
+  if (!b.visual || !truthy(get(def, 'evil-motion-type')) && def !== intern('evil-insert-0-line')) return;
+  const owner = Ed.inlineSource(b) ?? b;
+  if (def === intern('evil-end-of-line')) visualToEol.add(owner);
+  else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
+}
 H.postCommand = (def, b, failed) => {
-  if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
-    const owner = Ed.inlineSource(b) ?? b;
-    if (def === intern('evil-end-of-line')) visualToEol.add(owner);
-    else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
-  }
+  if (!failed) noteLineEnd(def, b);
   if (E.depth > 0) {
     if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
     if (E.depth === normalDepth) { settleOneShot(def, b); settleDot(failed); E.countStr = ''; E.register = null; }
@@ -1520,19 +1525,19 @@ function cclass(ch: string | undefined, big: boolean) {
   if (big) return 1;
   return WORDCH.test(ch) ? 1 : 2;
 }
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}]/u; // of a flag too, as its halves are Emoji_Presentation
 /* Han, kana and Hangul are written without blanks: there a word also ends where the script changes, as in Evil and
    Neovim. Other alphabets and half-width letters are one kind; ー and ゛ go with the kana on either side of them. */
 const KANA_MARK = 9, SCRIPTS: [RegExp, number][] = [[/[ー゛゜]/, KANA_MARK], [/[々〇]/, 5], [/[ｦ-ﾟ]/, 1], [/\p{sc=Han}/u, 6],
   [/\p{sc=Hiragana}/u, 7], [/\p{sc=Katakana}/u, 8], [/\p{sc=Hangul}/u, 10]];
 function letterKind(t: EdText, p: number, big: boolean) {
-const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}]/u; // of a flag too, as its halves are Emoji_Presentation
   const code = t.charCodeAt(p), ch = code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p), kind = cclass(ch, big);
+  if (!big && kind === 2 && code >= 0x2600 && EMOJI.test(ch!)) return 11; // a word of its own, apart from punctuation
   if (big || code < 0x300 || kind !== 1 && !/[゛゜]/.test(ch!)) return kind;
   return SCRIPTS.find(([re]) => re.test(ch!))?.[1] ?? kind;
 }
 const sameWord = (a: number, b: number) => a === b || a === KANA_MARK && (b === 7 || b === 8) || b === KANA_MARK && (a === 7 || a === 8);
 /* Whether the unit at P belongs to the letter before it: a combining mark or a joiner, or the second half of a pair. */
-  if (!big && kind === 2 && code >= 0x2600 && EMOJI.test(ch!)) return 11; // a word of its own, apart from punctuation
 function insideLetter(t: EdText, p: number) {
   const code = t.charCodeAt(p);
   if (code < 0x300 || p === 0 || t.charCodeAt(p - 1) === 10) return false;

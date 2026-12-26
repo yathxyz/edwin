@@ -200,6 +200,13 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC A SPC RET', 'foo ⏎bar⏎foo‸ ⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / o / d SPC RET', '‸bar⏎'],
   ],
+  ':g … :norm: a selection reaches the line end': [
+    ['‸foo abcdef⏎foo a⏎x⏎', ': g / f $ / n o r m SPC C-v C-v j $ d RET', '‸⏎⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC C-v C-v $ j d RET', '‸⏎⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC v $ d RET', '‸foo abcdef⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC v $ h d RET', '‸⏎foo abcdef⏎x⏎'],
+    ['‸foo a⏎foo b⏎', ': g / o / n o r m SPC v l l d RET', ' a⏎‸ b⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
