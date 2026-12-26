@@ -6075,9 +6075,9 @@ async function nextKey(opts?: KeyReadOpts) {
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
     if (endReplay && opts?.topLevel) { finishReplay(); continue; }
-    if (opts?.commands && queued?.real === false && queued.k !== SENTINEL) {
-      if (endReplay) signal('quit'); // the command loop, outside of all others, finishes it
-      if (performance.now() - inputTurn > REPLAY_TURN) { await replayTurn(); continue; }
+    if (endReplay && opts?.commands) signal('quit'); // the command loop, outside of all others, finishes it
+    if (opts?.commands && queued?.real === false && queued.k !== SENTINEL && performance.now() - inputTurn > REPLAY_TURN) {
+      await replayTurn(); continue;
     }
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       if (queued.frame !== undefined && queued.frame !== E.frame) {

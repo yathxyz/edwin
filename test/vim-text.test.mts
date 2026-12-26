@@ -105,6 +105,26 @@ test('what comes while a macro runs: C-g in the draft of :g, typed keys, another
     await ed.keys('x i q ESC'); assert.equal(c.text, 'qbb\n', start);
     Ed.setWindowBuffer(b); await ed.keys('0 x'); assert.equal(b.text, 'bcd\n', start);
   }
+  // :norm stops at the line it is on, also from within another one.
+  b = await during('l h @ a', ': % n o r m SPC : n o r m SPC @ a C-v RET RET', quit, 'ab\ncd\n');
+  assert.deepEqual([b.text, b.pt < 3, b.evilState], ['ab\ncd\n', true, 'normal']);
+  // Keys typed before the user went to another frame and came back wait for the end of :norm.
+  const frames = [1, 2].map(() => Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } }));
+  b = await during('l h @ a', ': n o r m SPC @ a RET', () => {
+    Ed.feedKey('x'); quit(); Ed.selectFrame(frames[1]); Ed.selectFrame(frames[0]);
+  });
+  assert.equal(b.text, 'abcd\n');
+  frames.reverse().forEach(Ed.deleteFrame); E.headless = true;
+  // C-g leaves a selection that the macro made, though C-o was to go back to inserting.
+  b = await during(['v', ...Array(200_000).fill('l h').join(' ').split(' ')].join(' '), 'i C-o @ a', quit);
+  assert.deepEqual([b.evilState, E.ins], ['normal', null]);
+  // An insertion cut short is over, in its own buffer.
+  for (const start of [': n o r m SPC @ a RET', '9 9 9 9 9 i Z ESC']) for (const leave of [true, false]) {
+    const c = other(), long = ['i', ...Array(99_999).fill('Z')].join(' ');
+    b = await during(long, start, () => { if (leave) Ed.setWindowBuffer(c); else quit(); });
+    assert.deepEqual([b.evilState, c.evilState, E.ins, c.text], ['normal', 'normal', null, 'bbb\n'], start);
+    assert.match(b.text, /^Z+abcd\n$/); assert.ok(b.text.length < 90_000);
+  }
   const c = other(); Ed.clearUndo(c);
   b = await during('l h @ a', ': n o r m SPC @ a RET', () => { Ed.runTimer(() => Ed.insertText(c, '!')); quit(); });
   assert.equal(c.text, '!bbb\n'); Ed.undoStep(c); assert.equal(c.text, 'bbb\n');

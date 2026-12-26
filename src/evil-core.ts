@@ -875,6 +875,12 @@ function cancelInsert() {
   const ins = E.ins; E.ins = null;
   if (ins?.finish) L.callProc(ins.finish.callback, [false]);
 }
+/* End the insertion, which may be in another buffer than the current one, without the key that would. */
+function endInsertion() {
+  const b = E.ins?.buffer;
+  try { cancelInsert(); }
+  finally { if (b && (stateOf(b) === 'insert' || stateOf(b) === 'replace')) { setState(b, 'normal'); clampNormal(b); } }
+}
 D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. COUNT repeats the inserted text on exit; OPEN repeats it on new lines. FINISH receives #f if cancelled or #t on exit; a true result keeps point as set by FINISH. ANCHORS track positions during the session.',
   ([c, o, f, anchors]: SchemeValue[]) => {
     let finish: EdInsertFinish | null = null;
@@ -1264,8 +1270,9 @@ function settleOneShot(def: SchemeValue, b: EdBuffer) {
 /* C-o left an insertion to which nothing comes back: its command went to another buffer, say. */
 function endLeftInsert() { if (E.ins && !H.inSession!(E.ins.buffer)) cancelInsert(); }
 H.replayEnded = () => {
+  if (E.ins?.replaying) endInsertion(); // its count goes with the ESC at the end
   if (!typedRuns.length) return false;
-  const back = typedRuns[0].buffer === cur();
+  const back = typedRuns[0].buffer === cur() && stateOf(cur()) === 'normal';
   typedRuns.length = back ? 1 : 0; E.oneShot = 0;
   if (back) Ed.unreadKeys([INSERT_AGAIN]); else endLeftInsert();
   return back;
@@ -1280,9 +1287,11 @@ async function typeNormally(keys: string[]) {
     await Ed.executeKeys(keys);
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
   } finally {
-    cancelInsert(); E.ins = ins; // one that failed keys left
-    E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; E.oneShot = oneShot;
-    typedRuns.splice(0, Infinity, ...runs);
+    try { endInsertion(); } // one that failed keys left
+    finally {
+      E.ins = ins; E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; E.oneShot = oneShot;
+      typedRuns.splice(0, Infinity, ...runs);
+    }
   }
 }
 H.postCommand = (def, b, failed) => {
@@ -1943,18 +1952,22 @@ D('evil--block-overwrite', 'BEG END CHAR', 'The block from BEG to END filled wit
   const cells = Math.max(1, Ed.display.strWidth(ch));
   let indent: number | undefined;
   const rows = blockRanges(b, beg, end).map(([a, z]) => {
-    let col = cellColumn(t, a), out = '';
+    let col = cellColumn(t, a), out = '', covered = 0, after = 0;
     // Of a tab or a wide letter on the edge, the part outside the block becomes blanks.
     const before = a < z ? Math.max(0, c1 - col) : 0;
     indent ??= before;
     out += ' '.repeat(before);
     for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(a, z))) {
       const next = scanCells(segment, 0, segment.length, col, Infinity)[1];
-      const covered = Math.min(next, c2 + 1) - Math.max(col, c1);
-      const n = Math.max(1, Math.floor(covered / cells));
-      out += (ch === '\n' ? ch : ch.repeat(n) + ' '.repeat(Math.max(0, covered - n * cells))) + ' '.repeat(Math.max(0, next - c2 - 1));
+      if (ch === '\n') out += ch; else covered += Math.min(next, c2 + 1) - Math.max(col, c1);
+      after = Math.max(0, next - c2 - 1);
       col = next;
     }
+    if (covered) {
+      const n = Math.max(1, Math.floor(covered / cells));
+      out += ch.repeat(n) + ' '.repeat(Math.max(0, covered - n * cells));
+    }
+    out += ' '.repeat(after);
     return [a + 1, z + 1, out];
   });
   return new L.Pair(indent ?? 0, listOf(rows));
