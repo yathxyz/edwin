@@ -29,7 +29,6 @@
 - `:w >>file` is refused with a hint; it made a file named `>>file`.
 - `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.
 - `:g` no longer stops with "Search timed out" on a long text.
-- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line; `u` brought it back.
 
 **Markdown**
 
@@ -38,6 +37,13 @@
 - With Evil off, `RET`, `TAB` and `S-TAB` have their Markdown commands too.
 - A line with thousands of links or brackets no longer holds up the display.
 - The names of agents and chats are not cut in the middle of an emoji.
+
+## 0.34.1
+
+- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line, without a message;
+  `u` brought it back. The register of `"ax` went on to the next command in the same way.
+  A count or a register at the end of the keys, as in `x3`, went on to the next line.
+- `.` among the keys of `:g/…/norm`, and after it, repeats the last change made there. It repeated the change before the `:g`.
 
 ## 0.34.0
 
