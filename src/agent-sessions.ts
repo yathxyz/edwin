@@ -100,7 +100,7 @@ let list: List | null = null;
 const HUB_ONLY = 'The hub does not run this session; P sends it a message';
 const lists = new WeakSet<object>(), rows = new WeakSet<object>();
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
-const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
 const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);

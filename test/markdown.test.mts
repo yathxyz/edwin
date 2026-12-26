@@ -901,7 +901,7 @@ test('a long line of link openings is read once, not once for each of them', asy
   }
   for (const opening of ['[a](', '[](', '\\[', '[a](x]', '<http:', 'http://a' + '.'.repeat(300000)]) {
     const text = opening.repeat(Math.ceil(300000 / opening.length)) + 'x', start = performance.now();
-    globalThis.Markdown.lexSeg(ed.E.current, 0, text.length, text); parseFile('n.md', text, grammar);
+    MK.lexSeg(ed.E.current, 0, text.length, text); parseFile('n.md', text, grammar);
     const ms = performance.now() - start;
     assert.ok(ms < 1500, `${opening.slice(0, 10)}: ${ms} ms`);
   }

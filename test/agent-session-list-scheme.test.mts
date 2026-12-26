@@ -158,7 +158,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: what Scheme is given and what it returns are bounded`, async t => {
     const s = await setup(t, mode, hub => {
       for (let i = 0; i < 100; i++) at(hub.add(`r${i}`), i);
-      const loud = at(hub.add('loud'), 1000); loud.acp.title = 'line one\nline two\u0007 ' + 'z'.repeat(2000);
+      const loud = at(hub.add('loud'), 1000); loud.acp.title = 'line one\nline two\u0007 ' + 'z'.repeat(236) + '😀'.repeat(900);
     });
     await s.open();
     assert.equal(s.L.evalText('(vector-length (agent-rows (vector-ref (agent-list) 0) 0 1000))'), 64, 'a page holds at most 64 rows');
@@ -171,7 +171,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const given = s.L.arr(s.L.get('seen')) as unknown[][];
     assert.equal(given.length, 101);
     const loud = given.find(r => r[0] === 'loud')!;
-    assert.equal((loud[11] as string).length, 256, 'labels reach Scheme cut to 256 units');
+    assert.equal(loud[11], 'line one line two  ' + 'z'.repeat(236), 'labels reach Scheme cut to 256 units, at a whole character');
     assert.ok(given.every(r => r.every(x => typeof x !== 'string' || !/[\u0000-\u001f]/.test(x))), 'and with controls blanked');
     const set = (code: string) => { s.L.evalText(code); return s.L.call('agent-sessions-toggle-exited', []); };
     s.L.evalText(`(define (agent-sessions-row-layout row) (vector 'active 0 (list (make-string 900 #\\a) (string #\\b #\\newline #\\c) "" "" "" "" "")))`);

@@ -318,6 +318,8 @@ function charWidth(cp: number) {
   return w;
 }
 function strWidth(s: string) { let n = 0; for (const ch of s) n += charWidth(ch.codePointAt(0)!); return n; }
+/* The first MOST units of S, no half of a surrogate pair at the cut. */
+const cut = (s: string, most: number) => s.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
 /* S at most COLS cells wide, cut with an ellipsis. */
 function clip(s: string, cols: number) {
   let width = 0, at = 0, keep = 0;
@@ -1743,5 +1745,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, clip, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, cut, clip, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

@@ -178,13 +178,12 @@ for (const mode of ['direct', 'gen'] as const) {
 
   test(`chats are listed 64 a page under bounded one-line labels, and ai-chat-open reaches every page (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, E, L } = f, chats = fakeChats(Ed), run = schemeRunner(Ed, L);
-    chats.view(`first\n${'x'.repeat(300)}`);
+    chats.view(`first\n${'x'.repeat(237)}${'😀'.repeat(9)}`);
     for (let i = 0; i < 69; i++) chats.view(`chat ${i}`);
     L.set('test-listing', await run(`(%ai-chat-listing)`));
     assert.equal(L.write(await run(`(list (length (%ai-chat-views test-listing 0 100)) (length (%ai-chat-views test-listing 64 64)))`)), '(64 6)');
     const last = await run(`(vector-ref (car (%ai-chat-views test-listing 69 64)) 1)`);
-    assert.equal(last.length, 256);
-    assert.match(last, /^\*AI Chat 1: first x+$/);
+    assert.equal(last, `*AI Chat 1: first ${'x'.repeat(237)}`, 'cut at a whole character');
     Ed.feedKey('<cmd:ai-chat-open>', true); await f.until(() => /AI chat: /.test(f.prompt()), 'the picker');
     await f.type(`${last}\n`);
     await f.until(() => E.current.name.startsWith('*AI Chat 1: first'), 'the oldest chat');

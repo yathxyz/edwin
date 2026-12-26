@@ -11,8 +11,7 @@ interface Agent { id: string; agent?: string; name: string; __print(): string }
 const agents = new WeakSet<object>(), api = () => Ed.agentSessions;
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
-/* The first MOST units of S, no half of a surrogate pair at the cut. */
-const cut = (s: string, most: number) => s.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
+const { cut } = Ed.display;
 const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
 const line = (x: unknown) => text(x, 512).replace(/\s+/g, ' ').trim();
 const number = (x: unknown): number | false => (typeof x === 'number' && Number.isFinite(x) ? x : false);
@@ -417,7 +416,7 @@ L.D('agent-surface-title!', 'TITLE HINT', 'Let the mode line of the current agen
 L.D('agent-surface', 'NAME MODE', 'The buffer NAME, new, for blocks to be shown in, in MODE.', ([name, mode]: SchemeValue[]) =>
   Ed.agentSurface.show(Ed.getBufferCreate(String(L.call('generate-new-buffer-name', [name]))), L.S.sym(mode).name));
 L.D('agent-tree-status!', 'TEXT', 'Show TEXT in the mode line of the current agent buffer.', ([given]: SchemeValue[]) => {
-  surface().status = L.S.str(given, 'agent-tree-status!').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 512); Ed.scheduleRender(); return false;
+  surface().status = Ed.display.cut(L.S.str(given, 'agent-tree-status!').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim(), 512); Ed.scheduleRender(); return false;
 });
 const said = Ed.hooks.modeStatus;
 Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), shown.get(b)?.status].filter(Boolean).join(' · ');
