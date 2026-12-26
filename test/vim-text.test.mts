@@ -59,6 +59,7 @@ test(']p and [p paste lines with the indentation of the line at point', async ()
   await check(text, [2, 0], 'y j g g ] p u', { text });
   await check(text, [2, 0], 'y y G ] p .', { text: text + '    b\n    b\n' });
   await check('\tb\r\n  c', [1, 0], 'y y j ] p', { text: '\tb\r\n  c\r\n  b' });
+  await check('a\rb\n  c\n', [1, 0], 'y y j ] p', { text: 'a\rb\n  c\n  a\rb\n' });
   await check('ab  c\n', [1, 0], 'y w $ ] p', { text: 'ab  cab  \n' });
   await check(text, [2, 0], 'y y 3 G V ] p', { text: 'a\n  b\n    b\n\n    d\n', reg: '    c\n' });
 });

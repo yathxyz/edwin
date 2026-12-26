@@ -182,8 +182,9 @@ D('evil-regexp-to-js', 'PATTERN', 'The JavaScript source of the Vim regular expr
 
 /* Shared with Ex addresses, global, and the search register. */
 function rememberSearch(text: string, dir: number, offset: string) {
-  // As one types it after / or in :s, also from the "/ register and the history.
-  const pattern = text.replace(/\\[\s\S]|\//g, m => m === '/' ? '\\/' : m), typed = offset ? `${pattern}/${offset}` : pattern;
+  // As one types it after / or in :s, also from the "/ register; the history has it as typed after this search's own / or ?.
+  const quoted = (mark: string) => text.replace(/\\[\s\S]|[/?]/g, m => m === mark ? `\\${m}` : m);
+  const pattern = quoted('/'), mark = dir < 0 ? '?' : '/', typed = quoted(mark) + (offset && mark + offset);
   E.search = { pattern, dir, offset };
   const history = Ed.historyFor('vim-search');
   if (history[0] !== typed) { history.unshift(typed); if (history.length > 100) history.pop(); }
@@ -397,9 +398,10 @@ function splitDelimited(arg: string, count: number) {
   const d = arg[0];
   if (!d || /[a-zA-Z0-9\\"| ]/.test(d)) signal('user-error', 'E146: Regular expressions can’t be delimited by letters');
   const parts: (string | null)[] = []; let i = 1, cur2 = '';
-  const set = /\[\^?\]?(?:\\[\s\S]|[^\]\\])*\]/y; // in the first field, a pattern, the delimiter is plain within [ ]
+  // In the first field, a pattern, the delimiter is plain within [ ]; after \V or \M a [ is itself.
+  const set = /\[\^?\]?(?:\\[\s\S]|\[:[a-z]+:\]|[^\]\\])*\]/y, plain = /^(?:[^\\]|\\[^VM])*\\[VM]/;
   while (parts.length < count && i <= arg.length) {
-    if (!parts.length && arg[i] === '[') { set.lastIndex = i; const m = set.exec(arg); if (m) { cur2 += m[0]; i = set.lastIndex; continue; } }
+    if (!parts.length && arg[i] === '[' && !plain.test(cur2)) { set.lastIndex = i; const m = set.exec(arg); if (m) { cur2 += m[0]; i = set.lastIndex; continue; } }
     if (i === arg.length || arg[i] === d) { parts.push(cur2); cur2 = ''; i++; if (i > arg.length) break; continue; }
     if (arg[i] === '\\' && i + 1 < arg.length) { cur2 += arg[i + 1] === d ? d : arg[i] + arg[i + 1]; i += 2; continue; }
     cur2 += arg[i++];

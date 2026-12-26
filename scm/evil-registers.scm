@@ -224,7 +224,7 @@
             (else (loop (cdr chars) (+ at 1))))))
   (let ((change (- column (width (car (regexp-match (regexp "^[ \t]*") text))))))
     (if (zero? change) text
-        (regexp-replace (regexp "^([ \t]*)(?=[^ \t\r\n])" "gm") text
+        (regexp-replace (regexp "(?<![^\n])([ \t]*)(?=[^ \t\r\n])" "g") text
                         (lambda (all blanks) (indent--padding 0 (max 0 (+ (width blanks) change))))))))
 
 (define (evil--put-indented count register after?)

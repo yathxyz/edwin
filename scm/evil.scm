@@ -1546,7 +1546,11 @@ Type :q! to explicitly discard unsaved changes."
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
         ((brain-note-buffer?) (own-way brain-note-save-and-quit))
         ((and (bound? 'prompt-window-enabled) prompt-window-enabled) (own-way prompt-window-finish))
-        (else (%after-file-save (save) (lambda () (evil-quit #f))))))
+        (else (%after-file-save (save)
+                                (lambda ()
+                                  (when (and (not whole?) (buffer-file-name) (buffer-modified?))
+                                    (user-error "E37: Written, but this buffer has changes that are not saved"))
+                                  (evil-quit #f))))))
 
 (evil-define-command (evil-save-and-quit #!optional file force beg end)
   "Save, then close this buffer (:wq). With FILE or a range, write as :w does; changes not saved keep the buffer open."
@@ -1629,12 +1633,16 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (interactive "<f>")
   (unless file (user-error "E32: No file name"))
   (end-of-line)
-  (let ((size (call-with-editor-io insert-file-contents file)))
+  (let* ((separator (%line-terminator)) (size (call-with-editor-io insert-file-contents file)))
     (when (> size 0)
       ;; The line break after point ends the last line read.
-      (when (eqv? (char-before (+ (point) size)) #\newline)
-        (delete-region (+ (point) size -1) (+ (point) size)))
-      (insert "\n")
+      (let* ((end (+ (point) size)) (last (- end 1)))
+        (when (eqv? (char-after last) #\newline)
+          (delete-region (if (and (> last (point)) (eqv? (char-before last) #\return) (not (eqv? (char-after end) #\newline)))
+                             (- last 1)
+                             last)
+                         end)))
+      (insert separator)
       (evil--first-non-blank))))
 (set-procedure-property! evil-read 'evil-ex-complete 'file)
 (set-command-cooperative! 'evil-read)
@@ -1652,7 +1660,9 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (switch-to-buffer (generate-new-buffer-name "*new*")))
 
 (define (evil--buffer-named name)
-  (or (get-buffer name) (and (string=? name "#") (%last-file-buffer))))
+  (if (string=? name "#")
+      (or (%last-file-buffer) (user-error "E23: No alternate file"))
+      (get-buffer name)))
 
 (evil-define-command (evil-buffer name)
   "Show the buffer whose name contains NAME, or with # the last file (:b)."

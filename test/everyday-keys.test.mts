@@ -60,6 +60,11 @@ test('# is the last file and % this one in a file argument, with modifiers; \\# 
   }
   await type(':w %:r.bak\n'); assert.equal(readFileSync(at('two.bak'), 'utf8'), 'two\n', E.echo);
   await keys('G'); await type(':r #\n'); assert.equal(two.text, 'two\none\n', E.echo); await keys('u');
+  // A file with CR LF: the last line's break is what stood there.
+  writeFileSync(at('crlf'), 'x\r\ny\r\n');
+  for (const [text, want] of [['A', 'A\nx\r\ny'], ['A\nB\n', 'A\nx\r\ny\r\nB\n']]) {
+    const c = open(`reads-${text.length}.txt`, text); await type(':r crlf\n'); assert.equal(c.text, want, E.echo); Ed.markSaved(c); Ed.setWindowBuffer(two);
+  }
   await type(':r none.txt\n'); assert.match(E.echo, /^E484/); assert.equal(two.text, 'two\n');
   // A page has no file name, but # by itself shows it.
   const page = Ed.getBufferCreate('a page'); Ed.setWindowBuffer(page); Ed.setWindowBuffer(two);
@@ -86,6 +91,9 @@ test(':wq and :x write no part of a file over the whole, take a file name, and s
   await type(':wq %:r.all\n'); assert.equal(read('part.all'), '\nb\nc\n'); assert.equal(read('part.txt'), 'a\nb\nc\n'); assert.equal(E.current, b);
   await type(':%wq\n'); assert.equal(read('part.txt'), '\nb\nc\n', E.echo); assert.equal(E.buffers.includes(b), false);
   const c = open('part.txt'); await type(':2x %:r.x\n'); assert.equal(read('part.x'), 'b\n', E.echo); assert.equal(E.buffers.includes(c), false);
+  // Not even its window goes away while something is unsaved.
+  const s = open('split.txt', 'a\nb\n'); await keys('x : s p RET'); await type(':2wq %:r.some\n');
+  assert.equal(E.current, s); assert.match(E.echo, /^E37/); await keys(': o n l y RET'); await type(':w\n');
   const d = open('part.txt'); await keys('j x : x RET'); assert.equal(read('part.txt'), '\n\nc\n', E.echo); assert.equal(E.buffers.includes(d), false);
 });
 

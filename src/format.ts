@@ -190,11 +190,13 @@ async function runFormatter(b: EdBuffer, prog: string, args: string[], dir: stri
 const MODE_VAR = 'format-on-save-enabled';
 /* The buffers the command NAME, given ARGS, saves. */
 const noFile = (a: SchemeValue) => a === undefined || a === false || a === L.NIL;
+/* A :w to another file, or of a part, which is refused, does not save the buffer. */
+const own = ([file, , beg, end]: SchemeValue[]) => (noFile(file) && (noFile(beg) || beg === 1 && end === E.current.rope.length + 1) ? [E.current] : []);
 const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
   'save-buffer': () => [E.current],
-  'evil-write': a => (noFile(a[0]) ? [E.current] : []),
-  'evil-save-and-quit': a => (noFile(a[0]) ? [E.current] : []),
-  'evil-save-modified-and-close': a => (noFile(a[0]) && E.current.modified ? [E.current] : []),
+  'evil-write': own,
+  'evil-save-and-quit': own,
+  'evil-save-modified-and-close': a => (E.current.modified ? own(a) : []),
   'evil-write-all': () => E.buffers.slice(),
   'evil-save-and-quit-all': () => E.buffers.slice(),
 };

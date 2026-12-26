@@ -15,6 +15,9 @@ const CAUSES: Record<string, Row[]> = {
     ['‸x foo bar foo baz foo⏎', '/ f o o / e + 1 RET · n', 'x foo bar foo‸ baz foo⏎'],
     ['‸x foo bar foo baz foo⏎', '/ f o o / s + 1 RET · n', 'x foo bar f‸oo baz foo⏎'],
     ['‸x foo bar foo baz foo⏎', '/ f o o / b - 1 RET', 'x‸ foo bar foo baz foo⏎'],
+    ['x‸x foo bar foo⏎', '/ f o o / b - 2 RET', 'x‸x foo bar foo⏎'],
+    ['‸x / 7⏎', '/ [ [ : d i g i t : ] / ] / e RET', 'x ‸/ 7⏎'],
+    ['‸foo[ x⏎', ': s / \\ V f o o [ / x ] / RET', '‸x] x⏎'],
     ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / + 2 RET · n', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎g⏎‸  h⏎'],
     ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / 1 RET · n · N', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎‸g⏎  h⏎'],
     ['a⏎  ‸b⏎foo⏎c⏎', '/ f o o / - 1 RET', 'a⏎‸  b⏎foo⏎c⏎'],
@@ -854,6 +857,9 @@ test('the pattern and offset of a search stay as typed in the history and the "/
   assert.match(E.echo, /Invalid search offset: z/);
   await keys('/ C-g'); assert.deepEqual(Ed.historyFor('vim-search').slice(0, 2), ['b/z', 'a\\/b/e']);
   await keys(': s / C-r / / - / RET'); assert.equal(E.current.text, 'x - a/b\n', E.echo);
+  // After ? the marks are those of ?, so the same prompt takes it again.
+  const [again] = await run(['a?b a?b ‸z⏎', '? a \\ ? b ? e RET · $ · ? M-p RET', '']);
+  assert.equal(again, 'a?b a?‸b z⏎', E.echo);
 });
 
 /* Read once for each tag, or once more for each count, these take from half a minute to hours. */

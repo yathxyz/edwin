@@ -484,7 +484,7 @@
       (if (and row
                (or (and (evil-normal-state?)
                         (evil--search-no-stop? (vector-ref row 0) (and again? (not wrapped?) origin)))
-                   ;; A match whose offset leads to where the search began, or behind it.
+                   ;; When repeated, not a match whose offset leads to where the search began, or behind it.
                    (and landing (not wrapped?) (<= (* direction (- (landing row) origin)) 0))))
           (first-from (+ (vector-ref row 0) direction) wrapped?)
           row)))
@@ -532,7 +532,7 @@
     (let ((pattern (search-compile text 'vim evil-ex-search-case)) (last #f) (wrapped? #f) (at (point)))
       (when query (evil-search-state text direction offset))
       (do ((i (or count 1) (- i 1))) ((<= i 0))
-        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not query) (and (not last) landing))))
+        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not query) (and (not last) (or (not query) (string-null? query)) landing))))
           (unless candidate (user-error "E486: Pattern not found: ~a" text))
           (set! last (car candidate))
           (set! at (vector-ref last 0))
