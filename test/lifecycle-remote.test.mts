@@ -468,6 +468,10 @@ for (const mode of ['direct', 'gen'] as const) {
     await symlink(at('d'), at('l')); const c = await visit(at('l', 'y')); Ed.insertText(c, 'mine');
     await rm(at('l')); await symlink(at('d'), at('l'));
     assert.match((await savedWith('y')).error, /destination changed/); assert.ok(!(await readdir(at('d'))).includes('y'));
+    // The same when what is behind the new link lacks the directory.
+    await mkdir(at('A', 'sub'), { recursive: true }); await mkdir(at('B')); await symlink(at('A'), at('m')); await writeFile(at('A', 'sub', 'z'), 'z');
+    const m = await visit(at('m', 'sub', 'z')); Ed.insertText(m, 'mine '); await rm(at('m')); await symlink(at('B'), at('m'));
+    assert.match((await savedWith('y')).error, /destination changed/); assert.deepEqual(await readdir(at('B')), []);
   });
 
   test(`${mode}: a save over an SSH file that another program replaced asks, as on this machine`, async t => {

@@ -6769,6 +6769,8 @@ type LocalEdge = {
 };
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
+  /** The person was told that the oldest steps go. */
+  told?: boolean;
   saved: number | null; savedVer: number;
   lost: boolean; // there were steps before those of the tree
 };
@@ -6790,7 +6792,7 @@ function clearUndo(b: EdBuffer) {
 function historyAt(b: Buffer, base: EdSnap) {
   let h = b._history;
   if (!h || h.ver !== base.ver) {
-    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1, h && (h.lost || !!h.tree?.current.parent));
+    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1, h && (h.lost || !!h.tree && (h.tree.trimmed || !!h.tree.current.parent)));
   }
   h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified && h.savedVer !== base.ver, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined; e.link = undefined;
@@ -6838,9 +6840,11 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   }
   let units = before.cursorUnits ?? 0;
   if (!captured) for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units = undoEntryUnits(units, e); }
-  const { trimmed } = tree;
   tree.addWeight(units);
-  if (tree.trimmed && !trimmed && b === E.current) message(`${b.name}: the oldest changes can no longer be undone; only the latest ones are kept`);
+  if (tree.trimmed && !h.told && b === E.current) {
+    h.told = true;
+    message(`${b.name}: the oldest changes can no longer be undone; only the latest ones are kept`);
+  }
   h.ver = at.ver;
   if (h.savedVer === at.ver) h.saved = tree.current.id;
 }
