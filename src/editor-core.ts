@@ -6071,10 +6071,10 @@ async function nextKey(opts?: KeyReadOpts) {
     }
     const queued = queue[0], macro = queued?.macro, exhausted = macro && macro.at === macro.keys.length;
     const sentinel = queued?.k === SENTINEL || !!exhausted;
+    if (endReplay && opts?.topLevel) { finishReplay(); continue; }
     if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
-    if (endReplay && opts?.topLevel) { finishReplay(); continue; }
     if (endReplay && opts?.commands) signal('quit'); // the command loop, outside of all others, finishes it
     if (opts?.commands && queued?.real === false && queued.k !== SENTINEL && performance.now() - inputTurn > REPLAY_TURN) {
       await replayTurn(); continue;

@@ -357,12 +357,13 @@ sc.surround = surroundChar;
 sc.R = async () => { const [b, e, t] = await readRange(); return [b + 1, e + 1, intern(t)]; };
 sc.r = async () => { const [b, e] = await readRange(); return [b + 1, e + 1]; };
 sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
-/* In a file name % is this buffer's file and # the last one's, with Vim's modifiers :p :h :t :r :e; \% and \# are the characters. */
+/* In a file name % is this buffer's file and # the last one's, with Vim's modifiers :p :h :t :r :e; \% and \# are the characters.
+   The # before the port in /ssh:HOST#PORT: is none of these. */
 sc.f = async () => {
   const arg = E.ex?.arg;
   if (!arg || arg[0] === '!') return [arg || false];
-  return [arg.replace(/\\([%#])|([%#])((?::[phtre])*)/g, (_, plain: string | undefined, mark: string, modifiers: string) => {
-    if (plain) return plain;
+  return [arg.replace(/^\/ssh:(?:\[[^\]/]*\]|[^/:[\]\\])*:|\\([%#])|([%#])((?::[phtre])*)/g, (all, plain: string | undefined, mark: string | undefined, modifiers: string) => {
+    if (!mark) return plain ?? all;
     const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false, file = b && b.file;
     if (!file) return signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
     return (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, file);
@@ -1965,9 +1966,10 @@ D('evil--block-overwrite', 'BEG END CHAR', 'The block from BEG to END filled wit
     }
     if (covered) {
       const n = Math.max(1, Math.floor(covered / cells));
-      out += ch.repeat(n) + ' '.repeat(Math.max(0, covered - n * cells));
+      out += ch.repeat(n);
+      after += covered - n * cells; // a letter too wide for the block takes the blanks beside it
     }
-    out += ' '.repeat(after);
+    out += ' '.repeat(Math.max(0, after));
     return [a + 1, z + 1, out];
   });
   return new L.Pair(indent ?? 0, listOf(rows));

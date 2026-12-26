@@ -155,6 +155,7 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a⇥b⏎cd⏎', 'l C-v r 界', 'a‸界界界 b⏎cd⏎'],
     ['‸abZ⏎abZ⏎', 'C-v j l r 界', '‸界Z⏎界Z⏎'],
     ['‸abcZ⏎', 'C-v 2 l r 界', '‸界 Z⏎'],
+    ['‸abc⏎x⇥Z⏎abc⏎', '2 l C-v 2 j r 界', 'ab‸界⏎x 界    Z⏎ab界⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j l r x', 'ab‸xxefghijkl⏎a xx    b⏎abxxefghijkl⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x · .', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],

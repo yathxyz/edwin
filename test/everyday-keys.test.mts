@@ -72,6 +72,13 @@ test('# is the last file and % this one in a file argument, with modifiers; \\# 
   Ed.setWindowBuffer(page); Ed.setWindowBuffer(two);
   await type(':w #\n'); assert.match(E.echo, /^E194/);
   Ed.setWindowBuffer(page); await type(':e %:h/x\n'); assert.match(E.echo, /^E499/); assert.equal(E.current, page);
+  // An SSH address has a port after #.
+  Ed.setWindowBuffer(one); Ed.setWindowBuffer(two);
+  for (const [arg, name] of [['/ssh:me@host#22:/a/#:t', '/ssh:me@host#22:/a/one.tar.gz'], ['/ssh:me@[::1]#22:/a', '/ssh:me@[::1]#22:/a'],
+    ['/ssh:host\\#22:/a\\#b', '/ssh:host#22:/a#b'], ['/ssh:host:%:t', '/ssh:host:two.txt']]) {
+    const { ex } = E; E.ex = { arg } as never;
+    try { assert.deepEqual(await Ed.specCodes.f(), [name]); } finally { E.ex = ex; }
+  }
   // Completion offers the escaped name.
   open('100%', 'all\n'); Ed.setWindowBuffer(two);
   await type(`:e ${files.cwd}/100`); await keys('TAB RET'); assert.equal(E.current.file, at('100%'), E.echo);
