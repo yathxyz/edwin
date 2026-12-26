@@ -37,6 +37,13 @@
 - A line with thousands of links or brackets no longer holds up the display.
 - The names of agents and chats are not cut in the middle of an emoji.
 
+## 0.34.1
+
+- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line, without a message;
+  `u` brought it back. The register of `"ax` went on to the next command in the same way.
+  A count or a register at the end of the keys, as in `x3`, went on to the next line.
+- `.` among the keys of `:g/…/norm`, and after it, repeats the last change made there. It repeated the change before the `:g`.
+
 ## 0.34.0
 
 **Undo**

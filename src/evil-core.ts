@@ -1244,14 +1244,18 @@ function settleOneShot(def: SchemeValue, b: EdBuffer) {
   }
 }
 let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
-/* Type the keys of :normal: they are changes of their own, and an insertion they leave open ends as with ESC. */
+/* Type the keys of :normal: they are changes of their own, an insertion they leave open ends as with ESC, and a count or
+   a register they leave without a command is forgotten. */
 async function typeNormally(keys: string[]) {
-  const outer = E.dotCand, depth = normalDepth, shot = E.oneShot, runs = typedRuns.splice(0);
-  E.dotCand = null; E.oneShot = 0; normalDepth = E.depth + 1;
+  const outer = E.dotCand, depth = normalDepth, { countStr, register, prefixArg, oneShot } = E, runs = typedRuns.splice(0);
+  E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null; E.oneShot = 0;
   try {
     await Ed.executeKeys(keys);
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
-  } finally { E.dotCand = outer; E.oneShot = shot; typedRuns.splice(0, Infinity, ...runs); normalDepth = depth; }
+  } finally {
+    E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; E.oneShot = oneShot;
+    typedRuns.splice(0, Infinity, ...runs);
+  }
 }
 H.postCommand = (def, b, failed) => {
   if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
