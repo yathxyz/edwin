@@ -6007,6 +6007,15 @@ function nextReplayedKey() {
   return k === SENTINEL ? undefined : k;
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
+/* Keys typed again would keep the input backend waiting until the last one: a macro that runs itself has none. */
+const REPLAY_TURN = 100; // ms
+let inputTurn = 0, quitReplay = false; // when the backend last had a turn, and whether C-g came in it
+async function replayTurn() {
+  E.running++;
+  try { await yieldCommand(); } finally { E.running--; }
+  inputTurn = performance.now();
+  quitReplay = queue.some(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === FS());
+}
 type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
@@ -6048,6 +6057,15 @@ async function nextKey(opts?: KeyReadOpts) {
     if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
+    if (opts?.commands && queued?.real === false && queued.k !== SENTINEL && !editReplay) {
+      if (performance.now() - inputTurn > REPLAY_TURN) { await replayTurn(); continue; }
+      if (quitReplay) {
+        // C-g stays for the command loop, so that every loop within it ends.
+        if (!opts.topLevel) signal('quit');
+        quitReplay = false; flushReplay();
+        continue;
+      }
+    }
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       if (queued.frame !== undefined && queued.frame !== E.frame) {
         queue.shift();
@@ -6094,6 +6112,7 @@ async function nextKey(opts?: KeyReadOpts) {
       check?.(it.k);
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
+      if (it.real) { inputTurn = performance.now(); quitReplay = false; }
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
       return opts?.commands && it.clipboard ? it.clipboard : it.k;

@@ -25,6 +25,14 @@
 - `%` and `#` in the file name of an Ex command are this file and the last one, with `:p :h :t :r :e`. Write `\%` and `\#` for the characters.
 - `C-v` in Insert state and after `:` and `/` inserts the next key as a character, `ESC` and `C-o` too, so `:%norm A;` can go on after an `ESC`.
   A browser keeps `C-v` for pasting; `C-q` does the same. In Normal state `C-q` selects a block, as `C-v` does.
+- `C-g` stops a macro that never ends, such as one that runs itself. It blocked the page or window, with the text in it.
+- `C-o @a` and `C-o .` in Insert state run the whole macro or change, then go on inserting; the keys after the first were typed into the text.
+  `C-o` works among the keys of `:norm` too.
+- `@@` after `@b` with an empty register `b` runs `b` once it is recorded.
+- Lines deleted into a named register (`"add`) are in register `1` too, so `"1p` finds them.
+- `~` and `g~` turn `ß` into `ẞ`, not into `SS`. `gU` still gives `SS`.
+- In Japanese, Chinese and Korean text `w`, `e`, `b` and `iw` stop where the script changes, as in Vim. `diw` no longer cuts words with rare characters.
+- `r` in a Visual block over a tab or a wide letter fills its whole width, so the columns beside the block stay in place.
 - `:2wq` and `:2x` are refused; they saved the whole file and closed it. `:wq FILE` writes to FILE; the name was ignored.
 - `:w >>file` is refused with a hint; it made a file named `>>file`.
 - `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.

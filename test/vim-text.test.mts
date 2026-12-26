@@ -61,6 +61,22 @@ test('C-v takes the next key as the character it is, in Insert and Replace state
   await check('abc\nabc\n', [1, 0], 'C-q j d', { text: 'bc\nbc\n' });
 });
 
+test('C-g ends a macro that has no end, also within :norm and Insert C-o, and nothing of it stays', { timeout: 20_000 }, async () => {
+  for (const [macro, keys, state] of [['l h @ a', '@ a', 'normal'], ['l h @ a', '9 9 9 9 9 9 9 @ a', 'normal'], ['l h @ a', ': n o r m SPC @ a RET', 'normal'],
+    ['l h @ a', 'i C-o @ a', 'insert'], [': n o r m SPC @ a RET', '@ a', 'normal']] as const) {
+    const b = Ed.getBufferCreate(`vim-${++buffers}`);
+    Ed.setWindowBuffer(b); Ed.insertText(b, 'abcd\n'); b.pt = 0;
+    ed.eval('(evil-normal-state)');
+    E.registers = { a: { text: EvilCore.keysToText(macro.split(' ')), type: 'char' } };
+    const quit = setTimeout(() => Ed.feedKey('C-g'), 30);
+    await ed.keys(keys);
+    clearTimeout(quit);
+    assert.deepEqual([b.text, b.evilState], ['abcd\n', state], `${macro}: ${keys}`);
+    await ed.keys('ESC 0 x .');
+    assert.deepEqual([b.text, b.evilState], ['cd\n', 'normal'], `after ${macro}: ${keys}`);
+  }
+});
+
 test(']p and [p paste lines with the indentation of the line at point', async () => {
   const text = 'a\n  b\n    c\n\n    d\n';
   await check(text, [2, 0], 'y j G ] p', { text: text + '    b\n      c\n', at: [6, 4] });
