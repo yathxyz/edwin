@@ -7592,7 +7592,11 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false, typing = true) 
     recordUndo(b, base, typing && !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
   } else advanceNeutralHistory(b, from);
 }
-function finishInsertionUndo(b: EdBuffer) { if (b.pendingUndo) finishUndo(b, b.pendingUndo); }
+function finishInsertionUndo(b: EdBuffer) {
+  const { noUndo } = E;
+  E.noUndo = false; // that is about the command, which ran in another buffer
+  try { if (b.pendingUndo) finishUndo(b, b.pendingUndo); } finally { E.noUndo = noUndo; }
+}
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
   entries(b) {

@@ -563,9 +563,9 @@ async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: strin
   let count2 = '', forced: string | null = null, seq = '';
   for (;;) {
     const k = await Ed.nextKey();
-    if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
     if (!seq) {
       if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
+      if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
       if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
           (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
         L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
@@ -579,7 +579,7 @@ async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: strin
     if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
     const def = Ed.lookupWith(opMaps(b), seq);
     if (def === Ed.PREFIX) continue;
-    if (def === undefined) noMotion(E.opShow!);
+    if (def === undefined) k === 'ESC' || k === 'C-g' ? Ed.quietQuit() : noMotion(E.opShow!);
     Ed.requireLocalReplay(def as SchemeValue);
     if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
     return await motionRange(b, def as SchemeValue, count, forced, opSym);
