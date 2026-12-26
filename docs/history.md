@@ -15,9 +15,9 @@ In both history views, large diffs are calculated in short steps so navigation s
 
 Shared checkout plans in slices and applies one atomic undo group per turn. Quitting the view or editing the source during checkout stops the remaining groups. Already applied groups stay committed and can be undone; an individual large group can still take longer than a normal turn.
 
-The tree is session-local. It retains at most 500 change groups plus a root per buffer. Local edges additionally hold at most 4,096 primitive edits and 4 Mi UTF-16 units of inserted/deleted text in total. When the tree fills, older groups and branches outside the retained root are pruned. An oversized local group can become the new root. The view renders a bounded page of rows; expensive local previews use the worker pool where available. Shared undo uses up to 10,000 acknowledged batches (16 Mi UTF-16 units of deltas plus per-op accounting), plus pending edits. A fresh replica snapshot starts a new tree; use the journal for history older than the replica.
+The tree is session-local. It retains at most 500 change groups plus a root per buffer. Local edges additionally hold at most 32 Mi UTF-16 units of inserted/deleted text in total. When the tree fills, older groups and branches outside the retained root are pruned, but never the newest group. A message says so once, and `u` says so again at the oldest group that is kept. The view renders a bounded page of rows; expensive local previews use the worker pool where available. Shared undo uses up to 10,000 acknowledged batches (32 Mi UTF-16 units of deltas plus per-op accounting), plus pending edits. A fresh replica snapshot starts a new tree; use the journal for history older than the replica.
 
-The separate editor delta log is capped at 4,096 entries and 4 Mi UTF-16 units per buffer, even when a command or worker pins a revision. If a group runs past that log, it becomes the new undo root; incremental readers rebuild from current text.
+The separate editor delta log is cut to 4,096 entries and 4 Mi UTF-16 units per buffer, but not where the running command or Insert session began, so one group can hold 64 Mi units. A larger one becomes the new undo root; incremental readers rebuild from current text.
 
 ## Daemon journal
 

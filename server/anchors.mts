@@ -108,7 +108,7 @@ export class Anchors {
   /* Journal SB's anchor list; without a journal it stays in memory. An append failure rolls back the change. */
   journal(sb: SBuf): Promise<void> {
     if (!sb.journal) return Promise.resolve();
-    return sb.journal.append(record(sb)).catch((e: NodeJS.ErrnoException) => { throw new ProtoError('read_only', `journal write failed: ${e.code || e.message}`, { buf: sb.id }); });
+    return sb.journal.append(record(sb)).catch((e: NodeJS.ErrnoException) => { throw this.buffers.seq.journalFailure(sb, null, e); });
   }
   /* The buffer named by ID (any spelling), else no_buffer. */
   bufferOf(id: unknown, fallback?: string): SBuf {

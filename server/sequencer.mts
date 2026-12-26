@@ -352,7 +352,8 @@ export class Sequencer {
     return true;
   }
 
-  private journalFailure(sb: SBuf, entry: HistEntry, e: NodeJS.ErrnoException): ProtoError {
+  /* What SB becomes after its journal refused a line, ENTRY's or an anchor's, and the error to answer with. */
+  journalFailure(sb: SBuf, entry: HistEntry | null, e: NodeJS.ErrnoException): ProtoError {
     const error = e.code || e.message;
     this.log.error('journal', { buf: sb.id, error });
     const reason = e instanceof JournalRecovery ? e.message : `journal write failed: ${error}`;
@@ -362,7 +363,7 @@ export class Sequencer {
       sb.setReadOnly(reason);
     }
     return new ProtoError(e instanceof JournalRecovery ? 'recovery_required' : 'read_only', reason,
-      entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
+      !entry || entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
   }
 
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */
