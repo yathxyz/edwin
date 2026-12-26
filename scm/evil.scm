@@ -1453,22 +1453,17 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 
 ;;;; Buffers, files and help
 
-(define (evil--write-to-command beg end command)
-  "Give the text from BEG to END to the shell line COMMAND, where the word %, also in quotes, is this buffer's file, and show its output."
-  (shell-command-on-region
-   beg end
-   (regexp-replace (regexp "(^|\\s)(?:%|\"%\"|'%')(?=\\s|$)") command
-                   (lambda (word before)
-                     (let ((name (or (buffer-file-name) (user-error "E499: No file name for %"))))
-                       (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
+(define (evil--shell-line file)
+  "The shell line in FILE when it is !COMMAND, else #f."
+  (and file (string-prefix? "!" file) (substring file 1 (string-length file))))
 
 (evil-define-command (evil-write file force #!optional beg end)
   "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
 With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
-  (interactive "<f><!><%?>")
-  (cond ((and file (string-prefix? "!" file))
-         (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+  (interactive "<fsh><!><%?>")
+  (cond ((evil--shell-line file)
+         => (lambda (command) (shell-command-on-region (or beg (point-min)) (or end (point-max)) command)))
         ((and file (string-prefix? ">>" file))
          (user-error ":w >> does not append here: use :w !cat >>FILE, or :w ./~a for a file of that name" file))
         ((and beg end (not (and (= beg 1) (= end (+ (buffer-size (current-buffer) #t) 1)))))
@@ -1563,13 +1558,13 @@ Type :q! to explicitly discard unsaved changes."
 (evil-define-command (evil-save-and-quit #!optional file force beg end)
   "Save, then close this buffer (:wq). With FILE or a range, write as :w does; changes not saved keep the buffer open."
   #:no-repeat
-  (interactive "<f><!><%?>")
+  (interactive "<fsh><!><%?>")
   (evil--save-and-close (not (or file beg)) (lambda () (evil-write file force beg end))))
 
 (evil-define-command (evil-save-modified-and-close #!optional file force beg end)
   "Save if there are changes, then close this buffer (:x and ZZ). With FILE or a range, do as :wq."
   #:no-repeat
-  (interactive "<f><!><%?>")
+  (interactive "<fsh><!><%?>")
   (evil--save-and-close
    (not (or file beg))
    (lambda ()
@@ -1636,22 +1631,32 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (write-file file))
 (set-procedure-property! evil-save-as 'evil-ex-complete 'file)
 
-(evil-define-command (evil-read file)
-  "Insert the saved file FILE below this line (:r)."
-  (interactive "<f>")
+(evil-define-command (evil-read file #!optional beg end above?)
+  "Insert the saved file FILE below this line, or the last of the range, or with ABOVE? above it (:r).
+With !COMMAND for FILE, insert the output of that shell line and go to its last line (:r !COMMAND)."
+  (interactive "<fsh><L><!>")
   (unless file (user-error "E32: No file name"))
-  (end-of-line)
-  (let* ((separator (%line-terminator)) (size (call-with-editor-io insert-file-contents file)))
+  (when end (goto-char (max beg (min (- end 1) (point-max)))))
+  (if above? (beginning-of-line) (end-of-line))
+  (let* ((separator (%line-terminator)) (command (evil--shell-line file)) (start (point))
+         (size (if command (call-with-editor-io insert-shell-output command) (call-with-editor-io insert-file-contents file))))
     (when (> size 0)
-      ;; The line break after point ends the last line read.
-      (let* ((end (+ (point) size)) (last (- end 1)))
-        (when (eqv? (char-after last) #\newline)
-          (delete-region (if (and (> last (point)) (eqv? (char-before last) #\return) (not (eqv? (char-after end) #\newline)))
-                             (- last 1)
-                             last)
-                         end)))
-      (insert separator)
-      (evil--first-non-blank))))
+      (let* ((stop (+ start size)) (last (- stop 1))
+             (text-end (cond ((not (eqv? (char-after last) #\newline)) stop)
+                             ((and (> last start) (eqv? (char-before last) #\return) (not (eqv? (char-after stop) #\newline))) (- last 1))
+                             (else last))))
+        (cond (above?
+               (when (= text-end stop) (goto-char stop) (insert separator))
+               (goto-char (if command text-end start)))
+              (else
+               ;; The line break after point ends the last line read.
+               (delete-region text-end stop)
+               (goto-char start)
+               (insert separator)
+               (when command (goto-char (+ text-end (string-length separator))))))
+        (evil--first-non-blank)))))
+(put 'evil-read 'evil-ex-line-0 #t)
+(put 'evil-read 'evil-ex-shell-bang #t)
 (set-procedure-property! evil-read 'evil-ex-complete 'file)
 (set-command-cooperative! 'evil-read)
 
@@ -1807,7 +1812,8 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
 EX       :w [file]  :w !cmd  :q[!]  :wq [file]  :x  :e file  :e!  :sav file
          # is the last file and % this one: :e #  :vs #  :b #  :e %:h/new
          (:p full name  :h directory  :t name  :r no extension  :e extension)
-         :r file  :pwd  :make [arguments]
+         and in a command: :!wc %  :!cp % %.bak  :make %:r.o  (\\% is the character)
+         :r file  :r !cmd  :0r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :normal :noh
@@ -1878,9 +1884,6 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (for-each
  (lambda (command) (set-procedure-property! command 'evil-ex-address 'tab))
  (list evil-ex-tab-close evil-ex-tab-next evil-ex-tab-move))
-(for-each
- (lambda (command) (set-procedure-property! command 'evil-ex-address 'none))
- (list evil-ex-tab-new evil-ex-tab-previous evil-ex-tab-rename evil-write-all evil-save-and-quit-all))
 
 ;;;; Ex commands
 

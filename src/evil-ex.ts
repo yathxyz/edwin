@@ -213,6 +213,13 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
+/* Whether CMD does anything with the lines before its name: it asks for them by an interactive code, or, written in
+   JavaScript, says so with evil-ex-address lines. */
+function takesLines(cmd: SchemeValue) {
+  const spec = L.toFn(cmd).interactive;
+  return L.prop(cmd, 'evil-ex-address') === intern('lines') ||
+    /<(?:[LRr%]|%\?)>/.test(typeof spec === 'function' ? pr((spec as SchemeProcedure).src) : String(spec));
+}
 // :!COMMAND takes its entire tail as the shell line; :kx is :k x.
 const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string, discard?: EdKeyboardDiscard) {
@@ -251,6 +258,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
   let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
+  // :r!COMMAND is :r !COMMAND.
+  if (bang && L.prop(e?.cmd, 'evil-ex-shell-bang')) { bang = false; arg = '!' + arg; }
   let lines = range || null;
   if (lines) {
     const address = e && L.prop(e.cmd, 'evil-ex-address');
@@ -260,7 +269,7 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       if (!/^\d+$/.test(number) || arg) signal('user-error', 'Expected a single tab number');
       arg = number;
       lines = null;
-    } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
+    } else if (e && !takesLines(e.cmd)) signal('user-error', 'E481: No range allowed');
     else {
       // Above the first line, where the command can put text there.
       if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
@@ -336,12 +345,14 @@ function exCompleter(text: string) {
   if (!e) return [];
   const kind = L.prop(e.cmd, 'evil-ex-complete');
   let items: string[] = [];
-  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&'));
+  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&').replace(/^!/, './!'));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
   else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
-  items = [...new Set(items)].sort();
   const a = arg || '';
+  // In a shell line only names that need no quotes.
+  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => /^[\p{L}\p{N}_./+:@,-]+$/u.test(x));
+  items = [...new Set(items)].sort();
   const words = a.split(' '), lastw = words.pop()!, head = words.length ? words.join(' ') + ' ' : '';
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);
 }
@@ -547,6 +558,7 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
 });
 for (const n of ['evil-ex', 'evil-ex-normal'])
   put(n, 'evil-repeat', intern('abort'));
+put('evil-ex-normal', 'evil-ex-address', intern('lines'));
 
 /* ---------- files and buffers for the ex commands ---------- */
 D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. Return its length.', ([f]: SchemeValue[]) => {

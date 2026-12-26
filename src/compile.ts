@@ -1851,7 +1851,8 @@ Ed.blockingEditorPrimitive('%grep-excerpt-refresh', 'SEARCH', 'Run the exact sea
    A filter (C-u M-|, :{range}!, the ! operator) and an insert (C-u M-!) put the command's standard output in the
    buffer only when the command exited 0, its output was whole UTF-8 text within SHELL_MAX_BYTES, and the buffer did
    not change while it ran; else the text stays as it was and the output and error go to *Shell Command Output*.
-   Its error never enters the text: when it succeeded, the error's first line is shown in the echo area. */
+   Its error never enters the text: when it succeeded, the error's first line is shown in the echo area. :r !COMMAND
+   replaces nothing, so there, as in evil, any exit code will do (diff exits 1), and is said in the echo area. */
 const OUTPUT = '*Shell Command Output*';
 const SHELL_MAX_BYTES = 16 * 1024 * 1024;
 const SHELL_HISTORY = 'shell-command';
@@ -1906,12 +1907,13 @@ async function shellCommand(command: string, insert: boolean, origin?: AuxOrigin
 }
 /* The text of B from S to E replaced by COMMAND's standard output, INPUT on its standard input; LINES: whole lines
    are filtered, and when the last has no newline the output's last newline is dropped. Point goes to S and the
-   mark after the output (to the first non-blank of S's line when LINES). True when the text was replaced. */
-async function filterText(b: EdBuffer, s: number, e: number, command: string, input: string | null, lines: boolean) {
+   mark after the output (to the first non-blank of S's line when LINES). ANYEXIT: also when it did not exit 0.
+   True when the text was replaced. */
+async function filterText(b: EdBuffer, s: number, e: number, command: string, input: string | null, lines: boolean, anyExit = false) {
   Ed.checkRO(b);
   const ver = b.ver;
   const x = await shellRun(command, directoryFor(b, false), input, false, false);
-  const why = failure(x);
+  const why = failure(anyExit ? { ...x, code: 0 } : x);
   /* What it printed goes to *Shell Command Output*, unless that is the buffer whose text is to stay. */
   const refuse = (msg: string) => { if (ownedOutput.get(b)?.name === OUTPUT) Ed.message(msg); else display(x.out + x.err, msg); return false; };
   if (why) return refuse(`${why}; the text is left as it was`);
@@ -1921,8 +1923,8 @@ async function filterText(b: EdBuffer, s: number, e: number, command: string, in
   Ed.replaceText(b, s, e, out);
   b.pt = lines ? EvilCore.firstNonBlank(b.rope, s) : s;
   b.mark = s + out.length; b.markActive = false;
-  const err = x.err.replace(ESC, '').trim();
-  if (err) Ed.message(err.split('\n')[0]);
+  const err = x.err.replace(ESC, '').trim().split('\n')[0], exit = failure(x);
+  if (err || exit) Ed.message(err && exit ? `${err}  [${exit}]` : err || exit);
   return true;
 }
 /* M-|: the region's text on COMMAND's standard input; the output shown, or with REPLACE in place of the region. */
@@ -1975,10 +1977,16 @@ CMD('shell-command-on-region', async () => {
   return [s + 1, e + 1, command, replace];
 }, 'START END COMMAND &optional REPLACE', 'Run the shell line COMMAND with the region\'s text on its standard input and show its output as shell-command does (M-|). With a prefix argument (REPLACE), its standard output takes the place of the region, only when it exits 0.',
   async ([s, e, command, replace]: SchemeValue[]) => onRegion((s as number) - 1, (e as number) - 1, command as string, replace !== undefined && replace !== false));
+D('insert-shell-output', 'COMMAND', 'Insert the standard output of the shell line COMMAND at point, whatever its exit code. Return its length.', async ([command]: SchemeValue[]) => {
+  needProc(':r !');
+  const b = cur(), before = b.rope.length;
+  await filterText(b, b.pt, b.pt, command as string, null, false, true);
+  return b.rope.length - before;
+});
 /* :!COMMAND shows COMMAND's output; :{range}!COMMAND filters those lines through it. */
 CMD('evil-ex-shell-command', async () => {
   needProc(':!');
-  const ex = E.ex, command = (ex && ex.arg) || '';
+  const ex = E.ex, command = (await Ed.specCodes.sh())[0] || '';
   return ex && ex.lines ? [ex.lines[0], ex.lines[1], command] : [false, false, command];
 }, 'L1 L2 COMMAND', 'Filter the lines L1 to L2 (from 1) through the shell line COMMAND, its standard output in their place only when it exits 0 (:{range}!COMMAND); with no lines, run it as shell-command does (:!COMMAND).',
   async ([l1, l2, command]: SchemeValue[]) => {
@@ -1989,6 +1997,7 @@ CMD('evil-ex-shell-command', async () => {
     return filterLines(b, a, z, command as string);
   });
 L.put(intern('evil-ex-shell-command'), 'evil-repeat', intern('abort'));
+L.put(intern('evil-ex-shell-command'), 'evil-ex-address', intern('lines'));
 
 /* Noninteractive native callers use the same Scheme consumer and checked publication. */
 async function compiled(spec: SchemeValue[]) {
