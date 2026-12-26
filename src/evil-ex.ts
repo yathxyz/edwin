@@ -181,17 +181,19 @@ Ed.vimSearchRegex = (source, casing) => vimRegex(source, intern(casing), 'invali
 D('evil-regexp-to-js', 'PATTERN', 'The JavaScript source of the Vim regular expression PATTERN.', ([p]: SchemeValue[]) => vimRegex(p as string).source);
 
 /* Shared with Ex addresses, global, and the search register. */
-function rememberSearch(pattern: string, dir: number) {
-  E.search = { pattern, dir };
+function rememberSearch(text: string, dir: number, offset: string) {
+  // As one types it after / or in :s, also from the "/ register and the history.
+  const pattern = text.replace(/\\[\s\S]|\//g, m => m === '/' ? '\\/' : m), typed = offset ? `${pattern}/${offset}` : pattern;
+  E.search = { pattern, dir, offset };
   const history = Ed.historyFor('vim-search');
-  if (history[0] !== pattern) { history.unshift(pattern); if (history.length > 100) history.pop(); }
+  if (history[0] !== typed) { history.unshift(typed); if (history.length > 100) history.pop(); }
 }
-D('evil-search-state', '[PATTERN DIRECTION]', 'Read the last Vim search as #(PATTERN DIRECTION), or record the supplied search.', ([pat, dir]: SchemeValue[]) => {
+D('evil-search-state', '[PATTERN DIRECTION [OFFSET]]', 'Read the last Vim search as #(PATTERN DIRECTION OFFSET), or record the supplied search. OFFSET is a string such as e+1, empty for none.', ([pat, dir, offset]: SchemeValue[]) => {
   if (!L.absent(pat)) {
     if (typeof pat !== 'string' || (dir !== 1 && dir !== -1)) return signal('wrong-type-argument', 'expected a Vim pattern and direction');
-    rememberSearch(pat, Number(dir));
+    rememberSearch(pat, Number(dir), L.absent(offset) ? '' : L.S.str(offset));
   }
-  return [E.search.pattern ?? false, E.search.dir];
+  return [E.search.pattern ?? false, E.search.dir, E.search.offset ?? ''];
 });
 
 /* ---------- the : command line ---------- */
@@ -210,8 +212,8 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
-// :!COMMAND takes its entire tail as the shell line.
-const commandName = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
+// :!COMMAND takes its entire tail as the shell line; :kx is :k x.
+const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
@@ -333,7 +335,7 @@ function exCompleter(text: string) {
   if (!e) return [];
   const kind = L.prop(e.cmd, 'evil-ex-complete');
   let items: string[] = [];
-  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!));
+  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&'));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
   else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
@@ -395,7 +397,9 @@ function splitDelimited(arg: string, count: number) {
   const d = arg[0];
   if (!d || /[a-zA-Z0-9\\"| ]/.test(d)) signal('user-error', 'E146: Regular expressions can’t be delimited by letters');
   const parts: (string | null)[] = []; let i = 1, cur2 = '';
+  const set = /\[\^?\]?(?:\\[\s\S]|[^\]\\])*\]/y; // in the first field, a pattern, the delimiter is plain within [ ]
   while (parts.length < count && i <= arg.length) {
+    if (!parts.length && arg[i] === '[') { set.lastIndex = i; const m = set.exec(arg); if (m) { cur2 += m[0]; i = set.lastIndex; continue; } }
     if (i === arg.length || arg[i] === d) { parts.push(cur2); cur2 = ''; i++; if (i > arg.length) break; continue; }
     if (arg[i] === '\\' && i + 1 < arg.length) { cur2 += arg[i + 1] === d ? d : arg[i] + arg[i + 1]; i += 2; continue; }
     cur2 += arg[i++];

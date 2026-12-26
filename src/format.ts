@@ -193,8 +193,8 @@ const noFile = (a: SchemeValue) => a === undefined || a === false || a === L.NIL
 const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
   'save-buffer': () => [E.current],
   'evil-write': a => (noFile(a[0]) ? [E.current] : []),
-  'evil-save-and-quit': () => [E.current],
-  'evil-save-modified-and-close': () => (E.current.modified ? [E.current] : []),
+  'evil-save-and-quit': a => (noFile(a[0]) ? [E.current] : []),
+  'evil-save-modified-and-close': a => (noFile(a[0]) && E.current.modified ? [E.current] : []),
   'evil-write-all': () => E.buffers.slice(),
   'evil-save-and-quit-all': () => E.buffers.slice(),
 };

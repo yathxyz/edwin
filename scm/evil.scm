@@ -15,6 +15,8 @@
 ;;   <%>  the same, by default the whole buffer
 ;;   <%?> the same, by default #f and #f
 ;;   <a>  the ex argument            <!>  #t after a !
+;;   <f>  the ex argument as a file name, with % and # expanded
+;;   <F>  the same, or for # by itself the last file's buffer
 ;;
 ;; TYPE is exclusive, inclusive, line or block.  BEG and END are
 ;; already adjusted, so the text is always (buffer-substring BEG END).
@@ -774,11 +776,10 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (let ((hit (regexp-match evil-ex--signed-integer line)))
     (if hit (inexact (string->number (car hit))) -inf.0)))
 
-(define (evil-ex--line-body text)
-  (if (string-suffix? "\n" text) (substring text 0 (- (string-length text) 1)) text))
+(define (evil-ex--without-suffix suffix text)
+  (if (string-suffix? suffix text) (substring text 0 (- (string-length text) (string-length suffix))) text))
 
-(define (evil-ex--line-ending text)
-  (if (string-suffix? "\n" text) "\n" ""))
+(define (evil-ex--without-cr text) (evil-ex--without-suffix "\r" text))
 
 (define (evil-ex--unique-lines lines key-of)
   (let loop ((lines lines) (previous #f) (out '()))
@@ -786,25 +787,76 @@ With COUNT, move to COUNT percent of the way through the buffer."
         (let ((key (key-of (car lines))))
           (loop (cdr lines) key (if (equal? previous key) out (cons (car lines) out)))))))
 
-(define-command (evil-ex-sort beg end options descending?)
-  "Sort lines (:sort). Options: i ignore case, n numeric, u unique. :sort! reverses the order."
+(define evil-ex--sort-options (regexp "^[iurn \t]*"))
+
+(define (evil-ex--sort-arguments text)
+  "The options of :sort and its pattern or #f: they may stand on both sides of /PATTERN/."
+  (let* ((before (car (regexp-match evil-ex--sort-options text)))
+         (rest (substring text (string-length before) (string-length text))))
+    (define (refuse) (user-error "E475: Invalid argument: ~a" rest))
+    (cond ((string-null? rest) (values before #f))
+          ((char-alphabetic? (string-ref rest 0)) (refuse))
+          (else
+           (let* ((parsed (evil-ex-delimited-arguments rest 1)) (after (vector-ref parsed 1)))
+             (unless (string=? after (car (regexp-match evil-ex--sort-options after))) (refuse))
+             (values (string-append before after) (vector-ref parsed 0)))))))
+
+(define (evil-ex--sort-fields text start stop lines matched?)
+  "Of each of LINES, the text from START to STOP, the part after the first match of the pattern TEXT, or with MATCHED? the match.
+A line without a match gives an empty string."
+  (let* ((old (vector-ref (evil-search-state) 0))
+         (source (if (string-null? text) (or old (user-error "E35: No previous regular expression")) text))
+         (iterator (search-open (search-compile source 'vim evil-ex-search-case) start stop start 1))
+         (count (vector-length lines)) (fields (make-vector count ""))
+         (i 0) (beg start) (seen? #f)) ; line I begins at BEG
+    (define (add row)
+      (let ((size (if (< i count) (string-length (vector-ref lines i)) 0)))
+        (cond ((= i count) #f)
+              ((> (vector-ref row 0) (+ beg size))
+               (set! i (+ i 1)) (set! beg (+ beg size 1)) (set! seen? #f)
+               (add row))
+              ((not seen?)
+               (set! seen? #t)
+               (let ((end (min size (- (vector-ref row 1) beg))))
+                 (vector-set! fields i (if matched? (substring (vector-ref lines i) (- (vector-ref row 0) beg) end)
+                                           (substring (vector-ref lines i) end size))))))))
+    (unwind-protect
+     (begin (search--each iterator 256 add)
+            (unless (search-valid? iterator) (user-error "The text changed during the sort"))
+            fields)
+     (search-close! iterator))))
+
+(define-command (evil-ex-sort beg end arguments descending?)
+  "Sort lines (:sort). Options: i ignore case, n numeric, u unique. :sort! reverses the order.
+With /PATTERN/, compare what follows the first match in each line, or with the option r the match itself."
   (interactive "*<%><a><!>")
-  (let* ((start (max beg (point-min)))
-         (stop (min end (point-max)))
-         (text (buffer-substring start stop))
-         (lines (list->vector (string-split (evil-ex--line-body text) #\newline)))
-         (opts (or options ""))
-         (fold? (string-contains opts "i"))
-         (text-key (if fold? string-downcase identity))
-         (keys (cond ((string-contains opts "n") (map-columns evil-ex--sort-number lines))
-                     (fold? (map-columns text-key lines))
-                     (else lines)))
-         (ordered (vector->list (order-by-columns lines keys)))
-         (ordered (if descending? (reverse ordered) ordered))
-         (ordered (if (string-contains opts "u") (evil-ex--unique-lines ordered text-key) ordered))
-         (output (string-append (string-join ordered "\n") (evil-ex--line-ending text))))
-    (unless (string=? text output) (replace-region start stop output))
-    (goto-char start))
+  (let*-values (((start) (max beg (point-min)))
+                ((stop) (min end (point-max)))
+                ((text) (buffer-substring start stop))
+                ((options pattern) (evil-ex--sort-arguments (or arguments ""))))
+    (define (option? name) (string-contains options name))
+    ;; A line takes its CR LF along; the comparison is without the CR.
+    (let* ((cr? (string-contains text "\r"))
+           (open? (not (or (string-suffix? "\n" text) (string-suffix? "\r" text))))
+           (body (evil-ex--without-suffix "\n" (if (and cr? open? (string=? (%line-terminator start) "\r\n")) (string-append text "\r") text)))
+           (lines (list->vector (string-split body #\newline)))
+           (fields (if pattern (evil-ex--sort-fields pattern start stop lines (option? "r")) lines))
+           (fields (if cr? (map-columns evil-ex--without-cr fields) fields))
+           (fold (if (option? "i") string-downcase identity))
+           (keys (cond ((option? "n") (map-columns evil-ex--sort-number fields))
+                       ((option? "i") (map-columns fold fields))
+                       (else fields)))
+           (ordered (vector->list (order-by-columns lines keys)))
+           (ordered (if descending? (reverse ordered) ordered))
+           (ordered (if (option? "u")
+                        (evil-ex--unique-lines ordered (if cr? (lambda (line) (fold (evil-ex--without-cr line))) fold))
+                        ordered))
+           (sorted (string-join ordered "\n"))
+           (output (cond (open? (evil-ex--without-cr sorted))
+                         ((string-suffix? "\n" text) (string-append sorted "\n"))
+                         (else sorted))))
+      (unless (string=? text output) (replace-region start stop output))
+      (goto-char start)))
   #f)
 
 ;; The text from START to STOP without its last line break, and that break: the
@@ -871,7 +923,7 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (evil-ex--transfer-lines beg end address #t))
 
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(evil-ex-sort evil-ex-move evil-ex-copy))
-(for-each (lambda (cmd) (set-command-cooperative! cmd) (put cmd 'input-at-origin #t)) '(evil-ex-move evil-ex-copy))
+(for-each (lambda (cmd) (set-command-cooperative! cmd) (put cmd 'input-at-origin #t)) '(evil-ex-sort evil-ex-move evil-ex-copy))
 
 (evil-define-command (evil-join count)
   "Join COUNT lines, at least two, with single spaces (J)."
@@ -1409,6 +1461,8 @@ With !COMMAND for FILE, give the text (or the lines of the range) to that shell 
   (interactive "<f><!><%?>")
   (cond ((and file (string-prefix? "!" file))
          (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+        ((and file (string-prefix? ">>" file))
+         (user-error ":w >> does not append here: use :w !cat >>FILE, or :w ./~a for a file of that name" file))
         ((and beg end (not (and (= beg 1) (= end (+ (buffer-size (current-buffer) #t) 1)))))
          (if file (write-region beg end file) (user-error "E140: Only a part of the buffer: name a file for it")))
         (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
@@ -1458,22 +1512,26 @@ Type :q! to explicitly discard unsaved changes."
   (other-window 1)
   (set-window-buffer (selected-window) (get-buffer-create (generate-new-buffer-name "*new*"))))
 
+(define (evil--show-file file)
+  "Show FILE, a file name or a buffer."
+  (if (bufferp file) (switch-to-buffer file) (find-file file)))
+
 (evil-define-command (evil-window-split-file file)
   "Split the window below; show FILE in the new one (:sp)."
   #:no-repeat
-  (interactive "<f>")
+  (interactive "<F>")
   (select-window (split-window-below))
   (other-window 1)
-  (when file (find-file file)))
+  (when file (evil--show-file file)))
 (set-procedure-property! evil-window-split-file 'evil-ex-complete 'file)
 
 (evil-define-command (evil-window-vsplit-file file)
   "Split the window to the right; show FILE in the new one (:vs)."
   #:no-repeat
-  (interactive "<f>")
+  (interactive "<F>")
   (select-window (split-window-right))
   (other-window 1)
-  (when file (find-file file)))
+  (when file (evil--show-file file)))
 (set-procedure-property! evil-window-vsplit-file 'evil-ex-complete 'file)
 
 (evil-define-command (evil-window-close-others)
@@ -1481,22 +1539,32 @@ Type :q! to explicitly discard unsaved changes."
   #:no-repeat
   (delete-other-windows))
 
-(evil-define-command (evil-save-and-quit)
-  "Save, then close this buffer (:wq)."
-  #:no-repeat
+(define (evil--save-and-close whole? save)
+  "Close this buffer after SAVE. WHOLE? is #f where a file or a range was given."
+  (define (own-way finish)
+    (if whole? (finish) (user-error "This buffer is saved whole and has no file: no range and no file name here")))
   (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
-        ((brain-note-buffer?) (brain-note-save-and-quit))
-        ((and (bound? 'prompt-window-enabled) prompt-window-enabled) (prompt-window-finish))
-        (else (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f))))))
+        ((brain-note-buffer?) (own-way brain-note-save-and-quit))
+        ((and (bound? 'prompt-window-enabled) prompt-window-enabled) (own-way prompt-window-finish))
+        (else (%after-file-save (save) (lambda () (evil-quit #f))))))
 
-(evil-define-command (evil-save-modified-and-close)
-  "Save if there are changes, then close this buffer (:x and ZZ)."
+(evil-define-command (evil-save-and-quit #!optional file force beg end)
+  "Save, then close this buffer (:wq). With FILE or a range, write as :w does; changes not saved keep the buffer open."
   #:no-repeat
-  (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
-        ((brain-note-buffer?) (brain-note-save-and-quit))
-        ((and (bound? 'prompt-window-enabled) prompt-window-enabled) (prompt-window-finish))
-        (else (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
-                                (lambda () (evil-quit #f))))))
+  (interactive "<f><!><%?>")
+  (evil--save-and-close (not (or file beg)) (lambda () (evil-write file force beg end))))
+
+(evil-define-command (evil-save-modified-and-close #!optional file force beg end)
+  "Save if there are changes, then close this buffer (:x and ZZ). With FILE or a range, do as :wq."
+  #:no-repeat
+  (interactive "<f><!><%?>")
+  (evil--save-and-close
+   (not (or file beg))
+   (lambda ()
+     (cond ((or file beg) (evil-write file force beg end))
+           ((and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))))))
+(for-each (lambda (command) (set-procedure-property! command 'evil-ex-complete 'file))
+          (list evil-save-and-quit evil-save-modified-and-close))
 
 (evil-define-command (evil-quit-without-saving)
   "Close this buffer, dropping changes (ZQ)."
@@ -1540,9 +1608,8 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (evil-define-command (evil-edit file force)
   "Visit FILE (:e), or with # the last file.  With no FILE, reload this buffer's file; :e! drops changes."
   #:no-repeat
-  (interactive "<f><!>")
-  (cond ((equal? file "#") (evil-switch-to-last-file))
-        (file (find-file file))
+  (interactive "<F><!>")
+  (cond (file (evil--show-file file))
         ((not (buffer-file-name)) (user-error "E32: No file name"))
         ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
@@ -1562,10 +1629,15 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (interactive "<f>")
   (unless file (user-error "E32: No file name"))
   (end-of-line)
-  (insert "\n")
-  (insert-file-contents file)
-  (evil--first-non-blank))
+  (let ((size (call-with-editor-io insert-file-contents file)))
+    (when (> size 0)
+      ;; The line break after point ends the last line read.
+      (when (eqv? (char-before (+ (point) size)) #\newline)
+        (delete-region (+ (point) size -1) (+ (point) size)))
+      (insert "\n")
+      (evil--first-non-blank))))
 (set-procedure-property! evil-read 'evil-ex-complete 'file)
+(set-command-cooperative! 'evil-read)
 
 (evil-define-command (evil-source file)
   "Evaluate FILE, or this buffer (:so)."
@@ -1579,13 +1651,16 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   #:no-repeat
   (switch-to-buffer (generate-new-buffer-name "*new*")))
 
+(define (evil--buffer-named name)
+  (or (get-buffer name) (and (string=? name "#") (%last-file-buffer))))
+
 (evil-define-command (evil-buffer name)
-  "Show the buffer whose name contains NAME (:b)."
+  "Show the buffer whose name contains NAME, or with # the last file (:b)."
   #:no-repeat
   (interactive "<a>")
   (if (not name)
       (message "\"~a\"" (buffer-name))
-      (let ((exact (get-buffer name)))
+      (let ((exact (evil--buffer-named name)))
         (if exact
             (switch-to-buffer exact)
             (let ((matches (filter (lambda (b) (string-contains (buffer-name b) name)) (buffer-list))))
@@ -1595,10 +1670,10 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (set-procedure-property! evil-buffer 'evil-ex-complete 'buffer)
 
 (evil-define-command (evil-delete-buffer name force)
-  "Kill the buffer NAME, or this one (:bd).  :bd! drops unsaved changes."
+  "Kill the buffer NAME, # for the last file, or this one (:bd).  :bd! drops unsaved changes."
   #:no-repeat
   (interactive "<a><!>")
-  (let ((b (if name (get-buffer name) (current-buffer))))
+  (let ((b (if name (evil--buffer-named name) (current-buffer))))
     (unless b (user-error "E94: No matching buffer for ~a" name))
     (when (and (not force) (buffer-modified? b) (buffer-file-name b))
       (user-error "E89: No write since last change for buffer \"~a\" (add ! to override)" (buffer-name b)))
@@ -1623,6 +1698,26 @@ Nothing is saved: git and other callers read the status as \"abort\"."
     (evil--paste text 'line 1 (not bang))))
 
 (put 'evil-ex-put 'evil-ex-line-0 #t)
+
+(evil-define-command (evil-ex-mark beg end name)
+  "Set mark NAME at the start of the text of the last addressed line (:mark a, :ka)."
+  #:no-repeat
+  (interactive "<L><a>")
+  (cond ((not name) (user-error "E471: Argument required"))
+        ((> (string-length name) 1) (user-error "E488: Trailing characters: ~a" name)))
+  (evil-set-marker name (evil-first-non-blank-position (max beg (min (- end 1) (point-max))))))
+
+(evil-define-command (evil-ex-left beg end columns)
+  "Indent the lines from BEG to END by COLUMNS, or not at all (:left)."
+  #:no-repeat
+  (interactive "*<L><a>")
+  (let ((column (if columns (string->number columns) 0)))
+    (unless (and (exact-integer? column) (>= column 0)) (user-error "E474: Invalid argument: ~a" columns))
+    (evil--mark-change beg end
+                       (lambda ()
+                         (indent--shift beg end column #t)
+                         (goto-char beg)
+                         (evil--first-non-blank)))))
 
 (evil-define-command (evil-lookup)
   "Describe the symbol at point (K). In a code fence with a language server, ask for hover documentation."
@@ -1659,6 +1754,7 @@ MOVING   h j k l   w b e ge (W B E gE for WORDs)   0 ^ $ g_ |
          A number first repeats a motion: 3w, 5j, 2fx.
 
 SEARCH   /re ?re n N * # g* g# gn  Vim regexps: \\( \\) \\| \\< \\> \\{n,m} \\zs \\ze \\v
+         /re/e  /re/s-1  ?re?b+2 end, start or beside it   /re/+1 lines
          :noh hides the highlight.  Smart case unless you :set noic.
 
 OPERATORS take a motion or text object, or act on a selection:
@@ -1668,7 +1764,7 @@ OPERATORS take a motion or text object, or act on a selection:
 TEXT OBJECTS  iw aw iW aW ip ap  i( a( ib  i[ a[  i{ a{ iB  i< a<
          i\" a\" i' a' i` a`         e.g. ciw, da(, yap, >ip, gUiw
 
-EDITING  x X s S C D Y   p P gp gP   r R   J gJ   ~   u C-r   .   C-a g- numbers
+EDITING  x X s S C D Y   p P gp gP ]p [p   r R   J gJ   ~   u C-r   .   C-a g- numbers
          \"a before a command uses register a; \"A appends to it.
          qa ... q records a macro into a; @a plays it; @@ again.
          ma sets mark a.  gv reselects.  gi inserts where you left off.
@@ -1690,11 +1786,15 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
          :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
          :tabrename [name]  :tabundo
 
-EX       :w [file]  :w !cmd  :q[!]  :wq  :x  :e file  :e!  :e #  :sav file
+EX       :w [file]  :w !cmd  :q[!]  :wq [file]  :x  :e file  :e!  :sav file
+         # is the last file and % this one: :e #  :vs #  :b #  :e %:h/new
+         (:p full name  :h directory  :t name  :r no extension  :e extension)
          :r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
-         :d :y :> :< :j :m 0 :t $ :pu :sort :normal :noh
+         :d :y :> :< :j :m 0 :t $ :pu :normal :noh
+         :mark a, :ka mark a line  :left [columns] indents by so much, or 0
+         :sort[!] [iunr] [/re/]  by what follows re, or with r by re itself
          :set nu rnu wrap ic scs hls ws sw=4  :reg  :marks  :so
          :cn :cp :cc N next, previous, Nth error (M-g n, M-g p)
          :!cmd runs a shell command   :%!sort filters lines through one
@@ -1762,7 +1862,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
  (list evil-ex-tab-close evil-ex-tab-next evil-ex-tab-move))
 (for-each
  (lambda (command) (set-procedure-property! command 'evil-ex-address 'none))
- (list evil-ex-tab-new evil-ex-tab-previous evil-ex-tab-rename))
+ (list evil-ex-tab-new evil-ex-tab-previous evil-ex-tab-rename evil-write-all evil-save-and-quit-all))
 
 ;;;; Ex commands
 
@@ -1783,6 +1883,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    (">" . evil-shift-right) ("<" . evil-shift-left) ("m[ove]" . evil-ex-move) ("t" . evil-ex-copy) ("co[py]" . evil-ex-copy)
    ("p[rint]" . evil-ex-print) ("sor[t]" . evil-ex-sort) ("noh[lsearch]" . evil-ex-nohighlight) ("se[t]" . evil-ex-set)
    ("reg[isters]" . evil-ex-registers) ("di[splay]" . evil-ex-registers) ("marks" . evil-ex-marks)
+   ("ma[rk]" . evil-ex-mark) ("k" . evil-ex-mark) ("le[ft]" . evil-ex-left)
    ("u[ndo]" . evil-undo) ("red[o]" . evil-redo) ("h[elp]" . evil-help)
    ("tabnew" . evil-ex-tab-new) ("tabe[dit]" . evil-ex-tab-new) ("tabc[lose]" . evil-ex-tab-close)
    ("tabn[ext]" . evil-ex-tab-next) ("tabp[revious]" . evil-ex-tab-previous) ("tabN[ext]" . evil-ex-tab-previous)
@@ -1899,6 +2000,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C" 'evil-change-line     "D" 'evil-delete-line     "Y" 'evil-yank-line
   "p" 'evil-paste-after     "P" 'evil-paste-before
   "g p" 'evil-paste-after-cursor-after  "g P" 'evil-paste-before-cursor-after
+  "] p" 'evil-paste-after-indented      "[ p" 'evil-paste-before-indented
+  "] P" 'evil-paste-before-indented     "[ P" 'evil-paste-before-indented
   "r" 'evil-replace-char    "~" 'evil-invert-char
   "J" 'evil-join            "g J" 'evil-join-whitespace
   "u" 'evil-undo            "C-r" 'evil-redo

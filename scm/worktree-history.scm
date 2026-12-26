@@ -317,7 +317,7 @@
   #f)
 (define-command (evil-diffsplit file)
   "Compare the current buffer with FILE (:diffsplit FILE)."
-  (interactive "<a>")
+  (interactive "<f>")
   (unless file (user-error "Usage: :diffsplit FILE"))
   (%diff-open-files (current-buffer) file))
 (put 'evil-diffsplit 'evil-ex-address 'none)

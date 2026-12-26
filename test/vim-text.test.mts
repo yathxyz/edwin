@@ -50,6 +50,60 @@ test(':m takes the marks along with the lines it moves', async () => {
   await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
 });
 
+test(']p and [p paste lines with the indentation of the line at point', async () => {
+  const text = 'a\n  b\n    c\n\n    d\n';
+  await check(text, [2, 0], 'y j G ] p', { text: text + '    b\n      c\n', at: [6, 4] });
+  await check(text, [2, 0], 'y j G [ p', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n', at: [5, 4] });
+  await check(text, [2, 0], 'y j G ] P', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n' });
+  await check(text, [3, 0], 'y 2 j g g 2 ] p', { text: 'a\nc\n\nd\nc\n\nd\n  b\n    c\n\n    d\n', at: [2, 0] });
+  await check(text, [2, 0], 'y j g g ] p u', { text });
+  await check(text, [2, 0], 'y y G ] p .', { text: text + '    b\n    b\n' });
+  await check('\tb\r\n  c', [1, 0], 'y y j ] p', { text: '\tb\r\n  c\r\n  b' });
+  await check('ab  c\n', [1, 0], 'y w $ ] p', { text: 'ab  cab  \n' });
+  await check(text, [2, 0], 'y y 3 G V ] p', { text: 'a\n  b\n    b\n\n    d\n', reg: '    c\n' });
+});
+
+test(':k and :mark set a mark at the text of a line, :left sets the indentation', async () => {
+  const text = 'a\n  b\n    c\n   \n\td\n';
+  await check(text, [1, 0], '0 : 3 k x RET ` x', { at: [3, 4] });
+  await check(text, [3, 1], '0 : k SPC x RET g g ` x', { at: [3, 4] });
+  await check(text, [1, 0], "0 : 2 m a r k SPC x RET : ' x d RET", { text: 'a\n    c\n   \n\td\n' });
+  await check(text, [1, 0], '0 : 1 , 3 m a SPC x RET ` x', { at: [3, 4] });
+  for (const [line, error] of [['k', /^E471/], ['k xy', /^E488/], ['mark 1', /Invalid mark/], ['left x', /^E474/], ['left -1', /^E474/]] as const) {
+    await check(text, [1, 0], `:${line}`, { text }); assert.match(E.echo, error, line);
+  }
+  await check(text, [3, 2], ':left', { text: 'a\n  b\nc\n   \n\td\n', at: [3, 0] });
+  await check(text, [1, 0], ':%left 2', { text: '  a\n  b\n  c\n  \n  d\n' });
+  await check(text, [1, 0], ':g/[bd]/le', { text: 'a\nb\n    c\n   \nd\n' });
+});
+
+test(':sort /pattern/ compares what follows the match, and with r the match itself', async () => {
+  const text = 'b2 x10\na3 x9\nc1 x2\nzz\nyy\n';
+  await check(text, [1, 0], ':%sort /x/', { text: 'zz\nyy\nb2 x10\nc1 x2\na3 x9\n', at: [1, 0] });
+  await check(text, [1, 0], ':%sort /x/ n', { text: 'zz\nyy\nc1 x2\na3 x9\nb2 x10\n' });
+  await check(text, [1, 0], ':%sort n /x/', { text: 'zz\nyy\nc1 x2\na3 x9\nb2 x10\n' });
+  await check(text, [1, 0], ':%sort /[a-z][0-9]/ r', { text: 'zz\nyy\na3 x9\nb2 x10\nc1 x2\n' });
+  await check(text, [1, 0], ':%sort! /x\\d*/ r', { text: 'a3 x9\nc1 x2\nb2 x10\nyy\nzz\n' });
+  await check('a/2\nb/1\n', [1, 0], ':%sort/\\//', { text: 'b/1\na/2\n' });
+  await check('1 b\n2 A\n3 b\n', [1, 0], ':%sort i #\\d #', { text: '2 A\n1 b\n3 b\n' });
+  await check('b x1\na x1\nc x0\n', [1, 0], ':%sort /x/ u', { text: 'c x0\nb x1\na x1\n' });
+  await check('b3\nb1\na2\n', [1, 0], '/ b RET : % s o r t SPC / / RET', { text: 'a2\nb1\nb3\n' });
+  await check('b\na\n', [1, 0], ':%sort z', { text: 'b\na\n' });
+  assert.match(E.echo, /E475: Invalid argument: z/);
+  await check('b\na\n', [1, 0], ':%sort /a/ z', { text: 'b\na\n' });
+  assert.match(E.echo, /E475: Invalid argument/);
+});
+
+test(':sort compares lines without their CR and keeps each line break', async () => {
+  await check('b\r\na\r\n', [1, 0], ':%sort', { text: 'a\r\nb\r\n' });
+  await check('b\r\na\r\nc', [1, 0], ':%sort!', { text: 'c\r\nb\r\na' });
+  await check('ab\r\na\tb\r\na\r\n', [1, 0], ':%sort', { text: 'a\r\na\tb\r\nab\r\n' });
+  await check('a\r\nb\r\na', [1, 0], ':%sort u', { text: 'a\r\nb' });
+  await check('b\na\r\na\n', [1, 0], ':%sort u', { text: 'a\r\nb\n' });
+  await check('1x\r\n2\r\n', [1, 0], ':%sort /\\d/', { text: '2\r\n1x\r\n' });
+  await check('b\ra\n', [1, 0], ':%sort', { text: 'b\ra\n' });
+});
+
 test(':m and :t keep each line break where the last line has none', async () => {
   await check('A\nB\r\nC', [3, 0], ':3m0', { text: 'C\r\nA\nB' });
   await check('A\r\nB\r\nC', [1, 0], ':1m$', { text: 'B\r\nC\r\nA' });

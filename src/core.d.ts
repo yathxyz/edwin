@@ -1567,7 +1567,7 @@ interface EdState {
   /* evil-core.ts */
   evil?: boolean;
   registers: Record<string, EdRegister | undefined>;
-  search: { pattern: string | null; dir: number } & Record<string, unknown>;
+  search: { pattern: string | null; dir: number; offset?: string } & Record<string, unknown>;
   exHistory?: string[];
   dotLast?: unknown;
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
