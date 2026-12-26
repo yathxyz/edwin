@@ -35,6 +35,18 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a b c d⏎a b c d⏎', ': g / a / n o r m SPC 3 l x RET', 'a bc d⏎a b‸c d⏎'],
     ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC " a x l x RET', 'obar⏎o‸bar⏎', { register: ['a', ['f', 'char']] }],
   ],
+  '. repeats the change :g typed with :norm': [
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC x RET · g g · .', '‸o⏎bar⏎oo⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC 2 x RET · 2 G · .', 'o⏎‸r⏎o⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC v l d RET · 2 G · .', 'o⏎‸r⏎o⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC x . RET · 2 G · .', 'o⏎‸ar⏎o⏎'],
+    ['‸foo⏎bar⏎foo⏎', 'r z · : g / f o o / n o r m SPC 0 RET · 2 G · .', 'zoo⏎‸zar⏎foo⏎'],
+    ['‸foo⏎bar⏎foo⏎', 'r z · : g / b a r / d RET · g g · .', '‸zoo⏎foo⏎'],
+  ],
+  '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],
