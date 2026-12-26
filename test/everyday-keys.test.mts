@@ -72,6 +72,23 @@ test('# is the last file and % this one in a file argument, with modifiers; \\# 
   await type(`:e ${files.cwd}/100`); await keys('TAB RET'); assert.equal(E.current.file, at('100%'), E.echo);
 });
 
+test(':wq and :x write no part of a file over the whole, take a file name, and stay when changes are left', async () => {
+  const b = open('part.txt', 'a\nb\nc\n'), read = (name: string) => readFileSync(files.resolve(name), 'utf8');
+  await keys('x');
+  for (const line of ['2wq', '2,3x', '2w', '2wq!']) {
+    await type(`:${line}\n`);
+    assert.match(E.echo, /^E140: Only a part/, line); assert.equal(E.current, b); assert.equal(b.modified, true); assert.equal(read('part.txt'), 'a\nb\nc\n');
+  }
+  for (const line of ['2wa', '1,2wqa', '%xa']) { await type(`:${line}\n`); assert.match(E.echo, /^E481/, line); assert.equal(b.modified, true); }
+  for (const line of ['w >>more.txt', '2,3w >>more.txt', 'wq >> more.txt']) { await type(`:${line}\n`); assert.match(E.echo, /does not append/, line); }
+  assert.equal(files.exists(files.resolve('>>more.txt')), false);
+  await type(':2,3wq %:r.some\n'); assert.equal(read('part.some'), 'b\nc\n'); assert.match(E.echo, /^E37/); assert.equal(E.current, b);
+  await type(':wq %:r.all\n'); assert.equal(read('part.all'), '\nb\nc\n'); assert.equal(read('part.txt'), 'a\nb\nc\n'); assert.equal(E.current, b);
+  await type(':%wq\n'); assert.equal(read('part.txt'), '\nb\nc\n', E.echo); assert.equal(E.buffers.includes(b), false);
+  const c = open('part.txt'); await type(':2x %:r.x\n'); assert.equal(read('part.x'), 'b\n', E.echo); assert.equal(E.buffers.includes(c), false);
+  const d = open('part.txt'); await keys('j x : x RET'); assert.equal(read('part.txt'), '\n\nc\n', E.echo); assert.equal(E.buffers.includes(d), false);
+});
+
 test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {
   mkdirSync(files.resolve('src'));
   writeFileSync(files.resolve('src/part.h'), 'beside\n'); writeFileSync(files.resolve('top.txt'), 'top\n');
