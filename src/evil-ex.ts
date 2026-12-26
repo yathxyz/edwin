@@ -213,12 +213,12 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
-/* Whether CMD does anything with the lines before its name: it asks for them by an interactive code, or, written in
-   JavaScript, says so with evil-ex-address lines. */
+/* Whether CMD does anything with the lines before its name: it asks for them, or for the region that '<,'> comes from,
+   in its interactive form, or says so with evil-ex-address lines. */
 function takesLines(cmd: SchemeValue) {
   const spec = L.toFn(cmd).interactive;
-  return L.prop(cmd, 'evil-ex-address') === intern('lines') ||
-    /<(?:[LRr%]|%\?)>/.test(typeof spec === 'function' ? pr((spec as SchemeProcedure).src) : String(spec));
+  const form = typeof spec === 'function' ? pr((spec as SchemeProcedure).src).replace(/^\(lambda \(\) (.*)\)$/s, '$1') : String(spec);
+  return L.prop(cmd, 'evil-ex-address') === intern('lines') || /<(?:[LRr%]|%\?)>|(?:^|\n)\*?r(?:$|\n)|region-(?:beginning|end)/.test(form);
 }
 // :!COMMAND takes its entire tail as the shell line; :kx is :k x.
 const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
@@ -351,7 +351,7 @@ function exCompleter(text: string) {
   else if (kind === intern('function')) items = Ed.functionNames();
   const a = arg || '';
   // In a shell line only names that need no quotes.
-  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => /^[\p{L}\p{N}_./+:@,-]+$/u.test(x));
+  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => /^[\p{L}\p{N}_./@][\p{L}\p{N}_./+:@,-]*$/u.test(x));
   items = [...new Set(items)].sort();
   const words = a.split(' '), lastw = words.pop()!, head = words.length ? words.join(' ') + ' ' : '';
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);

@@ -383,31 +383,40 @@ function modifiedName(name: string, modifier: string) {
   }
 }
 /* In a shell line % and # are those files where the mark is a word by itself, bare or in quotes, or with an ending
-   (%.bak), or begins a word and has modifiers (%:r.o): not in date +%F, 100% or printf "%s". \% and \# are the
-   characters. The name goes in as one quoted word, always outside the line's own quotes. That needs to know what
-   they enclose, so after what this reader does not follow (LOST, or a comment, which the newline in a file name
-   would end) a mark is refused, not guessed. */
+   (%.bak), or has modifiers (%:r.o, /tmp/%:t): not in date +%F, 100% or printf "%s". \% and \# are the characters.
+   The name goes in as one quoted word, always outside the line's own quotes. That needs to know what they enclose,
+   so after what this reader does not follow (LOST, or a comment) a mark is refused, not guessed. And quotes hold for
+   one reader only: arithmetic, eval, ssh or make read the name once more. So a name is refused, too, unless every
+   character of it is known to be harmless there (PLAIN; for make without the blank, as its rules quote no name). */
 const MODIFIED = String.raw`((?::[phtre])+)(?![\p{L}\p{N}_])`;
 const BARE_MARK = new RegExp(String.raw`([%#])(?:${MODIFIED}|(?=$|[\s;|&<>()"'\x60}\]]|\.\p{L}))`, 'yu');
 const QUOTED_MARK = new RegExp(String.raw`(["'])([%#])(?:${MODIFIED}|(?=\1))`, 'yu');
+const MARK_IN_WORD = new RegExp('([%#])' + MODIFIED, 'yu');
+const PLAIN = /[^\p{L}\p{M}\p{N}_./+:@, -]/u, PLAIN_FOR_MAKE = /^[-+@]|[^\p{L}\p{M}\p{N}_./+:@,-]/u;
 const LOST = /`|\$'|\$?\(\(|\$\[|<<|\$\{(?!\w+\})|\w\[(?![^\s\]=(<>;|&]*\])|\[\[\s/y, LOST_IN_QUOTES = /`|\$[([]|\$\{(?!\w+\})/y;
-function shellLine(line: string) {
+function shellLine(line: string, plain = PLAIN) {
   const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.exec(line); };
   let out = '', quote = '', start = true, lost = false;
   for (let i = 0; i < line.length;) {
     const c = line[i], next = line[i + 1];
-    const quoted = !quote && start ? at(QUOTED_MARK, i) : null, mark = quoted ?? (!quote && start ? at(BARE_MARK, i) : null);
+    const quoted = !quote && start ? at(QUOTED_MARK, i) : null, mark = quoted ?? at(!quote && start ? BARE_MARK : MARK_IN_WORD, i);
     if (mark) {
       const [sign, modifiers = ''] = mark.slice(quoted ? 2 : 1);
       if (lost) return signal('user-error', `Cannot quote the file name for ${sign} safely after what stands before it: put it earlier in the line, or type \\${sign} for the character`) as never;
-      // A name that begins with - is no option.
-      out += `'${modifiedBy(shellFile(sign), modifiers).replace(/^-/, './-').replace(/'/g, "'\\''")}'`;
+      let name = modifiedBy(shellFile(sign), modifiers);
+      if (!name) return signal('user-error', `The file name for ${sign}${modifiers} is empty`) as never;
+      const odd = plain.exec(name)?.[0];
+      if (odd) return signal('user-error', `The file name for ${sign} has ${odd === ' ' ? 'a blank' : /[^\p{L}\p{M}\p{N}\p{P}\p{S}]/u.test(odd) ? 'a special character' : odd} in it, which another program may read as more than a name: type the name by hand`) as never;
+      // At the start of a word a name is no option (-x, +x) and no list of options (@x).
+      if (start && !quote) name = name.replace(/^[-+@]/, './$&');
+      out += `${quote}'${name}'${quote}`;
       i += mark[0].length; start = false;
       if (quoted && line[i] === quoted[1]) i++;
       else if (quoted) { quote = quoted[1]; out += quote; }
       continue;
     }
     if (c === '\\' && (quote !== "'" || next === '%' || next === '#')) {
+      if (next === '\n') lost = true; // the shell takes both away and reads on: # may begin a comment, $ a quote
       // Outside quotes the shell takes the backslash of \# away itself; without it a comment would begin.
       out += next === '%' || next === '#' && quote ? next : line.slice(i, i + 2);
       i += 2; start = false; continue;
@@ -429,6 +438,7 @@ function shellFile(mark: string): string {
   return files.resolve(`${H.servedRoot}/${file}`);
 }
 sc.sh = async () => [E.ex?.arg ? shellLine(E.ex.arg) : false];
+sc.make = async () => [E.ex?.arg ? shellLine(E.ex.arg, PLAIN_FOR_MAKE) : false];
 /* A file, or a shell line after !. A file whose own name begins with ! is still a file. */
 sc.fsh = async () => {
   const arg = E.ex?.arg;

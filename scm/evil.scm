@@ -1636,25 +1636,33 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 With !COMMAND for FILE, insert the output of that shell line and go to its last line (:r !COMMAND)."
   (interactive "<fsh><L><!>")
   (unless file (user-error "E32: No file name"))
-  (when end (goto-char (max beg (min (- end 1) (point-max)))))
-  (if above? (beginning-of-line) (end-of-line))
-  (let* ((separator (%line-terminator)) (command (evil--shell-line file)) (start (point))
-         (size (if command (call-with-editor-io insert-shell-output command) (call-with-editor-io insert-file-contents file))))
+  (let* ((buffer (current-buffer)) (origin (copy-marker (point))) (size 0) (separator (%line-terminator))
+         (command (evil--shell-line file)) (start #f))
+    (unwind-protect
+     (begin
+       (when end (goto-char (max beg (min (- end 1) (point-max)))))
+       (if above? (beginning-of-line) (end-of-line))
+       (set! start (point))
+       (set! size (if command (call-with-editor-io insert-shell-output command) (call-with-editor-io insert-file-contents file))))
+     (begin
+       (when (and (= size 0) (marker-position origin)) (with-current-buffer buffer (goto-char origin)))
+       (set-marker origin #f)))
     (when (> size 0)
-      (let* ((stop (+ start size)) (last (- stop 1))
-             (text-end (cond ((not (eqv? (char-after last) #\newline)) stop)
-                             ((and (> last start) (eqv? (char-before last) #\return) (not (eqv? (char-after stop) #\newline))) (- last 1))
-                             (else last))))
-        (cond (above?
-               (when (= text-end stop) (goto-char stop) (insert separator))
-               (goto-char (if command text-end start)))
-              (else
-               ;; The line break after point ends the last line read.
-               (delete-region text-end stop)
-               (goto-char start)
-               (insert separator)
-               (when command (goto-char (+ text-end (string-length separator))))))
-        (evil--first-non-blank)))))
+      (with-current-buffer buffer
+        (let* ((stop (+ start size)) (last (- stop 1))
+               (text-end (cond ((not (eqv? (char-after last) #\newline)) stop)
+                               ((and (> last start) (eqv? (char-before last) #\return) (not (eqv? (char-after stop) #\newline))) (- last 1))
+                               (else last))))
+          (cond (above?
+                 (when (= text-end stop) (goto-char stop) (insert separator))
+                 (goto-char (if command text-end start)))
+                (else
+                 ;; The line break after point ends the last line read.
+                 (delete-region text-end stop)
+                 (goto-char start)
+                 (insert separator)
+                 (when command (goto-char (+ text-end (string-length separator))))))
+          (evil--first-non-blank))))))
 (put 'evil-read 'evil-ex-line-0 #t)
 (put 'evil-read 'evil-ex-shell-bang #t)
 (set-procedure-property! evil-read 'evil-ex-complete 'file)

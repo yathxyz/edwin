@@ -1980,8 +1980,7 @@ CMD('shell-command-on-region', async () => {
 D('insert-shell-output', 'COMMAND', 'Insert the standard output of the shell line COMMAND at point, whatever its exit code. Return its length.', async ([command]: SchemeValue[]) => {
   needProc(':r !');
   const b = cur(), before = b.rope.length;
-  await filterText(b, b.pt, b.pt, command as string, null, false, true);
-  return b.rope.length - before;
+  return await filterText(b, b.pt, b.pt, command as string, null, false, true) ? b.rope.length - before : 0;
 });
 /* :!COMMAND shows COMMAND's output; :{range}!COMMAND filters those lines through it. */
 CMD('evil-ex-shell-command', async () => {

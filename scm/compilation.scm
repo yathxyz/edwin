@@ -84,7 +84,7 @@
   #f)
 (define-command (evil-ex-make arguments)
   "Run the command compile offers, or make with ARGUMENTS, where % is this buffer's file (:make)."
-  (interactive "<sh>")
+  (interactive "<make>")
   (%compilation-can-start)
   (compilation--confirm)
   (compile (if arguments (string-append "make " arguments) compile-command)))
