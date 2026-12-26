@@ -400,7 +400,8 @@ function shellLine(line: string) {
     if (mark) {
       const [sign, modifiers = ''] = mark.slice(quoted ? 2 : 1);
       if (lost) return signal('user-error', `Cannot quote the file name for ${sign} safely after what stands before it: put it earlier in the line, or type \\${sign} for the character`) as never;
-      out += `'${modifiedBy(shellFile(sign), modifiers).replace(/'/g, "'\\''")}'`;
+      // A name that begins with - is no option.
+      out += `'${modifiedBy(shellFile(sign), modifiers).replace(/^-/, './-').replace(/'/g, "'\\''")}'`;
       i += mark[0].length; start = false;
       if (quoted && line[i] === quoted[1]) i++;
       else if (quoted) { quote = quoted[1]; out += quote; }

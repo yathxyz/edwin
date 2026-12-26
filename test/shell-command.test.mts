@@ -265,6 +265,19 @@ test('% and # in a shell line are file names, one word each whatever is in them,
     await ex('w !cat - > %.copy'); assert.equal(fs.readFileSync(name + '.copy', 'utf8'), 'text\n', E.echo);
     await ex('%!cat %.copy -'); assert.equal(b.text, 'text\ntext\n', E.echo);
     await ex('r !echo %:e'); assert.equal(b.text, 'text\ngz\ntext\n', E.echo);
+    // Hostile names, each as one word, however the line quotes it.
+    for (const tail of ['-rf', '--output=pwned', "a';touch pwned;'", 'a";touch pwned;"', '\ntouch pwned\n', '$(touch pwned)', '`touch pwned`', '%', '#', '%:h #', '!!', '\\', "'", '&& touch pwned', '${IFS}*', '~', '>pwned', 'a\\\ntouch pwned']) {
+      b.file = path.join(dir, tail); const last = tail[0] === '-' ? './' + tail : tail;
+      for (const [line, want] of [['%', b.file], ['"%"', b.file], ["'%'.x", b.file + '.x'], ['%.bak', b.file + '.bak'], ['%:t', last], ['"%:t".x', last + '.x'], ['"a;b" %:t', 'a;b|' + last]] as const)
+        assert.equal(await words(line), shown(want), `${line} in ${tail}`);
+      await ex(`w !awk '{ print $1 % 2 }' > ../words`); await ex('w !cat > ../words "%:t" -');
+    }
+    // Completion puts only names that need no quotes into a shell line, and none that would begin one.
+    b.file = '!touch pwned'; other.file = 'plain;touch pwned';
+    for (const [text, want] of [['w !to', 'w !to'], ['w ./!t', 'w ./!touch pwned'], ['w !cat pla', 'w !cat pla'], ['r!cat pla', 'r!cat pla'], ['w pla', 'w plain;touch pwned']]) {
+      await keys(':'); await type(text); await keys('TAB'); assert.equal(E.minibuf!.text, want); await keys('C-g');
+    }
+    other.file = path.join(root, 'other file'); b.file = name;
     // A file name that begins with ! is no command.
     b.file = path.join(root, '!touch pwned'); await ex('w %:t.txt'); assert.equal(fs.existsSync(path.join(root, 'pwned')), false, E.echo);
     const n = proc.calls.length;

@@ -345,12 +345,14 @@ function exCompleter(text: string) {
   if (!e) return [];
   const kind = L.prop(e.cmd, 'evil-ex-complete');
   let items: string[] = [];
-  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&'));
+  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&').replace(/^!/, './!'));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
   else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
-  items = [...new Set(items)].sort();
   const a = arg || '';
+  // In a shell line only names that need no quotes.
+  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => /^[\p{L}\p{N}_./+:@,-]+$/u.test(x));
+  items = [...new Set(items)].sort();
   const words = a.split(' '), lastw = words.pop()!, head = words.length ? words.join(' ') + ' ' : '';
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);
 }

@@ -1,5 +1,17 @@
 # Edwin release highlights
 
+## 0.36.0
+
+**Vim keys and Ex commands**
+
+- `:r !cmd` puts the output of a command below the line, also when the command ends with an error, which the message says.
+  `:3r` and `:0r` choose the line, for a file too; the number was ignored.
+- `%` and `#` are this file and the last one in `:!`, `:make`, `:r !` and `:w !` too, each put in as one quoted word: `:!wc %`, `:!cp % %.bak`.
+  Write `\%` and `\#` for the characters. `date +%F` and `100%` stay as typed.
+- The name of a file can no longer become part of the command after `:w !`.
+- A file name that begins with `!` is a file for `:w %…`, `:wq` and `:x`, never a command. Completion offers it as `./!name`.
+- An Ex command that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them.
+
 ## 0.35.0
 
 **Files over SSH and on edwind**
