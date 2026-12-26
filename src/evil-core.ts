@@ -564,7 +564,7 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
       // the count: cw there changes the one character, c2w goes on to the next word's end
       cmd = intern(big ? 'evil-forward-WORD-end' : 'evil-forward-word-end');
       const next = graphemeEdge(b, start, true);
-      if (L.call('evil--cls', [next + 1, big]) !== L.call('evil--cls', [start + 1, big])) {
+      if (next >= b.rope.length || runBoundary(b.rope, start, next + 1, big) === next) {
         if ((count ?? 1) <= 1) return [start, next, 'exclusive'];
         count = (count as number) - 1;
       }
@@ -1474,6 +1474,42 @@ function cclass(ch: string | undefined, big: boolean) {
   if (big) return 1;
   return WORDCH.test(ch) ? 1 : 2;
 }
+/* Han, kana and Hangul are written without blanks: there a word also ends where the script changes, as in Evil and
+   Neovim. Other alphabets and half-width letters are one kind; ー and ゛ go with the kana on either side of them. */
+const KANA_MARK = 9, SCRIPTS: [RegExp, number][] = [[/[ー゛゜]/, KANA_MARK], [/[々〇]/, 5], [/[ｦ-ﾟ]/, 1], [/\p{sc=Han}/u, 6],
+  [/\p{sc=Hiragana}/u, 7], [/\p{sc=Katakana}/u, 8], [/\p{sc=Hangul}/u, 10]];
+function letterKind(t: EdText, p: number, big: boolean) {
+  const code = t.charCodeAt(p), ch = code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p), kind = cclass(ch, big);
+  if (big || code < 0x300 || kind !== 1 && !/[゛゜]/.test(ch!)) return kind;
+  return SCRIPTS.find(([re]) => re.test(ch!))?.[1] ?? kind;
+}
+const sameWord = (a: number, b: number) => a === b || a === KANA_MARK && (b === 7 || b === 8) || b === KANA_MARK && (a === 7 || a === 8);
+/* Whether the unit at P belongs to the letter before it: a combining mark, or the second half of a pair. */
+function insideLetter(t: EdText, p: number) {
+  const code = t.charCodeAt(p);
+  if (code < 0x300 || p === 0 || t.charCodeAt(p - 1) === 10) return false;
+  if (code >= 0xdc00 && code < 0xe000) { const lead = t.charCodeAt(p - 1); return lead >= 0xd800 && lead < 0xdc00; }
+  return /^\p{M}/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
+}
+/* From P toward LIMIT, the end of the run of one kind of letters beside P. */
+function runBoundary(t: EdText, p: number, limit: number, big: boolean) {
+  const start = (q: number, lo: number) => { while (q > lo && insideLetter(t, q)) q--; return q; };
+  let kind: number | undefined;
+  if (p < limit) {
+    kind = letterKind(t, start(p, 0), big);
+    for (p++; p < limit; p++) {
+      if (insideLetter(t, p)) continue;
+      const next = letterKind(t, p, big);
+      if (!sameWord(kind, next)) break;
+      kind = next;
+    }
+  } else while (p > limit) {
+    const q = start(p - 1, limit), last = letterKind(t, q, big);
+    if (kind !== undefined && !sameWord(last, kind)) break;
+    kind = last; p = q;
+  }
+  return p;
+}
 D('evil--class', 'CHAR &optional BIG', 'Syntax class of CHAR for word motions: 0 blank, 1 word, 2 punctuation, 3 newline, 4 none.',
   ([c, big]: SchemeValue[]) => cclass(chr(c) ?? undefined, truthy(big)));
 D('evil--last-line-position', '', 'Start of the last line that holds text.', () => lastRowStart(cur()) + 1);
@@ -1554,11 +1590,8 @@ D('evil--jump-item', '', 'Position of the bracket matching the first bracket at 
 });
 D('evil--class-run-boundary', 'POSITION LIMIT BIG', 'Scan the character class adjacent to POSITION toward LIMIT and return the run boundary. BIG treats all nonblank characters except newlines as one class.', ([at, to, big]: SchemeValue[]) => {
   const b = cur(), t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
-  let p = Math.max(lo, Math.min(hi, num(at) - 1));
-  const limit = Math.max(lo, Math.min(hi, num(to) - 1)), step = p <= limit ? 1 : -1;
-  const edge = step > 0 ? 0 : -1, wide = truthy(big), kind = cclass(t.at(p + edge), wide);
-  while (p !== limit && cclass(t.at(p + edge), wide) === kind) p += step;
-  return p + 1;
+  const within = (p: SchemeValue) => Math.max(lo, Math.min(hi, num(p) - 1));
+  return runBoundary(t, within(at), within(to), truthy(big)) + 1;
 });
 /* The COUNTth pair of OPEN and CLOSE around P, as the positions of its two delimiters, or null. Only the positions
    REAL accepts are delimiters; the scan stays within LO and HI. */
