@@ -29,6 +29,23 @@ const CAUSES: Record<string, Row[]> = {
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · u', 'xAz⏎‸cd⏎ef⏎'],
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · C-r', 'xAz⏎dz‸y⏎ef⏎'],
   ],
+  'C-o runs the whole of a macro or a repeated change in Normal state, then goes back to inserting': [
+    ['foo ‸bar baz⏎', 'q a x q · i C-o 3 @ a z ESC', 'foo ‸zbaz⏎'],
+    ['foo ‸bar baz⏎', 'q a A y ESC q · 0 · i C-o @ a z ESC', 'foo bar bazy‸zy⏎'],
+    ['‸ab cd ef⏎', 'q a d w q · i C-o @ a z ESC · u', '‸ef⏎'],
+    ['‸abc def ghi⏎', 'q a w x q · 0 · R C-o @ a z ESC', 'abc ‸z ghi⏎'],
+    ['‸abc def ghi⏎', 'q a x q · a C-o @ a z C-o @ a y ESC', 'bz‸ydef ghi⏎'],
+    ['‸abc def ghi⏎', 'q a v e d q · i C-o @ a z ESC', '‸z ghi⏎'],
+    ['‸a b c d⏎e f g h⏎', 'q b x q · q a i C-o @ b y ESC q · j · i C-o @ a z ESC', 'yb c d⏎‸zy f g h⏎'],
+    ['‸abc def⏎', 'q a x q · A C-o @ a z ESC', 'bc de‸z⏎'],
+    ['‸abc def⏎', 'q a A k ESC q · A C-o @ a z ESC', 'abc defkk‸z⏎'],
+    ['‸abc def⏎', 'q a b q · A C-o @ a z ESC', 'abc ‸zdef⏎'],
+  ],
+  'C-o with a macro or a repeated change: one witness': [
+    ['‸abc def ghi⏎', 'x · i C-o 2 . z ESC', '‸z def ghi⏎'], // Neovim; in Evil . does nothing here
+    ['‸abc def ghi⏎', 'A q ESC · 0 · i C-o . z ESC', 'abc def ghiq‸zq⏎'],
+    ['‸abc def ghi⏎', 'q a f z x q · i C-o @ a z ESC', '‸zbc def ghi⏎'], // Evil; Neovim does not insert z
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],

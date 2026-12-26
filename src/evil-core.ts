@@ -110,12 +110,12 @@ function isFenceModal(b: EdBuffer) {
   const s = stateOf(b);
   const inserting = E.ins?.buffer;
   return s === 'visual' || s === 'insert' || s === 'replace' ||
-    !!(E.oneShot && inserting && (inserting === b || fenceModal?.owner === b && inserting === fenceModal.buffer));
+    !!((E.oneShot || typedRuns.length) && inserting && (inserting === b || fenceModal?.owner === b && inserting === fenceModal.buffer));
 }
 function discardFenceModal(owner: EdBuffer, buffer: EdBuffer) {
   if (fenceModal?.owner === owner) fenceModal = null;
   if (E.ins && (E.ins.buffer === buffer || E.ins.buffer === owner)) {
-    cancelInsert(); E.oneShot = 0;
+    cancelInsert(); E.oneShot = 0; typedRuns.length = 0;
   }
   for (const b of [owner, buffer]) {
     if (isFenceModal(b)) b.evilState = 'normal';
@@ -936,6 +936,29 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
   }
   return false;
 });
+/* A macro or . after Insert C-o is one command that types many: all of them are Normal-state commands, and
+   Insert state comes back after the last. Each entry is such a command still typing. */
+const typedRuns: { buffer: EdBuffer; left: NonNullable<NonNullable<EdState['ins']>['left']>; onLine?: boolean }[] = [];
+const INSERT_AGAIN = '<cmd:evil--insert-again>';
+/* Called by a command before it queues its keys. */
+function typeAsOneCommand() {
+  if (E.oneShot !== 2) return;
+  E.oneShot = 0;
+  if (!E.ins?.left) return;
+  typedRuns.push({ buffer: cur(), left: E.ins.left });
+  Ed.unreadKeys([INSERT_AGAIN]);
+}
+CMD('evil--insert-again', '', '', 'Return to Insert state after the keys that one Normal-state command typed.', () => {
+  const b = cur(), run = typedRuns.at(-1);
+  if (!run || run.buffer !== b || stateOf(b) !== 'normal') return false;
+  // An insertion among the keys ended the one that C-o left.
+  E.ins ??= { buffer: b, count: 1, prefix: [], keys: [], replaying: false, finish: null, replaced: [], indented: null, left: null };
+  const line = lineNo(b.rope, b.pt);
+  run.onLine ??= line === run.left.line; // of the main cursor, which comes first
+  E.ins.left ??= { ...run.left, line, atEnd: run.left.atEnd && run.onLine };
+  E.oneShot = 2;
+  return false;
+});
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
   Ed.wakeInput();
@@ -1008,7 +1031,7 @@ H.recordKey = it => {
   typedAgain = !!it.again;
   if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
-  if (E.dotCand && !it.again) E.dotCand.keys.push(it.k);
+  if (E.dotCand && !it.again && !typedRuns.length) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
 };
 H.beforeKey = async k => {
@@ -1016,7 +1039,7 @@ H.beforeKey = async k => {
     const b = E.ins.buffer;
     cancelInsert();
     if (stateOf(b) === 'insert' || stateOf(b) === 'replace') setState(b, 'normal');
-    E.oneShot = 0; E.dotCand = null;
+    E.oneShot = 0; typedRuns.length = 0; E.dotCand = null;
     Ed.message('Insert session cancelled: its window changed');
     if (b === cur() && (k === 'ESC' || k === 'C-g')) return true;
   }
@@ -1166,7 +1189,7 @@ function settleDot(failed: boolean) {
   const cs = stateOf(E.current);
   const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
   if (failed || replay) repeating = null;
-  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
+  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot && !typedRuns.length) {
     const c = E.dotCand; E.dotCand = null;
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
     // An operator, or ~, is repeated also when it found nothing to change here.
@@ -1207,6 +1230,7 @@ H.postCommand = (def, b, failed) => {
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
+  if (def === intern('evil--insert-again')) typedRuns.pop();
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {
     const cb = E.current;
@@ -1215,6 +1239,8 @@ H.postCommand = (def, b, failed) => {
   }
   // The keys of a counted insert end with ESC, also when one of them fails.
   if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
+  // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
+  if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
   const cs = stateOf(E.current);
   settleDot(failed);
   // A refused command did not place point. In particular a layout restore that
@@ -1233,6 +1259,7 @@ CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT re
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
   const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };
+  typeAsOneCommand();
   Ed.unreadKeys(keys);
   return false;
 });
@@ -1274,6 +1301,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
       keys = e.keys || textToKeys(e.text);
     }
     E.lastMacro = c;
+    typeAsOneCommand();
     Ed.replayMacro(keys, count as number);
     return false;
   });
