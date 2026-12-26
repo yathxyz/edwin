@@ -2,9 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
+import type { Edwin } from './headless.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
-const { Ed, E } = ed;
+const { Ed, E } = ed, EC = (globalThis as typeof globalThis & { EvilCore: Edwin }).EvilCore;
 await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.ready;
 
 interface Outcome { text?: string; at?: [number, number]; reg?: string }
@@ -67,7 +68,7 @@ test('C-g ends a macro that has no end, also within :norm and Insert C-o, and no
     const b = Ed.getBufferCreate(`vim-${++buffers}`);
     Ed.setWindowBuffer(b); Ed.insertText(b, 'abcd\n'); b.pt = 0;
     ed.eval('(evil-normal-state)');
-    E.registers = { a: { text: EvilCore.keysToText(macro.split(' ')), type: 'char' } };
+    E.registers = { a: { text: EC.keysToText(macro.split(' ')), type: 'char' } };
     const quit = setTimeout(() => Ed.feedKey('C-g'), 30);
     await ed.keys(keys);
     clearTimeout(quit);
@@ -75,6 +76,61 @@ test('C-g ends a macro that has no end, also within :norm and Insert C-o, and no
     await ed.keys('ESC 0 x .');
     assert.deepEqual([b.text, b.evilState], ['cd\n', 'normal'], `after ${macro}: ${keys}`);
   }
+});
+
+/* A macro in register a, KEYS typed in A, and what happens while the keys of the macro go on. */
+async function during(macro: string, keys: string, meanwhile: (b: Edwin) => void, text = 'abcd\n') {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b); Ed.insertText(b, text); b.pt = 0;
+  ed.eval('(evil-normal-state)'); Ed.clearUndo(b); E.dotLast = null;
+  E.registers = { a: { text: EC.keysToText(macro.split(' ')), type: 'char' } };
+  setTimeout(() => meanwhile(b), 20);
+  await ed.keys(keys);
+  return b;
+}
+const other = (text = 'bbb\n') => { const b = Ed.getBufferCreate(`vim-${++buffers}`); b.text = text; b.pt = 0; b.evilState = 'normal'; return b; };
+
+test('what comes while a macro runs: C-g in the draft of :g, typed keys, another window, a timer', { timeout: 20_000 }, async () => {
+  const quit = () => Ed.feedKey('C-g');
+  let b = await during('l h @ a', ': g / a / n o r m SPC @ a RET', quit);
+  assert.deepEqual([b.text, E.current === b, b.evilState], ['abcd\n', true, 'normal']);
+  // C-g takes the keys typed before it along.
+  b = await during('l h @ a', 'i C-o @ a', () => { Ed.feedKey('x'); quit(); });
+  assert.deepEqual([b.text, b.evilState], ['abcd\n', 'insert']);
+  await ed.keys('Z ESC'); assert.match(b.text, /Z/);
+  for (const start of ['@ a', 'i C-o @ a', ': n o r m SPC @ a RET']) {
+    const c = other();
+    b = await during('r Z @ a', start, () => { Ed.setWindowBuffer(c); });
+    assert.deepEqual([b.text, c.text, E.current === c, c.evilState], ['Zbcd\n', 'bbb\n', true, 'normal'], start);
+    await ed.keys('x i q ESC'); assert.equal(c.text, 'qbb\n', start);
+    Ed.setWindowBuffer(b); await ed.keys('0 x'); assert.equal(b.text, 'bcd\n', start);
+  }
+  const c = other(); Ed.clearUndo(c);
+  b = await during('l h @ a', ': n o r m SPC @ a RET', () => { Ed.runTimer(() => Ed.insertText(c, '!')); quit(); });
+  assert.equal(c.text, '!bbb\n'); Ed.undoStep(c); assert.equal(c.text, 'bbb\n');
+  b = await during('l h @ a', ': n o r m SPC x @ a RET', b => { Ed.runTimer(() => { b.pt = 0; Ed.insertText(b, '!'); }); quit(); });
+  assert.equal(b.text, '!bcd\n');
+  while (b.text !== 'abcd\n') { const { text } = b; Ed.undoStep(b); assert.notEqual(b.text, text); }
+});
+
+test('C-o goes back to the insertion it left, whatever its command typed or where it went', async () => {
+  const nothing = () => {};
+  let b = await during('$', 'i C-o @ a Z ESC', nothing); assert.equal(b.text, 'abcdZ\n');
+  b = await during('x', 'i C-o : n o r m SPC i Z RET x ESC', nothing); assert.equal(b.text, 'xZabcd\n');
+  b = await during('f z', ': n o r m SPC i Z C-v C-o @ a RET x', nothing); assert.deepEqual([b.text, b.evilState, E.ins], ['Zbcd\n', 'normal', null]);
+  const c = other(), side = Ed.getBufferCreate('side');
+  for (const start of ['i C-o @ a', 'i C-o C-w w']) {
+    side.text = 'side\n'; side.pt = 0; side.evilState = 'normal';
+    Ed.setWindowBuffer(c); c.text = 'bbb\n';
+    ed.eval('(delete-other-windows)'); ed.eval('(split-window-below)'); ed.eval('(other-window 1)'); Ed.setWindowBuffer(side); ed.eval('(other-window 1)');
+    b = await during('C-w w', start, nothing);
+    assert.deepEqual([E.current.name, E.ins, side.evilState], ['side', null, 'normal'], start);
+    await ed.keys('i q ESC'); assert.equal(side.text, 'qside\n');
+    ed.eval('(delete-other-windows)');
+  }
+  // C-v waits for a key of the buffer it was typed in.
+  const d = other();
+  b = await during('x', 'i C-v', nothing); Ed.setWindowBuffer(d); await ed.keys('x'); assert.deepEqual([b.text, d.text], ['abcd\n', 'bb\n']);
 });
 
 test(']p and [p paste lines with the indentation of the line at point', async () => {
