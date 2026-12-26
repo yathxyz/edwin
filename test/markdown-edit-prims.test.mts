@@ -160,7 +160,9 @@ test('RET before a list marker opens a line above the item; at its text, the ite
     ['- foo\n|  - bar\n', '- foo\n\n|  - bar\n'],
     ['- foo\n  |- bar\n', '- foo\n  \n  |- bar\n'],
     ['-| foo\n', '-\n| foo\n'],
-    ['- [| ] foo\n', '- [\n| ] foo\n'],
+    ['- [| ] foo\n', '- [ ] \n- [| ] foo\n'],
+    ['- [x|] foo\n', '- [ ] \n- [x|] foo\n'],
+    ['- [x]| foo\n', '- [ ] \n- [x]| foo\n'],
     ['- |foo\n', '- \n- |foo\n'],
     ['9. |foo\n', '9. \n10. |foo\n'],
     ['- [x] |foo\n', '- [ ] \n- [x] |foo\n'],
@@ -175,11 +177,39 @@ test('RET before a list marker opens a line above the item; at its text, the ite
   }
 });
 
+test('RET and M-RET in a quote go on with it; RET on an empty line of it leaves the innermost quote', async () => {
+  for (const state of ['insert', 'emacs'] as const) for (const [before, afterRet, afterMetaRet] of [
+    ['> foo|\n', '> foo\n> |\n'],
+    ['> a\r\n> fo|o\r\n', '> a\r\n> fo\r\n> |o\r\n'],
+    ['- a\n  > b|\n', '- a\n  > b\n  > |\n'],
+    ['> > foo|\n', '> > foo\n> > |\n'],
+    ['>   foo|\n', '>   foo\n>   |\n'],
+    ['> |foo\n', '> \n> |foo\n'],
+    ['|> foo\n', '\n|> foo\n', '> \n> |foo\n'],
+    ['> foo\n> |\n', '> foo\n|\n', '> foo\n> \n> |\n'],
+    ['> > |\n', '> |\n', '> > \n> > |\n'],
+    ['> - foo|\n', '> - foo\n> - |\n'],
+    ['> 9. [x] fo|o\n', '> 9. [x] fo\n> 10. [ ] |o\n'],
+    ['> - |\n', '> |\n', '> - \n> - |\n'],
+    ['>   - |\n', '> - |\n', '>   - \n>   - |\n'],
+    // An empty line of code in a quote is code, and a > in code that is not quoted is text.
+    ['> ```\n> |\n> ```\n', '> ```\n> \n> |\n> ```\n'],
+    ['> ```\n>|\n> ```\n', '> ```\n>\n>|\n> ```\n'],
+    ['```\n> foo|\n```\n', '```\n> foo\n|\n```\n', '```\n> foo\n# |\n```\n'],
+  ]) for (const [key, after] of [['RET', afterRet], ['M-RET', afterMetaRet ?? afterRet]]) {
+    pageAt(before, state); await ed.keys(key);
+    assert.equal(marked(), after, `${state} ${key} ${before}`);
+  }
+  pageAt('> fo|o\n', 'normal'); await ed.keys('M-RET'); assert.equal(marked(), '> foo\n> |\n');
+});
+
 test('a new item above leaves point alone in a read-only buffer and takes the line ending of its line', async () => {
   for (const key of ['RET', 'M-RET']) {
     pageAt('1. |foo\r\n'); await ed.keys(key); assert.equal(marked(), '1. \r\n2. |foo\r\n');
     pageAt('- |foo\n'); ev('(set-buffer-read-only! #t)');
     await ed.keys(key); assert.equal(marked(), '- |foo\n', key);
+    pageAt('>| foo\n'); ev('(set-buffer-read-only! #t)');
+    await ed.keys(key); assert.equal(marked(), '>| foo\n', key);
   }
 });
 

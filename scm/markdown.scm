@@ -23,19 +23,25 @@ Markup stays editable and headings and fences fold. Also supports [[wiki links]]
 
 (define-command (markdown-outline-enter)
   "RET in a list: a new sibling bullet (a numbered one counts up, a task bullet keeps its [ ]), or on an
-empty item outdent it or end the list; before an item's marker, and elsewhere, a plain newline."
+empty item outdent it or end the list. In a quote: a new line of the quote, or on an empty line leave the
+innermost quote. Before an item's marker, and elsewhere, a plain newline."
   (interactive)
-  (let* ((item (and (or (not (region-active-p)) (= (point) (mark)))
-                    (md-edit--item #f)))
-         (start (and item (vector-ref item 5) (md-bol (point))))
-         (end (and start (md-edit--eol start))))
-    (cond ((not item) (if (evil-insert-state?) (evil-newline-and-indent) (newline)))
-          ((and end (>= (point) end))
-           (if (>= (string-length (vector-ref item 0)) 2)
+  (let* ((plain? (and (region-active-p) (not (= (point) (mark)))))
+         (item (and (not plain?) (md-edit--item #f)))
+         (ls (md-bol (point))) (end (md-edit--eol ls))
+         (marks (if plain? "" (md-edit--quote-marks ls))) (start (+ ls (string-length marks))))
+    (cond ((and (not item) (<= (- (point) ls) (or (string-index marks #\>) +inf.0)))
+           (if (evil-insert-state?) (evil-newline-and-indent) (newline)))
+          ((and (not item) (>= (point) end) (md-edit--ordinary? ls)
+                (not (regexp-match md-edit--nonblank (buffer-substring start end))))
+           (replace-region ls end (regexp-replace md-edit--inner-mark marks "")))
+          ((not item) (md-edit--quote-line! (point) marks))
+          ((and (vector-ref item 5) (>= (point) end))
+           (if (>= (- (string-length (vector-ref item 0)) (string-length marks)) 2)
                (delete-region start (+ start 2))
                (replace-region start end "")))
           ((> (point) (vector-ref item 4)) (%insert-line-break) (insert (md-edit--sibling-prefix item)))
-          ((or (= (point) (vector-ref item 4)) (and (vector-ref item 3) (eqv? (char-after (point)) #\[)))
+          ((>= (point) (or (vector-ref item 3) (vector-ref item 4)))
            (md-edit--item-before! item #f))
           (else
            ;; The indentation left of point is written again, or the item would leave its parent.

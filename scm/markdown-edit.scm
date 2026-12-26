@@ -18,24 +18,46 @@
 (define (md-edit--line p) (buffer-substring p (md-edit--eol p)))
 (define (md-edit--ordinary? p) (eq? (markdown-line-context p) 'text))
 
-;; The item at point as #(INDENT MARKER NEXT-MARKER BOX? TEXT-START EMPTY?), or #f. If LITERAL?, the marks of a quote
-;; around the item belong to INDENT.
+;; The marks of the quote around the line at P with the blank behind them, or "". A fence inside a quote has the
+;; marks of its opening line; a > in any other code is text.
+(define md-edit--quote (regexp "^\\s*(?:>\\s*)*>[ \\t]?"))
+(define md-edit--inner-mark (regexp ">[ \\t]?$"))
+(define (md-edit--quote-marks p)
+  (let* ((line (md-edit--line p)) (fence (markdown-fence-bounds p))
+         (from (cond (fence (md-edit--line (car fence))) ((md-edit--ordinary? p) line) (else "")))
+         (marks (regexp-match md-edit--quote from)))
+    (if marks (find (lambda (s) (string-prefix? s line)) (list (car marks) (string-trim-right (car marks)) "")) "")))
+
+;; The item at point as #(INDENT MARKER NEXT-MARKER BOX TEXT-START EMPTY?), or #f. BOX is the position of the checkbox,
+;; or #f. The marks of a quote around the item belong to INDENT.
 (define (md-edit--item literal?)
-  (let* ((p (md-bol (point))) (line (md-edit--line p))
+  (let* ((p (md-bol (point))) (line (md-edit--line p)) (marks (if literal? "" (md-edit--quote-marks p)))
          (item (if literal? (regexp-match md-edit--literal-item line)
-                   (and (not (eq? (markdown-line-context p) 'code)) (markdown-list-match line)))))
+                   (and (not (eq? (markdown-line-context p) 'code))
+                        (markdown-list-match (substring line (string-length marks)))))))
     (and item
          (let* ((marker (caddr item))
-                (text (if literal? (substring line (string-length (car item))) (cadddr item)))
-                (box (regexp-match (if literal? md-edit--literal-box md-edit--box) text))
-                (text (if box (substring text (string-length (car box))) text))
+                (body (if literal? (substring line (string-length (car item))) (cadddr item)))
+                (box (regexp-match (if literal? md-edit--literal-box md-edit--box) body))
+                (text (if box (substring body (string-length (car box))) body))
                 (number (regexp-match md-edit--numbered marker))
                 (next (if number
                           (format #f "%d~a" (+ (inexact (string->number (cadr number))) 1)
                                   (substring marker (- (string-length marker) 1)))
                           marker)))
-           (vector (cadr item) marker next (and box #t) (+ p (- (string-length line) (string-length text)))
+           (vector (string-append marks (cadr item)) marker next
+                   (and box (+ p (- (string-length line) (string-length body))))
+                   (+ p (- (string-length line) (string-length text)))
                    (not (regexp-match md-edit--nonblank text)))))))
+
+;; Break the line at P, behind a > of its MARKS, and go on in the quote with the same indentation.
+(define md-edit--blanks (regexp "^[ \\t]*"))
+(define (md-edit--quote-line! p marks)
+  (let* ((ls (md-bol p)) (line (md-edit--line ls))
+         (lead (string-append marks (car (regexp-match md-edit--blanks (substring line (string-length marks))))))
+         (text (string-append (%line-terminator) (substring lead 0 (min (string-length lead) (- p ls))))))
+    (replace-region p p text)
+    (goto-char (+ p (string-length text)))))
 
 (define (md-edit--sibling-prefix item)
   (string-append (vector-ref item 0) (vector-ref item 2) (if (vector-ref item 3) " [ ] " " ")))
