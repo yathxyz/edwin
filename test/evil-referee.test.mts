@@ -124,6 +124,12 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abcd⏎a漢b⏎abcd⏎', 'l l C-v j j r x', 'ab‸xd⏎a xb⏎abxd⏎'],
     ['‸abcd⏎a漢b⏎abcd⏎', 'C-v j j l r x', '‸xxcd⏎xx b⏎xxcd⏎'],
   ],
+  'a count or a register among the keys of :g … :norm is for one command on one line': [
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x RET', 'obar⏎obar⏎‸obar⏎'],
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x x RET', 'bar⏎bar⏎‸bar⏎'],
+    ['‸a b c d⏎a b c d⏎', ': g / a / n o r m SPC 3 l x RET', 'a bc d⏎a b‸c d⏎'],
+    ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC " a x l x RET', 'obar⏎o‸bar⏎', { register: ['a', ['f', 'char']] }],
+  ],
   'C-o : norm goes back to inserting (Neovim; Evil stays in Normal state)': [
     ['‸abc def⏎', 'A C-o : n o r m SPC x RET z ESC', 'abc de‸z⏎'],
     ['‸abc def⏎', 'R C-o : n o r m SPC w x RET z ESC', 'abc ‸zf⏎'],
