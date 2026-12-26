@@ -46,6 +46,17 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abc def ghi⏎', 'A q ESC · 0 · i C-o . z ESC', 'abc def ghiq‸zq⏎'],
     ['‸abc def ghi⏎', 'q a f z x q · i C-o @ a z ESC', '‸zbc def ghi⏎'], // Evil; Neovim does not insert z
   ],
+  'C-o works in :norm too, and is over with it': [
+    ['‸abc def⏎', 'q a i C-o x y ESC q · : n o r m SPC @ a RET · x', '‸bc def⏎'],
+    ['‸abc def⏎', 'q a A C-o 0 y ESC q · : n o r m SPC 2 @ a RET', '‸yyyabc def⏎'],
+    ['‸abc def ghi⏎', 'q b d w q · q a i C-o @ b y ESC q · : n o r m SPC @ a RET', '‸y⏎'],
+    ['‸abc def⏎', 'q a i C-o f z y ESC q · : n o r m SPC @ a RET · x', '‸abc def⏎'],
+    ['‸abc def⏎', 'q a i C-o x y ESC q · : n o r m SPC @ a RET · i z ESC', '‸zybc def⏎'],
+  ],
+  'C-o : norm goes back to inserting (Neovim; Evil stays in Normal state)': [
+    ['‸abc def⏎', 'A C-o : n o r m SPC x RET z ESC', 'abc de‸z⏎'],
+    ['‸abc def⏎', 'R C-o : n o r m SPC w x RET z ESC', 'abc ‸zf⏎'],
+  ],
   '@@ runs the macro asked for last, also when it was still empty then': [
     ['‸abc⏎', '@ b · q b x q · @ @', '‸c⏎'],
     ['‸abcdef⏎', 'q a x q · @ b · q b x x q · @ @', '‸f⏎'],

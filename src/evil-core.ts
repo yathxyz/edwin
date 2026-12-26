@@ -1197,15 +1197,25 @@ function settleDot(failed: boolean) {
     if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
   }
 }
+/* After a command: C-o waits for the next one, or the one it waited for is over and Insert state comes back. */
+function settleOneShot(def: SchemeValue, b: EdBuffer) {
+  if (def === intern('evil--insert-again')) typedRuns.pop();
+  if (E.oneShot === 1) E.oneShot = 2;
+  else if (E.oneShot === 2) {
+    const cb = E.current;
+    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
+    E.oneShot = 0;
+  }
+}
 let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
 /* Type the keys of :normal: they are changes of their own, and an insertion they leave open ends as with ESC. */
 async function typeNormally(keys: string[]) {
-  const outer = E.dotCand, depth = normalDepth;
-  E.dotCand = null; normalDepth = E.depth + 1;
+  const outer = E.dotCand, depth = normalDepth, shot = E.oneShot, runs = typedRuns.splice(0);
+  E.dotCand = null; E.oneShot = 0; normalDepth = E.depth + 1;
   try {
     await Ed.executeKeys(keys);
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
-  } finally { E.dotCand = outer; normalDepth = depth; }
+  } finally { E.dotCand = outer; E.oneShot = shot; typedRuns.splice(0, Infinity, ...runs); normalDepth = depth; }
 }
 H.postCommand = (def, b, failed) => {
   if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
@@ -1215,7 +1225,7 @@ H.postCommand = (def, b, failed) => {
   }
   if (E.depth > 0) {
     if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
-    if (E.depth === normalDepth) { settleDot(failed); E.countStr = ''; E.register = null; }
+    if (E.depth === normalDepth) { settleOneShot(def, b); settleDot(failed); E.countStr = ''; E.register = null; }
     return;
   }
   settleVisual(b, failed);
@@ -1230,13 +1240,7 @@ H.postCommand = (def, b, failed) => {
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
-  if (def === intern('evil--insert-again')) typedRuns.pop();
-  if (E.oneShot === 1) E.oneShot = 2;
-  else if (E.oneShot === 2) {
-    const cb = E.current;
-    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
-    E.oneShot = 0;
-  }
+  settleOneShot(def, b);
   // The keys of a counted insert end with ESC, also when one of them fails.
   if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
   // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
