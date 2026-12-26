@@ -137,13 +137,13 @@
 ;; anchors and lookaround; only Scheme decides whether the row is a target.
 (define (ex--global-targets pattern beg end invert?)
   (let ((pin (search-open pattern beg end beg 1))
-        (origin (point)) (expires (+ (performance-now) 500)))
+        (origin (point)))
     (define (check-owner!)
       (unless (and (= origin (point)) (search-valid? pin))
         (signal 'search-stale "Ex global target changed")))
     (unwind-protect
      (let scan ((start beg) (targets '()))
-       (let* ((batch (search-line-batch pin start 256 (ex--search-time-left expires)))
+       (let* ((batch (search-line-batch pin start 256 500))
               (next (vector-ref batch 0)) (rows (vector-ref batch 1))
               (targets (let add ((i 0) (acc targets))
                          (if (= i (vector-length rows)) acc
