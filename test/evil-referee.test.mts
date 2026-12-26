@@ -190,6 +190,12 @@ const CAUSES: Record<string, Row[]> = {
     ['.😀‸ x⏎', 'b', '.‸😀 x⏎'],
     ["‸👨‍👩‍👧' x⏎", 'w', "👨‍👩‍👧‸' x⏎"], // Neovim; Evil stops inside the family
   ],
+  ':g … :norm takes m, R, and o and O with a count': [
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC m a RET', 'foo⏎bar⏎‸foo⏎', { marks: { a: 8 } }],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC R z RET', 'zoo⏎bar⏎‸zoo⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 O z RET', 'z⏎z⏎foo⏎bar⏎z⏎‸z⏎foo⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 o z RET', 'foo⏎z⏎z⏎bar⏎foo⏎z⏎‸z⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],

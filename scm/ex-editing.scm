@@ -337,7 +337,8 @@
                 'evil-ex-move 'evil-ex-copy 'evil-ex-left 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
                 'evil-delete-char 'evil-delete-backward-char 'self-insert-command 'evil-normal-state
                 'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-insert-0-line 'evil-append-line
-                'evil-open-below 'evil-open-above 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
+                'evil-open-below 'evil-open-above 'evil-newline-and-indent 'evil-insert-resume 'evil-enter-replace-state
+                'evil-set-mark 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
                 'forward-char 'backward-char 'forward-line 'beginning-of-line 'end-of-line
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
                 'evil-next-visual-line 'evil-previous-visual-line 'evil-first-non-blank
