@@ -21,7 +21,7 @@ let n = 0;
 async function page(text = '', name?: string) {
   const file = (name || `page${++n}`) + '.md';
   if (EC.stateOf(ed.E.current) !== 'normal') await ed.keys('ESC');
-  await ed.type(`:e ${file}\n`);
+  await ed.type(`:e ${file.replace(/[%#]/g, '\\$&')}\n`);
   assert.equal(ed.text(), '');
   if (text) ev(`(insert ${JSON.stringify(text)})`);
   ev('(goto-char 1)');
