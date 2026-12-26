@@ -22,6 +22,8 @@ interface RemoteStat { token: Version; dir: boolean }
 interface Receipt {
   route: string; token: Version; identity: string | null; digest: string | null; links: number;
   readOnly: boolean; permissionProof: boolean;
+  /** ROUTE is the way to the file with the directories there and their access, WAY the names and links alone. */
+  way: string;
   /** A new file whose directory does not exist: how many steps of the way to it do, which are what ROUTE stands for. */
   missing?: number;
 }
@@ -40,7 +42,7 @@ const hash = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64
 function validReceipt(v: unknown): v is Receipt {
   if (!v || typeof v !== 'object') return false;
   const r = v as Receipt;
-  return hash(r.route) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
+  return hash(r.route) && hash(r.way) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
     (r.missing === undefined || r.token === null && Number.isSafeInteger(r.missing) && r.missing > 1) &&
     (r.token === null ? r.digest === null && r.identity === null && r.links === 0 && !r.readOnly
       : typeof r.token === 'string' && !!r.token && typeof r.identity === 'string' && !!r.identity && r.links > 0 && hash(r.digest));
@@ -684,7 +686,7 @@ function pinVisit(b: EdBuffer, name: string) {
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
   // A missing directory: the question names it, and the save makes it where this receipt saw it missing.
-  if (!old.missing && !now.missing && old.route && old.route !== now.route)
+  if (!old.missing && !now.missing && old.route && old.way !== now.way)
     signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
@@ -698,7 +700,9 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
   if (same) checkLocation(name, same.receipt, rev);
   if (rev.links > 1) return signal('file-error', `${printable(name)}: refusing to replace a multiply linked SSH file`);
   const changed = same ? !unchangedSince(same.receipt, rev) : rev.token !== null;
-  const reason = [changed ? same ? 'changed on disk' : 'already exists' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
+  const replaced = same?.receipt.route && !same.receipt.missing && same.receipt.route !== rev.route;
+  const reason = [changed ? !same ? 'already exists' : replaced ? 'is in a directory that was replaced or whose permissions changed' : 'changed on disk' : '',
+    replaced && same.receipt.digest !== rev.digest ? 'has other contents now' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
   const question = rev.missing ? `The directory ${Stack.displayPath(parent(name))} does not exist; make it and save ${bufferLabel(name)}?`
     : reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
   const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
@@ -749,7 +753,7 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
   const moved = old.receipt.missing
     ? !sameReceipt(r.receipt, await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => currentReceipt(ctx, name, check, old.receipt)))
-    : old.receipt.route && old.receipt.route !== r.receipt.route;
+    : old.receipt.route && old.receipt.way !== r.receipt.way;
   check();
   if (moved) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
@@ -807,7 +811,7 @@ async function rename(src: string, dst: string, listed?: EdListedFile, register?
       // What this buffer has not seen is asked about at the save.
       if (s.receipt === old && s.name === name)
         s.receipt = unchanged.has(old) && now.identity === old.identity && now.digest === old.digest ? now
-          : now.missing && old.token !== null ? { ...old, route: '' } : { ...old, route: now.route, missing: now.missing };
+          : now.missing && old.token !== null ? { ...old, route: '' } : { ...old, route: now.route, way: now.way, missing: now.missing };
     } catch (e) {
       if (s.receipt === old && s.name === name) s.receipt = { ...old, route: '', missing: undefined }; // Not known, so the next save asks.
       Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`);

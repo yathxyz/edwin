@@ -103,6 +103,10 @@ def file_hash(stream):
 def trace_digest(trace):
     return hashlib.sha256(json.dumps(trace).encode('ascii')).hexdigest()
 
+def way_digest(trace):
+    # The names and links alone: the same after a directory was replaced by another or its access changed.
+    return trace_digest([step[5] if len(step) == 6 else step for step in trace])
+
 @contextmanager
 def walk(path, permission_proof, new=False):
     # Bind every traversed directory and symlink, including links in the parent and
@@ -170,7 +174,7 @@ def path_proof(path, target, permission_proof):
     with walk(path, permission_proof) as (trace, entry, _):
         if target.key != entry.key:
             raise ValueError('SSH file alias changed')
-        return trace_digest(trace)
+        return trace_digest(trace), way_digest(trace)
 
 def missing_directory(path):
     try:
@@ -181,7 +185,7 @@ def missing_directory(path):
 
 def missing_receipt(trace, permission_proof):
     # A new file whose directory does not exist. Its route ends at the last directory that does.
-    return dict(token=None, route=trace_digest(trace), identity=None, digest=None, links=0,
+    return dict(token=None, route=trace_digest(trace), way=way_digest(trace), identity=None, digest=None, links=0,
                 readOnly=False, permissionProof=permission_proof, missing=len(trace))
 
 def new_file(path, route, depth, make):
@@ -230,7 +234,7 @@ def probe_missing(path):
 
 def receipt(path, target, st, digest):
     permission_proof = has_access_metadata()
-    route = path_proof(path, target, permission_proof)
+    route, way = path_proof(path, target, permission_proof)
     if st is not None and not stat.S_ISREG(st.st_mode):
         raise ValueError('Not a regular SSH file')
     read_only = False
@@ -245,7 +249,7 @@ def receipt(path, target, st, digest):
     token = target.token(st)
     if token != target.token(target.info()):
         raise ValueError('SSH file changed while checking revision')
-    return dict(token=token, route=route, identity=json.dumps(inode(st)) if st else None, digest=digest if st else None,
+    return dict(token=token, route=route, way=way, identity=json.dumps(inode(st)) if st else None, digest=digest if st else None,
                 links=st.st_nlink if st else 0, readOnly=read_only, permissionProof=permission_proof)
 
 def edit_match(args):
@@ -792,7 +796,7 @@ def grep_file(entry, relative, rx, revision, root, location, edit_path=None):
             if edit_path and len(excerpt) <= 200:
                 if data is not None:
                     try:
-                        proof = dict(route=path_proof(edit_path, entry, has_access_metadata()),
+                        proof = dict(route=path_proof(edit_path, entry, has_access_metadata())[0],
                                      digest=hashlib.sha256(data).hexdigest())
                     except (OSError, ValueError):
                         pass  # Keep the navigation row without issuing editing authority.
@@ -1163,7 +1167,7 @@ def main():
             os.close(fd)
     elif op == 'write':
         if (len(args) not in (3, 4) or not isinstance(args[2], dict) or
-                set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly', 'permissionProof'} or
+                set(args[2]) != {'token', 'route', 'way', 'identity', 'digest', 'links', 'readOnly', 'permissionProof'} or
                 args[0] != args[2]['token']):
             raise ValueError('Missing or inconsistent SSH write receipt')
         exclude = args[3] if len(args) == 4 else None

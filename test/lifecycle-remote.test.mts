@@ -450,6 +450,26 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(q, /changed on disk/); await apply(again, await accept(again, q)); assert.equal(b.modified, false);
   });
 
+  test(`${mode}: a save and a revert over SSH go on after the directory was replaced or its permissions changed`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
+    await mkdir(at('d')); await writeFile(at('d', 'x'), 'original');
+    const b = await visit(at('d', 'x')); Ed.insertText(b, 'mine ');
+    await chmod(at('d'), 0o700);
+    assert.match((await savedWith('n')).q!, /permissions changed. Overwrite/);
+    assert.match((await savedWith('y')).q!, /permissions changed. Overwrite/);
+    assert.equal(await readFile(at('d', 'x'), 'utf8'), 'mine original'); assert.equal(b.modified, false);
+    Ed.insertText(b, 'more '); assert.deepEqual(await savedWith('y'), { q: undefined, error: '' });
+    await rename(at('d'), at('old')); await mkdir(at('d')); await writeFile(at('d', 'x'), 'theirs');
+    await L.call('revert-buffer', []); assert.equal(b.text, 'theirs');
+    await rename(at('d'), at('older')); await mkdir(at('d')); await writeFile(at('d', 'x'), 'later');
+    Ed.insertText(b, 'mine '); assert.match((await savedWith('y')).q!, /replaced.* and has other contents now. Overwrite/);
+    assert.equal(await readFile(at('d', 'x'), 'utf8'), b.text); assert.equal(b.modified, false);
+    // A link on the way that was made anew is another matter.
+    await symlink(at('d'), at('l')); const c = await visit(at('l', 'y')); Ed.insertText(c, 'mine');
+    await rm(at('l')); await symlink(at('d'), at('l'));
+    assert.match((await savedWith('y')).error, /destination changed/); assert.ok(!(await readdir(at('d'))).includes('y'));
+  });
+
   test(`${mode}: a save over an SSH file that another program replaced asks, as on this machine`, async t => {
     const root = await dir(t), file = path.join(root, 'notes');
     await writeFile(file, 'original'); const b = await visit(file); Ed.insertText(b, 'mine ');
