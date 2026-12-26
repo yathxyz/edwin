@@ -207,6 +207,17 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC v $ h d RET', '‸⏎foo abcdef⏎x⏎'],
     ['‸foo a⏎foo b⏎', ': g / o / n o r m SPC v l l d RET', ' a⏎‸ b⏎'],
   ],
+  ':g … :norm: a key that fails ends the keys of its line only (Neovim)': [
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC f x x RET', 'foo⏎bar⏎f‸o⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET', 'oo⏎bar⏎‸o⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET · u', '‸foo⏎bar⏎fox⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC d f x RET', 'foo⏎bar⏎‸⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC 2 d f x RET · x', 'foo⏎bar⏎‸ox⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC v f x d RET', 'foo⏎bar⏎‸⏎'], // Neovim leaves the selection open on the next line
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET · 2 G · .', 'oo⏎‸ar⏎o⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC x " q p x RET', 'oo⏎bar⏎‸oo⏎'], // an empty register stops Neovim's whole :g
+    ['‸foo⏎bar⏎fox⏎', 'q a f x x q · : g / o / n o r m SPC @ a A y RET', 'oo⏎bar⏎fo‸y⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
@@ -1119,6 +1130,22 @@ test('Replace types over the same letter when a change hook puts text before it'
   await keys('R X ESC'); assert.equal(E.current.text, '!Xbc');
 });
 
+test(':g … :norm says once on how many lines its keys failed, and a refused command cancels all of it', async () => {
+  for (const [typed, text, said] of [
+    ['x f x x', 'oo⏎bar⏎‸o⏎oo⏎', 'Keys failed on 2 lines: Search failed: x'], ['f a x', 'foo⏎bar⏎fox⏎‸foo⏎', 'Keys failed on 3 lines: Search failed: a'],
+    ['x u', '‸foo⏎bar⏎fox⏎foo⏎', 'evil-undo is not available in a checked buffer replay']]) {
+    await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
+    assert.equal(E.current.text, text.replace('‸', '').replaceAll('⏎', '\n')); assert.equal(E.echo, said);
+  }
+});
+test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
+  await run(['‸ab⏎cd⏎', 'x', '']);
+  E.registers = { a: { text: 'xiz\x1b@a', type: 'char' } };
+  const quit = setTimeout(() => Ed.feedKey('C-g'), 30);
+  await keys(': g / . / n o r m SPC @ a RET');
+  clearTimeout(quit);
+  assert.equal(E.current.text, 'b\ncd\n'); assert.doesNotMatch(E.echo, /Keys failed/);
+});
 test('a macro of 600 commands is one of the steps kept, and u and C-r go to its ends from its middle', async () => {
   await run([`‸${'x'.repeat(700)}⏎`, '~ · q a x q', '']);
   const b = E.current, first = history.current(b);

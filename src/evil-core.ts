@@ -1190,11 +1190,13 @@ function startDot(def: SchemeValue, b: EdBuffer) {
       width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
   }
 }
-H.replayCommand = (def, draft, done) => {
-  if (!done) { startDot(def, draft); return; }
-  noteLineEnd(def, draft);
-  if (stateOf(draft) === 'normal') clampNormal(draft);
-  settleDot(false);
+H.replayCommand = (def, draft, when) => {
+  if (when === 'before') { startDot(def, draft); return; }
+  if (when === 'after') {
+    noteLineEnd(def, draft);
+    if (stateOf(draft) === 'normal') clampNormal(draft);
+  }
+  settleDot(when === 'failed');
   E.countStr = ''; E.register = null; // each command has its own
 };
 H.preCommand = (def, b) => {

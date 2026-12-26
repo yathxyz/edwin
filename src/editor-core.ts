@@ -3200,12 +3200,20 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
 type EditReplay = {
   pin: BufferEditTarget; draft: EdBuffer; ops: EdAppliedOp[]; units: number;
   threads: WeakSet<SchemeThreadState>; marks: Set<string>;
+  failedLines: number; failure?: string; // lines on which a key of :normal failed, and what the first one said
   messages: string[]; messageUnits: number; effects: (() => void)[]; failed: boolean;
   outer?: EditReplay;
   handler?: { writer?: Rope; offset: number; occurrence?: EdListOccurrence };
 };
 let editReplay: EditReplay | undefined;
 // Scheme always has a thread state here, including its synchronous main thread.
+/* A command the draft cannot run, or too much of it, cancels the whole draft; a key that merely fails does not. */
+const refusals = new WeakSet<object>();
+function refuseReplay(text: string): never {
+  const e = new SchemeError('user-error', text, []);
+  refusals.add(e);
+  throw e;
+}
 const ownsEditReplay = () => !!editReplay?.threads.has(L.S.threadState!);
 function checkReplayWrite(b: EdBuffer) {
   if (ownsEditReplay() && !inBufferEditPlan(b)) {
@@ -3228,7 +3236,7 @@ function typedEditSource(b: EdBuffer) {
 }
 function requireLocalReplay(cmd: SchemeValue) {
   if ((inBufferEditPlan() || ownsEditReplay()) && (!L.prop(cmd, 'checked-edit-replay') || E.register === '+' || E.register === '*'))
-    signal('user-error', `${L.cmdName(cmd)} is not available in a checked buffer replay`);
+    refuseReplay(`${L.cmdName(cmd)} is not available in a checked buffer replay`);
 }
 
 function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
@@ -3238,12 +3246,12 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
   for (const [pos, del, ins] of ops) {
     const n = typeof del === 'string' ? del.length : del;
     if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > b.rope.length)
-      return signal('user-error', 'Checked replay edit is outside the buffer');
+      return refuseReplay('Checked replay edit is outside the buffer');
     checkRestriction(b, pos, pos + n);
     checkWritableText(b, pos, pos + n);
     if (!n && !ins) continue;
     d.units += n + ins.length + 32;
-    if (d.units > LOG_UNITS) signal('user-error', 'Checked replay exceeds the undo budget');
+    if (d.units > LOG_UNITS) refuseReplay('Checked replay exceeds the undo budget');
     const h = d.handler;
     if (h && !h.writer) {
       const owner = d.pin.buffer, o = h.occurrence;
@@ -3299,7 +3307,7 @@ function openEditPlan(handler = false) {
   for (const k in b.marks) draft.marks[k] = b.marks[k];
   if (b.textProperties) draft.textProperties = new Map([...b.textProperties].map(([key, runs]) => [key, runs.map(r => ({ ...r }))]));
   const d: EditReplay = { pin, draft, ops: [], units: 0, messages: [], messageUnits: 0, effects: [], failed: false,
-    threads: new WeakSet([L.S.threadState!]), marks: new Set() };
+    threads: new WeakSet([L.S.threadState!]), marks: new Set(), failedLines: 0 };
   if (handler) {
     const occurrence = b.excerptList ? listCommands.get(b)?.occ ?? listOccurrence(b) ?? undefined : undefined;
     d.handler = { occurrence, offset: occurrence?.base ?? 0 };
@@ -3346,6 +3354,7 @@ function openEditPlan(handler = false) {
           yanks.registers = registers; yanks.killRing = kills; yanks.killIdx = killIdx; E.dotLast = dotLast;
           for (const effect of d.effects) effect();
           for (const text of d.messages) message(text);
+          if (d.failedLines) message(`Keys failed on ${d.failedLines === 1 ? '1 line' : `${d.failedLines} lines`}: ${d.failure}`);
         });
       };
       if (edits.length) applyBufferEdits(b, edits, pin, placed); else placed();
@@ -5523,7 +5532,7 @@ const keyChar = (k: string) => k === 'SPC' ? ' ' : k === 'RET' ? '\n' : k === 'T
 function message(s: string) {
   if (inBufferEditPlan()) {
     const d = editReplay!;
-    if ((d.messageUnits += s.length + 1) > LOG_UNITS) signal('user-error', 'Checked replay output is too large');
+    if ((d.messageUnits += s.length + 1) > LOG_UNITS) refuseReplay('Checked replay output is too large');
     if (s) d.messages.push(s);
     return;
   }
@@ -6146,7 +6155,7 @@ function whenIdle() {
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
-  if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
+  if (inBufferEditPlan()) return refuseReplay('A checked buffer replay cannot open a minibuffer');
   const asked = askKeys(), as = asked instanceof Promise ? await asked : asked;
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
@@ -7715,12 +7724,17 @@ async function replayKeysCommand(def: SchemeValue, keys?: string) {
   const ch = keys ? keyChar(keys) : null;
   L.set('last-command-event', ch ? L.mkchar(ch) : keys ? intern(keys) : false);
   E.thisCommand = L.cmdSym(def); E.thisKeys = keys || ''; E.keepPrefix = false;
-  hooks.replayCommand?.(def, d.draft, false);
-  await callInteractivelySafe(def);
+  hooks.replayCommand?.(def, d.draft, 'before');
+  try { await callInteractivelySafe(def); }
+  catch (e) {
+    E.prefixArg = null; E.uArg = false; E.uDigits = null;
+    hooks.replayCommand?.(def, d.draft, 'failed');
+    throw e;
+  }
   d.pin.validate();
   E.lastCommand = E.thisCommand;
   if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
-  hooks.replayCommand?.(def, d.draft, true);
+  hooks.replayCommand?.(def, d.draft, 'after');
 }
 async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, guard?: () => void) {
   const { source, view, window } = t;
@@ -8061,7 +8075,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) {
           await runCommand(intern('self-insert-command'), k, undefined, target, undefined, undefined, event); return;
         }
-        if (inBufferEditPlan()) return signal('user-error', `${seq} is undefined in checked replay`);
+        if (inBufferEditPlan()) return refuseReplay(`${seq} is undefined in checked replay`);
         message(seq + ' is undefined'); ding();
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;
@@ -8114,8 +8128,9 @@ async function executeKeys(keys: string[]) {
       if (k === SENTINEL) break;
       try { await dispatch(k, undefined, opts.event); }
       catch (e) {
-        if (replay) throw e;
-        reportError(e);
+        if (!replay) reportError(e);
+        else if (replay.failed || !(e instanceof SchemeError) || L.isQuit(e) || refusals.has(e)) throw e;
+        else { replay.failedLines++; replay.failure ??= errorText(e); }
         while (queue.length && queue[0].k !== SENTINEL) queue.shift();
       }
     }
