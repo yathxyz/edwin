@@ -1133,6 +1133,7 @@ function guardVisual(b: EdBuffer) {
   };
 }
 let jumpFrom: { window: EdWindow; b: EdBuffer; pt: number; place: JumpPoint } | null = null;
+H.replayCommand = () => { E.countStr = ''; E.register = null; }; // each command has its own
 H.preCommand = (def, b) => {
   b._lastVer ??= b.ver;
   if (!E.depth && b.visual && !Ed.inlineSource(b) &&

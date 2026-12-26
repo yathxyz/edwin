@@ -27,6 +27,7 @@
 - `:w >>file` is refused with a hint; it made a file named `>>file`.
 - `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.
 - `:g` no longer stops with "Search timed out" on a long text.
+- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line; `u` brought it back.
 
 **Markdown**
 

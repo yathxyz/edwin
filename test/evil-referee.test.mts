@@ -65,6 +65,12 @@ const CAUSES: Record<string, Row[]> = {
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · u', 'xAz⏎‸cd⏎ef⏎'],
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · C-r', 'xAz⏎dz‸y⏎ef⏎'],
   ],
+  'a count or a register among the keys of :g … :norm is for one command on one line': [
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x RET', 'obar⏎obar⏎‸obar⏎'],
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x x RET', 'bar⏎bar⏎‸bar⏎'],
+    ['‸a b c d⏎a b c d⏎', ': g / a / n o r m SPC 3 l x RET', 'a bc d⏎a b‸c d⏎'],
+    ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC " a x l x RET', 'obar⏎o‸bar⏎', { register: ['a', ['f', 'char']] }],
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],
