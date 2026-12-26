@@ -445,6 +445,22 @@ for (const mode of ['direct', 'gen'] as const) {
     finally { trace.loseAck = false; }
     assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants + 1);
     assert.equal(await readFile(file, 'utf8'), 'later send initial'); assert.equal(b.modified, true);
+    // The save put a new file there: the next one asks.
+    const again = await prepare(b, 'save'), q = L.call('%buffer-lifecycle-question', [again]);
+    assert.match(q, /changed on disk/); await apply(again, await accept(again, q)); assert.equal(b.modified, false);
+  });
+
+  test(`${mode}: a save over an SSH file that another program replaced asks, as on this machine`, async t => {
+    const root = await dir(t), file = path.join(root, 'notes');
+    await writeFile(file, 'original'); const b = await visit(file); Ed.insertText(b, 'mine ');
+    await writeFile(file + '.new', 'theirs'); await rename(file + '.new', file);
+    const p = await prepare(b, 'save'), q = L.call('%buffer-lifecycle-question', [p]);
+    assert.match(q, /changed on disk. Overwrite/); assert.equal(await readFile(file, 'utf8'), 'theirs');
+    // The answer is for the file it was asked about.
+    const answer = await accept(p, q);
+    await writeFile(file + '.new', 'later'); await rename(file + '.new', file);
+    await assert.rejects(async () => apply(p, answer), /changed/); assert.equal(await readFile(file, 'utf8'), 'later');
+    await reviewedSave(); assert.equal(await readFile(file, 'utf8'), 'mine original'); assert.equal(b.modified, false);
   });
 
   test(`${mode}: a lost acknowledgement of a recovery copy does not stop the later copies`, async t => {

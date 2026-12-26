@@ -684,8 +684,8 @@ function pinVisit(b: EdBuffer, name: string) {
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
   // A missing directory: the question names it, and the save makes it where this receipt saw it missing.
-  if (!old.missing && !now.missing && old.route && old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
-    signal('file-error', `${printable(name)}: SSH file identity changed; revisit its source`);
+  if (!old.missing && !now.missing && old.route && old.route !== now.route)
+    signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
