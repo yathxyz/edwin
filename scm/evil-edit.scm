@@ -227,8 +227,8 @@
                        (else (list beg line (if (evil-visual-state?) 'exclusive 'line))))))))))
 
 (define (evil--next-pair-object open close count outer)
-  "Outside a pair: the pair that the COUNTth OPEN after point begins, or #f."
-  (let ((at (and (< (point) (point-max))
+  "Outside a pair: the pair that the COUNTth OPEN after point begins, or #f, also where point is on an OPEN that is never closed."
+  (let ((at (and (< (point) (point-max)) (not (eqv? (char-after (point)) open))
                  (buffer-find-string (string open) (+ (point) 1) (point-max) count))))
     (and at (save-excursion
               (goto-char at)

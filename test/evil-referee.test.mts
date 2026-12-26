@@ -252,6 +252,14 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j I X RET · u', '‸abc⏎abd⏎xyz⏎'],
     ['‸abc⏎abd⏎xyz⏎qd⏎z⏎', ': g / d / n o r m SPC C-v C-v j I X RET', 'abc⏎Xabd⏎Xxyz⏎‸Xqd⏎Xz⏎'],
   ],
+  'on a bracket that is never closed a bracket object is nothing, not the next pair': [
+    ['‸(a (b) c', 'd a )', '‸(a (b) c'],
+    ['‸(a⏎(b) c', 'd i )', '‸(a⏎(b) c'],
+    ['‸((())', 'd a )', '‸((())'],
+    ['‸{ {a}', 'd i B', '‸{ {a}'],
+    ['‸(a (b) c', 'v a )', '‸(a (b) c', { state: 'visual-char', mark: 0 }],
+    ['(‸a (b) c', 'd i )', '(a (‸) c'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
