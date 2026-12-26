@@ -1458,15 +1458,11 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 
 ;;;; Buffers, files and help
 
-(define (evil--shell-line file)
-  "The shell line in FILE when it is !COMMAND, else #f."
-  (and file (string-prefix? "!" file) (substring file 1 (string-length file))))
-
 (evil-define-command (evil-write file force #!optional beg end)
   "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
 With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
-  (interactive "<fsh><!><%?>")
+  (interactive "<f><!><%?>")
   (cond ((evil--shell-line file)
          => (lambda (command) (shell-command-on-region (or beg (point-min)) (or end (point-max)) command)))
         ((and file (string-prefix? ">>" file))
@@ -1563,13 +1559,13 @@ Type :q! to explicitly discard unsaved changes."
 (evil-define-command (evil-save-and-quit #!optional file force beg end)
   "Save, then close this buffer (:wq). With FILE or a range, write as :w does; changes not saved keep the buffer open."
   #:no-repeat
-  (interactive "<fsh><!><%?>")
+  (interactive "<f><!><%?>")
   (evil--save-and-close (not (or file beg)) (lambda () (evil-write file force beg end))))
 
 (evil-define-command (evil-save-modified-and-close #!optional file force beg end)
   "Save if there are changes, then close this buffer (:x and ZZ). With FILE or a range, do as :wq."
   #:no-repeat
-  (interactive "<fsh><!><%?>")
+  (interactive "<f><!><%?>")
   (evil--save-and-close
    (not (or file beg))
    (lambda ()
@@ -1639,10 +1635,10 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (evil-define-command (evil-read file #!optional beg end above?)
   "Insert the saved file FILE below this line, or the last of the range, or with ABOVE? above it (:r).
 With !COMMAND for FILE, insert the output of that shell line and go to its last line (:r !COMMAND)."
-  (interactive "<fsh><L><!>")
+  (interactive "<f><L><!>")
   (unless file (user-error "E32: No file name"))
-  (let* ((buffer (current-buffer)) (origin (copy-marker (point))) (size 0) (separator (%line-terminator))
-         (command (evil--shell-line file)) (start #f))
+  (let* ((command (evil--shell-line file)) (buffer (current-buffer)) (origin (copy-marker (point))) (size 0)
+         (separator (%line-terminator)) (start #f))
     (unwind-protect
      (begin
        (when end (goto-char (max beg (min (- end 1) (point-max)))))
@@ -1825,7 +1821,6 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
 EX       :w [file]  :w !cmd  :q[!]  :wq [file]  :x  :e file  :e!  :sav file
          # is the last file and % this one: :e #  :vs #  :b #  :e %:h/new
          (:p full name  :h directory  :t name  :r no extension  :e extension)
-         and in a command: :!wc %  :!cp % %.bak  :make %:r.o  (\\% is the character)
          :r file  :r !cmd  :0r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;

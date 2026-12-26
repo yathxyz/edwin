@@ -6,12 +6,9 @@
 
 - `:r !cmd` puts the output of a command below the line, also when the command ends with an error, which the message says.
   `:3r` and `:0r` choose the line, for a file too; the number was ignored.
-- `%` and `#` are this file and the last one in `:!`, `:make`, `:r !` and `:w !` too, where they are a word by themselves, or have an ending
-  or modifiers: `:!wc %`, `:!cp % %.bak`, `:!cp % /tmp/%:t`. Write `\%` and `\#` for the characters. `date +%F` and `100%` stay as typed.
-  Where it is not clear which is meant, as in `./%`, nothing runs and the message says what to write.
-- Such a name must have only letters, digits and `_ . / - + @` in it, and begin with none of `- + @`. Any other is refused, also one with a
-  blank: type it by hand, in quotes. Other programs than the shell read a name once more, each in its own way.
-- The name of a file can no longer become part of the command after `:w !`.
+- `%` is no longer the file in `:w !cmd`: type its name. A shell, or a program that it starts, could take the name for more than a name.
+  In `:!`, `:make`, `:r !` and `:w !` a `%` or `#` that looks like the file is refused, with a message; `\%` and `\#` are the characters.
+  `date +%F` and `100%` stay as typed.
 - A file name that begins with `!` is a file for `:w %…`, `:wq` and `:x`, never a command. Completion offers it as `./!name`.
 - An Ex command of Edwin that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them.
 - `:g/…/norm` goes on with the next line when a key fails, as `:%norm` does, and says at the end on how many lines keys failed. One such

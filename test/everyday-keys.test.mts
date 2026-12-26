@@ -118,15 +118,8 @@ test('a range is refused by every command that would ignore it, and :r takes it'
     L.evalText(`(begin (define-command (my-up . args) "Up." (interactive ${spec}) (upcase-region (region-beginning) (region-end))) (evil-ex-define-cmd "MyUp" 'my-up))`);
     b.pt = 0; const before = b.text; await keys('v j'); await type(':MyUp\n'); assert.equal(b.text, before[0].toUpperCase() + before.slice(1), `${spec}: ${E.echo}`); await keys('u');
   }
+  L.evalText('(evil-ex-define-cmd "MyUp" my-up)'); b.pt = 0; const before = b.text; await keys('v j'); await type(':MyUp\n'); assert.equal(b.text, before[0].toUpperCase() + before.slice(1), E.echo); await keys('u');
   Ed.markSaved(other);
-});
-
-test('a ! at the start of a file name does not hide % from :e', async () => {
-  const b = open('bang.txt', 'x\n');
-  await type(':e !new-%:t\n'); assert.equal(E.current.file, files.resolve('!new-bang.txt'), E.echo);
-  Ed.setWindowBuffer(b);
-  await type(':sav !as-%:t\n'); assert.equal(readFileSync(files.resolve('!as-bang.txt'), 'utf8'), 'x\n', E.echo);
-  await type(':w %:t.copy\n'); assert.equal(readFileSync(files.resolve('!as-bang.txt.copy'), 'utf8'), 'x\n', E.echo);
 });
 
 test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {

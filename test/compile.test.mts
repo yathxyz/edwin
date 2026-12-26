@@ -132,13 +132,6 @@ test(':make runs the command SPC c c offers, and with arguments make', async t =
     assert.equal(L.get('compile-command'), command);
     assert.match(text(), new RegExp(`^${command}$`, 'm'));
   }
-  E.current.file = path.join(root, 'main.c');
-  try {
-    const n = proc.calls.length;
-    await keys(':'); await type('make -n %:r.o\n');
-    await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running(), 'make %');
-    assert.equal(L.get('compile-command'), `make -n ${path.join(root, 'main')}.o`);
-  } finally { E.current.file = null; }
 });
 
 test('the project is the nearest directory up with a .git or a .jj, else the file\'s directory', async () => {

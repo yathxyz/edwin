@@ -204,13 +204,6 @@ test(':w !COMMAND gives the text, or the lines of its range, to the command and 
   assert.equal(b.text, '3\n1\n2\n'); assert.equal(E.current, b);
   await keys(':'); await type('2,3w !sort -r\n'); await settled();
   assert.equal(output().text, '2\n1\n');
-  /* % alone or in quotes is the file's name. */
-  await keys(':'); await type('w !tee %\n'); await settled();
-  assert.match(E.echo, /^E499/);
-  b.file = path.join(root, 'a-file_name');
-  try { await keys(':'); await type('w !printf "%s|" % "%" \'%\' %%\n'); await settled(); }
-  finally { b.file = null; }
-  assert.equal(E.echo, `${path.join(root, "a-file_name")}|`.repeat(3) + '%%|');
   assert.deepEqual(fs.readdirSync(root), before);
 });
 
@@ -251,59 +244,31 @@ test(':r !COMMAND puts the standard output below the line, or above the first; o
   }
 });
 
-test('% and # in a shell line are file names of plain characters only, and never code or an option', async () => {
-  const dir = path.join(root, 'a+b'), name = path.join(dir, 'é_its-1@2x.tar.gz');
-  fs.mkdirSync(dir);
-  const other = Ed.getBufferCreate('other.txt'); other.file = path.join(root, 'other');
-  const b = fresh('text\n'); Ed.setWindowBuffer(other); Ed.setWindowBuffer(b); b.file = name;
-  /* What the command gets for its arguments, each ended by a NUL shown as |. */
-  const words = async (line: string) => { await ex(`!printf "%s\\0" ${line} | tr "\\0\\n" "|~" > ../words`); return fs.readFileSync(path.join(root, 'words'), 'utf8'); };
+test('no file name goes into a shell line: % and # are characters there, and one that may be the file is refused', async () => {
+  const other = Ed.getBufferCreate('other.txt'), b = fresh('text\n'); Ed.setWindowBuffer(other); Ed.setWindowBuffer(b);
   const ex = async (line: string) => { await keys(':'); await type(line + '\n'); await settled(); };
-  const last = path.basename(name), home = path.basename(process.env.HOME!);
-  const refused = async (line: string, why: RegExp) => { const n = proc.calls.length; await ex(line); assert.match(E.echo, why, `${line} in ${b.file}`); assert.equal(proc.calls.length, n, line); };
+  const last = () => proc.calls.at(-1)!.argv.at(-1)!.replace('exec </dev/null\n', ''), before = fs.readdirSync(root);
   try {
-    for (const [line, want] of [['%', name], ['"%"', name], ["'%'", name], ['#', other.file!], ['%:p', name], ['%:h', dir], ['%:t', last], ['%:e', 'gz'], ['%:t:r:r', 'é_its-1@2x'],
-      ['%.bak', name + '.bak'], ['%:r.o', name.slice(0, -3) + '.o'], ['"%:h/new file"', dir + '/new file'], ['"%:t".x', last + '.x'], ['--file=%', '--file=' + name], ['/tmp/%:t', '/tmp/' + last], ['"x %:e y"', 'x gz y'], ["'x %:e'", 'x gz'], ['x"y"= %', 'xy=|' + name], ['$(printf %%s x) %', '%s|' + name],
-      ['"$(echo %:p )"', name], ['$(echo % )', name], ['%:e_old', 'gz_old'], ['$HOME/%:t', process.env.HOME + '/' + last],
-      ['\\%', '%'], ['\\#', '#'], ['"\\%"', '%'], ["'\\#'", '#'], ['a\\ \\%', 'a %'], ['+%F', '+%F'], ['100%', '100%'], ["'{ $1 \\% 2 }'", '{ $1 % 2 }'], ['%d %-5s "%3d|%.2f"', '%d|%-5s|%3d|%.2f'], ['-w "%{http_code}"', '-w|%{http_code}'], ['${HOME##*/}', home], ['${HOME%/*}/x', path.dirname(process.env.HOME!) + '/x'], ['a#b "#"', 'a#b|#'], ['date +%H:%M', 'date|+%H:%M']] as const)
-      assert.equal(await words(line), want + '|', `${line}: ${E.echo}`);
-    // Vim puts the file in for these. They are refused, as they may as well be the character.
-    for (const line of ['./%', 'old/%', '-d @%', 'x:%', '{%,%.bak}', '"file: %"', 'sh -c "wc %"', '%_', '%~', '%-1', '%.1', "'{ $1 % 2 }'", '`cat %`']) await refused(`!echo ${line}`, /^Is % the file or the character here\? Write %:p for the file, \\% for the character$/);
-    await refused('!echo a # b', /^Is # the file/);
-    await ex('w !cat - > %.copy'); assert.equal(fs.readFileSync(name + '.copy', 'utf8'), 'text\n', E.echo);
-    await ex('%!cat %.copy -'); assert.equal(b.text, 'text\ntext\n', E.echo);
-    await ex('r !echo %:e'); assert.equal(b.text, 'text\ngz\ntext\n', E.echo);
-    // Not only the shell reads the name: arithmetic, eval, make, xargs or a second shell read it once more, each in its own way.
-    const odd = /^The file name for [%#](?::[a-z])* (?:has|begins with) .*: type the name by hand$/;
-    fs.writeFileSync(path.join(root, 'x'), 'x\n');
-    for (const tail of ["a';touch pwned;'", 'a|touch pwned', '\ntouch pwned\n', '$(touch pwned)', 'x[$(touch pwned)]', '`touch pwned`', '&& touch pwned', '${IFS}*', '>pwned', 'a\rb', 'x=1', 'x!=touch pwned;.c', 'x:=$(shell touch pwned).c', '\\', '"', '~', '%', '#', '‮x', ' ', 'a b', 'x -opwned', 'x --compress-program sh', 'host:x', 'EXEC:touch pwned', ':', 'a,-opwned']) {
-      b.file = other.file = path.join(root, tail);
-      for (const line of ['!echo %', '!echo "%:t"', '!echo x%:t', '!cat #', 'make %', 'make %:t:r.o', '!make %:r.o', 'r !echo %', 'w !cat - %', '%!cat %', '!a[b[1] % 3]=5', '![ -v %:t ]', '!eval sort %', '!echo % | xargs sort', '!sh -c "sort %:t"', '!sort {%:t,x}'])
-        if (tail.indexOf(':') < 1 || !line.includes(':r')) await refused(line, odd);
+    for (const name of ['plain.c', "a';touch pwned;'", '!touch pwned', ' !touch pwned', '2', '-opwned']) {
+      b.file = other.file = path.join(root, name);
+      for (const line of ['%', 'wc %', 'wc "%"', "wc '%'", 'cp % %.bak', 'cat %:r.o', 'cat "/tmp/%:t"', 'sh -c "sort %:t"', '--file=%', 'cat <%', './%', 'a/%', '@%', '{%,x}', 'cp x %old', '%_', '%~', '%-1', '#', 'cat #', 'cat #.bak', 'cat #:t', 'cat #;ls', 'x$(cat % )'])
+        for (const command of ['!', 'r !', 'w !', '%!', 'make ']) {
+          const n = proc.calls.length; await ex(command + line);
+          assert.match(E.echo, /^([%#]) is not the file in a shell line: type its name, or \\\1 for the character$/, command + line); assert.equal(proc.calls.length, n); assert.equal(b.text, 'text\n');
+        }
+      for (const line of ['date +%F', 'date +%H:%M', 'echo 100% \\% "\\%" \\#', 'printf "%s: %d%%\\n" x 1', "awk '{ print $1 % 2 }'", 'git log --format=%an', 'echo ${x%.c} ${x%%.*} ${x##*/} ${#x}', 'curl -w %{http_code}', "tr -d '#'", 'echo a#b # a note', '%d'])
+        { await ex('!true || ' + line); assert.equal(last(), 'true || ' + line); }
     }
-    // At the start of a name an option, whatever stands before the mark.
-    for (const tail of ['-opwned', '+x', '@x']) {
-      b.file = path.join(dir, tail); assert.equal(await words('%'), b.file + '|');
-      for (const line of ['!sort %:t', '!sh -c "sort %:t"', "!sh -c 'sort %:t'", '!eval "sort %:t"', '!sort ""%:t', '!sort $NOTHING%:t', 'make %:t:r.o']) await refused(line, odd);
-    }
-    b.file = path.join(root, 'none'); await refused('!echo %:e', /^The file name for %:e is empty$/);
-    other.file = path.join(root, 'other');
-    // Completion puts only such names into a shell line.
-    b.file = '!touch pwned'; other.file = 'plain;touch pwned';
-    for (const [text, want] of [['w !to', 'w !to'], ['w ./!t', 'w ./!touch pwned'], ['w !cat pla', 'w !cat pla'], ['r!cat pla', 'r!cat pla'], ['w !cat -', 'w !cat -'], ['w pla', 'w plain;touch pwned']]) {
-      await keys(':'); await type(text); await keys('TAB'); assert.equal(E.minibuf!.text, want); await keys('C-g');
-    }
-    other.file = '-rf'; await keys(':'); await type('w !cat -'); await keys('TAB'); assert.equal(E.minibuf!.text, 'w !cat -'); await keys('C-g');
-    other.file = 'plain-1'; await keys(':'); await type('w !cat pla'); await keys('TAB'); assert.equal(E.minibuf!.text, 'w !cat plain-1'); await keys('C-g');
-    other.file = path.join(root, 'other'); b.file = name;
-    // A file name that begins with ! is no command.
-    b.file = path.join(root, '!touch pwned'); await ex('w %:t.txt'); assert.equal(fs.existsSync(path.join(root, 'pwned')), false, E.echo);
-    const n = proc.calls.length;
-    b.file = null; for (const line of ['!cat %', '!cat "%:h"', 'r !cat %']) { await ex(line); assert.match(E.echo, /^E499/, line); }
-    Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') };
-    try { other.file = '/ssh:host:/x'; await ex('!cat #'); assert.match(E.echo, /^# is a file on an SSH host/); } finally { delete Ed.hooks.remoteFiles; }
+    // A command of the user's own that hands its argument to :w does not run a name either.
+    L.evalText('(begin (define-command (my-w file bang) "Write." (interactive "<f><!>") (evil-write file bang)) (evil-ex-define-cmd "MyW" \'my-w))');
+    b.file = path.join(root, '!touch pwned'); const n = proc.calls.length;
+    for (const line of ['MyW %:t.txt', 'w %:t.txt', 'MyW !cat %', 'r %:t']) await ex(line);
     assert.equal(proc.calls.length, n);
-    assert.deepEqual([root, dir].flatMap(d => fs.readdirSync(d)).filter(f => f.startsWith('pwned')), []);
+    // Completion makes no command of a name, and offers none in a shell line.
+    for (const [name, text, want] of [['!touch pwned', 'w ./!t', 'w ./!touch pwned'], [' !touch pwned', 'w ./', 'w ./ !touch pwned'], [' !touch pwned', 'r ./', 'r ./ !touch pwned'], ['plain', 'w !cat pla', 'w !cat pla'], ['plain', 'r!cat pla', 'r!cat pla'], ['plain', 'w pla', 'w plain']]) {
+      b.file = name; other.file = null; await keys(':'); await type(text); await keys('TAB'); assert.equal(E.minibuf!.text, want); await keys('C-g');
+    }
+    assert.deepEqual(fs.readdirSync(root), before);
   } finally { b.file = null; Ed.closeServerBuffer(other); }
 });
 test('M-! shows one line in the echo area and more in *Shell Command Output*; C-u M-! inserts it at point', async () => {

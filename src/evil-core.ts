@@ -361,17 +361,37 @@ sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
    The # before the port in /ssh:HOST#PORT: is none of these. */
 sc.f = async () => {
   const arg = E.ex?.arg;
-  if (!arg) return [false];
-  return [arg.replace(/^\/ssh:(?:\[[^\]/]*\]|[^/:[\]\\])*:|\\([%#])|([%#])((?::[phtre])*)/g, (all, plain: string | undefined, mark: string | undefined, modifiers: string) => {
+  if (!arg || arg[0] === '!') return [arg || false];
+  const name = arg.replace(/^\/ssh:(?:\[[^\]/]*\]|[^/:[\]\\])*:|\\([%#])|([%#])((?::[phtre])*)/g, (all, plain: string | undefined, mark: string | undefined, modifiers: string) => {
     if (!mark) return plain ?? all;
-    return modifiedBy(markedBuffer(mark).file!, modifiers);
-  })];
+    const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false, file = b && b.file;
+    if (!file) return signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
+    return (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, file);
+  });
+  return [name[0] === '!' ? './' + name : name]; // a file of that name, no command
 };
-function markedBuffer(mark: string) {
-  const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false;
-  return b && b.file ? b : signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
+/* No file name goes into a shell line, where the shell, and what reads the name after it, could take it for more than a name.
+   So % and # are characters there, and one that may be meant as the file is refused: a word by itself, with an ending (%.bak),
+   with modifiers (%:t), and any other % outside quotes that is no format (+%F), percentage or ${x%.c}. */
+function shellLine(line: string) {
+  let quote = '';
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i], before = line.slice(0, i), after = line.slice(i + 1), start = /(?:^|[\s=(<>;|&])["']?$/.test(before);
+    if (c === '\\' && quote !== "'" || c === '%' && after[0] === '%') i++;
+    else if (c === quote) quote = '';
+    else if (!quote && (c === '"' || c === "'")) quote = c;
+    else if (c === '%' || c === '#') {
+      const file = /^(?::[phtre])+(?![\p{L}\p{N}])/u.test(after) ||
+        (quote ? c === '%' && start && after[0] === quote
+          : c === '#' ? start && /^(?:\s*(?:$|[;|&<>)])|\.\p{L})/u.test(after)
+            : !/\d$|\$\{\w+$/.test(before) && !/^(?:[({]\w|[-+0]*\d*(?:\.\d+)?[a-z]{1,2}(?![a-z]))/i.test(after));
+      if (file) return signal('user-error', `${c} is not the file in a shell line: type its name, or \\${c} for the character`) as never;
+    }
+  }
+  return line;
 }
-const modifiedBy = (name: string, modifiers: string) => (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, name);
+sc.sh = async () => [E.ex?.arg ? shellLine(E.ex.arg) : false];
+D('evil--shell-line', 'FILE', 'The shell line in FILE when it is !COMMAND, else #f.', ([file]: SchemeValue[]) => typeof file === 'string' && file[0] === '!' && shellLine(file.slice(1)));
 function modifiedName(name: string, modifier: string) {
   const tail = name.slice(name.lastIndexOf('/') + 1), parts = tail.split(/(?<=[^.].*)\./s);
   switch (modifier) {
@@ -382,60 +402,6 @@ function modifiedName(name: string, modifier: string) {
     default: return parts.slice(1).slice(-modifier.length / 2).join('.'); // one :e is the last extension, :e:e the last two
   }
 }
-/* In a shell line % and # are those files: as a word by itself, % also in quotes ("%") or with an ending (%.bak), and with
-   modifiers anywhere (/tmp/%:t). \% and \# are the characters. So is % in a format (+%F, "%-5s"), after a digit (100%) and in
-   ${x%.c}, and # within a word or in quotes. Any other is refused, not guessed at. */
-const FORMAT = /^%(?:[%({]|[-+0]*\d*(?:\.\d+)?[a-z])/i;
-function shellLine(line: string) {
-  let out = '', quote = '';
-  for (let i = 0; i < line.length;) {
-    const c = line[i], next = line[i + 1];
-    let read = c, put = c;
-    if (c === '\\' && (quote !== "'" || next === '%' || next === '#')) {
-      read = line.slice(i, i + 2);
-      // Outside quotes the shell takes the backslash of \# away itself; without it a comment would begin.
-      put = next === '%' || next === '#' && quote ? next : read;
-    } else if (c === quote) quote = '';
-    else if (!quote && (c === '"' || c === "'")) quote = c;
-    else if (c === '%' || c === '#') {
-      const before = line.slice(0, i), after = line.slice(i + 1), modifiers = /^(?::[phtre])*/.exec(after)![0];
-      const word = !quote && /(?:^|[\s=(<>;|&])$/.test(before);
-      const filled = quote && c === '%' && next === quote && /(?:^|[\s=(<>;|&])["']$/.test(before); // "%"
-      if (modifiers || filled || word && (c === '%' ? /^(?:$|[\s;|&<>)]|\.\p{L})/u : /^\s*(?:$|[;|&<>)])/).test(after)) { read = c + modifiers; put = shellName(c, modifiers); }
-      else if (c === '%' && !/\d$|\$\{\w+%?$/.test(before)) read = put = FORMAT.exec(c + after)?.[0] ?? unclearMark(c);
-      else if (c === '#' && word && /^\s/.test(after)) unclearMark(c);
-    }
-    out += put; i += read.length;
-  }
-  return out;
-}
-const unclearMark = (mark: string) => signal('user-error', `Is ${mark} the file or the character here? Write ${mark}:p for the file, \\${mark} for the character`) as never;
-const ODD_NAME = /^[-+@]|[^\p{L}\p{M}\p{N}_./+@-]/u;
-/* The name for MARK with MODIFIERS. The shell is not the only one that reads it: make, eval, ssh, xargs and others read it
-   once more, each in its own way. No quotes hold for all of them, so only a name that needs none anywhere goes in. */
-function shellName(mark: string, modifiers: string) {
-  const name = modifiedBy(shellFile(mark), modifiers), odd = ODD_NAME.exec(name);
-  if (!name) return signal('user-error', `The file name for ${mark}${modifiers} is empty`) as never;
-  if (!odd) return name;
-  const what = odd[0] === ' ' ? 'has a blank in it' : /[^\p{P}\p{S}]/u.test(odd[0]) ? 'has a special character in it' : `${odd.index ? 'has' : 'begins with'} ${odd[0]}${odd.index ? ' in it' : ''}`;
-  return signal('user-error', `The file name for ${mark}${modifiers} ${what}, which a program may read as more than a name: type the name by hand`) as never;
-}
-/* The path of that file for a program on this machine. */
-function shellFile(mark: string): string {
-  const b = markedBuffer(mark), files = Ed.host.files, file = b.file!;
-  if (H.remoteFiles?.isPath(file)) return signal('user-error', `${mark} is a file on an SSH host: a command here cannot open it`) as never;
-  if (!b.shared) return files ? files.resolve(file) : file;
-  if (!files || !H.localDaemonFiles || !H.servedRoot) return signal('user-error', `${mark} is a file on the machine of edwind: a command here cannot open it`) as never;
-  return files.resolve(`${H.servedRoot}/${file}`);
-}
-sc.sh = async () => [E.ex?.arg ? shellLine(E.ex.arg) : false];
-/* A file, or a shell line after !. A file whose own name begins with ! is still a file. */
-sc.fsh = async () => {
-  const arg = E.ex?.arg;
-  if (arg?.[0] === '!') return ['!' + shellLine(arg.slice(1))];
-  const [name] = await sc.f();
-  return [typeof name === 'string' && name[0] === '!' ? './' + name : name];
-};
 /* A file to show: # by itself is the last buffer, which may be a page without a file. */
 sc.F = async () => E.ex?.arg === '#' ? [L.call('%last-file-buffer', []) || signal('user-error', 'E23: No alternate file')] : sc.f();
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];
@@ -2189,5 +2155,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
 put('evil-undo', 'evil-ex-address', intern('lines')); // :,u undoes, as in Evil
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, oddName: ODD_NAME, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();
