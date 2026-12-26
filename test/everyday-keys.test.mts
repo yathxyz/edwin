@@ -113,9 +113,9 @@ test('a range is refused by every command that would ignore it, and :r takes it'
     await type(`:${line}\n`); assert.equal(b.text, want, `${line}: ${E.echo}`); await keys('u'); assert.equal(b.text, 'a\nb\nc\n', line);
   }
   for (const line of [',u', '2u', '2mark q', '2ka', '1,2y', '2p', '1,2w ! true', '2&&']) { await type(`:${line}\n`); assert.doesNotMatch(E.echo, /^E481/, line); }
-  // A command of the user's own that works on the region gets it from Visual state.
-  for (const spec of ['"r"', '(list (region-beginning) (region-end))']) {
-    L.evalText(`(begin (define-command (my-up b e) "Up." (interactive ${spec}) (upcase-region b e)) (evil-ex-define-cmd "MyUp" 'my-up))`);
+  // A command of the user's own is not refused: it may find the lines by itself, as from the region in Visual state.
+  for (const spec of ['"r"', '(list (region-beginning) (region-end))', '', '"p"', '"<c>"', '"<a>"', '(list (point) (mark))']) {
+    L.evalText(`(begin (define-command (my-up . args) "Up." (interactive ${spec}) (upcase-region (region-beginning) (region-end))) (evil-ex-define-cmd "MyUp" 'my-up))`);
     b.pt = 0; const before = b.text; await keys('v j'); await type(':MyUp\n'); assert.equal(b.text, before[0].toUpperCase() + before.slice(1), `${spec}: ${E.echo}`); await keys('u');
   }
   Ed.markSaved(other);

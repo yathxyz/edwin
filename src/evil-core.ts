@@ -382,52 +382,43 @@ function modifiedName(name: string, modifier: string) {
     default: return parts.slice(1).slice(-modifier.length / 2).join('.'); // one :e is the last extension, :e:e the last two
   }
 }
-/* In a shell line % and # are those files where the mark is a word by itself, bare or in quotes, or with an ending
-   (%.bak), or has modifiers (%:r.o, /tmp/%:t): not in date +%F, 100% or printf "%s". \% and \# are the characters.
-   The name goes in as one quoted word, always outside the line's own quotes. That needs to know what they enclose,
-   so after what this reader does not follow (LOST, or a comment) a mark is refused, not guessed. And quotes hold for
-   one reader only: arithmetic, eval, ssh or make read the name once more. So a name is refused, too, unless every
-   character of it is known to be harmless there (PLAIN; for make without the blank, as its rules quote no name). */
-const MODIFIED = String.raw`((?::[phtre])+)(?![\p{L}\p{N}_])`;
-const BARE_MARK = new RegExp(String.raw`([%#])(?:${MODIFIED}|(?=$|[\s;|&<>()"'\x60}\]]|\.\p{L}))`, 'yu');
-const QUOTED_MARK = new RegExp(String.raw`(["'])([%#])(?:${MODIFIED}|(?=\1))`, 'yu');
-const MARK_IN_WORD = new RegExp('([%#])' + MODIFIED, 'yu');
-const PLAIN = /[^\p{L}\p{M}\p{N}_./+:@, -]/u, PLAIN_FOR_MAKE = /^[-+@]|[^\p{L}\p{M}\p{N}_./+:@,-]/u;
-const LOST = /`|\$'|\$?\(\(|\$\[|<<|\$\{(?!\w+\})|\w\[(?![^\s\]=(<>;|&]*\])|\[\[\s/y, LOST_IN_QUOTES = /`|\$[([]|\$\{(?!\w+\})/y;
-function shellLine(line: string, plain = PLAIN) {
-  const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.exec(line); };
-  let out = '', quote = '', start = true, lost = false;
+/* In a shell line % and # are those files: as a word by itself, % also in quotes ("%") or with an ending (%.bak), and with
+   modifiers anywhere (/tmp/%:t). \% and \# are the characters. So is % in a format (+%F, "%-5s"), after a digit (100%) and in
+   ${x%.c}, and # within a word or in quotes. Any other is refused, not guessed at. */
+const FORMAT = /^%(?:[%({]|[-+0]*\d*(?:\.\d+)?[a-z])/i;
+function shellLine(line: string) {
+  let out = '', quote = '';
   for (let i = 0; i < line.length;) {
     const c = line[i], next = line[i + 1];
-    const quoted = !quote && start ? at(QUOTED_MARK, i) : null, mark = quoted ?? at(!quote && start ? BARE_MARK : MARK_IN_WORD, i);
-    if (mark) {
-      const [sign, modifiers = ''] = mark.slice(quoted ? 2 : 1);
-      if (lost) return signal('user-error', `Cannot quote the file name for ${sign} safely after what stands before it: put it earlier in the line, or type \\${sign} for the character`) as never;
-      let name = modifiedBy(shellFile(sign), modifiers);
-      if (!name) return signal('user-error', `The file name for ${sign}${modifiers} is empty`) as never;
-      const odd = plain.exec(name)?.[0];
-      if (odd) return signal('user-error', `The file name for ${sign} has ${odd === ' ' ? 'a blank' : /[^\p{L}\p{M}\p{N}\p{P}\p{S}]/u.test(odd) ? 'a special character' : odd} in it, which another program may read as more than a name: type the name by hand`) as never;
-      // At the start of a word a name is no option (-x, +x) and no list of options (@x).
-      if (start && !quote) name = name.replace(/^[-+@]/, './$&');
-      out += `${quote}'${name}'${quote}`;
-      i += mark[0].length; start = false;
-      if (quoted && line[i] === quoted[1]) i++;
-      else if (quoted) { quote = quoted[1]; out += quote; }
-      continue;
-    }
+    let read = c, put = c;
     if (c === '\\' && (quote !== "'" || next === '%' || next === '#')) {
-      if (next === '\n') lost = true; // the shell takes both away and reads on: # may begin a comment, $ a quote
+      read = line.slice(i, i + 2);
       // Outside quotes the shell takes the backslash of \# away itself; without it a comment would begin.
-      out += next === '%' || next === '#' && quote ? next : line.slice(i, i + 2);
-      i += 2; start = false; continue;
+      put = next === '%' || next === '#' && quote ? next : read;
+    } else if (c === quote) quote = '';
+    else if (!quote && (c === '"' || c === "'")) quote = c;
+    else if (c === '%' || c === '#') {
+      const before = line.slice(0, i), after = line.slice(i + 1), modifiers = /^(?::[phtre])*/.exec(after)![0];
+      const word = !quote && /(?:^|[\s=(<>;|&])$/.test(before);
+      const filled = quote && c === '%' && next === quote && /(?:^|[\s=(<>;|&])["']$/.test(before); // "%"
+      if (modifiers || filled || word && (c === '%' ? /^(?:$|[\s;|&<>)]|\.\p{L})/u : /^\s*(?:$|[;|&<>)])/).test(after)) { read = c + modifiers; put = shellName(c, modifiers); }
+      else if (c === '%' && !/\d$|\$\{\w+%?$/.test(before)) read = put = FORMAT.exec(c + after)?.[0] ?? unclearMark(c);
+      else if (c === '#' && word && /^\s/.test(after)) unclearMark(c);
     }
-    if (quote !== "'" && at(quote ? LOST_IN_QUOTES : LOST, i) || !quote && start && c === '#') { lost = true; quote = ''; }
-    else if (quote === c) quote = '';
-    else if (!quote && !lost && (c === '"' || c === "'")) quote = c;
-    start = /[\s=<>();|&]/.test(c) || lost && /["'`]/.test(c);
-    out += c; i++;
+    out += put; i += read.length;
   }
   return out;
+}
+const unclearMark = (mark: string) => signal('user-error', `Is ${mark} the file or the character here? Write ${mark}:p for the file, \\${mark} for the character`) as never;
+const ODD_NAME = /^[-+@]|[^\p{L}\p{M}\p{N}_./+@-]/u;
+/* The name for MARK with MODIFIERS. The shell is not the only one that reads it: make, eval, ssh, xargs and others read it
+   once more, each in its own way. No quotes hold for all of them, so only a name that needs none anywhere goes in. */
+function shellName(mark: string, modifiers: string) {
+  const name = modifiedBy(shellFile(mark), modifiers), odd = ODD_NAME.exec(name);
+  if (!name) return signal('user-error', `The file name for ${mark}${modifiers} is empty`) as never;
+  if (!odd) return name;
+  const what = odd[0] === ' ' ? 'has a blank in it' : /[^\p{P}\p{S}]/u.test(odd[0]) ? 'has a special character in it' : `${odd.index ? 'has' : 'begins with'} ${odd[0]}${odd.index ? ' in it' : ''}`;
+  return signal('user-error', `The file name for ${mark}${modifiers} ${what}, which a program may read as more than a name: type the name by hand`) as never;
 }
 /* The path of that file for a program on this machine. */
 function shellFile(mark: string): string {
@@ -438,7 +429,6 @@ function shellFile(mark: string): string {
   return files.resolve(`${H.servedRoot}/${file}`);
 }
 sc.sh = async () => [E.ex?.arg ? shellLine(E.ex.arg) : false];
-sc.make = async () => [E.ex?.arg ? shellLine(E.ex.arg, PLAIN_FOR_MAKE) : false];
 /* A file, or a shell line after !. A file whose own name begins with ! is still a file. */
 sc.fsh = async () => {
   const arg = E.ex?.arg;
@@ -2199,5 +2189,5 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
 put('evil-undo', 'evil-ex-address', intern('lines')); // :,u undoes, as in Evil
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, typeNormally, clampNormal, graphemeEdge, replacedBefore, firstNonBlank, prepareJump, exitVisual, enterInsert, oddName: ODD_NAME, defvar, D, CMD, put, get, aux, KM };
 })();

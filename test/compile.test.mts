@@ -137,7 +137,7 @@ test(':make runs the command SPC c c offers, and with arguments make', async t =
     const n = proc.calls.length;
     await keys(':'); await type('make -n %:r.o\n');
     await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running(), 'make %');
-    assert.equal(L.get('compile-command'), `make -n '${path.join(root, 'main')}'.o`);
+    assert.equal(L.get('compile-command'), `make -n ${path.join(root, 'main')}.o`);
   } finally { E.current.file = null; }
 });
 

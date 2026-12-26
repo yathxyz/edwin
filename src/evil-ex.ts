@@ -213,12 +213,12 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
-/* Whether CMD does anything with the lines before its name: it asks for them, or for the region that '<,'> comes from,
-   in its interactive form, or says so with evil-ex-address lines. */
-function takesLines(cmd: SchemeValue) {
+/* Whether CMD, one of Edwin's own, does nothing with the lines before its name: it neither asks for them by an interactive
+   code nor, written in JavaScript, says so with evil-ex-address lines. */
+function takesNoLines(cmd: SchemeValue) {
   const spec = L.toFn(cmd).interactive;
-  const form = typeof spec === 'function' ? pr((spec as SchemeProcedure).src).replace(/^\(lambda \(\) (.*)\)$/s, '$1') : String(spec);
-  return L.prop(cmd, 'evil-ex-address') === intern('lines') || /<(?:[LRr%]|%\?)>|(?:^|\n)\*?r(?:$|\n)|region-(?:beginning|end)/.test(form);
+  return truthy(L.call('get', [cmd, intern('evil-ex-own')])) && L.prop(cmd, 'evil-ex-address') !== intern('lines') &&
+    !/<(?:[LRr%]|%\?)>/.test(typeof spec === 'function' ? pr((spec as SchemeProcedure).src) : String(spec));
 }
 // :!COMMAND takes its entire tail as the shell line; :kx is :k x.
 const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
@@ -269,7 +269,7 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       if (!/^\d+$/.test(number) || arg) signal('user-error', 'Expected a single tab number');
       arg = number;
       lines = null;
-    } else if (e && !takesLines(e.cmd)) signal('user-error', 'E481: No range allowed');
+    } else if (e && takesNoLines(e.cmd)) signal('user-error', 'E481: No range allowed');
     else {
       // Above the first line, where the command can put text there.
       if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
@@ -351,7 +351,7 @@ function exCompleter(text: string) {
   else if (kind === intern('function')) items = Ed.functionNames();
   const a = arg || '';
   // In a shell line only names that need no quotes.
-  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => /^[\p{L}\p{N}_./@][\p{L}\p{N}_./+:@,-]*$/u.test(x));
+  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) items = items.filter(x => !EC.oddName.test(x));
   items = [...new Set(items)].sort();
   const words = a.split(' '), lastw = words.pop()!, head = words.length ? words.join(' ') + ' ' : '';
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);

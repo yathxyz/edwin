@@ -6,14 +6,14 @@
 
 - `:r !cmd` puts the output of a command below the line, also when the command ends with an error, which the message says.
   `:3r` and `:0r` choose the line, for a file too; the number was ignored.
-- `%` and `#` are this file and the last one in `:!`, `:make`, `:r !` and `:w !` too, each put in as one word: `:!wc %`, `:!cp % /tmp/%:t`.
-  Write `\%` and `\#` for the characters. `date +%F` and `100%` stay as typed. A name with other characters than letters, digits,
-  blanks and `_ . / - + : @ ,` is refused: type it by hand, in quotes. `:make` takes no blank either. A line that a second shell
-  reads, as with `:!ssh host cat %`, needs quotes of its own for a blank.
+- `%` and `#` are this file and the last one in `:!`, `:make`, `:r !` and `:w !` too, where they are a word by themselves, or have an ending
+  or modifiers: `:!wc %`, `:!cp % %.bak`, `:!cp % /tmp/%:t`. Write `\%` and `\#` for the characters. `date +%F` and `100%` stay as typed.
+  Where it is not clear which is meant, as in `./%`, nothing runs and the message says what to write.
+- Such a name must have only letters, digits and `_ . / - + @` in it, and begin with none of `- + @`. Any other is refused, also one with a
+  blank: type it by hand, in quotes. Other programs than the shell read a name once more, each in its own way.
 - The name of a file can no longer become part of the command after `:w !`.
 - A file name that begins with `!` is a file for `:w %…`, `:wq` and `:x`, never a command. Completion offers it as `./!name`.
-- An Ex command that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them. A command of
-  your own takes them when its `interactive` form asks for lines or the region, or after `(put 'NAME 'evil-ex-address 'lines)`.
+- An Ex command of Edwin that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them.
 - `:g/…/norm` goes on with the next line when a key fails, as `:%norm` does, and says at the end on how many lines keys failed. One such
   line cancelled everything. Keys that end within a command, as in `:g/a/norm x3d`, cancelled everything too, without a word; now only that
   command is dropped. `C-g`, a refused edit or a broken command still cancels all of it.

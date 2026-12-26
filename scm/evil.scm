@@ -90,6 +90,11 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
         (set! evil-ex-commands (append evil-ex-commands (list (cons name command)))))
     command))
 
+(define (evil--define-own-ex-cmd name command)
+  "Make the ex command NAME run Edwin's COMMAND, which refuses a range that it would ignore."
+  (put command 'evil-ex-own #t)
+  (evil-ex-define-cmd name command))
+
 (define (evil--bind map . bindings)
   "Bind each KEY DEF pair of BINDINGS in MAP."
   (let loop ((b bindings))
@@ -1896,7 +1901,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 ;;;; Ex commands
 
 (for-each
- (lambda (c) (evil-ex-define-cmd (car c) (cdr c)))
+ (lambda (c) (evil--define-own-ex-cmd (car c) (cdr c)))
  '(("w[rite]" . evil-write) ("q[uit]" . evil-quit) ("wq" . evil-save-and-quit)
    ("x[it]" . evil-save-modified-and-close) ("exi[t]" . evil-save-modified-and-close)
    ("wa[ll]" . evil-write-all) ("qa[ll]" . evil-quit-all) ("wqa[ll]" . evil-save-and-quit-all) ("xa[ll]" . evil-save-and-quit-all)

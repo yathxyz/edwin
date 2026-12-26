@@ -3210,6 +3210,8 @@ interface EvilCoreApi {
   prepareJump(window: EdWindow, buffer: EdBuffer, position: number, fence?: EdBuffer): () => boolean;
   exitVisual(b: EdBuffer): void;
   enterInsert(b: EdBuffer, count?: number, open?: boolean): void;
+  /* what makes a file name unfit for a shell line */
+  oddName: RegExp;
   defvar: LispApi['defvar'];
   D: LispApi['D'];
   CMD: LispApi['CMD'];
