@@ -472,6 +472,11 @@ function exRange(whole: boolean): [number, number] {
 }
 
 /* ---------- the operator-pending reader ---------- */
+/* In :g … :norm a key that fails is counted; a quiet quit is for keys that end within a command. */
+function noMotion(keys: string): never {
+  if (Ed.inBufferEditPlan()) return signal('user-error', `${keys} is undefined`) as never;
+  Ed.ding(); return Ed.quietQuit();
+}
 class OpDone { }
 E.OpDone = OpDone;
 function isTextObject(cmd: SchemeValue) { return truthy(get(cmd, 'evil-text-object')); }
@@ -584,7 +589,7 @@ async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: strin
     if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
     const def = Ed.lookupWith(opMaps(b), seq);
     if (def === Ed.PREFIX) continue;
-    if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+    if (def === undefined) noMotion(E.opShow!);
     Ed.requireLocalReplay(def as SchemeValue);
     if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
     return await motionRange(b, def as SchemeValue, count, forced, opSym);
@@ -618,7 +623,7 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     else {
       const def = Ed.lookupWith(opMaps(b), seq);
       if (def === Ed.PREFIX) continue;
-      if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+      if (def === undefined) noMotion(E.opShow!);
       // ysw wraps as cw changes: the word without the blanks after it, as evil-surround does
       range = await motionRange(b, def as SchemeValue, n, forced, intern('evil-change'));
     }
@@ -1170,7 +1175,7 @@ function forgetCommand() {
 }
 let kept = false, cancelled = false; // what became of the last command that did not run to its end
 /* A key that finds nothing in the copies of a counted insertion found nothing also when it was typed, and the text went on after it. */
-H.keepReplay = why => { cancelled = why === 'quit'; return kept = why === 'nothing' && !!E.ins?.replaying; };
+H.keepReplay = why => { cancelled = why === 'quit'; return kept = why === 'nothing' && !!E.ins?.replaying && E.ins.buffer === cur(); };
 H.beforeKey = async k => {
   cancelled = false;
   const before = (keys: string[] = []) => Math.max(0, keys.length - (typedAgain ? 0 : 1)); // K itself is among them
@@ -1196,7 +1201,12 @@ H.beforeKey = async k => {
   }
   return false;
 };
-H.undefinedKey = () => { E.countStr = ''; E.register = null; E.dotCand = null; };
+H.undefinedKey = (_seq, cancelled) => {
+  E.countStr = ''; E.register = null; E.dotCand = null;
+  if (cancelled) return; // a prefix that ESC took back
+  if (!H.keepReplay!('nothing')) Ed.flushReplay();
+  if (!E.depth) endFailedReplay();
+};
 H.nativePaste = () => { if (E.mini) return true; const st = stateOf(E.current); return st === 'insert' || st === 'replace' || st === null; };
 H.clampPoint = b => { const st = stateOf(b); if (st === 'normal' || st === 'motion' || st === 'visual') clampNormal(b); };
 H.canSelfInsert = b => { const st = stateOf(b); return st === null || st === 'insert' || st === 'replace' || st === 'emacs'; };
@@ -1402,6 +1412,14 @@ function noteLineEnd(def: SchemeValue, b: EdBuffer) {
   if (def === intern('evil-end-of-line')) visualToEol.add(owner);
   else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) visualToEol.delete(owner);
 }
+/* An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed. So does one that
+   a macro began, as in Evil. Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on. */
+function endFailedReplay() {
+  if (typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
+  else if (!kept && (typedAgain || ofMacro))
+    if (H.inSession!(E.current) && (!E.ins || E.ins.buffer === E.current)) Ed.unreadKeys(['ESC']); else endInsertion();
+  kept = false;
+}
 H.postCommand = (def, b, failed) => {
   publishMotion(!!failed);
   if (!failed) noteLineEnd(def, b);
@@ -1421,13 +1439,7 @@ H.postCommand = (def, b, failed) => {
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
   settleOneShot(def, b);
-  // An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed. So does one
-  // that a macro began, as in Evil.
-  if (failed && !kept && (typedAgain || ofMacro) && !typedRuns.length)
-    if (H.inSession!(E.current) && (!E.ins || E.ins.buffer === E.current)) Ed.unreadKeys(['ESC']); else endInsertion();
-  kept = false;
-  // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
-  if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
+  if (failed) endFailedReplay();
   const cs = stateOf(E.current);
   settleDot(failed);
   // A refused command did not place point. In particular a layout restore that

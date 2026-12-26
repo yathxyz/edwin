@@ -8084,7 +8084,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';
-          E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
+          E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq, true);
           return;
         }
         seq = seq + ' ' + k2;

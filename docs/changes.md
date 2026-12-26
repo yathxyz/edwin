@@ -27,7 +27,8 @@
 - An insertion with a count is repeated whole also when a key in it found nothing, as `C-r` with an empty register does. `.` over such an
   insertion no longer stays in Insert state.
 - `w`, `b` and `e` stop between an emoji and punctuation.
-- A macro that fails while it inserts text ends in Normal state, as in Evil. The keys typed after it became text.
+- A macro that fails while it inserts text ends in Normal state, as in Evil; the keys typed after it became text. A key without a command
+  ends a macro, too.
 
 ## 0.35.0
 
