@@ -132,7 +132,7 @@ if (navigator.maxTouchPoints > 0) {
   }
 }
 </script>
-<!-- The runtime, in the order of index.html (host-browser first; ot and sync last). -->
+<!-- The runtime, in the order of index.html (host-browser first; sync last). -->
 <script src="src/host-browser.js"></script>
 <script src="src/browser-files.js"></script>
 <script>globalThis.SCHEME_MODE = 'gen';</script>
@@ -142,6 +142,7 @@ if (navigator.maxTouchPoints > 0) {
 <script src="src/file-codec.js"></script>
 <script src="src/fuzzy.js"></script>
 <script src="src/undo-tree.js"></script>
+<script src="src/ot.js"></script>
 <script src="src/editor-core.js"></script>
 <script src="src/excerpt-list.js"></script>
 <script src="src/multiple-cursors.js"></script>
@@ -194,7 +195,6 @@ if (navigator.maxTouchPoints > 0) {
 <script src="src/format.js"></script>
 <script src="src/lsp.js"></script>
 <script src="src/language-documents.js"></script>
-<script src="src/ot.js"></script>
 <script src="src/sync.js"></script>
 <script src="src/scheme-dev.js"></script>
 <script src="src/scheme-repl.js"></script>
