@@ -252,22 +252,28 @@ D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Cal
 function storeYank(b: EdBuffer, text: string, type: EdRegister['type'], c: string, isDelete: boolean) {
   const { registers } = Ed.yankState(b);
   if (type === 'line' && !text.endsWith('\n')) text += '\n';
-  const entry: EdRegister = { text, type };
+  const taken: EdRegister = { text, type };
+  let entry = taken;
   if (c !== '"') {
     if (/[A-Z]/.test(c)) {
       const lc = c.toLowerCase(), old = registers[lc];
       if (old) {
         const lineish = old.type === 'line' || type === 'line';
-        entry.text = lineish ? (old.text.endsWith('\n') ? old.text : old.text + '\n') + text : old.text + text;
-        entry.type = lineish ? 'line' : old.type;
+        entry = { text: lineish ? (old.text.endsWith('\n') ? old.text : old.text + '\n') + text : old.text + text,
+          type: lineish ? 'line' : old.type };
       }
       registers[lc] = entry;
     } else registers[clipboardRegister(c)] = entry;
     if (c === '+' || c === '*') publishRegister(b, c === '+' ? 'clipboard' : 'primary', entry);
-  } else if (isDelete) {
-    if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (registers[String(k - 1)]) registers[String(k)] = registers[String(k - 1)]; registers['1'] = entry; }
-    else registers['-'] = entry;
-  } else registers['0'] = entry;
+  }
+  // Deleted lines are in register 1 also when a register was named for them.
+  if (isDelete && (type === 'line' || text.includes('\n'))) {
+    for (let k = 9; k > 1; k--) {
+      const last = registers[String(k - 1)];
+      if (last) registers[String(k)] = last; else delete registers[String(k)];
+    }
+    registers['1'] = taken;
+  } else if (c === '"') registers[isDelete ? '-' : '0'] = taken;
   registers['"'] = entry;
   Ed.pushKill(entry.text, b);
   if (c === '"') publishRegister(b, 'clipboard', entry);
