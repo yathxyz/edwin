@@ -3308,18 +3308,18 @@ function openEditPlan(handler = false) {
   const yanks = yankState(b);
   if (yanks !== E) privateYanks.set(draft, yanks);
   const saved = [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
-    E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] as const;
+    E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast, E.oneShot] as const;
   const event = L.get('last-command-event');
   yanks.registers = { ...yanks.registers };
   yanks.killRing = yanks.killRing.slice(); E.ins = null;
-  E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null;
+  E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null; E.oneShot = 0;
   editReplay = d; E.current = draft;
   const close = () => {
     if (editReplay !== d) return;
     editReplay = outer;
     if (E.current === draft) E.current = b;
     [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
-      E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] = saved;
+      E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast, E.oneShot] = saved;
     L.set('last-command-event', event);
   };
   return {
@@ -3327,7 +3327,7 @@ function openEditPlan(handler = false) {
     commit(check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
       pin.validate();
       if (d.failed) return signal('user-error', 'A nested edit was refused; nothing was applied');
-      const registers = yanks.registers, kills = yanks.killRing, killIdx = yanks.killIdx;
+      const registers = yanks.registers, kills = yanks.killRing, killIdx = yanks.killIdx, { dotLast } = E;
       const edits: EdCursorPatch[] = [];
       for (const { start, end, oldStart, oldEnd } of textChanges(d.ops)) {
         const ins = draft.rope.slice(start, end);
@@ -3343,7 +3343,7 @@ function openEditPlan(handler = false) {
             if (pos === undefined) delete b.marks[name];
             else b.marks[name] = clampPoint(b, pos);
           }
-          yanks.registers = registers; yanks.killRing = kills; yanks.killIdx = killIdx;
+          yanks.registers = registers; yanks.killRing = kills; yanks.killIdx = killIdx; E.dotLast = dotLast;
           for (const effect of d.effects) effect();
           for (const text of d.messages) message(text);
         });
@@ -7684,11 +7684,13 @@ async function replayKeysCommand(def: SchemeValue, keys?: string) {
   const ch = keys ? keyChar(keys) : null;
   L.set('last-command-event', ch ? L.mkchar(ch) : keys ? intern(keys) : false);
   E.thisCommand = L.cmdSym(def); E.thisKeys = keys || ''; E.keepPrefix = false;
+  hooks.replayCommand?.(def, d.draft, false);
   await callInteractivelySafe(def);
   d.pin.validate();
   E.lastCommand = E.thisCommand;
   if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
   hooks.clampPoint?.(d.draft);
+  hooks.replayCommand?.(def, d.draft, true);
 }
 async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, guard?: () => void) {
   const { source, view, window } = t;

@@ -1702,6 +1702,8 @@ interface EdHooks {
   stateMaps?: ((b: EdBuffer) => EdKeymap[]) | null;
   canSelfInsert?: ((b: EdBuffer) => boolean) | null;
   clampPoint?: ((b: EdBuffer) => void) | null;
+  /* before and after (DONE) a command typed into a private draft, which runs no other hooks */
+  replayCommand?: (def: SchemeValue, draft: EdBuffer, done: boolean) => void;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
   endInsertGroup?: (b: EdBuffer) => void; // what is typed on is another step
