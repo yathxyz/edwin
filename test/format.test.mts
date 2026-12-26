@@ -352,6 +352,11 @@ test('format-on-save-mode is off unless its language is in format-on-save-modes;
     if (how === ':wq' || how === 'ZZ') assert.ok(!E.buffers.includes(b), `${how}: the buffer is closed`);
     else { assert.equal(b.text, want); assert.match(E.echo, /^Wrote /); assert.equal(b.text.split('\n')[lineCol(b, b.pt)[0]], '}', `${how}: point stays on its line`); }
   }
+  /* A part of the buffer is not saved over the file, so nothing is formatted. */
+  calls = proc.calls.length;
+  const part = typed('fos/part.nix', 'nix-mode', UGLY);
+  for (const k of [': 2 w RET', ': 2 w q RET', ': 2 x RET']) { await keys(k); await settled(); assert.match(E.echo, /^E140/, k); }
+  assert.equal(part.text, UGLY); assert.equal(proc.calls.length, calls);
   /* A buffer of a language not listed, and one where the mode was turned off by hand. */
   calls = proc.calls.length;
   const sh = typed('fos/a.sh', 'sh-mode', 'echo   x\n');

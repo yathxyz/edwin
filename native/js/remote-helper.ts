@@ -104,8 +104,8 @@ def trace_digest(trace):
     return hashlib.sha256(json.dumps(trace).encode('ascii')).hexdigest()
 
 def way_digest(trace):
-    # The names and links alone: the same after a directory was replaced by another or its access changed.
-    return trace_digest([step[5] if len(step) == 6 else step for step in trace])
+    # The server and the links alone: with the path itself they say where it leads, whatever became of the directories.
+    return trace_digest([step for step in trace if len(step) != 6])
 
 @contextmanager
 def walk(path, permission_proof, new=False):
@@ -199,22 +199,17 @@ def new_file(path, route, depth, make):
         if trace_digest(trace[:depth]) != route or any(len(step) != 6 for step in trace[depth:]):
             raise ValueError('SSH destination changed; revisit its source')
 
-    if make:
+    # One directory at a time, each after a look at the whole way.
+    for _ in range(path.count('/') if make else 0):
         with walk(path, permission_proof, True) as (trace, entry, rest):
             check(trace)
-            fd = os.dup(entry.fd)
+            if not rest:
+                break
             try:
-                for name in rest[:-1]:
-                    try:
-                        os.mkdir(name, dir_fd=fd)
-                        os.fsync(fd)
-                    except FileExistsError:
-                        pass  # the next walk looks at what it is
-                    child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
-                    os.close(fd)
-                    fd = child
-            finally:
-                os.close(fd)
+                os.mkdir(entry.name, dir_fd=entry.fd)
+                os.fsync(entry.fd)
+            except FileExistsError:
+                pass  # the next walk looks at what it is
     with walk(path, permission_proof, True) as (trace, _, rest):
         check(trace)
         if rest:

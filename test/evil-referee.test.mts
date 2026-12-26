@@ -9,6 +9,42 @@ interface More { state?: string; mark?: number; register?: [string, [string, str
 type Row = [text: string, keys: string, expected: string, more?: More];
 
 const CAUSES: Record<string, Row[]> = {
+  'a search offset puts the cursor in or beside the match, and an operator takes the text up to there': [
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET', 'x fo‸o bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · n', 'x foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e + 1 RET · n', 'x foo bar foo‸ baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / s + 1 RET · n', 'x foo bar f‸oo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / b - 1 RET', 'x‸ foo bar foo baz foo⏎'],
+    ['x‸x foo bar foo⏎', '/ f o o / b - 2 RET', 'x‸x foo bar foo⏎'],
+    ['‸x / 7⏎', '/ [ [ : d i g i t : ] / ] / e RET', 'x ‸/ 7⏎'],
+    ['‸foo[ x⏎', ': s / \\ V f o o [ / x ] / RET', '‸x] x⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / + 2 RET · n', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎g⏎‸  h⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / 1 RET · n · N', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎‸g⏎  h⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎', '/ f o o / - 1 RET', 'a⏎‸  b⏎foo⏎c⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e RET', 'x foo bar fo‸o baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e RET · N', 'x foo bar foo baz fo‸o⏎'],
+    ['‸a?b foo a?b⏎', '? a \\ ? b ? e RET', 'a?b foo a?‸b⏎'],
+    ['‸x foo bar foo baz foo⏎', '2 / f o o / e RET · n', 'x foo bar foo baz fo‸o⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · / RET', 'x foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · / / RET', 'x foo bar ‸foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · 0 · * · n', '‸x foo bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', 'd / f o o / e RET', '‸ bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', 'd / f o o / e RET · .', '‸ baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · d n', 'x fo‸ baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', 'd ? f o o ? e RET', 'x foo bar fo‸ foo⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎', 'd / f o o / + 1 RET', 'a⏎  ‸d⏎'],
+    ['‸x foo bar foo⏎', 'v / f o o / e RET d', '‸ bar foo⏎'],
+  ],
+  'a search offset: Neovim, where n or N of Evil finds the same match again': [
+    ['‸x foo bar foo baz foo⏎', '/ f o o / b - 1 RET · n', 'x foo bar‸ foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · n · N', 'x fo‸o bar foo baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e + 1 RET · n', 'x foo‸ bar foo baz foo⏎'],
+    ['‸a a/b foo a/b⏎', '/ [ / ] / e RET', 'a a‸/b foo a/b⏎'],
+  ],
+  'a search offset: Evil, where Neovim takes the match at the cursor, and for s and b not the character reached': [
+    ['‸foo bar foo baz foo⏎', '/ f o o / e RET', 'foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo⏎', 'd / f o o / s + 1 RET', '‸o bar foo⏎'],
+  ],
   'a macro is one undo step, with its count, its repetitions and the macros in it': [
     ['‸abcdef⏎', 'q a x x q · @ a · u', '‸cdef⏎'],
     ['‸abcdefgh⏎', 'q a x q · 3 @ a · u', '‸bcdefgh⏎'],
@@ -934,6 +970,17 @@ test('n with one match, at the end of the line the cursor is on, goes round to i
   assert.match(E.echo, /continuing at TOP/);
   await run(['a‸b', '/ $ RET · N', 'a‸b']);
   assert.match(E.echo, /continuing at BOTTOM/);
+});
+
+test('the pattern and offset of a search stay as typed in the history and the "/ register; a wrong offset moves nothing', async () => {
+  const [seen] = await run(['‸x a/b a/b⏎', '/ a \\ / b / e RET · / b / z RET', '']);
+  assert.equal(seen, 'x a/‸b a/b⏎');
+  assert.match(E.echo, /Invalid search offset: z/);
+  await keys('/ C-g'); assert.deepEqual(Ed.historyFor('vim-search').slice(0, 2), ['b/z', 'a\\/b/e']);
+  await keys(': s / C-r / / - / RET'); assert.equal(E.current.text, 'x - a/b\n', E.echo);
+  // After ? the marks are those of ?, so the same prompt takes it again.
+  const [again] = await run(['a?b a?b ‸z⏎', '? a \\ ? b ? e RET · $ · ? M-p RET', '']);
+  assert.equal(again, 'a?b a?‸b z⏎', E.echo);
 });
 
 /* Read once for each tag, or once more for each count, these take from half a minute to hours. */

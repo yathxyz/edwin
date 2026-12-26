@@ -1,5 +1,42 @@
 # Edwin release highlights
 
+## 0.35.0
+
+**Files over SSH and on edwind**
+
+- A new file over SSH may be in a directory that does not exist: it opens, and the save asks before it makes the directory.
+  Until then there is no recovery copy, and the message says so.
+- A save over SSH asks when the file or its directory was replaced, or the directory's permissions changed. It refused, and only
+  visiting the file again helped. It still refuses when a link on the way leads elsewhere.
+- edwind asks to make the missing directory of a new file, then opens the file. It answered with an error.
+- `revert-buffer`, and the automatic revert of an unchanged buffer, read a file whose directory was replaced, as `git` does.
+
+**Undo**
+
+- When the oldest changes of a buffer are dropped at the limit, a message says so once, and `u` at the last kept one says it again.
+- When edwind cannot write its record of a comment's place, the buffer is read-only until a save succeeds, as for an edit.
+
+**Vim keys and Ex commands**
+
+- `/word/e`, `/word/s+1`, `/word/b-1`, `/word/+2` and the same with `?`: search offsets, also for `n`, `N`, operators and Visual.
+- `]p` and `[p` put lines with the indentation of the current line.
+- `:sort /pattern/` sorts by what follows the match, with `r` by the match. The pattern was ignored without a message.
+- New: `:mark a`, `:ka` and `:left`.
+- `%` and `#` in the file name of an Ex command are this file and the last one, with `:p :h :t :r :e`. Write `\%` and `\#` for the characters.
+- `:2wq` and `:2x` are refused; they saved the whole file and closed it. `:wq FILE` writes to FILE; the name was ignored.
+- `:w >>file` is refused with a hint; it made a file named `>>file`.
+- `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.
+- `:g` no longer stops with "Search timed out" on a long text.
+- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line; `u` brought it back.
+
+**Markdown**
+
+- `RET` and `M-RET` in a quote go on in the quote. `RET` on an empty quoted line leaves it.
+- `RET` inside a checkbox puts an empty item above; it broke the box in two.
+- With Evil off, `RET`, `TAB` and `S-TAB` have their Markdown commands too.
+- A line with thousands of links or brackets no longer holds up the display.
+- The names of agents and chats are not cut in the middle of an emoji.
+
 ## 0.34.0
 
 **Undo**

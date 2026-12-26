@@ -1567,7 +1567,7 @@ interface EdState {
   /* evil-core.ts */
   evil?: boolean;
   registers: Record<string, EdRegister | undefined>;
-  search: { pattern: string | null; dir: number } & Record<string, unknown>;
+  search: { pattern: string | null; dir: number; offset?: string } & Record<string, unknown>;
   exHistory?: string[];
   dotLast?: unknown;
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
@@ -3155,6 +3155,7 @@ interface EdDisplayApi {
   parseColor(s: string): [number, number, number, number] | null;
   charWidth(cp: number): number;
   strWidth(s: string): number;
+  cut(s: string, most: number): string;
   clip(s: string, cols: number): string;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];

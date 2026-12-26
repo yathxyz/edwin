@@ -46,7 +46,7 @@ const FENCE_NAME = 'notes-fence-regexp';
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
-  'notes-inline-link-regexp': '(?<!!)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(([^)\\s]+)\\)',
+  'notes-inline-link-regexp': '(?<!!|(?<!\\\\)(?:\\\\\\\\)*\\\\)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(((?:[^\\])\\s]|\\](?!\\())+)\\)',
   'notes-anchor-regexp': '(?:^|\\s)\\^([A-Za-z0-9_-]+)\\s*$',
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
@@ -890,7 +890,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       if (!raw) refs.push({ s: bp + i, e: bp + e, addr: m[1].trim() });
       link?.('ref', m[1].trim(), bp + i, bp + e);
     }
-    const ang = /<((?:https?|mailto|ftp):[^>\s]+)>/g;
+    const ang = /<((?:https?|mailto|ftp):[^<>\s]+)>/g;
     while ((m = ang.exec(s))) {
       const i = m.index, e = i + m[0].length;
       if (escaped(s, i) || !free(i, e)) continue;
@@ -899,7 +899,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     }
     const url = /\bhttps?:\/\/[^\s<>\[\]()|]+/g;
     while ((m = url.exec(s))) {
-      const i = m.index, target = m[0].replace(/[.,:;!?]+$/, ''), e = i + target.length;
+      const i = m.index, target = m[0].replace(/(?<![.,:;!?])[.,:;!?]+$/, ''), e = i + target.length;
       if (target.endsWith('://') || !free(i, e)) continue;
       fill(off + i, off + e, F.url);
       link?.('url', target, bp + i, bp + e);

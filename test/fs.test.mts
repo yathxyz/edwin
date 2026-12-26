@@ -123,6 +123,7 @@ test('fs-list and fs-stat: a directory above a refused path lists and names it; 
   assert.equal((await call('fs-list', { dir: '~/.config' })).t, 'result', 'above ~/.config/systemd');
   for (const d of ['~/.ssh', '~/sshlink', '~/.config/systemd', '~/.config/systemd/user', '~/.local/share/systemd', '~/ls/../.ssh']) await refused('fs-list', { dir: d }, d);
   for (const p of ['~/.ssh/authorized_keys', '~/sshlink/authorized_keys', '~/.ssh']) await refused('fs-stat', { path: p }, p);
+  await refused('fs-stat', { path: '~/.ssh/none/x' }, 'a name in a missing directory');
   const st = await call('fs-stat', { path: '~/sshlink' });
   assert.deepEqual([st.value.entry.kind, st.value.entry.dir, st.value.path, st.value.id], ['link', true, fs.realpathSync(dir.dirs.home) + '/sshlink', null], 'the link itself is an entry of ~');
   assert.deepEqual((await call('fs-stat', { path: '~/ls/sub' })).value.entry.kind, 'dir');

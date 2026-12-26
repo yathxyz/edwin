@@ -2739,6 +2739,7 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
   const replace = target !== source, file = target.file, incarnation = target.sync?.incarnation;
   const receipt = await sync.prepareSaveAs(target, name, replace, frame, () => atOrigin(origin));
   atOrigin(origin);
+  if (!id && receipt.exists) return Ed.userErrorInFrame(owner, `${name} appeared on disk before it was written; disk contents kept`, 'file-error');
   const live = () => sync.buffers.get(target.id as string) === target && target.file === file && target.sync?.incarnation === incarnation;
   return {
     question: visit && replace && receipt.exists ? `${Stack.displayPath(receipt.path)} already exists on the server. Overwrite it?` : undefined,

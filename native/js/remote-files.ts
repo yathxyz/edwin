@@ -22,7 +22,7 @@ interface RemoteStat { token: Version; dir: boolean }
 interface Receipt {
   route: string; token: Version; identity: string | null; digest: string | null; links: number;
   readOnly: boolean; permissionProof: boolean;
-  /** ROUTE is the way to the file with the directories there and their access, WAY the names and links alone. */
+  /** ROUTE is the way to the file with the directories there and their access, WAY the server and the links alone. */
   way: string;
   /** A new file whose directory does not exist: how many steps of the way to it do, which are what ROUTE stands for. */
   missing?: number;
@@ -477,7 +477,6 @@ function armAutoSave(b: EdBuffer, s: State, wait = 1) {
         // The copy belongs beside the file. After the next edit we look again whether it can.
         const { receipt } = s, now = await currentReceipt(ctx, s.name, pinnedRoute(s.name), receipt);
         if (now.missing || s.receipt !== receipt) return;
-        if (now.token === null) s.receipt = now;
       }
       if (!s.auto) {
         const a = address(s.name), suffix = crypto.randomUUID();
@@ -685,8 +684,8 @@ function pinVisit(b: EdBuffer, name: string) {
     } };
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
-  // A missing directory: the question names it, and the save makes it where this receipt saw it missing.
-  if (!old.missing && !now.missing && old.route && old.way !== now.way)
+  // Directories may be others by now, or missing: the question says so. The links must be those that were seen.
+  if (old.route && old.way !== now.way)
     signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {

@@ -198,10 +198,12 @@
   (or (evil-read-register register default?)
       (user-error "Register ~a is empty" (or register #\"))))
 
-(define (evil--put count register after?)
+(define (evil--put count register after? #!optional indented?)
   (let* ((target (capture-buffer-edit-target))
-         (row (evil--read-put register #t)))
-    (evil--paste (vector-ref row 0) (vector-ref row 1) count after? target)))
+         (row (evil--read-put register #t))
+         (text (vector-ref row 0)) (type (vector-ref row 1)))
+    (evil--paste (if (and indented? (eq? type 'line)) (evil--reindent-lines text (current-indentation)) text)
+                 type count after? target)))
 
 (define-command (evil-paste-after count register)
   "Paste the text of REGISTER after point, COUNT times (p)."
@@ -212,6 +214,32 @@
   "Paste the text of REGISTER before point, COUNT times (P)."
   (interactive "<c><x>")
   (evil--put count register #f))
+
+(define (evil--reindent-lines text column)
+  "TEXT with its first line at COLUMN and the others as far from it as before; blank lines as they are."
+  (define (width blanks)
+    (let loop ((chars (string->list blanks)) (at 0))
+      (cond ((null? chars) at)
+            ((char=? (car chars) #\tab) (loop (cdr chars) (+ at (- 8 (modulo at 8)))))
+            (else (loop (cdr chars) (+ at 1))))))
+  (let ((change (- column (width (car (regexp-match (regexp "^[ \t]*") text))))))
+    (if (zero? change) text
+        (regexp-replace (regexp "(?<![^\n])([ \t]*)(?=[^ \t\r\n])" "g") text
+                        (lambda (all blanks) (indent--padding 0 (max 0 (+ (width blanks) change))))))))
+
+(define (evil--put-indented count register after?)
+  (if (evil-visual-state?) (evil--visual-put count register (if after? #f #\_) #t)
+      (evil--put count register after? #t)))
+
+(define-command (evil-paste-after-indented count register)
+  "Paste as p does, whole lines with the indentation of this line (]p)."
+  (interactive "<c><x>")
+  (evil--put-indented count register #t))
+
+(define-command (evil-paste-before-indented count register)
+  "Paste as P does, whole lines with the indentation of this line ([p)."
+  (interactive "<c><x>")
+  (evil--put-indented count register #f))
 
 (define (evil--put-cursor-after count register after?)
   (let* ((visual? (evil-visual-state?)) (row (evil--read-put register #t))
@@ -265,13 +293,17 @@
            (evil--put-line-point (point)))
           (else (evil--put-char-point start body)))))
 
-(define (evil--visual-put count register save)
-  "Replace the selection with the text of REGISTER; the replaced text goes to the register SAVE."
+(define (evil--visual-put count register save #!optional indented?)
+  "Replace the selection with the text of REGISTER; the replaced text goes to the register SAVE.
+INDENTED? gives whole lines the indentation of the selection's first line."
   (let* ((target (capture-buffer-edit-target))
          (row (evil--read-put register #t))
-         (text (vector-ref row 0)) (rtype (vector-ref row 1))
+         (rtype (vector-ref row 1))
          (range (evil-visual-range #t))
-         (beg (car range)) (end (cadr range)) (type (caddr range)))
+         (beg (car range)) (end (cadr range)) (type (caddr range))
+         (text (if (and indented? (eq? rtype 'line))
+                   (evil--reindent-lines (vector-ref row 0) (save-excursion (goto-char beg) (current-indentation)))
+                   (vector-ref row 0))))
     (if (or (eq? type 'block) (and (eq? rtype 'block) (not (eq? type 'line))))
         (evil--visual-paste-block beg end type text rtype count target save)
         (evil--visual-put-ordinary beg end type text rtype count target save))))
@@ -287,7 +319,7 @@
   (evil--visual-put count register #\_))
 
 (for-each (lambda (command) (put command 'evil-keep-visual-on-error #t))
-          '(evil-visual-paste evil-visual-paste-keep evil-paste-after-cursor-after evil-paste-before-cursor-after))
+          '(evil-visual-paste evil-visual-paste-keep evil-paste-after-indented evil-paste-before-indented evil-paste-after-cursor-after evil-paste-before-cursor-after))
 
 (define-command (evil-paste-from-register register)
   "Insert the text of REGISTER (C-r in Insert state)."
@@ -298,7 +330,7 @@
     (unless (string=? text "")
       (apply-buffer-edits! (vector (vector at at text)) target))))
 
-(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-paste-after-cursor-after evil-paste-before-cursor-after evil-visual-paste evil-visual-paste-keep evil-paste-from-register))
+(for-each set-command-cooperative! '(evil-paste-after evil-paste-before evil-paste-after-indented evil-paste-before-indented evil-paste-after-cursor-after evil-paste-before-cursor-after evil-visual-paste evil-visual-paste-keep evil-paste-from-register))
 
 (defvar-local evil--report-kind #f)
 

@@ -207,7 +207,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-replace-char evil-replace-region evil-replace-backspace evil-delete-backward-word evil-delete-back-to-indentation
                         evil-upcase evil-downcase evil-invert-char evil-invert-case evil-rot13 evil-increment evil-decrement
                         evil-join evil-join-whitespace evil-join-lines evil-join-lines-whitespace
-                        evil-paste-before evil-paste-after evil-paste-before-cursor-after evil-paste-after-cursor-after
+                        evil-paste-before evil-paste-after evil-paste-before-indented evil-paste-after-indented evil-paste-before-cursor-after evil-paste-after-cursor-after
                         evil-visual-paste evil-visual-paste-keep
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward

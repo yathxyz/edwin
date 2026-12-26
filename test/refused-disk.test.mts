@@ -141,10 +141,10 @@ test('a refused line in a revert does not take the kept text for a binary file',
   c.close();
 });
 test('a refused anchor makes the buffer read-only at once, until there is room again', async () => {
-  const { id } = file('anchor.txt', 'one\n'), c = await client(), o = await c.open(id);
+  const { id } = file('anchor.txt', 'one\n'), c = await client(), o = await c.open(id), told = c.next(m => m.t === 'meta' && m.buf === id && !!m.readOnly);
   next('refuse-line'); const refused = await c.request({ t: 'call', cmd: 'anchor-add', args: [id, 1] });
   assert.equal(refused.code, 'read_only'); assert.match(refused.msg, /ENOSPC/);
-  assert.match(String((await shown(id)).readOnly), /ENOSPC/);
+  const meta = await told; assert.match(String(meta.readOnly), /ENOSPC/); assert.deepEqual(meta.anchors, []);
   assert.equal((await save(c, id)).value?.saved, true);
   assert.equal((await c.edit(id, o.ver!, [[0, '', 'A']])).t, 'ack');
   assert.deepEqual((await c.request({ t: 'call', cmd: 'anchors', args: [id] })).value, []);

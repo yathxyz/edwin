@@ -176,6 +176,8 @@ for (const mode of ['direct', 'gen'] as const) {
     }
     assert.equal(s.E.sel.start, start); assert.equal(s.lines()[4], topLine);
     assert.match(s.Ed.modeLineText?.(s.E.sel) ?? s.L.evalText('(number->string (agent-tree--new (agent-tree--here)))'), /200/);
+    s.L.evalText("(agent-tree-status! \"" + 'x'.repeat(511) + '😀")');
+    assert.match(s.Ed.hooks.modeStatus(s.E.current, null), /x{511}$/, 'a status is cut at a whole character');
     // Nothing new: nothing is asked for again or drawn, but for the running calls when a second has passed.
     for (let i = 0; i < 10 && (i === 0 || s.L.get('agent-tree-written') !== 0); i++) await s.tick();
     assert.equal(s.L.get('agent-tree-written'), 0);

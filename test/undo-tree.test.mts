@@ -66,11 +66,13 @@ test('retains only the last 500 groups and reconstructs the new root', async () 
   assert.equal(await tree.text(b, root.id), 'x'.repeat(50));
   tree.checkout(b, root.id);
   assert.equal(b.text, 'x'.repeat(50));
-  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change; the ones before it are no longer kept/);
+  const beyond = /Already at oldest change; the ones before it are no longer kept/;
+  assert.throws(() => ed.Ed.undoStep(b), beyond);
+  // What a timer writes without a step ends the history before it, also at its oldest step.
+  const unrecorded = () => ed.Ed.runTimer(() => { ed.E.noUndo = true; ed.Ed.editText(b, 0, 0, 'z'); });
+  unrecorded(); assert.throws(() => ed.Ed.undoStep(b), beyond);
   ed.Ed.clearUndo(b); assert.throws(() => ed.Ed.undoStep(b), { message: /Already at oldest change$/ });
-  // What a timer writes without a step ends the history before it.
-  await insert('iy'); ed.Ed.runTimer(() => { ed.E.noUndo = true; ed.Ed.editText(b, 0, 0, 'z'); });
-  assert.throws(() => ed.Ed.undoStep(b), /no longer kept/);
+  await insert('iy'); unrecorded(); assert.throws(() => ed.Ed.undoStep(b), beyond);
 });
 
 test('a same-text replacement preserves the undo parent and both redo branches', async () => {

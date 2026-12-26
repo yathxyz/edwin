@@ -166,6 +166,9 @@
                (goto-char (+ end 1 (string-length prefix)))))
             ((and item (<= p (vector-ref item 4)))
              (md-edit--item-before! item (< p (vector-ref item 4))))
+            ((and (= level 0) (not (markdown-list-continuation #t)) (not (string-null? (md-edit--quote-marks ls))))
+             (let ((marks (md-edit--quote-marks ls)))
+               (md-edit--quote-line! (max p (+ ls (string-length marks))) marks)))
             (else
              (let* ((item (and (= level 0) (markdown-list-continuation #t)))
                     (prefix (cond (item (vector-ref item 0)) ((> level 0) (md-heading-prefix level))

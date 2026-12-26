@@ -478,17 +478,42 @@
     (if (bolp) (and (eobp) (not (bobp)))
         (and from (eolp) (= at (+ from 1))))))
 
-(define (evil--search-position pattern low high origin direction wrap? again?)
-  (define (first-from start from)
+(define (evil--search-position pattern low high origin direction wrap? again? landing)
+  (define (first-from start wrapped?)
     (let ((row (search--first pattern low high start direction)))
-      (if (and row (evil-normal-state?) (evil--search-no-stop? (vector-ref row 0) from))
-          (first-from (+ (vector-ref row 0) direction) from)
+      (if (and row
+               (or (and (evil-normal-state?)
+                        (evil--search-no-stop? (vector-ref row 0) (and again? (not wrapped?) origin)))
+                   ;; When repeated, not a match whose offset leads to where the search began, or behind it.
+                   (and landing (not wrapped?) (<= (* direction (- (landing row) origin)) 0))))
+          (first-from (+ (vector-ref row 0) direction) wrapped?)
           row)))
-  (let ((row (first-from (+ origin direction) (and again? origin))))
+  (let ((row (first-from (+ origin direction) #f)))
     (cond (row (cons row #f))
-          (wrap? (let ((wrapped (first-from (if (positive? direction) low high) #f)))
+          (wrap? (let ((wrapped (first-from (if (positive? direction) low high) #t)))
                    (and wrapped (cons wrapped #t))))
           (else #f))))
+
+(define evil--search-offset-form (regexp "^([esb]?)([-+]?)([0-9]*)$"))
+
+(define (evil--search-offset text)
+  "The offset TEXT of a search as (TYPE . LANDING): the motion's type, and a procedure from a match to its place."
+  (let* ((form (or (regexp-match evil--search-offset-form text)
+                   (user-error "Invalid search offset: ~a (in a pattern, / is \\/)" text)))
+         (sign (caddr form)) (digits (cadddr form))
+         (count (cond ((not (string-null? digits)) (string->number (string-append sign digits)))
+                      ((string=? sign "+") 1) ((string=? sign "-") -1) (else 0)))
+         (low (point-min)) (high (point-max)))
+    (if (string-null? (cadr form))
+        (cons 'line (lambda (row)
+                      (let ((line (+ count (line-number-at-pos (vector-ref row 0)))))
+                        (max low (%absolute-line-position (max 1 (min line (ex--last-line low high))))))))
+        (cons 'inclusive
+              (lambda (row)
+                (let ((start (vector-ref row 0)))
+                  (grapheme-offset-position
+                   (if (string=? (cadr form) "e") (grapheme-start-position (max start (- (vector-ref row 1) 1))) start)
+                   count (if (negative? count) low (max start (- high 1))))))))))
 
 (define (evil--paint-search pattern current)
   ;; Automatic highlights are a bounded sample. A complex/large regexp can
@@ -496,24 +521,39 @@
   (let ((rows (ignore-errors (search--sample pattern (point-min) (point-max) (point-min) 1 256))))
     (search-highlights! (or rows #()) current #f 'evil-ex-search-highlight-all)))
 
-(define (evil--search count query direction remember?)
+(define (evil--search count query direction offset)
+  "Go to the COUNTth match of QUERY, of the last pattern if empty, or to the next one of the last search if #f."
   (let* ((old (evil-search-state)) (text (if (or (not query) (string-null? query)) (vector-ref old 0) query))
+         (place (and (not (string-null? offset)) (evil--search-offset offset)))
+         ;; As in Vim and Evil, only an offset within the line keeps n from finding the same match again.
+         (landing (and place (eq? (car place) 'inclusive) (cdr place)))
          (low (point-min)) (high (point-max)))
     (unless text (user-error "E35: No previous regular expression"))
     (let ((pattern (search-compile text 'vim evil-ex-search-case)) (last #f) (wrapped? #f) (at (point)))
-      (when remember? (evil-search-state text direction))
+      (when query (evil-search-state text direction offset))
       (do ((i (or count 1) (- i 1))) ((<= i 0))
-        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not remember?))))
+        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap (not query) (and (not last) (or (not query) (string-null? query)) landing))))
           (unless candidate (user-error "E486: Pattern not found: ~a" text))
           (set! last (car candidate))
           (set! at (vector-ref last 0))
           (set! wrapped? (or wrapped? (cdr candidate)))))
-      (goto-char at)
+      (goto-char (if (and place last) ((cdr place) last) at))
+      (when place (set! evil-this-type (car place)))
       (evil--paint-search pattern last)
       (message "~a" (if wrapped?
                         (if (positive? direction) "search hit BOTTOM, continuing at TOP" "search hit TOP, continuing at BOTTOM")
-                        (string-append (if (positive? direction) "/" "?") text)))))
+                        (let ((prompt (if (positive? direction) "/" "?")))
+                          (string-append prompt text (if place (string-append prompt offset) "")))))))
   #f)
+
+(define (evil--split-search query direction)
+  "What was typed after / or ? as #(PATTERN OFFSET). Nothing at all is the last pattern with its offset."
+  (if (string-null? query) (vector query (vector-ref (evil-search-state) 2))
+      (evil-ex-delimited-arguments (string-append (if (positive? direction) "/" "?") query) 1)))
+
+(define (evil--search-typed count query direction)
+  (let ((parts (evil--split-search query direction)))
+    (evil--search count (vector-ref parts 0) direction (vector-ref parts 1))))
 
 (define (evil--read-search direction)
   (let ((origin (point)) (window (selected-window)))
@@ -524,7 +564,9 @@
         (search-highlights! #f #f #f #f #t)
         (unless (string-null? text)
           (ignore-errors
-            (let* ((handle (search-compile text 'vim evil-ex-search-case)) (low (point-min)) (high (point-max))
+            (let* ((typed (vector-ref (evil--split-search text direction) 0))
+                   (handle (search-compile (if (string-null? typed) (vector-ref (evil-search-state) 0) typed) 'vim evil-ex-search-case))
+                   (low (point-min)) (high (point-max))
                    (result (search--probe handle low high (+ origin direction) direction 1))
                    (hits (vector-ref result 1))
                    (first (if (and (zero? (vector-length hits)) evil-search-wrap (eq? (vector-ref result 0) 'done))
@@ -536,20 +578,22 @@
      (search-highlights! #f #f window #f #t))))
 
 (evil-define-motion (evil-search-forward count pattern)
-  "Search forward for the Vim regexp PATTERN (/)."
+  "Search forward for the Vim regexp PATTERN (/). An offset may follow it: /RE/e+1 (from the end), /RE/s-1 (start), /RE/2 (lines)."
   (interactive (list (prefix-numeric-value current-prefix-arg) (evil--read-search 1))) #:jump
-  (evil--search count pattern 1 #t))
+  (evil--search-typed count pattern 1))
 (evil-define-motion (evil-search-backward count pattern)
-  "Search backward for the Vim regexp PATTERN (?)."
+  "Search backward for the Vim regexp PATTERN (?). An offset may follow it: ?RE?e+1 (from the end), ?RE?s-1 (start), ?RE?2 (lines)."
   (interactive (list (prefix-numeric-value current-prefix-arg) (evil--read-search -1))) #:jump
-  (evil--search count pattern -1 #t))
+  (evil--search-typed count pattern -1))
 (for-each (lambda (cmd) (put cmd 'input-at-origin #t)) '(evil-search-forward evil-search-backward))
 (evil-define-motion (evil-search-next . counts)
   "Repeat the last search in the same direction (n)." #:jump
-  (evil--search (and (pair? counts) (car counts)) #f (vector-ref (evil-search-state) 1) #f))
+  (let ((last (evil-search-state)))
+    (evil--search (and (pair? counts) (car counts)) #f (vector-ref last 1) (vector-ref last 2))))
 (evil-define-motion (evil-search-previous . counts)
   "Repeat the last search in the other direction (N)." #:jump
-  (evil--search (and (pair? counts) (car counts)) #f (- (vector-ref (evil-search-state) 1)) #f))
+  (let ((last (evil-search-state)))
+    (evil--search (and (pair? counts) (car counts)) #f (- (vector-ref last 1)) (vector-ref last 2))))
 
 (define (evil--search-word count direction #!optional anywhere?)
   (let* ((low (max (point-min) (line-beginning-position))) (high (min (point-max) (line-end-position)))
@@ -558,7 +602,7 @@
     (let ((beg (vector-ref word 0)) (end (vector-ref word 1)))
       (goto-char beg)
       (let ((text (buffer-substring beg end)))
-        (evil--search count (if anywhere? text (string-append "\\<" text "\\>")) direction #t)))))
+        (evil--search count (if anywhere? text (string-append "\\<" text "\\>")) direction "")))))
 
 (evil-define-motion (evil-search-word-forward . counts)
   "Search forward for the word under point (*)." #:jump

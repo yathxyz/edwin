@@ -64,7 +64,7 @@ H.bufferMeta = (b, locals, ver) => {
    blanked, and one-based positions. Fold choices stay here, keyed by span id, so a live publication reapplies them. */
 interface View { frame: object; buffer: EdBuffer; sid: string; epoch: number; tool?: { seq: number; locations: Wire[] }; __print(): string }
 const views = new WeakSet<object>(), PAGE = 64;
-const label = (x: unknown) => oneLine(x).slice(0, 256);
+const label = (x: unknown) => Ed.display.cut(oneLine(x), 256);
 const one = (n: unknown) => (typeof n === 'number' ? n + 1 : false);
 const foldable = (s: Span) => typeof s.foldStart === 'number' && typeof s.foldEnd === 'number';
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);

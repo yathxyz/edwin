@@ -357,7 +357,29 @@ sc.surround = surroundChar;
 sc.R = async () => { const [b, e, t] = await readRange(); return [b + 1, e + 1, intern(t)]; };
 sc.r = async () => { const [b, e] = await readRange(); return [b + 1, e + 1]; };
 sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
-sc.f = sc.a;
+/* In a file name % is this buffer's file and # the last one's, with Vim's modifiers :p :h :t :r :e; \% and \# are the characters. */
+sc.f = async () => {
+  const arg = E.ex?.arg;
+  if (!arg || arg[0] === '!') return [arg || false];
+  return [arg.replace(/\\([%#])|([%#])((?::[phtre])*)/g, (_, plain: string | undefined, mark: string, modifiers: string) => {
+    if (plain) return plain;
+    const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false, file = b && b.file;
+    if (!file) return signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
+    return (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, file);
+  })];
+};
+function modifiedName(name: string, modifier: string) {
+  const tail = name.slice(name.lastIndexOf('/') + 1), parts = tail.split(/(?<=[^.].*)\./s);
+  switch (modifier) {
+    case ':p': return name;
+    case ':h': return H.remoteFiles?.isPath(name) ? H.remoteFiles.parent(name) : name === tail ? '.' : name.slice(0, -tail.length - 1) || '/';
+    case ':t': return tail;
+    case ':r': return parts.length > 1 ? name.slice(0, -parts.at(-1)!.length - 1) : name;
+    default: return parts.slice(1).slice(-modifier.length / 2).join('.'); // one :e is the last extension, :e:e the last two
+  }
+}
+/* A file to show: # by itself is the last buffer, which may be a page without a file. */
+sc.F = async () => E.ex?.arg === '#' ? [L.call('%last-file-buffer', []) || signal('user-error', 'E23: No alternate file')] : sc.f();
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];
 sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
