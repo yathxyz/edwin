@@ -29,6 +29,12 @@ const CAUSES: Record<string, Row[]> = {
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · u', 'xAz⏎‸cd⏎ef⏎'],
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · C-r', 'xAz⏎dz‸y⏎ef⏎'],
   ],
+  'a count or a register among the keys of :g … :norm is for one command on one line': [
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x RET', 'obar⏎obar⏎‸obar⏎'],
+    ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x x RET', 'bar⏎bar⏎‸bar⏎'],
+    ['‸a b c d⏎a b c d⏎', ': g / a / n o r m SPC 3 l x RET', 'a bc d⏎a b‸c d⏎'],
+    ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC " a x l x RET', 'obar⏎o‸bar⏎', { register: ['a', ['f', 'char']] }],
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],
@@ -806,6 +812,40 @@ for (const [cause, rows] of Object.entries(CAUSES)) {
     assert.equal(wrong.length, 0, `${wrong.length} of ${rows.length} rows differ\n${wrong.join('\n')}`);
   });
 }
+
+test('the keys of :g … :norm do on each line what they do when typed there', async () => {
+  const LINE = 'foo a1 b(c d) e f g h i j k l m n o p q r s t u v w x y z\n', TEXT = `${LINE}  keep\n`.repeat(4), wrong: string[] = [];
+  let MACRO = '';
+  const start = async () => {
+    await run(['‸xy', '~', '']); // the change . repeats until there is another
+    const b = E.current; b.text = TEXT; b.pt = 0; Ed.clearUndo(b);
+    E.registers = { q: { text: MACRO, type: 'char' }, z: { text: 'Z', type: 'char' } };
+    return b;
+  };
+  const registers = () => JSON.stringify(Object.entries(E.registers).filter(([, r]: Edwin) => r).map(([k, r]: Edwin) => [k, r.text, r.type]).sort());
+  for (const [typed, macro = ''] of [
+    ['2dw'], ['d2w'], ['2d3w'], ['12x'], ['10x'], ['x10x'], ['"add'], ['"a2dd'], ['2"add'], ['dd'], ['"adwdw'], ['"ayw"aP'], ['"Ayw'],
+    ['x3.'], ['2x.'], ['2x3.'], ['d2w.'], ['d2w3.'], ['"adw.'], ['2"adw3.'], ['ihi\x1b2.'], ['3.'],
+    ['@q', '2x'], ['2@q', '2x'], ['3@qx', '2x'], ['@qx', 'd2w'], ['2@q', '2d2w'], ['2@q', '"ayw2w"aP'], ['@q2@@', '2x'], ['@q', '2"add'], ['2@q3.', '2x'],
+    ['2ihi\x1bx'], ['3Aq\x1b'], ['2rz'], ['3~'], ['g~2w'], ['2gUw'], ['c2wX\x1bx'], ['2cwX\x1bx'], ['2J'], ['J'], ['2>>'], ['>2>'],
+    ['2fc'], ['d2f x'], ['2t x'], ['2f 3;x'], ['5|x'], ['3wx'], ['3w2bx'], ['0x'], ['20|x'], ['v2ld'], ['v2l"ad'], ['V"ay'], ['wv2wd'], ['2wdiw'], ['2wdiw.'],
+    ['fc"zP'], ['3"zp'], ['"zyl3p'], ['w2\x01'], ['w3\x18x'], ['2yy'], ['"a2yy"aP'], ['D'], ['w2D'], ['2C!\x1b'], ['3clz\x1bx'], ['S!\x1b'], ['2X'], ['5l2X'],
+    ['fcdi('], ['2w"adib"aP'], ['"_2dwx'], ['g_x'], ['3w2gex'], ['3u'], ['2x\x1bx'], ['2\x1bx'], ['"a\x1bx'],
+  ] as [string, string?][]) {
+    MACRO = macro;
+    const typedText = await start(), marks: Edwin[] = [];
+    for (let at = 0; at >= 0; at = TEXT.indexOf('foo', at + 1)) marks.push(new Ed.Marker(null, null).set(typedText, at));
+    for (const m of marks) {
+      typedText.pt = m.pos;
+      for (const ch of `${typed}\x1b`) await keys(ch === '\x1b' ? 'ESC' : ch === ' ' ? 'SPC' : ch < ' ' ? `C-${String.fromCharCode(ch.charCodeAt(0) + 96)}` : ch);
+    }
+    const want = typedText.text, held = registers(), b = await start();
+    await keys(':'); Ed.insertText(E.minibuf, `g/foo/norm ${typed}`); await keys('RET');
+    if (b.text !== want || registers() !== held || E.countStr || E.register || E.prefixArg !== null)
+      wrong.push(`${JSON.stringify([typed, macro])} ${E.echo}\n  typed ${JSON.stringify(want)} ${held}\n  :g    ${JSON.stringify(b.text)} ${registers()}`);
+  }
+  assert.equal(wrong.length, 0, `${wrong.length} differ\n${wrong.join('\n')}`);
+});
 
 test('n with one match, at the end of the line the cursor is on, goes round to it', async () => {
   const [seen] = await run(['a‸b', '/ $ RET · n', 'a‸b']);

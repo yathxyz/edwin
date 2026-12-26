@@ -7689,6 +7689,7 @@ async function replayKeysCommand(def: SchemeValue, keys?: string) {
   E.lastCommand = E.thisCommand;
   if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
   hooks.clampPoint?.(d.draft);
+  hooks.replayCommand?.();
 }
 async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, guard?: () => void) {
   const { source, view, window } = t;

@@ -1,5 +1,10 @@
 # Edwin release highlights
 
+## 0.34.1
+
+- `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line, without a message;
+  `u` brought it back. The register of `"ax` went on to the next command in the same way.
+
 ## 0.34.0
 
 **Undo**
