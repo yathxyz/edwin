@@ -15,6 +15,8 @@
 ;;   <%>  the same, by default the whole buffer
 ;;   <%?> the same, by default #f and #f
 ;;   <a>  the ex argument            <!>  #t after a !
+;;   <f>  the ex argument as a file name, with % and # expanded
+;;   <F>  the same, or for # by itself the last file's buffer
 ;;
 ;; TYPE is exclusive, inclusive, line or block.  BEG and END are
 ;; already adjusted, so the text is always (buffer-substring BEG END).
@@ -1458,22 +1460,26 @@ Type :q! to explicitly discard unsaved changes."
   (other-window 1)
   (set-window-buffer (selected-window) (get-buffer-create (generate-new-buffer-name "*new*"))))
 
+(define (evil--show-file file)
+  "Show FILE, a file name or a buffer."
+  (if (bufferp file) (switch-to-buffer file) (find-file file)))
+
 (evil-define-command (evil-window-split-file file)
   "Split the window below; show FILE in the new one (:sp)."
   #:no-repeat
-  (interactive "<f>")
+  (interactive "<F>")
   (select-window (split-window-below))
   (other-window 1)
-  (when file (find-file file)))
+  (when file (evil--show-file file)))
 (set-procedure-property! evil-window-split-file 'evil-ex-complete 'file)
 
 (evil-define-command (evil-window-vsplit-file file)
   "Split the window to the right; show FILE in the new one (:vs)."
   #:no-repeat
-  (interactive "<f>")
+  (interactive "<F>")
   (select-window (split-window-right))
   (other-window 1)
-  (when file (find-file file)))
+  (when file (evil--show-file file)))
 (set-procedure-property! evil-window-vsplit-file 'evil-ex-complete 'file)
 
 (evil-define-command (evil-window-close-others)
@@ -1540,9 +1546,8 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (evil-define-command (evil-edit file force)
   "Visit FILE (:e), or with # the last file.  With no FILE, reload this buffer's file; :e! drops changes."
   #:no-repeat
-  (interactive "<f><!>")
-  (cond ((equal? file "#") (evil-switch-to-last-file))
-        (file (find-file file))
+  (interactive "<F><!>")
+  (cond (file (evil--show-file file))
         ((not (buffer-file-name)) (user-error "E32: No file name"))
         ((and (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
@@ -1562,10 +1567,15 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (interactive "<f>")
   (unless file (user-error "E32: No file name"))
   (end-of-line)
-  (insert "\n")
-  (insert-file-contents file)
-  (evil--first-non-blank))
+  (let ((size (call-with-editor-io insert-file-contents file)))
+    (when (> size 0)
+      ;; The line break after point ends the last line read.
+      (when (eqv? (char-before (+ (point) size)) #\newline)
+        (delete-region (+ (point) size -1) (+ (point) size)))
+      (insert "\n")
+      (evil--first-non-blank))))
 (set-procedure-property! evil-read 'evil-ex-complete 'file)
+(set-command-cooperative! 'evil-read)
 
 (evil-define-command (evil-source file)
   "Evaluate FILE, or this buffer (:so)."
@@ -1579,13 +1589,16 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   #:no-repeat
   (switch-to-buffer (generate-new-buffer-name "*new*")))
 
+(define (evil--buffer-named name)
+  (or (get-buffer name) (and (string=? name "#") (%last-file-buffer))))
+
 (evil-define-command (evil-buffer name)
-  "Show the buffer whose name contains NAME (:b)."
+  "Show the buffer whose name contains NAME, or with # the last file (:b)."
   #:no-repeat
   (interactive "<a>")
   (if (not name)
       (message "\"~a\"" (buffer-name))
-      (let ((exact (get-buffer name)))
+      (let ((exact (evil--buffer-named name)))
         (if exact
             (switch-to-buffer exact)
             (let ((matches (filter (lambda (b) (string-contains (buffer-name b) name)) (buffer-list))))
@@ -1595,10 +1608,10 @@ Nothing is saved: git and other callers read the status as \"abort\"."
 (set-procedure-property! evil-buffer 'evil-ex-complete 'buffer)
 
 (evil-define-command (evil-delete-buffer name force)
-  "Kill the buffer NAME, or this one (:bd).  :bd! drops unsaved changes."
+  "Kill the buffer NAME, # for the last file, or this one (:bd).  :bd! drops unsaved changes."
   #:no-repeat
   (interactive "<a><!>")
-  (let ((b (if name (get-buffer name) (current-buffer))))
+  (let ((b (if name (evil--buffer-named name) (current-buffer))))
     (unless b (user-error "E94: No matching buffer for ~a" name))
     (when (and (not force) (buffer-modified? b) (buffer-file-name b))
       (user-error "E89: No write since last change for buffer \"~a\" (add ! to override)" (buffer-name b)))
@@ -1690,7 +1703,9 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
          :tabprevious [count]  :tabfirst  :tablast  :tabmove [number]
          :tabrename [name]  :tabundo
 
-EX       :w [file]  :w !cmd  :q[!]  :wq  :x  :e file  :e!  :e #  :sav file
+EX       :w [file]  :w !cmd  :q[!]  :wq  :x  :e file  :e!  :sav file
+         # is the last file and % this one: :e #  :vs #  :b #  :e %:h/new
+         (:p full name  :h directory  :t name  :r no extension  :e extension)
          :r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;

@@ -45,6 +45,33 @@ test('C-^, C-6 and :e # go to the last file, past lists; with none there is E23'
   assert.equal(files.exists(files.resolve('#')), false);
 });
 
+test('# is the last file and % this one in a file argument, with modifiers; \\# and \\% are the characters', async () => {
+  const one = open('one.tar.gz', 'one\n'), two = open('two.txt', 'two\n'), only = E.sel;
+  const at = (name: string) => files.resolve(name), split = async (line: string) => { await type(`:${line}\n`); const b = E.current; Ed.deleteOtherWindows(only); Ed.setWindowBuffer(two); return b; };
+  Ed.setWindowBuffer(one); Ed.setWindowBuffer(two);
+  for (const line of ['sp #', 'sp#', 'vs #', 'e #', 'b #', 'b#']) assert.equal(await split(line), one, line);
+  assert.equal(files.exists(at('#')), false);
+  mkdirSync(at('sub'), { recursive: true });
+  for (const [arg, name] of [['%', 'two.txt'], ['%:p', 'two.txt'], ['%:h/sub/new.txt', 'sub/new.txt'], ['%:r.md', 'two.md'], ['%:h/x-%:t', 'x-two.txt'], ['%:h/%:e', 'txt'],
+    ['#:r', 'one.tar'], ['#:r:r', 'one'], ['%:h/#:e', 'gz'], ['%:h/#:e:e', 'tar.gz'], ['%:h/#:t:r', 'one.tar'],
+    ['%:h/50\\%', '50%'], ['%:h/\\#a', '#a']]) {
+    assert.equal((await split(`e ${arg}`)).file, at(name), arg);
+    Ed.setWindowBuffer(one); Ed.setWindowBuffer(two);
+  }
+  await type(':w %:r.bak\n'); assert.equal(readFileSync(at('two.bak'), 'utf8'), 'two\n', E.echo);
+  await keys('G'); await type(':r #\n'); assert.equal(two.text, 'two\none\n', E.echo); await keys('u');
+  await type(':r none.txt\n'); assert.match(E.echo, /^E484/); assert.equal(two.text, 'two\n');
+  // A page has no file name, but # by itself shows it.
+  const page = Ed.getBufferCreate('a page'); Ed.setWindowBuffer(page); Ed.setWindowBuffer(two);
+  assert.equal(await split('vs #'), page);
+  Ed.setWindowBuffer(page); Ed.setWindowBuffer(two);
+  await type(':w #\n'); assert.match(E.echo, /^E194/);
+  Ed.setWindowBuffer(page); await type(':e %:h/x\n'); assert.match(E.echo, /^E499/); assert.equal(E.current, page);
+  // Completion offers the escaped name.
+  open('100%', 'all\n'); Ed.setWindowBuffer(two);
+  await type(`:e ${files.cwd}/100`); await keys('TAB RET'); assert.equal(E.current.file, at('100%'), E.echo);
+});
+
 test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {
   mkdirSync(files.resolve('src'));
   writeFileSync(files.resolve('src/part.h'), 'beside\n'); writeFileSync(files.resolve('top.txt'), 'top\n');

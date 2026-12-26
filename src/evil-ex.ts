@@ -333,7 +333,7 @@ function exCompleter(text: string) {
   if (!e) return [];
   const kind = L.prop(e.cmd, 'evil-ex-complete');
   let items: string[] = [];
-  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!));
+  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&'));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
   else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
