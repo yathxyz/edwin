@@ -203,6 +203,16 @@ test('RET and M-RET in a quote go on with it; RET on an empty line of it leaves 
   pageAt('> fo|o\n', 'normal'); await ed.keys('M-RET'); assert.equal(marked(), '> foo\n> |\n');
 });
 
+test('RET, TAB and S-TAB have their Markdown commands with Evil off too', async () => {
+  pageAt('- foo|\n', 'emacs'); ev('(evil-mode -1)');
+  try {
+    await ed.keys('RET'); assert.equal(marked(), '- foo\n- |\n');
+    await ed.keys('TAB'); assert.equal(ed.text(), '- foo\n  - \n');
+    pageAt('# A|\nbody\n', 'emacs'); await ed.keys('S-TAB');
+    assert.equal(ev('this-command')?.name ?? ed.E.lastCommand, 'markdown-global-cycle');
+  } finally { ev('(evil-mode 1)'); }
+});
+
 test('a new item above leaves point alone in a read-only buffer and takes the line ending of its line', async () => {
   for (const key of ['RET', 'M-RET']) {
     pageAt('1. |foo\r\n'); await ed.keys(key); assert.equal(marked(), '1. \r\n2. |foo\r\n');

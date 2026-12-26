@@ -153,10 +153,6 @@ a URL or [label](target) as a Markdown link."
   "RET" 'markdown-outline-enter
   "TAB" 'markdown-insert-tab
   "S-TAB" 'markdown-outdent-list)
-(evil-define-key 'emacs 'markdown-mode
-  "RET" 'markdown-outline-enter
-  "TAB" 'markdown-tab
-  "S-TAB" 'markdown-global-cycle)
 (evil-define-key '(normal motion) 'markdown-mode
   "RET" 'markdown-ret
   "TAB" 'markdown-tab
@@ -178,6 +174,9 @@ a URL or [label](target) as a Markdown link."
   ">" 'evil-markdown-demote "<" 'evil-markdown-promote)
 (evil-define-key 'visual 'markdown-mode
   "TAB" 'markdown-insert-tab "S-TAB" 'markdown-outdent-list)
+(define-key markdown-mode-map "RET" 'markdown-outline-enter)
+(define-key markdown-mode-map "TAB" 'markdown-tab)
+(define-key markdown-mode-map "S-TAB" 'markdown-global-cycle)
 (define-key markdown-mode-map "M-RET" 'markdown-meta-return)
 (define-key markdown-mode-map "C-RET" 'markdown-meta-return)
 (define-key markdown-mode-map "M-<left>" 'markdown-promote-subtree)
