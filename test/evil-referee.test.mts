@@ -66,6 +66,18 @@ const CAUSES: Record<string, Row[]> = {
     ['‸one⏎two⏎x⏎', '" a v j d · " 1 p', 'w‸one⏎to⏎x⏎'],
     ['‸one⏎two⏎x⏎', '" _ d d · " 1 p', '‸two⏎x⏎'],
   ],
+  '~ changes one letter into one letter': [
+    ['‸ß x⏎', '~', 'ẞ‸ x⏎'],
+    ['‸ẞ x⏎', '~', 'ß‸ x⏎'],
+    ['‸straße x⏎', 'g ~ i w', '‸STRAẞE x⏎'],
+    ['‸straße x⏎', 'v e ~', '‸STRAẞE x⏎'],
+    ['‸ß⏎ß⏎', 'C-v j ~', '‸ẞ⏎ẞ⏎'],
+    ['‸ßß x⏎', '2 ~', 'ẞẞ‸ x⏎'],
+    ['‸ﬁx⏎', '~', 'ﬁ‸x⏎'],
+    ['‸ŉx⏎', '~', 'ŉ‸x⏎'],
+    ['‸ᾳx⏎', '~', 'ᾼ‸x⏎'],
+    ['‸𐐨x⏎', '~', '𐐀‸x⏎'],
+  ],
   'C-o : norm goes back to inserting (Neovim; Evil stays in Normal state)': [
     ['‸abc def⏎', 'A C-o : n o r m SPC x RET z ESC', 'abc de‸z⏎'],
     ['‸abc def⏎', 'R C-o : n o r m SPC w x RET z ESC', 'abc ‸zf⏎'],

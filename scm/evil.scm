@@ -134,7 +134,16 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                             (min (point-max) (+ 1 (line-end-position)))))))
 
 (define (evil--invert-char-case c)
-  (if (char-upper-case? c) (string-downcase (string c)) (string-upcase (string c))))
+  "C in the other case, one letter for one, as in Vim: ß gives ẞ, not SS, and a letter with no such form stays."
+  (if (char-upper-case? c)
+      (string-downcase (string c))
+      (let ((up (string-upcase (string c))) (n (char->integer c)))
+        (if (= (string-length up) (string-length (string c)))
+            up
+            ;; ẞ, and the Greek capitals with iota, which stand 8 or 9 after the small letters
+            (string (or (find (lambda (capital) (equal? (string-downcase (string capital)) (string c)))
+                              (map integer->char (list #x1E9E (+ n 8) (+ n 9))))
+                        c))))))
 
 (define (evil--rot13-char c)
   (let ((n (char->integer c)))
