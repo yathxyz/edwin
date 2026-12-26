@@ -25,7 +25,7 @@
 - `%` and `#` in the file name of an Ex command are this file and the last one, with `:p :h :t :r :e`. Write `\%` and `\#` for the characters.
 - `C-v` in Insert state and after `:` and `/` inserts the next key as a character, `ESC` and `C-o` too, so `:%norm A;` can go on after an `ESC`.
   A browser keeps `C-v` for pasting; `C-q` does the same. In Normal state `C-q` selects a block, as `C-v` does.
-- `C-g` stops a macro that never ends, such as one that runs itself. It blocked the page or window, with the text in it.
+- `C-g` stops a macro that never ends, such as one that runs itself, also in `:norm` and `:g/…/norm`. It blocked the page or window, with the text in it.
 - `C-o @a` and `C-o .` in Insert state run the whole macro or change, then go on inserting; the keys after the first were typed into the text.
   `C-o` works among the keys of `:norm` too.
 - `@@` after `@b` with an empty register `b` runs `b` once it is recorded.

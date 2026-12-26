@@ -968,6 +968,7 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
    Insert state comes back after the last. Each entry is such a command still typing. */
 const typedRuns: { buffer: EdBuffer; left: NonNullable<NonNullable<EdState['ins']>['left']>; onLine?: boolean }[] = [];
 const INSERT_AGAIN = '<cmd:evil--insert-again>';
+let lastTyped: SchemeValue = false; // the last command before it
 /* Called by a command before it queues its keys. */
 function typeAsOneCommand() {
   if (E.oneShot !== 2) return;
@@ -978,7 +979,7 @@ function typeAsOneCommand() {
 }
 CMD('evil--insert-again', '', '', 'Return to Insert state after the keys that one Normal-state command typed.', () => {
   const b = cur(), run = typedRuns.at(-1);
-  if (!run || run.buffer !== b || stateOf(b) !== 'normal') return false;
+  if (!run || run.buffer !== b || stateOf(b) !== 'normal') return false; // settleOneShot ends the session
   // An insertion among the keys ended the one that C-o left.
   E.ins ??= { buffer: b, count: 1, prefix: [], keys: [], replaying: false, finish: null, replaced: [], indented: null, left: null };
   const line = lineNo(b.rope, b.pt);
@@ -1049,6 +1050,8 @@ CMD('quoted-insert', async () => {
   return false;
 });
 
+put('quoted-insert', 'input-at-origin', true);
+
 /* ---------- keys typed: counts, registers, dot repeat, macros ---------- */
 const KEY2CH: Record<string, string | undefined> = { SPC: ' ', RET: '\n', TAB: '\t', ESC: '\x1b', DEL: '\x7f' };
 function keysToText(keys: string[]) { return keys.map(k => KEY2CH[k] ?? (/^C-[a-z]$/.test(k) ? String.fromCharCode(k.charCodeAt(2) - 96) : [...k].length === 1 ? k : `<${k}>`)).join(''); }
@@ -1106,6 +1109,7 @@ H.inSession = b => { const st = stateOf(b); return st === 'insert' || st === 're
    in postCommand, after all positions have been saved. */
 H.cursorPostPoint = (def, b) => {
   if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins?.left) return false;
+  if (def === intern('evil--insert-again')) def = lastTyped;
   if (truthy(get(def, 'evil-motion-type'))) clampNormal(b);
   const { left } = E.ins, end = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
   if (def === intern('evil-end-of-line')) b.pt = end;
@@ -1247,24 +1251,36 @@ function settleDot(failed: boolean) {
 }
 /* After a command: C-o waits for the next one, or the one it waited for is over and Insert state comes back. */
 function settleOneShot(def: SchemeValue, b: EdBuffer) {
-  if (def === intern('evil--insert-again')) typedRuns.pop();
-  if (E.oneShot === 1) E.oneShot = 2;
-  else if (E.oneShot === 2) {
+  const again = def === intern('evil--insert-again');
+  if (again) typedRuns.pop(); else lastTyped = def;
+  if (E.oneShot === 1) { E.oneShot = 2; return; }
+  if (E.oneShot === 2) {
     const cb = E.current;
     if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
     E.oneShot = 0;
-  }
+  } else if (!again) return;
+  if (!typedRuns.length) endLeftInsert();
 }
+/* C-o left an insertion to which nothing comes back: its command went to another buffer, say. */
+function endLeftInsert() { if (E.ins && !H.inSession!(E.ins.buffer)) cancelInsert(); }
+H.replayEnded = () => {
+  if (!typedRuns.length) return false;
+  const back = typedRuns[0].buffer === cur();
+  typedRuns.length = back ? 1 : 0; E.oneShot = 0;
+  if (back) Ed.unreadKeys([INSERT_AGAIN]); else endLeftInsert();
+  return back;
+};
 let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
 /* Type the keys of :normal: they are changes of their own, an insertion they leave open ends as with ESC, and a count or
    a register they leave without a command is forgotten. */
 async function typeNormally(keys: string[]) {
-  const outer = E.dotCand, depth = normalDepth, { countStr, register, prefixArg, oneShot } = E, runs = typedRuns.splice(0);
-  E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null; E.oneShot = 0;
+  const outer = E.dotCand, depth = normalDepth, { countStr, register, prefixArg, oneShot, ins } = E, runs = typedRuns.splice(0);
+  E.ins = null; E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null; E.oneShot = 0;
   try {
     await Ed.executeKeys(keys);
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
   } finally {
+    cancelInsert(); E.ins = ins; // one that failed keys left
     E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; E.oneShot = oneShot;
     typedRuns.splice(0, Infinity, ...runs);
   }
@@ -1535,7 +1551,7 @@ function insideLetter(t: EdText, p: number) {
   const code = t.charCodeAt(p);
   if (code < 0x300 || p === 0 || t.charCodeAt(p - 1) === 10) return false;
   if (code >= 0xdc00 && code < 0xe000) { const lead = t.charCodeAt(p - 1); return lead >= 0xd800 && lead < 0xdc00; }
-  return /^\p{M}/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
+  return /^[\p{M}ﾞﾟ]/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
 }
 /* From P toward LIMIT, the end of the run of one kind of letters beside P. */
 function runBoundary(t: EdText, p: number, limit: number, big: boolean) {
@@ -1935,7 +1951,8 @@ D('evil--block-overwrite', 'BEG END CHAR', 'The block from BEG to END filled wit
     for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(a, z))) {
       const next = scanCells(segment, 0, segment.length, col, Infinity)[1];
       const covered = Math.min(next, c2 + 1) - Math.max(col, c1);
-      out += ch.repeat(ch === '\n' ? 1 : Math.max(1, Math.floor(covered / cells))) + ' '.repeat(Math.max(0, next - c2 - 1));
+      const n = Math.max(1, Math.floor(covered / cells));
+      out += (ch === '\n' ? ch : ch.repeat(n) + ' '.repeat(Math.max(0, covered - n * cells))) + ' '.repeat(Math.max(0, next - c2 - 1));
       col = next;
     }
     return [a + 1, z + 1, out];

@@ -3090,7 +3090,7 @@ function nextStep() { return E.cmdSeq = steps = Math.max(steps, E.cmdSeq) + 1; }
    before the next command, or when the history is used. */
 function beginSideEdit(b: EdBuffer) {
   if (b.shared || sideUndo.get(b)?.timer === timerActive) return;
-  if (timerActive) { if (E.suppressUndo) return; }
+  if (timerActive) { if (E.suppressUndo && cursorUndoScope.has(b)) return; }
   else if (E.editOrigin !== 'local' || cursorUndoScope.has(b) || !b.file && !(b as Buffer)._history?.tree) return;
   else if (!E.running && b.pendingUndo) return; // a part of the insertion
   // Close any pending Insert group before this first edit, not on a read-only tick.
@@ -5772,7 +5772,7 @@ function keyTurn(): EdKeyTurn | null {
       if (turn.over) return;
       if (turn.frame !== FS()) return endKeyTurn(thread); // as an open prompt quits when another frame is selected
       grant.resolve();
-      try { await waitForCommand(over.promise, thread); }
+      try { await waitForCommand(over.promise, thread, Infinity); }
       catch { hooks.interruptEvaluation?.(); }
     });
   }
@@ -5949,11 +5949,13 @@ function takeCommandInterrupt(state: SchemeThreadState) {
   globalThis.Ed.cancelLifecycleTask?.(state);
   return commandInterrupted();
 }
-async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState, input?: InputTarget) {
+/* LOOPS: of keys, running when the command began. C-g ends one that the command waits for (nextKey), and with it the
+   command: a command that did not wait for the end of its keys would leave them to type in another text. */
+async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState, loops: number, input?: InputTarget) {
   if (state.inCommandQuitCleanup) return pending;
   const { promise, reject } = Promise.withResolvers<never>();
   const owner = state.viewFrame ?? FS();
-  const acceptsQuit = () => !owner.mini && owner.prompt === null && (!input || input());
+  const acceptsQuit = () => keyLoops <= loops && !owner.mini && owner.prompt === null && (!input || input());
   let interrupted = false;
   const quit = () => {
     // Recursive readers own input, including C-g, while their prompt is open.
@@ -6009,12 +6011,27 @@ function nextReplayedKey() {
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 /* Keys typed again would keep the input backend waiting until the last one: a macro that runs itself has none. */
 const REPLAY_TURN = 100; // ms
-let inputTurn = 0, quitReplay = false; // when the backend last had a turn, and whether C-g came in it
+let keyLoops = 0; // of executeKeys
+let inputTurn = 0; // when the backend last had a turn
+let endReplay: 'quit' | 'moved' | undefined; // what came in it: C-g, or another window or buffer
+const queuedQuit = () => queue.findIndex(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === FS());
 async function replayTurn() {
+  const generation = selectionGeneration;
   E.running++;
   try { await yieldCommand(); } finally { E.running--; }
   inputTurn = performance.now();
-  quitReplay = queue.some(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === FS());
+  endReplay = queuedQuit() >= 0 ? 'quit' : generation !== selectionGeneration ? 'moved' : undefined;
+}
+/* All loops of replayed keys have ended. C-g takes with it what was typed before it, and is then a key as any other,
+   unless the macro is to go back to an insertion. */
+function finishReplay() {
+  const typed = endReplay === 'quit' ? queuedQuit() : 0;
+  for (let i = typed - 1; i >= 0; i--) if (queue[i].real && (queue[i].frame ?? E.implicit) === FS()) queue.splice(i, 1);
+  flushReplay();
+  const back = !!hooks.replayEnded?.();
+  if (endReplay === 'moved') message('Keys of the macro cancelled: its window changed');
+  else if (back && takeQueuedQuit()) message('Quit');
+  endReplay = undefined;
 }
 type KeyReadOpts = { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
@@ -6057,14 +6074,10 @@ async function nextKey(opts?: KeyReadOpts) {
     if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
-    if (opts?.commands && queued?.real === false && queued.k !== SENTINEL && !editReplay) {
+    if (endReplay && opts?.topLevel) { finishReplay(); continue; }
+    if (opts?.commands && queued?.real === false && queued.k !== SENTINEL) {
+      if (endReplay) signal('quit'); // the command loop, outside of all others, finishes it
       if (performance.now() - inputTurn > REPLAY_TURN) { await replayTurn(); continue; }
-      if (quitReplay) {
-        // C-g stays for the command loop, so that every loop within it ends.
-        if (!opts.topLevel) signal('quit');
-        quitReplay = false; flushReplay();
-        continue;
-      }
     }
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       if (queued.frame !== undefined && queued.frame !== E.frame) {
@@ -6112,7 +6125,7 @@ async function nextKey(opts?: KeyReadOpts) {
       check?.(it.k);
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
-      if (it.real) { inputTurn = performance.now(); quitReplay = false; }
+      if (it.real) inputTurn = performance.now();
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
       return opts?.commands && it.clipboard ? it.clipboard : it.k;
@@ -6612,6 +6625,7 @@ async function driveCommandThread(state: SchemeThreadState, f: SchemeProcedure, 
   const input = owner ? undefined : commandInput;
   const replay = !owner && inBufferEditPlan() ? editReplay : undefined;
   replay?.threads.add(state);
+  const loops = keyLoops;
   let resumed = false, inputFailure: unknown;
   for (;;) {
     if (!inputFailure) try {
@@ -6665,7 +6679,7 @@ async function driveCommandThread(state: SchemeThreadState, f: SchemeProcedure, 
       const window = projection && captureListWindow(projection), point = projection?.pt,
         occurrence = projection?.excerptList && listOccurrence(projection)?.id, excerpt = projection?.excerpt;
       try {
-        value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false;
+        value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, loops, input)); rejected = false;
         if (projection && window?.() && E.current === projection && point === projection.pt && excerpt === projection.excerpt &&
             (!projection.excerptList || listOccurrence(projection)?.id === occurrence)) check = pendingFenceInput();
       }
@@ -8105,7 +8119,7 @@ async function commandLoop() {
 /* Run KEYS as if typed, in a nested loop, and return when they are used up (for :normal). */
 async function executeKeys(keys: string[]) {
   const replay = inBufferEditPlan() ? editReplay : undefined;
-  pushSentinel(keys);
+  pushSentinel(keys); keyLoops++;
   const opts: KeyReadOpts & { commands: true } = { as: LOOP_READER, sentinel: true, commands: true };
   E.depth++;
   try {
@@ -8125,7 +8139,7 @@ async function executeKeys(keys: string[]) {
       while (queue.length && !queue[0].real && queue.shift()!.k !== SENTINEL) { /* discard unused replay */ }
     }
     throw e;
-  } finally { E.depth--; }
+  } finally { E.depth--; keyLoops--; }
 }
 
 const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();

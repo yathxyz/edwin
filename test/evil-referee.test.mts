@@ -145,11 +145,14 @@ const CAUSES: Record<string, Row[]> = {
   'a letter of two units, or with a combining mark, is one letter of its word': [
     ['‸𠮷野家 x⏎', 'd i w', '‸ x⏎'],
     ['‸か́な漢 x⏎', 'd i w', '‸漢 x⏎'],
+    ['‸カﾞナ x⏎', 'd i w', '‸ x⏎'],
+    ['カﾞナ‸ x⏎', 'b', '‸カﾞナ x⏎'],
     ['‸é́a x⏎', 'd i w', '‸ x⏎'],
   ],
   'visual block: r over a tab or a wide letter fills its width, and what stands beside the block keeps its column': [
     ['‸a⇥b⏎cdefghijkl⏎', 'l C-v r x', 'a‸xxxxxxxb⏎cdefghijkl⏎'],
     ['‸a漢b⏎cdef⏎', 'l C-v r x', 'a‸xxb⏎cdef⏎'],
+    ['‸a⇥b⏎cd⏎', 'l C-v r 界', 'a‸界界界 b⏎cd⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j l r x', 'ab‸xxefghijkl⏎a xx    b⏎abxxefghijkl⏎'],
     ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x · .', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
