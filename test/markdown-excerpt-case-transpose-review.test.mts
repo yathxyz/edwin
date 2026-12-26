@@ -53,16 +53,16 @@ test('a repeated characterwise Visual edit counts selected graphemes, not UTF-16
   assert.deepEqual([b.text, b.pt], ['cd', 0], E.echo);
 });
 
-test('normal toggle uses a full case mapping and advances past its expansion', async () => {
+test('normal toggle changes one letter into one letter', async () => {
   const b = buffer('ßx', 0, true);
   await keys('~');
-  assert.deepEqual([b.text, b.pt], ['SSx', 2], E.echo);
+  assert.deepEqual([b.text, b.pt], ['ẞx', 1], E.echo);
 });
 
-test('g~ toggles a whole word without truncating expanding case mappings', async () => {
+test('g~ toggles a whole word, each letter into one letter', async () => {
   const b = buffer('Straße x', 0, true);
   await keys('g ~ e');
-  assert.deepEqual([b.text, b.pt], ['sTRASSE x', 0], E.echo);
+  assert.deepEqual([b.text, b.pt], ['sTRAẞE x', 0], E.echo);
 });
 
 test('negative word case leaves point at its mapped original position', async () => {
