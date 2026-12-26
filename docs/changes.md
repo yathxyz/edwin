@@ -23,6 +23,8 @@
 - `:sort /pattern/` sorts by what follows the match, with `r` by the match. The pattern was ignored without a message.
 - New: `:mark a`, `:ka` and `:left`.
 - `%` and `#` in the file name of an Ex command are this file and the last one, with `:p :h :t :r :e`. Write `\%` and `\#` for the characters.
+- `C-v` in Insert state and after `:` and `/` inserts the next key as a character, `ESC` and `C-o` too, so `:%norm A;` can go on after an `ESC`.
+  A browser keeps `C-v` for pasting; `C-q` does the same. In Normal state `C-q` selects a block, as `C-v` does.
 - `:2wq` and `:2x` are refused; they saved the whole file and closed it. `:wq FILE` writes to FILE; the name was ignored.
 - `:w >>file` is refused with a hint; it made a file named `>>file`.
 - `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.

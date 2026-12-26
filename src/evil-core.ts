@@ -1008,6 +1008,18 @@ CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore t
   return false;
 });
 
+CMD('quoted-insert', async () => {
+  Ed.checkWritableText(cur(), cur().pt, cur().pt);
+  const k = await Ed.nextKey(), text = k === 'RET' ? '\r' : keysToText([k]);
+  return [[...text].length === 1 ? text : signal('user-error', `${k} is not a character`), E.prefixArg === null ? 1 : Ed.prefixNumeric(E.prefixArg)];
+}, 'CHARACTER N', 'Insert the next key as the character it is, N times: ESC, C-o and the like too (C-v or C-q in Insert state and after : and /).',
+([text, n]: [string, number]) => {
+  L.set('last-command-event', L.mkchar(text));
+  if (stateOf(cur()) === 'replace') return L.call('self-insert-command', [n]);
+  Ed.insertText(cur(), text.repeat(Math.max(0, n)));
+  return false;
+});
+
 /* ---------- keys typed: counts, registers, dot repeat, macros ---------- */
 const KEY2CH: Record<string, string | undefined> = { SPC: ' ', RET: '\n', TAB: '\t', ESC: '\x1b', DEL: '\x7f' };
 function keysToText(keys: string[]) { return keys.map(k => KEY2CH[k] ?? (/^C-[a-z]$/.test(k) ? String.fromCharCode(k.charCodeAt(2) - 96) : [...k].length === 1 ? k : `<${k}>`)).join(''); }

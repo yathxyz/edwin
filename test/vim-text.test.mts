@@ -50,6 +50,17 @@ test(':m takes the marks along with the lines it moves', async () => {
   await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
 });
 
+test('C-v takes the next key as the character it is, in Insert and Replace state and after : and /', async () => {
+  await check('ab\n', [1, 0], 'i C-v ESC C-v C-o C-v TAB C-v RET C-v ( ESC', { text: '\x1b\x0f\t\r(ab\n' });
+  await check('ab\n', [1, 0], 'i C-v ESC ESC l .', { text: '\x1b\x1bab\n' });
+  await check('abc\n', [1, 0], 'R C-v C-a DEL C-v C-b ESC', { text: '\x02bc\n' });
+  await check('ab\nab\n', [1, 0], '0 : % n o r m SPC i x C-v ESC l x RET', { text: 'xb\nxb\n' });
+  await check('ab\n', [1, 0], '0 : n o r m SPC i C-v C-v C-v C-o RET', { text: '\x0fab\n' });
+  await check('a\x01b\n', [1, 0], '/ C-v C-a RET x', { text: 'ab\n' });
+  await check('ab\n', [1, 0], 'i C-v <down>', { text: 'ab\n' }); assert.match(E.echo, /<down> is not a character/);
+  await check('abc\nabc\n', [1, 0], 'C-q j d', { text: 'bc\nbc\n' });
+});
+
 test(']p and [p paste lines with the indentation of the line at point', async () => {
   const text = 'a\n  b\n    c\n\n    d\n';
   await check(text, [2, 0], 'y j G ] p', { text: text + '    b\n      c\n', at: [6, 4] });
