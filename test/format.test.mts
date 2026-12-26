@@ -357,6 +357,7 @@ test('format-on-save-mode is off unless its language is in format-on-save-modes;
   const part = typed('fos/part.nix', 'nix-mode', UGLY);
   for (const k of [': 2 w RET', ': 2 w q RET', ': 2 x RET']) { await keys(k); await settled(); assert.match(E.echo, /^E140/, k); }
   assert.equal(part.text, UGLY); assert.equal(proc.calls.length, calls);
+  Ed.markSaved(part);
   /* A buffer of a language not listed, and one where the mode was turned off by hand. */
   calls = proc.calls.length;
   const sh = typed('fos/a.sh', 'sh-mode', 'echo   x\n');
