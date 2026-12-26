@@ -1159,8 +1159,8 @@ function forgetCommand() {
   if (E.dotCand) E.dotCand.keys.length = Math.min(E.dotCand.keys.length, begun.dot);
 }
 let kept = false, cancelled = false; // what became of the last command that did not run to its end
-/* A key that fails in the copies of a counted insertion failed also when it was typed, and the text went on after it. */
-H.keepReplay = quit => { cancelled = quit; return kept = !quit && !!E.ins?.replaying; };
+/* A key that finds nothing in the copies of a counted insertion found nothing also when it was typed, and the text went on after it. */
+H.keepReplay = why => { cancelled = why === 'quit'; return kept = why === 'nothing' && !!E.ins?.replaying; };
 H.beforeKey = async k => {
   cancelled = false;
   const before = (keys: string[] = []) => Math.max(0, keys.length - (typedAgain ? 0 : 1)); // K itself is among them
@@ -1407,7 +1407,8 @@ H.postCommand = (def, b, failed) => {
   b._lastVer = b.ver;
   settleOneShot(def, b);
   // An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed.
-  if (failed && !kept && typedAgain && !typedRuns.length && H.inSession!(E.current)) Ed.unreadKeys(['ESC']);
+  if (failed && !kept && typedAgain && !typedRuns.length)
+    if (H.inSession!(E.current)) Ed.unreadKeys(['ESC']); else endInsertion();
   kept = false;
   // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
   if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }

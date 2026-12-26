@@ -1935,7 +1935,7 @@ function failedTextWrite(b: EdBuffer) {
 function denyExcerpt(b: EdBuffer, why: string): never {
   const command = excerptCommands.get(b);
   if (command) command.failed = true;
-  return signal('user-error', why);
+  return refuse(why);
 }
 // Keep state derived from these exact bytes only if this splice is the last
 // change and publication succeeds. Outside a draft the bytes are already live.
@@ -2494,7 +2494,7 @@ function readableListDraft(b: EdBuffer) {
 function denyList(b: EdBuffer, why: string): never {
   const c = listCommands.get(b);
   if (c) c.failed = true;
-  return signal('user-error', c ? `${c.source.name}: ${why}${c.draft?.move ? ' Visit the source to use its history.' : ''}` : why);
+  return refuse(c ? `${c.source.name}: ${why}${c.draft?.move ? ' Visit the source to use its history.' : ''}` : why);
 }
 function checkedList(c: EcListCommand) {
   const { view: b, source, occ } = c, o = b.excerptList!.occurrence(occ.id);
@@ -3207,9 +3207,9 @@ type EditReplay = {
 };
 let editReplay: EditReplay | undefined;
 // Scheme always has a thread state here, including its synchronous main thread.
-/* A command the draft cannot run, or too much of it, cancels the whole draft; a key that merely fails does not. */
+/* A command that the draft of :g cannot run cancels all of it; one that merely finds nothing does not. */
 const refusals = new WeakSet<object>();
-function refuseReplay(text: string): never {
+function refuse(text: string): never {
   const e = new SchemeError('user-error', text, []);
   refusals.add(e);
   throw e;
@@ -3236,7 +3236,7 @@ function typedEditSource(b: EdBuffer) {
 }
 function requireLocalReplay(cmd: SchemeValue) {
   if ((inBufferEditPlan() || ownsEditReplay()) && (!L.prop(cmd, 'checked-edit-replay') || E.register === '+' || E.register === '*'))
-    refuseReplay(`${L.cmdName(cmd)} is not available in a checked buffer replay`);
+    refuse(`${L.cmdName(cmd)} is not available in a checked buffer replay`);
 }
 
 function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
@@ -3246,12 +3246,12 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
   for (const [pos, del, ins] of ops) {
     const n = typeof del === 'string' ? del.length : del;
     if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > b.rope.length)
-      return refuseReplay('Checked replay edit is outside the buffer');
+      return refuse('Checked replay edit is outside the buffer');
     checkRestriction(b, pos, pos + n);
     checkWritableText(b, pos, pos + n);
     if (!n && !ins) continue;
     d.units += n + ins.length + 32;
-    if (d.units > LOG_UNITS) refuseReplay('Checked replay exceeds the undo budget');
+    if (d.units > LOG_UNITS) refuse('Checked replay exceeds the undo budget');
     const h = d.handler;
     if (h && !h.writer) {
       const owner = d.pin.buffer, o = h.occurrence;
@@ -5532,7 +5532,7 @@ const keyChar = (k: string) => k === 'SPC' ? ' ' : k === 'RET' ? '\n' : k === 'T
 function message(s: string) {
   if (inBufferEditPlan()) {
     const d = editReplay!;
-    if ((d.messageUnits += s.length + 1) > LOG_UNITS) refuseReplay('Checked replay output is too large');
+    if ((d.messageUnits += s.length + 1) > LOG_UNITS) refuse('Checked replay output is too large');
     if (s) d.messages.push(s);
     return;
   }
@@ -6019,7 +6019,9 @@ function nextReplayedKey() {
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 /* Whether the keys queued after one that failed are typed all the same. */
-const keepsReplay = (e: unknown) => !!hooks.keepReplay?.(L.isQuit(e));
+const NOTHING_FOUND = /^(user-error|search-failed|(beginning|end)-of-(buffer|line))$/;
+const keepsReplay = (e: unknown) => !!hooks.keepReplay?.(L.isQuit(e) ? 'quit' :
+  e instanceof SchemeError && NOTHING_FOUND.test(e.kind) && !refusals.has(e) ? 'nothing' : 'error');
 /* Keys typed again would keep the input backend waiting until the last one: a macro that runs itself has none. */
 const REPLAY_TURN = 100; // ms
 let keyLoops = 0; // of executeKeys
@@ -6170,7 +6172,7 @@ function whenIdle() {
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
-  if (inBufferEditPlan()) return refuseReplay('A checked buffer replay cannot open a minibuffer');
+  if (inBufferEditPlan()) return refuse('A checked buffer replay cannot open a minibuffer');
   const asked = askKeys(), as = asked instanceof Promise ? await asked : asked;
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
@@ -8091,7 +8093,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) {
           await runCommand(intern('self-insert-command'), k, undefined, target, undefined, undefined, event); return;
         }
-        if (inBufferEditPlan()) return refuseReplay(`${seq} is undefined in checked replay`);
+        if (inBufferEditPlan()) return refuse(`${seq} is undefined in checked replay`);
         message(seq + ' is undefined'); ding();
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;

@@ -110,6 +110,20 @@ test('an insertion that is to call back when it ends does so in its own buffer, 
   assert.equal(ends, `((#f ${b.name}))`); assert.deepEqual([b.evilState, E.ins, b.text], ['normal', null, 'abcd\n']);
   ed.eval("(remove-hook! 'evil-insert-state-exit-hook test-exit) (delete-other-windows)");
 });
+test('the copies of a counted insertion go on past a key that found nothing, and end at one that was refused or broke', async () => {
+  ed.eval(`(define test-runs 0) (define test-then #f)
+    (define-command (test-second-time) (interactive) (set! test-runs (+ test-runs 1)) (when (> test-runs 1) (test-then)))`);
+  const c = other();
+  for (const [then, text] of [
+    ["(user-error "+'"Nothing here")', 'ababab'], ["(signal 'end-of-buffer)", 'ababab'],
+    ["(signal 'buffer-read-only (current-buffer))", 'aba'], ["(signal 'text-read-only)", 'aba'], ['(car 1)', 'aba'], ["(signal 'quit)", 'aba'],
+    [`(begin (switch-to-buffer "${c.name}") (car 1))`, 'aba']]) {
+    ed.eval(`(set! test-runs 0) (set! test-then (lambda () ${then}))`);
+    const b = Ed.getBufferCreate(`vim-${++buffers}`); Ed.setWindowBuffer(b); b.text = '\n'; b.pt = 0; b.evilState = 'normal';
+    await ed.keys('3 i a <cmd:test-second-time> b ESC');
+    assert.deepEqual([b.text, b.evilState, c.text, c.evilState, E.ins], [text + '\n', 'normal', 'bbb\n', 'normal', null], then);
+  }
+});
 const other = (text = 'bbb\n') => { const b = Ed.getBufferCreate(`vim-${++buffers}`); b.text = text; b.pt = 0; b.evilState = 'normal'; return b; };
 
 test('what comes while a macro runs: C-g in the draft of :g, typed keys, another window, a timer', { timeout: 20_000 }, async () => {

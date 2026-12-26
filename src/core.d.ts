@@ -1704,8 +1704,8 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* around a command typed into a private draft, which runs no other hooks */
   replayCommand?: (def: SchemeValue, draft: EdBuffer, when: 'before' | 'after' | 'failed') => void;
-  /* a key failed, or its command was cancelled (QUIT): true if the replayed keys after it are typed all the same */
-  keepReplay?: (quit: boolean) => boolean;
+  /* a key found nothing, was refused or broke, or was cancelled: true if the replayed keys after it are typed all the same */
+  keepReplay?: (why: 'nothing' | 'error' | 'quit') => boolean;
   /* the keys of a macro were cancelled, all of them; true if an insertion goes on */
   replayEnded?: () => boolean;
   /* inside an insert session: undo groups it as one step */
