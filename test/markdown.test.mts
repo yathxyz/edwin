@@ -893,6 +893,20 @@ test('an escaped bracket before a link does not take the link from the line', as
   }
 });
 
+test('a long line of link openings is read once, not once for each of them', async () => {
+  for (const [text, target] of [['[a](x[b](two.md)', 'two.md'], ['\\[a](two.md)', null]] as const) {
+    await page(text, 'nested/openings of ' + target);
+    assert.equal(ev(`(vector-ref (or (markdown-link-at ${text.lastIndexOf('](')}) #(#f #f)) 1)`) || null, target, text);
+    assert.deepEqual(parseFile('n.md', text, grammar).links.map(l => l.dst), target ? [target] : [], text);
+  }
+  for (const opening of ['[a](', '[](', '\\[', '[a](x]', '<http:', 'http://a' + '.'.repeat(300000)]) {
+    const text = opening.repeat(Math.ceil(300000 / opening.length)) + 'x', start = performance.now();
+    globalThis.Markdown.lexSeg(ed.E.current, 0, text.length, text); parseFile('n.md', text, grammar);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1500, `${opening.slice(0, 10)}: ${ms} ms`);
+  }
+});
+
 test('Markdown follows relative file links to explicit and slugged headings', async () => {
   ed.Ed.Store.set('nested/two.md', '# Another heading\n\n## An explicit heading {#here}\n\n[back](#another-heading)\n');
   const b = await page('# One\n\n[other](two.md#here)\n', 'nested/one');
