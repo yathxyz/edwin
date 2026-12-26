@@ -221,6 +221,15 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC x " q p x RET', 'oo⏎bar⏎‸oo⏎'], // an empty register stops Neovim's whole :g
     ['‸foo⏎bar⏎fox⏎', 'q a f x x q · : g / o / n o r m SPC @ a A y RET', 'oo⏎bar⏎fo‸y⏎'],
   ],
+  ':g … :norm: a command that its keys leave unfinished is dropped, what came before it stays (Neovim)': [
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x 3 d RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x f RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x " RET · x', 'bc⏎‸d⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x g RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x r RET · u', '‸abc⏎abd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x d i RET · .', 'bc⏎‸d⏎'],
+    ['‸a()⏎', ': g / a / n o r m SPC ~ % X y i " RET', 'A‸)⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],

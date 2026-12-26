@@ -8143,7 +8143,8 @@ async function executeKeys(keys: string[]) {
       try { await dispatch(k, undefined, opts.event); }
       catch (e) {
         if (!replay) reportError(e);
-        else if (replay.failed || !(e instanceof SchemeError) || L.isQuit(e) || refusals.has(e)) throw e;
+        else if (replay.failed || endReplay || !(e instanceof SchemeError) || refusals.has(e)) throw e;
+        else if (L.isQuit(e)) { if (!L.isQuietQuit(e)) throw e; } // a quiet one: the keys ended within a command
         else { replay.failedLines++; replay.failure ??= errorText(e); }
         while (queue.length && queue[0].k !== SENTINEL) queue.shift();
       }
