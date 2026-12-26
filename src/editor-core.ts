@@ -7592,6 +7592,7 @@ function finishUndo(b: EdBuffer, before: EdSnap, failed = false, typing = true) 
     recordUndo(b, base, typing && !base.cursors && !inSession && E.thisCommand === self && E.lastCommand === self);
   } else advanceNeutralHistory(b, from);
 }
+function finishInsertionUndo(b: EdBuffer) { if (b.pendingUndo) finishUndo(b, b.pendingUndo); }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
   entries(b) {
@@ -9670,7 +9671,7 @@ globalThis.Ed = {
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, schemeIndent: SCHEME_INDENT, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   appendMessages,
-  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, finishInsertionUndo, nextKey, startKeyRead, askKeys, keyTurn, allowKeyTurns, keyTurnSlice, endKeyTurn, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, firstChange, undoPoint, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,

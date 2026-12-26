@@ -2099,6 +2099,8 @@ interface EdApi {
   withKeyOrigin<T>(read: () => Promise<T>): Promise<T>;
   wakeInput(): void;
   flushReplay(): void;
+  /* Make the undo step of an insertion in B that ended without a command there. */
+  finishInsertionUndo(b: EdBuffer): void;
   /* AS from startKeyRead, when the read began earlier; HIDE takes its prompt down if another reader displaces it. */
   nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* Begin a key read, before showing its prompt: refused if it may not read now; a guest it displaces goes first. */

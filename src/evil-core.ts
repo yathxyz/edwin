@@ -573,9 +573,9 @@ async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: strin
   let count2 = '', forced: string | null = null, seq = '';
   for (;;) {
     const k = await Ed.nextKey();
+    if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
     if (!seq) {
       if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
-      if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
       if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
           (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
         L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
@@ -961,6 +961,7 @@ function endInsertion() {
   if (b) inBuffer(b, () => {
     try { cancelInsert(); }
     finally { if (stateOf(b) === 'insert' || stateOf(b) === 'replace') { setState(b, 'normal'); clampNormal(b); } }
+    Ed.finishInsertionUndo(b);
   });
 }
 D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. COUNT repeats the inserted text on exit; OPEN repeats it on new lines. FINISH receives #f if cancelled or #t on exit; a true result keeps point as set by FINISH. ANCHORS track positions during the session.',

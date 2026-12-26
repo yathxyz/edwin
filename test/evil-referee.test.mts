@@ -1189,6 +1189,7 @@ test('Replace types over the same letter when a change hook puts text before it'
 test(':g … :norm says once on how many lines its keys failed, and a refused command cancels all of it', async () => {
   for (const [typed, text, said] of [
     ['x f x x', 'oo⏎bar⏎‸o⏎oo⏎', 'Keys failed on 2 lines: Search failed: x'], ['f a x', 'foo⏎bar⏎fox⏎‸foo⏎', 'Keys failed on 3 lines: Search failed: a'],
+    ['d i C-v ESC x', 'foo⏎bar⏎fox⏎‸foo⏎', ''],
     ['x d i X x', 'oo⏎bar⏎ox⏎oo⏎', 'Keys failed on 3 lines: diX is undefined'], ['x r C-v C-a', 'oo⏎bar⏎ox⏎oo⏎', 'Keys failed on 3 lines: Non-character input event: C-a'],
     ['x u', '‸foo⏎bar⏎fox⏎foo⏎', 'evil-undo is not available in a checked buffer replay']]) {
     await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
@@ -1215,6 +1216,7 @@ test('an insertion that a failed key of a macro or of its copies ends, ends in i
   Ed.setWindowBuffer(other); await keys('i'); Ed.setWindowBuffer(b);
   b.text = '\n'; b.pt = 0; await keys('3 i a'); await keys('C-c z'); await keys('b ESC');
   assert.equal(b.text, 'aba\n'); assert.equal(stateOf(b), 'normal'); assert.equal(E.current, other); assert.equal(stateOf(other), 'insert'); assert.equal(other.text, 'bbb\n');
+  Ed.setWindowBuffer(b); await keys('x u'); assert.equal(b.text, 'aba\n', 'the insertion is a step of its own'); await keys('u'); assert.equal(b.text, '\n'); Ed.setWindowBuffer(other);
   ev(`(define-command (test-leave) (interactive) (set! test-calls (+ test-calls 1)) (when (= test-calls 4) (switch-to-buffer "referee-other") (user-error "stop")))`);
   Ed.setWindowBuffer(b); b.text = '\n'; b.pt = 0; await keys('2 i a'); await keys('C-c z'); await keys('b ESC');
   assert.equal(b.text, 'aba\n'); assert.equal(stateOf(b), 'normal'); assert.equal(stateOf(other), 'insert'); assert.equal(other.text, 'bbb\n');
@@ -1228,10 +1230,11 @@ test('a change of case that makes a line longer leaves the other lines to :g, an
     await keys(`: g ${typed} / n o r m SPC g U j RET`); assert.equal(b.text, want, E.echo);
   }
   // Letters of more than one unit, a mark within the lines, and one undo step.
-  for (const [text, typed, want] of [['ae\u0301\u0308\r\nb', 'l m a 0 V j r 😀', '😀😀\r\n😀'], ['a\ne\u0301\u0308', 'V j r 😀', '😀\n😀'], ['ß\r\n\r\nab', 'V G g U', 'SS\r\n\r\nAB']]) {
+  for (const [text, typed, want] of [['ae\u0301\u0308\r\nb', 'l m a 0 V j r 😀', '😀😀\r\n😀'], ['a\ne\u0301\u0308', 'V j r 😀', '😀\n😀'], ['ß\r\n\r\nab', 'V G g U', 'SS\r\n\r\nAB'], ['a😀b\u0301\u0308\n', ': ( e v i l - s e t - m a r k e r SPC # \\ a SPC 3 ) RET V r 😀', '😀😀😀\n']]) {
     await run(['‸x⏎', 'x', '']); const b = E.current; b.text = text; b.pt = 0; Ed.clearUndo(b);
     await keys(typed); assert.equal(b.text, want, E.echo); await keys('u'); assert.equal(b.text, text);
   }
+  await run(['‸x⏎', 'x', '']); E.current.text = 'a\r\nb'; ev('(apply-buffer-edits! (list->vector (text--replacement-edits 1 5 "xy\nz")))'.replace('\n', '\\n')); assert.equal(E.current.text, 'xy\nz');
   await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d f z RET', '']); assert.equal(E.current.text, 'b\nb\nb\n'); assert.match(E.echo, /^Keys failed on 3 lines/);
   await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d RET', '']); assert.equal(E.echo, '3 fewer lines');
 });
