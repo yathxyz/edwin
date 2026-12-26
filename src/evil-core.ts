@@ -1292,6 +1292,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
     let c: string | null | undefined = chr(r);
     if (c === '@') { if (!E.lastMacro) signal('user-error', 'No previously used register'); c = E.lastMacro; }
     let keys: string[];
+    E.lastMacro = c; // @@ runs it also when it is recorded only later
     if (c === ':') {
       if (!E.lastEx) return signal('user-error', 'No previous command line');
       keys = ['<cmd:evil--replay-last-ex>'];
@@ -1300,7 +1301,6 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
       if (!e) return signal('user-error', `Register ${c} is empty`);
       keys = e.keys || textToKeys(e.text);
     }
-    E.lastMacro = c;
     typeAsOneCommand();
     Ed.replayMacro(keys, count as number);
     return false;

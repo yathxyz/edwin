@@ -46,6 +46,10 @@ const CAUSES: Record<string, Row[]> = {
     ['‸abc def ghi⏎', 'A q ESC · 0 · i C-o . z ESC', 'abc def ghiq‸zq⏎'],
     ['‸abc def ghi⏎', 'q a f z x q · i C-o @ a z ESC', '‸zbc def ghi⏎'], // Evil; Neovim does not insert z
   ],
+  '@@ runs the macro asked for last, also when it was still empty then': [
+    ['‸abc⏎', '@ b · q b x q · @ @', '‸c⏎'],
+    ['‸abcdef⏎', 'q a x q · @ b · q b x x q · @ @', '‸f⏎'],
+  ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
     ['a‸]', 'C-v · " a D', '‸a'],
