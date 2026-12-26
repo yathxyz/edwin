@@ -1140,26 +1140,33 @@ function guardVisual(b: EdBuffer) {
   };
 }
 let jumpFrom: { window: EdWindow; b: EdBuffer; pt: number; place: JumpPoint } | null = null;
-H.replayCommand = () => { E.countStr = ''; E.register = null; }; // each command has its own
+/* DEF is the command of the change begun with the keys typed. */
+function startDot(def: SchemeValue, b: EdBuffer) {
+  if (!E.dotCand || E.dotCand.cmd) return;
+  E.dotCand.cmd = def;
+  if (E.dotCand.startState === 'visual' && b.visual && !truthy(get(def, 'evil-motion-type'))) {
+    const owner = Ed.inlineSource(b) ?? b, { rope: t, pt, mark } = owner;
+    const s = Math.min(pt, mark!), e = Math.max(pt, mark!), lines = lineNo(t, e) - lineNo(t, s) + 1;
+    let chars = 1;
+    if (b.visual === 'char' && lines === 1)
+      for (let p = s; p < e; p = graphemeEdge(owner, p, true)) chars++;
+    // Up to the far side of a wide character, not to its first cell.
+    const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
+    E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
+      width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
+  }
+}
+H.replayCommand = (def, draft, done) => {
+  if (!done) { startDot(def, draft); return; }
+  settleDot(false);
+  E.countStr = ''; E.register = null; // each command has its own
+};
 H.preCommand = (def, b) => {
   b._lastVer ??= b.ver;
   if (!E.depth && b.visual && !Ed.inlineSource(b) &&
       (truthy(get(def, 'evil-operator')) || truthy(get(def, 'evil-keep-visual-on-error'))))
     finishVisual = guardVisual(b);
-  if (E.dotCand && !E.dotCand.cmd) {
-    E.dotCand.cmd = def;
-    if (E.dotCand.startState === 'visual' && b.visual && !truthy(get(def, 'evil-motion-type'))) {
-      const owner = Ed.inlineSource(b) ?? b, { rope: t, pt, mark } = owner;
-      const s = Math.min(pt, mark!), e = Math.max(pt, mark!), lines = lineNo(t, e) - lineNo(t, s) + 1;
-      let chars = 1;
-      if (b.visual === 'char' && lines === 1)
-        for (let p = s; p < e; p = graphemeEdge(owner, p, true)) chars++;
-      // Up to the far side of a wide character, not to its first cell.
-      const cells = [pt, mark!].flatMap(p => [cellColumn(t, p), cellColumn(t, graphemeEdge(owner, p, true))]);
-      E.dotCand.vis = { type: b.visual, lines, chars, endCol: column(t, e),
-        width: b.visual === 'block' ? Math.max(1, Math.max(...cells) - Math.min(...cells)) : 0, toEol: visualToEol.has(owner) && (b.visual === 'block' || e >= Ed.physicalContentEnd(t, eol(t, e))) };
-    }
-  }
+  startDot(def, b);
   // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
   // A motion can still repair it; it must not make that invalid gap a jump.
   if (!E.depth) jumpFrom = E.sel && truthy(get(def, 'evil-jump')) && graphemeEdge(b, b.pt, false) === b.pt
