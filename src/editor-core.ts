@@ -6770,9 +6770,14 @@ type LocalEdge = {
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
+  lost: boolean; // there were steps before those of the tree
 };
-function emptyHistory(ver: number, savedVer: number): LocalHistory {
-  return { tree: null, ver, typeRun: 0, saved: null, savedVer };
+function emptyHistory(ver: number, savedVer: number, lost = false): LocalHistory {
+  return { tree: null, ver, typeRun: 0, saved: null, savedVer, lost };
+}
+function atOldest(b: EdBuffer) {
+  const h = (b as Buffer)._history;
+  return `Already at oldest change${h?.lost || h?.tree?.trimmed ? '; the ones before it are no longer kept' : ''}`;
 }
 const SELF_INSERT_LIMIT = 20;
 function clearUndo(b: EdBuffer) {
@@ -6785,7 +6790,7 @@ function clearUndo(b: EdBuffer) {
 function historyAt(b: Buffer, base: EdSnap) {
   let h = b._history;
   if (!h || h.ver !== base.ver) {
-    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1);
+    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1, h && (h.lost || !!h.tree?.current.parent));
   }
   h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified && h.savedVer !== base.ver, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined; e.link = undefined;
@@ -6807,6 +6812,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   const captured = before.cursorEdits;
   if (!captured && (n > last || b.log[last - n].v !== before.ver + 1)) {
     clearUndo(b);
+    (b as Buffer)._history!.lost = true;
     return message(`${b.name}: this change was too large to keep for undo; earlier changes cannot be undone either`);
   }
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
@@ -6832,7 +6838,9 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   }
   let units = before.cursorUnits ?? 0;
   if (!captured) for (let i = last - n; i < last; i++) { const e = b.log[i]; ops.push(e); units = undoEntryUnits(units, e); }
+  const { trimmed } = tree;
   tree.addWeight(units);
+  if (tree.trimmed && !trimmed && b === E.current) message(`${b.name}: the oldest changes can no longer be undone; only the latest ones are kept`);
   h.ver = at.ver;
   if (h.savedVer === at.ver) h.saved = tree.current.id;
 }
@@ -7127,7 +7135,7 @@ function stageListHistory(c: EcListCommand, undo: boolean, branch?: number) {
   const tree = previous?.tree ?? localTree(source).tree, current = previous?.to ?? tree.current;
   const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) {
-    const why = undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch';
+    const why = undo ? atOldest(source) : branch === undefined ? 'Already at newest change' : 'No such redo branch';
     return signal('user-error', `${why} in ${source.name}.`);
   }
   const entries = (undo ? current : node).data.ops!, ops: EdEditOp[] = [];
@@ -7156,7 +7164,7 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
   if (tree) {
     const current = previous?.to ?? tree.current;
     const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
-    if (!node) return denyExcerpt(b, `${undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
+    if (!node) return denyExcerpt(b, `${undo ? atOldest(source) : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
     const data = (undo ? current : node).data;
     entries = data.ops!; edge = data.excerpt;
     d.move = { tree, from: previous?.from ?? current, to: node, undo };
@@ -7505,7 +7513,7 @@ function undoStep(b: EdBuffer, macros?: boolean) {
   /* A replica retains groups while OT transforms each move through everyone else's edits. */
   if (b.shared && hooks.undoShared) { movedHistory(); return hooks.undoShared(b, macros); }
   const node = localTree(b).tree.current.parent;
-  if (!node) return signal('user-error', 'Already at oldest change');
+  if (!node) return signal('user-error', atOldest(b));
   return checkoutLocal(b, node.id);
 }
 function redoStep(b: EdBuffer, branch?: number, macros?: boolean) {

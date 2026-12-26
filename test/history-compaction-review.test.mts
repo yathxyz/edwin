@@ -133,6 +133,7 @@ test('a command of which edwind no longer keeps the beginning is not undone in p
     assert.equal(header.base.ver, 1, 'compacted'); assert.deepEqual(header.cut, [['writer', 1]]);
     c = await connect(); await undo(c);
     // Nor when the rest of a command comes after its beginning went: edwind keeps 32 MiB of old versions.
+    assert.equal((await c.call('undo', [], {}, id)).msg, 'No further undo information');
     const other = new EditClient(dir.cfg.socket); await other.connect(); await other.hello(); await other.open(id);
     let { ver } = await c.edit(id, 10_001, [[0, '', 'begun ']], { g: 7 });
     for (let i = 0; i < 6; i++) {
@@ -143,8 +144,10 @@ test('a command of which edwind no longer keeps the beginning is not undone in p
       }
     }
     other.close();
+    assert.equal((await c.next(m => m.t === 'msg')).text, 'cut.md: your oldest changes can no longer be undone; only the latest ones are kept');
     ({ ver } = await c.edit(id, ver, [[0, '', 'late ']], { g: 7 })); assert.equal(ver, 10_015);
-    assert.equal((await c.call('undo', [], {}, id)).value, false);
+    const r = await c.call('undo', [], {}, id);
+    assert.equal(r.value, false); assert.equal(r.msg, 'No further undo information; older changes are no longer kept');
     assert.equal((await c.open(id)).text, 'late begun ' + text);
     await stop();
   } finally {
