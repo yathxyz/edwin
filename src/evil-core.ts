@@ -361,14 +361,17 @@ sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
    The # before the port in /ssh:HOST#PORT: is none of these. */
 sc.f = async () => {
   const arg = E.ex?.arg;
-  if (!arg || arg[0] === '!') return [arg || false];
+  if (!arg) return [false];
   return [arg.replace(/^\/ssh:(?:\[[^\]/]*\]|[^/:[\]\\])*:|\\([%#])|([%#])((?::[phtre])*)/g, (all, plain: string | undefined, mark: string | undefined, modifiers: string) => {
     if (!mark) return plain ?? all;
-    const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false, file = b && b.file;
-    if (!file) return signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
-    return (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, file);
+    return modifiedBy(markedBuffer(mark).file!, modifiers);
   })];
 };
+function markedBuffer(mark: string) {
+  const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false;
+  return b && b.file ? b : signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
+}
+const modifiedBy = (name: string, modifiers: string) => (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, name);
 function modifiedName(name: string, modifier: string) {
   const tail = name.slice(name.lastIndexOf('/') + 1), parts = tail.split(/(?<=[^.].*)\./s);
   switch (modifier) {
@@ -379,6 +382,59 @@ function modifiedName(name: string, modifier: string) {
     default: return parts.slice(1).slice(-modifier.length / 2).join('.'); // one :e is the last extension, :e:e the last two
   }
 }
+/* In a shell line % and # are those files where the mark is a word by itself, bare or in quotes, or with an ending
+   (%.bak), or begins a word and has modifiers (%:r.o): not in date +%F, 100% or printf "%s". \% and \# are the
+   characters. The name goes in as one quoted word, always outside the line's own quotes. That needs to know what
+   they enclose, so after what this reader does not follow (LOST, or a comment, which the newline in a file name
+   would end) a mark is refused, not guessed. */
+const MODIFIED = String.raw`((?::[phtre])+)(?![\p{L}\p{N}_])`;
+const BARE_MARK = new RegExp(String.raw`([%#])(?:${MODIFIED}|(?=$|[\s;|&<>()"'\x60}\]]|\.\p{L}))`, 'yu');
+const QUOTED_MARK = new RegExp(String.raw`(["'])([%#])(?:${MODIFIED}|(?=\1))`, 'yu');
+const LOST = /`|\$'|\$?\(\(|\$\[|<<|\$\{(?!\w+\})|\w\[(?![^\s\]=(<>;|&]*\])|\[\[\s/y, LOST_IN_QUOTES = /`|\$[([]|\$\{(?!\w+\})/y;
+function shellLine(line: string) {
+  const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.exec(line); };
+  let out = '', quote = '', start = true, lost = false;
+  for (let i = 0; i < line.length;) {
+    const c = line[i], next = line[i + 1];
+    const quoted = !quote && start ? at(QUOTED_MARK, i) : null, mark = quoted ?? (!quote && start ? at(BARE_MARK, i) : null);
+    if (mark) {
+      const [sign, modifiers = ''] = mark.slice(quoted ? 2 : 1);
+      if (lost) return signal('user-error', `Cannot quote the file name for ${sign} safely after what stands before it: put it earlier in the line, or type \\${sign} for the character`) as never;
+      out += `'${modifiedBy(shellFile(sign), modifiers).replace(/'/g, "'\\''")}'`;
+      i += mark[0].length; start = false;
+      if (quoted && line[i] === quoted[1]) i++;
+      else if (quoted) { quote = quoted[1]; out += quote; }
+      continue;
+    }
+    if (c === '\\' && (quote !== "'" || next === '%' || next === '#')) {
+      // Outside quotes the shell takes the backslash of \# away itself; without it a comment would begin.
+      out += next === '%' || next === '#' && quote ? next : line.slice(i, i + 2);
+      i += 2; start = false; continue;
+    }
+    if (quote !== "'" && at(quote ? LOST_IN_QUOTES : LOST, i) || !quote && start && c === '#') { lost = true; quote = ''; }
+    else if (quote === c) quote = '';
+    else if (!quote && !lost && (c === '"' || c === "'")) quote = c;
+    start = /[\s=<>();|&]/.test(c) || lost && /["'`]/.test(c);
+    out += c; i++;
+  }
+  return out;
+}
+/* The path of that file for a program on this machine. */
+function shellFile(mark: string): string {
+  const b = markedBuffer(mark), files = Ed.host.files, file = b.file!;
+  if (H.remoteFiles?.isPath(file)) return signal('user-error', `${mark} is a file on an SSH host: a command here cannot open it`) as never;
+  if (!b.shared) return files ? files.resolve(file) : file;
+  if (!files || !H.localDaemonFiles || !H.servedRoot) return signal('user-error', `${mark} is a file on the machine of edwind: a command here cannot open it`) as never;
+  return files.resolve(`${H.servedRoot}/${file}`);
+}
+sc.sh = async () => [E.ex?.arg ? shellLine(E.ex.arg) : false];
+/* A file, or a shell line after !. A file whose own name begins with ! is still a file. */
+sc.fsh = async () => {
+  const arg = E.ex?.arg;
+  if (arg?.[0] === '!') return ['!' + shellLine(arg.slice(1))];
+  const [name] = await sc.f();
+  return [typeof name === 'string' && name[0] === '!' ? './' + name : name];
+};
 /* A file to show: # by itself is the last buffer, which may be a page without a file. */
 sc.F = async () => E.ex?.arg === '#' ? [L.call('%last-file-buffer', []) || signal('user-error', 'E23: No alternate file')] : sc.f();
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];

@@ -214,6 +214,68 @@ test(':w !COMMAND gives the text, or the lines of its range, to the command and 
   assert.deepEqual(fs.readdirSync(root), before);
 });
 
+test(':r !COMMAND puts the standard output below the line, or above the first; one undo; any exit code', async () => {
+  const ex = async (line: string) => { await keys(':'); await type(line + '\n'); await settled(); };
+  const line = (b: Edwin) => b.text.slice(0, b.pt).split('\n').length;
+  let b = fresh('one\ntwo\nthree\n');
+  await ex('r !printf "a\\n  b\\n"');
+  assert.equal(b.text, 'one\na\n  b\ntwo\nthree\n', E.echo); assert.equal(line(b), 3, 'on the last new line'); assert.equal(b.text[b.pt], 'b');
+  assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\nprintf "a\\n  b\\n"']); assert.equal(lastCall().opts.cwd, root);
+  await keys('u'); assert.equal(b.text, 'one\ntwo\nthree\n', 'one undo'); await keys('C-r'); assert.equal(b.text, 'one\na\n  b\ntwo\nthree\n');
+  for (const [text, cmd, want, at] of [['1\n2\n3\n', '2r !echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '1,2r!echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '$r !printf x', '1\n2\n3\nx\n', 4],
+    ['1\n2', '0r !printf "x\\ny"', 'x\ny\n1\n2', 2], ['1\n2', '0r!echo x', 'x\n1\n2', 1], ['1\n2', '$r !echo x', '1\n2\nx', 3], ['', 'r !echo x', '\nx', 2],
+    ['1\n', 'r !true', '1\n', 1], ['1\n', 'r !printf "x\\r\\ny\\r\\n"', '1\nx\r\ny\r\n', 3]] as const) {
+    b = fresh(text); await ex(cmd); assert.equal(b.text, want, `${cmd}: ${E.echo}`); assert.equal(line(b), at, cmd);
+  }
+  // The error stays out of the text; the exit code is said, and what came is there, as in Evil.
+  b = fresh('1\n'); await ex('r !echo out; echo bad >&2; exit 3');
+  assert.equal(b.text, '1\nout\n'); assert.equal(E.echo, 'bad  [Shell command exited abnormally with code 3]');
+  await ex('r !exit 4'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /with code 4$/);
+  // Not when it was killed, or the output is not whole.
+  await ex('r !echo part; kill $$'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /left as it was/);
+  await ex('r !printf "\\377"'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /left as it was/);
+  const n = proc.calls.length;
+  b.readOnly = true; try { await ex('r !echo x'); } finally { b.readOnly = false; }
+  assert.equal(proc.calls.length, n); assert.equal(b.text, '1\nout\n');
+  await keys(':'); await type('r !tail -f /dev/null'); Ed.feedKey('RET');
+  await until(() => proc.running().length === 1, 'the child'); Ed.feedKey('C-g'); await settled();
+  assert.equal(E.echo, 'Quit'); assert.equal(b.text, '1\nout\n');
+});
+
+test('% and # in a shell line are file names, one word each whatever is in them, and never code', async () => {
+  const dir = path.join(root, `a b$(touch pwned)'"\`touch pwned\`\n;touch pwned #`), name = path.join(dir, "it's $HOME.tar.gz");
+  fs.mkdirSync(dir);
+  const other = Ed.getBufferCreate('other.txt'); other.file = path.join(root, 'other file');
+  const b = fresh('text\n'); Ed.setWindowBuffer(other); Ed.setWindowBuffer(b); b.file = name;
+  /* What the command gets for its arguments, each ended by a NUL shown as |. */
+  const words = async (line: string) => { await ex(`!printf "%s\\0" ${line} | tr "\\0\\n" "|~" > ../words`); return fs.readFileSync(path.join(root, 'words'), 'utf8'); };
+  const ex = async (line: string) => { await keys(':'); await type(line + '\n'); await settled(); };
+  const shown = (s: string) => s.replace(/\n/g, '~') + '|';
+  try {
+    for (const [line, want] of [['%', name], ['"%"', name], ["'%'", name], ['#', other.file!], ['%:p', name], ['%:h', dir], ['%:t', "it's $HOME.tar.gz"], ['%:e', 'gz'], ['%:t:r:r', "it's $HOME"],
+      ['%.bak', name + '.bak'], ['%:r.o', name.slice(0, -3) + '.o'], ['"%:h/new file"', dir + '/new file'], ['"%:t".x', "it's $HOME.tar.gz.x"], ['--file=%', '--file=' + name], ['x"y"= %', 'xy=|' + name], ['$(printf %%s x) %', '%s|' + name],
+      ['\\%', '%'], ['\\#', '#'], ['"\\%"', '%'], ["'\\#'", '#'], ['a\\ %', 'a %'], ['+%F', '+%F'], ['100%', '100%'], ['"% x"', '% x'], ["'{ $1 % 2 }'", '{ $1 % 2 }'], ['%d %1 %-5s', '%d|%1|%-5s'], ['${HOME##*/}%', path.basename(process.env.HOME!) + '%'], ['a#b', 'a#b']] as const)
+      assert.equal(await words(line), shown(want), `${line}: ${E.echo}`);
+    /* Where the quoting around the mark cannot be known, nothing runs. */
+    for (const line of ['"$(cat % )"', '"$(cat "%")"', '`cat %`', "$'\\'' %", '$(( 7 % 3 ))', 'a[ % ]=1', '${x:- % }', 'x #c %', 'cat << %']) {
+      const n = proc.calls.length; await ex(`!${line}`);
+      assert.match(E.echo, /^Cannot quote the file name for %/, line); assert.equal(proc.calls.length, n, line);
+    }
+    await ex('!echo $(( 7 \\% 3 ))'); assert.equal(E.echo, '1');
+    await ex('w !cat - > %.copy'); assert.equal(fs.readFileSync(name + '.copy', 'utf8'), 'text\n', E.echo);
+    await ex('%!cat %.copy -'); assert.equal(b.text, 'text\ntext\n', E.echo);
+    await ex('r !echo %:e'); assert.equal(b.text, 'text\ngz\ntext\n', E.echo);
+    // A file name that begins with ! is no command.
+    b.file = path.join(root, '!touch pwned'); await ex('w %:t.txt'); assert.equal(fs.existsSync(path.join(root, 'pwned')), false, E.echo);
+    const n = proc.calls.length;
+    b.file = null; for (const line of ['!cat %', '!cat "%:h"', 'r !cat %']) { await ex(line); assert.match(E.echo, /^E499/, line); }
+    Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') };
+    try { other.file = '/ssh:host:/x'; await ex('!cat #'); assert.match(E.echo, /^# is a file on an SSH host/); } finally { delete Ed.hooks.remoteFiles; }
+    assert.equal(proc.calls.length, n);
+    assert.deepEqual([root, dir].flatMap(d => fs.readdirSync(d)).filter(f => f.startsWith('pwned')), []);
+  } finally { b.file = null; Ed.closeServerBuffer(other); }
+});
+
 test('M-! shows one line in the echo area and more in *Shell Command Output*; C-u M-! inserts it at point', async () => {
   const b = fresh('one\n');
   await keys('M-!'); await type('echo hi\n'); await settled();

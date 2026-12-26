@@ -320,7 +320,6 @@
   (interactive "<f>")
   (unless file (user-error "Usage: :diffsplit FILE"))
   (%diff-open-files (current-buffer) file))
-(put 'evil-diffsplit 'evil-ex-address 'none)
 (for-each (lambda (c) (put c 'evil-repeat 'abort)) '(diff-next-change diff-previous-change))
 (set-command-cooperative! 'evil-diffsplit)
 (set-command-cooperative! 'diff-files)
