@@ -246,6 +246,12 @@ const CAUSES: Record<string, Row[]> = {
     ['‸⏎', ': n o r m SPC 2 A Z C-v C-v RET · .', 'ZZZ‸Z⏎'],
     ['‸⏎', ': n o r m SPC 3 i Z C-v C-r RET', 'ZZ‸Z⏎'],
   ],
+  ':g … :norm: I and A on a Visual block (Neovim)': [
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j I X RET', 'abc⏎‸Xabd⏎Xxyz⏎'],
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j $ A X RET', 'abc⏎abd‸X⏎xyzX⏎'],
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j I X RET · u', '‸abc⏎abd⏎xyz⏎'],
+    ['‸abc⏎abd⏎xyz⏎qd⏎z⏎', ': g / d / n o r m SPC C-v C-v j I X RET', 'abc⏎Xabd⏎Xxyz⏎‸Xqd⏎Xz⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],

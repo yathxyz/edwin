@@ -362,7 +362,7 @@
                 'evil-join 'evil-join-whitespace 'evil-substitute 'evil-change-whole-line 'evil-yank-line
                 'evil-increment 'evil-decrement
                 'evil-visual-char 'evil-visual-line 'evil-visual-block 'evil-exit-visual-state
-                'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
+                'evil-visual-insert 'evil-visual-append 'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
                 'evil-replace-region 'evil-join-lines 'evil-join-lines-whitespace 'evil-delete-whole-lines
                 'evil-yank-whole-lines 'evil-change-whole-lines 'evil-visual-change-line
                 ;; These two type keys: each command they type is looked up here again.
