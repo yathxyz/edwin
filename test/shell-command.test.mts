@@ -398,10 +398,12 @@ test('R16.15: no shell command starts while the image replays', async () => {
     await assert.rejects(r as Promise<unknown>, (e: unknown) => isProcErr(e) && /while the image replays/.test(Ed.errorText(e)), form);
   }
   /* An ex line run by a replayed form (evil-ex-execute reports its error rather than raising it). */
-  E.echo = '';
-  await Ed.proc.replay(() => L.evalText('(evil-ex-execute "%!sort")'));
-  assert.match(E.echo, /No process here/, 'the ex command completed with its refusal');
-  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
+  for (const line of ['%!sort', 'r !echo r']) {
+    E.echo = '';
+    await Ed.proc.replay(() => L.evalText(`(evil-ex-execute "${line}")`));
+    assert.match(E.echo, /No process here/, 'the ex command completed with its refusal');
+    await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
+  }
   assert.equal(proc.calls.length, n, 'nothing spawned');
   assert.equal(b.text, 'b\na\n');
 });
@@ -416,8 +418,7 @@ test('no shell command in a web frame or where the host gives no processes; the 
       assert.match(E.echo, /No process here/, k); assert.equal(E.current, b, `${k}: no minibuffer`);
       await keys('ESC');
     }
-    await keys(':'); await type('%!sort\n');
-    assert.match(E.echo, /No process here/);
+    for (const line of ['%!sort', 'r !echo r']) { await keys(':'); await type(line + '\n'); assert.match(E.echo, /No process here/, line); E.echo = ''; }
   };
   Ed.host.kind = 'browser';
   try { await check(); } finally { Ed.host.kind = 'node'; }
