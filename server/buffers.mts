@@ -340,6 +340,8 @@ export class Buffers {
     Ed.hooks.checkEdit = (b: EdBuffer, pos: number, del: number, ins: string) => {
       const reason = quarantinedRopes.get(b);
       if (reason) throw new ProtoError('read_only', reason);
+      if (Ed.E.editOrigin === 'local' && this.byEd.has(b) && !OT.keepsPairs(b.rope, pos, del, ins))
+        (globalThis as unknown as { L: Lisp }).L.signal('user-error', 'A shared buffer takes only whole characters');
       checkEdit?.(b, pos, del, ins);
     };
     // Publish display data only, once for a burst of Scheme puts. Never label an
@@ -1151,7 +1153,11 @@ export class Buffers {
       && old.disk.trailing === state.disk.trailing && sameFormat(old.disk.format, state.disk.format)
       && (!state.disk.coding || sameDisk(old.disk.identity, state.disk.identity)))) return;
     try { await sb.journal.append({ t: 'file-format', state }); }
-    catch (e) { throw new ProtoError('read_only', `file format journal write failed: ${e.code || e.message}`); }
+    catch (e) {
+      // The journal takes nothing more until a save: say so now, not at the next letter.
+      if (!(e instanceof JournalRecovery)) sb.setReadOnly(`journal write failed: ${e.code || e.message}`);
+      throw new ProtoError('read_only', `file format journal write failed: ${e.code || e.message}`);
+    }
   }
   private updateFileState(sb: SBuf, state: FileState): void {
     sb.setFileState(state);

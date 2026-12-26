@@ -498,6 +498,53 @@ test('a second timer in an insertion keeps the step in which a command took back
   assert.equal(b.text, 'yb');
   for (const text of ['ab', 'xb', 'ab', '']) { Ed.undoStep(b); assert.equal(b.text, text); }
 });
+test('a command or a callback that undoes and then writes keeps a step of what it wrote, and the redo', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e undo-write.txt\n'); const b = E.current;
+  for (const [i, run] of [(f: () => void) => Ed.runCallback(f), async (f: () => void) => {
+    L.D('undo-write-act', '[INTERACTIVE]', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (undo-write) "Act." (interactive) (undo-write-act))'); await Ed.runCommand(L.intern('undo-write'));
+  }].entries()) {
+    await insert('ia'); const was = b.text;
+    await run(() => { Ed.undoStep(b); Ed.insertText(b, 'x'); });
+    const now = b.text; assert.match(now, /x/, 'run ' + i);
+    Ed.undoStep(b); assert.equal(b.text, was.replace('a', ''));
+    assert.deepEqual(tree.nodes(b).filter(n => n.parent === tree.current(b)).length, 2);
+    Ed.redoStep(b); assert.equal(b.text, now);
+  }
+});
+test('a checked edit after a command that took back what a timer wrote in an insertion keeps the steps before', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e checked-insert.txt\n'); const b = E.current; await insert('iab');
+  let go = () => {};
+  const put = (ch: string) => { Ed.editText(b, 0, 1, ch); b.modified = true; };
+  L.D('checked-insert-act', '[INTERACTIVE]', 'Act.', () => new Promise<false>(resolve => { go = () => { put('a'); resolve(false); }; }));
+  ed.eval('(define-command (checked-insert) "Act." (interactive) (checked-insert-act))');
+  await ed.keys('i'); const done = Ed.runCommand(L.intern('checked-insert')); await new Promise(r => setTimeout(r, 20));
+  Ed.runTimer(() => put('x')); go(); await done;
+  Ed.applyWorkspaceOps([{ b, ops: [[0, 1, 'z']] }], null); assert.equal(b.text, 'zb'); await ed.keys('ESC');
+  const texts = []; while (b.text) { Ed.undoStep(b); texts.push(b.text); }
+  assert.deepEqual(texts, ['ab', 'xb', 'ab', '']);
+});
+test('a history cleared in the middle of a command: the saved text stays saved, and the rest is a step', async () => {
+  const { Ed, E, L } = ed;
+  await ed.type(':e cleared-middle.txt\n'); const b = E.current; await insert('iab');
+  const act = async (f: () => void) => {
+    L.D('cleared-act', '[INTERACTIVE]', 'Act.', () => { f(); return false; });
+    ed.eval('(define-command (cleared) "Act." (interactive) (cleared-act))'); await Ed.runCommand(L.intern('cleared'));
+  };
+  await act(() => { Ed.markSaved(b); Ed.clearUndo(b); Ed.insertText(b, 'c'); });
+  assert.equal(b.modified, true); Ed.undoStep(b); assert.deepEqual([b.text.length, b.modified], [2, false]);
+  // In a text beside the command's own.
+  await ed.type(':e cleared-other.txt\n'); const other = E.current; await insert('ia'); await ed.type(':e cleared-middle.txt\n');
+  await act(() => { Ed.editText(other, 1, 0, 'b'); Ed.clearUndo(other); Ed.editText(other, 1, 1, ''); });
+  assert.equal(other.text, 'a'); Ed.undoStep(other); assert.equal(other.text, 'ab');
+  // What was forgotten does not count.
+  const big = 'x'.repeat(40 * 1024 * 1024);
+  await act(() => { Ed.insertText(b, big); Ed.clearUndo(b); Ed.insertText(b, big.slice(0, 25 * 1024 * 1024)); });
+  assert.equal(b.rope.length, 65 * 1024 * 1024 + 2); Ed.undoStep(b); assert.equal(b.rope.length, 40 * 1024 * 1024 + 2);
+});
+
 test('undo to where a command cleared the history does not count as saved', async () => {
   const { Ed, E, L } = ed;
   await ed.type(':e cleared.txt\n'); await insert('ia'); await ed.keys('C-x C-s'); const b = E.current;
@@ -507,4 +554,42 @@ test('undo to where a command cleared the history does not count as saved', asyn
   await Ed.runCommand(L.intern('clear-test'));
   assert.equal(b.text, 'abc'); Ed.undoStep(b);
   assert.equal(b.text, 'ab'); assert.equal(b.modified, true);
+});
+
+test('a macro counts as one state, and goes from the oldest end a step at a time', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}), step = (name: string, run?: number) => { t.append(name, run); t.addWeight(0); };
+  for (let i = 0; i < 1000; i++) step('a', 1);
+  for (let i = 0; i < 499; i++) step('b');
+  assert.equal(t.nodes().length, 1500); assert.equal(t.root.data, 'start');
+  step('b');
+  assert.equal(t.nodes().length, 1500); assert.equal(t.root.run, 1, 'its first step is gone');
+  step('b');
+  assert.equal(t.nodes().length, 501); assert.equal(t.root.data, 'b', 'then all of them');
+  assert.equal(t.macro(true), null);
+});
+
+test('a very long macro that was undone and left goes too', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}), step = (name: string, run?: number) => { t.append(name, run); t.addWeight(0); };
+  for (let i = 0; i < 50_000; i++) step('a', 1);
+  t.move(t.root);
+  for (let i = 0; i < 600; i++) step('b');
+  assert.equal(t.nodes().length, 501);
+});
+
+test('u takes back a whole macro also when a change hook writes on the way', async () => {
+  await ed.type(':e macro-hook.txt\n'); const b = ed.E.current; await insert('iabcdef'); await ed.type('0');
+  await ed.type('qqxxxq'); assert.equal(b.text, 'def'); await ed.keys('u'); await ed.keys('u'); await ed.keys('u');
+  assert.equal(b.text, 'abcdef'); await ed.type('0@q'); assert.equal(b.text, 'def');
+  ed.eval(`(define wrote #f) (define (once . _) (unless wrote (set! wrote #t) (save-excursion (goto-char (point-max)) (insert "!"))))
+    (add-hook! 'after-change-functions once)`);
+  try { await ed.keys('u'); assert.equal(b.text, 'abcdef!'); await ed.keys('u'); assert.equal(b.text, 'abcdef'); }
+  finally { ed.eval("(remove-hook! 'after-change-functions once)"); }
+});
+
+test('of a history with a bound the oldest steps go, also those of the macro that runs', () => {
+  const t = new (globalThis as Edwin).EdUndoTree('start', () => {}, 100);
+  for (let i = 0; i < 150; i++) { t.append('a', 7); t.addWeight(0); }
+  assert.equal(t.nodes().length, 100);
+  const macro = t.macro(true)!;
+  assert.equal(macro.to, t.root); assert.equal(macro.to.run, macro.run, 'only its last part is left');
 });

@@ -14,14 +14,14 @@ interface EdNatives {
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'excerpt-list', 'multiple-cursors', 'buffer-lifecycle', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'agent-tree', 'proc', 'vc', 'vc-diff', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'grep-publication', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'language-documents', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'worktree', 'worktree-apply', 'vc-write', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'ot', 'editor-core', 'excerpt-list', 'multiple-cursors', 'buffer-lifecycle', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'agent-tree', 'proc', 'vc', 'vc-diff', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'grep-publication', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'language-documents', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'worktree', 'worktree-apply', 'vc-write', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
 /* These install after emacs.scm, evil.scm and init.scm; the rest of the shipped Scheme loads after them. All of it is
    in the snapshot: what is left out is compiled and evaluated again at every start. */
-const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
+const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig',
   'file-tree', 'language-documents', 'scheme-dev', 'scheme-repl', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
   'display', 'worktree-repo', 'worktree-history', 'vc-git', 'vc-jj', 'worktree', 'worktree-apply', 'vc-write',
   'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'agent-tree'];

@@ -1552,6 +1552,7 @@ interface EdState {
   /* set by editor-core as it runs */
   /* who makes the edit being applied: local, remote, server, agent, disk */
   editOrigin: string;
+  macroRun?: number; // of the macro (@) whose keys are typed now, the outermost one
   avy?: { win: EdWindow; labels: Map<number, string> } | null;
   /* the line pulse-momentary-highlight lights: buffer B, line start LS, since T */
   pulse?: { b: EdBuffer; ls: number; t: number } | null;
@@ -1660,8 +1661,6 @@ interface EdHooks {
   brainChanged?: (took?: Record<string, unknown>) => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
-  /** Refuse edits made as one that a shared buffer could not send, or not undo, before they change anything. */
-  checkAtomicEdit?: (b: EdBuffer, edits: readonly { pos: number; del: number; ins: string }[]) => void;
   interruptEvaluation?: () => void;
   /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
   hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void, input?: string | null, outputFile?: string) =>
@@ -1705,6 +1704,7 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
+  endInsertGroup?: (b: EdBuffer) => void; // what is typed on is another step
   cancelStaleFenceModal?: () => boolean;
   finishFenceModal?: (view: EdBuffer, owner: EdBuffer, accepted: boolean, selection?: EdBuffer['lastVisual']) => void;
   sexpEnd?: ((b: EdBuffer) => number) | null;
@@ -1778,8 +1778,8 @@ interface EdHooks {
   captureCloseGuard?: (b: EdBuffer) => (() => void) | undefined;
   debuggerLayoutActive?: boolean;
   killShared?: ((b: EdBuffer) => unknown) | null;
-  undoShared?: ((b: EdBuffer) => unknown) | null;
-  redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
+  undoShared?: ((b: EdBuffer, macros?: boolean) => unknown) | null;
+  redoShared?: ((b: EdBuffer, branch?: number, macros?: boolean) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
   killEmacs?: ((code: number, check?: () => void) => void | Promise<void>) | null;
   suspendFrame?: (() => void) | null;
@@ -2139,8 +2139,9 @@ interface EdApi {
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
+  firstChange(r: Rope, s: number, old: string, now: string): number;
   undoPoint(b: EdBuffer, origin: number | undefined, change: number, s: number, e: number): number;
-  undoStep(b: EdBuffer): unknown;
+  undoStep(b: EdBuffer, macros?: boolean): unknown;
   markSaved(b: EdBuffer): void;
   captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
   atSavedRevision(b: EdBuffer): boolean;
@@ -2149,7 +2150,7 @@ interface EdApi {
   clearEditLog(b: EdBuffer): void;
   recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean): void;
   flushPendingUndo(b: EdBuffer): void;
-  redoStep(b: EdBuffer, branch?: number): unknown;
+  redoStep(b: EdBuffer, branch?: number, macros?: boolean): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;
@@ -2167,6 +2168,8 @@ interface EdApi {
   posFromPoint(x: number, y: number, w: EdWindow, pointGlyph?: boolean): number | null;
   windowAt(x: number, y: number): EdWindow | null;
   lineHeight(): number;
+  /** The next key, if it is one typed again (a count, ., a macro) and already known. */
+  nextReplayedKey(): string | undefined;
   whenIdle(): Promise<void>;
   frameRender(): void;
   windowState(w: EdWindow): EdWindowState;
@@ -2218,6 +2221,8 @@ interface EdApi {
   deferCommand(fn: () => void | Promise<void>): void;
   runTimer(fn: () => void): boolean;
   readonly timerActive: boolean;
+  /** Whether the step that edits belong to now is that of a command, not of a timer or a callback. */
+  readonly inCommand: boolean;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
@@ -2892,10 +2897,10 @@ interface EdOTApi {
   applyOperation(s: string, o: EdTextOperation): string;
   compose(a: EdTextOperation, b: EdTextOperation): EdTextOperation;
   transform(a: EdTextOperation, b: EdTextOperation): [EdTextOperation, EdTextOperation];
-  transformOps(seq: EdOTOp[], inc: EdOTOp[], text: EdText): [EdOTOp[], EdOTOp[]];
   rebase(inc: EdOTOp[], baseLen: number, later: { ops: EdOTOp[]; len: number }[]): EdTextOperation;
   shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: number, insLen: number): number;
-  killsMarker(p: number, pos: number, delLen: number): boolean;
+  pieceEnd(text: string, from: number, most: number): number;
+  keepsPairs(text: EdText, pos: number, del: number, ins: string): boolean;
   hash(text: EdText): number;
   splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };

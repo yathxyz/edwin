@@ -48,7 +48,7 @@ function loadEmbedCore(globalThis, modal) {
   const Brain = { noteTitled: () => null, open() { globalThis.L.signal('user-error', 'Brain links do not open in Edwin embeds'); } };
 ${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'ot', 'editor-core', 'multiple-cursors'])}
   // A few older core call sites use bare names rather than globalThis properties.
-  const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
+  const { Ed, EdFileCodec, EdFuzzy, EdHistory, EdUndoTree } = globalThis;
   if (modal) {
     globalThis.EdBabelCore = embedBabel;
 ${files(['buffer-lifecycle', 'editor-prims', 'evil-core', 'extras', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'window-tabs', 'frame-layout'])}

@@ -10,7 +10,7 @@ const OT = createRequire(import.meta.url)('../src/ot.ts') as OTModule;
 type Edit = { base: number; seq: number; ops: EditOp[]; undo: { g: string | number; of?: string | number; re?: string | number } };
 
 type Hooks = { edit?: (m: Edit) => void; turn?: () => void };
-function runtime(clock: { now(): number } = performance, hooks: Hooks = {}) {
+function runtime(clock: { now(): number } = performance, hooks: Hooks = {}, patch: (text: string) => string = text => text) {
   const host = createHost({ configDir: null, workers: false });
   const timer: typeof setTimeout = setTimeout;
   const ctx = vm.createContext({
@@ -21,13 +21,13 @@ function runtime(clock: { now(): number } = performance, hooks: Hooks = {}) {
   });
   for (const name of FILES) {
     const { text, filename } = coreSource(name);
-    vm.runInContext(text, ctx, { filename });
+    vm.runInContext(patch(text), ctx, { filename });
   }
   return { host, ...ctx as { Ed: Edwin; L: Edwin; EdHistory: Edwin } };
 }
 /* A real frame runtime on a scripted socket, so peer edits and acks can be sequenced exactly. */
-async function replica(t: TestContext, clock?: { now(): number }) {
-  const hooks: Hooks = {}, { host, Ed, L, EdHistory: history } = runtime(clock, hooks);
+async function replica(t: Pick<TestContext, 'after'>, clock?: { now(): number }, patch?: (text: string) => string) {
+  const hooks: Hooks = {}, { host, Ed, L, EdHistory: history } = runtime(clock, hooks, patch);
   Ed.boot({ host, served: true });
   const id = 'replica.txt';
   const edits: Edit[] = [], calls: string[] = [];
@@ -79,7 +79,7 @@ async function replica(t: TestContext, clock?: { now(): number }) {
   function advance(ver: number) {
     while (entries.length < ver) peer([]);
   }
-  return { Ed, L, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
+  return { get shadow() { return shadow; }, Ed, L, b, root, history, edits, calls, hooks, socket, peer, ack, append, advance };
 }
 
 test('the first acknowledged version survives OT and rejects a partially trimmed group', async t => {
@@ -238,6 +238,100 @@ test('undo and redo through several groups put text back inside text that was go
   await history.checkout(b, tip);
   while (b.inflight) ack();
   assert.equal(b.text, '> aXbYcd');
+});
+
+test('what a callback or a timer writes in a shared buffer is a step of its own', async t => {
+  const { Ed, L, b, ack } = await replica(t), settle = () => { while (b.inflight) ack(); };
+  Ed.setWindowBuffer(b);
+  const type = async (ch: string) => { b.pt = b.rope.length; L.set('last-command-event', L.mkchar(ch)); await Ed.runCommand(L.intern('self-insert-command'), ch); settle(); };
+  const put = (text: string) => { b.pt = b.rope.length; Ed.insertText(b, text); };
+  await type('a'); await type('a');
+  Ed.runCallback(() => put('x')); Ed.runCallback(() => put('y')); settle();
+  await type('b'); await type('b');
+  Ed.runTimer(() => put('t')); settle();
+  let go = () => {};
+  L.D('wait-shared-act', '[INTERACTIVE]', 'Act.', () => { put('1'); return new Promise<false>(resolve => { go = () => { put('3'); resolve(false); }; }); });
+  L.evalText('(define-command (wait-shared) "Act." (interactive) (wait-shared-act))');
+  for (const timer of [() => {}, () => put('2')]) {
+    const done = Ed.runCommand(L.intern('wait-shared'));
+    await new Promise(r => setTimeout(r, 20));
+    Ed.runTimer(timer); go(); await done; settle();
+  }
+  assert.equal(b.text, 'aaxybbt13123');
+  const texts: string[] = [];
+  while (b.text) { Ed.E.cmdSeq++; Ed.undoStep(b); settle(); texts.push(b.text); }
+  assert.deepEqual(texts, ['aaxybbt1312', 'aaxybbt131', 'aaxybbt13', 'aaxybbt', 'aaxybb', 'aaxy', 'aax', 'aa', '']);
+});
+
+test('a change hook that writes in a shared buffer is part of the step, in the order it happened', async t => {
+  for (const [name, ops, text] of [['one place', [[1, '', 'X']], 'aXbc!'], ['three places', [[1, '', 'X'], [0, 'a', ''], [2, 'c', 'Z']], 'XbZ!!!']] as [string, EditOp[], string][])
+    await t.test(name, async st => {
+      const { Ed, L, b, ack, append } = await replica(st), settle = () => { while (b.inflight) ack(); };
+      const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; Ed[name](b); settle(); return b.text; };
+      append('abc'); settle();
+      L.evalText('(define (after . _) (save-excursion (goto-char (point-max)) (insert "!"))) (add-hook! \'after-change-functions after)');
+      Ed.E.cmdSeq++; Ed.applyOps(b, ops, 'local'); settle();
+      assert.equal(b.text, text);
+      L.evalText("(remove-hook! 'after-change-functions after)");
+      assert.deepEqual([step('undoStep'), step('redoStep'), step('undoStep'), step('undoStep'), step('redoStep'), step('redoStep')], ['abc', text, 'abc', '', 'abc', text]);
+      // What the hook writes during an undo belongs to that: a redo takes it out.
+      L.evalText("(add-hook! 'after-change-functions after)");
+      const undone = step('undoStep'); assert.match(undone, /^abc!+$/);
+      L.evalText("(remove-hook! 'after-change-functions after)");
+      assert.equal(step('redoStep'), text); assert.equal(step('undoStep'), undone); assert.equal(step('undoStep'), undone.slice(3));
+    });
+});
+
+/* A hook that writes TEXT at the beginning or the end, once. */
+const writeOnce = (L: Edwin, where: string, text: string) => L.evalText(`(define wrote #f)
+  (define (once . _) (unless wrote (set! wrote #t) (save-excursion (goto-char (${where})) (insert "${text}"))))
+  (add-hook! 'after-change-functions once)`);
+
+test('what a change hook writes is not sent as a part of a redo that waits to be sent', async t => {
+  const { Ed, L, b, ack, append, edits } = await replica(t);
+  append('a'); ack(); append('X'); ack();
+  Ed.E.cmdSeq++; Ed.undoStep(b); // not answered yet
+  writeOnce(L, 'point-max', '!');
+  Ed.E.cmdSeq++; Ed.redoStep(b);
+  while (b.inflight) ack();
+  assert.equal(b.text, 'aX!');
+  assert.deepEqual(edits.slice(3).map(({ ops, undo }) => [ops, undo.re === undefined]), [[[[1, '', 'X']], false], [[[2, '', '!']], true]]);
+});
+
+test('a change hook that writes before the text an undo puts back does not stop the undo', async t => {
+  const { Ed, L, b, ack, append } = await replica(t);
+  const type = async (keys: string) => { for (const key of keys) Ed.feedKey(key); await Ed.whenIdle(); while (b.inflight) ack(); };
+  append('abc'); ack(); Ed.setWindowBuffer(b); Ed.E.current = b; b.pt = 0;
+  await type('rX'); assert.equal(b.text, 'Xbc');
+  writeOnce(L, 'point-min', '!');
+  await type('2u');
+  while (b.inflight) ack();
+  assert.equal(b.text, '!'); assert.ok(b.pt <= 1);
+});
+
+const small = (text: string) => text.replace('BATCH_OPS = 16384, BATCH_UNITS = 256 * 1024', 'BATCH_OPS = 4, BATCH_UNITS = 8');
+test('a waiting edit that others cut into many goes out in parts', async t => {
+  const { Ed, b, ack, append, edits, peer } = await replica(t, undefined, small);
+  const settle = () => { while (b.inflight) ack(); return b.text; };
+  append('abcdefgh'); settle();
+  append('+'); Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'abcdefg', '']], 'local');
+  peer([1, 3, 5, 7, 9, 11].map((pos): EditOp => [pos, '', '-']));
+  assert.equal(settle(), '------h+');
+  assert.ok(edits.every(({ ops }) => ops.length <= 4));
+  const step = (name: 'undoStep' | 'redoStep') => { Ed.E.cmdSeq++; Ed[name](b); return settle(); };
+  assert.equal(step('undoStep'), 'a-b-c-d-e-f-gh+');
+  assert.equal(step('redoStep'), '------h+');
+});
+
+test('what others write behind a large text stays behind the text that replaces it', async t => {
+  const r = await replica(t, undefined, small), { Ed, b, ack, append, edits, peer } = r;
+  append('a long old text'); while (b.inflight) ack();
+  const sent = edits.length;
+  Ed.E.cmdSeq++; Ed.applyOps(b, [[0, 'a long old text', 'and a new one']], 'local');
+  for (const letter of 'BC') { ack(); peer([[r.shadow.length, '', letter]]); }
+  assert.ok(edits.length > sent + 1);
+  while (b.inflight) ack();
+  assert.equal(b.text, 'and a new oneBC');
 });
 
 test('text replaced by the same text does not keep an earlier change from being undone', async t => {
@@ -584,4 +678,178 @@ test('a page loaded again between the parts of a command keeps no step of the re
   assert.deepEqual(await reloaded(first, 2), ['kept onetwo', 'kept onetwo', 'No further undo information'], 'loaded twice');
   first.ack(); first.append('three'); first.append('four', true);
   assert.deepEqual(await reloaded(first), ['kept onetwothreefour', 'kept onetwo', ''], 'a command that waits whole is a step');
+});
+
+test('redo puts the cursor on the first character that changes, as in a buffer of one\'s own, also when others write meanwhile', async t => {
+  const { Ed, L, b, peer, ack } = await replica(t), text = 'ab cd ef\ngh ij kl\nmn op\n\nqr aab st\n';
+  peer([[0, '', text]]);
+  const own = Ed.getBufferCreate('own'); own.mode = 'fundamental-mode'; own.text = text;
+  const settle = () => { while (b.inflight) ack(); };
+  for (const [command, pt] of [['g U w', 0], ['w g U w', 3], ['J', 0], ['> >', 9], ['d w', 3], ['A z ESC', 0], ['O a RET b ESC', 9], ['C-v j j r q', 1], ['c w c x ESC', 3], ['x', 28],
+    [': % s / b / x / RET', 0], ['g ~ ~', 0], ['y y p', 0]] as const) {
+    const seen: string[] = [];
+    for (const x of [own, b]) {
+      Ed.setWindowBuffer(x); L.evalText('(evil-normal-state)');
+      const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); settle(); };
+      x.pt = pt; await keys(command); await keys('u G C-r');
+      seen.push(x.text.slice(0, x.pt) + '|' + x.text.slice(x.pt));
+      if (x === b) { // the same with a line of another writer's above, which goes again
+        await keys('u'); peer([[0, '', '漢字\n']]); await keys('G C-r');
+        seen.push(x.text.slice(3, x.pt) + '|' + x.text.slice(x.pt)); peer([[0, '漢字\n', '']]);
+      }
+      await keys('u'); assert.equal(x.text, text, command);
+    }
+    assert.equal(seen[1], seen[0], command); assert.equal(seen[2], seen[0], `${command}, with another writer`);
+  }
+});
+
+test('a macro is one step of a shared buffer, and its commands stay single undos for edwind', async t => {
+  const { Ed, L, b, history, edits, peer, ack, append } = await replica(t);
+  append('abcdefghijkl\n'); ack();
+  Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+  const settle = () => { while (b.inflight) ack(); };
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  await keys('q a x q'); const first = history.current(b);
+  await keys('5 @ a'); assert.equal(b.text, 'ghijkl\n');
+  await keys('u'); assert.equal(b.text, 'bcdefghijkl\n', 'before edwind has answered'); assert.equal(history.current(b), first);
+  settle();
+  assert.equal(edits.filter(e => e.undo?.of !== undefined).length, 5);
+  await keys('C-r'); assert.equal(b.text, 'ghijkl\n'); settle();
+  peer([[3, '', 'NEW']]);
+  await keys('u'); assert.equal(b.text, 'bcdefghiNEWjkl\n', 'what another writer adds in between stays');
+  await keys('C-r'); assert.equal(b.text, 'ghiNEWjkl\n');
+  await keys('~ u'); assert.equal(b.text, 'ghiNEWjkl\n', 'a command after it is a step of its own');
+  await keys('u u'); assert.equal(b.text, 'abcdefghiNEWjkl\n'); settle();
+  b.pt = 0; await keys('O x A z ESC'); await keys('0 " b y $ d d'); settle();
+  const text = b.text; b.pt = 0;
+  await keys('@ b y ESC'); assert.equal(b.text, `${text.slice(1, -1)}zy\n`, 'a macro that ends in Insert state, and more typed');
+  await keys('u'); assert.equal(b.text, `${text.slice(1, -1)}z\n`); await keys('u'); assert.equal(b.text, text); settle();
+  b.pt = 0; await keys('q c r n q'); await keys('@ c u'); assert.equal(b.text, text, 'the macro that changed nothing is passed'); settle();
+});
+
+test('u and C-r pass over a step that changes nothing, and take a macro beside it as a whole', async t => {
+  const { Ed, L, b, peer, ack, append } = await replica(t);
+  const own = Ed.getBufferCreate('own'); own.mode = 'fundamental-mode';
+  append('-\n'); ack();
+  const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+  const cases: [name: string, text: string, commands: string[], undone: string[], redone: string[]][] = [
+    ['no macro', 'abcdef', ['x', 'r b', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['two after each other', 'abcdef', ['x', 'r b', 'r b', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['after a macro', 'abcdef', ['q a x x q', '@ a', 'r e'], ['cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef']],
+    ['before a macro', 'abcdef', ['q a x x q', 'r c', '@ a'], ['cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef']],
+    ['a macro that changes nothing', 'abcdef', ['x', 'q a r b q', '@ a', 'x'], ['bcdef', 'abcdef'], ['bcdef', 'cdef']],
+    ['a macro between two', 'abcdef', ['q a x x q', 'r c', '@ a', 'r e', 'x'], ['ef', 'cdef', 'bcdef', 'abcdef'], ['bcdef', 'cdef', 'ef', 'f']],
+    ['the last command of a macro', 'ab cd ef', ['q a c w n ESC c w n ESC w q', '@ a'], ['n cd ef', 'ab cd ef'], ['n cd ef', 'n n ef']],
+  ];
+  for (const [name, text, commands, undone, redone] of cases) for (const writer of [undefined, 'nobody', 'another']) {
+    const x = writer ? b : own, above = writer === 'another' ? '漢字\n' : '', at = `${name}, ${writer ?? 'own text'}`;
+    const step = async (typed: string, wanted: string) => {
+      await keys(typed); if (writer) while (b.inflight) ack();
+      assert.equal(x.text, `${above}${wanted}\n`, `${at}: ${typed}`);
+    };
+    Ed.setWindowBuffer(x); L.evalText('(evil-normal-state)');
+    Ed.E.cmdSeq++; x.text = text + '\n'; Ed.clearUndo(x); if (writer) while (b.inflight) ack();
+    x.pt = 0; for (const command of commands) await keys(command);
+    if (writer) while (b.inflight) ack();
+    if (above) peer([[0, '', above]]);
+    for (const wanted of undone) await step('u', wanted);
+    for (const wanted of redone) await step('C-r', wanted);
+    if (writer) assert.equal(Ed.E.echo, 'Redo', at);
+    await step('C-r', redone.at(-1)!); assert.match(Ed.E.echo as string, /Already at newest change/, at);
+    for (const wanted of undone) await step('u', wanted);
+  }
+  b.text = 'abcdef\n'; Ed.clearUndo(b); b.pt = 0; await keys('x r b x u u');
+  const branch = () => { Ed.E.cmdSeq++; Ed.redoStep(b, 1); return b.text; };
+  assert.deepEqual([branch(), branch(), branch()], ['bcdef\n', 'bcdef\n', 'cdef\n'], 'a branch asked for is where it stops');
+  while (b.inflight) ack();
+});
+
+/* The undo of a macro takes its edits back directly while nothing else happened to the text, else through the history. */
+/* RUN with editors that are let go right after it. */
+async function briefly(run: (t: Pick<TestContext, 'after'>) => Promise<void>) {
+  const ends: (() => void)[] = [];
+  try { await run({ after: (f?: unknown) => { ends.push(f as () => void); } }); } finally { for (const end of ends) end(); }
+}
+test('a macro undone directly and through the history is the same, whenever another writer types', async () => {
+  for (const seed of [2, 6, 15, 28]) {
+    let a = seed * 7919;
+    const int = (n: number) => { a = Math.imul(a ^ (a >>> 15), 0x2c1b3c6d) + 0x9e3779b9 >>> 0; return ((a ^ (a >>> 12)) >>> 0) % n; };
+    const pick = <T,>(xs: T[]) => xs[int(xs.length)];
+    const commands = Array.from({ length: 1 + int(3) }, () => pick(['x', 'A z ESC', 'd d', 'J', '~', 'y y p', 'r e', 'x p', 'O a b RET c ESC', 'A , SPC d ESC', 'g U w', 'x .', 'i x BS ESC', 'd w u']));
+    const macro = `q a ${commands.join(' ')} ${pick(['j', '0', '$', '^', 'g g'])} q`, count = 2 + int(7);
+    const moves = Array.from({ length: 6 }, () => pick(['u', 'u', 'C-r', 'x', 'u u', `${count} @ a`, 'u C-r u', 'STOP u', 'RELOAD']));
+    // At which turns of a walk, and between which commands, the other writer types or edwind answers.
+    const writes = pick([0, 0, 3, 25]), answers = pick([0, 30, 100]); // in a hundred
+    const turns = Array.from({ length: 200 }, () => int(100)), places = Array.from({ length: 200 }, () => [int(1000), int(3)]);
+    const seen: string[][] = [];
+    for (const slow of [false, true]) await briefly(async t => {
+      let now = 0, turn = 0, place = 0, walking = false;
+      const clock = { now: () => (now += walking ? 9 : 0.001) }; // every step of a walk is a turn
+      const r = await replica(t, clock, slow ? text => text.replace('PLAIN_OPS = 128', 'PLAIN_OPS = -1') : undefined), { Ed, L, b, hooks, edits } = r;
+      const log: string[] = [], note = (what: string) => log.push(`${what}: ${JSON.stringify(b.text)} ${Ed.E.echo}`);
+      const other = () => { const [at, kind] = places[place++ % 200], len = r.shadow.length, p = at % (len + 1); r.peer(kind || p === len ? [[p, '', '漢']] : [[p, r.shadow[p], '']]); };
+      const settle = () => { while (b.inflight) r.ack(); };
+      r.append('ab cd ef\ngh ij\nkl mn op\nqr\nst uv\nwx yz\n'); settle();
+      Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+      const step = () => { const k = turns[turn++ % 200]; if (k < writes) other(); else if (k < writes + answers && b.inflight) r.ack(); };
+      hooks.turn = () => { if (walking) step(); };
+      hooks.edit = () => { if (!walking) queueMicrotask(step); }; // also between the edits of one command
+      const keys = async (typed: string) => { for (const key of typed.split(' ')) { Ed.feedKey(key); walking = key === 'u' || key === 'C-r'; await Ed.whenIdle(); walking = false; } };
+      await keys(macro); step(); await keys(`${count} @ a`); note(macro);
+      for (const move of moves) {
+        step();
+        if (move === 'RELOAD') { // of what waits, in a page that goes on alone
+          const { Ed: next } = runtime(clock);
+          void next.bootServed({ pending: JSON.parse(JSON.stringify(Ed.sync.exportPending())), transport: () => ({ close() {}, send() {} }) });
+          t.after(() => next.sync.shutdown());
+          const c = next.sync.buffers.get(b.id);
+          if (c) for (let i = 0; i < 4; i++) { log.push(`page ${JSON.stringify(c.text)}`); try { next.undoStep(c); } catch (e) { log.push(next.errorText(e)); } }
+          continue;
+        }
+        for (const key of move.split(' ')) {
+          if (key === 'STOP') { const before = hooks.turn; hooks.turn = () => { hooks.turn = before; Ed.feedKey('C-g'); }; continue; }
+          await keys(key);
+        }
+        note(move);
+      }
+      settle(); note('settled'); assert.equal(b.text, r.shadow, `${seed}`);
+      log.push(...edits.map(e => JSON.stringify([e.ops, e.undo]))); // all that edwind gets
+      for (let i = 0; i < 60 && r.history.current(b) !== r.root && !/No further/.test(Ed.E.echo); i++) await keys('u');
+      settle(); note('all undone'); seen.push(log);
+    });
+    assert.deepEqual(seen[0], seen[1], `seed ${seed}: ${macro} ${count} ${moves}`);
+  }
+});
+
+test('what another writer deleted too does not come back when a macro is undone in the meantime', async () => {
+  for (const patch of [undefined, (text: string) => text.replace('PLAIN_OPS = 128', 'PLAIN_OPS = -1')]) await briefly(async t => {
+    let now = 0;
+    const { Ed, L, b, hooks, peer, ack, append } = await replica(t, { now: () => (now += 9) }, patch);
+    append('abcdef\n'); ack();
+    Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+    const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+    await keys('q a x q'); await keys('3 @ a'); assert.equal(b.text, 'ef\n');
+    // No letter changes here when the deletion of b arrives, since b is gone already.
+    hooks.turn = () => { hooks.turn = undefined; const { ver } = b; peer([[1, 'b', '']]); assert.equal(b.ver, ver); };
+    await keys('u'); assert.equal(b.text, 'cdef\n');
+    while (b.inflight) ack();
+  });
+});
+
+test('C-g stops the undo of a long macro between two steps, and the next u takes back the rest', async () => {
+  for (const between of ['nothing', 'an edit', 'another writer']) await briefly(async t => {
+    let now = 0;
+    const { Ed, L, b, hooks, peer, ack, append } = await replica(t, { now: () => (now += 0.1) });
+    append('x'.repeat(600) + '\n'); ack();
+    Ed.setWindowBuffer(b); L.evalText('(evil-normal-state)'); b.pt = 0;
+    const keys = async (typed: string) => { for (const key of typed.split(' ')) Ed.feedKey(key); await Ed.whenIdle(); };
+    await keys('q a x q 5 0 0 @ a'); assert.equal(b.text.length, 100);
+    hooks.turn = () => { hooks.turn = undefined; Ed.feedKey('C-g'); };
+    await keys('u');
+    const { length } = b.text; assert.ok(length > 100 && length < 600, `${length}`);
+    if (between === 'an edit') { await keys('~'); await keys('u'); assert.equal(b.text.length, length); }
+    if (between === 'another writer') peer([[50, '', '漢']]);
+    await keys('u'); assert.equal(b.text.replace('漢', ''), 'x'.repeat(599) + '\n', between);
+    while (b.inflight) ack();
+  });
 });

@@ -151,7 +151,7 @@ test('early source hooks see a coherent synthetic mask instead of unpublished co
   assert.equal(view.excerptList.location(4).source, a);
 });
 
-test('an edit reentered before publication does not adopt unverified owner coordinates', t => {
+test('an edit reentered before publication comes after the edit it followed', t => {
   const a = owner('xxbody'), view = viewOf(piece(a, 2, 6));
   Ed.setWindowBuffer(a);
   ev(`(define (ordered-map-reenter . args) (save-excursion (goto-char (point-max)) (insert "!")))
@@ -160,8 +160,10 @@ test('an edit reentered before publication does not adopt unverified owner coord
   t.after(() => ev("(remove-hook! 'after-change-functions ordered-map-reenter)"));
   Ed.applyOps(a, [[0, 0, '?']], 'remote');
   assert.equal(a.text, '?xxbody!');
-  assert.equal(view.text, '[unavailable]');
-  assert.equal(view.excerptList.location(0), null);
+  const b = owner('xxbody'), apart = viewOf(piece(b, 2, 6));
+  Ed.applyOps(b, [[0, 0, '?']], 'remote'); Ed.applyOps(b, [[7, 0, '!']], 'remote');
+  assert.equal(view.text, apart.text);
+  assert.equal(view.excerptList.location(0).pos, 3);
 });
 
 test('destructive replacement never retargets an adjacent occurrence or the caret', () => {

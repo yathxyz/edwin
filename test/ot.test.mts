@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { rng, randText, randOp, Server, Client, session } from './ot-sim.mts';
-import type { OTModule, EditOp, SimBatch, UndoBatch } from './ot-sim.mts';
+import { rng, randText, randOp, Server, Client, session, transformOps } from './ot-sim.mts';
+import type { OTModule, EditOp, MarkerType, SimBatch, UndoBatch } from './ot-sim.mts';
 
 const require = createRequire(import.meta.url);
 // fast-check is a dev dependency pinned in tools/package-lock.json (R15.1); NODE_PATH names its node_modules.
@@ -51,23 +51,28 @@ test('R16.3 markers: markers no deletion reached agree between every replica and
 
 test('R16.2 intention: same-position inserts order by sequence', () => {
   const t = 'ab';
-  const [seqp, incp] = OT.transformOps([[1, '', 'X']], [[1, '', 'Y']], t);
+  const [seqp, incp] = transformOps([[1, '', 'X']], [[1, '', 'Y']], t);
   assert.equal(OT.apply(OT.apply(t, [[1, '', 'X']]), incp), 'aXYb');
   assert.equal(OT.apply(OT.apply(t, [[1, '', 'Y']]), seqp), 'aXYb');
 });
 test('R16.2 intention: overlapping deletes remove the union once, del recomputed', () => {
   const t = 'abcdef';
-  const [seqp, incp] = OT.transformOps([[1, 'bcd', '']], [[2, 'cde', '']], t);
+  const [seqp, incp] = transformOps([[1, 'bcd', '']], [[2, 'cde', '']], t);
   assert.deepEqual(incp, [[1, 'e', '']]);
   assert.deepEqual(seqp, [[1, 'b', '']]);
   assert.equal(OT.apply(OT.apply(t, [[1, 'bcd', '']]), incp), 'af');
 });
 test('R16.2 intention: an insert inside a concurrently deleted range survives at its start', () => {
   const t = 'abcdef';
-  const [seqp, incp] = OT.transformOps([[1, 'bcde', '']], [[3, '', 'XY']], t);
+  const [seqp, incp] = transformOps([[1, 'bcde', '']], [[3, '', 'XY']], t);
   assert.deepEqual(incp, [[1, '', 'XY']]);
   assert.equal(OT.apply(OT.apply(t, [[1, 'bcde', '']]), incp), 'aXYf');
   assert.equal(OT.apply(OT.apply(t, [[3, '', 'XY']]), seqp), 'aXYf');
+});
+test('an edit keeps characters whole unless it parts one, joins two halves or brings one in', () => {
+  for (const [text, pos, del, ins, want] of [['😀b', 0, 2, '', true], ['😀b', 0, 2, '😁', true], ['😀b', 2, 0, 'x', true], ['ab', 0, 2, '', true], ['', 0, 0, '😀', true],
+    ['😀b', 1, 1, '', false], ['😀b', 0, 1, '', false], ['😀b', 1, 0, 'x', false], ['b', 0, 0, '\ud83d', false], ['b', 0, 1, '\ude00', false], ['\ud83d!\ude00', 1, 1, '', false]] as const)
+    assert.equal(OT.keepsPairs(text, pos, del, ins), want, JSON.stringify([text, pos, del, ins]));
 });
 test('R7.7, R7.8: bad edits are refused', () => {
   assert.throws(() => OT.apply('abc', [[1, 'x', '']]), (e: Error & { code?: string }) => e.code === 'bad_edit');
@@ -75,6 +80,28 @@ test('R7.7, R7.8: bad edits are refused', () => {
   assert.throws(() => OT.apply('a😀b', [[2, '', 'x']]), (e: Error & { code?: string }) => e.code === 'bad_edit');
   assert.throws(() => OT.apply('a😀b', [[1, '\uD83D', '']]), (e: Error & { code?: string }) => e.code === 'bad_edit');
   assert.equal(OT.apply('a😀b', [[1, '😀', '🧪']]), 'a🧪b');
+});
+test('R7.8: the first and the last character of two units are whole; units beside their range are single', () => {
+  for (const [text, whole] of [
+    ['\u{10000}', true], ['\u{103FF}', true], ['\u{10FC00}', true], ['\u{10FFFF}', true],
+    ['\uD7FF\uDC00', false], ['\uE000\uDC00', false], ['\uD800\uDBFF', false], ['\uD800\uE000', false], ['\uDC00\uDC00', false],
+  ] as [string, boolean][]) {
+    const name = Array.from({ length: 2 }, (_, i) => text.charCodeAt(i).toString(16)).join(' ');
+    assert.equal(OT.splitsPair(text, 1), whole, name);
+    for (const op of [[1, '', 'x'], [1, text[1], ''], [0, text[0], '']] as EditOp[]) {
+      if (whole) assert.throws(() => OT.check(text, [op]), /splits a surrogate pair/, name); else assert.equal(OT.check(text, [op]), 2 + op[2].length - op[1].length, name);
+    }
+  }
+});
+test('R7.8: an insertion may stand beside half of a pair, but not complete it', () => {
+  const H = '\uD83D', L = '\uDE00';
+  for (const [text, op] of [
+    [H, [1, '', L]], ['a' + H, [2, '', L + 'b']], [H + 'a', [1, 'a', L]], [L, [0, '', H]], [L + 'a', [0, '', 'b' + H]], ['a' + L, [0, 'a', H]],
+  ] as [string, EditOp][]) assert.throws(() => OT.check(text, [op]), { code: 'bad_edit', message: `the insertion at ${op[0]} splits a surrogate pair` }, JSON.stringify([text, op]));
+  for (const [text, op] of [
+    [H, [1, '', 'x']], [H, [0, '', 'x']], [L, [0, '', 'x']], [L, [1, '', 'x']], [H, [0, '', H]], [H, [1, '', H]], [L, [0, '', L]], [L, [1, '', L]],
+    [H, [0, '', L]], [L, [1, '', H]], ['a', [0, '', L]], ['a', [1, '', L]], ['a', [0, '', H]], ['a', [1, '', H]], [H + 'a', [1, 'a', '']], ['a' + L, [0, 'a', '']],
+  ] as [string, EditOp][]) assert.equal(OT.check(text, [op]), text.length + op[2].length - op[1].length, JSON.stringify([text, op]));
 });
 test('R7.14 hash: FNV-1a over UTF-16 units, the same for a rope', () => {
   assert.equal(OT.hash(''), 0x811c9dc5);
@@ -136,6 +163,47 @@ test('R16.4 undo: undoing one writer restores the other writers’ text', () => 
       server.edit('A', { base: server.ver, seq: ++A.seq, ops, undo: { g: 'r' + i, of: g.undo!.g } });
     }
     assert.equal(server.text, before, `seed ${seed}: redo`);
+  }), params);
+});
+
+/* One writer changes, undoes and redoes; the undo and redo are sent in several batches. The other writes capital letters
+   at any time, also between those batches, and only the first writer's letters may change. */
+test('an undo sent in several batches takes back its step and no other, whoever writes between them', () => {
+  fc.assert(fc.property(seeds, (seed: number) => {
+    const r = rng(seed), history: UndoBatch[] = [], own = (t: string) => t.replace(/[A-Z]/g, '');
+    let text = 'the quick brown fox', g = 0;
+    const push = (cid: string, ops: EditOp[], undo: UndoBatch['undo']) => { const len = text.length; text = OT.apply(text, ops); history.push({ ver: history.length + 1, ops, cid, undo, len }); };
+    const other = () => { if (r.next() < 0.4) push('B', [[r.int(0, text.length), '', r.pick(['A', 'BC', 'DEF'])]], { g: ++g }); };
+    const states = [text], groups: number[] = [];
+    let at = 0;
+    const move = (group: number, tag: 'of' | 're', want: string) => {
+      const first = history.findIndex(b => b.cid === 'A' && b.undo!.g === group), id = ++g;
+      const letters = (ops: EditOp[]) => ops.flatMap(([pos, del, ins]) => [...Array.from(del, (c): EditOp => [pos, c, '']), ...Array.from(ins, (c, i): EditOp => [pos + i, '', c])]);
+      const ops = OT.toOps(OT.undoOps({ cid: 'A', g: group }, history.slice(first), text).op, text);
+      for (let left = letters(ops); left.length;) {
+        push('A', left.splice(0, r.int(1, 4)), { g: id, [tag]: group });
+        const { length } = history, before = text.length;
+        other();
+        // What is still to come goes through the edit of the other, as in edwind.
+        if (history.length > length) left = letters(OT.toOps(OT.transform(OT.fromOps(history.at(-1)!.ops, before), OT.fromOps(left, before))[1], text));
+      }
+      assert.equal(own(text), want, `seed ${seed}: ${tag} of ${group}`);
+      return ops.length ? id : 0;
+    };
+    const redo: number[] = [];
+    for (let step = r.int(4, 14); step > 0; step--) {
+      const kind = r.next();
+      if (kind < 0.45 || !at) {
+        const id = ++g;
+        for (let n = r.int(1, 4); n > 0; n--) {
+          const pos = r.int(0, text.length), del = /^[^A-Z]{0,3}/.exec(text.slice(pos))![0].slice(0, r.int(0, 3));
+          push('A', [[pos, del, r.pick(['', 'x', 'yz', 'uvw'])]], { g: id }); other();
+        }
+        states.length = ++at; states[at] = own(text); groups.length = at - 1; groups[at - 1] = id; redo.length = 0;
+      } else if (kind < 0.75) { at--; redo[at] = move(groups[at], 'of', states[at]); }
+      else if (redo[at]) { groups[at] = move(redo[at], 're', states[at + 1]) || groups[at]; at++; }
+      other();
+    }
   }), params);
 });
 
@@ -246,4 +314,84 @@ test('the undo of a replacement at many places takes no longer than the places n
   const u = OT.undoOps({ cid: 'A', g: 1 }, [{ ver: 1, cid: 'A', undo: { g: 1 }, ops }], text);
   assert.ok(performance.now() - start < 4000, 'about 0.2 s here; 10 s when each place is composed with all before it');
   assert.equal(OT.applyOperation(text, u.op), 'aX'.repeat(n));
+});
+
+type Row = [name: string, text: string, left: string, ...batches: [cid: string, g: number, ops: EditOp[], undo?: { of?: number; re?: number; ofCid?: string }][]];
+/* The undo of A's group 1 in the history of a row, in one go and in slices, with what the others wrote carried along. */
+function checkUndo([name, start, left, ...batches]: Row) {
+  const history: UndoBatch[] = batches.map(([cid, g, ops, undo], i) => ({ ver: i + 1, cid, ops, undo: { g, ...undo } }));
+  const text = history.reduce((t, b) => OT.apply(t, b.ops), start), group = { cid: 'A', g: 1 };
+  assert.equal(OT.applyOperation(text, OT.undoOps(group, history, text).op), left, name);
+  for (const sliced of [false, true]) {
+    let rebased: UndoBatch[] = [];
+    const steps = OT.undoSteps(group, history, text, 0, sliced, b => { rebased = b; });
+    let r = steps.next();
+    while (!r.done) r = steps.next();
+    assert.equal(OT.applyOperation(text, r.value.op), left, `${name}, sliced: ${sliced}`);
+    // Cursors go back through these: without A's group they lead to the same text, each still under its writer's name.
+    assert.equal(rebased.reduce((t, b) => OT.apply(t, b.ops), start), left, `${name}, the others alone`);
+    const by = (batches: UndoBatch[], b: UndoBatch) => batches.filter(x => x.cid === b.cid && x.undo!.g === b.undo!.g).length;
+    for (const b of rebased) assert.ok(by(rebased, b) <= by(history, b), name);
+  }
+}
+test('an undo after others undid, redid or retyped the same letters', () => {
+  const rows: Row[] = [
+    ['another undoes a third writer’s deletion', '', '', ['A', 1, [[0, '', 'x']]], ['C', 2, [[0, 'x', '']]], ['B', 3, [[0, '', 'x']], { of: 2, ofCid: 'C' }]],
+    ['another’s undo comes first', 'a', 'a', ['A', 1, [[0, 'a', 'b']]], ['B', 2, [[0, 'b', 'a']], { of: 1, ofCid: 'A' }]],
+    ['the same letter typed over it, among other edits', 'ya', 'y', ['A', 1, [[2, '', 'a']]], ['C', 2, [[2, 'a', 'a'], [1, 'a', '']]]],
+    ['an undo that happens to leave the same text', 'ya', 'a', ['A', 1, [[1, '', 'ya']]], ['C', 2, [[0, 'y', '']]], ['C', 3, [[3, '', 'ay'], [0, 'ya', 'y']]], ['B', 4, [[3, 'y', ''], [1, 'a', 'a']]],
+      ['B', 5, [[0, 'y', 'ya'], [3, 'a', '']], { of: 3, ofCid: 'C' }]],
+    ['a redo that happens to leave the same text', 'b', 'aa', ['A', 1, [[1, '', 'a']]], ['B', 2, [[0, '', 'a'], [2, 'a', '']]], ['B', 3, [[0, 'a', ''], [1, '', 'a']], { of: 2 }], ['C', 1, [[0, 'b', 'a']]],
+      ['B', 4, [[1, '', 'a'], [2, 'a', '']], { re: 3 }]],
+    ['a step of two batches that takes the letter out and types its own', 'b', 'a', ['A', 1, [[0, '', 'a']]], ['C', 2, [[1, 'b', '']]], ['C', 2, [[1, '', 'a'], [0, 'a', '']]]],
+    ['a step of two batches around another’s', 'ba', 'aba', ['A', 1, [[2, '', 'a']]], ['C', 3, [[2, 'a', 'xa']]], ['B', 2, [[1, 'a', 'ab']]], ['C', 3, [[4, 'a', 'a'], [3, 'x', 'b'], [0, 'b', '']]], ['B', 4, [[0, 'ab', 'a']], { of: 2 }]],
+    ['a step of three batches that takes the letter out and puts it back', 'a', 'by12', ['A', 1, [[1, '', 'y']]], ['C', 2, [[0, 'a', 'b']]], ['B', 1, [[2, '', '1']]], ['C', 2, [[1, 'y', '']]], ['B', 2, [[2, '', '2']]], ['C', 2, [[1, '', 'y']]]],
+    ['the letter replaced, and the same letter typed after it', '', 'zy', ['A', 1, [[0, '', 'y']]], ['C', 2, [[0, 'y', ''], [0, '', 'z'], [1, '', 'y']]]],
+    ['half of what was typed over a letter replaced', 'ab', 'abpq', ['A', 1, [[1, 'b', ''], [1, '', 'y'], [2, '', 'x']]], ['C', 2, [[2, 'x', 'pq']]]],
+    ['another’s change and its undo, with a letter put in front between', 'abc', 'zabc', ['A', 1, [[2, 'c', 'x']]], ['C', 2, [[2, 'x', 'y']]], ['B', 3, [[0, '', 'z']]], ['C', 4, [[3, 'y', 'x']], { of: 2 }]],
+  ];
+  rows.push(['a step of four batches around another’s', 'xyz', 'xxz', ['A', 1, [[1, 'y', '']]], ['A', 1, [[1, '', 'y']]], ['C', 2, [[2, '', 'yx'], [1, 'yy', '']]], ['A', 1, [[1, 'x', '']]], ['A', 1, [[1, '', 'b']]]]);
+  rows.push(['70 batches between a change and its undo', 'z', 'z' + 'p'.repeat(70), ['A', 1, [[0, '', 'w']]], ['B', 1, [[0, '', 'Q']]],
+    ...Array.from({ length: 70 }, (_, i): Row[3] => ['C', i + 1, [[3 + i, '', 'p']]]), ['B', 2, [[0, 'Q', '']], { of: 1 }]]);
+  for (const row of rows) checkUndo(row);
+});
+for (const roped of [false, true]) test(`an undo through steps of any number of edits, in slices as at once${roped ? ', with a rope' : ''}`, t => {
+  // As a frame and edwind load the module: there, many edits are applied to a rope.
+  if (roped) { require('../src/text.ts'); t.after(() => { delete (globalThis as { Rope?: unknown }).Rope; }); }
+  for (const n of [1, 2, 63, 64, 65, 66, 128, 129, 191, 200, 260]) {
+    // Every place has a text and a length of its own, so an edit left out, doubled or displaced shows.
+    const word = (i: number) => 'abcdefg'.slice(0, 1 + i % 7) + i, lines = (f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i) + '\n').join('');
+    const step = (from: (i: number) => string, to: (i: number) => string, up: boolean, before = 0): EditOp[] => {
+      const ops: EditOp[] = []; let at = before;
+      for (let i = 0; i < n; i++) { ops.push([at, from(i), to(i)]); at += (up ? to(i) : from(i)).length + 1; }
+      return up ? ops : ops.reverse();
+    };
+    const old = (i: number) => `<${word(i)}>`, mine = (i: number) => `[${word(n - i)}]`, theirs = (i: number) => `(${i * i})`;
+    for (const up of [true, false]) {
+      const rows: Row[] = [
+        ['one step', lines(old), lines(old), ['A', 1, step(old, mine, up)]],
+        ['a letter, then another’s step', lines(old), lines(theirs), ['A', 1, [[0, '', 'X']]], ['B', 1, step(old, theirs, up, 1)]],
+        ['a step in two batches', lines(old), lines(old), ['A', 1, step(old, mine, up)], ['A', 1, step(mine, theirs, !up)]],
+        ['a letter, then another’s step and its undo', lines(old), lines(old), ['A', 1, [[0, '', 'X']]], ['B', 1, step(old, theirs, up, 1)], ['B', 2, step(theirs, old, !up, 1), { of: 1 }]],
+        ['a step that another took out and brought back', lines(old), lines(old), ['A', 1, step(old, mine, up)], ['B', 1, step(mine, theirs, !up)], ['B', 2, step(theirs, mine, up), { of: 1 }]],
+      ];
+      for (const [name, ...rest] of rows) checkUndo([`${name}, ${n} edits, ${up ? 'downwards' : 'upwards'}`, ...rest] as Row);
+    }
+  }
+});
+test('a marker stays beside the text it stood beside, for each place and type', () => {
+  // The op replaces the two characters from 2 to 4 by three, takes them out, or inserts three at 2. Places 0 to 6.
+  const at = (type: MarkerType, del: number, ins: number) => [0, 1, 2, 3, 4, 5, 6].map(p => OT.shiftMarker(p, type, 2, del, ins));
+  assert.deepEqual(at('before', 2, 3), [0, 1, 2, 2, 5, 6, 7]);
+  assert.deepEqual(at('after', 2, 3), [0, 1, 5, 5, 5, 6, 7]);
+  for (const type of ['before', 'after'] as const) assert.deepEqual(at(type, 2, 0), [0, 1, 2, 2, 2, 3, 4]);
+  assert.deepEqual(at('before', 0, 3), [0, 1, 2, 6, 7, 8, 9]);
+  assert.deepEqual(at('after', 0, 3), [0, 1, 5, 6, 7, 8, 9]);
+});
+test('edits beside one another become one, whatever their order', () => {
+  // edwind keeps this form. As two edits, "z" typed and "y" replaced by "y", an undo would take the second for no change.
+  const joined = (text: string, ops: EditOp[]) => OT.toOps(OT.fromOps(ops, text.length), text);
+  assert.deepEqual(joined('y', [[0, 'y', ''], [0, '', 'z'], [1, '', 'y']]), [[0, 'y', 'zy']]);
+  assert.deepEqual(joined('y', [[0, '', 'z'], [1, 'y', ''], [1, '', 'y']]), [[0, 'y', 'zy']]);
+  assert.deepEqual(joined('abcd', [[1, 'b', ''], [1, 'c', ''], [1, '', 'x'], [2, '', 'w']]), [[1, 'bc', 'xw']]);
 });

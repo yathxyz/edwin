@@ -29,6 +29,14 @@ const isLow = (c: number) => c >= 0xDC00 && c <= 0xDFFF;
 /* True when POS lies between the halves of a surrogate pair (R7.8). TEXT is a string or a rope. */
 function splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number) { return pos > 0 && pos < text.length && isLow(text.charCodeAt(pos)) && isHigh(text.charCodeAt(pos - 1)); }
 
+/* The end of a piece of TEXT from FROM with at most MOST letters, no character cut. */
+function pieceEnd(text: string, from: number, most: number) { const end = Math.min(text.length, from + most); return end - +splitsPair(text, end); }
+/* Whether an edit of TEXT, the DEL letters at POS replaced with INS, leaves characters whole that were. */
+function keepsPairs(text: EdText, pos: number, del: number, ins: string) {
+  if (splitsPair(text, pos) || splitsPair(text, pos + del) || !ins.isWellFormed()) return false;
+  return !!ins || !del || !pos || pos + del >= text.length || !isHigh(text.charCodeAt(pos - 1)) || !isLow(text.charCodeAt(pos + del));
+}
+
 /* ---------- sequential ops ---------- */
 
 /* Check one op against TEXT and give back the text after it. Throws OTError bad_edit. */
@@ -241,14 +249,6 @@ function transform(a: EdTextOperation, b: EdTextOperation): [EdTextOperation, Ed
   return [ap, bp];
 }
 
-/* Sequential ops SEQ (already sequenced) and INC (incoming), both made against TEXT: [seq', inc'] as
-   sequential ops with del recomputed, seq' against apply(text, inc) and inc' against apply(text, seq). */
-function transformOps(seq: EdOTOp[], inc: EdOTOp[], text: EdText): [EdOTOp[], EdOTOp[]] {
-  const t = String(text), len = t.length;
-  const [sp, ip] = transform(fromOps(seq, len), fromOps(inc, len));
-  return [toOps(sp, apply(t, inc)), toOps(ip, apply(t, seq))];
-}
-
 /* Rebase INC, made against the text of length BASELEN at some version, through the sequenced batches
    LATER ([{ops, len}] in order, len = the length each batch applied to) and give back the operation that
    applies to the text after them. */
@@ -270,8 +270,6 @@ function shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: n
   if (p > e || (delLen && p === e)) return p + insLen - delLen;
   return type === 'after' ? pos + insLen : pos;
 }
-/* True when the op deletes the character a marker at P stood before (the marker is then dead). */
-function killsMarker(p: number, pos: number, delLen: number) { return delLen > 0 && p > pos && p < pos + delLen; }
 
 /* ---------- divergence check (R7.14) ---------- */
 
@@ -394,22 +392,55 @@ function withoutSame(o: EdTextOperation, text: string) {
 }
 const groupKey = (cid: unknown, g: unknown) => JSON.stringify([cid, g]);
 const isUndo = (b: EdOTBatch) => (b.undo?.of ?? b.undo?.re) !== undefined;
-/* The first and last batch of each group of HISTORY from FIRST on, and by how much it changes the text's length. */
+/* The first and last batch of each group of HISTORY from FIRST on, those of them that take another group back, and by how
+   much it changes the text's length. */
 function* groupSpans(history: EdOTBatch[], first: number, sliced: boolean) {
-  const spans = new Map<string, { start: number; last: number; delta: number }>();
+  const spans = new Map<string, { start: number; last: number; delta: number; back?: number; backLast?: number }>();
   for (let i = first; i < history.length; i++) {
     if (sliced && i % UNDO_OP_CHUNK === 0) yield;
     const { ops, cid, undo } = history[i];
     if (!undo) continue;
     const key = groupKey(cid, undo.g), span = spans.get(key) ?? { start: i, last: i, delta: 0 };
     span.last = i; span.delta += delta(ops);
+    if (isUndo(history[i])) { span.back ??= i; span.backLast = i; }
     spans.set(key, span);
   }
   return spans;
 }
+/* BATCHES, which lead from BEFORE to TEXT, with all that the undo GROUP took back in the first of them, and the others, also
+   what a change hook wrote meanwhile, as they are after that; null when the undo deleted some of what they wrote. */
+function* gathered(batches: EdOTBatch[], before: string, text: string, group: OTGroup, sliced: boolean): Generator<void, EdOTBatch[] | null> {
+  const between: { at: number; back: EdTextOperation }[] = [], out = batches.map(b => ({ ...b, ops: [] as EdOTOp[] }));
+  const operation = function* (ops: EdOTOp[], len: number, back: boolean) {
+    return sliced && ops.length > UNDO_OP_CHUNK ? yield* undoOperation(ops, len, back) : fromOps(back ? invert(ops) : ops, len);
+  };
+  let all = retain(Op(), before.length), len = before.length;
+  for (const [at, b] of batches.entries()) {
+    if (sliced) yield;
+    const from = len;
+    len += delta(b.ops);
+    if (!inGroup(b, group) || !isUndo(b)) { between.push({ at, back: yield* operation(b.ops, len, true) }); continue; }
+    let op = yield* operation(b.ops, from, false);
+    for (const other of between.toReversed()) {
+      const was = deletes(other.back);
+      [op, other.back] = transform(op, other.back);
+      if (deletes(other.back) < was) return null;
+    }
+    all = compose(all, op);
+  }
+  for (const { at, back } of between.toReversed()) {
+    if (sliced) yield;
+    const ops = toOps(back, text);
+    out[at].ops = invert(ops); text = apply(text, ops);
+  }
+  out[0].ops = toOps(all, before);
+  return out;
+}
 /* HISTORY from FIRST on, which ends with TEXT, with the groups emptied that change nothing: they take text out and put
    the same back, as r and a word typed again do. The undo of such a group changes nothing and is not recorded, so
-   nothing would cancel the deletion in it, and the undo of the group which put the text there would find it gone. */
+   nothing would cancel the deletion in it, and the undo of the group which put the text there would find it gone.
+   An undo or redo that was large, or met a change hook that writes, came in several batches: it becomes one, before what
+   others wrote between them, for walk cancels it only as a whole. */
 function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced: boolean): Generator<void, { history: EdOTBatch[]; before: string }> {
   history = history.map(b => b.ops.some(isSame) ? { ...b, ops: b.ops.filter(op => !isSame(op)) } : b);
   const spans = yield* groupSpans(history, first, sliced);
@@ -419,6 +450,15 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
     const { ops, cid, undo } = history[i];
     before = sliced && ops.length > UNDO_OP_CHUNK ? yield* applySteps(before, ops, true, true) : apply(before, invert(ops));
     const group = undo ? { cid, g: undo.g } : null;
+    if (isUndo(history[i])) {
+      const { back, backLast } = spans.get(groupKey(cid, undo!.g))!;
+      if (i === back && backLast! > i) {
+        const batches = history.slice(i, backLast! + 1);
+        let end = before;
+        for (const b of batches) end = sliced && b.ops.length > UNDO_OP_CHUNK ? yield* applySteps(end, b.ops, false, true) : apply(end, b.ops);
+        history.splice(i, batches.length, ...(yield* gathered(batches, before, end, group!, sliced)) ?? batches);
+      }
+    }
     if (i > first && inGroup(history[i - 1], group)) continue;
     if (!isUndo(history[i])) {
       if (before === after) for (let k = i; k <= end; k++) history[k] = { ...history[k], ops: [] };
@@ -458,7 +498,7 @@ function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
 /* One UTF-8 NDJSON frame, including its newline: the budget for a checked plan,
    sequenced publication and an otherwise empty client's edit queue. */
 const editWireBytes = 4 * 1024 * 1024;
-const OT = { editWireBytes, OTError, apply, applySteps, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
+const OT = { editWireBytes, OTError, apply, applySteps, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, rebase, shiftMarker, hash, splitsPair, pieceEnd, keepsPairs, undoOps, undoSteps, textBefore, Op, retain, insert, del };
 if (typeof module !== 'undefined' && module.exports) module.exports = OT;
 root.EdOT = OT;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

@@ -451,7 +451,7 @@ function* withSaveStage<T>(real: string, anchor: string, checkParent: DirectoryC
   // the directory. Never remove an entry without a usable owned identity.
   if (!st.isDirectory() || !st.ino || st.uid !== BigInt(process.geteuid!()))
     throw new FileError('refused_path', `${real}: cannot verify staging directory`);
-  let fd: number | undefined;
+  let fd: number | undefined, done = false;
   const binding = (cleanup = false) => {
     if (!checkedSaves) checkParent(cleanup);
     const named = fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
@@ -483,11 +483,14 @@ function* withSaveStage<T>(real: string, anchor: string, checkParent: DirectoryC
     try {
       yield { op: 'sync', fd: syncFd };
       check(); checkParent();
-      return yield* use(stage, check, st.gid, fs.openSync(stage, 'wx+', 0o600), syncFd);
+      const result = yield* use(stage, check, st.gid, fs.openSync(stage, 'wx+', 0o600), syncFd);
+      done = true;
+      return result;
     } finally { if (syncFd !== fd) fs.closeSync(syncFd); }
   } finally {
     // Keep an opened directory pinned through the identity check and removal.
     try { binding(true); fs.rmdirSync(name); }
+    catch (e) { if (done || e.code !== 'ENOTEMPTY') throw e; } // the first error says why another file is in it
     finally { if (fd !== undefined) fs.closeSync(fd); }
   }
 }
