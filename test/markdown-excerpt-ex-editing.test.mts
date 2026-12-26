@@ -345,18 +345,21 @@ test('global print can read a composed excerpt list without acquiring edit autho
   assert.deepEqual([a.ver, z.ver], versions);
 });
 
-test('Ex regexp wrap and global line selection spend a shared 500 ms search budget', async () => {
+test('Ex regexp wrap spends one 500 ms search budget; global line selection has it for each batch of lines', async () => {
   const text = 'hit\ncurrent\n' + 'miss\n'.repeat(1600), b = show(text, text.indexOf('current')), history = groups(b);
   ev('(define ex-test-real-clock performance-now)');
-  for (const [step, input] of [[300, '/hit/s/hit/edited/'], [100, 'g/./d']] as const) {
+  const slowly = async (input: string) => {
     // Advance the policy clock, not the worker/iterator clock. A real match
     // is reachable on the next probe, but cannot start with the budget spent.
-    ev(`(set! performance-now (let ((ms 0)) (lambda () (set! ms (+ ms ${step})) ms)))`);
+    ev('(set! performance-now (let ((ms 0)) (lambda () (set! ms (+ ms 300)) ms)))');
     try { await ex(input); }
     finally { ev('(set! performance-now ex-test-real-clock)'); }
-    assert.match(E.echo, /Search timed out/, input);
-    assert.equal(b.text, text);
-    assert.equal(b.pt, text.indexOf('current'));
-    assert.equal(groups(b), history);
-  }
+  };
+  await slowly('/hit/s/hit/edited/');
+  assert.match(E.echo, /Search timed out/);
+  assert.equal(b.text, text);
+  assert.equal(b.pt, text.indexOf('current'));
+  assert.equal(groups(b), history);
+  await slowly('g/miss/d');
+  assert.equal(b.text, 'hit\ncurrent\n', E.echo);
 });

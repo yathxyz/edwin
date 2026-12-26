@@ -1567,7 +1567,7 @@ interface EdState {
   /* evil-core.ts */
   evil?: boolean;
   registers: Record<string, EdRegister | undefined>;
-  search: { pattern: string | null; dir: number } & Record<string, unknown>;
+  search: { pattern: string | null; dir: number; offset?: string } & Record<string, unknown>;
   exHistory?: string[];
   dotLast?: unknown;
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
@@ -1704,6 +1704,8 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* before and after (DONE) a command typed into a private draft, which runs no other hooks */
   replayCommand?: (def: SchemeValue, draft: EdBuffer, done: boolean) => void;
+  /* the keys of a macro were cancelled, all of them; true if an insertion goes on */
+  replayEnded?: () => boolean;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
   endInsertGroup?: (b: EdBuffer) => void; // what is typed on is another step
@@ -2474,6 +2476,7 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
+  openInNewDirectory(name: string): Promise<EdBuffer>;
   prepareSaveAs(b: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void):
     Promise<{ path: string; exists: boolean; commit(text?: string, newline?: boolean): Promise<EdServerReply> }>;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
@@ -3154,6 +3157,7 @@ interface EdDisplayApi {
   parseColor(s: string): [number, number, number, number] | null;
   charWidth(cp: number): number;
   strWidth(s: string): number;
+  cut(s: string, most: number): string;
   clip(s: string, cols: number): string;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];

@@ -105,10 +105,10 @@ export class Anchors {
     this.pendingMeta.add(sb);
     setImmediate(() => { this.pendingMeta.delete(sb); if (this.buffers.byJid.get(sb.jid) === sb) this.buffers.sendMeta(sb); });
   }
-  /* Journal SB's anchor list; without a journal it stays in memory. An append failure rolls back the change. */
-  journal(sb: SBuf): Promise<void> {
+  /* Journal SB's anchor list; without a journal it stays in memory. An append failure rolls back the change with UNDO. */
+  journal(sb: SBuf, undo?: () => void): Promise<void> {
     if (!sb.journal) return Promise.resolve();
-    return sb.journal.append(record(sb)).catch((e: NodeJS.ErrnoException) => { throw new ProtoError('read_only', `journal write failed: ${e.code || e.message}`, { buf: sb.id }); });
+    return sb.journal.append(record(sb)).catch((e: NodeJS.ErrnoException) => { undo?.(); throw this.buffers.seq.journalFailure(sb, null, e); });
   }
   /* The buffer named by ID (any spelling), else no_buffer. */
   bufferOf(id: unknown, fallback?: string): SBuf {
@@ -128,7 +128,7 @@ export class Anchors {
     const rope = sb.ed.rope;
     const a = placeAnchor(sb.anchors, rope, pos, label, id, OT.splitsPair, () => randomId(8));
     sb.anchors.push(a);
-    try { await this.journal(sb); } catch (e) { const i = sb.anchors.indexOf(a); if (i >= 0) sb.anchors.splice(i, 1); throw e; }
+    await this.journal(sb, () => { const i = sb.anchors.indexOf(a); if (i >= 0) sb.anchors.splice(i, 1); });
     this.scheduleMeta(sb);
     this.log.info('anchor', { buf: sb.id, op: 'add', anchors: sb.anchors.length });
     return { id: a.id, pos: a.pos };
@@ -138,7 +138,7 @@ export class Anchors {
     const i = sb.anchors.findIndex(a => a.id === id);
     if (i < 0) return false;
     const [a] = sb.anchors.splice(i, 1);
-    try { await this.journal(sb); } catch (e) { sb.anchors.splice(Math.min(i, sb.anchors.length), 0, a); throw e; }
+    await this.journal(sb, () => { sb.anchors.splice(Math.min(i, sb.anchors.length), 0, a); });
     this.scheduleMeta(sb);
     this.log.info('anchor', { buf: sb.id, op: 'remove', anchors: sb.anchors.length });
     return true;

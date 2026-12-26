@@ -54,13 +54,25 @@ test('retains only the last 500 groups and reconstructs the new root', async () 
   const b = ed.E.current;
   ed.eval('(define-command (history-test-insert) (insert "x"))');
   const cmd = ed.L.intern('history-test-insert');
-  for (let i = 0; i < 550; i++) await ed.Ed.runCommand(cmd);
+  const told: number[] = [];
+  for (let i = 0; i < 550; i++) {
+    await ed.Ed.runCommand(cmd);
+    if (ed.E.echo?.includes('tree-limit.txt: the oldest changes can no longer be undone')) told.push(i);
+    ed.E.echo = '';
+  }
+  assert.deepEqual(told, [500], 'told once, at the first step that goes');
   const nodes = tree.nodes(b), root = nodes.find(n => n.parent === null)!;
   assert.equal(nodes.length, 501);
   assert.equal(await tree.text(b, root.id), 'x'.repeat(50));
   tree.checkout(b, root.id);
   assert.equal(b.text, 'x'.repeat(50));
-  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
+  const beyond = /Already at oldest change; the ones before it are no longer kept/;
+  assert.throws(() => ed.Ed.undoStep(b), beyond);
+  // What a timer writes without a step ends the history before it, also at its oldest step.
+  const unrecorded = () => ed.Ed.runTimer(() => { ed.E.noUndo = true; ed.Ed.editText(b, 0, 0, 'z'); });
+  unrecorded(); assert.throws(() => ed.Ed.undoStep(b), beyond);
+  ed.Ed.clearUndo(b); assert.throws(() => ed.Ed.undoStep(b), { message: /Already at oldest change$/ });
+  await insert('iy'); unrecorded(); assert.throws(() => ed.Ed.undoStep(b), beyond);
 });
 
 test('a same-text replacement preserves the undo parent and both redo branches', async () => {
@@ -105,7 +117,7 @@ test('the edit log is let go by size, but not while a command may still need it 
   await run(...larger);
   assert.match(ed.E.echo, /tree-large-log.txt: this change was too large to keep for undo; earlier changes cannot be undone either/);
   assert.equal(ed.Ed.spanOf(b, origin), null, 'a stale incremental consumer must rebuild');
-  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change/);
+  assert.throws(() => ed.Ed.undoStep(b), /Already at oldest change; the ones before it are no longer kept/);
   await insert('A!');
   await ed.keys('u');
   assert.ok(b.text === larger[1], 'undo goes on after a step that could not be kept');

@@ -107,11 +107,16 @@ of an empty item, it removes two characters of indentation or ends the list.
 creates a sibling. Both preserve indentation and count up an ordered marker.
 Before or inside an item's marker, `RET` is a plain line break and `M-RET` inserts
 an empty item above. Where the item's text starts, both put the empty item above,
-so a checkbox stays with its text.
+so a checkbox stays with its text; `RET` inside a checkbox does the same.
+
+In a quote both keys start the new line with the `>` marks of this one, and a list
+item continues inside them. `RET` on an empty quoted line removes the innermost `>`,
+so a second `RET` ends the quote; `M-RET` always adds a line. `o` and `O` open a
+plain line in a quote, as they do in a list.
 
 `(markdown-list-continuation [literal?])` reads the physical line at point
 without editing or moving point. It returns `#(sibling-prefix indent-length empty?)`
-or `#f`. Indentation length is in UTF-16 code units; an item is empty when only
+or `#f`. Indentation length is in UTF-16 code units and includes the marks of a quote around the item; an item is empty when only
 whitespace follows its marker and optional checkbox. By default a checkbox must
 be followed by a space, tab or line end. The literal-prefix form (`#t`, used by
 `M-RET`) requires whitespace after the checkbox but also accepts JavaScript

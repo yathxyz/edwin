@@ -123,6 +123,7 @@ test('fs-list and fs-stat: a directory above a refused path lists and names it; 
   assert.equal((await call('fs-list', { dir: '~/.config' })).t, 'result', 'above ~/.config/systemd');
   for (const d of ['~/.ssh', '~/sshlink', '~/.config/systemd', '~/.config/systemd/user', '~/.local/share/systemd', '~/ls/../.ssh']) await refused('fs-list', { dir: d }, d);
   for (const p of ['~/.ssh/authorized_keys', '~/sshlink/authorized_keys', '~/.ssh']) await refused('fs-stat', { path: p }, p);
+  await refused('fs-stat', { path: '~/.ssh/none/x' }, 'a name in a missing directory');
   const st = await call('fs-stat', { path: '~/sshlink' });
   assert.deepEqual([st.value.entry.kind, st.value.entry.dir, st.value.path, st.value.id], ['link', true, fs.realpathSync(dir.dirs.home) + '/sshlink', null], 'the link itself is an entry of ~');
   assert.deepEqual((await call('fs-stat', { path: '~/ls/sub' })).value.entry.kind, 'dir');
@@ -131,7 +132,7 @@ test('fs-list and fs-stat: a directory above a refused path lists and names it; 
   assert.equal((await call('fs-stat', { path: '~/ls/to-file' })).value.id, '~/ls/a.md');
   assert.equal((await call('fs-stat', { path: path.join(dir.dirs.notes, 'n.md') })).value.id, 'n.md');
   assert.deepEqual((await call('fs-stat', { path: '~/ls/none' })).value, { path: fs.realpathSync(at('ls')) + '/none', id: '~/ls/none', entry: null });
-  assert.equal((await call('fs-stat', { path: '~/nowhere/none' })).code, 'bad_request', 'no parent');
+  assert.deepEqual((await call('fs-stat', { path: '~/nowhere/none' })).value, { path: at('nowhere/none'), id: null, entry: null }, 'no parent');
   // Reads reach outside the writable paths, as opening a file does.
   assert.deepEqual((await call('fs-list', { dir: outside })).value.entries.map((e: Msg) => e.name), ['o.md']);
 });

@@ -163,8 +163,8 @@
                   (- end-mark (max 0 (- (min mark-end z) a))))))))
   #f)
 
-(define (evil--transform-block beg end f #!optional target)
-  (let ((target (or target (capture-buffer-edit-target)))
+(define (evil--transform-block beg end f)
+  (let ((target (capture-buffer-edit-target))
         (rows (evil--block-ranges beg end)))
     (apply-buffer-edits!
      (list->vector
@@ -459,11 +459,12 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
   (interactive "<R><edit-char>")
-  (let ((replace (lambda (s) (evil--overwrite-characters s char))))
-    (if (eq? type 'block) (evil--transform-block beg end replace target)
-        (begin (apply-buffer-edits! (list->vector (text--replacement-edits beg end (replace (buffer-substring beg end))))
-                                    (or target (capture-buffer-edit-target)))
-               (goto-char beg)))))
+  (let* ((filled (if (eq? type 'block) (evil--block-overwrite beg end char)
+                     (list 0 (vector beg end (evil--overwrite-characters (buffer-substring beg end) char)))))
+         (rows (cdr filled)))
+    (apply-buffer-edits! (list->vector (append-map (lambda (row) (apply text--replacement-edits (vector->list row))) rows))
+                         (or target (capture-buffer-edit-target)))
+    (goto-char (+ (vector-ref (car rows) 0) (car filled)))))
 
 (put 'evil-replace-region 'input-at-origin #t)
 

@@ -2597,7 +2597,7 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     if (!snapshot || !('text' in snapshot || 'rope' in snapshot)) return signal('file-error', `No such file: ${name}`);
     const expected = snapshot.diskRevision;
     // Another file under the name since the visit, as git leaves one, is what the revert is for.
-    if (!expected || !sameDiskLocation(previous, expected)) return staleRevert(name);
+    if (!expected || movedElsewhere(previous, expected)) return staleRevert(name);
     const install = (now: EdDiskRevision) => {
       ctx.check();
       if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||
@@ -2729,17 +2729,18 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
   const atOrigin = (check: () => void) => Ed.withCommandFrame(owner, check);
   const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name }], frame });
   if (reply.error) return Ed.userErrorInFrame(owner, reply.error.report, 'file-error');
-  const id = (reply.value as { id?: string } | null)?.id;
-  if (!id) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
+  const { id, entry } = reply.value as { id: string | null; entry: unknown };
+  if (!id && entry) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
   atOrigin(origin);
-  const target = await sync.open(id, { create: true });
+  const target = id ? await sync.open(id, { create: true }) : await sync.openInNewDirectory(name);
   atOrigin(origin);
   if (!target?.shared || !target.file || target.readOnly || target !== source && target.modified || target.meta?.diskChanged)
     return Ed.userErrorInFrame(owner, `Cannot write ${name}: the server buffer is unavailable, read-only or modified`, 'file-error');
   const replace = target !== source, file = target.file, incarnation = target.sync?.incarnation;
   const receipt = await sync.prepareSaveAs(target, name, replace, frame, () => atOrigin(origin));
   atOrigin(origin);
-  const live = () => sync.buffers.get(id) === target && target.file === file && target.sync?.incarnation === incarnation;
+  if (!id && receipt.exists) return Ed.userErrorInFrame(owner, `${name} appeared on disk before it was written; disk contents kept`, 'file-error');
+  const live = () => sync.buffers.get(target.id as string) === target && target.file === file && target.sync?.incarnation === incarnation;
   return {
     question: visit && replace && receipt.exists ? `${Stack.displayPath(receipt.path)} already exists on the server. Overwrite it?` : undefined,
     serverFrame: owner,
@@ -2826,6 +2827,10 @@ function checkedDiskState(files: EdHostFiles, name: string) {
 function sameDiskLocation(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
   return !a.parent || a.parent === b.parent && (a.kind === 'file' ? a.location : a.parent) === (b.kind === 'file' ? b.location : b.parent);
 }
+/* Whether the name leads to another place now. A new directory, as git makes one, is the same place, but not a link in it. */
+function movedElsewhere(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
+  return !sameDiskLocation(a, b) && (a.parent === b.parent || b.kind === 'file' && b.location !== b.parent);
+}
 function sameDiskRevision(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
   return sameDiskLocation(a, b) && (a.kind === 'missing' ? b.kind === 'missing'
     : b.kind === 'file' && a.identity === b.identity && a.links === b.links && a.content === b.content);
@@ -2895,9 +2900,8 @@ function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromLi
   return afterSaveStep(saveDiskState(files, file, baseline, ctx?.onCancel), (revision): SaveWrite | Promise<SaveWrite> => {
     if (identity !== undefined && (revision.kind !== 'file' || revision.identity !== identity))
       return signal('file-error', `${file}: visited file identity changed; not writing through an alias`);
-    const moved = !!baseline && !sameDiskLocation(baseline, revision), replaced = moved && baseline.parent !== revision.parent;
-    const linked = revision.kind === 'file' && revision.location !== revision.parent;
-    if (moved && (fromList || !replaced || linked)) return signal('file-error', `${file}: file identity changed; revisit its source`);
+    const replaced = !!baseline && !sameDiskLocation(baseline, revision);
+    if (replaced && (fromList || movedElsewhere(baseline, revision))) return signal('file-error', `${file}: file identity changed; revisit its source`);
     if (!replaced && baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
       return signal('file-error', `${file}: link count changed; revisit its source`);
     const changed = baseline ? !sameDiskRevision(baseline, revision) : visited || revision.kind !== 'missing';
@@ -4397,7 +4401,7 @@ function autoRevert() {
         const snapshot = files.readWithRevision(b.file, undefined, known);
         if ('text' in snapshot) {
           now = snapshot.diskRevision.stamp;
-          if (state.revision && !sameDiskLocation(state.revision, snapshot.diskRevision)) {
+          if (state.revision && (dirty ? !sameDiskLocation(state.revision, snapshot.diskRevision) : movedElsewhere(state.revision, snapshot.diskRevision))) {
             state.conflict = now; statusChanged = true;
             Ed.message(`File identity changed for ${fileLabel(b.file)}; revisit its source`);
             continue;

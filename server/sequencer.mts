@@ -213,9 +213,13 @@ export class Sequencer {
       if (h.entries.size <= HIST_MAX_BATCHES && h.bytes <= HIST_MAX_BYTES &&
           (h.entries.size <= HIST_MIN_BATCHES || now - b.at <= HIST_MIN_MS)) break;
       h.drop(b);
+      // Only a client sends one undo group in several batches, one after the other.
+      if (b.cid !== null && b.undo) {
+        if (!sb.cut.has(b.cid)) for (const c of sb.clients) if (c.cid === b.cid)
+          c.sendBulkish({ t: 'msg', text: `${sb.name}: your oldest changes can no longer be undone; only the latest ones are kept`, level: 'info' });
+        sb.cutAt(b.cid, b.undo.g);
+      }
       if (b.cid !== null && b.seq !== null) {
-        // Only a client sends one undo group in several batches, one after the other.
-        if (b.undo) sb.cutAt(b.cid, b.undo.g);
         const m = sb.seqIndex.get(b.cid);
         if (m) { m.delete(b.seq); if (!m.size) sb.seqIndex.delete(b.cid); }
       }
@@ -348,7 +352,8 @@ export class Sequencer {
     return true;
   }
 
-  private journalFailure(sb: SBuf, entry: HistEntry, e: NodeJS.ErrnoException): ProtoError {
+  /* What SB becomes after its journal refused a line, ENTRY's or an anchor's, and the error to answer with. */
+  journalFailure(sb: SBuf, entry: HistEntry | null, e: NodeJS.ErrnoException): ProtoError {
     const error = e.code || e.message;
     this.log.error('journal', { buf: sb.id, error });
     const reason = e instanceof JournalRecovery ? e.message : `journal write failed: ${error}`;
@@ -358,7 +363,7 @@ export class Sequencer {
       sb.setReadOnly(reason);
     }
     return new ProtoError(e instanceof JournalRecovery ? 'recovery_required' : 'read_only', reason,
-      entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
+      !entry || entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
   }
 
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */

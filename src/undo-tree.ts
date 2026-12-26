@@ -27,6 +27,8 @@ interface UndoMetadataCursor {
 interface UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
+  /** The limit took steps that were before the current state. */
+  readonly trimmed: boolean;
   get(id: number): UndoNode<T>;
   find(id: number): UndoNode<T> | undefined;
   nodes(): UndoNodeInfo[];
@@ -67,6 +69,7 @@ const starts = (n: UndoNode<unknown>) => Number(n.run === undefined || n.parent?
 class Tree<T> implements UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
+  trimmed = false;
   private index = new Map<number, UndoNode<T>>();
   private order: UndoNode<T>[] = [];
   private base = 0;
@@ -207,7 +210,7 @@ class Tree<T> implements UndoTree<T> {
       }
       this.index.delete(old.id);
       this.states -= 1 + starts(keep);
-      this.release(keep); keep.parent = null; this.root = keep;
+      this.release(keep); keep.parent = null; this.root = keep; this.trimmed = true;
       this.states++;
       this.order.shift(); this.base++; this.generation++;
     }

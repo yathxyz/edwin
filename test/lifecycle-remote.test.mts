@@ -219,6 +219,120 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.modified, true);
   });
 
+  // The question that a save asks, answered with KEY after BEFORE; undefined when it asks nothing.
+  const savedWith = async (key: string, before?: () => Promise<unknown>) => {
+    const asked = Promise.withResolvers<string>(), ask = Ed.yesOrNo;
+    Ed.yesOrNo = (q: string, ...args: unknown[]) => { const answer = ask(q, ...args); asked.resolve(q); return answer; };
+    try {
+      const saved = save(), q = await Promise.race([asked.promise, saved.then(() => undefined, () => undefined)]);
+      if (q !== undefined) { await before?.(); Ed.feedKey(key, true); }
+      const error = await saved.then(() => '', e => String(e.message ?? e));
+      return { q, error };
+    } finally { Ed.yesOrNo = ask; }
+  };
+
+  test(`${mode}: a new SSH file in a missing directory is visited, and its save asks and makes the directory`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p), text = (...p: string[]) => readFile(at(...p), 'utf8');
+    const b = await visit(at('a', 'b', 'new'));
+    assert.match(Ed.E.echo, /New remote file; the directory .*\/a\/b does not exist yet/);
+    assert.deepEqual([b.text, b.file], ['', '/ssh:fixture:' + at('a', 'b', 'new')]);
+    Ed.insertText(b, 'text');
+    assert.match((await savedWith('n')).q!, /The directory .*\/a\/b does not exist; make it and save new\?/);
+    assert.deepEqual(await readdir(root), []); assert.equal(b.modified, true);
+    await savedWith('y');
+    assert.equal(await text('a', 'b', 'new'), 'text'); assert.equal(b.modified, false);
+    Ed.insertText(b, ' more'); assert.equal((await savedWith('n')).q, undefined);
+    assert.equal(await text('a', 'b', 'new'), 'text more');
+
+    // Somebody else made the directory: nothing to ask. Their file under the name is asked about.
+    const c = await visit(at('c', 'new')), d = await visit(at('d', 'new')), e = await visit(at('d', 'other'));
+    await mkdir(at('c')); await mkdir(at('d')); await writeFile(at('d', 'new'), 'theirs'); await writeFile(at('d', 'other'), 'theirs');
+    Ed.setWindowBuffer(c); Ed.insertText(c, 'c'); assert.equal((await savedWith('n')).q, undefined);
+    assert.equal(await text('c', 'new'), 'c');
+    Ed.setWindowBuffer(d); Ed.insertText(d, 'd'); assert.match((await savedWith('n')).q!, /changed on disk/);
+    assert.equal(await text('d', 'new'), 'theirs');
+    Ed.setWindowBuffer(e); await L.call('revert-buffer', []); assert.equal(e.text, 'theirs');
+
+    // The directory went away after the visit.
+    await rm(at('c'), { recursive: true }); Ed.setWindowBuffer(c); Ed.insertText(c, 'c');
+    assert.match((await savedWith('y')).q!, /does not exist; make it/);
+    assert.equal(await text('c', 'new'), 'cc');
+    // Below a file nothing can be made, and nothing where a link leads nowhere.
+    await assert.rejects(async () => visit(at('d', 'new', 'x')), /Not a directory/);
+    await assert.rejects(async () => visit(at('d', 'new', 'x', 'y')), /Not a directory/);
+    await symlink(at('nowhere'), at('dangling'));
+    await assert.rejects(async () => visit(at('dangling', 'x')), /No such file/);
+    await assert.rejects(async () => visit(at('dangling', 'x', 'y')), /No such file/);
+    await assert.rejects(lstat(at('nowhere')), { code: 'ENOENT' });
+  });
+
+  test(`${mode}: a missing SSH directory made during the question is used, a file made there is kept`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
+    const b = await visit(at('a', 'b', 'new')); Ed.insertText(b, 'mine');
+    const r = await savedWith('y', () => mkdir(at('a', 'b'), { recursive: true }));
+    assert.match(r.q!, /does not exist; make it/); assert.equal(r.error, '');
+    assert.equal(await readFile(at('a', 'b', 'new'), 'utf8'), 'mine'); assert.equal(b.modified, false);
+    const c = await visit(at('c', 'new')); Ed.insertText(c, 'mine');
+    const kept = await savedWith('y', async () => { await mkdir(at('c')); await writeFile(at('c', 'new'), 'theirs'); });
+    assert.match(kept.error, /appeared on disk/); assert.equal(c.modified, true);
+    assert.equal(await readFile(at('c', 'new'), 'utf8'), 'theirs');
+    assert.match((await savedWith('y')).q!, /changed on disk/);
+    assert.equal(await readFile(at('c', 'new'), 'utf8'), 'mine');
+  });
+
+  test(`${mode}: a missing SSH directory is made only where it was seen missing`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
+    const point = async (to: string) => { await rm(at('current'), { force: true }); await symlink(at(to), at('current')); };
+    await mkdir(at('A')); await mkdir(at('B')); await point('A');
+    const b = await visit(at('current', 'sub', 'new')); Ed.insertText(b, 'mine');
+    // The link leads elsewhere by the time of the answer, or before the save.
+    const during = await savedWith('y', () => point('B'));
+    assert.match(during.error, /destination changed/);
+    assert.match((await savedWith('y')).error, /destination changed/);
+    assert.deepEqual([await readdir(at('A')), await readdir(at('B'))], [[], []]);
+    // The same when the directory exists there.
+    await mkdir(at('B', 'sub')); assert.match((await savedWith('y')).error, /destination changed/);
+    assert.deepEqual(await readdir(at('B', 'sub')), []); assert.equal(b.modified, true);
+    // A link in place of the directory, or of the file, is not what was seen either.
+    for (const [name, make] of [['one', () => symlink(at('B'), at('one'))],
+      ['two', async () => { await mkdir(at('two')); await symlink(at('B', 'other'), at('two', 'new')); }]] as const) {
+      const c = await visit(at(name, 'new')); Ed.insertText(c, 'mine'); await make();
+      assert.match((await savedWith('y')).error, /destination changed/);
+      await assert.rejects(async () => Ed.hooks.remoteFiles.verify(c), /destination changed/);
+    }
+    assert.deepEqual(await readdir(at('B')), ['sub']);
+  });
+
+  test(`${mode}: a new SSH file gets a recovery copy as soon as its directory exists`, async t => {
+    const root = await dir(t), sub = path.join(root, 'sub');
+    L.set('auto-save-default', true); L.set('remote-auto-save-delay', 0.02);
+    t.after(() => { L.set('auto-save-default', false); L.set('remote-auto-save-delay', 5); });
+    const copies = async () => (await readdir(sub)).filter(f => f.startsWith('#'));
+    const until = async (n: number) => {
+      for (let i = 0; i < 200 && (await copies()).length !== n; i++) await new Promise(r => setTimeout(r, 20));
+      assert.equal((await copies()).length, n);
+    };
+    const b = await visit(path.join(sub, 'one')), c = await visit(path.join(sub, 'two'));
+    Ed.insertText(b, 'mine'); Ed.insertText(c, 'mine'); await new Promise(r => setTimeout(r, 400));
+    assert.deepEqual(await readdir(root), []);
+    assert.doesNotMatch(Ed.E.echo, /failed|No such/);
+    await mkdir(sub);
+    Ed.insertText(b, '!'); await until(1);
+    assert.equal(await Ed.hooks.remoteFiles.verify(c), true); await until(2);
+    for (const x of [b, c]) { Ed.setWindowBuffer(x); assert.equal((await savedWith('n')).q, undefined); }
+    assert.deepEqual((await readdir(sub)).sort(), ['one', 'two']);
+  });
+
+  test(`${mode}: an SSH export from a file in a missing directory works, one into it is refused before the upload`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
+    const b = await visit(at('sub', 'new')); Ed.insertText(b, 'mine');
+    await inLoop(() => Ed.hooks.remoteFiles.writeRegion('/ssh:fixture:' + at('out'), b, 0, 4));
+    assert.equal(await readFile(at('out'), 'utf8'), 'mine');
+    const writes = trace.writes;
+    await assert.rejects(inLoop(() => Ed.hooks.remoteFiles.writeRegion('/ssh:fixture:' + at('no', 'out'), b, 0, 4)), /No such directory/);
+    assert.equal(trace.writes, writes); assert.deepEqual(await readdir(root), ['out']);
+  });
+
   test(`${mode}: an identical file behind a different SSH endpoint is not the prepared destination`, async t => {
     const root = await dir(t), file = path.join(root, 'endpoint');
     await writeFile(file, 'original'); const b = await visit(file);
@@ -331,6 +445,46 @@ for (const mode of ['direct', 'gen'] as const) {
     finally { trace.loseAck = false; }
     assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants + 1);
     assert.equal(await readFile(file, 'utf8'), 'later send initial'); assert.equal(b.modified, true);
+    // The save put a new file there: the next one asks.
+    const again = await prepare(b, 'save'), q = L.call('%buffer-lifecycle-question', [again]);
+    assert.match(q, /changed on disk/); await apply(again, await accept(again, q)); assert.equal(b.modified, false);
+  });
+
+  test(`${mode}: a save and a revert over SSH go on after the directory was replaced or its permissions changed`, async t => {
+    const root = await dir(t), at = (...p: string[]) => path.join(root, ...p);
+    await mkdir(at('d')); await writeFile(at('d', 'x'), 'original');
+    const b = await visit(at('d', 'x')); Ed.insertText(b, 'mine ');
+    await chmod(at('d'), 0o700);
+    assert.match((await savedWith('n')).q!, /permissions changed. Overwrite/);
+    assert.match((await savedWith('y')).q!, /permissions changed. Overwrite/);
+    assert.equal(await readFile(at('d', 'x'), 'utf8'), 'mine original'); assert.equal(b.modified, false);
+    Ed.insertText(b, 'more '); assert.deepEqual(await savedWith('y'), { q: undefined, error: '' });
+    await rename(at('d'), at('old')); await mkdir(at('d')); await writeFile(at('d', 'x'), 'theirs');
+    await L.call('revert-buffer', []); assert.equal(b.text, 'theirs');
+    await rename(at('d'), at('older')); await mkdir(at('d')); await writeFile(at('d', 'x'), 'later');
+    Ed.insertText(b, 'mine '); assert.match((await savedWith('y')).q!, /replaced.* and has other contents now. Overwrite/);
+    assert.equal(await readFile(at('d', 'x'), 'utf8'), b.text); assert.equal(b.modified, false);
+    // A link on the way that was made anew is another matter.
+    await symlink(at('d'), at('l')); const c = await visit(at('l', 'y')); Ed.insertText(c, 'mine');
+    await rm(at('l')); await symlink(at('d'), at('l'));
+    assert.match((await savedWith('y')).error, /destination changed/); assert.ok(!(await readdir(at('d'))).includes('y'));
+    // The same when what is behind the new link lacks the directory.
+    await mkdir(at('A', 'sub'), { recursive: true }); await mkdir(at('B')); await symlink(at('A'), at('m')); await writeFile(at('A', 'sub', 'z'), 'z');
+    const m = await visit(at('m', 'sub', 'z')); Ed.insertText(m, 'mine '); await rm(at('m')); await symlink(at('B'), at('m'));
+    assert.match((await savedWith('y')).error, /destination changed/); assert.deepEqual(await readdir(at('B')), []);
+  });
+
+  test(`${mode}: a save over an SSH file that another program replaced asks, as on this machine`, async t => {
+    const root = await dir(t), file = path.join(root, 'notes');
+    await writeFile(file, 'original'); const b = await visit(file); Ed.insertText(b, 'mine ');
+    await writeFile(file + '.new', 'theirs'); await rename(file + '.new', file);
+    const p = await prepare(b, 'save'), q = L.call('%buffer-lifecycle-question', [p]);
+    assert.match(q, /changed on disk. Overwrite/); assert.equal(await readFile(file, 'utf8'), 'theirs');
+    // The answer is for the file it was asked about.
+    const answer = await accept(p, q);
+    await writeFile(file + '.new', 'later'); await rename(file + '.new', file);
+    await assert.rejects(async () => apply(p, answer), /changed/); assert.equal(await readFile(file, 'utf8'), 'later');
+    await reviewedSave(); assert.equal(await readFile(file, 'utf8'), 'mine original'); assert.equal(b.modified, false);
   });
 
   test(`${mode}: a lost acknowledgement of a recovery copy does not stop the later copies`, async t => {

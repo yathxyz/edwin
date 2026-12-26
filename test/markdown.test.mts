@@ -21,7 +21,7 @@ let n = 0;
 async function page(text = '', name?: string) {
   const file = (name || `page${++n}`) + '.md';
   if (EC.stateOf(ed.E.current) !== 'normal') await ed.keys('ESC');
-  await ed.type(`:e ${file}\n`);
+  await ed.type(`:e ${file.replace(/[%#]/g, '\\$&')}\n`);
   assert.equal(ed.text(), '');
   if (text) ev(`(insert ${JSON.stringify(text)})`);
   ev('(goto-char 1)');
@@ -890,6 +890,20 @@ test('an escaped bracket before a link does not take the link from the line', as
     await page(text, 'nested/escaped ' + before.length);
     assert.equal(ev(`(vector-ref (or (markdown-link-at ${text.lastIndexOf('b') + 1}) #(#f #f)) 1)`), 'two.md', text);
     assert.deepEqual(parseFile('n.md', text, grammar).links.map(l => l.dst).slice(-1), ['two.md'], text);
+  }
+});
+
+test('a long line of link openings is read once, not once for each of them', async () => {
+  for (const [text, target] of [['[a](x[b](two.md)', 'two.md'], ['\\[a](two.md)', null]] as const) {
+    await page(text, 'nested/openings of ' + target);
+    assert.equal(ev(`(vector-ref (or (markdown-link-at ${text.lastIndexOf('](')}) #(#f #f)) 1)`) || null, target, text);
+    assert.deepEqual(parseFile('n.md', text, grammar).links.map(l => l.dst), target ? [target] : [], text);
+  }
+  for (const opening of ['[a](', '[](', '\\[', '[a](x]', '<http:', 'http://a' + '.'.repeat(300000)]) {
+    const text = opening.repeat(Math.ceil(300000 / opening.length)) + 'x', start = performance.now();
+    MK.lexSeg(ed.E.current, 0, text.length, text); parseFile('n.md', text, grammar);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1500, `${opening.slice(0, 10)}: ${ms} ms`);
   }
 });
 

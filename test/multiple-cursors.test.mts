@@ -324,6 +324,20 @@ test('Vim C-o $ returns every cursor to the end before Insert resumes', async ()
   assert.equal(ed.text(), 'abc!\ndef!\n');
 });
 
+test('Vim C-o with a macro or a repeated change goes back to Insert at every cursor', async () => {
+  for (const [macro, typed, expected] of [
+    ['x', 'i C-o @ a ! ESC', '!bc\n!ef\n'], ['x', 'A C-o @ a ! ESC', 'ab!\nde!\n'], ['A k ESC', 'A C-o @ a ! ESC', 'abck!\ndefk!\n'],
+    ['x', 'A C-o . ! ESC', 'ab!\nde!\n'], ['f z', 'A C-o @ a ! ESC', 'abc!\ndef!\n'], ['0', 'A C-o @ a ! ESC', '!abc\n!def\n'],
+  ] as const) {
+    show('abc\ndef\n');
+    await ed.keys(`q a ${macro} q`);
+    show('abc\ndef\n');
+    ed.eval('(add-cursor 5)');
+    await ed.keys(typed);
+    assert.equal(ed.text(), expected, `${macro}: ${typed}`);
+  }
+});
+
 test('an undo-recreated cursor retains its own last register', async () => {
   show('aa bb\ncc\n');
   ed.eval('(add-cursor 4)');

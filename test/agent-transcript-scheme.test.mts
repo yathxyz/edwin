@@ -213,7 +213,7 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: Scheme gets at most 64 records and locations and 256-unit labels`, () => {
-    const { L, show } = setup(mode), long = 'p'.repeat(300) + '\u0007';
+    const { L, show } = setup(mode), long = '\u0007' + 'p'.repeat(254) + '😀'.repeat(9);
     const t = transcript(Array.from({ length: 100 }, () => 'tool'), 1, (s, i) => {
       if (i === 0) { s.locations = Array.from({ length: 65 }, (_, k) => ({ path: k ? `f${k}` : long, line: k })); s.diffs = Array.from({ length: 65 }, () => ({ path: long })); }
     });
@@ -225,7 +225,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(ev('(vector-length (vector-ref (agent-tool v) 1))'), 64);
     assert.equal(ev('(vector-length (vector-ref (agent-tool v) 2))'), 64);
     const path = ev('(vector-ref (vector-ref (vector-ref (agent-tool v) 1) 0) 0)') as string;
-    assert.equal(path.length, 256); assert.ok(!/[\u0000-\u001f]/.test(path));
+    assert.equal(path, ' ' + 'p'.repeat(254), 'cut at a whole character');
     assert.equal(ev(`(vector-length (vector-ref (agent-spans v 0 64 'prompt) 2))`), 0);
   });
 }

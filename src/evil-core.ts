@@ -110,12 +110,12 @@ function isFenceModal(b: EdBuffer) {
   const s = stateOf(b);
   const inserting = E.ins?.buffer;
   return s === 'visual' || s === 'insert' || s === 'replace' ||
-    !!(E.oneShot && inserting && (inserting === b || fenceModal?.owner === b && inserting === fenceModal.buffer));
+    !!((E.oneShot || typedRuns.length) && inserting && (inserting === b || fenceModal?.owner === b && inserting === fenceModal.buffer));
 }
 function discardFenceModal(owner: EdBuffer, buffer: EdBuffer) {
   if (fenceModal?.owner === owner) fenceModal = null;
   if (E.ins && (E.ins.buffer === buffer || E.ins.buffer === owner)) {
-    cancelInsert(); E.oneShot = 0;
+    cancelInsert(); E.oneShot = 0; typedRuns.length = 0;
   }
   for (const b of [owner, buffer]) {
     if (isFenceModal(b)) b.evilState = 'normal';
@@ -252,22 +252,28 @@ D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Cal
 function storeYank(b: EdBuffer, text: string, type: EdRegister['type'], c: string, isDelete: boolean) {
   const { registers } = Ed.yankState(b);
   if (type === 'line' && !text.endsWith('\n')) text += '\n';
-  const entry: EdRegister = { text, type };
+  const taken: EdRegister = { text, type };
+  let entry = taken;
   if (c !== '"') {
     if (/[A-Z]/.test(c)) {
       const lc = c.toLowerCase(), old = registers[lc];
       if (old) {
         const lineish = old.type === 'line' || type === 'line';
-        entry.text = lineish ? (old.text.endsWith('\n') ? old.text : old.text + '\n') + text : old.text + text;
-        entry.type = lineish ? 'line' : old.type;
+        entry = { text: lineish ? (old.text.endsWith('\n') ? old.text : old.text + '\n') + text : old.text + text,
+          type: lineish ? 'line' : old.type };
       }
       registers[lc] = entry;
     } else registers[clipboardRegister(c)] = entry;
     if (c === '+' || c === '*') publishRegister(b, c === '+' ? 'clipboard' : 'primary', entry);
-  } else if (isDelete) {
-    if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (registers[String(k - 1)]) registers[String(k)] = registers[String(k - 1)]; registers['1'] = entry; }
-    else registers['-'] = entry;
-  } else registers['0'] = entry;
+  }
+  // Deleted lines are in register 1 also when a register was named for them.
+  if (isDelete && (type === 'line' || text.includes('\n'))) {
+    for (let k = 9; k > 1; k--) {
+      const last = registers[String(k - 1)];
+      if (last) registers[String(k)] = last; else delete registers[String(k)];
+    }
+    registers['1'] = taken;
+  } else if (c === '"') registers[isDelete ? '-' : '0'] = taken;
   registers['"'] = entry;
   Ed.pushKill(entry.text, b);
   if (c === '"') publishRegister(b, 'clipboard', entry);
@@ -351,7 +357,30 @@ sc.surround = surroundChar;
 sc.R = async () => { const [b, e, t] = await readRange(); return [b + 1, e + 1, intern(t)]; };
 sc.r = async () => { const [b, e] = await readRange(); return [b + 1, e + 1]; };
 sc.a = async () => [E.ex && E.ex.arg ? E.ex.arg : false];
-sc.f = sc.a;
+/* In a file name % is this buffer's file and # the last one's, with Vim's modifiers :p :h :t :r :e; \% and \# are the characters.
+   The # before the port in /ssh:HOST#PORT: is none of these. */
+sc.f = async () => {
+  const arg = E.ex?.arg;
+  if (!arg || arg[0] === '!') return [arg || false];
+  return [arg.replace(/^\/ssh:(?:\[[^\]/]*\]|[^/:[\]\\])*:|\\([%#])|([%#])((?::[phtre])*)/g, (all, plain: string | undefined, mark: string | undefined, modifiers: string) => {
+    if (!mark) return plain ?? all;
+    const b = mark === '%' ? cur() : L.call('%last-file-buffer', []) as EdBuffer | false, file = b && b.file;
+    if (!file) return signal('user-error', mark === '%' ? 'E499: No file name for %' : 'E194: No alternate file name for #') as never;
+    return (modifiers.match(/(:e)+|:[phtr]/g) ?? []).reduce(modifiedName, file);
+  })];
+};
+function modifiedName(name: string, modifier: string) {
+  const tail = name.slice(name.lastIndexOf('/') + 1), parts = tail.split(/(?<=[^.].*)\./s);
+  switch (modifier) {
+    case ':p': return name;
+    case ':h': return H.remoteFiles?.isPath(name) ? H.remoteFiles.parent(name) : name === tail ? '.' : name.slice(0, -tail.length - 1) || '/';
+    case ':t': return tail;
+    case ':r': return parts.length > 1 ? name.slice(0, -parts.at(-1)!.length - 1) : name;
+    default: return parts.slice(1).slice(-modifier.length / 2).join('.'); // one :e is the last extension, :e:e the last two
+  }
+}
+/* A file to show: # by itself is the last buffer, which may be a page without a file. */
+sc.F = async () => E.ex?.arg === '#' ? [L.call('%last-file-buffer', []) || signal('user-error', 'E23: No alternate file')] : sc.f();
 sc['!'] = async () => [bool(E.ex && E.ex.bang)];
 sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
@@ -558,7 +587,7 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
       // the count: cw there changes the one character, c2w goes on to the next word's end
       cmd = intern(big ? 'evil-forward-WORD-end' : 'evil-forward-word-end');
       const next = graphemeEdge(b, start, true);
-      if (L.call('evil--cls', [next + 1, big]) !== L.call('evil--cls', [start + 1, big])) {
+      if (next >= b.rope.length || runBoundary(b.rope, start, next + 1, big) === next) {
         if ((count ?? 1) <= 1) return [start, next, 'exclusive'];
         count = (count as number) - 1;
       }
@@ -847,6 +876,12 @@ function cancelInsert() {
   const ins = E.ins; E.ins = null;
   if (ins?.finish) L.callProc(ins.finish.callback, [false]);
 }
+/* End the insertion, which may be in another buffer than the current one, without the key that would. */
+function endInsertion() {
+  const b = E.ins?.buffer;
+  try { cancelInsert(); }
+  finally { if (b && (stateOf(b) === 'insert' || stateOf(b) === 'replace')) { setState(b, 'normal'); clampNormal(b); } }
+}
 D('evil-insert-state', '[COUNT [OPEN [FINISH ANCHORS]]]', 'Enter Insert state. COUNT repeats the inserted text on exit; OPEN repeats it on new lines. FINISH receives #f if cancelled or #t on exit; a true result keeps point as set by FINISH. ANCHORS track positions during the session.',
   ([c, o, f, anchors]: SchemeValue[]) => {
     let finish: EdInsertFinish | null = null;
@@ -936,6 +971,30 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
   }
   return false;
 });
+/* A macro or . after Insert C-o is one command that types many: all of them are Normal-state commands, and
+   Insert state comes back after the last. Each entry is such a command still typing. */
+const typedRuns: { buffer: EdBuffer; left: NonNullable<NonNullable<EdState['ins']>['left']>; onLine?: boolean }[] = [];
+const INSERT_AGAIN = '<cmd:evil--insert-again>';
+let lastTyped: SchemeValue = false; // the last command before it
+/* Called by a command before it queues its keys. */
+function typeAsOneCommand() {
+  if (E.oneShot !== 2) return;
+  E.oneShot = 0;
+  if (!E.ins?.left) return;
+  typedRuns.push({ buffer: cur(), left: E.ins.left });
+  Ed.unreadKeys([INSERT_AGAIN]);
+}
+CMD('evil--insert-again', '', '', 'Return to Insert state after the keys that one Normal-state command typed.', () => {
+  const b = cur(), run = typedRuns.at(-1);
+  if (!run || run.buffer !== b || stateOf(b) !== 'normal') return false; // settleOneShot ends the session
+  // An insertion among the keys ended the one that C-o left.
+  E.ins ??= { buffer: b, count: 1, prefix: [], keys: [], replaying: false, finish: null, replaced: [], indented: null, left: null };
+  const line = lineNo(b.rope, b.pt);
+  run.onLine ??= line === run.left.line; // of the main cursor, which comes first
+  E.ins.left ??= { ...run.left, line, atEnd: run.left.atEnd && run.onLine };
+  E.oneShot = 2;
+  return false;
+});
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
   Ed.wakeInput();
@@ -986,6 +1045,20 @@ CMD('evil-replace-backspace', '', '', 'In Replace state, move back and restore t
   return false;
 });
 
+CMD('quoted-insert', async () => {
+  Ed.checkWritableText(cur(), cur().pt, cur().pt);
+  const k = await Ed.nextKey(), text = k === 'RET' ? '\r' : keysToText([k]);
+  return [[...text].length === 1 ? text : signal('user-error', `${k} is not a character`), E.prefixArg === null ? 1 : Ed.prefixNumeric(E.prefixArg)];
+}, 'CHARACTER N', 'Insert the next key as the character it is, N times: ESC, C-o and the like too (C-v or C-q in Insert state and after : and /).',
+([text, n]: [string, number]) => {
+  L.set('last-command-event', L.mkchar(text));
+  if (stateOf(cur()) === 'replace') return L.call('self-insert-command', [n]);
+  Ed.insertText(cur(), text.repeat(Math.max(0, n)));
+  return false;
+});
+
+put('quoted-insert', 'input-at-origin', true);
+
 /* ---------- keys typed: counts, registers, dot repeat, macros ---------- */
 const KEY2CH: Record<string, string | undefined> = { SPC: ' ', RET: '\n', TAB: '\t', ESC: '\x1b', DEL: '\x7f' };
 function keysToText(keys: string[]) { return keys.map(k => KEY2CH[k] ?? (/^C-[a-z]$/.test(k) ? String.fromCharCode(k.charCodeAt(2) - 96) : [...k].length === 1 ? k : `<${k}>`)).join(''); }
@@ -1008,7 +1081,7 @@ H.recordKey = it => {
   typedAgain = !!it.again;
   if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
-  if (E.dotCand && !it.again) E.dotCand.keys.push(it.k);
+  if (E.dotCand && !it.again && !typedRuns.length) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
 };
 H.beforeKey = async k => {
@@ -1016,7 +1089,7 @@ H.beforeKey = async k => {
     const b = E.ins.buffer;
     cancelInsert();
     if (stateOf(b) === 'insert' || stateOf(b) === 'replace') setState(b, 'normal');
-    E.oneShot = 0; E.dotCand = null;
+    E.oneShot = 0; typedRuns.length = 0; E.dotCand = null;
     Ed.message('Insert session cancelled: its window changed');
     if (b === cur() && (k === 'ESC' || k === 'C-g')) return true;
   }
@@ -1043,6 +1116,7 @@ H.inSession = b => { const st = stateOf(b); return st === 'insert' || st === 're
    in postCommand, after all positions have been saved. */
 H.cursorPostPoint = (def, b) => {
   if (E.oneShot !== 2 || stateOf(b) !== 'normal' || !E.ins?.left) return false;
+  if (def === intern('evil--insert-again')) def = lastTyped;
   if (truthy(get(def, 'evil-motion-type'))) clampNormal(b);
   const { left } = E.ins, end = Ed.physicalContentEnd(b.rope, eol(b.rope, b.pt));
   if (def === intern('evil-end-of-line')) b.pt = end;
@@ -1174,7 +1248,7 @@ function settleDot(failed: boolean) {
   const cs = stateOf(E.current);
   const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
   if (failed || replay) repeating = null;
-  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
+  if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot && !typedRuns.length) {
     const c = E.dotCand; E.dotCand = null;
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
     // An operator, or ~, is repeated also when it found nothing to change here.
@@ -1182,16 +1256,44 @@ function settleDot(failed: boolean) {
     if (!failed && !abort && (replay || c.keys.length) && edits) E.dotLast = replay ?? finishDot(c);
   }
 }
+/* After a command: C-o waits for the next one, or the one it waited for is over and Insert state comes back. */
+function settleOneShot(def: SchemeValue, b: EdBuffer) {
+  const again = def === intern('evil--insert-again');
+  if (again) typedRuns.pop(); else lastTyped = def;
+  if (E.oneShot === 1) { E.oneShot = 2; return; }
+  if (E.oneShot === 2) {
+    const cb = E.current;
+    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
+    E.oneShot = 0;
+  } else if (!again) return;
+  if (!typedRuns.length) endLeftInsert();
+}
+/* C-o left an insertion to which nothing comes back: its command went to another buffer, say. */
+function endLeftInsert() { if (E.ins && !H.inSession!(E.ins.buffer)) cancelInsert(); }
+H.replayEnded = () => {
+  if (E.ins?.replaying) endInsertion(); // its count goes with the ESC at the end
+  if (!typedRuns.length) return false;
+  const back = typedRuns[0].buffer === cur() && stateOf(cur()) === 'normal';
+  typedRuns.length = back ? 1 : 0; E.oneShot = 0;
+  if (back) Ed.unreadKeys([INSERT_AGAIN]); else endLeftInsert();
+  return back;
+};
 let normalDepth = 0; // of the command loop whose keys make changes for . : the first, or that of :normal
 /* Type the keys of :normal: they are changes of their own, an insertion they leave open ends as with ESC, and a count or
    a register they leave without a command is forgotten. */
 async function typeNormally(keys: string[]) {
-  const outer = E.dotCand, depth = normalDepth, { countStr, register, prefixArg } = E;
-  E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null;
+  const outer = E.dotCand, depth = normalDepth, { countStr, register, prefixArg, oneShot, ins } = E, runs = typedRuns.splice(0);
+  E.ins = null; E.dotCand = null; normalDepth = E.depth + 1; E.countStr = ''; E.register = null; E.prefixArg = null; E.oneShot = 0;
   try {
     await Ed.executeKeys(keys);
     if (H.inSession!(cur())) await Ed.executeKeys(['ESC']);
-  } finally { E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; }
+  } finally {
+    try { endInsertion(); } // one that failed keys left
+    finally {
+      E.ins = ins; E.dotCand = outer; normalDepth = depth; E.countStr = countStr; E.register = register; E.prefixArg = prefixArg; E.oneShot = oneShot;
+      typedRuns.splice(0, Infinity, ...runs);
+    }
+  }
 }
 H.postCommand = (def, b, failed) => {
   if (!failed && b.visual && (truthy(get(def, 'evil-motion-type')) || def === intern('evil-insert-0-line'))) {
@@ -1201,7 +1303,7 @@ H.postCommand = (def, b, failed) => {
   }
   if (E.depth > 0) {
     if (!failed && stateOf(E.current) === 'normal') clampNormal(E.current); // for the next key of :normal
-    if (E.depth === normalDepth) { settleDot(failed); E.countStr = ''; E.register = null; }
+    if (E.depth === normalDepth) { settleOneShot(def, b); settleDot(failed); E.countStr = ''; E.register = null; }
     return;
   }
   settleVisual(b, failed);
@@ -1216,14 +1318,11 @@ H.postCommand = (def, b, failed) => {
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
-  if (E.oneShot === 1) E.oneShot = 2;
-  else if (E.oneShot === 2) {
-    const cb = E.current;
-    if (cb === b && H.cursorPostPoint!(def, cb)) { const state = E.ins!.left!.state; cb.evilState = state; E.echo = ECHO[state]!; }
-    E.oneShot = 0;
-  }
+  settleOneShot(def, b);
   // The keys of a counted insert end with ESC, also when one of them fails.
   if (failed && E.ins?.replaying) Ed.unreadKeys(['ESC']);
+  // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
+  if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
   const cs = stateOf(E.current);
   settleDot(failed);
   // A refused command did not place point. In particular a layout restore that
@@ -1242,6 +1341,7 @@ CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT re
   const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
   const keys = [...(d.vis ? visualKeys(cur(), d.vis) : []), ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
   if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };
+  typeAsOneCommand();
   Ed.unreadKeys(keys);
   return false;
 });
@@ -1274,6 +1374,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
     let c: string | null | undefined = chr(r);
     if (c === '@') { if (!E.lastMacro) signal('user-error', 'No previously used register'); c = E.lastMacro; }
     let keys: string[];
+    E.lastMacro = c; // @@ runs it also when it is recorded only later
     if (c === ':') {
       if (!E.lastEx) return signal('user-error', 'No previous command line');
       keys = ['<cmd:evil--replay-last-ex>'];
@@ -1282,7 +1383,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
       if (!e) return signal('user-error', `Register ${c} is empty`);
       keys = e.keys || textToKeys(e.text);
     }
-    E.lastMacro = c;
+    typeAsOneCommand();
     Ed.replayMacro(keys, count as number);
     return false;
   });
@@ -1445,6 +1546,42 @@ function cclass(ch: string | undefined, big: boolean) {
   if (big) return 1;
   return WORDCH.test(ch) ? 1 : 2;
 }
+/* Han, kana and Hangul are written without blanks: there a word also ends where the script changes, as in Evil and
+   Neovim. Other alphabets and half-width letters are one kind; ー and ゛ go with the kana on either side of them. */
+const KANA_MARK = 9, SCRIPTS: [RegExp, number][] = [[/[ー゛゜]/, KANA_MARK], [/[々〇]/, 5], [/[ｦ-ﾟ]/, 1], [/\p{sc=Han}/u, 6],
+  [/\p{sc=Hiragana}/u, 7], [/\p{sc=Katakana}/u, 8], [/\p{sc=Hangul}/u, 10]];
+function letterKind(t: EdText, p: number, big: boolean) {
+  const code = t.charCodeAt(p), ch = code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p), kind = cclass(ch, big);
+  if (big || code < 0x300 || kind !== 1 && !/[゛゜]/.test(ch!)) return kind;
+  return SCRIPTS.find(([re]) => re.test(ch!))?.[1] ?? kind;
+}
+const sameWord = (a: number, b: number) => a === b || a === KANA_MARK && (b === 7 || b === 8) || b === KANA_MARK && (a === 7 || a === 8);
+/* Whether the unit at P belongs to the letter before it: a combining mark, or the second half of a pair. */
+function insideLetter(t: EdText, p: number) {
+  const code = t.charCodeAt(p);
+  if (code < 0x300 || p === 0 || t.charCodeAt(p - 1) === 10) return false;
+  if (code >= 0xdc00 && code < 0xe000) { const lead = t.charCodeAt(p - 1); return lead >= 0xd800 && lead < 0xdc00; }
+  return /^[\p{M}ﾞﾟ]/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
+}
+/* From P toward LIMIT, the end of the run of one kind of letters beside P. */
+function runBoundary(t: EdText, p: number, limit: number, big: boolean) {
+  const start = (q: number, lo: number) => { while (q > lo && insideLetter(t, q)) q--; return q; };
+  let kind: number | undefined;
+  if (p < limit) {
+    kind = letterKind(t, start(p, 0), big);
+    for (p++; p < limit; p++) {
+      if (insideLetter(t, p)) continue;
+      const next = letterKind(t, p, big);
+      if (!sameWord(kind, next)) break;
+      kind = next;
+    }
+  } else while (p > limit) {
+    const q = start(p - 1, limit), last = letterKind(t, q, big);
+    if (kind !== undefined && !sameWord(last, kind)) break;
+    kind = last; p = q;
+  }
+  return p;
+}
 D('evil--class', 'CHAR &optional BIG', 'Syntax class of CHAR for word motions: 0 blank, 1 word, 2 punctuation, 3 newline, 4 none.',
   ([c, big]: SchemeValue[]) => cclass(chr(c) ?? undefined, truthy(big)));
 D('evil--last-line-position', '', 'Start of the last line that holds text.', () => lastRowStart(cur()) + 1);
@@ -1525,11 +1662,8 @@ D('evil--jump-item', '', 'Position of the bracket matching the first bracket at 
 });
 D('evil--class-run-boundary', 'POSITION LIMIT BIG', 'Scan the character class adjacent to POSITION toward LIMIT and return the run boundary. BIG treats all nonblank characters except newlines as one class.', ([at, to, big]: SchemeValue[]) => {
   const b = cur(), t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
-  let p = Math.max(lo, Math.min(hi, num(at) - 1));
-  const limit = Math.max(lo, Math.min(hi, num(to) - 1)), step = p <= limit ? 1 : -1;
-  const edge = step > 0 ? 0 : -1, wide = truthy(big), kind = cclass(t.at(p + edge), wide);
-  while (p !== limit && cclass(t.at(p + edge), wide) === kind) p += step;
-  return p + 1;
+  const within = (p: SchemeValue) => Math.max(lo, Math.min(hi, num(p) - 1));
+  return runBoundary(t, within(at), within(to), truthy(big)) + 1;
 });
 /* The COUNTth pair of OPEN and CLOSE around P, as the positions of its two delimiters, or null. Only the positions
    REAL accepts are delimiters; the scan stays within LO and HI. */
@@ -1811,6 +1945,35 @@ function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] 
   }
   return out;
 }
+D('evil--block-overwrite', 'BEG END CHAR', 'The block from BEG to END filled with CHAR, a list of #(LINE-BEG LINE-END TEXT) after the blanks before the first CHAR. What stands beside the block stays in its column.', ([s, e, c]: SchemeValue[]) => {
+  const b = cur(), t = b.rope, beg = num(s) - 1, end = num(e) - 1, block = E.blockCols, ch = chr(c)!;
+  const known = block?.buffer === b && block.beg === beg && block.end === end ? block : null;
+  const edges = [cellColumn(t, beg), cellColumn(t, Math.max(beg, end - 1))];
+  const c1 = known?.rows ? 0 : known?.c1 ?? Math.min(...edges), c2 = known?.rows ? Infinity : known?.c2 ?? Math.max(...edges);
+  const cells = Math.max(1, Ed.display.strWidth(ch));
+  let indent: number | undefined;
+  const rows = blockRanges(b, beg, end).map(([a, z]) => {
+    let col = cellColumn(t, a), out = '', covered = 0, after = 0;
+    // Of a tab or a wide letter on the edge, the part outside the block becomes blanks.
+    const before = a < z ? Math.max(0, c1 - col) : 0;
+    indent ??= before;
+    out += ' '.repeat(before);
+    for (const { segment } of (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(a, z))) {
+      const next = scanCells(segment, 0, segment.length, col, Infinity)[1];
+      if (ch === '\n') out += ch; else covered += Math.min(next, c2 + 1) - Math.max(col, c1);
+      after = Math.max(0, next - c2 - 1);
+      col = next;
+    }
+    if (covered) {
+      const n = Math.max(1, Math.floor(covered / cells));
+      out += ch.repeat(n);
+      after += covered - n * cells; // a letter too wide for the block takes the blanks beside it
+    }
+    out += ' '.repeat(Math.max(0, after));
+    return [a + 1, z + 1, out];
+  });
+  return new L.Pair(indent ?? 0, listOf(rows));
+});
 D('evil--block-left-column', 'BEG END', 'Displayed column of the left edge of the block from BEG to END.', ([beg, end]: SchemeValue[]) => {
   const b = cur(), block = E.blockCols, s = num(beg) - 1, e = num(end) - 1;
   return block?.buffer === b && block.beg === s && block.end === e ? block.c1 :

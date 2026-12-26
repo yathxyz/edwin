@@ -160,6 +160,18 @@ if (parentPort && workerData?.directoryList) {
   catch (e) { const error = bad(e); parentPort.postMessage({ code: error.code, msg: error.message }); }
 }
 
+/* The place of ABS, there or not: the deepest ancestor that exists is resolved, what follows it is taken as written. */
+function futurePath(abs: string): { real: string; exists: boolean } {
+  const rest: string[] = [];
+  for (let base = abs;;) {
+    try { return { real: path.join(canonicalFilePath(base), ...rest), exists: !rest.length }; }
+    catch (e) {
+      const parent = path.dirname(base);
+      if (e.code !== 'ENOENT' || parent === base) throw bad(e);
+      rest.unshift(path.basename(base)); base = parent;
+    }
+  }
+}
 /* REAL may be written by a file operation: inside a write root and not refused (checkWrite), not one of
    edwind's directories or a write root or anything holding one, and not inside stateDir. */
 function checkOperand(auth: Authority, real: string): void {
@@ -649,9 +661,17 @@ export class Fs {
 
   /* fs-stat [{path}]: what PATH names. path is its real place, the last component left as written; entry is
      null when nothing is there; id is the buffer id a visit of it opens (a link and its target name one buffer,
-     R6.1), also for a file yet to be made, and null for a directory. */
+     R6.1), also for a file yet to be made, and null for a directory and for a name in a directory that does not exist. */
   stat(p: unknown, parent = false): { path: string; id: string | null; entry: FsEntry | null; identity?: string } {
-    const abs = lexicalPath(this.auth, p), real = realEntry(abs);
+    const abs = lexicalPath(this.auth, p);
+    let real: string;
+    try { real = realEntry(abs); }
+    catch (e) {
+      const dir = futurePath(path.dirname(abs));
+      if (dir.exists || parent) throw e;
+      real = path.join(dir.real, path.basename(abs));
+      if (!this.auth.inRefused(real)) return { path: real, id: null, entry: null };
+    }
     if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
     let entry: FsEntry | null;
     try { entry = entryOf(real, path.basename(real)); } catch (e) { throw bad(e); }
@@ -835,19 +855,8 @@ export class Fs {
   /* fs-mkdir [{path}]: make a directory and the parents it lacks. */
   mkdir(p: unknown): { ok: true; path: string } {
     const abs = lexicalPath(this.auth, p);
-    /* The deepest ancestor that exists is resolved; what is to be made under it is taken as written. */
-    let base = abs;
-    const rest: string[] = [];
-    for (;;) {
-      try { base = canonicalFilePath(base); break; }
-      catch (e) {
-        const parent = path.dirname(base);
-        if (e.code !== 'ENOENT' || parent === base) throw bad(e);
-        rest.unshift(path.basename(base)); base = parent;
-      }
-    }
-    if (!rest.length) throw new ProtoError('bad_request', `${base} exists`);
-    const real = path.join(base, ...rest);
+    const { real, exists } = futurePath(abs);
+    if (exists) throw new ProtoError('bad_request', `${real} exists`);
     checkOperand(this.auth, real);
     try { fs.mkdirSync(real, { recursive: true }); } catch (e) { throw bad(e); }
     fsyncDir(path.dirname(real));

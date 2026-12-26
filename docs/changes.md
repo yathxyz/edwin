@@ -1,5 +1,51 @@
 # Edwin release highlights
 
+## 0.35.0
+
+**Files over SSH and on edwind**
+
+- A new file over SSH may be in a directory that does not exist: it opens, and the save asks before it makes the directory.
+  Until then there is no recovery copy, and the message says so.
+- A save over SSH asks when the file or its directory was replaced, or the directory's permissions changed. It refused, and only
+  visiting the file again helped. It still refuses when a link on the way leads elsewhere.
+- edwind asks to make the missing directory of a new file, then opens the file. It answered with an error.
+- `revert-buffer`, and the automatic revert of an unchanged buffer, read a file whose directory was replaced, as `git` does.
+
+**Undo**
+
+- When the oldest changes of a buffer are dropped at the limit, a message says so once, and `u` at the last kept one says it again.
+- When edwind cannot write its record of a comment's place, the buffer is read-only until a save succeeds, as for an edit.
+
+**Vim keys and Ex commands**
+
+- `/word/e`, `/word/s+1`, `/word/b-1`, `/word/+2` and the same with `?`: search offsets, also for `n`, `N`, operators and Visual.
+- `]p` and `[p` put lines with the indentation of the current line.
+- `:sort /pattern/` sorts by what follows the match, with `r` by the match. The pattern was ignored without a message.
+- New: `:mark a`, `:ka` and `:left`.
+- `%` and `#` in the file name of an Ex command are this file and the last one, with `:p :h :t :r :e`. Write `\%` and `\#` for the characters.
+- `C-v` in Insert state and after `:` and `/` inserts the next key as a character, `ESC` and `C-o` too, so `:%norm A;` can go on after an `ESC`.
+  A browser keeps `C-v` for pasting; `C-q` does the same. In Normal state `C-q` selects a block, as `C-v` does.
+- `C-g` stops a macro that never ends, such as one that runs itself, also in `:norm` and `:g/…/norm`. It blocked the page or window, with the text in it.
+- `C-o @a` and `C-o .` in Insert state run the whole macro or change, then go on inserting; the keys after the first were typed into the text.
+  `C-o` works among the keys of `:norm` too.
+- `@@` after `@b` with an empty register `b` runs `b` once it is recorded.
+- Lines deleted into a named register (`"add`) are in register `1` too, so `"1p` finds them.
+- `~` and `g~` turn `ß` into `ẞ`, not into `SS`. `gU` still gives `SS`.
+- In Japanese, Chinese and Korean text `w`, `e`, `b` and `iw` stop where the script changes, as in Vim. `diw` no longer cuts words with rare characters.
+- `r` in a Visual block over a tab or a wide letter fills its whole width, so the columns beside the block stay in place.
+- `:2wq` and `:2x` are refused; they saved the whole file and closed it. `:wq FILE` writes to FILE; the name was ignored.
+- `:w >>file` is refused with a hint; it made a file named `>>file`.
+- `:r file` leaves no blank line behind the text, and inserts nothing when the file cannot be read.
+- `:g` no longer stops with "Search timed out" on a long text.
+
+**Markdown**
+
+- `RET` and `M-RET` in a quote go on in the quote. `RET` on an empty quoted line leaves it.
+- `RET` inside a checkbox puts an empty item above; it broke the box in two.
+- With Evil off, `RET`, `TAB` and `S-TAB` have their Markdown commands too.
+- A line with thousands of links or brackets no longer holds up the display.
+- The names of agents and chats are not cut in the middle of an emoji.
+
 ## 0.34.1
 
 - `:g/…/norm` with a count, such as `2x`, deletes as much on each line. It deleted more on each further line, without a message;

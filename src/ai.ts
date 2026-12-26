@@ -1304,7 +1304,7 @@ async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
 const block = Ed.blockingEditorPrimitive, MOST = 64;
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
-const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
 const bounded = (x: SchemeValue, most: number, what: string) => {
   const s = str(x); return s.length && s.length <= most ? s : signal('user-error', `${what} must be 1 to ${most} characters`) as never;
 };

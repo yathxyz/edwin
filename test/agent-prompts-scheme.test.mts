@@ -271,9 +271,10 @@ for (const mode of ['direct', 'gen'] as const) {
     const page = await s.run('(agent-drafts 0 1000)');
     assert.ok(page[0] >= 67); assert.equal(s.L.arr(page[1]).length, 64);
     await assert.rejects(s.run('(agent-drafts -1 5)'), /non-negative integer/);
-    await s.call('agent-prompt-save', [draft.id, `long\nname ${'x'.repeat(400)}`]);
+    await s.call('agent-prompt-save', [draft.id, `long\nname ${'x'.repeat(245)}${'😀'.repeat(90)}`]);
     const names = s.L.arr((await s.run('(agent-named-prompts 0 64)'))[1]).map((r: Core) => r[1]);
     assert.ok(names.every((n: string) => n.length <= 256 && !/[\n\r]/.test(n)), JSON.stringify(names));
+    assert.ok(names.includes(`long name ${'x'.repeat(245)}`), 'cut at a whole character');
     await assert.rejects(s.run(`(agent-draft-targets (test--draft "${k}") (make-list 65 (vector-ref (agent-view (get-buffer "${s.transcript.name}")) 0)))`), /at most 64/);
     await assert.rejects(s.run(`(agent-draft-save (test--draft "${k}") (make-string 257 #\\a))`), /1 to 256/);
     await assert.rejects(s.run(`(agent-draft-attach (test--draft "${k}") (vector (make-string 4097 #\\a) #f "text/plain"))`), /1 to 4096/);

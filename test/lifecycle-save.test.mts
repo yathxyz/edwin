@@ -231,6 +231,15 @@ test('a file whose directory was deleted and made again is saved after a review'
     assert.match(b.text, /more/); assert.equal(readFileSync(file, 'utf8'), b.text);
     L.call('kill-buffer', [b]); rmSync(dir, { recursive: true }); rmSync(dir + '-old', { recursive: true });
   }
+  // A revert reads the file that is there now, asked for or by the look at the visited files.
+  mkdirSync(dir); writeFileSync(file, 'one');
+  const r = visit(file), replace = (text: string) => { rmSync(dir + '-old', { recursive: true, force: true }); renameSync(dir, dir + '-old'); mkdirSync(dir); writeFileSync(file, text); };
+  replace('two'); Ed.markSaved(r); await L.call('revert-buffer', []); assert.equal(r.text, 'two'); assert.equal(r.modified, false);
+  L.call('global-auto-revert-mode', [1]);
+  try { replace('three, by git'); assert.equal(L.call('auto-revert-buffers', []), 1); assert.equal(r.text, 'three, by git'); }
+  finally { L.call('global-auto-revert-mode', [0]); }
+  Ed.insertText(r, 'mine '); await ed.keys('C-x C-s'); assert.equal(E.prompt ?? '', ''); assert.equal(readFileSync(file, 'utf8'), r.text);
+  L.call('kill-buffer', [r]); rmSync(dir, { recursive: true }); rmSync(dir + '-old', { recursive: true });
   // A link in the new directory leads to a file that the question would not name.
   const target = files.resolve('linked.txt');
   mkdirSync(dir); writeFileSync(file, 'same bytes'); writeFileSync(target, 'same bytes');

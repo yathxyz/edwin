@@ -2,9 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
+import type { Edwin } from './headless.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
-const { Ed, E } = ed;
+const { Ed, E } = ed, EC = (globalThis as typeof globalThis & { EvilCore: Edwin }).EvilCore;
 await (globalThis as unknown as { EdPool: { ready: Promise<boolean> } }).EdPool.ready;
 
 interface Outcome { text?: string; at?: [number, number]; reg?: string }
@@ -48,6 +49,163 @@ test(':m takes the marks along with the lines it moves', async () => {
   // The line that the moved one comes before keeps its mark.
   await check(text, [1, 0], "m a : 3 m 0 RET ' a d d", { text: 'c\nb\nd\n', reg: 'a\n' });
   await check('a1\nb\na2\nc\n', [3, 0], "m a : g / a / m $ RET g g ' a d d", { text: 'b\nc\na1\n', reg: 'a2\n' });
+});
+
+test('C-v takes the next key as the character it is, in Insert and Replace state and after : and /', async () => {
+  await check('ab\n', [1, 0], 'i C-v ESC C-v C-o C-v TAB C-v RET C-v ( ESC', { text: '\x1b\x0f\t\r(ab\n' });
+  await check('ab\n', [1, 0], 'i C-v ESC ESC l .', { text: '\x1b\x1bab\n' });
+  await check('abc\n', [1, 0], 'R C-v C-a DEL C-v C-b ESC', { text: '\x02bc\n' });
+  await check('ab\nab\n', [1, 0], '0 : % n o r m SPC i x C-v ESC l x RET', { text: 'xb\nxb\n' });
+  await check('ab\n', [1, 0], '0 : n o r m SPC i C-v C-v C-v C-o RET', { text: '\x0fab\n' });
+  await check('a\x01b\n', [1, 0], '/ C-v C-a RET x', { text: 'ab\n' });
+  await check('ab\n', [1, 0], 'i C-v <down>', { text: 'ab\n' }); assert.match(E.echo, /<down> is not a character/);
+  await check('abc\nabc\n', [1, 0], 'C-q j d', { text: 'bc\nbc\n' });
+});
+
+test('C-g ends a macro that has no end, also within :norm and Insert C-o, and nothing of it stays', { timeout: 20_000 }, async () => {
+  for (const [macro, keys, state] of [['l h @ a', '@ a', 'normal'], ['l h @ a', '9 9 9 9 9 9 9 @ a', 'normal'], ['l h @ a', ': n o r m SPC @ a RET', 'normal'],
+    ['l h @ a', 'i C-o @ a', 'insert'], [': n o r m SPC @ a RET', '@ a', 'normal']] as const) {
+    const b = Ed.getBufferCreate(`vim-${++buffers}`);
+    Ed.setWindowBuffer(b); Ed.insertText(b, 'abcd\n'); b.pt = 0;
+    ed.eval('(evil-normal-state)');
+    E.registers = { a: { text: EC.keysToText(macro.split(' ')), type: 'char' } };
+    const quit = setTimeout(() => Ed.feedKey('C-g'), 30);
+    await ed.keys(keys);
+    clearTimeout(quit);
+    assert.deepEqual([b.text, b.evilState], ['abcd\n', state], `${macro}: ${keys}`);
+    await ed.keys('ESC 0 x .');
+    assert.deepEqual([b.text, b.evilState], ['cd\n', 'normal'], `after ${macro}: ${keys}`);
+  }
+});
+
+/* A macro in register a, KEYS typed in A, and what happens while the keys of the macro go on. */
+async function during(macro: string, keys: string, meanwhile: (b: Edwin) => void, text = 'abcd\n') {
+  const b = Ed.getBufferCreate(`vim-${++buffers}`);
+  Ed.setWindowBuffer(b); Ed.insertText(b, text); b.pt = 0;
+  ed.eval('(evil-normal-state)'); Ed.clearUndo(b); E.dotLast = null;
+  E.registers = { a: { text: EC.keysToText(macro.split(' ')), type: 'char' } };
+  setTimeout(() => meanwhile(b), 20);
+  await ed.keys(keys);
+  return b;
+}
+const other = (text = 'bbb\n') => { const b = Ed.getBufferCreate(`vim-${++buffers}`); b.text = text; b.pt = 0; b.evilState = 'normal'; return b; };
+
+test('what comes while a macro runs: C-g in the draft of :g, typed keys, another window, a timer', { timeout: 20_000 }, async () => {
+  const quit = () => Ed.feedKey('C-g');
+  let b = await during('l h @ a', ': g / a / n o r m SPC @ a RET', quit);
+  assert.deepEqual([b.text, E.current === b, b.evilState], ['abcd\n', true, 'normal']);
+  // C-g takes the keys typed before it along.
+  b = await during('l h @ a', 'i C-o @ a', () => { Ed.feedKey('x'); quit(); });
+  assert.deepEqual([b.text, b.evilState], ['abcd\n', 'insert']);
+  await ed.keys('Z ESC'); assert.match(b.text, /Z/);
+  for (const start of ['@ a', 'i C-o @ a', ': n o r m SPC @ a RET']) {
+    const c = other();
+    b = await during('r Z @ a', start, () => { Ed.setWindowBuffer(c); });
+    assert.deepEqual([b.text, c.text, E.current === c, c.evilState], ['Zbcd\n', 'bbb\n', true, 'normal'], start);
+    await ed.keys('x i q ESC'); assert.equal(c.text, 'qbb\n', start);
+    Ed.setWindowBuffer(b); await ed.keys('0 x'); assert.equal(b.text, 'bcd\n', start);
+  }
+  // :norm stops at the line it is on, also from within another one.
+  b = await during('l h @ a', ': % n o r m SPC : n o r m SPC @ a C-v RET RET', quit, 'ab\ncd\n');
+  assert.deepEqual([b.text, b.pt < 3, b.evilState], ['ab\ncd\n', true, 'normal']);
+  // Keys typed before the user went to another frame and came back wait for the end of :norm.
+  const frames = [1, 2].map(() => Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } }));
+  b = await during('l h @ a', ': n o r m SPC @ a RET', () => {
+    Ed.feedKey('x'); quit(); Ed.selectFrame(frames[1]); Ed.selectFrame(frames[0]);
+  });
+  assert.equal(b.text, 'abcd\n');
+  frames.reverse().forEach(Ed.deleteFrame); E.headless = true;
+  // C-g leaves a selection that the macro made, though C-o was to go back to inserting.
+  b = await during(['v', ...Array(200_000).fill('l h').join(' ').split(' ')].join(' '), 'i C-o @ a', quit);
+  assert.deepEqual([b.evilState, E.ins], ['normal', null]);
+  // An insertion cut short is over, in its own buffer.
+  for (const start of [': n o r m SPC @ a RET', '9 9 9 9 9 i Z ESC']) for (const leave of [true, false]) {
+    const c = other(), long = ['i', ...Array(99_999).fill('Z')].join(' ');
+    b = await during(long, start, () => { if (leave) Ed.setWindowBuffer(c); else quit(); });
+    assert.deepEqual([b.evilState, c.evilState, E.ins, c.text], ['normal', 'normal', null, 'bbb\n'], start);
+    assert.match(b.text, /^Z+abcd\n$/); assert.ok(b.text.length < 90_000);
+  }
+  const c = other(); Ed.clearUndo(c);
+  b = await during('l h @ a', ': n o r m SPC @ a RET', () => { Ed.runTimer(() => Ed.insertText(c, '!')); quit(); });
+  assert.equal(c.text, '!bbb\n'); Ed.undoStep(c); assert.equal(c.text, 'bbb\n');
+  b = await during('l h @ a', ': n o r m SPC x @ a RET', b => { Ed.runTimer(() => { b.pt = 0; Ed.insertText(b, '!'); }); quit(); });
+  assert.equal(b.text, '!bcd\n');
+  while (b.text !== 'abcd\n') { const { text } = b; Ed.undoStep(b); assert.notEqual(b.text, text); }
+});
+
+test('C-o goes back to the insertion it left, whatever its command typed or where it went', async () => {
+  const nothing = () => {};
+  let b = await during('$', 'i C-o @ a Z ESC', nothing); assert.equal(b.text, 'abcdZ\n');
+  b = await during('x', 'i C-o : n o r m SPC i Z RET x ESC', nothing); assert.equal(b.text, 'xZabcd\n');
+  b = await during('f z', ': n o r m SPC i Z C-v C-o @ a RET x', nothing); assert.deepEqual([b.text, b.evilState, E.ins], ['Zbcd\n', 'normal', null]);
+  const c = other(), side = Ed.getBufferCreate('side');
+  for (const start of ['i C-o @ a', 'i C-o C-w w']) {
+    side.text = 'side\n'; side.pt = 0; side.evilState = 'normal';
+    Ed.setWindowBuffer(c); c.text = 'bbb\n';
+    ed.eval('(delete-other-windows)'); ed.eval('(split-window-below)'); ed.eval('(other-window 1)'); Ed.setWindowBuffer(side); ed.eval('(other-window 1)');
+    b = await during('C-w w', start, nothing);
+    assert.deepEqual([E.current.name, E.ins, side.evilState], ['side', null, 'normal'], start);
+    await ed.keys('i q ESC'); assert.equal(side.text, 'qside\n');
+    ed.eval('(delete-other-windows)');
+  }
+  // C-v waits for a key of the buffer it was typed in.
+  const d = other();
+  b = await during('x', 'i C-v', nothing); Ed.setWindowBuffer(d); await ed.keys('x'); assert.deepEqual([b.text, d.text], ['abcd\n', 'bb\n']);
+});
+
+test(']p and [p paste lines with the indentation of the line at point', async () => {
+  const text = 'a\n  b\n    c\n\n    d\n';
+  await check(text, [2, 0], 'y j G ] p', { text: text + '    b\n      c\n', at: [6, 4] });
+  await check(text, [2, 0], 'y j G [ p', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n', at: [5, 4] });
+  await check(text, [2, 0], 'y j G ] P', { text: 'a\n  b\n    c\n\n    b\n      c\n    d\n' });
+  await check(text, [3, 0], 'y 2 j g g 2 ] p', { text: 'a\nc\n\nd\nc\n\nd\n  b\n    c\n\n    d\n', at: [2, 0] });
+  await check(text, [2, 0], 'y j g g ] p u', { text });
+  await check(text, [2, 0], 'y y G ] p .', { text: text + '    b\n    b\n' });
+  await check('\tb\r\n  c', [1, 0], 'y y j ] p', { text: '\tb\r\n  c\r\n  b' });
+  await check('a\rb\n  c\n', [1, 0], 'y y j ] p', { text: 'a\rb\n  c\n  a\rb\n' });
+  await check('ab  c\n', [1, 0], 'y w $ ] p', { text: 'ab  cab  \n' });
+  await check(text, [2, 0], 'y y 3 G V ] p', { text: 'a\n  b\n    b\n\n    d\n', reg: '    c\n' });
+});
+
+test(':k and :mark set a mark at the text of a line, :left sets the indentation', async () => {
+  const text = 'a\n  b\n    c\n   \n\td\n';
+  await check(text, [1, 0], '0 : 3 k x RET ` x', { at: [3, 4] });
+  await check(text, [3, 1], '0 : k SPC x RET g g ` x', { at: [3, 4] });
+  await check(text, [1, 0], "0 : 2 m a r k SPC x RET : ' x d RET", { text: 'a\n    c\n   \n\td\n' });
+  await check(text, [1, 0], '0 : 1 , 3 m a SPC x RET ` x', { at: [3, 4] });
+  for (const [line, error] of [['k', /^E471/], ['k xy', /^E488/], ['mark 1', /Invalid mark/], ['left x', /^E474/], ['left -1', /^E474/]] as const) {
+    await check(text, [1, 0], `:${line}`, { text }); assert.match(E.echo, error, line);
+  }
+  await check(text, [3, 2], ':left', { text: 'a\n  b\nc\n   \n\td\n', at: [3, 0] });
+  await check(text, [1, 0], ':%left 2', { text: '  a\n  b\n  c\n  \n  d\n' });
+  await check(text, [1, 0], ':g/[bd]/le', { text: 'a\nb\n    c\n   \nd\n' });
+});
+
+test(':sort /pattern/ compares what follows the match, and with r the match itself', async () => {
+  const text = 'b2 x10\na3 x9\nc1 x2\nzz\nyy\n';
+  await check(text, [1, 0], ':%sort /x/', { text: 'zz\nyy\nb2 x10\nc1 x2\na3 x9\n', at: [1, 0] });
+  await check(text, [1, 0], ':%sort /x/ n', { text: 'zz\nyy\nc1 x2\na3 x9\nb2 x10\n' });
+  await check(text, [1, 0], ':%sort n /x/', { text: 'zz\nyy\nc1 x2\na3 x9\nb2 x10\n' });
+  await check(text, [1, 0], ':%sort /[a-z][0-9]/ r', { text: 'zz\nyy\na3 x9\nb2 x10\nc1 x2\n' });
+  await check(text, [1, 0], ':%sort! /x\\d*/ r', { text: 'a3 x9\nc1 x2\nb2 x10\nyy\nzz\n' });
+  await check('a/2\nb/1\n', [1, 0], ':%sort/\\//', { text: 'b/1\na/2\n' });
+  await check('1 b\n2 A\n3 b\n', [1, 0], ':%sort i #\\d #', { text: '2 A\n1 b\n3 b\n' });
+  await check('b x1\na x1\nc x0\n', [1, 0], ':%sort /x/ u', { text: 'c x0\nb x1\na x1\n' });
+  await check('b3\nb1\na2\n', [1, 0], '/ b RET : % s o r t SPC / / RET', { text: 'a2\nb1\nb3\n' });
+  await check('b\na\n', [1, 0], ':%sort z', { text: 'b\na\n' });
+  assert.match(E.echo, /E475: Invalid argument: z/);
+  await check('b\na\n', [1, 0], ':%sort /a/ z', { text: 'b\na\n' });
+  assert.match(E.echo, /E475: Invalid argument/);
+});
+
+test(':sort compares lines without their CR and keeps each line break', async () => {
+  await check('b\r\na\r\n', [1, 0], ':%sort', { text: 'a\r\nb\r\n' });
+  await check('b\r\na\r\nc', [1, 0], ':%sort!', { text: 'c\r\nb\r\na' });
+  await check('ab\r\na\tb\r\na\r\n', [1, 0], ':%sort', { text: 'a\r\na\tb\r\nab\r\n' });
+  await check('a\r\nb\r\na', [1, 0], ':%sort u', { text: 'a\r\nb' });
+  await check('b\na\r\na\n', [1, 0], ':%sort u', { text: 'a\r\nb\n' });
+  await check('1x\r\n2\r\n', [1, 0], ':%sort /\\d/', { text: '2\r\n1x\r\n' });
+  await check('b\ra\n', [1, 0], ':%sort', { text: 'b\ra\n' });
 });
 
 test(':m and :t keep each line break where the last line has none', async () => {

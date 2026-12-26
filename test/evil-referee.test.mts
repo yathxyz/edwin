@@ -9,6 +9,42 @@ interface More { state?: string; mark?: number; register?: [string, [string, str
 type Row = [text: string, keys: string, expected: string, more?: More];
 
 const CAUSES: Record<string, Row[]> = {
+  'a search offset puts the cursor in or beside the match, and an operator takes the text up to there': [
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET', 'x fo‸o bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · n', 'x foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e + 1 RET · n', 'x foo bar foo‸ baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / s + 1 RET · n', 'x foo bar f‸oo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / b - 1 RET', 'x‸ foo bar foo baz foo⏎'],
+    ['x‸x foo bar foo⏎', '/ f o o / b - 2 RET', 'x‸x foo bar foo⏎'],
+    ['‸x / 7⏎', '/ [ [ : d i g i t : ] / ] / e RET', 'x ‸/ 7⏎'],
+    ['‸foo[ x⏎', ': s / \\ V f o o [ / x ] / RET', '‸x] x⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / + 2 RET · n', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎g⏎‸  h⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎foo⏎g⏎  h⏎', '/ f o o / 1 RET · n · N', 'a⏎  b⏎foo⏎c⏎  d⏎foo⏎‸g⏎  h⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎', '/ f o o / - 1 RET', 'a⏎‸  b⏎foo⏎c⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e RET', 'x foo bar fo‸o baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e RET · N', 'x foo bar foo baz fo‸o⏎'],
+    ['‸a?b foo a?b⏎', '? a \\ ? b ? e RET', 'a?b foo a?‸b⏎'],
+    ['‸x foo bar foo baz foo⏎', '2 / f o o / e RET · n', 'x foo bar foo baz fo‸o⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · / RET', 'x foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · / / RET', 'x foo bar ‸foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · 0 · * · n', '‸x foo bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', 'd / f o o / e RET', '‸ bar foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', 'd / f o o / e RET · .', '‸ baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · d n', 'x fo‸ baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', 'd ? f o o ? e RET', 'x foo bar fo‸ foo⏎'],
+    ['a⏎  ‸b⏎foo⏎c⏎  d⏎', 'd / f o o / + 1 RET', 'a⏎  ‸d⏎'],
+    ['‸x foo bar foo⏎', 'v / f o o / e RET d', '‸ bar foo⏎'],
+  ],
+  'a search offset: Neovim, where n or N of Evil finds the same match again': [
+    ['‸x foo bar foo baz foo⏎', '/ f o o / b - 1 RET · n', 'x foo bar‸ foo baz foo⏎'],
+    ['‸x foo bar foo baz foo⏎', '/ f o o / e RET · n · N', 'x fo‸o bar foo baz foo⏎'],
+    ['x foo bar foo ba‸z foo⏎', '? f o o ? e + 1 RET · n', 'x foo‸ bar foo baz foo⏎'],
+    ['‸a a/b foo a/b⏎', '/ [ / ] / e RET', 'a a‸/b foo a/b⏎'],
+  ],
+  'a search offset: Evil, where Neovim takes the match at the cursor, and for s and b not the character reached': [
+    ['‸foo bar foo baz foo⏎', '/ f o o / e RET', 'foo bar fo‸o baz foo⏎'],
+    ['‸x foo bar foo⏎', 'd / f o o / s + 1 RET', '‸o bar foo⏎'],
+  ],
   'a macro is one undo step, with its count, its repetitions and the macros in it': [
     ['‸abcdef⏎', 'q a x x q · @ a · u', '‸cdef⏎'],
     ['‸abcdefgh⏎', 'q a x q · 3 @ a · u', '‸bcdefgh⏎'],
@@ -28,6 +64,107 @@ const CAUSES: Record<string, Row[]> = {
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u', 'xAz⏎d‸z⏎ef⏎'],
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · u', 'xAz⏎‸cd⏎ef⏎'],
     ['‸xAz⏎cd⏎ef⏎', '" a y $ · j · @ a · y ESC · u · C-r', 'xAz⏎dz‸y⏎ef⏎'],
+  ],
+  'C-o runs the whole of a macro or a repeated change in Normal state, then goes back to inserting': [
+    ['foo ‸bar baz⏎', 'q a x q · i C-o 3 @ a z ESC', 'foo ‸zbaz⏎'],
+    ['foo ‸bar baz⏎', 'q a A y ESC q · 0 · i C-o @ a z ESC', 'foo bar bazy‸zy⏎'],
+    ['‸ab cd ef⏎', 'q a d w q · i C-o @ a z ESC · u', '‸ef⏎'],
+    ['‸abc def ghi⏎', 'q a w x q · 0 · R C-o @ a z ESC', 'abc ‸z ghi⏎'],
+    ['‸abc def ghi⏎', 'q a x q · a C-o @ a z C-o @ a y ESC', 'bz‸ydef ghi⏎'],
+    ['‸abc def ghi⏎', 'q a v e d q · i C-o @ a z ESC', '‸z ghi⏎'],
+    ['‸a b c d⏎e f g h⏎', 'q b x q · q a i C-o @ b y ESC q · j · i C-o @ a z ESC', 'yb c d⏎‸zy f g h⏎'],
+    ['‸abc def⏎', 'q a x q · A C-o @ a z ESC', 'bc de‸z⏎'],
+    ['‸abc def⏎', 'q a A k ESC q · A C-o @ a z ESC', 'abc defkk‸z⏎'],
+    ['‸abc def⏎', 'q a b q · A C-o @ a z ESC', 'abc ‸zdef⏎'],
+  ],
+  'C-o with a macro or a repeated change: one witness': [
+    ['‸abc def ghi⏎', 'x · i C-o 2 . z ESC', '‸z def ghi⏎'], // Neovim; in Evil . does nothing here
+    ['‸abc def ghi⏎', 'A q ESC · 0 · i C-o . z ESC', 'abc def ghiq‸zq⏎'],
+    ['‸abc def ghi⏎', 'q a f z x q · i C-o @ a z ESC', '‸zbc def ghi⏎'], // Evil; Neovim does not insert z
+  ],
+  'C-o works in :norm too, and is over with it': [
+    ['‸abc def⏎', 'q a i C-o x y ESC q · : n o r m SPC @ a RET · x', '‸bc def⏎'],
+    ['‸abc def⏎', 'q a A C-o 0 y ESC q · : n o r m SPC 2 @ a RET', '‸yyyabc def⏎'],
+    ['‸abc def ghi⏎', 'q b d w q · q a i C-o @ b y ESC q · : n o r m SPC @ a RET', '‸y⏎'],
+    ['‸abc def⏎', 'q a i C-o f z y ESC q · : n o r m SPC @ a RET · x', '‸abc def⏎'],
+    ['‸abc def⏎', 'q a i C-o x y ESC q · : n o r m SPC @ a RET · i z ESC', '‸zybc def⏎'],
+  ],
+  'deleted lines go to register 1 also when a register is named': [
+    ['‸one⏎two⏎x⏎y⏎', '" a d d · " 1 p', 'two⏎‸one⏎x⏎y⏎', { register: ['a', ['one\n', 'line']] }],
+    ['‸one⏎two⏎x⏎y⏎', '" a d d · . · " 2 p', 'x⏎‸one⏎y⏎'],
+    ['‸one⏎two⏎x⏎y⏎', '" a y y · j · " A d d · " 1 p', 'one⏎x⏎‸two⏎y⏎', { register: ['a', ['one\ntwo\n', 'line']] }],
+    ['‸one⏎two⏎x⏎y⏎', '" a c c Q ESC · j · " 1 p', 'Q⏎two⏎‸one⏎x⏎y⏎'],
+    ['‸one⏎two⏎x⏎y⏎', 'd d · " + d d · " 2 p', 'x⏎‸one⏎y⏎'],
+    ['‸one⏎two⏎x⏎y⏎', 'd d · " 1 d d · " 2 p', 'x⏎‸two⏎y⏎'],
+    ['‸one⏎two⏎x⏎y⏎', 'd d · " 3 d d · " 1 p', 'x⏎‸two⏎y⏎', { register: ['3', null] }],
+    ['‸one⏎two⏎x⏎y⏎', ': d SPC a RET · " 1 p', 'two⏎‸one⏎x⏎y⏎'],
+    ['‸one⏎two⏎x⏎y⏎', 'C-v j · " a d · " 1 p', 'n‸oe⏎wto⏎x⏎y⏎'],
+    ['‸one⏎two⏎x⏎', '" a v j d · " 1 p', 'w‸one⏎to⏎x⏎'],
+    ['‸one⏎two⏎x⏎', '" _ d d · " 1 p', '‸two⏎x⏎'],
+  ],
+  '~ changes one letter into one letter': [
+    ['‸ß x⏎', '~', 'ẞ‸ x⏎'],
+    ['‸ẞ x⏎', '~', 'ß‸ x⏎'],
+    ['‸straße x⏎', 'g ~ i w', '‸STRAẞE x⏎'],
+    ['‸straße x⏎', 'v e ~', '‸STRAẞE x⏎'],
+    ['‸ß⏎ß⏎', 'C-v j ~', '‸ẞ⏎ẞ⏎'],
+    ['‸ßß x⏎', '2 ~', 'ẞẞ‸ x⏎'],
+    ['‸ﬁx⏎', '~', 'ﬁ‸x⏎'],
+    ['‸ŉx⏎', '~', 'ŉ‸x⏎'],
+    ['‸ᾳx⏎', '~', 'ᾼ‸x⏎'],
+    ['‸𐐨x⏎', '~', '𐐀‸x⏎'],
+  ],
+  'words end where the script changes, for Han, kana and Hangul': [
+    ['‸日本語abc def⏎', 'w', '日本語‸abc def⏎'],
+    ['‸日本語abc def⏎', 'e', '日本‸語abc def⏎'],
+    ['‸日本語abc def⏎', 'd w', '‸abc def⏎'],
+    ['‸カタカナ漢字ひらがな x⏎', 'w · w', 'カタカナ漢字‸ひらがな x⏎'],
+    ['‸ラーメン屋 x⏎', 'd i w', '‸屋 x⏎'],
+    ['‸人々は x⏎', 'w · w', '人々‸は x⏎'],
+    ['‸漢2字 b⏎', 'w', '漢‸2字 b⏎'],
+    ['‸ｱｲｳabc x⏎', 'w', 'ｱｲｳabc ‸x⏎'],
+    ['‸ｱｲｳ漢 x⏎', 'w', 'ｱｲｳ‸漢 x⏎'],
+    ['‸한국어漢字 x⏎', 'w', '한국어‸漢字 x⏎'],
+    ['‸aーb x⏎', 'w', 'a‸ーb x⏎'],
+    ['‸か゛き x⏎', 'w', 'か゛き ‸x⏎'],
+    ['漢é字‸ x⏎', 'b · b', '漢‸é字 x⏎'],
+    ['漢é字 ‸x⏎', 'g e · g e', '漢‸é字 x⏎'],
+    ['‸東京abc語 x⏎', 'c i w Q ESC', '‸Qabc語 x⏎'],
+    ['‸漢字ab x⏎', 'c 2 w Q ESC', '‸Q x⏎'],
+    ['‸漢字かな x⏎', '2 d a w', '‸x⏎'],
+    ['‸漢字かな x⏎', 'v i w i w d', '‸ x⏎'],
+    ['漢字ab‸ x⏎', 'i C-w ESC', '漢‸字 x⏎'],
+    ['‸漢字 かなx⏎', 'W', '漢字 ‸かなx⏎'],
+  ],
+  'words end where the script changes: Evil, where Neovim differs, and the alphabets that stay one kind (Neovim)': [
+    ['‸あーa x⏎', 'w', 'あー‸a x⏎'],
+    ['‸アーあ x⏎', 'w', 'アーあ ‸x⏎'],
+    ['‸々。a x⏎', 'w', '々‸。a x⏎'],
+    ['‸abcабв x⏎', 'w', 'abcабв ‸x⏎'],
+  ],
+  'a letter of two units, or with a combining mark, is one letter of its word': [
+    ['‸𠮷野家 x⏎', 'd i w', '‸ x⏎'],
+    ['‸か́な漢 x⏎', 'd i w', '‸漢 x⏎'],
+    ['‸カﾞナ x⏎', 'd i w', '‸ x⏎'],
+    ['カﾞナ‸ x⏎', 'b', '‸カﾞナ x⏎'],
+    ['‸é́a x⏎', 'd i w', '‸ x⏎'],
+  ],
+  'visual block: r over a tab or a wide letter fills its width, and what stands beside the block keeps its column': [
+    ['‸a⇥b⏎cdefghijkl⏎', 'l C-v r x', 'a‸xxxxxxxb⏎cdefghijkl⏎'],
+    ['‸a漢b⏎cdef⏎', 'l C-v r x', 'a‸xxb⏎cdef⏎'],
+    ['‸a⇥b⏎cd⏎', 'l C-v r 界', 'a‸界界界 b⏎cd⏎'],
+    ['‸abZ⏎abZ⏎', 'C-v j l r 界', '‸界Z⏎界Z⏎'],
+    ['‸abcZ⏎', 'C-v 2 l r 界', '‸界 Z⏎'],
+    ['‸abc⏎x⇥Z⏎abc⏎', '2 l C-v 2 j r 界', 'ab‸界⏎x 界    Z⏎ab界⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j l r x', 'ab‸xxefghijkl⏎a xx    b⏎abxxefghijkl⏎'],
+    ['‸abcdefghijkl⏎a⇥b⏎abcdefghijkl⏎', 'l l C-v j j r x · .', 'ab‸xdefghijkl⏎a x     b⏎abxdefghijkl⏎'],
+    ['‸a⇥b⏎cd⏎', 'l C-v j $ r x', 'a‸xxxxxxxx⏎cx⏎'],
+    ['‸ab⏎⏎abcdefghijkl⏎', 'l C-v j j r x', 'a‸x⏎⏎axcdefghijkl⏎'],
+  ],
+  'visual block: r over a part of a wide letter leaves a blank for the rest (Neovim; Evil counts letters)': [
+    ['‸abcd⏎a漢b⏎abcd⏎', 'l l C-v j j r x', 'ab‸xd⏎a xb⏎abxd⏎'],
+    ['‸abcd⏎a漢b⏎abcd⏎', 'C-v j j l r x', '‸xxcd⏎xx b⏎xxcd⏎'],
   ],
   'a count or a register among the keys of :g … :norm is for one command on one line': [
     ['‸foobar⏎foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x RET', 'obar⏎obar⏎‸obar⏎'],
@@ -52,6 +189,14 @@ const CAUSES: Record<string, Row[]> = {
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
+  ],
+  'C-o : norm goes back to inserting (Neovim; Evil stays in Normal state)': [
+    ['‸abc def⏎', 'A C-o : n o r m SPC x RET z ESC', 'abc de‸z⏎'],
+    ['‸abc def⏎', 'R C-o : n o r m SPC w x RET z ESC', 'abc ‸zf⏎'],
+  ],
+  '@@ runs the macro asked for last, also when it was still empty then': [
+    ['‸abc⏎', '@ b · q b x q · @ @', '‸c⏎'],
+    ['‸abcdef⏎', 'q a x q · @ b · q b x x q · @ @', '‸f⏎'],
   ],
   'visual block: D, X, C and Y take the block': [
     ['a‸a', 'C-v · " A C ESC', '‸a'],
@@ -871,6 +1016,17 @@ test('n with one match, at the end of the line the cursor is on, goes round to i
   assert.match(E.echo, /continuing at TOP/);
   await run(['a‸b', '/ $ RET · N', 'a‸b']);
   assert.match(E.echo, /continuing at BOTTOM/);
+});
+
+test('the pattern and offset of a search stay as typed in the history and the "/ register; a wrong offset moves nothing', async () => {
+  const [seen] = await run(['‸x a/b a/b⏎', '/ a \\ / b / e RET · / b / z RET', '']);
+  assert.equal(seen, 'x a/‸b a/b⏎');
+  assert.match(E.echo, /Invalid search offset: z/);
+  await keys('/ C-g'); assert.deepEqual(Ed.historyFor('vim-search').slice(0, 2), ['b/z', 'a\\/b/e']);
+  await keys(': s / C-r / / - / RET'); assert.equal(E.current.text, 'x - a/b\n', E.echo);
+  // After ? the marks are those of ?, so the same prompt takes it again.
+  const [again] = await run(['a?b a?b ‸z⏎', '? a \\ ? b ? e RET · $ · ? M-p RET', '']);
+  assert.equal(again, 'a?b a?‸b z⏎', E.echo);
 });
 
 /* Read once for each tag, or once more for each count, these take from half a minute to hours. */
