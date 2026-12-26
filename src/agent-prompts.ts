@@ -167,7 +167,7 @@ interface Draft { frame: object; id: string; __print(): string }
 const handles = new WeakMap<object, Map<string, Draft>>(), drafts = new WeakSet<object>(), named = new WeakSet<object>(), MOST = 64;
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
-const label = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 256);
+const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
 const labels = (xs: unknown) => (Array.isArray(xs) ? xs : []).slice(0, MOST)
   .map(t => label(object(t) ? `${t.sid}@${t.epoch ?? 'unbound'}` : t));
 const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);

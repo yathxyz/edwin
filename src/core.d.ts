@@ -3153,6 +3153,7 @@ interface EdDisplayApi {
   parseColor(s: string): [number, number, number, number] | null;
   charWidth(cp: number): number;
   strWidth(s: string): number;
+  cut(s: string, most: number): string;
   clip(s: string, cols: number): string;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
