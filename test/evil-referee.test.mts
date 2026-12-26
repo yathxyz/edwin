@@ -180,6 +180,16 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', 'r z · : g / f o o / n o r m SPC 0 RET · 2 G · .', 'zoo⏎‸zar⏎foo⏎'],
     ['‸foo⏎bar⏎foo⏎', 'r z · : g / b a r / d RET · g g · .', '‸zoo⏎foo⏎'],
   ],
+  'an emoji is a word of its own beside punctuation': [
+    ["‸😀' x⏎", 'w', "😀‸' x⏎"],
+    ["‸😀' x⏎", 'd w', "‸' x⏎"],
+    ["‸😀🎉' x⏎", 'w', "😀🎉‸' x⏎"],
+    ["‸❤️' x⏎", 'w', "❤️‸' x⏎"],
+    ["‸👍🏽' x⏎", 'w', "👍🏽‸' x⏎"],
+    ["‸🇩🇪' x⏎", 'w', "🇩🇪‸' x⏎"],
+    ['.😀‸ x⏎', 'b', '.‸😀 x⏎'],
+    ["‸👨‍👩‍👧' x⏎", 'w', "👨‍👩‍👧‸' x⏎"], // Neovim; Evil stops inside the family
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],

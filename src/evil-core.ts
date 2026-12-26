@@ -1525,17 +1525,19 @@ function cclass(ch: string | undefined, big: boolean) {
 const KANA_MARK = 9, SCRIPTS: [RegExp, number][] = [[/[ー゛゜]/, KANA_MARK], [/[々〇]/, 5], [/[ｦ-ﾟ]/, 1], [/\p{sc=Han}/u, 6],
   [/\p{sc=Hiragana}/u, 7], [/\p{sc=Katakana}/u, 8], [/\p{sc=Hangul}/u, 10]];
 function letterKind(t: EdText, p: number, big: boolean) {
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}]/u; // of a flag too, as its halves are Emoji_Presentation
   const code = t.charCodeAt(p), ch = code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p), kind = cclass(ch, big);
   if (big || code < 0x300 || kind !== 1 && !/[゛゜]/.test(ch!)) return kind;
   return SCRIPTS.find(([re]) => re.test(ch!))?.[1] ?? kind;
 }
 const sameWord = (a: number, b: number) => a === b || a === KANA_MARK && (b === 7 || b === 8) || b === KANA_MARK && (a === 7 || a === 8);
-/* Whether the unit at P belongs to the letter before it: a combining mark, or the second half of a pair. */
+/* Whether the unit at P belongs to the letter before it: a combining mark or a joiner, or the second half of a pair. */
+  if (!big && kind === 2 && code >= 0x2600 && EMOJI.test(ch!)) return 11; // a word of its own, apart from punctuation
 function insideLetter(t: EdText, p: number) {
   const code = t.charCodeAt(p);
   if (code < 0x300 || p === 0 || t.charCodeAt(p - 1) === 10) return false;
   if (code >= 0xdc00 && code < 0xe000) { const lead = t.charCodeAt(p - 1); return lead >= 0xd800 && lead < 0xdc00; }
-  return /^\p{M}/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
+  return /^[\p{M}\u200d]/u.test(code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p)!);
 }
 /* From P toward LIMIT, the end of the run of one kind of letters beside P. */
 function runBoundary(t: EdText, p: number, limit: number, big: boolean) {
