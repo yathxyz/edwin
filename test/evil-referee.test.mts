@@ -187,6 +187,7 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', 'r z · : g / b a r / d RET · g g · .', '‸zoo⏎foo⏎'],
   ],
   'an emoji is a word of its own beside punctuation': [
+    ['‸⌚! x⏎', 'w', '⌚‸! x⏎'],
     ["‸😀' x⏎", 'w', "😀‸' x⏎"],
     ["‸😀' x⏎", 'd w', "‸' x⏎"],
     ["‸😀🎉' x⏎", 'w', "😀🎉‸' x⏎"],
@@ -1192,6 +1193,36 @@ test(':g … :norm says once on how many lines its keys failed, and a refused co
     await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
     assert.equal(E.current.text, text.replace('‸', '').replaceAll('⏎', '\n')); assert.equal(E.echo, said);
   }
+});
+test('a refused edit, a broken command or C-g in the keys of :g … :norm cancels all of it', async () => {
+  ev('(define-command (test-broken) (interactive) (car 1)) (put \'test-broken \'checked-edit-replay #t) (define-key evil-normal-state-map "Q" \'test-broken)');
+  try {
+    for (const [typed, said] of [['R Z', /read-only/], ['x Q', /./], ['x d C-v C-g', /^Quit$/], ['x f C-v C-g', /^Quit$/], ['x " C-v C-g', /^Quit$/], ['x C-v C-g', /^keyboard-quit is not available/]] as const) {
+      await run(['‸ab⏎cd⏎ef⏎', 'x', '']); const b = E.current; b.text = 'ab\ncd\nef\n'; b.pt = 0; Ed.clearUndo(b);
+      if (typed === 'R Z') ev("(put-text-property 4 5 'read-only #t)");
+      await keys(`: g / . / n o r m SPC ${typed} RET`);
+      assert.equal(b.text, 'ab\ncd\nef\n', typed); assert.match(E.echo, said, typed); assert.equal(stateOf(b), 'normal');
+    }
+  } finally { ev('(define-key evil-normal-state-map "Q" #f)'); }
+});
+test('an insertion that a failed key of a macro or of its copies ends, ends in its own buffer', async () => {
+  await run(['‸ab⏎', 'q a i C-r z X ESC q', '']); assert.equal(E.current.text, 'Xab\n');
+  const b = E.current; b.text = 'ab\n'; b.pt = 0; await keys('@ a x'); assert.equal(b.text, 'b\n'); assert.equal(stateOf(b), 'normal');
+  const other = Ed.getBufferCreate('referee-other'); other.text = 'bbb\n';
+  ev(`(define test-calls 0) (define-command (test-leave) (interactive) (set! test-calls (+ test-calls 1)) (when (= test-calls 2) (switch-to-buffer "referee-other") (car 1)))
+    (define-key evil-insert-state-map "C-c z" 'test-leave)`);
+  Ed.setWindowBuffer(other); await keys('i'); Ed.setWindowBuffer(b);
+  b.text = '\n'; b.pt = 0; await keys('3 i a'); await keys('C-c z'); await keys('b ESC');
+  assert.equal(b.text, 'aba\n'); assert.equal(stateOf(b), 'normal'); assert.equal(E.current, other); assert.equal(stateOf(other), 'insert'); assert.equal(other.text, 'bbb\n');
+  await keys('ESC'); Ed.setWindowBuffer(b); Ed.markSaved(other); L.call('kill-buffer', [other]);
+});
+test('a change of case that makes a line longer leaves the other lines to :g, and a count of lines does not hide a failure', async () => {
+  for (const [text, typed, want] of [['ß\r\nab\r\ncd\r\n', '/ ^ [ ß a ]', 'SS\r\nAB\r\nCD\r\n'], ['ß\nab\ncd\n', '/ ^ [ ß a ]', 'SS\nAB\nCD\n']]) {
+    await run(['‸x⏎', 'x', '']); const b = E.current; b.text = text; b.pt = 0;
+    await keys(`: g ${typed} / n o r m SPC g U j RET`); assert.equal(b.text, want, E.echo);
+  }
+  await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d f z RET', '']); assert.equal(E.current.text, 'b\nb\nb\n'); assert.match(E.echo, /^Keys failed on 3 lines/);
+  await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d RET', '']); assert.equal(E.echo, '3 fewer lines');
 });
 test('the : line takes a bracket or a quote as typed: no other half is put after it', async () => {
   ev('(set! electric-pair-enabled #t)');

@@ -6020,8 +6020,8 @@ function nextReplayedKey() {
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
 /* Whether the keys queued after one that failed are typed all the same. */
 const NOTHING_FOUND = /^(user-error|search-failed|(beginning|end)-of-(buffer|line))$/;
-const keepsReplay = (e: unknown) => !!hooks.keepReplay?.(L.isQuit(e) ? 'quit' :
-  e instanceof SchemeError && NOTHING_FOUND.test(e.kind) && !refusals.has(e) ? 'nothing' : 'error');
+const foundNothing = (e: unknown) => e instanceof SchemeError && NOTHING_FOUND.test(e.kind) && !refusals.has(e);
+const keepsReplay = (e: unknown) => !!hooks.keepReplay?.(L.isQuit(e) ? 'quit' : foundNothing(e) ? 'nothing' : 'error');
 /* Keys typed again would keep the input backend waiting until the last one: a macro that runs itself has none. */
 const REPLAY_TURN = 100; // ms
 let keyLoops = 0; // of executeKeys
@@ -6139,7 +6139,9 @@ async function nextKey(opts?: KeyReadOpts) {
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
       if (it.real) inputTurn = performance.now();
-      if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
+      if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it, !!macro);
+      // A command that reads a key takes C-g for the end of itself only.
+      if (it.k === 'C-g' && !opts?.commands && inBufferEditPlan()) L.quit();
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
       return opts?.commands && it.clipboard ? it.clipboard : it.k;
     }
@@ -8148,9 +8150,8 @@ async function executeKeys(keys: string[]) {
       catch (e) {
         const keep = keepsReplay(e);
         if (!replay) reportError(e);
-        else if (replay.failed || endReplay || !(e instanceof SchemeError) || refusals.has(e)) throw e;
-        else if (L.isQuit(e)) { if (!L.isQuietQuit(e)) throw e; } // a quiet one: the keys ended within a command
-        else if (!keep) { replay.failedLines++; replay.failure ??= errorText(e); }
+        else if (replay.failed || endReplay || !(L.isQuit(e) ? L.isQuietQuit(e) : foundNothing(e))) throw e;
+        else if (!keep && !L.isQuit(e)) { replay.failedLines++; replay.failure ??= errorText(e); }
         if (keep) continue;
         while (queue.length && queue[0].k !== SENTINEL) queue.shift();
       }

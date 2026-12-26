@@ -1674,7 +1674,7 @@ interface EdHooks {
   /* Host-only command bound to the displayed debugger target at input ingress. */
   bindDebuggerCommand?: (def: SchemeValue, b: EdBuffer, event?: EdQueuedKey) => (() => SchemeValue | Promise<SchemeValue>) | undefined;
   bindDebuggerClose?: (b: EdBuffer, origin: object | undefined) => EdDebuggerClose | undefined;
-  recordKey?: ((it: EdQueuedKey) => void) | null;
+  recordKey?: ((it: EdQueuedKey, ofMacro?: boolean) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   /* Bound checked language writes to the initiating display before any command hooks run. */
   beginWorkspaceCommand?: () => (() => void) | undefined;

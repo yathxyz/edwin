@@ -215,7 +215,19 @@ The line breaks stay too: a line that keeps its breaks is still the line that :g
                  (loop to cuts (cons (vector from to (substring text i (- to beg))) edits)))))))))
 
 (define (text--replacement-edits beg end text)
-  (if (= (string-length text) (- end beg)) (text--same-length-edits beg end text) (list (vector beg end text))))
+  "Edits that put TEXT in place of the text from BEG to END: line by line when it has as many, as ß grows to SS."
+  (define (content line) (if (string-suffix? "\r" line) (substring line 0 (- (string-length line) 1)) line))
+  (if (= (string-length text) (- end beg)) (text--same-length-edits beg end text)
+      (let ((old (string-split (buffer-substring beg end) "\n")) (new (string-split text "\n")))
+        (if (or (null? (cdr old)) (not (= (length old) (length new)))) (list (vector beg end text))
+            (let loop ((beg beg) (old old) (new new) (edits '()))
+              (if (null? old) (apply append (reverse edits))
+                  (let* ((from (car old)) (to (car new)) (end (+ beg (string-length from))) (next (+ end 1)))
+                    (loop next (cdr old) (cdr new)
+                          (cond ((string=? from to) edits)
+                                ((and (string-suffix? "\r" from) (string-suffix? "\r" to))
+                                 (cons (text--replacement-edits beg (- end 1) (content to)) edits))
+                                (else (cons (text--replacement-edits beg end to) edits)))))))))))
 
 (define (case--region start end convert #!optional place)
   (call-with-checked-text-write

@@ -16,7 +16,7 @@
   your own takes them when its `interactive` form asks for lines or the region, or after `(put 'NAME 'evil-ex-address 'lines)`.
 - `:g/…/norm` goes on with the next line when a key fails, as `:%norm` does, and says at the end on how many lines keys failed. One such
   line cancelled everything. Keys that end within a command, as in `:g/a/norm x3d`, cancelled everything too, without a word; now only that
-  command is dropped. `C-g` still cancels all of it.
+  command is dropped. `C-g`, a refused edit or a broken command still cancels all of it.
 - `:g/…/norm` takes `m`, `R`, `gi`, `o` and `O` with a count, and `I` and `A` on a Visual block. It keeps a blank at the end of the keys, and
   `v$d` and a block with `$` reach the end of the line.
 - `:g/…/norm` and `:%norm` no longer skip a line whose text an earlier line's keys changed, as `gUj` does. `:g` starts each line in its
@@ -27,6 +27,7 @@
 - An insertion with a count is repeated whole also when a key in it found nothing, as `C-r` with an empty register does. `.` over such an
   insertion no longer stays in Insert state.
 - `w`, `b` and `e` stop between an emoji and punctuation.
+- A macro that fails while it inserts text ends in Normal state, as in Evil. The keys typed after it became text.
 
 ## 0.35.0
 

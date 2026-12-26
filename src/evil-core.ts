@@ -1152,9 +1152,9 @@ function textToKeys(text: string) {
 // Keys that . types again are not recorded as a new change; those of a macro or :normal are. Publish a count
 // or register override only if their completed change would qualify for dot.
 let repeating: { dot: EvilDot; keys: string[]; read: number } | null = null;
-let typedAgain = false; // the last key, by . or a counted insertion
-H.recordKey = it => {
-  typedAgain = !!it.again;
+let typedAgain = false, ofMacro = false; // the last key: by . or a counted insertion, by a macro
+H.recordKey = (it, macro = false) => {
+  typedAgain = !!it.again; ofMacro = macro;
   if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
   if (E.dotCand && !it.again && !typedRuns.length) E.dotCand.keys.push(it.k);
@@ -1421,9 +1421,10 @@ H.postCommand = (def, b, failed) => {
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) { b.marks['.'] = b.pt; recordChange(b); }
   b._lastVer = b.ver;
   settleOneShot(def, b);
-  // An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed.
-  if (failed && !kept && typedAgain && !typedRuns.length)
-    if (H.inSession!(E.current)) Ed.unreadKeys(['ESC']); else endInsertion();
+  // An insertion that is typed again ends with ESC, also when its other keys are gone after one that failed. So does one
+  // that a macro began, as in Evil.
+  if (failed && !kept && (typedAgain || ofMacro) && !typedRuns.length)
+    if (H.inSession!(E.current) && (!E.ins || E.ins.buffer === E.current)) Ed.unreadKeys(['ESC']); else endInsertion();
   kept = false;
   // Nor does a failure in the keys of a macro run by Insert C-o leave Normal state on.
   if (failed && typedRuns.length) { typedRuns.length = 1; Ed.unreadKeys([INSERT_AGAIN]); }
@@ -1657,7 +1658,7 @@ const KANA_MARK = 9, SCRIPTS: [RegExp, number][] = [[/[ー゛゜]/, KANA_MARK], 
   [/\p{sc=Hiragana}/u, 7], [/\p{sc=Katakana}/u, 8], [/\p{sc=Hangul}/u, 10]];
 function letterKind(t: EdText, p: number, big: boolean) {
   const code = t.charCodeAt(p), ch = code >= 0xd800 && code < 0xdc00 ? t.slice(p, p + 2) : t.at(p), kind = cclass(ch, big);
-  if (!big && kind === 2 && code >= 0x2600 && EMOJI.test(ch!)) return 11; // a word of its own, apart from punctuation
+  if (!big && kind === 2 && code >= 0x100 && EMOJI.test(ch!)) return 11; // a word of its own, apart from punctuation
   if (big || code < 0x300 || kind !== 1 && !/[゛゜]/.test(ch!)) return kind;
   return SCRIPTS.find(([re]) => re.test(ch!))?.[1] ?? kind;
 }

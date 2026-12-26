@@ -239,14 +239,13 @@
          (before (and (not outer) (ex--physical-end-line))))
     (ex--output output
                 (lambda () (call-with-buffer-edit-plan!
-                            (lambda () (if plain-delete? (ex--delete-global targets)
-                                           (ex--run-global targets command))))))
-    (unless outer
-      (let ((printed (vector-ref output 0)))
-        (if (pair? printed) (ex--publish-lines printed)
-            (let ((removed (- before (ex--physical-end-line))))
-              (when (> removed 2)
-                (after-buffer-edit! (lambda () (message "~a fewer lines" removed))))))))))
+                            (lambda ()
+                              (if plain-delete? (ex--delete-global targets) (ex--run-global targets command))
+                              ;; Said here, so that on how many lines keys failed is said after it.
+                              (unless (or outer (pair? (vector-ref output 0)))
+                                (let ((removed (- before (ex--physical-end-line))))
+                                  (when (> removed 2) (message "~a fewer lines" removed))))))))
+    (unless (or outer (null? (vector-ref output 0))) (ex--publish-lines (vector-ref output 0)))))
 
 (define (ex--read-global targets command addressed? motion?)
   (let ((last (vector-ref (car targets) 0)))
