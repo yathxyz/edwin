@@ -3308,18 +3308,18 @@ function openEditPlan(handler = false) {
   const yanks = yankState(b);
   if (yanks !== E) privateYanks.set(draft, yanks);
   const saved = [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
-    E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast] as const;
+    E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast, E.oneShot] as const;
   const event = L.get('last-command-event');
   yanks.registers = { ...yanks.registers };
   yanks.killRing = yanks.killRing.slice(); E.ins = null;
-  E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null;
+  E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null; E.oneShot = 0;
   editReplay = d; E.current = draft;
   const close = () => {
     if (editReplay !== d) return;
     editReplay = outer;
     if (E.current === draft) E.current = b;
     [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
-      E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast] = saved;
+      E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand, E.dotLast, E.oneShot] = saved;
     L.set('last-command-event', event);
   };
   return {

@@ -35,7 +35,13 @@ const CAUSES: Record<string, Row[]> = {
     ['‸a b c d⏎a b c d⏎', ': g / a / n o r m SPC 3 l x RET', 'a bc d⏎a b‸c d⏎'],
     ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC " a x l x RET', 'obar⏎o‸bar⏎', { register: ['a', ['f', 'char']] }],
   ],
+  'a count or a register that :norm leaves without a command is forgotten': [
+    ['‸foobar⏎foobar⏎', ': % n o r m SPC 2 x 3 RET', 'obar⏎‸obar⏎'],
+    ['‸foobar⏎foobar⏎', ': g / f o o / n o r m SPC 2 x 3 RET', 'obar⏎‸obar⏎'],
+    ['‸foobar⏎foobar⏎', ': n o r m SPC 2 x " a 3 RET · x', '‸bar⏎foobar⏎', { register: ['a', null] }],
+  ],
   '. repeats the change :g typed with :norm': [
+    ['‸abcd⏎fooXYZ⏎', 'r Z i C-o : g / ^ f o o / n o r m SPC x . RET ESC', 'Zbcd⏎‸oXYZ⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC x RET · g g · .', '‸o⏎bar⏎oo⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC 2 x RET · 2 G · .', 'o⏎‸r⏎o⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC v l d RET · 2 G · .', 'o⏎‸r⏎o⏎'],
@@ -842,7 +848,7 @@ test('the keys of :g … :norm do on each line what they do when typed there', a
     ['2ihi\x1bx'], ['3Aq\x1b'], ['2rz'], ['3~'], ['g~2w'], ['2gUw'], ['c2wX\x1bx'], ['2cwX\x1bx'], ['2J'], ['J'], ['2>>'], ['>2>'],
     ['2fc'], ['d2f x'], ['2t x'], ['2f 3;x'], ['5|x'], ['3wx'], ['3w2bx'], ['0x'], ['20|x'], ['v2ld'], ['v2l"ad'], ['V"ay'], ['wv2wd'], ['2wdiw'], ['2wdiw.'],
     ['fc"zP'], ['3"zp'], ['"zyl3p'], ['w2\x01'], ['w3\x18x'], ['2yy'], ['"a2yy"aP'], ['D'], ['w2D'], ['2C!\x1b'], ['3clz\x1bx'], ['S!\x1b'], ['2X'], ['5l2X'],
-    ['fcdi('], ['2w"adib"aP'], ['"_2dwx'], ['g_x'], ['3w2gex'], ['3u'], ['2x\x1bx'], ['2\x1bx'], ['"a\x1bx'],
+    ['fcdi('], ['2w"adib"aP'], ['"_2dwx'], ['g_x'], ['3w2gex'], ['2x3'], ['x3'], ['x"a'], ['2x"a3'], ['3u'], ['2x\x1bx'], ['2\x1bx'], ['"a\x1bx'],
   ] as [string, string?][]) {
     MACRO = macro;
     const typedText = await start(), marks: Edwin[] = [];
