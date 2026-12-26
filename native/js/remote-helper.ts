@@ -100,10 +100,16 @@ def file_hash(stream):
     stream.seek(0)
     return digest.hexdigest()
 
-def path_proof(path, target, permission_proof):
+def trace_digest(trace):
+    return hashlib.sha256(json.dumps(trace).encode('ascii')).hexdigest()
+
+@contextmanager
+def walk(path, permission_proof, new=False):
     # Bind every traversed directory and symlink, including links in the parent and
     # the parent of an absent leaf. Directory ctime changes when we stage a sibling;
     # bind its identity and access policy, not its unrelated children.
+    # With NEW, stop at the first missing directory: the entry is then where it belongs,
+    # and the last value names it and what follows it. Otherwise that list is empty.
     endpoint = os.environ.get('SSH_CONNECTION', '').split()
     if len(endpoint) != 4:
         raise ValueError('Cannot verify SSH server endpoint')
@@ -113,9 +119,12 @@ def path_proof(path, target, permission_proof):
     parts = deque(path.split('/')[1:])
     fd = os.open('/', DIR)
     links = 0
+    linked = 0  # how many of the next parts come from a symlink's text
     try:
         while parts:
             name = parts.popleft()
+            from_link = linked > 0
+            linked = max(0, linked - 1)
             if not name and parts:
                 continue
             name = name or '.'
@@ -136,18 +145,88 @@ def path_proof(path, target, permission_proof):
                     root = os.open('/', DIR)
                     os.close(fd)
                     fd = root
-                parts.extendleft(reversed(link.split('/')))
+                text = link.split('/')
+                parts.extendleft(reversed(text))
+                linked += len(text)
             elif parts:
+                if st is None and new:
+                    rest = [name] + [part for part in parts if part not in ('', '.')]
+                    # Only what the path itself spells is made, never the target of a dangling link.
+                    if from_link or '..' in rest or parts[-1] in ('', '.'):
+                        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+                    yield trace, entry, rest
+                    return
                 child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
             else:
-                if target.key != entry.key:
-                    raise ValueError('SSH file alias changed')
-                return hashlib.sha256(json.dumps(trace).encode('ascii')).hexdigest()
+                yield trace, entry, []
+                return
         raise ValueError('Invalid SSH file path')
     finally:
         os.close(fd)
+
+def path_proof(path, target, permission_proof):
+    with walk(path, permission_proof) as (trace, entry, _):
+        if target.key != entry.key:
+            raise ValueError('SSH file alias changed')
+        return trace_digest(trace)
+
+def missing_directory(path):
+    try:
+        os.close(os.open(os.path.dirname(path), DIR))
+        return False
+    except FileNotFoundError:
+        return True
+
+def missing_receipt(trace, permission_proof):
+    # A new file whose directory does not exist. Its route ends at the last directory that does.
+    return dict(token=None, route=trace_digest(trace), identity=None, digest=None, links=0,
+                readOnly=False, permissionProof=permission_proof, missing=len(trace))
+
+def new_file(path, route, depth, make):
+    # The receipt now of a file that had a missing_receipt, with MAKE after making its directories.
+    if not isinstance(route, str) or type(depth) is not int or depth < 2 or type(make) is not bool:
+        raise ValueError('Invalid receipt of a new SSH file')
+    permission_proof = has_access_metadata()
+
+    def check(trace):
+        # What was missing may exist by now, but only as plain directories below the same place.
+        if trace_digest(trace[:depth]) != route or any(len(step) != 6 for step in trace[depth:]):
+            raise ValueError('SSH destination changed; revisit its source')
+
+    if make:
+        with walk(path, permission_proof, True) as (trace, entry, rest):
+            check(trace)
+            fd = os.dup(entry.fd)
+            try:
+                for name in rest[:-1]:
+                    try:
+                        os.mkdir(name, dir_fd=fd)
+                        os.fsync(fd)
+                    except FileExistsError:
+                        pass  # the next walk looks at what it is
+                    child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+            finally:
+                os.close(fd)
+    with walk(path, permission_proof, True) as (trace, _, rest):
+        check(trace)
+        if rest:
+            return missing_receipt(trace, permission_proof)
+        now = trace_digest(trace)
+    rev = probe(path, [])
+    if rev['route'] != now:
+        raise ValueError('SSH destination changed; revisit its source')
+    return rev
+
+def probe_missing(path):
+    permission_proof = has_access_metadata()
+    with walk(path, permission_proof, True) as (trace, _, rest):
+        if not rest:
+            raise ValueError('SSH file path changed while reading')
+        return missing_receipt(trace, permission_proof)
 
 def receipt(path, target, st, digest):
     permission_proof = has_access_metadata()
@@ -189,6 +268,8 @@ def file_location(path, args, edit):
     return locate_match(path, *args[:2]) if len(args) == 3 else locate(path)
 
 def probe(path, args):
+    if not args and missing_directory(path):
+        return probe_missing(path)
     edit = edit_match(args)
     with file_location(path, args, edit) as target:
         st = target.info()
@@ -424,7 +505,7 @@ def recheck_write(path, target, current, auto, permit, exclude):
         rev = latest.token(st)
         if rev != current or latest.key != target.key:
             return dict(conflict=rev)
-        if exclude is not None:
+        if exclude is not None and not missing_directory(exclude):
             with locate(exclude) as source:
                 a, b = source.info(), latest.info()
                 if source.key == latest.key or a and b and inode(a) == inode(b):
@@ -994,6 +1075,9 @@ signal.signal(signal.SIGTERM, interrupted)
 
 def main():
     if op == 'read':
+        if not args and missing_directory(path):
+            reply(dict(receipt=probe_missing(path), size=0))
+            return
         match = len(args) == 3
         edit = edit_match(args)
         listed = not edit and len(args) == 1 and isinstance(args[0], dict)
@@ -1043,6 +1127,8 @@ def main():
                     raise ValueError('SSH file path changed while reading')
     elif op == 'file-receipt':
         reply(probe(path, args))
+    elif op == 'new-file':
+        reply(new_file(path, *args))
     elif op == 'preview':
         data, capped = preview(path)
         reply(dict(size=len(data) if data is not None else 0, capped=capped, found=data is not None))

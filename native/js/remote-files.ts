@@ -22,6 +22,8 @@ interface RemoteStat { token: Version; dir: boolean }
 interface Receipt {
   route: string; token: Version; identity: string | null; digest: string | null; links: number;
   readOnly: boolean; permissionProof: boolean;
+  /** A new file whose directory does not exist: how many steps of the way to it do, which are what ROUTE stands for. */
+  missing?: number;
 }
 interface GrepProof { route: string; digest: string }
 type GrepGuard = GrepProof & { root: string; key: string; token: string };
@@ -39,6 +41,7 @@ function validReceipt(v: unknown): v is Receipt {
   if (!v || typeof v !== 'object') return false;
   const r = v as Receipt;
   return hash(r.route) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
+    (r.missing === undefined || r.token === null && Number.isSafeInteger(r.missing) && r.missing > 1) &&
     (r.token === null ? r.digest === null && r.identity === null && r.links === 0 && !r.readOnly
       : typeof r.token === 'string' && !!r.token && typeof r.identity === 'string' && !!r.identity && r.links > 0 && hash(r.digest));
 }
@@ -46,7 +49,7 @@ function validGrepProof(v: unknown): v is GrepProof {
   return !!v && typeof v === 'object' && 'route' in v && hash(v.route) && 'digest' in v && hash(v.digest);
 }
 const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
-  a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
+  a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof && a.missing === b.missing;
 const states = new WeakMap<EdBuffer, State>();
 const DISCONNECTED = 'SSH disconnected', AUTO_FAILED = 'SSH auto-save failed';
 const connections = new Map<string, Connection>();
@@ -423,7 +426,8 @@ async function open(name: string, display: boolean, background: boolean,
     const show = destination.current();
     if (show) {
       Ed.setWindowBuffer(b);
-      if (r.receipt.token === null) Ed.message('(New remote file)');
+      if (r.receipt.missing) Ed.message(`(New remote file; the directory ${Stack.displayPath(parent(name))} does not exist yet, so there is no recovery copy)`);
+      else if (r.receipt.token === null) Ed.message('(New remote file)');
       if (background) Ed.runHookSafely('window-configuration-change-hook', []);
     }
     const notice = Ed.fileNotice(b);
@@ -466,13 +470,19 @@ function armAutoSave(b: EdBuffer, s: State, wait = 1) {
     s.timer = undefined;
     if (states.get(b) !== s || b.file !== s.name || !E.buffers.includes(b) || !b.modified) return;
     if (s.saving || s.autoJob) { armAutoSave(b, s); return; }
-    if (!s.auto) {
-      const a = address(s.name), suffix = crypto.randomUUID();
-      s.auto = `${parent(s.name).replace(/\/$/, '')}/#${a.path.split('/').pop()}.${suffix}#`;
-      s.autoToken = null;
-    }
-    const path = s.auto;
     const job = s.autoJob = remoteJob(`Recovering ${printable(s.name)}`, b, false, async ctx => {
+      if (s.receipt.missing) {
+        // The copy belongs beside the file. After the next edit we look again whether it can.
+        const { receipt } = s, now = await currentReceipt(ctx, s.name, pinnedRoute(s.name), receipt);
+        if (now.missing || s.receipt !== receipt) return;
+        if (now.token === null) s.receipt = now;
+      }
+      if (!s.auto) {
+        const a = address(s.name), suffix = crypto.randomUUID();
+        s.auto = `${parent(s.name).replace(/\/$/, '')}/#${a.path.split('/').pop()}.${suffix}#`;
+        s.autoToken = null;
+      }
+      const path = s.auto;
       let input: number | undefined;
       const sent: CopySent = { rope: b.rope.fork(), format: b.fileFormat };
       try {
@@ -538,6 +548,16 @@ async function fileReceipt(ctx: EdJobContext, name: string, check: () => void, a
   if (!validReceipt(meta)) return signal('file-error', 'Invalid SSH file receipt');
   check(); return meta;
 }
+/* The receipt now of a file that had receipt OLD. A new file whose directory was missing stays one when somebody
+   has made the directory; the host checks that it is still on the way that was seen. */
+async function currentReceipt(ctx: EdJobContext, name: string, check: () => void, old: Receipt | undefined, make = false) {
+  if (!old?.missing) return fileReceipt(ctx, name, check);
+  const { meta } = await request<Receipt>(ctx, name, 'new-file', [old.route, old.missing, make], null, undefined, check);
+  if (!validReceipt(meta)) return signal('file-error', 'Invalid SSH file receipt');
+  check(); return meta;
+}
+/* Is the file as it was at receipt A, where B is its currentReceipt? */
+const unchangedSince = (a: Receipt, b: Receipt) => a.missing ? b.token === null : sameReceipt(a, b);
 function requireWriteReceipt(name: string, receipt: Receipt) {
   if (!receipt.permissionProof)
     signal('file-error', `${printable(name)}: cannot verify SSH file ACLs or security attributes; Python xattr APIs unavailable on the SSH host`);
@@ -663,7 +683,8 @@ function pinVisit(b: EdBuffer, name: string) {
     } };
 }
 function checkLocation(name: string, old: Receipt, now: Receipt) {
-  if (old.route && old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
+  // A missing directory: the question names it, and the save makes it where this receipt saw it missing.
+  if (!old.missing && !now.missing && old.route && old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
     signal('file-error', `${printable(name)}: SSH file identity changed; revisit its source`);
 }
 async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
@@ -672,13 +693,14 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
   const visit = pinVisit(b, name), { old } = visit, same = old?.name === name ? old : undefined;
   const validate = () => { life.check(); visit.check(); };
   validate();
-  const rev = await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, validate));
+  const rev = await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => currentReceipt(ctx, name, validate, same?.receipt));
   requireWriteReceipt(name, rev);
   if (same) checkLocation(name, same.receipt, rev);
   if (rev.links > 1) return signal('file-error', `${printable(name)}: refusing to replace a multiply linked SSH file`);
-  const changed = same ? !sameReceipt(same.receipt, rev) : rev.token !== null;
+  const changed = same ? !unchangedSince(same.receipt, rev) : rev.token !== null;
   const reason = [changed ? same ? 'changed on disk' : 'already exists' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
-  const question = reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
+  const question = rev.missing ? `The directory ${Stack.displayPath(parent(name))} does not exist; make it and save ${bufferLabel(name)}?`
+    : reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
   const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
   return { question, commit(check) {
     const ver = b.ver, dirty = b.dirtyGeneration, format = b.fileFormat;
@@ -695,7 +717,10 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
       if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
       if (old) old.saving = true;
       try {
-        const receipt = await saveChecked(ctx, name, b.rope.fork(), format, rev, backup, dispatch, same);
+        const to = rev.missing ? await currentReceipt(ctx, name, dispatch, rev, true) : rev;
+        if (rev.missing && (to.missing || to.token !== null))
+          return signal('file-error', `${printable(name)}: appeared on disk before it was saved; disk contents kept`);
+        const receipt = await saveChecked(ctx, name, b.rope.fork(), format, to, backup, dispatch, same);
         if (visit.current()) {
           b.file = name;
           const s = same ?? use(b, name, { receipt });
@@ -722,7 +747,11 @@ async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life
   const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
   check();
   if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-  if (old.receipt.route && old.receipt.route !== r.receipt.route) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
+  const moved = old.receipt.missing
+    ? !sameReceipt(r.receipt, await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => currentReceipt(ctx, name, check, old.receipt)))
+    : old.receipt.route && old.receipt.route !== r.receipt.route;
+  check();
+  if (moved) return signal('file-error', `${printable(name)}: SSH destination changed; revisit its source`);
   return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
     const now = await fileReceipt(ctx, name, check);
     check();
@@ -750,15 +779,15 @@ async function transfer(op: string, src: string, dst: string, listed?: EdListedF
 /* Buffers follow the file or directory that is renamed, as they do on this machine. */
 async function rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
   const from = src.replace(/\/+$/, ''), affected = (name: string) => name === from || name.startsWith(from + '/');
-  const check = (b: EdBuffer, name: string, route = pinnedRoute(name)) =>
-    Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => fileReceipt(ctx, name, route)));
+  const check = (b: EdBuffer, name: string, old?: Receipt, route = pinnedRoute(name)) =>
+    Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, false, ctx => currentReceipt(ctx, name, route, old)));
   // The rename changes a file's version itself: what others changed before can only be seen now.
   const unchanged = new Set<Receipt>();
   for (const b of [...E.buffers]) {
     const s = states.get(b);
     if (!s || b.file !== s.name || !affected(s.name)) continue;
     const { name, receipt } = s;
-    try { if (sameReceipt(await check(b, name), receipt)) unchanged.add(receipt); }
+    try { if (unchangedSince(receipt, await check(b, name, receipt))) unchanged.add(receipt); }
     catch (e) { if (L.isQuit(e)) throw e; }
   }
   const to = await transfer('rename', src, dst, listed, register) as string, { authority } = address(src), moved: [b: EdBuffer, s: State][] = [];
@@ -777,9 +806,10 @@ async function rename(src: string, dst: string, listed?: EdListedFile, register?
       const now = await check(b, name);
       // What this buffer has not seen is asked about at the save.
       if (s.receipt === old && s.name === name)
-        s.receipt = unchanged.has(old) && now.identity === old.identity && now.digest === old.digest ? now : { ...old, route: now.route };
+        s.receipt = unchanged.has(old) && now.identity === old.identity && now.digest === old.digest ? now
+          : now.missing && old.token !== null ? { ...old, route: '' } : { ...old, route: now.route, missing: now.missing };
     } catch (e) {
-      if (s.receipt === old && s.name === name) s.receipt = { ...old, route: '' }; // Not known, so the next save asks.
+      if (s.receipt === old && s.name === name) s.receipt = { ...old, route: '', missing: undefined }; // Not known, so the next save asks.
       Ed.message(`${printable(name)} moved, but could not be checked: ${Ed.errorText(e)}`);
     }
   }
@@ -833,9 +863,11 @@ const fs: EdRemoteFiles = {
       revision: r.token,
       binding: JSON.stringify([r.route, r.identity, r.digest, r.links, r.readOnly, r.permissionProof]),
     });
+    const old = visit.old!.receipt;
     return {
-      baseline: receipt(visit.old!.receipt),
-      read: () => lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, check)).then(receipt),
+      baseline: receipt(old),
+      read: () => lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => currentReceipt(ctx, name, check, old))
+        .then(now => receipt(unchangedSince(old, now) ? old : now)),
     };
   },
   pinDirectory(name) {
@@ -912,9 +944,13 @@ const fs: EdRemoteFiles = {
   async exists(name) { return (await stat(name)).token !== null; },
   async verify(b) {
     const s = states.get(b), name = b.file!, check = pinnedRoute(name);
-    const r = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
-    const ok = !!s && states.get(b) === s && b.file === s.name && sameReceipt(s.receipt, r);
+    const r = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => currentReceipt(ctx, name, check, s?.receipt)));
+    const ok = !!s && states.get(b) === s && b.file === s.name && unchangedSince(s.receipt, r);
     if (s) s.mark = ok ? undefined : 'SSH file changed';
+    if (ok && s.receipt.missing && !r.missing) {
+      s.receipt = r;
+      if (b.modified) armAutoSave(b, s); // It has no recovery copy yet.
+    }
     return ok;
   },
   async writeRegion(name, b, from, to) {
@@ -925,6 +961,7 @@ const fs: EdRemoteFiles = {
         signal('file-error', 'Buffer changed before SSH region write');
     };
     const rev = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
+    if (rev.missing) return signal('file-error', `No such directory: ${printable(parent(name))}`);
     requireWriteReceipt(name, rev);
     const source = visit.old?.authority === address(name).authority ? visit.old : undefined;
     if (source && rev.identity !== null && rev.identity === source.receipt.identity)
