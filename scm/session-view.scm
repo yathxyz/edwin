@@ -235,7 +235,7 @@
 ;; Scroll so that the line of AT, with up to three more under it, is seen in the windows of S, and what is from FROM on if
 ;; there is room. ROWS: how many a window will have. AGAIN? places it anew, with no empty rows under the end.
 (define (ss-see! s from at #!optional rows again?)
-  (let ((here (selected-window)) (line line-number-at-pos))
+  (let ((here (selected-window)) (buffer (current-buffer)) (line line-number-at-pos))
     (for-each
      (lambda (w)
        (unless (eq? w here) (select-window w))
@@ -246,7 +246,7 @@
            (when new
              (window-text-start (capture-buffer-edit-target) (save-excursion (goto-char (point-min)) (forward-line (- (max 1 (min from new (- end rows -1))) 1)) (point)))))))
      (ss-windows s))
-    (unless (eq? here (selected-window)) (select-window here))))
+    (unless (eq? here (selected-window)) (select-window here) (set-buffer buffer))))
 ;; What every view gets: under the hit the search is on, the words it was found by when its own lines do not have them;
 ;; and the place a fork would start, with all that the new session would not have dimmed.
 (define (session--marks s width items)
