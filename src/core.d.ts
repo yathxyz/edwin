@@ -260,7 +260,7 @@ interface SchemeWeakTable extends Map<SchemeValue, SchemeValue> {}
 /* A compile-time scope: names to frame slots, macros, the parent scope. */
 interface SchemeScope {
   parent: SchemeScope | null;
-  /* the names bound before in the same frame, by the same let* */
+  /* the names bound before in the same frame */
   before: SchemeScope | null;
   /* keys are identifiers (symbols and aliases) */
   names: Map<SchemeValue, number>;
@@ -270,9 +270,8 @@ interface SchemeScope {
 }
 /* A macro: syntax-rules (literals, rules) or a procedural transformer. */
 type SchemeMacro =
-  | { kind: 'rules'; marker?: SchemeSym | SchemeAlias; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue, repeats?: Map<SchemeValue, (SchemeSym | SchemeAlias)[]>][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
-  /* LAZY: the compiled transformer expression, evaluated into PROC on first use */
-  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
+  | { kind: 'rules'; marker?: SchemeSym | SchemeAlias; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue, repeats?: Map<SchemeValue, (SchemeSym | SchemeAlias)[]>][]; scope: SchemeScope | null; src?: SchemeValue; loc?: SchemePlainLoc }
+  | { kind: 'proc'; proc: SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
 /* An object the editor gives Scheme: prints itself, names its type for the predicates. */
 interface SchemeForeign {
   __print(): string;

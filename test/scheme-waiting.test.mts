@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshFrame } from './frame-runtime.mts';
 
-const ALL = '(3 (2 5 7 7) 7 3 (2 7) (#f 2 #f 2 3 4) (2 1) ((9 y) 9 2) (8 6 6) (1 2 3 4) (1 1 #t (5 5)))';
+const ALL = '(3 (2 5 7 7) 7 3 (2 7) (#f 2 #f 2 3 4) (2 1) ((9 y) 9 2) (8 6 6) (1 2 3 4) (1 1 #t (5 5)) (7 #f 1 #f) (1 9 8 8) (6 6))';
 type Runtime = any; // any: Edwin's core (src) is outside this program's types
 
 for (const mode of ['direct', 'gen'] as const) test(`${mode}: a lambda in a let* binding sees what a name was before it is bound again`, async () => {
@@ -28,8 +28,17 @@ for (const mode of ['direct', 'gen'] as const) test(`${mode}: a lambda in a let*
     (define (local-rules) (let* ((x 1) (d (begin (define-syntax read-x (syntax-rules () ((_) x))) 0)) (x 2)) (read-x)))
     (define (both-places) (let* ((early (the-environment)) (late (the-environment))) (eval '(define extra 9) early) (environment-bound? late 'extra)))
     (define (put-again) (let* ((x 1) (f (lambda () x)) (here (the-environment))) (environment-define here 'x 5) (list (f) x)))
+    (define (place n) (let* ((x n) (here (the-environment))) here))
+    (define (apart) (let ((one (place 1)) (two (place 2)))
+      (environment-define one 'fresh 7) (eval '(define abs 5) one)
+      (list (eval 'fresh one) (environment-bound? two 'fresh) (eval '(abs -1) two) (environment-bound? (place 3) 'fresh))))
+    (define (over-macro) (let* ((x 1) (old (lambda () x)) (d (begin (define-macro (x) 2) 0)) (e (the-environment)) (g (the-environment)))
+      (environment-define e 'x 9) (let ((then (eval 'x g))) (eval '(define x 8) g) (list (old) then (eval 'x g) (environment-lookup e 'x)))))
+    (define (macro-sees) (define-syntax get (syntax-rules () ((_) given))) (define here (the-environment))
+      (environment-define here 'given 6)
+      (list (eval '(get) here) (eval '(let ((y 1)) (define-syntax again (syntax-rules () ((_) (get)))) (again)) here)))
     (define seen #f)
-    (define (all) (format #f "~s" (list (after 1) (earlier 2) (global) (twice 1) (by-macro 2) (later-name) (in-rules 1) (defined) (assigned 1) (thrice 1) (list (local-macro) (local-rules) (both-places) (put-again)))))
+    (define (all) (format #f "~s" (list (after 1) (earlier 2) (global) (twice 1) (by-macro 2) (later-name) (in-rules 1) (defined) (assigned 1) (thrice 1) (list (local-macro) (local-rules) (both-places) (put-again)) (apart) (over-macro) (macro-sees))))
     (define-command (test-let-star) (set! seen (all)))
     (set-command-cooperative! 'test-let-star)
     (global-set-key "<f13>" 'test-let-star)`);
