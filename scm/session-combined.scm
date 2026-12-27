@@ -90,14 +90,17 @@
 
 ;;;; One pane or two, and what is beside the list
 (define combined--views '((entry . #f) (time . 5) (context . 6)))
-(define (combined--keys s)                    ; for the mode line
+;; The keys the mode lines name: the list says how to read and narrow, what is beside it what else can stand there; with one
+;; pane the list says both.
+(define (combined--beside-keys s)
   (let ((shown (let ((r (panes--right s))) (and r (session-view-number (ss-view r))))))
-    (append (if (ss-local s 'narrowed) '("ESC all" "n next") '()) '("RET read" "/ narrow") (list (if (eqv? shown 5) "t entry" "t time line") (if (eqv? shown 6) "c entry" "c context"))
-            (cond ((ss-local s 'one?) '("p two panes")) ((ss-local s 'narrow) '()) (else '("p one pane"))) '("? keys"))))
+    (append (list (if (eqv? shown 5) "t entry" "t time line") (if (eqv? shown 6) "c entry" "c context")) (cond ((ss-local s 'one?) '("p two panes")) ((ss-local s 'narrow) '()) (else '("p one pane"))))))
+(define (combined--keys s)
+  (append (if (ss-local s 'narrowed) '("ESC all" "n next") '()) '("RET read" "/ narrow") (if (panes--beside s) '() (combined--beside-keys s)) '("? keys")))
 (define (combined--start! s)
   (let ((panes (if (memv session-panes '(1 2)) session-panes (kept-value "session-panes" 2))) (beside (if (assq session-beside combined--views) session-beside (kept-value "session-beside" 'entry))))
     (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks)
-    (ss-local! s 'list? #t) (ss-local! s 'line-keys combined--keys)
+    (ss-local! s 'list? #t) (ss-local! s 'line-keys combined--keys) (ss-local! s 'beside-keys combined--beside-keys)
     (ss-local! s 'one? (eqv? panes 1))
     (ss-local! s 'beside (let ((v (assq beside combined--views))) (and v (cdr v))))
     (panes--split! s)))

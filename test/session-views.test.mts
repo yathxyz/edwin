@@ -133,13 +133,13 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: t and c show the time line and the context beside the list, which go with it; again, and the entry is back at the place gone to`, async t => {
     const s = await open(t, mode, work), at = (name: string) => { const b = s.buffer(name), w = (s.Ed.windowList() as Runtime[]).find(w => w.buffer === b); return (b.text as string).split('\n')[s.Ed.lineNoB(b, w.pt ?? b.pt) - 1].trim(); };
     const line = (name: string) => Array.from(s.Ed.hooks.modeLine(s.buffer(name))).join(' | ');
-    assert.equal(line('Session'), 'Page work | RET read · / narrow · t time line · ? keys'); assert.equal(line('Entry'), 'Entry | q back · C-j next · C-k previous · r raw · ? keys');
+    assert.equal(line('Session'), 'Page work | RET read · / narrow · ? keys'); assert.equal(line('Entry'), 'Entry | q back · t time line · c context · p one pane · r raw · C-j next · ? keys');
     await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Time line']); assert.match(s.E.current.name, /^\*Session/, 'point stays in the list');
-    assert.match(line('Session'), /· t entry · /); assert.match(line('Time line'), /^Time line[^|]* \| q back · /);
+    assert.match(line('Time line'), /^Time line[^|]* \| q back · t entry · c context · /);
     assert.match(at('Time line'), /Make the header smaller/); await s.go('npm test'); assert.match(at('Time line'), /npm test/); await s.go('What does'); assert.match(at('Time line'), /What does the page do/);
     await s.press('RET', 'RET'); await s.go('Make the header'); await s.press('c'); assert.deepEqual(s.shown(), ['Session', 'Context']);
     await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Time line']); await s.go('npm test');
-    s.L.evalText('(panes-read)'); await s.settle(); assert.match(s.E.current.name, /^\*Time line/); await s.press('[', 'q'); assert.match(s.here(), /Make the header smaller/);
+    assert.match(s.E.current.name, /^\*Time line/); await s.press('[', 'q'); assert.match(s.here(), /Make the header smaller/);
     await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Entry']); assert.match(s.E.current.name, /^\*Entry/); assert.match(s.reader(), /^You {2}09:00\n\nMake the header smaller/);
     await s.press('q'); assert.equal(s.here(), '▾ 09:00 Make the header smaller');
     await s.press('t'); s.L.evalText('(define session-panes 1)'); s.L.evalText("(define session-beside 'context)"); await s.press('q', 'RET'); assert.deepEqual(s.shown(), ['Session'], 'init.scm wins');
