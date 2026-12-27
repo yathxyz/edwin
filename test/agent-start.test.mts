@@ -48,7 +48,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await setup(mode); s.fake.answers = ['held'];
     s.point('Second work');
     await s.keys('a'); await s.until(() => s.E.mini, 'the line');
-    assert.equal(s.prompt(), 'New agent (claude: its own settings, in /work/beta): ');
+    assert.equal(s.prompt(), 'New agent (claude: its own settings, /work/beta): ');
     assert.equal(s.starts().length, 0);
     await s.type('Mend the gate'); assert.equal(s.starts().length, 0, 'nothing goes out before RET');
     await s.keys('RET'); await s.until(() => s.starts().length === 1, 'the start');
@@ -81,27 +81,27 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: keys change the agent, its mode and the folder; they are kept, and init.scm can set them`, async () => {
     const s = await setup(mode);
     s.point('First work'); await s.keys('a'); await s.type('Look');
-    await s.keys('M-r'); assert.match(s.prompt(), /claude: asks before it changes anything/);
-    await s.keys('M-a'); assert.equal(s.prompt(), 'New agent (codex: its own settings, in /work/alpha): ');
+    await s.keys('M-r'); assert.match(s.prompt(), /claude: asks before changes/);
+    await s.keys('M-a'); assert.equal(s.prompt(), 'New agent (codex: its own settings, /work/alpha): ');
     for (let i = 0; i < 4; i++) await s.keys('M-r');
     assert.match(s.prompt(), /codex: NEVER ASKS/);
     assert.equal(s.E.minibuf.text, 'Look');
     await s.keys('M-i'); await s.until(() => /^Folder/.test(s.prompt()), 'the folder'); await s.type('/work/gamma'); await s.keys('RET');
-    await s.until(() => /in \/work\/gamma/.test(s.prompt()), 'the line again'); assert.equal(s.E.minibuf.text, 'Look');
+    await s.until(() => /, \/work\/gamma/.test(s.prompt()), 'the line again'); assert.equal(s.E.minibuf.text, 'Look');
     await s.keys('M-i'); await s.until(() => /^Folder/.test(s.prompt()), 'the folder'); await s.keys('C-g');
-    await s.until(() => /in \/work\/gamma/.test(s.prompt()), 'the line, C-g having left the folder as it was');
+    await s.until(() => /, \/work\/gamma/.test(s.prompt()), 'the line, C-g having left the folder as it was');
     await s.keys('RET'); await s.until(() => s.starts().length === 1, 'the start');
     { const { key: _, ...asked } = s.starts()[0]; assert.deepEqual(asked, { agent: 'codex', host: 'test', cwd: '/work/gamma', config: { mode: 'agent-full-access' }, text: 'Look' }); }
     // Kept: the agent, its mode, and where point is on no folder the folder too.
     s.list.pt = 0; await s.keys('a'); await s.until(() => s.E.mini, 'the line');
-    assert.equal(s.prompt(), 'New agent (codex: NEVER ASKS, in /work/gamma): ');
-    await s.keys('M-r M-a'); assert.match(s.prompt(), /omp: APPROVES EVERYTHING BY ITSELF/);
-    await s.keys('M-r'); assert.match(s.prompt(), /omp: APPROVES EVERYTHING BY ITSELF/);
+    assert.equal(s.prompt(), 'New agent (codex: NEVER ASKS, /work/gamma): ');
+    await s.keys('M-r M-a'); assert.match(s.prompt(), /omp: APPROVES EVERYTHING/);
+    await s.keys('M-r'); assert.match(s.prompt(), /omp: APPROVES EVERYTHING/);
     await s.keys('M-a'); assert.match(s.prompt(), /codex on remote: its own settings/);
     await s.keys('M-a'); assert.match(s.prompt(), /claude: asks before/); await s.keys('C-g');
     s.L.evalText('(set! agent-start-agent "codex") (set! agent-start-mode "read-only") (set! agent-start-folder "/work/set")');
     s.point('First work'); await s.keys('a'); await s.until(() => s.E.mini, 'the line');
-    assert.equal(s.prompt(), 'New agent (codex: asks before it changes anything, in /work/set): '); await s.keys('C-g');
+    assert.equal(s.prompt(), 'New agent (codex: asks before changes, /work/set): '); await s.keys('C-g');
     // Without a mode chosen none is sent.
     s.L.evalText("(set! agent-start-agent \"omp\") (set! agent-start-mode 'kept) (set! agent-start-folder 'point)");
     s.point('/work/beta'); await s.begin('Go'); await s.until(() => s.starts().length === 2, 'the start');
@@ -150,7 +150,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.ok(s.lines().map((l: string) => l.trim()).join(' ').includes(words), s.list.text);
     await new Promise(r => setTimeout(r, 40)); assert.equal(s.starts().length, 1, 'it is not asked for again');
     s.point('First work'); await s.keys('a'); await s.until(() => s.E.mini, 'the line');
-    assert.equal(s.E.minibuf.text, 'Mend it'); assert.match(s.prompt(), /in \/work\/beta/);
+    assert.equal(s.E.minibuf.text, 'Mend it'); assert.match(s.prompt(), /, \/work\/beta/);
     await s.keys('C-g'); assert.ok(s.has('Not started · Mend it'), 'C-g loses nothing');
     await s.keys('a'); await s.type(' now'); await s.keys('RET'); await s.until(() => s.has('in mode auto, not plan'), 'the second failure');
     assert.ok(!s.has('no such program')); assert.equal(s.starts()[1].text, 'Mend it now'); assert.notEqual(s.starts()[0].key, s.starts()[1].key);
@@ -181,6 +181,9 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.until(() => s.has('Not started · Line one two'), 'the failure'); assert.equal(s.E.current, s.list);
     assert.deepEqual([s.starts()[0].text, s.starts()[0].cwd], ['Line one\ntwo', '/work/beta']);
     await s.keys('a'); await s.until(() => /Task for a new agent/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
+    // Left without sending and asked for again, it is there once.
+    s.Ed.feedKey('<cmd:other-window>', true); await s.until(() => s.E.current === s.list, 'the list'); await s.keys('a');
+    await s.until(() => /Task for a new agent/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
     await s.keys('C-c C-c'); await s.until(() => s.has('Started'), 'the answer'); assert.ok(!s.has('Not started')); assert.equal(s.begun().length, 1);
   });
 

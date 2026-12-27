@@ -141,8 +141,8 @@
 (define (agent-sessions--by) (string->symbol (kept-value "agent-sessions-by" "folder")))
 (define (agent-sessions--toggle! table key) (if (hash-table-ref/default table key #f) (hash-table-delete! table key) (hash-table-set! table key #t)))
 ;; A folder as one reads it: ~ for a home.
-(define (agent-sessions--folder r)
-  (agent-sessions--some (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") (ag-folder r) "~") (ag-project r) "No folder"))
+(define (agent-sessions--home folder) (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") folder "~"))
+(define (agent-sessions--folder r) (agent-sessions--some (agent-sessions--home (ag-folder r)) (ag-project r) "No folder"))
 (define agent-sessions--states '((0 . "Needs you") (1 . "Finished, for you to read") (2 . "Working") (3 . "Completed")))
 (define (agent-sessions--group-name t) (if (eq? (agent-sessions--by) 'state) (cdr (assv (at-rank t) agent-sessions--states)) (agent-sessions--folder (at-record t))))
 ;; The TREES, in order, in groups: a list of (NAME TREE ...).
@@ -624,12 +624,11 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
 ;; The modes that can be asked for, as (AGENT WITHOUT (ID . WORDS) ...): WITHOUT says what it does when none is.
 (define agent-start--modes
   '(("claude" "its own settings"
-     ("default" . "asks before it changes anything") ("acceptEdits" . "edits files without asking") ("plan" . "only plans")
-     ("auto" . "decides by itself what to ask") ("bypassPermissions" . "NEVER ASKS"))
+     ("default" . "asks before changes") ("acceptEdits" . "edits without asking") ("plan" . "only plans")
+     ("auto" . "decides what to ask") ("bypassPermissions" . "NEVER ASKS"))
     ("codex" "its own settings"
-     ("read-only" . "asks before it changes anything") ("workspace-write" . "edits in its folder, asks for more")
-     ("agent" . "a second model allows what leaves its folder") ("agent-full-access" . "NEVER ASKS"))
-    ("omp" "APPROVES EVERYTHING BY ITSELF")))
+     ("read-only" . "asks before changes") ("workspace-write" . "edits in its folder") ("agent" . "a model approves for you") ("agent-full-access" . "NEVER ASKS"))
+    ("omp" "APPROVES EVERYTHING")))
 (define (agent-start--modes-of agent) (let ((m (assoc agent agent-start--modes))) (if m (cddr m) '())))
 (define (agent-start--mode-words agent mode)
   (cond ((assoc mode (agent-start--modes-of agent)) => cdr) ((assoc agent agent-start--modes) => cadr) (else "its own settings")))
@@ -652,10 +651,14 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
     (vector (vector-ref offer 0) (vector-ref offer 1)
             (cond ((string? agent-start-folder) agent-start-folder) (near (ag-folder near)) (else (kept-value "agent-start-folder" "")))
             (agent-start--mode-of (vector-ref offer 0)))))
+;; The line has one row, so half of it stays for the task: of a long folder the end is shown.
 (define (agent-start--prompt)
-  (let ((agent (vector-ref agent-start--now 0)) (host (vector-ref agent-start--now 1)) (folder (vector-ref agent-start--now 2)) (offers (agent-list-offers (agent-list (agent-sessions--buffer)))))
-    (string-append "New agent (" agent (if (or (null? offers) (equal? host (vector-ref (car offers) 1))) "" (string-append " on " host)) ": "
-                   (agent-start--mode-words agent (vector-ref agent-start--now 3)) ", in " (if (string=? folder "") "no folder yet" (agent-clip folder 40)) "): ")))
+  (let* ((agent (vector-ref agent-start--now 0)) (host (vector-ref agent-start--now 1)) (folder (vector-ref agent-start--now 2)) (offers (agent-list-offers (agent-list (agent-sessions--buffer))))
+         (start (string-append "New agent (" agent (if (or (null? offers) (equal? host (vector-ref (car offers) 1))) "" (string-append " on " host)) ": "
+                               (agent-start--mode-words agent (vector-ref agent-start--now 3)) ", "))
+         (short (agent-sessions--home folder)) (room (max 14 (- (quotient (with-current-buffer (agent-sessions--buffer) (agent-tree-columns)) 2) (string-length start) 3))))
+    (string-append start (cond ((string=? short "") "no folder yet") ((<= (string-length short) room) short)
+                               (else (string-append "…" (substring short (- (string-length short) room -1) (string-length short))))) "): ")))
 ;; The one after X in XS, round.
 (define (agent-start--next x xs) (let ((rest (member x xs))) (if (and rest (pair? (cdr rest))) (cadr rest) (car xs))))
 (define (agent-start--begun key) (when (agent-list) (agent-sessions--go! (string-append "n:" key))))

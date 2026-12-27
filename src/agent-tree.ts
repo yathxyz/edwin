@@ -156,7 +156,7 @@ const NEW: Agent = { id: '', name: 'a new agent', __print: () => '#<agent>' };
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
 /* The addresses a message is on its way to: C-g ends the wait for the answer, not the message. */
 const sending = new Set<string>();
-const address = ({ to, fork }: Pick<Letter, 'to' | 'fork'>) => JSON.stringify([to.id, to.agent, fork?.node]);
+const address = ({ to, fork, start }: Pick<Letter, 'to' | 'fork' | 'start'>) => JSON.stringify([to.id, to.agent, fork?.node, start?.instead]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
   const w = Ed.windowList().find(w => w.buffer === b), here = w === E.sel;
@@ -174,11 +174,10 @@ if (steer) {
     write({ to: a, from: null, fork }, fork ? `Fork after: ${cut(fork.after, 60).trim()}` : `Message to ${cut(a.name, 60).trim()}`, given ? L.S.str(given[3], 'agent-compose') : '');
     return false;
   });
-  L.D('agent-start-compose', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Write the task of a new agent in a window below, from TEXT on, after what was written there and not sent; the others are as for agent-start-send. It is sent as a message is.', ([agent, host, cwd, mode, text, instead]: SchemeValue[]) => {
-    const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), to = NEW;
-    const before = [...letters].find(([, l]) => l.start), rest = before?.[0].text ?? drafts.get(address({ to }));
-    const b = write({ to, from: null, start: { agent: name, host: on, cwd: folder, mode: L.truthy(mode) ? L.S.str(mode) : undefined, instead: L.truthy(instead) ? L.S.str(instead) : undefined } }, 'Task for a new agent', '');
-    b.text = [rest, task].filter(t => t?.trim()).join('\n\n'); b.pt = b.rope.length;
+  L.D('agent-start-compose', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Write the task of a new agent in a window below, from TEXT on, after what was written there and not sent, unless that has TEXT already; the others are as for agent-start-send. It is sent as a message is.', ([agent, host, cwd, mode, text, instead]: SchemeValue[]) => {
+    const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), optional = (x: SchemeValue) => (L.truthy(x) ? L.S.str(x) : undefined);
+    const b = write({ to: NEW, from: null, start: { agent: name, host: on, cwd: folder, mode: optional(mode), instead: optional(instead) } }, 'Task for a new agent', task);
+    if (!b.text.includes(task)) { b.text = b.text.trim() ? `${b.text}\n\n${task}` : task; b.pt = b.rope.length; }
     return false;
   });
   /* The buffer that L is written in, in a window: what it held or was kept, else DRAFT. */
@@ -194,7 +193,8 @@ if (steer) {
       Ed.makeLocal(b, 'agent-message-enabled'); b.locals!.set('agent-message-enabled', true);
     }
     const shown = Ed.windowList().find(w => w.buffer === b);
-    letters.set(b, { ...l, from: shown ? letters.get(b)?.from ?? null : E.sel });
+    const before = letters.get(b), from = shown && before ? before.from : E.sel;
+    if (before && !l.start) before.from = from; else letters.set(b, { ...l, from });
     const w = shown ?? Ed.splitWindow(E.sel, 'below');
     if (!shown) { w.popup = true; Ed.setWindowBuffer(b, w); }
     Ed.selectWindow(w);
