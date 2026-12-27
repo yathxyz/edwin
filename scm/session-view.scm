@@ -207,9 +207,9 @@
       (session--line! s))
     (session--follow))
   #f)
-;; The mode line: what TITLE says, then of KEYS as many as there is room for, the last one always.
+;; The mode line: TITLE, cut to half the room where it takes more, then of KEYS as many as there is room for, the last one always.
 (define (session--title! title keys)
-  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (cut title (max 10 room))))
+  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (cut title (max 10 (quotient (+ room 13) 2)))))
     (let loop ((keys (reverse (cdr (reverse keys)))) (hint "") (room (- room (string-length title))))
       (if (or (null? keys) (> (+ 3 (string-length (car keys))) room)) (agent-surface-title! title (string-append hint last-key))
           (loop (cdr keys) (string-append hint (car keys) " · ") (- room 3 (string-length (car keys))))))))
@@ -219,7 +219,7 @@
                     (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
     (with-current-buffer (ss-buffer s)
       (session--title! (string-join (filter (lambda (x) (not (string=? x ""))) (list (if (ss-local s 'host) "" (agent-tree--one-line (agent-name (session-main-agent (ss-model s))))) (if (ss-local s 'list?) "" (session-view-title (ss-view s))) status)) " · ")
-                       (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) '("q back" "TAB open" "? keys")) (else '("RET open" "/ search" "q back" "? keys")))))))
+                       (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) => (lambda (host) (append '("q back") (let ((keys (ss-local host 'beside-keys))) (if keys (keys host) '())) '("TAB open" "? keys")))) (else '("RET open" "/ search" "q back" "? keys")))))))
 (define (session--to-item! s i hit?)     ; point to the item I, seen in every window of S
   (goto-char (session--start (si-key i)))
   (when hit? (session--to-words! s i))
@@ -610,7 +610,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (or (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now))
       (let* ((mode (symbol-append 'session- (session-view-name v) '-mode)) (b (agent-surface (string-append "*" (session-view-title v) ": " (cut (agent-tree--one-line (agent-name (session-agent))) 60) "*") mode))
              (s (ss--make session--now v b '() (make-string-hash-table) '() #f "" '() #f #f (make-equal-hash-table))))
-        (with-current-buffer b (setq-local session--state s))
+        (with-current-buffer b (setq-local session--state s) (setq-local display-line-numbers #f))
         (set! session--states (cons s session--states)) s)))
 (define (session--state-shown) (let ((v (session--view-numbered (session-shown)))) (and v (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now)))))
 ;; The node the view that is shown now stands on.
