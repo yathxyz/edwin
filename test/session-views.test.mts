@@ -2,7 +2,7 @@
 // route. Made-up sessions only.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup } from './agent-list-frame.mts';
+import { after, setup } from './agent-list-frame.mts';
 import type { FakeAgentHub } from './fake-agent-hub.mts';
 import type { FakeTree } from './fake-agent-tree.mts';
 
@@ -11,7 +11,7 @@ type Runtime = any; // any: Edwin's core (src) is outside this program's types
 async function open(t: TestContext, mode: 'direct' | 'gen', fill: (tree: FakeTree, hub: FakeAgentHub) => void, cols?: number) {
   const s = await setup(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); fill(tree, hub); tree.head = { ...tree.head, name: 'Page work', state: 'running', trail: [] }; }, cols);
   const { Ed, E, L } = s;
-  t.after(() => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message|Entry|Combined|Sections|Two panes|Search first|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
+  after(t, () => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message|Entry|Combined|Sections|Two panes|Search first|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
   const settle = async () => { for (let i = 0; i < 4; i++) await s.settle(); };
   const press = async (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); await settle(); };
   const trim = (text: string) => text.split('\n').map(l => l.trimEnd()).join('\n').trim();
