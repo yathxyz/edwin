@@ -100,8 +100,8 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.here(), /^Read {2}The log says … word word needle and more$/);
   });
 
-  for (const cols of [200, 70]) test(`${mode}: in ${cols} columns the entry has a window of its own that goes with the list and can be closed`, async t => {
-    const s = await open(t, mode, tree => { work(tree); tree.head = { ...tree.head, can: { message: true, fork: true, raw: true, live: true }, lacks: [{ what: 'thinking', why: 'Its thinking is not saved.' }] }; tree.forks = true; }, cols);
+  test(`${mode}: the entry has a window of its own that goes with the list and can be closed`, async t => {
+    const s = await open(t, mode, tree => { work(tree); tree.head = { ...tree.head, can: { message: true, fork: true, raw: true, live: true }, lacks: [{ what: 'thinking', why: 'Its thinking is not saved.' }] }; tree.forks = true; });
     assert.match(s.reader(), /Its thinking is not saved\.$/);
     s.L.evalText('(let ((w (find (lambda (w) (not (eq? w (selected-window)))) (window-list)))) (select-window w) (delete-window))'); await s.settle();
     await s.go('npm test'); assert.deepEqual(s.shown(), ['Session'], 'closed by hand it stays closed');
@@ -111,6 +111,36 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('P'); assert.match(s.E.current.name, /^\*Message to/); await s.press('C-c', 'C-k'); assert.match(s.E.current.name, /^\*Session/);
     await s.go('What does'); await s.press('F'); assert.equal(s.text(), 'What does the page do?', 'the first prompt of a new session');
     assert.match(s.buffer('Session').text, /^╰──▸ a new session starts here[^\n]*\n▸ 09:00 What does/); assert.deepEqual(s.shown().slice(0, 2), ['Session', 'Entry']);
+  });
+
+  test(`${mode}: p goes between one pane and two, a narrow frame has one, and what is read there takes the list's place`, async t => {
+    const s = await open(t, mode, work);
+    await s.go('npm test'); await s.press('p'); assert.deepEqual(s.shown(), ['Session']); assert.equal(s.here(), '✗   Run   npm test');
+    await s.press('RET'); assert.deepEqual(s.shown(), ['Entry']); assert.match(s.text(), /^Run\n[^]*\$ npm test/);
+    await s.press('C-j'); assert.match(s.text(), /^Edit {2}Shrink it/); await s.press('C-k', '[', 'q'); assert.match(s.text(), /^You {2}09:00\n\nMake the header smaller/);
+    await s.press('q'); assert.deepEqual(s.shown(), ['Session']); assert.equal(s.here(), '▾ 09:00 Make the header smaller', 'the list went with what was read');
+    await s.press('t'); assert.deepEqual(s.shown(), ['Time line']); await s.press('t'); assert.deepEqual(s.shown(), ['Session']);
+    await s.press('c'); assert.deepEqual(s.shown(), ['Context']); await s.press('q'); assert.deepEqual(s.shown(), ['Session']);
+    await s.go('page.css'); await s.press('RET'); assert.match(s.text(), /^Edit {2}Shrink it/, 'RET reads the entry, whatever was there before'); await s.press('q');
+    await s.press('q'); assert.equal(s.E.current, s.list()); await s.press('RET'); assert.deepEqual(s.shown(), ['Session'], 'one pane is kept');
+    await s.press('t', 'p'); assert.deepEqual(s.shown(), ['Session', 'Time line'], 'what was in its place goes beside it');
+    await s.press('q'); await s.press('RET'); assert.deepEqual(s.shown(), ['Session', 'Time line'], 'and is kept');
+    const narrow = await open(t, mode, work, 70);
+    assert.deepEqual(narrow.shown(), ['Session']); await narrow.go('npm test'); await narrow.press('RET'); assert.deepEqual(narrow.shown(), ['Entry']); await narrow.press('q');
+    await narrow.press('p'); assert.match(narrow.E.echo, /too narrow for two panes/); assert.deepEqual(narrow.shown(), ['Session']);
+  });
+
+  test(`${mode}: t and c show the time line and the context beside the list, which go with it; again, and the entry is back at the place gone to`, async t => {
+    const s = await open(t, mode, work), at = (name: string) => { const b = s.buffer(name), w = (s.Ed.windowList() as Runtime[]).find(w => w.buffer === b); return (b.text as string).split('\n')[s.Ed.lineNoB(b, w.pt ?? b.pt) - 1].trim(); };
+    await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Time line']); assert.match(s.E.current.name, /^\*Session/, 'point stays in the list');
+    assert.match(at('Time line'), /Make the header smaller/); await s.go('npm test'); assert.match(at('Time line'), /npm test/); await s.go('What does'); assert.match(at('Time line'), /What does the page do/);
+    await s.press('RET', 'RET'); await s.go('Make the header'); await s.press('c'); assert.deepEqual(s.shown(), ['Session', 'Context']);
+    await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Time line']); await s.go('npm test');
+    s.L.evalText('(panes-read)'); await s.settle(); assert.match(s.E.current.name, /^\*Time line/); await s.press('[', 'q'); assert.match(s.here(), /Make the header smaller/);
+    await s.press('t'); assert.deepEqual(s.shown(), ['Session', 'Entry']); assert.match(s.E.current.name, /^\*Entry/); assert.match(s.reader(), /^You {2}09:00\n\nMake the header smaller/);
+    await s.press('q'); assert.equal(s.here(), '▾ 09:00 Make the header smaller');
+    await s.press('t'); s.L.evalText('(define session-panes 1)'); s.L.evalText("(define session-beside 'context)"); await s.press('q', 'RET'); assert.deepEqual(s.shown(), ['Session'], 'init.scm wins');
+    s.L.evalText('(define session-panes 2)'); await s.press('q', 'RET'); assert.deepEqual(s.shown(), ['Session', 'Context']);
   });
 
   test(`${mode}: the other views show the same session at the same place, and an older Workbench gets the tree`, async t => {
