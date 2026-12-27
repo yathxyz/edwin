@@ -2,6 +2,13 @@
 
 ## 0.38.0
 
+**Starting an agent**
+
+- `a` in the list of agents opens a line at the bottom: type what the agent should do, and RET starts it. The line says which agent,
+  how much it asks and in which folder; `M-a`, `M-r` and `M-i` change these, `M-e` goes on in a window. Above it stands whether the
+  agent works in a copy of the project, and how many changed files that copy leaves out. It needs Workbench 0.2.47.
+- When the hub gives no list for a moment, the agents stay as they were known.
+
 **A session of an agent**
 
 - A light runs over the row the agent is at, slowly while it works and quickly when something just happened. In a long thought the open
@@ -10,6 +17,11 @@
 - `/` finds every word of a session, also deep in a long output, and reads only the prompts with something in them. It needs
   Workbench 0.2.47.
 - What a harness tells the model before your first prompt stands in the list only where everything is shown.
+
+**Scheme**
+
+- What you define at a stop of the debugger is seen at the next stops too, and a definition in the environment of one call no longer
+  reaches into others.
 
 **Ex commands**
 

@@ -130,6 +130,17 @@ function later(answers: () => Promise<SchemeValue>, fn: SchemeValue): SchemeValu
   })();
   return () => { wanted = false; return false; };
 }
+L.D('agent-start-changes-later', 'HOST FOLDER FN', 'Ask Git, without waiting, how many files of the project of FOLDER are not as in its last commit, new ones too: FN gets, as with agent-read-later, the number, the symbol none when FOLDER is in no Git repository, or #f when that cannot be known here, as when this is not the machine HOST.', ([x, y, fn]: SchemeValue[]) => {
+  const host = L.S.str(x), folder = L.S.str(y);
+  return later(async () => {
+    if (!Ed.proc.available() || (await Ed.proc.run(['uname', '-n'], { timeout: 5000, maxBytes: 1024 })).out.trim() !== host) return false;
+    if (Ed.host.files?.tree?.entry(folder)?.kind !== 'dir') return false;
+    const repo = Vc.repo(folder, 'git');
+    if (!repo) return intern('none');
+    const r = await Vc.run(repo, ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { timeout: 20000, maxBytes: 4 << 20 });
+    return r.code === 0 && !r.truncated && !r.timedOut && r.out.split('\0').length - 1;
+  }, fn);
+});
 const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]) => {
   const a = agentOf(x);
   return await api().call('agent-tree-text', [a.id, { agent: a.agent, [field]: number(id), revision: L.S.str(revision, 'agent-read-text') }]) as string;

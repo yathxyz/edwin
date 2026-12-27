@@ -662,10 +662,11 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const status = this.status === 'connected' ? `${this.status} (hub ${this.hubStatus})` : this.status;
     await this.publish(LIST, 'special-mode', '', { agentRows: { status, rows: this.rows(), ...(this.config?.steer ? { offers: this.offers(), starts: this.startsShown() } : {}) } }, valid);
   }
-  /** The agents the hub can start, each with its host, those of the hub's own host first. */
+  /** The agents the hub can start, each with its host, those of the hub's own host first, and whether it works there in a copy of
+      the project: on the hub's own host, unless the hub says that it does not. */
   private offers(): Json[] {
     return [this.info, ...(Array.isArray(this.info?.hosts) ? this.info.hosts : [])].flatMap((h: Json) =>
-      (Array.isArray(h?.agents) ? h.agents : []).filter((a: Json) => isText(a?.name) && isText(h.host ?? h.name)).map((a: Json) => ({ agent: a.name, host: h.host ?? h.name }))).slice(0, 64);
+      (Array.isArray(h?.agents) ? h.agents : []).filter((a: Json) => isText(a?.name) && isText(h.host ?? h.name)).map((a: Json) => ({ agent: a.name, host: h.host ?? h.name, copies: h === this.info && h.clones !== false }))).slice(0, 64);
   }
   private startsShown(): Json[] {
     const { sessions } = this.linked();

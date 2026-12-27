@@ -194,7 +194,7 @@ function begin(wire: Wire): string {
 Ed.sync?.on('state', state => { if (state === 'online') for (const [key, u] of unsent) if (!u.failed && !u.taken) { u.why = ''; void deliver(key, u); } });
 L.D('agent-list-starts', 'LIST', 'The agents asked for from LIST, or elsewhere, that are being started or did not start, each #(KEY STATE WHY ROW TEXT): STATE starting, started, listed (its session has a row), failed or unknown, ROW the key of that row or #f, TEXT the task on one line.', ([x]: SchemeValue[]) =>
   L.listOf(listOf(handle(lists, x, 'an agent session list')).starts));
-L.D('agent-list-offers', 'LIST', 'The agents that the hub of LIST can start, each #(AGENT HOST), its own host first.', ([x]: SchemeValue[]) =>
+L.D('agent-list-offers', 'LIST', 'The agents that the hub of LIST can start, each #(AGENT HOST COPIES?), its own host first: with COPIES? it works in a copy of the project.', ([x]: SchemeValue[]) =>
   L.listOf(listOf(handle(lists, x, 'an agent session list')).offers));
 
 function redraw(l: List) { L.call('agent-sessions-draw!', [l.buffer]); }
@@ -202,7 +202,7 @@ function update(l: List, value: unknown) {
   if (!object(value)) return;
   const { rows, status, starts } = l, works = objects(value.rows);
   l.status = label(value.status); l.rows = rowsOf(value, rows); l.starts = startsOf(value);
-  l.offers = objects(value.offers).map(o => [label(o.agent), label(o.host)]);
+  l.offers = objects(value.offers).map(o => [label(o.agent), label(o.host), o.copies === true]);
   l.works = new Map(works.map((r): [string, Work] => { const key = typeof r.sid === 'string' ? 's:' + r.sid : 'o:' + r.observedId; return [key, workOf(r, l.works.get(key))]; }));
   // Events alone are for the signs, which are painted without the list being drawn.
   if (l.status !== status || l.rows.length !== rows.length || l.rows.some((r, i) => r.record !== rows[i].record) || JSON.stringify(l.starts) !== JSON.stringify(starts)) redraw(l);

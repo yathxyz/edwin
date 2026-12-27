@@ -108,6 +108,25 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual([s.starts()[1].agent, s.starts()[1].cwd, 'config' in s.starts()[1]], ['omp', '/work/beta', false]);
   });
 
+  test(`${mode}: before RET the line says what a copy of the project leaves out; without Git nothing starts`, async () => {
+    const s = await setup(mode), said = () => s.Ed.hooks.modeLine(s.list).join(' | ');
+    let host = 'test', changed = '', repo: unknown = { vcs: 'git', root: '/work' }; const asked: string[][] = [];
+    s.Ed.host.files = { ...s.Ed.host.files, tree: { entry: () => ({ kind: 'dir' }) } };
+    s.Ed.proc.available = () => true; s.Ed.proc.run = async () => ({ code: 0, out: host + '\n' });
+    s.Vc.repo = () => repo; s.Vc.run = async (_: unknown, args: string[]) => { asked.push(args); return { code: 0, out: changed }; };
+    changed = ' M a\0?? b\0?? c\0'; s.point('First work'); await s.keys('a'); await s.type('Look');
+    await s.until(() => said().startsWith('works in a copy of the last commit, without 3 changed files | M-a agent'), 'the number');
+    changed = ''; await s.keys('M-a'); await s.until(() => asked.length === 2, 'Git'); await s.settle(); assert.match(said(), /^works in a copy of the last commit \|/);
+    // An agent on another host works in the folder itself.
+    await s.keys('M-a M-a'); assert.match(s.prompt(), /codex on remote/); assert.match(said(), /^New agent \|/);
+    repo = null; await s.keys('M-a'); await s.until(() => said().startsWith('this folder has no Git, so no agent can start here'), 'no Git');
+    await s.keys('RET'); await s.until(() => s.E.mini, 'the line'); assert.equal(s.E.minibuf.text, 'Look'); assert.equal(s.starts().length, 0);
+    await s.keys('C-g'); assert.match(said(), /^Agents by/);
+    // What cannot be known here is the hub's to refuse.
+    host = 'elsewhere'; await s.keys('a'); await s.type('Look'); assert.match(said(), /^works in a copy of the last commit \|/); await s.keys('RET'); await s.until(() => s.starts().length === 1, 'the start');
+    s.owner.info.clones = false; await s.owner.drawList(() => true); await s.settle(); await s.keys('a'); await s.until(() => s.E.mini, 'the line'); assert.match(said(), /^New agent \|/); await s.keys('C-g');
+  });
+
   test(`${mode}: s: a: n: o: filter the list as / does and are never sent`, async () => {
     const s = await setup(mode);
     await s.keys('a'); await s.type('n:second'); assert.ok(!s.has('First work') && s.has('Second work'));

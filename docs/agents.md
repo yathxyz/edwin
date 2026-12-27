@@ -66,6 +66,11 @@ point, else the last one used. Nothing is sent before RET. A blank line starts n
 | `M-i` | choose the folder, by its full path; `C-g` there leaves it as it was |
 | `M-e` | go on in a window, for a task of several lines; `C-c C-c` starts the agent, `C-c C-k` drops the text |
 
+Where Workbench gives an agent its own copy of the project, the line above says so: "works in a copy of the last commit, without 3
+changed files". What you have not committed, new files too, the agent does not see. The number is there when Edwin runs on that
+machine itself. A folder without Git cannot be copied: the line says that no agent can start there, and RET sends nothing. An
+agent on another host works in the folder itself.
+
 A text that begins with `s:`, `a:`, `n:` or `o:` is not sent: it filters the list, as after `/`.
 
 "Its own settings" means that Edwin asks for no mode, and Claude Code and Codex do as they are set up on that host. omp then
