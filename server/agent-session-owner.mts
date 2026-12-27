@@ -75,6 +75,7 @@ const TREE_FIELDS: Record<string, RegExp> = {
   jump: /^(?:first|last|message|question|error|edit)$/, from: NUMBER, direction: /^(?:next|prev)$/,
   since: REVISION, body: NUMBER, raw: NUMBER, revision: REVISION, offset: NUMBER,
   limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/,
+  entry: NUMBER, field: /^(?:text|output)$/,
 };
 const TREE_BODY = 4 * 1024 * 1024;
 const RESPONSE_LIMIT = 32 * 1024 * 1024, SSE_LIMIT = 1024 * 1024, READS = 4;
@@ -712,6 +713,20 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (!page.stale && !Array.isArray(page.nodes) && !Array.isArray(page.hits)) throw new Error('Agent hub answered no page of history');
     return page;
   }
+  /** One entry of a history with all its words, the same fields whichever harness wrote it. WHOLE takes in the rest of a
+      long text too, up to 4 Mi units. */
+  async treeEntry(id: string, query: Json, whole: boolean): Promise<Json> {
+    const entry: Json = await this.treeRead(id, query).catch(e => { if (e?.status === 409) return { stale: true }; throw e; });
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Agent hub answered no entry');
+    for (const [field, held] of [['text', entry], ['output', entry.output]] as const) {
+      while (whole && Number.isSafeInteger(held?.next) && held.text.length < TREE_BODY) {
+        const more: Json = await this.treeRead(id, { ...query, field, offset: held.next });
+        if (typeof more.text !== 'string' || more.next && !(more.next > held.next)) throw new Error('Agent hub answered no text for that entry');
+        held.text += more.text; held.next = more.next;
+      }
+    }
+    return entry;
+  }
   /** Every word of one row, or the records behind it as they are stored, up to 4 Mi units. */
   async treeText(id: string, query: Json): Promise<string> {
     const parts: string[] = [];
@@ -865,6 +880,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-session-open', a => hub.open(a[0], a[1]));
   cmd('agent-tree', a => hub.tree(a[0], a[1]));
   cmd('agent-tree-text', a => hub.treeText(a[0], a[1]));
+  cmd('agent-tree-entry', a => hub.treeEntry(a[0], a[1], a[2] === true));
   cmd('agent-context', a => hub.context(a[0], a[1]));
   cmd('agent-messages', a => hub.request('GET', `observed/${sidOf(a[0])}/messages`));
   cmd('agent-session-info', () => hub.request('GET', 'info'));

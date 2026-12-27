@@ -27,14 +27,19 @@ function agentOf(x: SchemeValue): Agent {
   const row = api().reported(x);
   return row ? agent(row.id, undefined, row.name) as unknown as Agent : signal('user-error', 'The hub runs this session; its transcript is its history') as never;
 }
+const two = (x: unknown): SchemeValue => (Array.isArray(x) && x.length === 2 ? new L.Pair(number(x[0]), number(x[1])) : false);
 const doing = (d: unknown): SchemeValue => (object(d) ? [line(d.label), line(d.summary), number(d.at), d.done === true] : false);
-/* #(ID PARENT KIND LABEL TEXT MORE? CHILDREN ERRORS OPEN EDIT? ERROR? AT TOOK STATE DOING AGENT KEY STEP BRANCH DOES) */
+/* What came of a prompt: #(CALLS RUNS READS EDITS SEARCHES WEBS MESSAGES HELPERS OTHERS FILES FAILED ENDED ANSWER), ANSWER (ID . TEXT) or #f. */
+const DID = ['calls', 'runs', 'reads', 'edits', 'searches', 'webs', 'messages', 'helpers', 'others', 'files', 'failed'];
+const didOf = (d: unknown): SchemeValue => (object(d) ? [...DID.map(k => number(d[k]) || 0), number(d.ended), object(d.answer) ? new L.Pair(number(d.answer.id), text(d.answer.text)) : false] : false);
+/* #(ID PARENT KIND LABEL TEXT MORE? CHILDREN ERRORS OPEN EDIT? ERROR? AT TOOK STATE DOING AGENT KEY STEP BRANCH DOES FILES LINES NOTE SIZE DID TOKENS) */
 function node(n: Wire, root: string): SchemeValue[] {
   const helper = typeof n.agent === 'string' ? n.agent : '', own = typeof n.observed === 'string' ? n.observed : '';
   const says = text(n.text) || line(n.summary);
   return [number(n.id), number(n.parent), intern(line(n.kind)), line(n.label), says, n.body === true, number(n.children) || 0, number(n.errors) || 0, number(n.open) || 0,
     n.edit === true, n.error === true, number(n.at), number(n.took), some(n.state), doing(n.doing),
-    own ? agent(own, undefined, says) : helper ? agent(root, helper, says) : false, text(n.key), number(n.step), number(n.branch), some(n.does)];
+    own ? agent(own, undefined, says) : helper ? agent(root, helper, says) : false, text(n.key), number(n.step), number(n.branch), some(n.does),
+    L.listOf(Array.isArray(n.files) ? n.files.map(line) : []), two(n.lines), n.note ? intern(line(n.note)) : false, number(n.size) || 0, didOf(n.did), two(n.tokens)];
 }
 function pageOf(page: Wire, a: Agent): SchemeValue {
   if (page.stale === true) return intern('stale');
@@ -44,7 +49,25 @@ function pageOf(page: Wire, a: Agent): SchemeValue {
   const head = object(page.agent) ? page.agent : {};
   const trail = objects(head.trail).filter(s => typeof s.observed === 'string').map(s => new L.Pair(line(s.name), agent(s.observed as string, typeof s.agent === 'string' ? s.agent : undefined, line(s.name))));
   return [text(page.revision), number(page.total), number(page.target), nodes(page.nodes), nodes(page.ancestors),
-    [some(head.name), some(head.type), some(head.state), doing(head.doing), L.listOf(trail)], page.reset === true, some(page.notice)];
+    [some(head.name), some(head.type), some(head.state), doing(head.doing), L.listOf(trail), some(head.harness), canOf(head.can), didOf(head.did), L.listOf(objects(head.lacks).map(x => new L.Pair(intern(line(x.what)), line(x.why))))], page.reset === true, some(page.notice)];
+}
+/* What can be done with an agent, as (WHAT . #t or why not). */
+const canOf = (x: unknown): SchemeValue => L.listOf(object(x) ? Object.entries(x).map(([k, v]) => new L.Pair(intern(line(k)), v === true || line(v) || 'Workbench gives no reason')) : []);
+/* An entry as an alist of what is there: its fields are Workbench's, and none is of one harness alone. Long texts keep every
+   character a buffer can show. */
+const whole = (x: unknown) => text(x, 1 << 22);
+function entryOf(e: Wire, a: Agent): SchemeValue {
+  if (e.stale === true) return intern('stale');
+  const out: [string, SchemeValue][] = [];
+  for (const k of ['does', 'tool', 'path', 'recipient', 'type', 'url', 'directory']) if (typeof e[k] === 'string') out.push([k, line(e[k])]);
+  for (const k of ['purpose', 'command', 'query', 'text', 'task']) if (typeof e[k] === 'string') out.push([k, whole(e[k])]);
+  for (const k of ['from', 'to']) if (number(e[k]) !== false) out.push([k, number(e[k])]);
+  if (e.next) out.push(['more', true]);
+  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(Array.isArray).map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
+  if (Array.isArray(e.changes)) out.push(['changes', L.listOf(objects(e.changes).map(c => [line(c.path), intern(line(c.how)), some(c.was), whole(c.diff)]))]);
+  if (object(e.output)) out.push(['output', [whole(e.output.text), number(e.output.exit), number(e.output.seconds), !!e.output.next]]);
+  if (Array.isArray(e.workers)) out.push(['workers', L.listOf(objects(e.workers).map(w => node(w, a.id)))]);
+  return L.listOf(out.map(([k, v]) => new L.Pair(intern(k), v)));
 }
 const progress = (x: unknown): SchemeValue => (object(x) ? [intern(line(x.state)), number(x.at)] : false);
 const receipt = (m: Wire): SchemeValue[] => [line(m.id), text(m.text, 8192), number(m.at), number(m.takenAt), progress(m.agent), progress(m.parent)];
@@ -61,12 +84,16 @@ function mailbox(a: Agent): string {
   return a.agent === undefined ? a.id : signal('user-error', `${a.name} cannot be reached: Workbench knows it only from its files, not as a running agent`) as never;
 }
 async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
-  if (q !== intern('messages')) return pageOf(await api().call('agent-tree', [a.id, query(a, q)]) as Wire, a);
+  if (q !== intern('messages')) {
+    const { whole, ...asked } = query(a, q);
+    if (asked.entry !== undefined) return entryOf(await api().call('agent-tree-entry', [a.id, asked, whole === true]) as Wire, a);
+    return pageOf(await api().call('agent-tree', [a.id, asked]) as Wire, a);
+  }
   const r = await api().call('agent-messages', [mailbox(a)]) as Wire;
   return [r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
 }
-const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL) RESET? NOTICE), TRAIL a list of (NAME . AGENT)';
-Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
+const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL HARNESS CAN DID LACKS) RESET? NOTICE), TRAIL a list of (NAME . AGENT), CAN of (WHAT . #t or why not), LACKS of (WHAT . WHY)';
+Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
   const a = agentOf(x), give = L.toFn(fn);
@@ -422,6 +449,24 @@ const said = Ed.hooks.modeStatus;
 Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), shown.get(b)?.status].filter(Boolean).join(' · ');
 const line = Ed.hooks.modeLine;
 Ed.hooks.modeLine = b => shown.get(b)?.own ?? line?.(b);
+Ed.host.page.addStyle('session-css', `
+.text .session-kind { color: var(--dc); font-weight: 600; }
+.text .session-tag { background: rgb(127 127 127 / 0.16); }
+.text .session-you { color: var(--kw); font-weight: 700; }
+.text .session-tool { color: var(--fn); }
+.text .session-path { color: var(--st); }
+.text .session-dim, .text .session-out { color: var(--dim); }
+.text .session-bad { color: var(--rb1); font-weight: 600; }
+.text .session-good { color: var(--rb2); }
+.text .session-helper { color: var(--co); font-weight: 600; }
+.text .session-fork { color: var(--co); font-weight: 700; }
+.text .session-bar-1 { color: var(--kw); }
+.text .session-bar-2 { color: var(--rb2); }
+.text .session-bar-3 { color: var(--fn); }
+.text .session-bar-4 { color: var(--dc); }
+.text .session-bar-5 { color: var(--st); }
+.text .session-mark { background: var(--region); }
+`);
 Ed.agentSurface = { show(b, mode) {
   Ed.switchMajorMode(b, mode); b.readOnly = true; b.evilState = 'normal';
   shown.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
