@@ -1,6 +1,6 @@
 /* An agent's history and the messages sent to it, for scm/agent-tree.scm. Scheme names an agent only by an opaque
    handle: a session list ROW, or an AGENT that came with a page of history. It gets bounded plain data and lays it out. */
-globalThis.Ed.installAgentTree = function (steer, send) {
+globalThis.Ed.installAgentTree = function (steer, send, begin) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 Ed.installAgentSurface();
@@ -149,12 +149,14 @@ L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: Scheme
 
 /* ---------- writing to an agent ---------- */
 /* A message is written in a buffer of its own below the window it was asked for in. The host keeps who it is for, so
-   nothing can send its text elsewhere, and what was not sent, for the next time. */
-interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string } }
+   nothing can send its text elsewhere, and what was not sent, for the next time. START is what a new agent is started
+   with, whose task is written; TO then only names it. */
+interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string }; start?: Wire }
+const NEW: Agent = { id: '', name: 'a new agent', __print: () => '#<agent>' };
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
 /* The addresses a message is on its way to: C-g ends the wait for the answer, not the message. */
 const sending = new Set<string>();
-const address = ({ to, fork }: Pick<Letter, 'to' | 'fork'>) => JSON.stringify([to.id, to.agent, fork?.node]);
+const address = ({ to, fork, start }: Pick<Letter, 'to' | 'fork' | 'start'>) => JSON.stringify([to.id, to.agent, fork?.node, start?.instead]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
   const w = Ed.windowList().find(w => w.buffer === b), here = w === E.sel;
@@ -167,34 +169,48 @@ if (steer) {
   Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message: C-c C-c sends, C-c C-k drops', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
   L.D('agent-compose', 'AGENT &optional FORK', 'Write a message to AGENT in a window below, starting from what was not sent to it the last time. With FORK, #(NODE REVISION AFTER DRAFT), write the first prompt of a new session after the entry whose key is NODE.', ([x, f]: SchemeValue[]) => {
     const a = agentOf(x), given = f ? L.S.vec(f, 'agent-compose') : undefined;
-    const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) }, to = address({ to: a, fork });
+    const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) };
     mailbox(a);
+    write({ to: a, from: null, fork }, fork ? `Fork after: ${cut(fork.after, 60).trim()}` : `Message to ${cut(a.name, 60).trim()}`, given ? L.S.str(given[3], 'agent-compose') : '');
+    return false;
+  });
+  L.D('agent-start-compose', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Write the task of a new agent in a window below, from TEXT on, after what was written there and not sent, unless that has TEXT already; the others are as for agent-start-send. It is sent as a message is.', ([agent, host, cwd, mode, text, instead]: SchemeValue[]) => {
+    const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), optional = (x: SchemeValue) => (L.truthy(x) ? L.S.str(x) : undefined);
+    const b = write({ to: NEW, from: null, start: { agent: name, host: on, cwd: folder, mode: optional(mode), instead: optional(instead) } }, 'Task for a new agent', task);
+    if (!b.text.includes(task)) { b.text = b.text.trim() ? `${b.text}\n\n${task}` : task; b.pt = b.rope.length; }
+    return false;
+  });
+  /* The buffer that L is written in, in a window: what it held or was kept, else DRAFT. */
+  function write(l: Letter, name: string, draft: string): EdBuffer {
+    const to = address(l);
     let b = [...letters].find(([b, l]) => Ed.bufferLive(b) && address(l) === to)?.[0];
     if (!b) {
-      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${cut(fork.after, 60).trim()}*` : `*Message to ${cut(a.name, 60).trim()}*`])));
-      const kept = drafts.get(to) ?? (given ? L.S.str(given[3], 'agent-compose') : '');
+      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [`*${name}*`])));
+      const kept = drafts.get(to) ?? draft;
       drafts.delete(to); // This buffer has it now; what it holds when it is killed is the next one.
       b.rope.reset(kept); b.pt = kept.length;
       Ed.registerBuffer(b); Ed.switchMajorMode(b, 'markdown-mode');
       Ed.makeLocal(b, 'agent-message-enabled'); b.locals!.set('agent-message-enabled', true);
-      letters.set(b, { to: a, from: E.sel, fork });
     }
     const shown = Ed.windowList().find(w => w.buffer === b);
-    if (!shown) letters.get(b)!.from = E.sel;
+    const before = letters.get(b), from = shown && before ? before.from : E.sel;
+    if (before && !l.start) before.from = from; else letters.set(b, { ...l, from });
     const w = shown ?? Ed.splitWindow(E.sel, 'below');
     if (!shown) { w.popup = true; Ed.setWindowBuffer(b, w); }
     Ed.selectWindow(w);
     if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
     Ed.scheduleRender();
-    return false;
-  });
-  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes, unless what is written there is no longer what was sent. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, or #f when declined.', async () => {
+    return b;
+  }
+  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes, unless what is written there is no longer what was sent. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, of the task of a new agent the key of its start, or #f when declined.', async () => {
     const l = letter(), b = E.current, key = Ed.takeFreshKey(), frame = api().inFrame(), { ver, text: said } = b;
     const to = address(l), free = () => { if (sending.has(to)) signal('user-error', 'The message before this one is still on its way; nothing more was sent'); };
     free();
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
-    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.start ? `Start ${line(l.start.agent)} in ${line(l.start.cwd)} with this task?` : l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    // Its task is safe with the start: its line in the list says what comes of it.
+    if (l.start) { letters.delete(b); leave(b, l); return begin({ ...l.start, text: said.trim() }); }
     sending.add(to);
     const reply = await (l.fork ? send('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : send('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
     // Meanwhile the text may have been changed, or its window closed and opened again: only what was sent goes.

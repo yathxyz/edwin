@@ -783,6 +783,7 @@
     (let* ((written (current-buffer)) (sent (agent-compose-send)))
       (cond
        ((not sent) (message "Not sent; the message is kept"))
+       ((string? sent) (agent-start--begun sent) (message "Asked the hub to start the agent; the list says what comes of it"))
        ;; Its window shows words written since: the session is not opened over them.
        ((and (pair? sent) (eq? written (current-buffer))) #f)
        ((pair? sent)
