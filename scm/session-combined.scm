@@ -85,18 +85,23 @@
   (let* ((helpers (filter (lambda (i) (and (combined--busy? i) (sn-is? (si-node i) 'helper))) items))
          (rows (filter (lambda (i) (or (string=? (si-key i) "at-work") (and (combined--busy? i) (not (memq i helpers))))) items)) (row (and (pair? rows) (last rows)))
          (row (and row (not (and (si-node row) (any (lambda (h) (sn-within? (si-node h) (si-node row))) helpers))) row)))      ; a helper at work moves for it
-    ;; I with FIELD, a procedure of the work of AGENT and a piece, painting the piece PICK gives of its first line with words.
-    (define (moves i agent pick field)
-      (let* ((line (find pair? (si-lines i))) (piece (pick line)) (work (and piece (agent-work agent))))
+    ;; I with a sign in place of pieces of its first line with words: SIGNS says which, given that line, as (PIECE . FIELD), FIELD
+    ;; a procedure of the work of AGENT that gives a motion field.
+    (define (moves i agent signs)
+      (let ((line (find pair? (si-lines i))) (work (agent-work agent)))
         (if (not work) i
-            (let ((sign (begin (require 'agent-signs) (cons (if (pair? piece) (car piece) piece) (ss-kept s 'signs (si-key i) piece 0 (lambda () (field work piece)))))))
-              (session-item (si-key i) (si-depth i) (si-node i) (si-fold i) (map (lambda (l) (if (eq? l line) (map (lambda (p) (if (eq? p piece) sign p)) l) l)) (si-lines i)))))))
-    (define (says line) (find (lambda (p) (not (memq p panes--busy))) (reverse line)))
+            (let ((signs (map (lambda (e)
+                                (let ((p (car e)))
+                                  (cons p (cons (if (pair? p) (car p) p) (ss-kept s 'signs (string-append (si-key i) " " (if (pair? p) (car p) p)) p 0 (lambda () ((cdr e) work)))))))
+                              (begin (require 'agent-signs) (signs line)))))
+              (session-item (si-key i) (si-depth i) (si-node i) (si-fold i) (map (lambda (l) (if (eq? l line) (map (lambda (p) (cond ((assq p signs) => cdr) (else p))) l) l)) (si-lines i)))))))
+    (define (at-work line)
+      (let ((said (find (lambda (p) (not (memq p panes--busy))) (reverse line)))) (list (cons said (lambda (w) (if (pair? said) (motion-glint w (car said) (cdr said)) (motion-glint w said #f)))))))
+    (define (helping line) (list (cons panes--branch (lambda (w) (motion-sap w '() #f))) (cons panes--busy-sign motion-state)))
     (if (and (null? helpers) (not row)) items
         (map (lambda (i)
-               (cond ((eq? i row) (moves i (if (si-node i) (sn-agent (si-node i)) (session-agent)) says
-                                         (lambda (w p) (if (pair? p) (motion-glint w (car p) (cdr p)) (motion-glint w p #f)))))
-                     ((memq i helpers) (moves i (agent-entry-agent (sn-row (si-node i))) (lambda (line) (and (memq panes--branch line) panes--branch)) (lambda (w p) (motion-sap w '() #f))))
+               (cond ((eq? i row) (moves i (if (si-node i) (sn-agent (si-node i)) (session-agent)) at-work))
+                     ((memq i helpers) (moves i (agent-entry-agent (sn-row (si-node i))) helping))
                      (else i)))
              items))))
 

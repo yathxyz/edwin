@@ -199,7 +199,7 @@ for (const mode of ['direct', 'gen'] as const) {
     tree.result(tree.rows.length, 'raked'); await poll(); assert.equal(here(), 'Run   npm run rake'); assert.deepEqual(spans(), ['At work']);
     // A helper at work moves on its branch, and nothing above it does.
     const call = tree.tool('Agent', 'Count the beds'); tree.helper(call, 'a_1', { says: 'Count the beds' }); await poll();
-    assert.match(s.E.current.text, /├─ Helper Count the beds ◩ running\n$/); assert.deepEqual(spans(), ['├─']);
+    assert.match(s.E.current.text, /├─ Helper Count the beds ◩ running\n$/); assert.deepEqual(spans(), ['├─', '◩'], 'its sign breathes, also while it says nothing');
     s.fake.report('o_sub', { ...sub, ...working([5, 'tool_start']) }); clock(s, 5); await told(s);
     assert.equal(lit(5 + 2.5 / 12), '┣:run-5 ━:run-4');
     ev(s, "(set! motion-moves? #f)"); assert.equal(String(ev(s, `(car (f-now ${beat(6)} #f))`)), 'false');
