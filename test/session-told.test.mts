@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { after, setup } from './agent-list-frame.mts';
 
 type Runtime = any; // any: Edwin's core (src) is outside this program's types
-const HARNESSES = ['claude', 'omp'];
+const HARNESSES = ['claude', 'omp', 'codex'];
 
 async function open(t: TestContext, mode: 'direct' | 'gen', harness: string) {
   const told = JSON.parse(readFileSync(new URL(`./told/${harness}.json`, import.meta.url), 'utf8'));
@@ -39,7 +39,7 @@ for (const mode of ['direct', 'gen'] as const) {
       }
       seen.push(out);
     }
-    const [claude, omp] = seen;
+    const [claude, omp, codex] = seen;
     assert.equal(claude[0], `▸ 00:00 Make the greeting polite and check it.
      0s The greeting is polite now, and the test pas…
         1 failed, 1 file changed, 2 commands
@@ -56,5 +56,15 @@ for (const mode of ['direct', 'gen'] as const) {
     // What was given to a search, and how a helper is briefed, is in each one's own words.
     const plain = (x: string) => x.replace(/^(Search[^]*?\n\n)[^]*$/, '$1').replace('Goal\nA README for the garden project.\n\n', '').replace(/^00:00 · (?:general-purpose|0s) · /m, '00:00 · ').replace(/^(Read|Edit) .*$/gm, '$1');
     assert.deepEqual(omp.map(plain), claude.map(plain));
+    // Codex saves no purpose of a command and no thought to read, reads and searches with commands, names a helper with one
+    // word and tells the model of its surroundings before the first prompt. That is said as it is; all else is the same.
+    const commands = (x: string) => x.replace(/^Context Environment context: .*\n\n/, '').replace(/^ +Thought .*\n/gm, '').replace(/^g g: .*/, 'g g: the first line').replace(/Run {3}Run the test/g, 'Run   ./test.sh').replace('Run   Wait a minute', 'Run   sleep 60')
+      .replace('Read  greet.sh', 'Read  cat greet.sh').replace('Search Search for the old greeting', 'Search rg -n Hello').replace('Helper Write the README', 'Helper readme')
+      .replace(/^▾ (A helper writes it now\.)\n.*wait_agent .*\n.*Agent message .*\n/m, '  $1\n');
+    const [list, keys, whole] = [0, 1, 15];
+    assert.equal(codex[list], claude[list], 'the prompts and what came of them');
+    assert.deepEqual(codex.slice(keys, whole).map(commands), claude.slice(keys, whole).map(commands), 'the same keys go to the same lines');
+    assert.equal(commands(codex[whole]), commands(claude[whole]), 'everything opened');
+    assert.match(codex[whole], /^Context Environment context: /, 'its surroundings, only where everything is asked for');
   });
 }

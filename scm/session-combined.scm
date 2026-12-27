@@ -25,7 +25,7 @@
     (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (floor (/ (current-time) 10)) (sn-tick n))
              (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
 (define (combined--all s width)
-  (let* ((all (sn-children (session-root))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
+  (let* ((all (panes--listed s (sn-children (session-root)))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
     (if (null? all) (list (session-item "empty" 0 #f #f (list (list (dim "Nothing was said here yet")))))
         (append-map (lambda (n) (panes--items s width n 0 (lambda (n) (or (eq? n now) (and (panes--open? n) (not (sn-is? n 'turn))))) lines)) all))))
 
