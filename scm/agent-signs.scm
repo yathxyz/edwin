@@ -116,11 +116,12 @@
 ;; The lines of the sea with a boat for each of the agents KEYS, for agent-tree-draw!. While they are the same agents, these
 ;; are the same lines, and nothing is written.
 (define (agent-sea-lines keys)
+  (set! sea--seen #f)                          ; an agent may have begun to work since, at the same beat
   (let* ((size (sea--room)) (keys (if (= size 0) '() (sea--gather keys size))))
     (unless (and (= size sea--size) (equal? keys sea--keys))
       (unless (= size sea--size) (set! sea--rows (map sea--row '(0 1 2))))
       (let ((spread (max 3 (* .62 (/ size (max 1 (length keys)))))))
-        (set! sea--size size) (set! sea--keys keys) (set! sea--boats (list->vector (map agent-work keys))) (set! sea--seen #f)
+        (set! sea--size size) (set! sea--keys keys) (set! sea--boats (list->vector (map agent-work keys)))
         (set! sea--wide (floor (* 2 spread)))
         (set! sea--swells (list->vector (map (lambda (d) (exp (- (expt (/ (- d sea--wide) spread) 2)))) (iota (+ 1 (* 2 sea--wide)))))))
       (motion-refresh!))

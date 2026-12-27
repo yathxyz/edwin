@@ -92,7 +92,7 @@ test('nothing moves with motion off, reduced motion or a window that is not seen
 });
 
 test('the clock sleeps when no sign is on the screen, when all rest and when their buffer is killed', async t => {
-  const { b, beats, soon, kill } = await show(t, '___\n' + 'line\n'.repeat(40));
+  const { b, beats, kill } = await show(t, '___\n' + 'line\n'.repeat(40));
   ev(`(motion-put! 1 4 (turning 1))`); Ed.render();
   assert.ok(!Ed.motion.timerPending, 'the sign is above the window');
   b.pt = 0; Ed.render(); assert.ok(Ed.motion.timerPending);
@@ -100,9 +100,25 @@ test('the clock sleeps when no sign is on the screen, when all rest and when the
   Ed.render(); assert.equal(row(0), 'abc');
   ev(`(set! state 'rests)`); beats(1); assert.equal(row(0), 'xyz'); assert.ok(!Ed.motion.timerPending);
   asked(); beats(12); assert.equal(asked(), 0);
-  ev(`(set! state 'moves) (motion-refresh!)`); soon(); assert.equal(row(0), 'abc', 'asked again when something happened');
+  ev(`(set! state 'moves) (motion-refresh!)`); beats(1); assert.equal(row(0), 'abc', 'asked again when something happened');
   kill(); Ed.render();
   assert.ok(!Ed.motion.timerPending);
+});
+
+test('a sign at rest shows what came at the next beat, also beside one that moves much later', async t => {
+  const { beats } = await show(t, '___ ===\n');
+  ev(`(define came "abc") (motion-put! 1 4 (turning 40)) (motion-put! 5 8 (lambda (beat on?) (list #f came)))`); Ed.render();
+  assert.equal(row(0), '<0> abc'); asked();
+  ev('(set! came "xyz") (motion-refresh!) (motion-refresh!)'); draws = 0; beats(1);
+  assert.equal(row(0), '<0> xyz'); assert.equal(draws, 1); assert.equal(asked(), 0, 'the other is not asked for it');
+  beats(39); assert.equal(asked(), 1, 'and keeps its time');
+});
+
+test('a sign may ask to be left alone for longer than a timer can wait', async t => {
+  const waits: number[] = [], { beats } = await show(t, '___\n'), real = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms: number) => { waits.push(ms); return real(fn, ms); }) as typeof setTimeout);
+  ev('(motion-put! 1 4 (turning 30000000))'); Ed.render(); beats(3);
+  assert.ok(waits.includes(2 ** 31 - 1)); assert.ok(waits.every(ms => !(ms >= 2 ** 31)));
 });
 
 test('a field that throws is told of once and leaves its text alone; the others go on', async t => {

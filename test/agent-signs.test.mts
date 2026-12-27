@@ -150,6 +150,8 @@ for (const mode of ['direct', 'gen'] as const) {
     s.fake.report('o_a', { title: 'a', status: { state: 'turn_ended', since: T0 }, tail: tail([-60, 'prompt']) }); await told(s);
     assert.equal(rows(3)[0].next, false); assert.match(rows(3)[1].text, /^▁+✓▁+●▁+$/); assert.match(rows(3)[2].text, /^█+$/);
     s.screen(); clock(s, 1); s.screen(); assert.equal(s.Ed.motion.timerPending, false, 'nothing ticks');
+    assert.equal(rows(1)[0].next, false); s.fake.report('o_a', { title: 'a', ...working([-60, 'prompt']) }); await told(s);
+    assert.equal(rows(1)[0].next, 4, 'one that begins to work at the beat of the last picture moves the water');
     // Too low, or too narrow, and as init.scm wants it.
     s.size.rows = 12; s.Ed.display.input(s.E.frame, { type: 'resize' }); await s.settle(); assert.equal(top(), 1);
     s.size.rows = 40; s.size.cols = 200; s.Ed.display.input(s.E.frame, { type: 'resize' }); await s.settle();

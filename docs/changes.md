@@ -10,6 +10,9 @@
   nothing is marked as seen.
 - `/` keeps only the agents with every word you type; `s:`, `a:`, `n:` and `o:` look only at the state, harness, name or host.
 - Helpers are folded under their agent, which shows how many there are. One that needs you is always shown.
+- Above the list is the sea, with a boat for each agent. Under one that works the water goes slowly up and down, also in a long
+  thought; it is rough where something just happened, and flat when nobody works. `S` hides it.
+- Only the sign of an agent that works moves. From 140 columns on its line shows the last half minute, too. `M` stops all motion.
 
 **A session of an agent**
 
@@ -45,6 +48,8 @@
 **Scheme**
 
 - A command that waits, for a prompt or an answer, could take the wrong value for a name that `let*` binds twice.
+- A macro defined in a `let*` binding means the names as they were there, and a name defined at a stop of the debugger keeps its value.
+- `motion-put!` lets a procedure paint a stretch of text that moves. The text itself does not change.
 - `kept-value` and `kept-value!` keep a small value for the next start.
 
 ## 0.36.0

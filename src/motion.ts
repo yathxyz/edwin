@@ -61,7 +61,7 @@ function picture(f: EdFrame, field: SchemeValue) {
 function arm() {
   clearTimeout(timer);
   const due = Math.min(...E.frames.map(f => views.get(f)?.due ?? Infinity));
-  timer = due < Infinity ? setTimeout(tick, Math.max(1, Math.ceil(due * BEAT - Date.now()))) : undefined;
+  timer = due < Infinity ? setTimeout(tick, Math.min(2 ** 31 - 1, Math.max(1, Math.ceil(due * BEAT - Date.now())))) : undefined;
   (timer as { unref?(): void } | undefined)?.unref?.();   // where a process may end, this does not hold it
 }
 function tick() {
@@ -83,9 +83,10 @@ function tick() {
   if (changed) Ed.scheduleJobRender();
   arm();
 }
+/* What came is shown at the next beat, however much of it there is, also beside a sign that moves later. ALL is at once. */
 function refresh(all = false) {
   round++;
-  for (const f of E.frames) { const v = views.get(f); if (v?.seen.size && (all || v.due === Infinity)) v.due = 0; }
+  for (const f of E.frames) { const v = views.get(f); if (v?.seen.size) v.due = all ? 0 : Math.min(v.due, now() + 1); }
   arm();
 }
 
@@ -93,11 +94,11 @@ function refresh(all = false) {
 /* A drawn line as editor-core.ts keeps it: _o where it starts, _h its HTML. A line with signs has its spans cut so that
    every character of a sign is a cell of its own, and then only the cells that differ are written. */
 type Line = HTMLElement & { _o?: number; _h?: string };
-interface Cell { el: HTMLElement; node: Text; base: string; face: string }
-interface Stretch { span: EdTextSpan; s: number; e: number; cells: (Cell | undefined)[]; shown?: Picture }
+interface Cell { el: HTMLElement; node: Text; text: string; base: string; face: string }
+interface Stretch { span: EdTextSpan; s: number; e: number; cells: (Cell | undefined)[]; shown: Picture | null }
 const lines = new WeakMap<Line, { html: string; start: number; stretches: Stretch[]; first?: HTMLElement }>();
 function cut(line: Line, from: number, to: number) {
-  const cells: (Cell | undefined)[] = [], add = (el: HTMLElement, at: number) => { cells[at - from] = { el, node: el.firstChild as Text, base: el.className, face: '' }; };
+  const cells: (Cell | undefined)[] = [], add = (el: HTMLElement, at: number) => { const node = el.firstChild as Text; cells[at - from] = { el, node, text: node.data, base: el.className, face: '' }; };
   for (const span of [...line.children] as HTMLElement[]) {
     const o = Number(span.dataset.o), node = span.firstChild as Text | null;
     if (span.dataset.o === undefined || node?.nodeType !== 3 || span.dataset.len === '0' || o >= to || o + node.length <= from) continue;
@@ -114,6 +115,7 @@ function cut(line: Line, from: number, to: number) {
   }
   return cells;
 }
+const width = (ch: string) => Ed.display.charWidth(ch.codePointAt(0)!);
 function paint(f: EdFrame, w: EdWindow) {
   const b = w.buffer, spans = b.textProperties?.get('motion') ?? [];
   let i = 0;
@@ -130,16 +132,18 @@ function paint(f: EdFrame, w: EdWindow) {
         held.stretches.some((t, k) => t.span.value !== own[k].value || t.s !== own[k].s - start || t.e !== own[k].e - start)) {
       if (cutHere) line.innerHTML = line._h;
       if (!own.length) { lines.delete(line); continue; }
-      const stretches = own.map((span): Stretch => ({ span, s: span.s - start, e: span.e - start, cells: cut(line, Math.max(0, span.s - start), Math.min(end, span.e) - start) }));
+      const stretches = own.map((span): Stretch => ({ span, s: span.s - start, e: span.e - start, cells: cut(line, Math.max(0, span.s - start), Math.min(end, span.e) - start), shown: null }));
       lines.set(line, held = { html: line._h, start, stretches, first: stretches.flatMap(t => t.cells).find(c => c)?.el });
     }
     for (const t of held.stretches) {
       const p = picture(f, t.span.value) as Picture | null, skip = Math.max(0, -t.s);
-      if (!p || t.shown === p) continue;
+      if (t.shown === p) continue;
       t.shown = p;
       t.cells.forEach((c, k) => {
-        const ch = p.text[k + skip], face = p.face[k + skip];
-        if (!c || !ch) return;
+        if (!c) return;
+        // Where there is no picture, or a character of another size, the text itself shows, as in a grid.
+        const sign = p?.text[k + skip], fits = !!sign && sign.length === c.text.length && width(sign) === width(c.text);
+        const ch = fits ? sign : c.text, face = fits ? p!.face[k + skip] : '';
         if (c.node.data !== ch) c.node.data = ch;
         if (c.face !== face) { c.face = face; c.el.className = face ? `${c.base} ${face}` : c.base; }
       });
