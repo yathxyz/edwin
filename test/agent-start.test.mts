@@ -124,6 +124,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.keys('C-g'); assert.match(said(), /^Agents by/);
     // What cannot be known here is the hub's to refuse.
     host = 'elsewhere'; await s.keys('a'); await s.type('Look'); assert.match(said(), /^works in a copy of the last commit \|/); await s.keys('RET'); await s.until(() => s.starts().length === 1, 'the start');
+    s.owner.info.clones = false; await s.owner.drawList(() => true); await s.settle(); await s.keys('a'); await s.until(() => s.E.mini, 'the line'); assert.match(said(), /^New agent \|/); await s.keys('C-g');
   });
 
   test(`${mode}: s: a: n: o: filter the list as / does and are never sent`, async () => {
