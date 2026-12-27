@@ -109,11 +109,12 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: point stays on its agent through every update, and only the lines that changed are written`, async t => {
-    const s = await start(t);
+    // No age in seconds: it would be another line with each.
+    const s = await start(t, hub => { fill(hub); Object.assign(hub.observed.get('o_gauge')!, stands('needs_you', 80)); });
     s.L.evalText(`(define made 0) (define plain agent-sessions-row) (define (agent-sessions-row . given) (set! made (+ made 1)) (apply plain given))`);
     await press(s, 'r'); const all = s.L.get('made'); assert.equal(all, 10, 'a new procedure makes every line once');
     s.point(s.at('Water plan')); s.list().pt += 9;
-    const work = s.fake.observed.get('o_work')!; Object.assign(work, { title: 'Water plan, second try' }, stands('needs_you', 1), { pending: { kind: 'question', message: 'By hand?', at: ago(1) } });
+    const work = s.fake.observed.get('o_work')!; Object.assign(work, { title: 'Water plan, second try' }, stands('needs_you', 80), { pending: { kind: 'question', message: 'By hand?', at: ago(1) } });
     s.owner.event('observed', work); await s.settle();
     assert.match(here(s), /Water plan, second try .*Needs you · By hand\?/); assert.equal(s.list().pt - s.Ed.lineStartB(s.list(), s.Ed.lineNoB(s.list(), s.list().pt)), 9);
     assert.equal(s.L.get('made'), all + 1, 'one agent changed, one line');
@@ -375,7 +376,7 @@ test('the owner: what a hub says in the wrong type counts as not said, and its a
   s.owner.request = request;
   // The real request, over a transport that answers so.
   const plain = Object.getPrototypeOf(s.owner).request.bind(s.owner), answers = (value: unknown) => {
-    const parts = [JSON.stringify(value)]; (s.owner as unknown as { host: { http: Json } }).host.http.open = () => ({ response: Promise.resolve({ status: 200, headers: {}, next: async () => parts.shift() ?? null }), cancel() {} });
+    const parts = [JSON.stringify(value)]; s.owner['host'].http.open = () => ({ response: Promise.resolve({ status: 200, headers: {}, next: async () => parts.shift() ?? null }), cancel() {} }) as never;
   };
   answers({ sessions: { a: 1 } }); await assert.rejects(plain('GET', 'sessions'), /without a list of sessions/);
   answers({ sessions: [null, { sid: 'ok', acp: { pending: {} }, updatedAt: 'x' }] }); assert.deepEqual((await plain('GET', 'sessions')).sessions, [{ sid: 'ok', acp: { pending: [] } }]);
