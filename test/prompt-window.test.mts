@@ -1,8 +1,9 @@
 // The prompt window (scm/prompt-window.scm on native/js/prompt-session.ts), in both evaluators: made-up sessions of
-// Claude Code and omp in a made-up file system, processes included. The program itself is tested in native/tests/terminal.rs.
+// Claude Code, omp and Codex in a made-up file system, processes included. The program itself is tested in native/tests/terminal.rs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { freshFrame } from './frame-runtime.mts';
@@ -32,6 +33,7 @@ class Claude {
   }
   get text() { return this.lines.map(l => l + '\n').join(''); }
 }
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 const stat = (pid: number, name: string, parent: number, tty = 0) => `${pid} (${name}) S ${[parent, 0, 0, tty, ...Array(14).fill(0)].join(' ')} ${pid}00 0 0`;
 
 /** An editor with a prompt, started from the process 10 by way of a shell. FILES are the made-up file system. */
@@ -53,7 +55,7 @@ async function prompt(mode: 'direct' | 'gen', files: Map<string, string>, { cols
       return { bytes: own, start: from + start, end: from + last, size: all.length, identity: id.of };
     },
   };
-  (ctx as Runtime).EdNativeHost = { env: () => undefined };
+  (ctx as Runtime).EdNativeHost = { env: () => undefined }; (ctx as Runtime).__n = { aiSha256: sha256 };
   // The native editor ships the job to a thread as it stands; Node's pool takes no functions.
   const pool = (ctx as Runtime).EdPool; let job: (x: unknown) => unknown;
   Object.assign(ctx, { EdPool: { ...pool, define: (_: string, f: typeof job) => { job = f; }, run: async (name: string, x: unknown, o: unknown) => (name === 'prompt-session' ? job(x) : pool.run(name, x, o)) } });
@@ -294,6 +296,222 @@ test('omp: the session it holds open, not that of its helper', async () => {
   // Another program that has such a file open did not ask for this prompt.
   const shell = new Map(files); shell.set('/proc/10/stat', stat(10, 'bash', 1));
   assert.equal((await prompt('direct', shell, { links })).ev('prompt-window--session'), false);
+});
+
+/* ---------- the same conversation, as each of them saves it ---------- */
+/** What a conversation is made of. A helper answers at once; what it says comes later, by `hears`. */
+interface Teller {
+  you(text: string): void; says(text: string): void; hears(helper: string, text: string): void; stops(): void; compacts(): void;
+  runs(command: string, output: string, exit?: number): void; reads(file: string, text: string): void; searches(words: string, found: string): void;
+  edits(file: string): void; helper(name: string, task: string): void; readonly files: Map<string, string>; readonly links: Map<string, string>;
+}
+class AsClaude extends Claude implements Teller {
+  override you(text: string) { return super.you(text); }
+  hears(helper: string, text: string) { this.put({ type: 'user', message: { role: 'user', content: `<task-notification><summary>${helper}: ${text}</summary></task-notification>` }, origin: { kind: 'task-notification' } }); }
+  stops() { this.put({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } }); }
+  compacts() { this.put({ type: 'system', subtype: 'compact_boundary' }); this.put({ type: 'user', isCompactSummary: true, message: { role: 'user', content: 'What came before: barrels' } }); }
+  runs(command: string, output: string, exit = 0) { this.tool('Bash', { command }, exit ? `Exit code ${exit}\n${output}` : output, exit !== 0); }
+  reads(file: string, text: string) { this.tool('Read', { file_path: `${CWD}/${file}` }, text); }
+  searches(pattern: string, found: string) { this.tool('Grep', { pattern }, found); }
+  edits(file: string) { this.tool('Edit', { file_path: `${CWD}/${file}`, old_string: 'a', new_string: 'b' }, 'Done'); }
+  helper(name: string, prompt: string) { this.tool('Agent', { description: name, prompt }, 'Started'); }
+  get files() { return claude(this); }
+  links = new Map<string, string>();
+}
+class AsOmp implements Teller {
+  lines: string[] = [JSON.stringify({ type: 'session', id: '0a1b', cwd: CWD })];
+  put(r: Json) { const n = this.lines.length; this.lines.push(JSON.stringify({ id: `m${n}`, parentId: n > 1 ? `m${n - 1}` : null, timestamp: new Date(Date.parse('2026-01-05T09:00:00Z') + n * 1000).toISOString(), ...r })); }
+  message(m: Json) { this.put({ type: 'message', message: m }); }
+  tool(name: string, input: Json, text: string, isError = false) {
+    const id = `c${this.lines.length}`;
+    this.message({ role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: input }], stopReason: 'toolUse' });
+    this.message({ role: 'toolResult', toolCallId: id, toolName: name, isError, content: [{ type: 'text', text }] });
+  }
+  you(text: string) { this.message({ role: 'user', content: [{ type: 'text', text }] }); }
+  says(text: string) { this.message({ role: 'assistant', content: [{ type: 'thinking', thinking: 'Hm, barrels' }, { type: 'text', text }], stopReason: 'stop' }); }
+  hears(helper: string, text: string) { this.message({ role: 'user', attribution: 'agent', content: [{ type: 'text', text: `${helper}: ${text}` }] }); }
+  stops() { this.message({ role: 'assistant', content: [], stopReason: 'aborted', errorMessage: 'Request was aborted' }); }
+  compacts() { this.put({ type: 'compaction', summary: 'What came before: barrels' }); }
+  runs(command: string, output: string, exit = 0) { this.tool('bash', { command }, output, exit !== 0); }
+  reads(path: string, text: string) { this.tool('read', { path }, text); }
+  searches(pattern: string, found: string) { this.tool('grep', { pattern }, found); }
+  edits(path: string) { this.tool('edit', { path, edits: [] }, 'Done'); }
+  helper(name: string, prompt: string) { this.tool('task', { description: name, prompt }, 'Started'); }
+  get files() { return new Map([['/proc/10/stat', stat(10, 'omp', 1)], [`${HOME}/.omp/agent/sessions/-garden-/2026-01-05_0a1b.jsonl`, this.lines.map(l => l + '\n').join('')]]); }
+  links = new Map([['/proc/10/fd/4', `${HOME}/.omp/agent/sessions/-garden-/2026-01-05_0a1b.jsonl`]]);
+}
+const ROOT = '01a2b3c4-0000-7000-8000-000000000001', HELPER = '01a2b3c4-0000-7000-8000-000000000002', OLDER = '01a2b3c4-0000-7000-8000-000000000003';
+const rollout = (id: string, home = `${HOME}/.codex`) => `${home}/sessions/2026/01/05/rollout-2026-01-05T09-00-00-${id}.jsonl`, lock = (id: string) => `${HOME}/.codex/thread-writer-locks/${id}.lock`;
+const jsonl = (rows: Json[]) => rows.map(r => JSON.stringify(r) + '\n').join('');
+/** Codex as it is now: its model writes scripts that call the tools, and what those did is saved as items. */
+class AsCodex implements Teller {
+  rows: Json[] = [];
+  clock = Date.parse('2026-01-05T09:00:00Z');
+  get mode() { return 'paginated'; }
+  constructor(meta: Json = {}) {
+    this.put('session_meta', { id: ROOT, session_id: ROOT, cwd: CWD, source: 'cli', history_mode: this.mode, ...meta });
+    this.message('developer', '<permissions instructions>Water nothing: barrels</permissions instructions>');
+    this.message('user', '# AGENTS.md instructions for /home/me/garden\n\n<INSTRUCTIONS>\nMind the barrels\n</INSTRUCTIONS>');
+    this.message('user', `<environment_context>\n  <cwd>${CWD}</cwd>\n</environment_context>`);
+  }
+  put(type: string, payload: Json) { this.clock += 1000; this.rows.push({ timestamp: new Date(this.clock).toISOString(), type, payload }); }
+  event(payload: Json) { this.put('event_msg', payload); }
+  response(payload: Json) { this.put('response_item', payload); }
+  message(role: string, text: string) { this.response({ type: 'message', role, content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }] }); }
+  item(item: Json) { this.event({ type: 'item_completed', thread_id: ROOT, turn_id: 't', item }); }
+  get id() { return `call_${this.rows.length}`; }
+  /** A script that calls TOOL, whose item is ITEM. */
+  script(tool: string, item: Json, output: string) {
+    const call_id = this.id;
+    this.response({ type: 'custom_tool_call', call_id, name: 'exec', input: `const r = await tools.${tool};\ntext(r.output);\n` });
+    this.item({ id: `exec-${call_id}`, ...item });
+    this.response({ type: 'custom_tool_call_output', call_id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' }, { type: 'input_text', text: output }] });
+  }
+  command(command: string, looks: Json[], output: string, exit = 0) {
+    this.script(`exec_command({ cmd: ${JSON.stringify(command)} })`, { type: 'CommandExecution', command: ['/bin/bash', '-lc', command], cwd: CWD, source: 'unified_exec_startup', parsed_cmd: looks.length ? looks : [{ type: 'unknown', cmd: command }], status: exit ? 'failed' : 'completed', exit_code: exit, aggregated_output: output }, output);
+  }
+  function(name: string, input: Json, output: string) { const call_id = this.id; this.response({ type: 'function_call', call_id, name, arguments: JSON.stringify(input) }); this.response({ type: 'function_call_output', call_id, output }); }
+  you(text: string) { this.event({ type: 'task_started', turn_id: 't' }); this.message('user', text); this.item({ type: 'UserMessage', id: 'u', content: [{ type: 'text', text, text_elements: [] }] }); }
+  says(text: string) { this.response({ type: 'reasoning', summary: [], encrypted_content: 'barrels' }); this.message('assistant', text); this.item({ type: 'AgentMessage', id: 'a', content: [{ type: 'Text', text }], phase: 'final_answer' }); }
+  hears(helper: string, text: string) { this.response({ type: 'agent_message', author: `/root/${helper}`, recipient: '/root', content: [{ type: 'input_text', text: `Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/${helper}\nPayload:\n${text}` }] }); this.item({ type: 'SubAgentActivity', id: 's', kind: 'completed', agent_path: `/root/${helper}` }); }
+  stops() { this.message('user', '<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>'); this.event({ type: 'turn_aborted', turn_id: 't', reason: 'interrupted' }); }
+  compacts() { this.put('compacted', { message: 'What came before: barrels' }); this.item({ type: 'ContextCompaction', id: 'c' }); }
+  runs(command: string, output: string, exit = 0) { this.command(command, [], output, exit); }
+  reads(file: string, text: string) { this.command(`cat ${file}`, [{ type: 'read', cmd: `cat ${file}`, name: file, path: `${CWD}/${file}` }], text); }
+  searches(query: string, found: string) { this.command(`rg ${query}`, [{ type: 'search', cmd: `rg ${query}`, query, path: null }], found, found ? 0 : 1); }
+  edits(file: string) { this.script(`apply_patch("*** Begin Patch\\n*** Update File: ${file}\\n*** End Patch")`, { type: 'FileChange', changes: { [`${CWD}/${file}`]: { type: 'update', unified_diff: '@@\n-a\n+b\n', move_path: null } }, status: 'completed', stdout: 'Done' }, '{}'); }
+  helper(task_name: string, message: string) { this.function('spawn_agent', { task_name, message }, '{"task_name":"/root/beans"}'); }
+  get files() { return new Map([['/proc/10/stat', stat(10, 'codex', 1)], [rollout(ROOT), jsonl(this.rows)]]); }
+  links = new Map([['/proc/10/fd/7', lock(ROOT)], ['/proc/10/fd/8', rollout(ROOT)]]);
+}
+/** Codex as it was, and is for a model that calls the tools themselves. */
+class AsOldCodex extends AsCodex {
+  override get mode() { return 'legacy'; }
+  override runs(command: string, output: string, exit = 0) { this.function('exec_command', { cmd: command }, `Chunk ID: 1a\nWall time: 0.1 seconds\nProcess exited with code ${exit}\nOriginal token count: 3\nOutput:\n${output}`); }
+  override reads(file: string, text: string) { this.function('shell', { command: ['bash', '-lc', `cat ${file}`] }, `Exit code: 0\nWall time: 0.1 seconds\nOutput:\n${text}`); }
+  override searches(words: string, found: string) { this.function('shell_command', { command: `rg ${words}` }, `Exit code: 0\nWall time: 0.1 seconds\nOutput:\n${found}`); }
+  override edits(file: string) {
+    const call_id = this.id;
+    this.response({ type: 'custom_tool_call', call_id, name: 'apply_patch', input: `*** Begin Patch\n*** Update File: ${file}\n@@\n-a\n+b\n*** End Patch` });
+    this.event({ type: 'patch_apply_end', call_id, success: true, status: 'completed', stdout: 'Done', stderr: '', changes: { [`${CWD}/${file}`]: { type: 'update', unified_diff: '@@\n-a\n+b\n' } } });
+    this.response({ type: 'custom_tool_call_output', call_id, output: 'Exit code: 0\nWall time: 0.1 seconds\nOutput:\nDone' });
+  }
+  override you(text: string) { this.event({ type: 'task_started', turn_id: 't' }); this.message('user', text); this.event({ type: 'user_message', message: text, images: [], local_images: [] }); }
+  override says(text: string) { this.message('assistant', text); this.event({ type: 'agent_message', message: text }); }
+  override compacts() { this.put('compacted', { message: 'What came before: barrels' }); this.event({ type: 'context_compacted' }); }
+}
+const tell = <T extends Teller>(t: T): T => {
+  t.you('Water the beds'); t.says('I look at the plan.'); t.reads('plan.md', 'beds by the wall'); t.searches('peas', 'plan.md:3: peas'); t.runs('water --all', 'wet'); t.edits('plan.md'); t.edits('plan.md'); t.says('The beds are **wet**.');
+  t.you('Plant the beans'); t.runs('plant beans', 'no spade', 2); t.helper('beans', 'Find a spade'); t.says('A helper looks for one.'); t.hears('beans', 'It is in the shed.'); t.says('The spade is in the shed.');
+  t.compacts();
+  t.you('And the peas?'); t.says('I dig.'); t.runs('dig', ''); t.stops();
+  t.you('Go on'); t.says('Those too.');
+  return t;
+};
+for (const [name, of, differs] of [
+  // The first line of a failure is the tool's own: Claude Code begins it with the exit code.
+  ['omp', () => new AsOmp(), {}],
+  ['Codex', () => new AsCodex(), {}],
+  // It reads and searches by commands, and an old file or such a call does not say that a command only looks.
+  ['Codex, calls of its own', () => new AsOldCodex(), { ran: [3, 1, 1, 0], steps: { read: 'cat plan.md', search: 'rg peas' } }],
+] as [string, () => Teller, { ran?: number[]; steps?: { read: string; search: string } }][]) test(`${name}: a conversation is the same as Claude Code’s`, async () => {
+  const ours = tell(new AsClaude()), theirs = tell(of());
+  // The names of the tools are each program's own.
+  const KIND: Json = { Bash: 'run', bash: 'run', shell: 'run', Read: 'look', read: 'look', Grep: 'look', grep: 'look', Edit: 'edit', edit: 'edit', apply_patch: 'edit', Agent: 'helper', task: 'helper', spawn_agent: 'helper' };
+  const seen = async (t: Teller) => {
+    const s = await prompt('direct', t.files, { links: t.links }), turns = Array.from(s.ev('(prompt-session-turns prompt-window--session)') as Runtime[]);
+    const steps = turns.map(u => Array.from(s.ev(`(prompt-session-steps prompt-window--session ${u[0]})`) as Runtime[], r => [r[1].name, r[2], r[4] === false ? false : KIND[r[4]], typeof r[5] === 'string' ? r[5].replace(/^Exit code 2$/, 'no spade') : r[5]]));
+    const matches = ['spade', 'plan.md', 'peas', 'barrels', 'dig'].map(q => { const hits = new Set(Array.from(s.ev(`(list->vector (map car (prompt-session-matches prompt-window--session "${q}")))`) as number[])); return turns.map((u, i) => (hits.has(u[0]) ? i : -1)).filter(i => i >= 0); });
+    return { bar: s.bar(), answers: s.answers(), turns: turns.map(u => [u[2], u[4], u[5], u[6], u[7], u[8]]), steps, matches };
+  };
+  const a = await seen(ours), b = await seen(theirs);
+  if (differs.ran) a.turns.forEach((t, i) => { t[4] = differs.ran![i]; });
+  if (differs.steps) { a.steps[0][1].splice(1, 2, differs.steps.read, 'run'); a.steps[0][2].splice(1, 2, differs.steps.search, 'run'); }
+  assert.deepEqual(b, a);
+  assert.deepEqual(a.turns.map(t => t[0]), ['Water the beds', 'Plant the beans', 'And the peas?', 'Go on']); assert.deepEqual(a.bar, ['Those too.']); assert.deepEqual(a.matches[3], []);
+});
+
+test('Codex: every word of a call can be read, a script as the command it runs', async () => {
+  const c = tell(new AsCodex()), s = await prompt('direct', c.files, { links: c.links });
+  const words = async (turn: number, row: number) => {
+    s.ev(`(begin (define words #f) (define key (vector-ref (vector-ref (prompt-session-turns prompt-window--session) ${turn}) 0)) (define row (vector-ref (vector-ref (prompt-session-steps prompt-window--session key) ${row}) 0))
+      (define-command (read-words) "" (interactive) (set! words (prompt-session-call prompt-window--session key row))) (set-command-cooperative! 'read-words #t) (call-interactively 'read-words))`);
+    await s.settle(); return [s.ev('(car words)'), s.ev('(cdr words)')];
+  };
+  assert.deepEqual(await words(1, 0), ['plant beans', 'no spade']);
+  assert.deepEqual(await words(0, 4), [`update ${CWD}/plan.md\n@@\n-a\n+b\n`, 'Done']);
+});
+
+test('Codex: a script stands for what it does where nothing else tells it, or where it fails by itself', async () => {
+  const run = async (c: AsCodex, script: string, output: string) => {
+    c.you('Go'); c.response({ type: 'custom_tool_call', call_id: 'x', name: 'exec', input: script });
+    if (output) c.response({ type: 'custom_tool_call_output', call_id: 'x', output: [{ type: 'input_text', text: output }] });
+    const s = await prompt('direct', c.files, { links: c.links });
+    return Array.from(s.ev('(prompt-session-steps prompt-window--session (vector-ref (vector-ref (prompt-session-turns prompt-window--session) 0) 0))') as Runtime[], r => [r[4], r[2], typeof r[5] === 'string' ? r[5] : r[5] !== false]);
+  };
+  const two = '// @exec: {"yield_time_ms": 1}\nconst a = tools.exec_command({ cmd: "bash -lc \'dig\'" });\nawait tools.exec_command({workdir: "/", cmd: `rake\nmore`});', done = 'Script completed\nWall time 1 seconds\nOutput:\n';
+  assert.deepEqual(await run(new AsOldCodex(), two, done), [['shell', 'dig, rake', false]]);
+  assert.deepEqual(await run(new AsCodex(), two, ''), [['shell', 'dig, rake', true]], 'it runs still');
+  assert.deepEqual(await run(new AsCodex(), two, done), []);
+  assert.deepEqual(await run(new AsCodex(), two, 'Script failed\nWall time 1 seconds\nOutput:\n\nScript error:\nno rake'), [['shell', 'dig, rake', 'no rake']]);
+});
+
+test('Codex: a patch is an edit however it is given, of every file in it, and a search that finds nothing is no failure', async () => {
+  const c = new AsOldCodex(), patch = '*** Begin Patch\n*** Add File: beds.md\n+a\n*** Update File: plan.md\n@@\n-a\n+b\n*** Delete File: old.md\n*** End Patch\n';
+  c.you('One'); c.function('shell', { command: ['bash', '-lc', `apply_patch <<'EOF'\n${patch}EOF`] }, 'Exit code: 1\nWall time: 0 seconds\nOutput:\nno such bed'); c.edits('plan.md');
+  const s = await prompt('direct', c.files, { links: c.links }), turn = () => Array.from((s.ev('(vector-ref (prompt-session-turns prompt-window--session) 0)') as Runtime[]).slice(5));
+  assert.deepEqual(turn(), [1, 3, 0, 0]);
+  const n = new AsCodex(); n.you('One'); n.searches('roses', ''); n.runs('grep roses', '', 1);
+  const t = await prompt('direct', n.files, { links: n.links });
+  assert.deepEqual(Array.from((t.ev('(vector-ref (prompt-session-turns prompt-window--session) 0)') as Runtime[]).slice(5)), [1, 0, 1, 0]);
+});
+
+test('Codex: a command of one’s own is a prompt, a turn taken back is none, and a turn that ends in an error says so', async () => {
+  const c = new AsOldCodex();
+  c.you('One'); c.says('First.'); c.you('Two'); c.says('Second.');
+  c.message('user', '<user_shell_command>\n<command>\nls beds\n</command>\n<result>\nExit code: 0\nDuration: 0.1 seconds\nOutput:\nwet\n</result>\n</user_shell_command>');
+  c.event({ type: 'thread_rolled_back', num_turns: 1 }); c.you('Two again');
+  c.event({ type: 'task_complete', turn_id: 't', last_agent_message: null, error: { message: 'The well is dry' } });
+  c.message('user', '<user_shell_command>\n<command>\nls\n</command>\n<result>\nExit code: 0\nOutput:\n</result>\n</user_shell_command>');
+  const s = await prompt('direct', c.files, { links: c.links });
+  assert.deepEqual(s.prompts(), ['One', 'Two again', '! ls']); assert.deepEqual(s.answers(), ['First.', 'The well is dry']);
+});
+
+test('Codex: a session that goes on from a part of another is read on into that one', async () => {
+  const old = new AsCodex({ id: OLDER }); old.you('One'); old.says('First.'); const upTo = Buffer.byteLength(jsonl(old.rows)); old.you('Two'); old.says('Left behind.');
+  const c = new AsCodex({ history_base: { thread_id: OLDER, end_ordinal_exclusive: 9, end_byte_offset: upTo } }); c.you('Three'); c.runs('dig', 'deep');
+  const files = c.files; files.set(rollout(OLDER), jsonl(old.rows));
+  const s = await prompt('direct', files, { links: c.links });
+  assert.deepEqual(s.bar(), ['First.'], 'there is none in its own file'); assert.deepEqual(s.prompts(), ['One', 'Three']);
+  c.says('Third.'); files.set(rollout(ROOT), jsonl(c.rows)); await s.press('M-n'); assert.deepEqual(s.bar(), ['Third.']);
+  s.ev('(select-window prompt-window--pane)'); await s.press('M-i RET'); assert.ok(s.pane().some(l => /dig/.test(l)), s.pane().join('\n'));
+  files.delete(rollout(OLDER)); const lone = await prompt('direct', files, { links: c.links }); await lone.press('M-i'); assert.deepEqual(lone.prompts(), ['Three']);
+});
+
+test('Codex: its own session, not a helper’s, and none where more than one could have asked or nothing tells', async () => {
+  const c = new AsCodex(); c.you('One'); c.says('First.');
+  const h = new AsCodex({ id: HELPER, source: { subagent: { thread_spawn: { parent_thread_id: ROOT, depth: 1 } } }, parent_thread_id: ROOT }); h.you('To a helper'); h.says('Helped.');
+  const files = c.files; files.set(rollout(HELPER), jsonl(h.rows));
+  const both = new Map([['/proc/10/fd/5', lock(HELPER)], ['/proc/10/fd/6', rollout(HELPER)], ...c.links]);
+  const s = await prompt('direct', files, { links: both });
+  assert.deepEqual(s.bar(), ['First.']); assert.equal(s.ev('(prompt-session-harness prompt-window--session)'), 'Codex');
+  // Workbench names it by its first id, also after going back.
+  const id = async (path: string, links: Map<string, string>) => {
+    const t = await prompt('direct', new Map([...files, [path, jsonl(c.rows)], ['/proc/sys/kernel/hostname', 'shed\n']]), { links });
+    let named = ''; t.Ed.workbenchAgent = (x: string) => { named = x; return false; }; t.ev('(prompt-session-agent prompt-window--session)'); return named;
+  };
+  const back = rollout(`${ROOT}_${OLDER}`);
+  assert.equal(await id(back, new Map([['/proc/10/fd/8', back]])), 'o_' + sha256(`shed/codex/${ROOT}`).slice(0, 16));
+  // Another session of the owner's, open since they left it.
+  files.set(rollout(OLDER), jsonl(new AsCodex({ id: OLDER }).rows));
+  const two = await prompt('direct', files, { links: new Map([...both, ['/proc/10/fd/9', rollout(OLDER)]]) });
+  assert.deepEqual(two.prompts(), []); assert.match(two.E.echo, /which of them asked cannot be told/);
+  // One just begun has a lock and no file yet.
+  const begun = await prompt('direct', new Map([['/proc/10/stat', stat(10, '.codex-wrapped', 1)]]), { links: new Map([['/proc/10/fd/7', lock(ROOT)]]) });
+  assert.deepEqual(begun.pane(), ['▌ No answer yet.', '']);
+  // A window of the server in the background holds none, whatever started it.
+  const apart = claude(new Claude()); apart.delete(`${HOME}/.claude/sessions/10.json`); apart.set('/proc/10/stat', stat(10, 'codex', 9)); apart.set('/proc/9/stat', stat(9, 'claude', 1)); apart.set(`${HOME}/.claude/sessions/9.json`, JSON.stringify({ sessionId: 's-1', cwd: CWD, procStart: '900' }));
+  assert.equal((await prompt('direct', apart)).ev('prompt-window--session'), false);
 });
 
 test('a pane that another text was put in is a window to go on in', async () => {
