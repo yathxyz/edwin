@@ -83,7 +83,7 @@ const FIELDS: Record<string, (x: unknown) => boolean> = {
 };
 function recordOf(given: Json): Json {
   const r: Json = Object.fromEntries(Object.entries(given).filter(([k, v]) => !Object.hasOwn(FIELDS, k) || FIELDS[k](v)));
-  if (r.acp?.pending !== undefined) r.acp = { ...r.acp, pending: Array.isArray(r.acp.pending) ? r.acp.pending.filter(plain) : [] };
+  if (r.acp?.pending !== undefined) r.acp = { ...r.acp, pending: Array.isArray(r.acp.pending) ? r.acp.pending.filter((p: unknown) => plain(p) && Number.isSafeInteger(p.req)) : [] };
   return r;
 }
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
@@ -584,7 +584,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
      the rows and the peek. */
   private linked() {
     const known = this.known(), sessions = new Map([...this.lost, ...known.sessions]), reports = new Map<string, Json>();
-    const joined = (o: Json) => { const s = sessions.get(o.wbSession); return !!s && s.host === o.host; };
+    const joined = (o: Json) => { const s = sessions.get(o.wbSession); return !!s && isText(s.host) && s.host === o.host; };
     for (const o of known.observed.values()) if (joined(o)) reports.set(o.wbSession, o);
     return { known, sessions, reports, joined };
   }
@@ -741,8 +741,10 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (!liveRegistry && sessions.status === 'rejected' && observed.status === 'rejected') throw sessions.reason;
     // A snapshot begun or updated during this listing is newer, even before its ready event.
     if (!this.streamActive && revision === this.registryRevision) {
-      this.sessions = new Map((sessions.status === 'fulfilled' ? sessions.value.sessions || [] : []).map((s: Json) => [s.sid, s]));
-      this.observed = new Map((observed.status === 'fulfilled' ? observed.value.sessions || [] : []).map((s: Json) => [s.id, s]));
+      // The one that did not come stays as it was known last.
+      const known = this.known();
+      this.sessions = sessions.status === 'fulfilled' ? new Map(sessions.value.sessions.map((s: Json) => [s.sid, s])) : known.sessions;
+      this.observed = observed.status === 'fulfilled' ? new Map(observed.value.sessions.map((s: Json) => [s.id, s])) : known.observed;
       if (sessions.status === 'rejected' || observed.status === 'rejected') this.status = 'partial — hub or observed registry unavailable';
     }
     this.listOpened = true;
@@ -829,7 +831,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     view.opening++;
     const valid = () => this.views.get(id) === view;
     try {
-      let s = await this.request('GET', 'sessions/' + sid);
+      let s = recordOf(await this.request('GET', 'sessions/' + sid));
       if (!valid()) throw new Error('Agent view was closed; reopen it');
       const current = this.known().sessions.get(sid);
       if (registered && !current && revision !== this.registryRevision) throw new Error('Agent session was removed; refresh the sessions list');

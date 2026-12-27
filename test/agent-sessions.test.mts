@@ -130,8 +130,9 @@ test('transport boundary: list and stream ignore invalid journal identities befo
   assert.equal((await c.call('agent-sessions')).value, ROWS);
   assert.deepEqual((await rowsOf(c)).rows.map(r => r.sid), ['good']);
   hub.handle = FakeAgentHub.prototype.handle.bind(hub);
-  hub.add('new_good');
+  hub.add('new_good').acp.pending = [{ req: { toString: null }, kind: 'permission' }, { req: 3, kind: 'permission', title: 'May I?' }];
   await untilRows(c, 'new_good');
+  const { value: asked } = await c.call('agent-session-pending'); assert.deepEqual(asked.map((p: { req: unknown }) => p.req), [3], 'a request without a number is none');
   const paths = hub.calls.filter(call => call.path.includes('/events')).map(call => call.path);
   assert.ok(paths.every(p => /^\/v1\/sessions\/(?:good|new_good)\/events\?since=0$/.test(p)));
   assert.deepEqual((await rowsOf(c)).rows.map(r => r.sid).sort(), ['good', 'new_good']);
@@ -1278,10 +1279,9 @@ test('list bound: both registries at their 1024-record limit reach every frame a
   hub.add('s1024');
   assert.equal((await c.call('agent-sessions')).value, ROWS);
   const after = await rowsOf(c);
-  // Past its limit a registry is refused whole (as before this list moved): no session row, and the heading says so.
+  // Past its limit a registry is refused whole: the rows stay as they were known last, and the heading says so.
   assert.equal(after.status, 'partial — hub or observed registry unavailable');
-  assert.equal(after.rows.filter(r => r.sid).length, 0);
-  assert.equal(after.rows.length, 1024);
+  assert.equal(after.rows.length, 2048); assert.ok(!after.rows.some(r => r.sid === 's1024'));
 });
 
 test('review 9: a lower same-incarnation head replaces text, structure and discovered model together', async t => {
