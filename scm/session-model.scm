@@ -103,6 +103,13 @@
                            (let ((row (vector-copy (sn-row n))))
                              (for-each (lambda (k v) (vector-set! row k v)) '(0 2 4 5 16) (list (car answer) 'message (cdr answer) #t key))
                              (let ((words (session--node 'words source row '() (cdr answer) '()))) (sn-parent! words n) words)))))))))
+;; Why the prompt N has no answer, or that the agent is at it, in a few words.
+(define (sn-unanswered n)
+  (let ((did (sn-did n)))
+    (cond ((sn-busy? n) "It is still at work")
+          ((any (lambda (c) (eq? (sn-note c) 'interruption)) (sn-children n)) "Interrupted")
+          ((and did (= (did-calls did) 0)) "No answer")
+          (else "No answer after its last call"))))
 (define (session-lacks) (let ((head (source-head (session--main-source)))) (if head (vector-ref head 8) '())))      ; ((WHAT . WHY) ...) of what the session cannot show
 ;; Whether N is at work now: the last prompt of an agent that runs, until it has ended.
 (define (sn-busy? n)
@@ -153,7 +160,10 @@
 (define (session--source-of helper) (session--source (sn-key helper)))
 (define (session-of-row source id) (hash-table-ref/default (source-by-row source) id #f))
 (define (session--next-tick!) (let ((k (+ 1 (session--tick session--now)))) (session--tick! session--now k) k))
-(define (session--touch! n) (let ((k (session--next-tick!))) (let up ((n n)) (when n (sn-tick! n k) (up (sn-parent n))))))
+(define (session--touch! n)                    ; and a helper with the call that started it: they share an entry
+  (let ((k (session--next-tick!)))
+    (for-each (lambda (c) (when (sn-is? c 'helper) (sn-tick! c k))) (sn-children n))
+    (let up ((n n)) (when n (sn-tick! n k) (up (sn-parent n))))))
 
 ;;;; Ranges of ids
 (define (ranges-add ranges first end)

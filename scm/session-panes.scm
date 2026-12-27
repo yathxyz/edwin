@@ -131,7 +131,7 @@
             (cons '() (flow (- width 12) '(("Agent" . session-kind) "  ") (string-join (filter (lambda (x) (not (string=? x ""))) (list (clock ended) sum)) " · ") 'session-dim #t
                             (if (> failed 0) (list (dim " · ") (cons (format #f "~a failed" failed) 'session-bad)) '())))
             (cond (answer (cons '() (panes--prose answer width #f)))
-                  (else (list '() (list (dim (cond ((sn-busy? n) "It is still at work.") ((and did (> (did-calls did) 0)) "No answer after its last call.") (else "Nothing yet.")))))))
+                  (else (list '() (list (dim (sn-unanswered n))))))
             (append-map (lambda (l) (if (eq? (car l) 'tokens) '() (cons '() (flow (min width 92) '() (cdr l) 'session-dim #t)))) (session-lacks)))))
 (define (panes--step-entry n width most)
   (append (list (list '("Agent" . session-kind) "  " (panes--about n)))
