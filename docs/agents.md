@@ -36,7 +36,8 @@ opened in Workbench. Opening it here, or looking at it, does not count as readin
 | `s` / `e` | group by folder or state / show all that is over, or only the latest |
 | `]]` `[[`, `M-<down>` `M-<up>` | next, previous group |
 | `/` | show only the agents with every word typed, in title, folder, state or what matters now; ESC shows all again |
-| `c` / `a` / `r` | cancel its turn / start an agent / ask the hub again |
+| `a` / `x` | start an agent with a task, see below / drop the line of a start that did not come about |
+| `c` / `r` | cancel its turn / ask the hub again |
 | `S` / `M` | show or hide the sea / stop or start all motion |
 | `q`, `h` | go back |
 | `?` | all keys |
@@ -49,6 +50,43 @@ answered from the list: `C-c a !` answers those of sessions the hub runs, and an
 `M-x agent-session-remove` ends and forgets a session the hub runs.
 
 `M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
+
+### A new agent
+
+`a` opens a line at the bottom. Type what the agent should do and press RET: it starts with that as its first prompt. The line
+says what it would run with: the agent, what it asks you before it acts, and the folder, which is that of the agent or group at
+point, else the last one used. Nothing is sent before RET. A blank line starts nothing, and `C-g` and ESC leave the line.
+
+    New agent (claude: asks before changes, ~/garden): Water the beds by the wall
+
+| Key in the line | |
+|---|---|
+| `M-a` | the next agent the hub offers, those on other hosts too |
+| `M-r` | its next mode: how much it asks |
+| `M-i` | choose the folder, by its full path; `C-g` there leaves it as it was |
+| `M-e` | go on in a window, for a task of several lines; `C-c C-c` starts the agent, `C-c C-k` drops the text |
+
+A text that begins with `s:`, `a:`, `n:` or `o:` is not sent: it filters the list, as after `/`.
+
+"Its own settings" means that Edwin asks for no mode, and Claude Code and Codex do as they are set up on that host. omp then
+approves everything by itself, and the line says so; it has no other mode to choose here. "NEVER ASKS" is the mode in which
+Claude Code or Codex does anything without a question.
+
+What you choose with these keys is kept for the next start, the mode for each agent. To decide it in `init.scm`:
+`(set! agent-start-agent "codex")`, `(set! agent-start-mode "plan")` (the id of a mode; `#f` for the agent's own settings; an
+agent without that mode follows its own settings) and `(set! agent-start-folder "/home/me/garden")`.
+
+Until the session is there a line at the top of the list stands for it, and you can go on working. Point goes from that line to the
+session, if you left it there; the session is not opened. If no answer comes, or the hub is busy, Edwin asks again for ten
+minutes. All of these are one request to the hub, so no second agent starts, also when the connection to edwind breaks
+meanwhile. Then the line says one of these:
+
+- **Not started**, with what the hub said. `a` brings the task back with its agent, mode and folder, to be changed and sent again; one of
+  several lines comes back in the window. Where the hub names a session that ended, that session and its worktree are left as they are.
+- **Not known whether it started**. RET on the line asks again for the same start. `x` drops the line, and ends nothing at the hub.
+
+These lines are kept in edwind, or in Edwin itself where it runs alone, until that ends. `M-x agent-session-start` starts an
+agent without a task and opens it.
 
 ### What moves
 
@@ -165,6 +203,8 @@ why.
 
 - `agentHub.url` and `agentHub.tokenFile`, as for `agent-sessions`. The token needs the scope `read`, and `control` to
   send. `agentHub.steer: true` allows sending; without it `P` says so.
+- To start an agent with a task, a Workbench that takes `text` and `key` in `POST /v1/sessions`. An older one refuses such a request, and
+  the list says "This Workbench cannot start an agent with a task yet"; nothing is started then.
 - A Workbench that serves `/v1/observed/{id}/tree`, and `/v1/observed/{id}/message` with `/messages`. Without
   them the list still works, and opening an agent says that the route is missing. `C` and `F` need `?context=` of the tree
   route and `/v1/observed/{id}/fork`; without them they say that they are not available yet.

@@ -119,6 +119,13 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.starts()[0].text, 'Now: do n:this');
   });
 
+  test(`${mode}: agent-start from another buffer opens the list first`, async () => {
+    const s = await setup(mode);
+    s.Ed.feedKey('<cmd:agent-sessions-quit>', true); await s.settle(); s.L.evalText('(switch-to-buffer "*scratch*")'); assert.notEqual(s.E.current, s.list);
+    s.Ed.feedKey('<cmd:agent-start>', true); await s.type('From afar'); await s.keys('RET'); await s.until(() => s.starts().length === 1, 'the start');
+    assert.equal(s.E.current, s.list); assert.match(s.line(), /From afar/);
+  });
+
   test(`${mode}: busy, 503, 504 and no answer ask again with the same key, and one agent starts`, async () => {
     const s = await setup(mode);
     s.fake.answers = ['down', { status: 409, body: { code: 'busy', error: 'the checkout is still made; send it again' } }, { status: 503, body: { error: 'the hub is away' } }, { status: 504, body: { error: 'the hub took too long' } }, 'lost', 'held'];
