@@ -136,7 +136,10 @@ export class FakeTree {
       const found = this.rows.filter(r => r.id > after && r.kind !== 'result' && (kind !== 'error' || r.error || this.rows.some(x => x.parent === r.id && x.error)) && (kind !== 'edit' || r.edit) &&
         words.every(w => (w[0] === '-' ? !said(r).toLowerCase().includes(w.slice(1)) : said(r).toLowerCase().includes(w))));
       const page = found.slice(0, limit), more = found.length > page.length, last = page.at(-1);
-      return [200, { revision, total, more, ...(more ? { next: last!.id } : {}), hits: page.map(r => ({ node: this.wire(r), line: said(r).split('\n').find(l => words.some(w => l.toLowerCase().includes(w))) ?? '', marks: [] })) }];
+      return [200, { revision, total, more, ...(more ? { next: last!.id } : {}), hits: page.map(r => {
+        const has = (l: string) => words.filter(w => l.toLowerCase().includes(w)).length;
+        return { node: this.wire(r), line: said(r).split('\n').reduce((best, l) => (has(l) > has(best) ? l : best), ''), marks: [] };
+      }) }];
     }
     if (query.has('find')) {
       const words = query.get('find')!.toLowerCase().split(/\s+/).filter(Boolean);

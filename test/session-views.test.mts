@@ -170,17 +170,19 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('ESC', '/', ...'nowhere', 'RET'); assert.match(s.buffer('Session').text, /nothing matches/); assert.ok(pages <= 2, 'and what is not there needs no reading');
     const old = await open(t, mode, day(false)); await old.press('/', ...'Done 3', 'RET'); for (let i = 0; i < 9; i++) await old.settle();
     assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here');
+    await old.press('ESC', '/', ...'nowhere', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /nothing matches in what is here; of long\s+texts that is the beginning/);
   });
 
   test(`${mode}: a word far in a long message is shown under it, a helper's row is not taken for one of the session, and a prompt that could not be read is asked for again`, async t => {
     const s = await open(t, mode, (tree, hub) => {
       tree.you('Start'); const call = tree.tool('Agent', 'Look around'); tree.helper(call, 'a_1', { says: 'Look around' });
       const sub = hub.report('o_x/a_1', { title: 'helper' }); sub.you('Look around'); for (let i = 0; i < 9; i++) sub.tool('Bash', `inner ${i}`, 'ok');
-      tree.says(`${'long words '.repeat(200)}\nthen a pinecone fell\n${'and more '.repeat(200)}`); tree.you('And now?'); tree.says('Nothing.');
+      tree.says(`${'long words '.repeat(200)}\nthen a pinecone fell, long ago\n${'and more '.repeat(200)}`); tree.you('And now?'); tree.says('Nothing.');
       for (let i = 0; i < 90; i++) { tree.you(`Prompt ${i}`); for (let j = 0; j < 60; j++) tree.tool('Bash', `call ${i} ${j}`, i === 30 && j === 3 ? `${'x\n'.repeat(9000)}a thistle` : 'ok'); }
     }), request = s.owner.request;
     s.L.evalText("(for-each (lambda (n) (when (sn-is? n 'helper) (sn-read-later n))) (vector->list (session-order)))"); await s.settle();
     await s.press('/', ...'pinecone', 'RET'); assert.match(s.text(), /^\/ pinecone · 1 of/); assert.match(s.text(), /then a pinecone fell/); assert.doesNotMatch(s.text(), /inner/);
+    await s.press('ESC', '/', ...'long pinecone', 'RET'); assert.match(s.text(), /^\/ long pinecone · 1 of/); assert.match(s.text(), /then a pinecone fell/, 'also when another word is at its beginning');
     let failed = 0; s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=') && !failed++) throw new Error('gone for a moment'); return request(...a); };
     await s.press('ESC', '/', ...'thistle', 'RET'); for (let i = 0; i < 4; i++) { s.L.evalText('(session--tell! #f)'); await s.settle(); }
     assert.ok(failed > 1, `${failed} asked`); assert.match(s.text(), /^\/ thistle · 1 of/); assert.match(s.text(), /a thistle/);
