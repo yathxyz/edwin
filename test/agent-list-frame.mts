@@ -72,7 +72,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
     const b = list(); if (b) L.call('kill-buffer', [b]);
     owner.stop(); await fake.stop();
     // A timer that beats on would keep the process.
-    for (const timer of ['agent-sessions--timer', 'session--timer']) try { L.evalText(`(when ${timer} (cancel-timer ${timer}))`); } catch { /* session-view is not loaded */ }
+    for (const timer of E.timers.values()) clearTimeout(timer);
   });
   const settle = async () => { for (let i = 0; i < 3; i++) { do { await Ed.whenIdle(); await owner.listJob; await new Promise(r => setTimeout(r, 0)); } while (waiting); } };
   const list = () => E.buffers.find((b: Runtime) => Ed.agentSessions.isList(b));
