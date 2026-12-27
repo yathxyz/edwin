@@ -21,7 +21,7 @@
             (map (lambda (line) (append blank line)) (search-first--wrap (- width indent 8) (combined--facts n))))))
 (define (combined--lines s)
   (lambda (n width depth fold)
-    (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (quotient (current-time) 10) (sn-tick n))
+    (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (quotient (inexact->exact (floor (current-time))) 10) (sn-tick n))
              (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
 (define (combined--all s width)
   (let* ((all (sn-children (session-root))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
