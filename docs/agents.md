@@ -90,6 +90,10 @@ The keys of the tree below for folding, moving, copying, writing and forking do 
 The time line shows when each prompt and step ran, how long it took and what ran at the same time. The context shows what your next prompt
 is sent together with and what takes the room. Both go with the list, and the list with them.
 
+While the agent works, a light runs slowly over the row it is at, and quickly when something just happened. During a long thought
+the open prompt ends with `At work`. A helper stands on a branch: its sign breathes while it works, and each event sends a light up
+the branch. When nothing of this moves, Workbench has not heard that the agent works. `M` stops all motion.
+
 Whether there are two panes and what stands beside the list is kept for the next session and the next start. To have it always the same,
 set it in `init.scm`: `(define session-panes 1)`, `(define session-beside 'time)` (`'entry`, `'time` or `'context`).
 

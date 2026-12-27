@@ -1,5 +1,14 @@
 # Edwin release highlights
 
+## 0.38.0
+
+**A session of an agent**
+
+- A light runs over the row the agent is at, slowly while it works and quickly when something just happened. In a long thought the open
+  prompt ends with `At work`, so it is told from an agent that is gone. A helper stands on a branch, and its sign breathes while it
+  works. `M` stops the motion, as in the list.
+- What a harness tells the model before your first prompt stands in the list only where everything is shown.
+
 ## 0.37.0
 
 **The list of agents**
