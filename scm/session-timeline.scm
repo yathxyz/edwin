@@ -216,7 +216,7 @@
 (define (timeline--own-strip t strip r) (timeline--strip t strip (tr-zero r) (tr-parts r) (timeline--failures (tr-node r))))
 ;; A prompt that is closed, and under it what ran BESIDE it, of many the first five.
 (define (timeline--closed t width strip when gutter sign r beside)
-  (let* ((n (tr-node r)) (some (if (> (length beside) 6) (take beside 5) beside)) (indent (append gutter '("  "))) (unseen (if (sn-read? n) 0 (did-helpers (sn-did n)))))      ; helpers not read yet
+  (let* ((n (tr-node r)) (some (if (> (length beside) 6) (take beside 5) beside)) (indent (append gutter '("  "))) (did (if (sn-read? n) "" (did-sum (sn-did n)))))      ; what Workbench counted, as long as none of it is here
     (append (timeline--lines width strip (timeline--time when (tr-took r)) gutter sign (timeline--say (timeline--room width strip gutter) (sn-text n) 'session-you 2 (timeline--state n)) (list (timeline--own-strip t strip r)))
             (let loop ((xs some) (before (clock (tr-start r))))
               (if (null? xs) '()
@@ -224,7 +224,7 @@
                     (append (timeline--lines width strip (timeline--time (if (string=? when before) "" when) (tr-took x)) indent "  " (timeline--title (tr-node x) (timeline--room width strip indent) #f) (list (timeline--own-strip t strip x)))
                             (loop (cdr xs) when)))))
             (if (eq? some beside) '() (list (append (timeline--fill '() timeline--times) indent (list (dim (format #f "  and ~a more" (- (length beside) 5)))))))
-            (if (= unseen 0) '() (list (append (timeline--fill '() timeline--times) indent (list "  " (cons (count-of unseen "helper" "helpers") 'session-helper))))))))
+            (if (string=? did "") '() (list (append (timeline--fill '() (if (timeline--narrow? width) 0 timeline--times)) gutter (list "  " (dim (cut did (timeline--room width strip gutter))))))))))
 (define (timeline--prompt-closed t width strip r) (timeline--closed t width strip (clock (tr-start r)) '() "  " r (timeline--beside (timeline-by-node t) r)))
 
 ;;;; Layout
