@@ -134,7 +134,7 @@
 (define (context--title c depth text) (cut (context--words text) (- (* 2 (- (cx-width c) (context--lead-width c) (* 2 depth) 5)) 18)))
 ;; What N is in one line; of a note its word once.
 (define (context--says n)
-  (let ((word (sn-tool n)) (text (context--words (sn-text n))))
+  (let ((word (sn-tool n)) (text (if (sn-is? n 'call) (agent-tree--one-line (sn-text n)) (context--words (sn-text n)))))      ; a command is no Markdown
     (string-append (if (or (sn-failed? n) (sn-is? n 'error)) "✗ " "") (cond ((sn-is? n 'call) (string-append word " " text)) ((and (context--compaction? n) (agent-entry-more? (sn-row n))) (string-append word ": its summary stands for all before it")) ((string=? word text) word) (else (string-append word ": " text))))))
 (define (context--state n) (cond ((sn-running? n) (list (cons "running" 'session-good))) ((sn-stopped? n) (list (dim "stopped"))) (else '())))
 (define (context--biggest nodes) (fold-left (lambda (most n) (if (> (sn-size n) (sn-size most)) n most)) (car nodes) (cdr nodes)))
