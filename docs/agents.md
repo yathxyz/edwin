@@ -135,8 +135,14 @@ started it; where that is no such agent, or outside Linux, the prompt opens alon
 is not shown.
 
 Codex keeps its sessions in a server in the background unless told not to, and then nothing says which session a window of it
-shows: the prompt opens alone, and the echo area says why. Start it with `codex --no-daemon` to have the answer beside the prompt there too. For a minute
-after `/new` or `/resume`, and beside a side conversation, Codex has more than one session open; Edwin then says that it cannot
-tell which one asked, and shows none.
+shows. Edwin looks at the sessions which that server has open now, in the folder you started Codex in. If there is one, it is
+shown, with its first prompt in the mode line so that you see which it is. If there are several, or one may be missing (a session
+without a prompt yet, or Codex started with `--cd`, `--worktree` or `--remote`), the pane lists them, the newest first: `C-↓` `C-↑`
+and `M-i` take one, or `None of these`. You can go on typing meanwhile. If there is none, the prompt opens alone. A session stays
+open for about a minute after you left it, and one you resumed from another folder counts as being there: if the title is not
+the one you expect, `M-r` puts it away. `codex --no-daemon` leaves no doubt.
+
+With `--no-daemon`, for a minute after `/new` or `/resume` and beside a side conversation, Codex has more than one session open;
+Edwin then says that it cannot tell which one asked, and shows none.
 
 The files are `native/js/prompt-session.ts` (finds and reads the session) and `scm/prompt-window.scm`.
