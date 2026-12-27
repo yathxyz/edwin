@@ -74,8 +74,8 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.text(), /▸ Still on: Make the header smaller$/m); assert.doesNotMatch(s.text(), /What does the page/);
     await s.go('Compacted, not'); await s.press('TAB'); assert.match(s.text(), /^ *1\.7k +▸ What does the page do\?$/m, 'its size, and no bar');
     await s.go('Compacted: its'); await s.press('TAB'); assert.match(s.text(), /▾ Compacted: The page got a smaller header\./);
+    await s.go('big: Run sleep'); await s.press('TAB'); assert.match(s.text().replace(/\n +/g, ' '), /▾ big: Run sleep 100 && echo \*one\* and \*two\* and three and then the end/, 'a call that is open has all of its line');
     await s.go('Still on'); await s.press('TAB'); assert.match(s.text(), /▸ Now the footer\./);
-    await s.go('▸ Run sleep'); await s.press('TAB'); assert.match(s.text().replace(/\n +/g, ' '), /▾ Run sleep 100 && echo \*one\* and \*two\* and three and then the end/, 'a call that is open has all of its line');
     const other = await open(t, mode, tree => { work(tree); compact(tree); tree.you('Go on'); tree.says('Yes.'); });
     await other.press(CONTEXT); assert.match(other.text(), /▸ Compacted: its summary stands for all before it$/m); assert.doesNotMatch(other.text(), /tokens|Still on/);
   });
