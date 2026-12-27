@@ -2,6 +2,15 @@
 
 ## 0.37.0
 
+**The list of agents**
+
+- Each agent is one calm line: how it stands, in words, what it wants or does, and for how long. The top line counts those that need
+  you, those finished for you to read, and those at work. The groups are folders, or states with `s`.
+- SPC shows more of the agent at point below the list, with the whole question it asks, and `P` writes to it. Looking is not reading:
+  nothing is marked as seen.
+- `/` keeps only the agents with every word you type; `s:`, `a:`, `n:` and `o:` look only at the state, harness, name or host.
+- Helpers are folded under their agent, which shows how many there are. One that needs you is always shown.
+
 **A session of an agent**
 
 - RET on an agent opens its session in a new view: your prompts, each with what came of it, and beside them the whole entry point is on.
