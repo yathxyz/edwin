@@ -36,7 +36,7 @@
       (let ((others (remove (lambda (c) (sn-is? c 'thought)) nodes))) (if (null? others) nodes others))))
 (define (panes--thought n)                    ; what was thought right before N
   (let ((before (and (sn-is? (sn-parent n) 'step) (memq n (reverse (sn-children (sn-parent n))))))) (and before (pair? (cdr before)) (sn-is? (cadr before) 'thought) (cadr before))))
-(define panes--busy-sign (cons "◩" 'session-agent))
+(define panes--busy-sign (cons "◩" 'session-good))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
 (define (panes--lines n width depth fold #!optional title)
@@ -243,14 +243,7 @@
       (panes--moved! s (ss-node-at s)))))
 (define (panes--moved! s n)
   (let ((r (panes--right s)))
-    (if (not r) (panes--draw! s n)
-        (when (and n (pair? (ss-windows r)))
-          (let ((i (ss-item-of r n)))         ; it only goes there where that is shown already
-            (if (not i) (ss-reveal! r n)
-                (with-current-buffer (ss-buffer r)
-                  (goto-char (session--start (si-key i)))
-                  (for-each (lambda (w) (set-window-point! w (point))) (ss-windows r))
-                  (ss-see! r (point) (point)))))))))
+    (if r (when (and n (pair? (ss-windows r))) (ss-point! r n)) (panes--draw! s n))))
 (define (panes--split! s)
   (panes--reader! s)
   (let ((here (selected-window)) (index (panes--window (ss-buffer s))))

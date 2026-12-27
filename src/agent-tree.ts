@@ -83,13 +83,9 @@ function query(a: Agent, q: SchemeValue): Wire {
 function mailbox(a: Agent): string {
   return a.agent === undefined ? a.id : signal('user-error', `${a.name} cannot be reached: Workbench knows it only from its files, not as a running agent`) as never;
 }
-/* What the model had in front of it, for the fields ASKED of the context route. */
-async function contextOf(a: Agent, asked: Record<string, unknown>): Promise<SchemeValue> {
-  const rows = async (more: object) => await api().call('agent-context', [a.id, { ...asked, ...more }]) as Wire;
-  const page = await rows({}), { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
-  // The last entry is often the output of a tool: what the agent did is the call.
-  const deed = (xs: unknown) => objects(xs).findLast(n => /^(?:turn|message|tool)$/.test(String(n.kind)));
-  const end = last && (deed([last]) ?? deed((await rows({ after: Math.max(0, (number(last.id) || 0) - 64) || undefined, limit: 64 })).nodes) ?? last);
+/* END is the entry it says it ends with. */
+function contextOf(page: Wire, a: Agent, end = page.last as Wire | undefined): SchemeValue {
+  const { tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
   const says = end && line(end.summary), name = end && line(end.label);
   return [text(page.revision), end ? end.kind === 'tool' && says ? `${name}: ${says}` : says || name! : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
     tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
@@ -102,7 +98,7 @@ async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
   if (q !== intern('messages')) {
     const { whole, ...asked } = query(a, q);
     if (asked.entry !== undefined) return entryOf(await api().call('agent-tree-entry', [a.id, asked, whole === true]) as Wire, a);
-    if (asked.context !== undefined) return contextOf(a, asked);
+    if (asked.context !== undefined) return contextOf(await api().call('agent-context', [a.id, asked]) as Wire, a);
     return pageOf(await api().call('agent-tree', [a.id, asked]) as Wire, a);
   }
   const r = await api().call('agent-messages', [mailbox(a)]) as Wire;
@@ -130,8 +126,11 @@ Ed.blockingEditorPrimitive('agent-read-text', 'AGENT REVISION ID', 'Every word o
 Ed.blockingEditorPrimitive('agent-read-records', 'AGENT REVISION ID', 'The stored records behind the entry ID of the page of AGENT that REVISION names: JSON, one record to a line, as the harness wrote them.', words('raw'));
 Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is what was said or done last in it, in words, or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
   async ([x, revision, id, after, limit]: SchemeValue[]) => {
-    const a = agentOf(x);
-    return contextOf(a, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: number(after) || undefined, limit: number(limit) });
+    const a = agentOf(x), rows = async (after: number | false, limit: SchemeValue) => await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: after || undefined, limit: number(limit) }]) as Wire;
+    const page = await rows(number(after), limit), last = page.last as Wire | undefined;
+    // The last entry is often the output of a tool: what the agent did is the call.
+    const deed = (xs: unknown) => objects(xs).findLast(n => /^(?:turn|message|tool)$/.test(String(n.kind)));
+    return contextOf(page, a, last && (deed([last]) ?? deed((await rows(Math.max(0, (number(last.id) || 0) - 64), 64)).nodes) ?? last));
   });
 L.D('agent-name', 'AGENT', 'What AGENT is called.', ([x]: SchemeValue[]) => agentOf(x).name);
 L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: SchemeValue[]) => { const p = agentOf(a), q = agentOf(b); return p.id === q.id && p.agent === q.agent; });

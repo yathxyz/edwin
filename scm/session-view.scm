@@ -165,7 +165,8 @@
                (let ((d (vector-ref c 3))) (if (string=? d "") '() (string-split-lines (string-trim-right d)))))))
 ;; A call opened in a list: what it was given and the beginning of what came back, of a failed one from what went wrong on.
 (define (call-detail-lines n width depth)
-  (append (call-given-lines n width depth 40)
+  (append (let ((given (call-given-lines n width depth 40)))      ; without what its own line says
+            (if (and (pair? given) (member (string-trim (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) (car given)))) (list (sn-text n) (string-append "$ " (sn-text n))))) (cdr given) given))
           (cond ((sn-failed? n) (let ((lines (call-complaint n))) (append (excerpt width depth (string-trim (car lines)) 'session-bad 4) (excerpt width depth (string-join (cdr lines) "\n") 'session-out 12))))
                 ((session--edit? n) '())
                 (else (excerpt width depth (sn-output n) 'session-out 12)))))
@@ -194,7 +195,9 @@
   (with-current-buffer (ss-buffer s)
     (let* ((to (and (not (default-object? to)) to))
            (items (let draw ((columns (agent-tree-columns)) (again? #t))
-                    (let* ((width (max 30 (- columns (if (< columns 60) 1 2)))) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
+                    (let* ((width (let ((held (ss-local s 'width)) (most (max 30 (- columns (if (< columns 60) 1 2)))))      ; one that nearly fills the window stays, or all lines would be made anew
+                                    (if (and held (< held columns) (>= held (- most 3))) held (max 30 (- most (if held 0 2))))))
+                           (kept (ss-local! s 'width width)) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
                       (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
                       (let ((now (agent-tree-columns))) (if (and again? (<= now width)) (draw now #f) items))))))     ; more digits in the line numbers
       (ss-items! s items)
