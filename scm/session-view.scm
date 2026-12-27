@@ -204,10 +204,22 @@
       (let ((i (and to (ss-shown s to)))) (when i (session--to-item! s i (ss-hit? s to))))
       (session--paint s)
       ((session-view-drawn (ss-view s)) s)
-      (agent-tree-status! (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
-                              (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
+      (session--line! s))
     (session--follow))
   #f)
+;; The mode line: what TITLE says, then of KEYS as many as there is room for, the last one always.
+(define (session--title! title keys)
+  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (cut title (max 10 room))))
+    (let loop ((keys (reverse (cdr (reverse keys)))) (hint "") (room (- room (string-length title))))
+      (if (or (null? keys) (> (+ 3 (string-length (car keys))) room)) (agent-surface-title! title (string-append hint last-key))
+          (loop (cdr keys) (string-append hint (car keys) " · ") (- room 3 (string-length (car keys))))))))
+;; That of S. A view may set the local line-keys, which gives the keys worth naming now.
+(define (session--line! s)
+  (let ((status (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
+                    (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
+    (with-current-buffer (ss-buffer s)
+      (session--title! (string-join (filter (lambda (x) (not (string=? x ""))) (list (if (ss-local s 'host) "" (agent-tree--one-line (agent-name (session-main-agent (ss-model s))))) (if (ss-local s 'list?) "" (session-view-title (ss-view s))) status)) " · ")
+                       (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) '("q back" "TAB open" "? keys")) (else '("RET open" "/ search" "q back" "? keys")))))))
 (define (session--to-item! s i hit?)     ; point to the item I, seen in every window of S
   (goto-char (session--start (si-key i)))
   (when hit? (session--to-words! s i))
@@ -312,6 +324,11 @@
     (ss-forced! s path) (ss-local! s 'target n)
     (ss-render! s n)
     (when (and (not (default-object? keep?)) keep?) (session--settle! s))))
+
+;; The same for a view that goes along with another one: when N has a line there, point goes to it and nothing is drawn.
+(define (ss-point! s n)
+  (let ((i (ss-line-in (ss-items s) n)))
+    (if i (with-current-buffer (ss-buffer s) (session--to-item! s i #f)) (ss-reveal! s n))))
 
 ;;;; Search: words in any order in everything a node says, outputs too, and the filters of Search first (search.scm)
 (define (session-matches query)
