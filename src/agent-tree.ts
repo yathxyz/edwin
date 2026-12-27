@@ -12,7 +12,7 @@ const agents = new WeakSet<object>(), api = () => Ed.agentSessions;
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
 const { cut } = Ed.display;
-const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
+const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ') : '');
 const line = (x: unknown) => text(x, 512).replace(/\s+/g, ' ').trim();
 const number = (x: unknown): number | false => (typeof x === 'number' && Number.isFinite(x) ? x : false);
 const some = (x: unknown): string | false => line(x) || false;
@@ -27,14 +27,20 @@ function agentOf(x: SchemeValue): Agent {
   const row = api().reported(x);
   return row ? agent(row.id, undefined, row.name) as unknown as Agent : signal('user-error', 'The hub runs this session; its transcript is its history') as never;
 }
+Ed.agentOf = agentOf;
+const two = (x: unknown): SchemeValue => (Array.isArray(x) && x.length === 2 ? new L.Pair(number(x[0]), number(x[1])) : false);
 const doing = (d: unknown): SchemeValue => (object(d) ? [line(d.label), line(d.summary), number(d.at), d.done === true] : false);
-/* #(ID PARENT KIND LABEL TEXT MORE? CHILDREN ERRORS OPEN EDIT? ERROR? AT TOOK STATE DOING AGENT KEY STEP BRANCH DOES) */
+/* What came of a prompt: #(CALLS RUNS READS EDITS SEARCHES WEBS MESSAGES HELPERS OTHERS FILES FAILED ENDED ANSWER), ANSWER (ID . TEXT) or #f. */
+const DID = ['calls', 'runs', 'reads', 'edits', 'searches', 'webs', 'messages', 'helpers', 'others', 'files', 'failed'];
+const didOf = (d: unknown): SchemeValue => (object(d) ? [...DID.map(k => number(d[k]) || 0), number(d.ended), object(d.answer) ? new L.Pair(number(d.answer.id), text(d.answer.text)) : false] : false);
+/* #(ID PARENT KIND LABEL TEXT MORE? CHILDREN ERRORS OPEN EDIT? ERROR? AT TOOK STATE DOING AGENT KEY STEP BRANCH DOES FILES LINES NOTE SIZE DID TOKENS) */
 function node(n: Wire, root: string): SchemeValue[] {
   const helper = typeof n.agent === 'string' ? n.agent : '', own = typeof n.observed === 'string' ? n.observed : '';
   const says = text(n.text) || line(n.summary);
   return [number(n.id), number(n.parent), intern(line(n.kind)), line(n.label), says, n.body === true, number(n.children) || 0, number(n.errors) || 0, number(n.open) || 0,
     n.edit === true, n.error === true, number(n.at), number(n.took), some(n.state), doing(n.doing),
-    own ? agent(own, undefined, says) : helper ? agent(root, helper, says) : false, text(n.key), number(n.step), number(n.branch), some(n.does)];
+    own ? agent(own, undefined, says) : helper ? agent(root, helper, says) : false, text(n.key), number(n.step), number(n.branch), some(n.does),
+    L.listOf(Array.isArray(n.files) ? n.files.map(line) : []), two(n.lines), n.note ? intern(line(n.note)) : false, number(n.size) || 0, didOf(n.did), two(n.tokens)];
 }
 function pageOf(page: Wire, a: Agent): SchemeValue {
   if (page.stale === true) return intern('stale');
@@ -44,7 +50,25 @@ function pageOf(page: Wire, a: Agent): SchemeValue {
   const head = object(page.agent) ? page.agent : {};
   const trail = objects(head.trail).filter(s => typeof s.observed === 'string').map(s => new L.Pair(line(s.name), agent(s.observed as string, typeof s.agent === 'string' ? s.agent : undefined, line(s.name))));
   return [text(page.revision), number(page.total), number(page.target), nodes(page.nodes), nodes(page.ancestors),
-    [some(head.name), some(head.type), some(head.state), doing(head.doing), L.listOf(trail)], page.reset === true, some(page.notice)];
+    [some(head.name), some(head.type), some(head.state), doing(head.doing), L.listOf(trail), some(head.harness), canOf(head.can), didOf(head.did), L.listOf(objects(head.lacks).map(x => new L.Pair(intern(line(x.what)), line(x.why))))], page.reset === true, some(page.notice)];
+}
+/* What can be done with an agent, as (WHAT . #t or why not). */
+const canOf = (x: unknown): SchemeValue => L.listOf(object(x) ? Object.entries(x).map(([k, v]) => new L.Pair(intern(line(k)), v === true || line(v) || 'Workbench gives no reason')) : []);
+/* An entry as an alist of what is there: its fields are Workbench's, and none is of one harness alone. Long texts keep every
+   character a buffer can show. */
+const whole = (x: unknown) => text(x, 1 << 22);
+function entryOf(e: Wire, a: Agent): SchemeValue {
+  if (e.stale === true) return intern('stale');
+  const out: [string, SchemeValue][] = [];
+  for (const k of ['does', 'tool', 'path', 'recipient', 'type', 'url', 'directory']) if (typeof e[k] === 'string') out.push([k, line(e[k])]);
+  for (const k of ['purpose', 'command', 'query', 'text', 'task']) if (typeof e[k] === 'string') out.push([k, whole(e[k])]);
+  for (const k of ['from', 'to']) if (number(e[k]) !== false) out.push([k, number(e[k])]);
+  if (e.next) out.push(['more', true]);
+  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(Array.isArray).map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
+  if (Array.isArray(e.changes)) out.push(['changes', L.listOf(objects(e.changes).map(c => [line(c.path), intern(line(c.how)), some(c.was), whole(c.diff)]))]);
+  if (object(e.output)) out.push(['output', [whole(e.output.text), number(e.output.exit), number(e.output.seconds), !!e.output.next]]);
+  if (Array.isArray(e.workers)) out.push(['workers', L.listOf(objects(e.workers).map(w => node(w, a.id)))]);
+  return L.listOf(out.map(([k, v]) => new L.Pair(intern(k), v)));
 }
 const progress = (x: unknown): SchemeValue => (object(x) ? [intern(line(x.state)), number(x.at)] : false);
 const receipt = (m: Wire): SchemeValue[] => [line(m.id), text(m.text, 8192), number(m.at), number(m.takenAt), progress(m.agent), progress(m.parent)];
@@ -60,41 +84,64 @@ function query(a: Agent, q: SchemeValue): Wire {
 function mailbox(a: Agent): string {
   return a.agent === undefined ? a.id : signal('user-error', `${a.name} cannot be reached: Workbench knows it only from its files, not as a running agent`) as never;
 }
+/* END is the entry it says it ends with. */
+function contextOf(page: Wire, a: Agent, end = page.last as Wire | undefined): SchemeValue {
+  const { tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
+  const says = end && line(end.summary), name = end && line(end.label);
+  return [text(page.revision), end ? end.kind === 'tool' && says ? `${name}: ${says}` : says || name! : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
+    tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
+    new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
+    c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
+    d ? [typeof d.text === 'string' ? d.text : '', d.cut === true, number(d.files) || 0] : false,
+    fork!.possible === true || line(fork!.reason) || 'Workbench gives no reason'];
+}
 async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
-  if (q !== intern('messages')) return pageOf(await api().call('agent-tree', [a.id, query(a, q)]) as Wire, a);
+  if (q !== intern('messages')) {
+    const { whole, ...asked } = query(a, q);
+    if (asked.entry !== undefined) return entryOf(await api().call('agent-tree-entry', [a.id, asked, whole === true]) as Wire, a);
+    if (asked.context !== undefined) return contextOf(await api().call('agent-context', [a.id, asked]) as Wire, a);
+    return pageOf(await api().call('agent-tree', [a.id, asked]) as Wire, a);
+  }
   const r = await api().call('agent-messages', [mailbox(a)]) as Wire;
   return [r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
 }
-const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL) RESET? NOTICE), TRAIL a list of (NAME . AGENT)';
-Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
+const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL HARNESS CAN DID LACKS) RESET? NOTICE), TRAIL a list of (NAME . AGENT), CAN of (WHAT . #t or why not), LACKS of (WHAT . WHY)';
+Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
-  const a = agentOf(x), give = L.toFn(fn);
+  const a = agentOf(x); return later(() => read(a, q), fn);
+});
+L.D('agent-row-more-later', 'ROW FN', 'Ask what the list has no room for of the agent of a list ROW, without waiting: FN gets, as with agent-read-later, #(ASK TOOL INPUT DOING SAID ERROR REACHABLE? REASON RECEIPTS), texts of at most 4096 units, or a string. This only reads.', ([x, fn]: SchemeValue[]) => {
+  const asked = api().more(x);
+  return later(async () => {
+    const r = await asked as Wire;
+    return [...[r.ask, r.tool, r.input, r.doing, r.said, r.error].map(t => text(t, 4096)), r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
+  }, fn);
+});
+function later(answers: () => Promise<SchemeValue>, fn: SchemeValue): SchemeValue {
+  const give = L.toFn(fn);
   let wanted = true;
   void (async () => {
     let answer: SchemeValue;
-    try { answer = await read(a, q); } catch (e) { answer = Ed.errorText(e) || 'The agent hub did not answer'; }
+    try { answer = await answers(); } catch (e) { answer = Ed.errorText(e) || 'The agent hub did not answer'; }
     const tell = () => { if (wanted) L.apply(give, [answer]); };
     if (E.mini) Ed.runCallback(tell); else Ed.deferCommand(() => { Ed.runTimer(tell); });
   })();
   return () => { wanted = false; return false; };
-});
+}
 const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]) => {
   const a = agentOf(x);
   return await api().call('agent-tree-text', [a.id, { agent: a.agent, [field]: number(id), revision: L.S.str(revision, 'agent-read-text') }]) as string;
 };
 Ed.blockingEditorPrimitive('agent-read-text', 'AGENT REVISION ID', 'Every word of the entry ID of the page of AGENT that REVISION names.', words('body'));
 Ed.blockingEditorPrimitive('agent-read-records', 'AGENT REVISION ID', 'The stored records behind the entry ID of the page of AGENT that REVISION names: JSON, one record to a line, as the harness wrote them.', words('raw'));
-Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is the last entry of it in words or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
+Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is what was said or done last in it, in words, or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
   async ([x, revision, id, after, limit]: SchemeValue[]) => {
-    const a = agentOf(x), page = await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: number(after) || undefined, limit: number(limit) }]) as Wire;
-    const { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
-    return [text(page.revision), last ? line(last.summary) || line(last.label) : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
-      tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
-      new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
-      c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
-      d ? [typeof d.text === 'string' ? d.text : '', d.cut === true, number(d.files) || 0] : false,
-      fork!.possible === true || line(fork!.reason) || 'Workbench gives no reason'];
+    const a = agentOf(x), rows = async (after: number | false, limit: SchemeValue) => await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: after || undefined, limit: number(limit) }]) as Wire;
+    const page = await rows(number(after), limit), last = page.last as Wire | undefined;
+    // The last entry is often the output of a tool: what the agent did is the call.
+    const deed = (xs: unknown) => objects(xs).findLast(n => /^(?:turn|message|tool)$/.test(String(n.kind)));
+    return contextOf(page, a, last && (deed([last]) ?? deed((await rows(Math.max(0, (number(last.id) || 0) - 64), 64)).nodes) ?? last));
   });
 L.D('agent-name', 'AGENT', 'What AGENT is called.', ([x]: SchemeValue[]) => agentOf(x).name);
 L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: SchemeValue[]) => { const p = agentOf(a), q = agentOf(b); return p.id === q.id && p.agent === q.agent; });
@@ -158,6 +205,10 @@ if (steer) {
     const session = object(reply.session) ? reply.session : {};
     return new L.Pair(agent(String(reply.observed), undefined, line(session.title) || said.trim().split('\n')[0]), L.listOf(objects(reply.configErrors).map(e => `${line(e.id)}: ${line(e.error)}`)));
   });
+  L.D('agent-forking', 'AGENT', 'The keys of the entries of AGENT after which a new session would start whose first prompt is being written in a window.', ([x]: SchemeValue[]) => {
+    const { id, agent } = agentOf(x), shown = new Set(Ed.allWindows().map(w => w.buffer));
+    return L.listOf([...letters].filter(([b, { to }]) => shown.has(b) && to.id === id && to.agent === agent).flatMap(([, { fork }]) => fork ? [fork.node] : []));
+  });
   L.D('agent-compose-drop', '', 'Drop the message written in the current buffer and close its window.', () => {
     const l = letter(), b = E.current;
     letters.delete(b); leave(b, l); return false;
@@ -203,23 +254,25 @@ if (Ed.agentSurface) return;
 const { signal, intern } = L;
 /* The buffer is a run of blocks, one to each entry shown. A drawing names every block in order and gives the lines of
    those that changed; the others keep their text, and with it point, marks and folds of the eye. */
-interface Block { key: string; text: string; faces: { s: number; e: number; value: string }[] }
+interface Block { key: string; text: string; faces: { s: number; e: number; value: string }[]; motion: EdTextSpan[] }
 interface Surface { blocks: Block[]; starts: number[]; status: string; own?: [string, string] }
 const shown = new WeakMap<EdBuffer, Surface>();
 const surface = (): Surface => shown.get(E.current) ?? signal('user-error', 'No agent\'s history here') as never;
 function blockOf(key: string, lines: SchemeValue): Block {
-  const faces: Block['faces'] = [];
+  const faces: Block['faces'] = [], motion: EdTextSpan[] = [];
   let out = '';
   for (const l of L.arr(lines)) {
     for (const p of L.arr(l)) {
+      const field = p instanceof L.Pair && !(p.cdr instanceof L.Sym) ? L.fnOrNull(p.cdr) : null;
+      if (field) motion.push({ s: out.length, e: out.length + L.S.str((p as { car: SchemeValue }).car, 'agent-tree-draw!').length, value: field });
       const face = p instanceof L.Pair && p.cdr instanceof L.Sym ? p.cdr.name : '', s = L.S.str(p instanceof L.Pair ? p.car : p, 'agent-tree-draw!');
-      if (face && !Ed.validTextFace(face) || s.includes('\n')) return signal('wrong-type-argument', 'A line is a list of strings without line breaks and (TEXT . FACE)', p) as never;
+      if (face && !Ed.validTextFace(face) || s.includes('\n')) return signal('wrong-type-argument', 'A line is a list of strings without line breaks, (TEXT . FACE) and (TEXT . FIELD)', p) as never;
       if (face && s) faces.push({ s: out.length, e: out.length + s.length, value: face });
       out += s;
     }
     out += '\n';
   }
-  return { key, text: out, faces };
+  return { key, text: out, faces, motion };
 }
 function blockAt(s: Surface, pos: number): number {
   let lo = 0, hi = s.starts.length;
@@ -239,7 +292,7 @@ function positionOf(block: Block, start: number, row: number, column: number) {
   for (let i = 0; i < at; i++) pos += lines[i].length + 1;
   return pos + Math.min(column, lines[at].length);
 }
-L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a list of (KEY . LINES) with distinct KEYs. LINES is a list of lines, each a list of strings and (TEXT . FACE), or #f to keep what the block shows. Only blocks that differ are written; every point and window start stays on the line of its block. Returns how many blocks were written.', ([given]: SchemeValue[]) => {
+L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a list of (KEY . LINES) with distinct KEYs. LINES is a list of lines, each a list of strings, (TEXT . FACE) and (TEXT . FIELD), FIELD a procedure that paints TEXT as motion-put! says and is as wide, or #f to keep what the block shows. Only blocks that differ are written; every point and window start stays on the line of its block. Returns how many blocks were written.', ([given]: SchemeValue[]) => {
   const b = E.current, s = surface(), old = new Map(s.blocks.map((x, i) => [x.key, i])), ops: EdEditOp[] = [];
   const blocks = L.arr(given).map(x => {
     if (!(x instanceof L.Pair)) return signal('wrong-type-argument', 'A block is (KEY . LINES)', x) as never;
@@ -256,7 +309,7 @@ L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a 
     if (i !== undefined && i >= at) {
       drop(i); at++;
       const was = s.blocks[i];
-      if (was !== x && (was.text !== x.text || JSON.stringify(was.faces) !== JSON.stringify(x.faces))) {
+      if (was !== x && (was.text !== x.text || JSON.stringify(was.faces) !== JSON.stringify(x.faces) || was.motion.length !== x.motion.length || was.motion.some((m, k) => m.s !== x.motion[k].s || m.value !== x.motion[k].value))) {
         written++;
         let head = 0, tail = 0;
         const most = Math.min(was.text.length, x.text.length);
@@ -271,14 +324,15 @@ L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a 
   drop(s.blocks.length);
   if (ops.length) Ed.applyOps(b, ops, 'server');
   s.blocks = blocks; s.starts = [];
-  const index = new Map<string, number>(), faces: Block['faces'] = [];
+  const index = new Map<string, number>(), faces: Block['faces'] = [], motion: EdTextSpan[] = [];
   let start = 0;
   blocks.forEach((x, i) => {
     index.set(x.key, i); s.starts.push(start);
     for (const f of x.faces) faces.push({ s: start + f.s, e: start + f.e, value: f.value });
+    for (const m of x.motion) motion.push({ s: start + m.s, e: start + m.e, value: m.value });
     start += x.text.length;
   });
-  if (faces.length) (b.textProperties ??= new Map()).set('face', faces); else b.textProperties?.delete('face');
+  for (const [name, spans] of [['face', faces], ['motion', motion]] as const) if (spans.length) (b.textProperties ??= new Map()).set(name, spans); else b.textProperties?.delete(name);
   b.textFaceTick = (b.textFaceTick ?? 0) + 1;
   const back = (p: ReturnType<typeof placeOf>, now: number) => {
     const i = p ? index.get(p.key) : undefined;
@@ -300,6 +354,9 @@ L.D('agent-tree-span', 'KEY', 'Where the block KEY begins and the next one does,
 L.D('agent-tree-columns', '', 'How many columns the window that shows the current buffer has for text.', () => {
   const w = E.sel?.buffer === E.current ? E.sel : Ed.allWindows().find(w => w.buffer === E.current);
   return w && Ed.display.textColumns(w) || 80;
+});
+L.D('agent-tree-rows', '', 'How many rows the window that shows the current buffer has for text, 0 without one.', () => {
+  const w = windowOf(E.current); return w ? Ed.display.textRoom(w).rows : 0;
 });
 L.D('agent-clip', 'TEXT COLUMNS', 'The line TEXT at most COLUMNS wide, cut with an ellipsis.', ([text, columns]: SchemeValue[]) => Ed.display.clip(L.S.str(text, 'agent-clip'), L.S.num(columns, 'agent-clip')));
 /* TEXT as lines of (CHARACTER, FACE), its Markdown read by the editor's own lexer and its marks taken away. */
@@ -425,5 +482,8 @@ Ed.hooks.modeLine = b => shown.get(b)?.own ?? line?.(b);
 Ed.agentSurface = { show(b, mode) {
   Ed.switchMajorMode(b, mode); b.readOnly = true; b.evilState = 'normal';
   shown.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+}, key(b, pos) {
+  const s = shown.get(b), i = s ? blockAt(s, pos) : -1;
+  return i < 0 ? undefined : s!.blocks[i].key;
 } };
 };

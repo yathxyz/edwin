@@ -90,10 +90,11 @@
 
 ;; The first row is edited with the usual Insert keys. On exit, only its
 ;; surviving, single-line insertion is replayed, at markers that followed it.
+;; It ends at LAST, which moves with the text: electric-pair-mode puts some after point.
 (define (evil--start-block-insert start rows)
-  (let* ((first (copy-marker start))
+  (let* ((first (copy-marker start)) (last (copy-marker start #t))
          (others (map (lambda (r) (cons (copy-marker (vector-ref r 0)) (vector-ref r 1))) rows))
-         (markers (cons first (map car others))))
+         (markers (cons* first last (map car others))))
     (when (evil-visual-state?) (evil-exit-visual-state))
     (goto-char start)
     (evil-insert-state
@@ -105,7 +106,7 @@
              (when finish?
                (let* ((start (marker-position first))
                       (text (and (not (marker-deleted? first)) (< start (point))
-                                 (buffer-substring start (point)))))
+                                 (buffer-substring start (max (point) (marker-position last))))))
                  (when (and text (not (string-contains text "\n")) (pair? others))
                    (let ((target (capture-buffer-edit-target)))
                      (let loop ((rows others) (previous start) (plan '()))

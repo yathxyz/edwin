@@ -1239,18 +1239,25 @@ interface Scope { parent: Scope | null; level: number; names: Map<SchemeValue, n
 class Scope {
   // A child frame, promise or first-class environment can keep this lexical frame after return.
   frameMayEscape = false;
+  // For a let* (see letStar): the names bound before in the same frame, and the scope that counts the slots of the frame.
+  before: Scope | null = null;
+  whole: Scope = this;
   constructor(parent: Scope | null, names: Iterable<SchemeValue>) {
     this.parent = parent; if (parent) parent.frameMayEscape = true;
     this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null;
     let k = 1; for (const n of names) this.names.set(checkId(n), k++); this.size = k; if (scan) scan.scopes.add(this);
   }
-  add(name: SchemeValue) { checkId(name); const k = this.size++; this.names.set(name, k); return k; }
+  add(name: SchemeValue) { checkId(name); const k = this.whole.size++; this.names.set(name, k); return k; }
+  /* The slot of NAME in this frame. */
+  slot(name: SchemeValue) { for (let v: Scope | null = this; v; v = v.before) { const k = v.names.get(name); if (k !== undefined) return k; } }
 }
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
   for (let s = scope; s; s = s.parent, depth++) {
-    if (s.macros && s.macros.has(id)) return { macro: s.macros.get(id)!, at: s };
-    const k = s.names.get(id); if (k !== undefined) return { depth, index: k, at: s };
+    for (let v: Scope | null = s; v; v = v.before) {
+      if (v.macros && v.macros.has(id)) return { macro: v.macros.get(id)!, at: v };
+      const k = v.names.get(id); if (k !== undefined) return { depth, index: k, at: v };
+    }
   }
   if (id instanceof Alias && !id.top && id.binding) {
     // Not rebound by its template. Address the definition's slot from the *use* frame.
@@ -1263,6 +1270,19 @@ function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
     return { at, depth, index: r.index };
   }
   return null;
+}
+/* The slots and initializers of a let*, all in one frame. A lambda in an initializer is compiled for calls that can wait
+   only when it is first called so, and an environment is asked later still: once an initializer may have kept the scope,
+   the names that follow go to a new scope of the same frame. FIRST counts the slots, INNER sees all the names. */
+function letStar<N>(form: SchemeValue, scope: Scope | null, compile: (init: SchemeValue, at: Scope) => N) {
+  const first = new Scope(scope, []);
+  let inner = first;
+  const steps = arr(form).map((b): [number, N] => {
+    const [id, init] = b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false], node = compile(init, inner);
+    if (inner.frameMayEscape) { const before = inner; inner = new Scope(scope, []); inner.before = before; inner.whole = first; }
+    return [inner.add(id), node];
+  });
+  return { first, inner, steps };
 }
 const baseName = <T extends SchemeValue>(id: T): Exclude<T, Alias> | Sym => id instanceof Alias ? baseName(id.sym) : id as Exclude<T, Alias>;
 function strip(x: SchemeValue): SchemeValue {
@@ -1304,7 +1324,7 @@ function variableBox(id: SchemeValue): Box {
 function sameIdentifier(p: SchId, def: Scope | null, f: SchId, use: Scope | null) {
   const a = lookup(def, p), b = lookup(use, f);
   if (!a || !b) return a === b && globalId(p) === globalId(f);
-  return a.macro || b.macro ? a.macro === b.macro : a.at === b.at && a.index === b.index;
+  return a.macro || b.macro ? a.macro === b.macro : a.at.whole === b.at.whole && a.index === b.index;
 }
 function special(scope: Scope | null, head: SchemeValue) {
   // Returns the special-form name if HEAD is an unshadowed special form, else null.
@@ -1447,6 +1467,7 @@ function parseRules(spec: SchemeValue, scope: Scope | null): SchRulesMacro {
   if (!(isId(parts[0]) && baseName(parts[0]) === S['syntax-rules'])) throw new SchemeError('syntax-error', 'define-syntax expects syntax-rules');
   const marker = isId(parts[1]) ? parts[1] : undefined, i = marker ? 2 : 1;
   const m: SchRulesMacro = { kind: 'rules', marker, literals: new Set(arr(parts[i])), rules: [], scope };
+  if (scope) scope.frameMayEscape = true;
   for (let j = i + 1; j < parts.length; j++) {
     const [pattern, template] = arr(parts[j]);
     m.rules.push(prepareRule(pattern, template, m));
@@ -1533,7 +1554,7 @@ function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
 function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro) {
   if (!isId(id)) throw new SchemeError('syntax-error', 'Expected a macro name');
   if (scope) {
-    (scope.macros ??= new Map()).set(id, m);
+    (scope.macros ??= new Map()).set(id, m); scope.frameMayEscape = true;
     if (livePass) (livePass.recipe.localMacros ??= new WeakMap()).set(x, m);
   } else {
     m.loc = sourceLocation(x) ?? undefined;
@@ -1544,7 +1565,7 @@ function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro
 function replayMacro(x: Pair, scope: Scope | null, id: SchemeValue): boolean {
   if (!livePass?.replay) return false;
   const m = scope && livePass.recipe.localMacros?.get(x);
-  if (m) (scope!.macros ??= new Map()).set(id, m.kind === 'rules' ? { ...m, scope } : m);
+  if (m) { (scope!.macros ??= new Map()).set(id, m.kind === 'rules' ? { ...m, scope } : m); scope!.frameMayEscape = true; }
   return true;
 }
 
@@ -1562,7 +1583,7 @@ function sequence(compiled: SchNode[]): SchNode {
 // in a generated begin. Public top-level definitions already share their global boxes.
 function declareVariable(scope: Scope | null, id: SchemeValue) {
   if (!isId(id)) return;
-  if (scope) { if (!scope.names.has(id)) scope.add(id); }
+  if (scope) { if (scope.slot(id) === undefined) scope.add(id); }
   else if (id instanceof Alias) id.top ??= new Box(id.name, undefined);
 }
 const preparedRules = new WeakMap<Pair, SchRulesMacro>();
@@ -1576,7 +1597,8 @@ function definitionKind(f: SchemeValue, scope: Scope | null): string | undefined
     return special(scope, f.car) ?? undefined;
 }
 function hasDefinitionHere(scope: Scope | null, id: SchId) {
-  return scope ? scope.macros?.has(id) : id instanceof Alias ? !!id.top : macros.has(id.name);
+  if (scope) { for (let v: Scope | null = scope; v; v = v.before) if (v.macros?.has(id)) return true; return false; }
+  return id instanceof Alias ? !!id.top : macros.has(id.name);
 }
 function declareForm(f: Pair, scope: Scope | null, kind: string) {
   switch (kind) {
@@ -1952,11 +1974,9 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
     }
     case 'let*': {
       need(1);
-      const bindings = arr(a[0]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
-      const inner = new Scope(scope, []);
-      const steps = bindings.map(([id, init]): [number, SchNode] => { const ic = comp(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
+      const { first, inner, steps } = letStar(a[0], scope, (init, at) => comp(init, at, false));
       const run = body((x.cdr as Pair).cdr, inner, tail);
-      return env => { const frame = new Array(inner.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); };
+      return env => { const frame = new Array(first.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); };
     }
     case 'letrec': case 'letrec*': {
       need(1);
@@ -2246,7 +2266,7 @@ function* debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bo
     includeAliases = true): Generator<[string, SchemeValue], boolean> {
   const seen = new Set<string>();
   let scopes = 64, slots = 256;
-  for (let s = scope, values = frame; s && values; s = s.parent, values = values[0] as SchFrame | null) {
+  for (let s = scope, values = frame; s && values; values = s.before ? values : values[0] as SchFrame | null, s = s.before ?? s.parent) {
     if (bounded && !scopes--) return true;
     const names = s.names, count = names.size;
     if (!count) continue;
@@ -2338,9 +2358,9 @@ const stepScopes = new WeakMap<Scope, Scope>();
 function stepScope(scope: Scope | null): Scope | null {
   if (!scope) return null;
   const parent = stepScope(scope.parent), old = stepScopes.get(scope);
-  if (old && old.size === scope.size && old.parent === parent && old.macros === scope.macros) return old;
+  if (old && old.size === scope.whole.size && old.parent === parent && old.macros === scope.macros) return old;
   const at = new Scope(parent, []);
-  at.names = new Map(scope.names); at.size = scope.size; at.macros = scope.macros;
+  at.names = new Map(scope.names); at.size = scope.whole.size; at.macros = scope.macros; at.before = scope.before; at.whole = scope.whole;
   stepScopes.set(scope, at);
   return at;
 }
@@ -2889,13 +2909,11 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     }
     case 'let*': {
       need(1);
-      const bindings = bindingsOf(a[0]);
-      const inner = new Scope(scope, []);
-      const steps = bindings.map(([id, init]): [number, SchGNode] => { const ic = compG(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
+      const { first, inner, steps } = letStar(a[0], scope, (init, at) => compG(init, at, false));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
-      if (run.d && steps.every(s => s[1].d)) return D1(env => { const frame = new Array(inner.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); });
+      if (run.d && steps.every(s => s[1].d)) return D1(env => { const frame = new Array(first.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); });
       return function* (env) {
-        const frame = new Array(inner.size); frame[0] = env;
+        const frame = new Array(first.size); frame[0] = env;
         for (const [slot, ic] of steps) frame[slot] = ic.d ? ic(frame) : yield* ic(frame);
         return run.d ? run(frame) : yield* run(frame);
       };
@@ -3198,6 +3216,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       return function* (env) { if ((c.d ? c(env) : yield* c(env)) === false) { siteProc = null; yield* signalG(new SchemeError('assertion-failed', 'Assertion failed: ' + src), false); } return true; };
     }
     case 'delay': {
+      if (scope) scope.frameMayEscape = true;
       need(1);
       const c = compG(a[0], scope, false);
       return D1(env => {
@@ -3220,7 +3239,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         return f;
       });
     }
-    case 'the-environment': return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
+    case 'the-environment': if (scope) scope.frameMayEscape = true; return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
     case 'include': case 'include-ci': return bodyG(compiledInclude(x, a, name === 'include-ci'), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
@@ -4165,7 +4184,7 @@ D('environment-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) 
 D('symbol-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) => { sym(s, 'symbol-bound?'); const sl = e instanceof Environment ? envSlot(e, s) : null; return sl ? true : isBound((s as Sym).name); });
 D('environment-lookup', 'env symbol', 'The value of SYMBOL in ENV.', ([e, s]) => { sym(s, 'environment-lookup'); const sl = envSlot(e, s); if (sl) { const v = sl[0][sl[1]]; if (v === undefined) throw new SchemeError('unbound-variable', 'Unassigned variable: ' + (s as Sym).name, [s]); return v; } return gref((s as Sym).name); });
 D('environment-assign!', 'env symbol value', 'Set SYMBOL in ENV.', ([e, s, v]) => { sym(s, 'environment-assign!'); const sl = envSlot(e, s); if (sl) sl[0][sl[1]] = v; else gset((s as Sym).name, v); return UNSPEC; });
-D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); if (!e.scope) { gdef((s as Sym).name, v); return s; } let k = e.scope.names.get(s); if (k === undefined) k = e.scope.add(s as Sym); e.frame![k] = v; return s; });
+D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); if (!e.scope) { gdef((s as Sym).name, v); return s; } let k = e.scope.slot(s); if (k === undefined) k = e.scope.add(s as Sym); e.frame![k] = v; return s; });
 
 /* Features and loading. Only a native desktop host installs hooks.modules. */
 const featureList: SchemeValue[] = [];

@@ -195,8 +195,10 @@ const PAIRS: Record<string, string> = { '(': ')', '[': ']', '{': '}', '"': '"' }
 /* A buffer of Lisp code that keeps its brackets balanced: a buffer of a Lisp dialect, not a minibuffer, with
    electric-pair-mode on (SPC t e turns it all off). */
 const lispBrackets = (b: EdBuffer) => Ed.isLisp(b) && !b.minibuf && !b.readOnly && truthy(L.get('electric-pair-enabled'));
-/* Whether a bracket typed into B gets its other half: not on the : line, where the text is keys, a pattern or a shell line. */
-const electricPairs = (b: EdBuffer) => !b.readOnly && !(b.minibuf && E.mini?.opts.kind === 'ex') && truthy(L.get('electric-pair-enabled'));
+/* The prompts whose text is keys, a pattern or a shell line: a bracket is meant alone there. */
+const UNPAIRED = new Set(['ex', 'vim-search', 'occur-pattern', 'highlight-pattern', 'grep', 'grep-command', 'compile', 'shell-command']);
+/* Whether a bracket typed into B gets its other half. */
+const electricPairs = (b: EdBuffer) => !b.readOnly && !(b.minibuf && UNPAIRED.has(E.mini?.opts.kind ?? '')) && truthy(L.get('electric-pair-enabled'));
 const dia = (b: EdBuffer) => Ed.lispDialect(b) || 'scheme';
 const unbalanced = () => signal('user-error', 'That would unbalance the brackets');
 /* Replace FROM..TO with TEXT and put point at PT, or refuse when that leaves the brackets unbalanced. SPAN is

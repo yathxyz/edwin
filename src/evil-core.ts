@@ -898,7 +898,7 @@ function enterInsert(b: EdBuffer, count?: number, open?: boolean, finish: EdInse
   cancelInsert();
   if (stateOf(b) === 'visual') setState(b, 'normal');
   setState(b, 'insert');
-  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null, left: null };
+  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['<cmd:end-of-line>', 'RET'] : [], keys: [], replaying: false, finish, replaced: [], indented: null, left: null };
 }
 /* Call F with B current, which another window may have replaced while keys were typed. */
 function inBuffer(b: EdBuffer, f: () => void) {

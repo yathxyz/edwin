@@ -41,14 +41,13 @@ async function untilRows(c: EditClient, needle: string) {
   }
   throw new Error(`Session rows did not include ${needle}`);
 }
-type Shown = { line: number; id: string; observed: boolean; waiting: boolean; exited: boolean; text: string };
-// The frame's list as Scheme reads it: its buffer, text lines, shown rows and group lines.
+// The frame's list: its lines, and the agents on them in order as Scheme has them.
 function frameList(Ed: ReturnType<typeof loadEdwin>) {
   const b = Ed.E.buffers.find((x: unknown) => Ed.agentSessions.isList(x)), L = (globalThis as any).L; // any: the loaded Scheme core
   if (!b) return null;
-  const [list, count, groupLines, expanded] = L.call('agent-list', [b]), lines: string[] = b.text.split('\n');
-  const rows: Shown[] = count ? L.call('agent-rows', [list, 0, 64]).map(([, line, id, observed, waiting, exited]: any[]) => ({ line, id, observed, waiting, exited, text: lines[line - 1] })) : []; // any: Scheme records
-  return { b, lines, rows, groupLines: L.arr(groupLines).map((p: any) => p.car) as number[], expanded }; // any: Scheme pairs
+  const lines: string[] = b.text.split('\n'), records = new Map<string, any[]>(L.call('agent-list-records', [L.call('agent-list', [b])]).map((r: any[]) => [r[0], r])); // any: Scheme records
+  const rows = lines.flatMap((text, i) => { const r = records.get(Ed.agentSurface.key(b, Ed.lineStartB(b, i + 1))); return r && text ? [{ line: i + 1, id: r[2] as string, ended: r[11] as boolean, text }] : []; });
+  return { b, lines, rows };
 }
 
 test('transport boundary: plain HTTP requires a loopback host or a boolean private-network opt-in', () => {
@@ -149,21 +148,22 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
   const host = createHost({ scmDir: path.join(import.meta.dirname, '../scm'), configDir: dir.dirs.config });
   const Ed = loadEdwin(host);
   await Ed.bootServed({ host, transport: transport(dir.cfg.socket), device: 'agent-sessions-test' });
-  t.after(async () => { Ed.sync.shutdown(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  t.after(async () => { for (const timer of Ed.E.timers.values()) clearTimeout(timer); Ed.sync.shutdown(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const opened = await c.call('agent-sessions'); assert.equal(opened.value, ROWS);
   const listId = await Ed.agentSessions.rpc('agent-sessions'); assert.equal(listId, 'name:*Agent Sessions*', 'the page route keeps its buffer id');
   const b = await Ed.agentSessions.show(listId);
   await until(() => frameList(Ed)?.rows.length === 3);
   assert.equal(frameList(Ed)!.rows[0].id, 'waiting');
-  assert.match(b.text, /model-A/); assert.match(b.text, /remote/); assert.match(b.text, /Reported work/);
-  await until(() => b.text.includes('hub-model-A'));
+  assert.match(b.text, /Reported work/);
+  const models = () => JSON.stringify(b && (globalThis as any).L.call('agent-list-records', [(globalThis as any).L.call('agent-list', [b])])); // any: Scheme records
+  await until(() => models().includes('hub-model-A'));
   hub.append('idle', { e: 'update', update: { sessionUpdate: 'config_option_update', configOptions: [{ id: 'chosen-model', category: 'model', currentValue: 'hub-model-B' }] } });
-  await until(() => b.text.includes('hub-model-B'));
+  await until(() => models().includes('hub-model-B'));
   const draws: unknown[] = [];
   const frame = Ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 120, rows: 20 }), draw: (m: unknown) => draws.push(m) } });
-  Ed.display.redraw(frame); Ed.render(); assert.ok(JSON.stringify(draws).includes('Agents — '));
+  Ed.display.redraw(frame); Ed.render(); assert.ok(JSON.stringify(draws).includes('need'));
   // Exercise actual command/key dispatch, rather than calling the UI helper only.
-  b.pt = Ed.lineStartB(b, 3); Ed.feedKey('RET'); await Ed.whenIdle();
+  b.pt = Ed.lineStartB(b, frameList(Ed)!.rows[0].line); Ed.feedKey('RET'); await Ed.whenIdle();
   await until(() => Ed.E.current.id === 'name:*Agent: waiting*');
   assert.equal(hub.calls.filter(c => c.method === 'POST').length, 0, 'viewing never starts an agent');
   assert.match((await c.call('agent-session-open', ['o_report'])).error.report, /only reported to the hub; open its history from/, 'the hub has no transcript of a session it does not run');
@@ -175,84 +175,56 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
   hub.sessions.delete('idle'); for (const stream of hub.streams) stream.destroy();
   await until(() => !frameList(Ed)!.rows.some(r => r.id === 'idle'));
   t.diagnostic('Model frame displayed the live daemon list; RET opened the waiting session without a spawn.');
-  await t.test('shared list fixture has bounded aligned cells, explicit exited expansion and incarnation-safe row actions',
+  await t.test('the shared fixture: one line for each agent, what is over behind a line of its own, and rows that keep their incarnation',
     () => checkListRendering(hub, c, Ed));
 });
 async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnType<typeof loadEdwin>) {
   // The incarnation the row at point stands for, as a steering action would take it.
-  const atPoint = () => {
-    const L = (globalThis as any).L, b = Ed.E.current; // any: the loaded Scheme core
-    return Ed.agentSessions.target(L.call('agent-sessions--row-at', [L.call('agent-list', [b]), Ed.lineNoB(b, b.pt)])[0]);
-  };
+  const atPoint = () => ({ ...Ed.agentSessions.target((globalThis as any).L.evalText('(agent-sessions--row (agent-sessions--at-point))')) }); // any: the loaded Scheme core
   const fixture = sessionsFixture();
   hub.sessions.clear(); hub.journals.clear(); hub.observed.clear();
   for (const session of fixture.sessions) Object.assign(hub.add(session.sid), session);
   for (const observed of fixture.observed) hub.observed.set(observed.id, observed);
   for (const stream of hub.streams) stream.destroy();
+  (globalThis as any).L.evalText('(set! agent-sea? #f)');   // any: the loaded Scheme core; line 1 is the columns
   const id = await Ed.agentSessions.rpc('agent-sessions') as string, b = await Ed.agentSessions.show(id);
-  const exitedLine = () => frameList(Ed)!.lines[frameList(Ed)!.groupLines[0] - 1] ?? '';
-  await until(() => frameList(Ed)?.rows.length === 9 && /5 of 8/.test(exitedLine()));
-  const initial = frameList(Ed)!, { lines } = initial;
-  assert.deepEqual(initial.rows.map(r => r.id),
-    ['needs-answer', 'o_reported', 'ready', 'api_14e7_live', 'finished-1', 'finished-2', 'finished-3', 'finished-4', 'finished-5']);
-  assert.deepEqual(initial.groupLines, [7]); assert.equal(initial.expanded, false);
-  assert.equal(initial.rows.find(r => r.id === 'o_reported')!.exited, false, 'a reported completed turn is not an ended session');
-  assert.match(lines[6], /Ended — 5 of 8 shown \[e \/ TAB: show all\]/);
-  const header = lines[1], at = (label: string) => header.indexOf(label);
-  assert.match(header, /^AGENT +STATE +PROJECT +ACTIVITY +HOST +HARNESS +MODEL$/);
-  for (const r of initial.rows) {
-    for (const label of ['STATE', 'ACTIVITY', 'PROJECT', 'HOST', 'HARNESS', 'MODEL']) assert.equal(r.text.slice(at(label) - 2, at(label)), '  ', 'cells pad to one width per column');
-    assert.equal(/^waiting for/.test(r.text.slice(at('STATE'))), r.waiting);
-    assert.ok(!/[\r\t]/.test(r.text));
-    assert.equal(r.text.slice(at('MODEL')).trim(), '', 'absent and reported literal unknown model names are blank');
-  }
-  const name = initial.rows.find(r => r.id === 'api_14e7_live')!.text.slice(0, at('STATE') - 2).trimEnd();
-  assert.equal(name.length, 56); assert.ok(name.startsWith('A long activity summary') && name.endsWith('…'));
-  assert.ok(!b.text.includes('unknown') && !b.text.includes('More detail.'));
-  assert.equal(lines.length, initial.rows.length + 4, 'multiline activity cannot create physical session rows');
-  b.pt = Ed.lineStartB(b, 7);
+  const more = () => frameList(Ed)!.lines.findIndex(l => /… \d+ more$/.test(l)) + 1, ids = () => frameList(Ed)!.rows.map(r => r.id);
+  await until(() => ids().includes('needs-answer') && ids().includes('o_reported') && more());
+  assert.deepEqual(ids(), ['needs-answer', 'api_14e7_live', 'finished-1', 'finished-2', 'finished-3', 'o_reported']);
+  await until(() => /^1 needs you · 1 working\n\n\/work\/session-config\n/.test(b.text));
+  for (const r of frameList(Ed)!.rows) { assert.ok(!/[\r\t]/.test(r.text)); assert.ok(Ed.display.strWidth(r.text) < 120); }
+  assert.ok(!b.text.includes('unknown') && !b.text.includes('More detail.'), 'an activity of many lines is one line, cut');
+  b.pt = Ed.lineStartB(b, more());
   assert.throws(() => Ed.agentSessions.selected(), /No agent session/);
   const detailReads = () => hub.calls.filter(call => /^\/v1\/sessions\/[^/?]+$/.test(call.path)).length;
   const before = detailReads(); Ed.feedKey('RET'); await Ed.whenIdle();
-  assert.equal(Ed.E.current.id, id); assert.equal(detailReads(), before, 'RET on group never opens another session');
-  Ed.feedKey('TAB'); await Ed.whenIdle();
-  await until(() => frameList(Ed)!.expanded && frameList(Ed)!.rows.length === 12);
-  assert.match(exitedLine(), /8 of 8/);
-  const hidden = frameList(Ed)!.rows.find(r => r.id === 'finished-8')!;
+  assert.equal(Ed.E.current.id, id); assert.equal(detailReads(), before, 'RET on what is no agent opens no session');
+  await until(() => ids().length === 12);
+  const hidden = frameList(Ed)!.rows.find(r => r.id === 'finished-8')!; assert.equal(hidden.ended, true);
   b.pt = Ed.lineStartB(b, hidden.line);
-  assert.deepEqual({ ...atPoint() }, { sid: 'finished-8', epoch: 100 });
+  assert.deepEqual(atPoint(), { sid: 'finished-8', epoch: 100 });
   Ed.feedKey('RET'); await Ed.whenIdle();
   await until(() => Ed.E.current.id === 'name:*Agent: finished-8*');
   assert.equal(Ed.E.current.meta.locals.agentSession.sid, 'finished-8');
   assert.equal(Ed.E.current.meta.locals.agentSession.epoch, 100);
   assert.equal(await Ed.agentSessions.show(id), b);
   assert.equal(await Ed.agentSessions.rpc('agent-sessions-toggle-exited'), id, 'phone hosts need no key dispatch to toggle');
-  await until(() => /5 of 8/.test(exitedLine()));
-  assert.ok(!frameList(Ed)!.rows.some(r => r.line === hidden.line));
-  b.pt = b.text.length;
-  assert.throws(() => Ed.agentSessions.selected(), /No agent session/, 'a formerly visible hidden-row line cannot target a different session');
+  await until(() => ids().length === 12);
   const longSid = 'alive_done_' + 'x'.repeat(50), live = hub.add(longSid);
   live.state = 'done'; live.alive = true; live.updatedAt = 1000;
   live.cwd = '/work/项目😀/' + 'x'.repeat(40); live.acp.title = '运行校验 e\u0301 😀 '.repeat(30);
   hub.emit('session', live);
-  await until(() => frameList(Ed)!.rows.some(r => r.id === longSid) && b.text.includes('/work/项目😀/'));
-  const redrawn = frameList(Ed)!, liveRow = redrawn.rows.find(r => r.id === longSid)!;
-  assert.equal(liveRow.exited, false, 'a finished turn is not an exited process');
-  assert.ok(liveRow.line < redrawn.groupLines[0]); assert.ok(liveRow.text.startsWith('运行校验'));
-  const widthTo = (text: string, column: string) => Ed.display.strWidth(text.slice(0, text.indexOf(column)));
-  for (const row of redrawn.rows.filter(r => r.text.includes('host-a')))
-    assert.equal(widthTo(row.text, 'host-a'), widthTo(redrawn.lines[1], 'HOST'), 'wide and combining glyphs retain the same rendered column boundaries');
+  await until(() => ids().includes(longSid));
+  const liveRow = frameList(Ed)!.rows.find(r => r.id === longSid)!;
+  assert.equal(liveRow.ended, false, 'a finished turn is no ended process'); assert.match(liveRow.text, /运行校验.*…  Finished, for you to read/);
+  const stateAt = (text: string, words: string) => Ed.display.strWidth(text.slice(0, text.indexOf(words)));
+  assert.equal(stateAt(liveRow.text, 'Finished,'), stateAt(frameList(Ed)!.rows.find(r => r.id === 'needs-answer')!.text, 'Needs you'), 'wide and combining glyphs keep the columns');
   b.pt = Ed.lineStartB(b, liveRow.line);
-  assert.deepEqual({ ...atPoint() }, { sid: longSid, epoch: live.createdAt }, 'display truncation preserves the full action identity');
-  b.pt = Ed.lineStartB(b, redrawn.groupLines[0]);
-  assert.throws(() => Ed.agentSessions.selected(), /No agent session/, 'redraw group lines remain non-actionable');
-  Ed.feedKey('e'); await Ed.whenIdle(); await until(() => frameList(Ed)!.expanded);
-  assert.equal(frameList(Ed)!.rows.filter(r => r.exited).length, 8);
+  assert.deepEqual(atPoint(), { sid: longSid, epoch: live.createdAt }, 'a cut title keeps the whole identity');
   const observed = fixture.observed[0];
   hub.observed.set(observed.id, { ...observed, endedAt: 1000, endReason: 'completed' });
   hub.emit('observed', hub.observed.get(observed.id)!);
-  await until(() => /9 of 9/.test(exitedLine()));
-  assert.ok(frameList(Ed)!.rows.find(r => r.id === observed.id)!.line > frameList(Ed)!.groupLines[0]);
+  await until(() => frameList(Ed)!.rows.find(r => r.id === observed.id)?.ended);
 }
 
 test('configured shipped-source view refuses the protected file, not ordinary sources', async t => {
@@ -652,7 +624,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   const state = async () => (await c.open(id)).meta!.locals.agentState;
   const shows = async (rows: string) => { for (let i = 0; i < 300 && await seen() !== rows; i++) await sleep(10); assert.equal(await seen(), rows); };
   const before = await seen(), { epoch } = await state(), told = before.split(',').find(r => r.startsWith('told'))!;
-  assert.equal(before, ['ends idle', 'stays running', told].sort().join());
+  assert.equal(before, ['ends idle', 'stays working', told].sort().join());
   hub.emit('hub', { status: 'down' });
   await shows(['ends offline', 'stays offline', told].sort().join());
   assert.equal((await rowsOf(c)).status, 'hub down');
@@ -662,7 +634,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   hub.emit('hub', { status: 'up' });
   await shows(['stays offline', told].sort().join());
   hub.emit('session', stays);
-  await shows(['stays running', told].sort().join());
+  await shows(['stays working', told].sort().join());
   assert.equal((await state()).state, 'running');
   // The hub says ready only at the start of a stream; the agent can be steered again all the same.
   await untilRows(c, 'connected'); assert.equal((await state()).steerable, true);
@@ -670,7 +642,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   const handle = hub.handle.bind(hub), first = Promise.withResolvers<void>(), old = JSON.stringify({ sessions: [stays] });
   let asked = 0;
   hub.add('later'); hub.emit('session', hub.sessions.get('later')!);
-  await shows(['later idle', 'stays running', told].sort().join());
+  await shows(['later idle', 'stays working', told].sort().join());
   hub.handle = async (req, res) => {
     if (req.url !== '/v1/sessions' || asked++) return handle(req, res);
     await first.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(old);
@@ -684,7 +656,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   first.resolve(); await sleep(200);
   assert.equal((await rowsOf(c)).status, 'hub up'); await shows(['later offline', 'stays offline', told].sort().join());
   hub.sessions.delete('later'); hub.emit('session', stays); second.resolve();
-  await untilRows(c, 'connected'); await shows(['stays running', told].sort().join());
+  await untilRows(c, 'connected'); await shows(['stays working', told].sort().join());
   hub.handle = handle;
   // Nor does a new stream forget them while the hub behind it is down.
   hub.handle = async (req, res) => {
@@ -697,7 +669,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   await shows('stays offline');
   hub.handle = handle;
   for (const res of hub.streams) res.destroy();
-  await shows(['stays running', told].sort().join());
+  await shows(['stays working', told].sort().join());
 });
 
 test('a hub that restarts does not announce again what an agent waited for before', async t => {
@@ -1228,7 +1200,7 @@ test('review 7: concurrent attached-list replacements keep bounded rows and thei
   await untilRows(c, 'FINAL-');
   const { rows } = await rowsOf(c);
   for (const r of rows) {
-    assert.ok(r.activity.length <= 256, 'each label the daemon publishes is bounded');
+    assert.ok(r.name.length <= 256, 'each label the daemon publishes is bounded');
     assert.equal(r.epoch, hub.sessions.get(r.sid)!.createdAt);
   }
   assert.deepEqual(rows.map(r => r.sid).sort(), ['row_a', 'row_b', 'row_c']);

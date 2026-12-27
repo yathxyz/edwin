@@ -8,6 +8,7 @@
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
 /// <reference path="./job-activity.d.ts" />
+/// <reference path="./motion.d.ts" />
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
@@ -259,6 +260,8 @@ interface SchemeWeakTable extends Map<SchemeValue, SchemeValue> {}
 /* A compile-time scope: names to frame slots, macros, the parent scope. */
 interface SchemeScope {
   parent: SchemeScope | null;
+  /* the names bound before in the same frame, by the same let* */
+  before: SchemeScope | null;
   /* keys are identifiers (symbols and aliases) */
   names: Map<SchemeValue, number>;
   macros: Map<SchemeValue, SchemeMacro> | null;
@@ -1889,7 +1892,13 @@ interface EdApi {
   /* SHOW empties B's surface and puts B in MODE */
   /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */
   workbenchAgent?(id: string, name: string): SchemeValue;
-  agentSurface: { show(b: EdBuffer, mode: string): SchemeValue };
+  /** The reported session an AGENT or a list row names, and the helper in it that AGENT is. */
+  agentOf?(x: SchemeValue): { id: string; agent?: string };
+  agentSurface: {
+    show(b: EdBuffer, mode: string): SchemeValue;
+    /* the key of the block of B at the offset POS */
+    key(b: EdBuffer, pos: number): string | undefined;
+  };
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -1914,6 +1923,8 @@ interface EdApi {
     isRow(handle: SchemeValue): boolean;
     /* the session a list ROW stands for that is only reported to the hub */
     reported(row: SchemeValue): { id: string; name: string } | false;
+    /* what the owner knows of a list ROW's agent beyond the list */
+    more(row: SchemeValue): Promise<unknown>;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
@@ -1984,6 +1995,7 @@ interface EdApi {
   unregisterBuffer(b: EdBuffer): void;
   resetBuffers(next: EdBuffer[]): void;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
+  buryBuffer(b: EdBuffer): void;
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
   checkWritableText(b: EdBuffer, s: number, e: number): void;
@@ -3062,6 +3074,8 @@ interface EdDisplayBackend {
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
   gui?: boolean;
+  /* The window can not be seen. */
+  hidden?: boolean;
   fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
   loadImage?(path: string): Promise<EdInlineImageLoadResult>;
@@ -3078,6 +3092,8 @@ interface EdFace {
   underlineColor?: string;
   strike?: boolean;
   box?: boolean;
+  /* fg for a terminal with sixteen colours, where a mix of two is lost. */
+  plain?: string;
   /* GUI-only alternate backgrounds for selection and modeline transitions. */
   selectionBase?: string;
   focusOther?: string;
@@ -3167,6 +3183,7 @@ interface EdDisplayApi {
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
   wrapBreak(first: number, overflow: number, lastSpace: number): number;
   textColumns(w: EdWindow): number;
+  textRoom(w: EdWindow): { cols: number; rows: number };
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   windowRects(): EdWindowRect[];
   fits(tree: EdPaneTree, cols: number, rows: number): boolean;

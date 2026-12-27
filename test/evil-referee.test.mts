@@ -1247,6 +1247,20 @@ test('the : line takes a bracket or a quote as typed: no other half is put after
     await keys(': f ( DEL'); assert.equal(E.minibuf!.text, 'f'); await keys('C-g');
   } finally { ev('(set! electric-pair-enabled #f)'); }
 });
+const paired = (name: string, rows: [string, string, string][]) => test(name, async () => {
+  ev('(set! electric-pair-enabled #t)');
+  try { for (const row of rows) assert.equal((await run(row))[0], row[2], row[1]); } finally { ev('(set! electric-pair-enabled #f)'); }
+});
+paired('a search takes a bracket or a quote as typed', [
+  ['‸a (b()⏎', '/ ( RET', 'a ‸(b()⏎'], ['b( b‸()⏎', '? ( RET', 'b‸( b()⏎'], ['‸a (b()⏎', 'd / ( RET', '‸(b()⏎'], ['‸a "b""⏎', '/ " RET', 'a ‸"b""⏎'],
+]);
+paired('o and O with a count open each new line below the pair typed before, not in it', [
+  ['‸ab⏎', '2 o ( ESC', 'ab⏎()⏎‸()⏎'], ['‸', '3 O ( ESC', '()⏎()⏎‸()⏎'], ['‸ab⏎', 'o [ e ESC · 2 .', 'ab⏎[e]⏎[e]⏎[‸e]⏎'], ['‸ab⏎', '2 o ( RET x ESC', 'ab⏎(⏎x)⏎(⏎‸x)⏎'],
+]);
+paired('I, A and c on a block put both halves of a pair on every line', [
+  ['‸ab⏎ab⏎', 'C-v j I ( ESC', '‸()ab⏎()ab⏎'], ['‸ab⏎ab⏎', 'C-v j c ( e ESC', '(‸e)b⏎(e)b⏎'], ['‸ab⏎ab⏎', 'C-v j $ A [ " ESC', 'ab[‸""]⏎ab[""]⏎'],
+  ['‸ab⏎ab⏎', 'C-v j I ( DEL ESC', '‸ab⏎ab⏎'], ['‸ab⏎ab⏎', 'C-v j I ( e ) x ESC', '(e)‸xab⏎(e)xab⏎'],
+]);
 test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
   await run(['‸ab⏎cd⏎', 'x', '']);
   E.registers = { a: { text: 'xiz\x1b@a', type: 'char' } };

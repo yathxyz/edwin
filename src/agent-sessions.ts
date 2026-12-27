@@ -73,28 +73,22 @@ async function call(cmd: string, args: unknown[] = []): Promise<unknown> {
 async function show(id: string): Promise<EdBuffer> {
   const b = id === LIST_ID ? (list && E.buffers.includes(list.buffer) ? list.buffer : await openList(false))
     : H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
-  Ed.setWindowBuffer(b); E.current = b; Ed.scheduleRender(); return b;
+  Ed.setWindowBuffer(b); E.current = b; if (b === list?.buffer) redraw(list); Ed.scheduleRender(); return b;
 }
 async function open(sid: string, epoch?: number): Promise<EdBuffer> { return show(await call('agent-session-open', epoch === undefined ? [sid] : [sid, epoch]) as string); }
 
 /* ---------- the session list for scm/agent-sessions.scm ----------
-   The daemon, or the in-process owner, publishes the sessions as bounded data in a hidden buffer. This runtime
-   lays them out in its own *Agent Sessions* buffer: Scheme gives each row's group, order and cells, and is asked
-   again only for a row whose data changed, or for all once its procedure, the columns or the groups change.
-   Scheme reads shown rows as records whose ROW handle is bound to this frame, the list and the incarnation shown. */
-const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*', PAGE = 64, MAX_ROWS = 2048;
+   The daemon, or the in-process owner, publishes the agents as bounded data in a hidden buffer. Scheme draws them as
+   blocks of the surface *Agent Sessions* (agent-tree.ts), one to an agent under its KEY, and is asked again at every
+   change. A record whose data did not change stays the same object, so Scheme lays out only what did. It names an agent
+   to act on by a ROW handle, bound to this frame, the list and the incarnation it shows. */
+const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*', MAX_ROWS = 2048;
 // The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
 // it bounds what any rows buffer can hand the layout.
+const PAGE = 64, UPDATED = 15;
 type Wire = Record<string, unknown>;
-interface Row { key: string; sid?: string; observedId?: string; epoch?: number; parent?: string; record: SchemeValue[]; data: string }
-interface Styled { text: string; face: string }
-interface Laid { data: string; depth: number; group: number; order: number; id: string; cells: Styled[]; widths: number[] }
-interface Entry { row: Row; laid: Laid; below: Entry[] }
-interface Shown { row: Row; line: number }
-interface List {
-  buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; forest: Entry[]; shown: Shown[]; groupLines: SchemeValue[];
-  expanded: boolean; cache: Map<string, Laid>; layout: SchemeValue; shape: string;
-}
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string; agent?: string }
+interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; works: Map<string, Work> }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
 let list: List | null = null;
 const HUB_ONLY = 'The hub does not run this session; P sends it a message';
@@ -103,154 +97,75 @@ const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array
 const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
-const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
-// One line at most CAP columns wide, cut with an ellipsis.
-const cell = (value: string, cap: number) => Ed.display.clip(label(value).replace(/\s+/g, ' ').trim(), cap);
-function rowsOf(value: Wire): Row[] {
+const whole = (x: unknown) => (Number.isSafeInteger(x) ? x as number : 0);
+function rowsOf(value: Wire, before: Row[]): Row[] {
+  const known = new Map(before.map(row => [row.key, row]));
   return (Array.isArray(value.rows) ? value.rows.slice(0, MAX_ROWS) : []).filter(r => object(r) && (typeof r.sid === 'string' || typeof r.observedId === 'string')).map((r: Wire) => {
     const sid = typeof r.sid === 'string' ? r.sid : undefined, observedId = sid === undefined ? r.observedId as string : undefined;
-    const record = [label(sid ?? observedId), sid === undefined, label(r.state), label(r.harness), label(r.model), label(r.host),
-      label(r.project), label(r.activity), r.waiting === true, r.exited === true, Number.isSafeInteger(r.updated) ? r.updated as number : 0,
-      label(r.name), label(r.type), label(r.task)];
-    return { parent: typeof r.parent === 'string' ? r.parent : undefined, key: sid === undefined ? 'o:' + observedId : 's:' + sid, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
+    const key = sid === undefined ? 'o:' + observedId : 's:' + sid, old = known.get(key);
+    const record = [key, typeof r.parent === 'string' ? r.parent : false, label(sid ?? observedId), sid === undefined, label(r.state), label(r.why), whole(r.place), label(r.ask), r.permission === true,
+      label(r.doing), label(r.said), r.ended === true, r.unread === true, label(r.end), whole(r.since), whole(r.updated), label(r.number), label(r.name), label(r.type), label(r.task),
+      label(r.project), label(r.folder), label(r.harness), label(r.model), label(r.host), typeof r.epoch === 'number' && r.epoch];
+    // When it was last heard of changes with every event and is on no line, so it alone makes no other record.
+    const data = JSON.stringify(record.toSpliced(UPDATED, 1)), same = old?.data === data;
+    if (same) old.record[UPDATED] = record[UPDATED];
+    return { key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, data, record: same ? old.record : record, agent: observedId ?? (typeof r.observed === 'string' ? r.observed : undefined) };
   });
 }
-/* Text from Scheme, plain or as (TEXT . FACE), FACE a symbol naming a face. */
-function styled(x: SchemeValue, who: string): Styled {
-  if (!(x instanceof L.Pair)) return { text: L.S.str(x, who), face: '' };
-  const face = x.cdr instanceof L.Sym ? x.cdr.name : '';
-  return Ed.validTextFace(face) ? { text: L.S.str(x.car, who), face } : signal('wrong-type-argument', `${who} must give (TEXT . FACE), FACE an existing face`, x) as never;
-}
-/* Write LINES, each a list of styled pieces, into the frame's own buffer B; an edit by line keeps points and markers. */
-function draw(b: EdBuffer, lines: Styled[][]) {
-  const faces: { s: number; e: number; value: string }[] = [];
-  let pos = 0, text = '';
-  for (const line of lines) {
-    for (const p of line) {
-      if (p.face && p.text) faces.push({ s: pos, e: pos + p.text.length, value: p.face });
-      text += p.text; pos += p.text.length;
-    }
-    text += '\n'; pos++;
+/* ---------- what the agents are doing, for the signs of scm/agent-signs.scm ----------
+   A row brings the agent's last events. They are no part of its record, so its line is not made again for them; whoever
+   shows them asks for the work and reads it anew each time. Times are beats
+   (motion-beat). A hub's clock may be ahead, and its word takes a while: a newest event from the future, or of the last
+   three seconds, is taken to have come when it was first seen here, so that it is not half over when it is shown. */
+interface Work { state: string; since: number; events: { at: number; kind: string }[]; newest: number; ahead: number }
+const BEAT = 1000 / 12, FADE = 24;
+const beatOf = (w: Work, at: number) => Math.floor((at - w.ahead) / BEAT);
+const STANDS: Record<string, string> = { needs_you: 'ask', stalled: 'fail', failed: 'fail', queued: 'wait', waiting: 'wait', turn_ended: 'done', unsaid: 'done', done: 'done' };
+function workOf(r: Wire, before: Work | undefined): Work {
+  const time = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+  const events = (Array.isArray(r.events) ? r.events.slice(-32) : []).filter(e => Array.isArray(e) && time(e[0]) && typeof e[1] === 'string')
+    .map(e => ({ at: e[0] as number, kind: label(e[1]) })).sort((a, b) => a.at - b.at);
+  const newest = events.at(-1)?.at ?? 0, early = newest - Date.now(), ahead = before && before.newest === newest ? before.ahead : early > -3000 ? early : 0;
+  const word = String(r.state);
+  let state = Object.hasOwn(STANDS, word) ? STANDS[word] : 'idle', since = time(r.since) ? r.since : newest;
+  if (word === 'working') {
+    const call = events.findLast(e => e.kind.startsWith('tool_'));
+    if (call?.kind === 'tool_start') { state = 'run'; since = call.at; } else { state = 'think'; since = newest || since; }
   }
-  if (b.text !== text) Ed.applyLineDiff(b, text, 'server');
-  if (faces.length) (b.textProperties ??= new Map()).set('face', faces); else b.textProperties?.delete('face');
-  b.textFaceTick = (b.textFaceTick ?? 0) + 1;
-  b.modified = false; Ed.clearUndo(b); Ed.scheduleRender();
+  return { state, since, events, newest, ahead };
 }
-function columnsOf(x: SchemeValue) {
-  const columns = L.arr(x);
-  if (!columns.length || columns.length > 16) return signal('user-error', 'agent-sessions-columns must name 1 to 16 columns') as never;
-  return columns.map(c => c instanceof L.Pair && Number.isInteger(c.cdr) && (c.cdr as number) >= 1 && (c.cdr as number) <= 256
-    ? { label: cell(L.S.str(c.car, 'agent-sessions-columns'), c.cdr as number), cap: c.cdr as number }
-    : signal('wrong-type-argument', 'A column is (LABEL . WIDTH), WIDTH from 1 to 256', c));
+const NO_WORK: Work = { state: 'idle', since: 0, events: [], newest: 0, ahead: 0 };
+class AgentWork { readonly key: string; constructor(key: string) { this.key = key; } __print() { return '#<agent-work>'; } }
+function work(x: SchemeValue): Work {
+  const w = x as unknown;
+  if (!(w instanceof AgentWork)) return L.signal('wrong-type-argument', 'Expected the work of an agent', x) as never;
+  return list?.works.get(w.key) ?? NO_WORK;
 }
-function groupsOf(x: SchemeValue) {
-  const groups = L.arr(x);
-  if (!groups.length || groups.length > 16) return signal('user-error', 'agent-sessions-groups must name 1 to 16 groups') as never;
-  return groups.map(g => g instanceof L.Pair && g.car instanceof L.Sym && (g.cdr === false || Number.isInteger(g.cdr) && (g.cdr as number) >= 0)
-    ? { name: g.car, shown: g.cdr === false ? Infinity : g.cdr as number }
-    : signal('wrong-type-argument', 'A group is (SYMBOL . SHOWN), SHOWN #f or a count', g));
-}
-function lay(row: Row, depth: number, layout: SchemeValue, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>): Laid {
-  const v = L.apply(layout, [[...row.record]]);
-  if (!Array.isArray(v) || v.length !== 3) return signal('wrong-type-argument', 'agent-sessions-row-layout must return #(GROUP ORDER CELLS)', v) as never;
-  const group = groups.findIndex(g => g.name === v[0]), order = v[1], given = Array.isArray(v[2]) ? v[2] : L.arr(v[2]);
-  if (group < 0) return signal('user-error', 'agent-sessions-row-layout gave a group that agent-sessions-groups does not list', v[0]) as never;
-  if (typeof order !== 'number' || !Number.isFinite(order)) return signal('wrong-type-argument', 'A row layout ORDER must be a finite real number', order) as never;
-  if (given.length !== columns.length) return signal('user-error', `A row layout must give ${columns.length} cells, one per column`, v[2]) as never;
-  const cells = given.map((c, k) => {
-    const { text, face } = styled(c, 'agent-sessions-row-layout'), indent = k ? '' : '  '.repeat(Math.min(depth, 8));
-    return { text: indent + cell(text, columns[k].cap - indent.length), face };
-  });
-  return { data: row.data, depth, group, order, id: row.record[0] as string, cells, widths: cells.map(c => Ed.display.strWidth(c.text)) };
-}
-/* The agents with those they started beneath them. A group and an order follow the most urgent agent below. */
-function forestOf(l: List, columns: ReturnType<typeof columnsOf>, groups: ReturnType<typeof groupsOf>, layout: SchemeValue): Entry[] {
-  const byKey = new Map(l.rows.map(row => [row.key, row])), below = new Map<string, Row[]>(), roots: Row[] = [];
-  for (const row of l.rows) {
-    let up: Row | undefined = row, hops = 0;
-    while (up?.parent !== undefined && byKey.has(up.parent) && hops++ < 32) up = byKey.get(up.parent);
-    // Parents that lead back to the agent itself are no order to show.
-    const parent = hops > 32 ? undefined : row.parent;
-    if (parent === undefined || !byKey.has(parent)) roots.push(row);
-    else { const list = below.get(parent); if (list) list.push(row); else below.set(parent, [row]); }
-  }
-  const cache = new Map<string, Laid>();
-  const build = (list: Row[], depth: number): Entry[] => list.map((row): Entry & { group: number; order: number } => {
-    const old = l.cache.get(row.key), laid = old?.data === row.data && old.depth === depth ? old : lay(row, depth, layout, columns, groups);
-    cache.set(row.key, laid);
-    const under = build(below.get(row.key) ?? [], depth + 1) as (Entry & { group: number; order: number })[];
-    const group = Math.min(laid.group, ...under.map(e => e.group));
-    return { row, laid, below: under, group, order: Math.min(...[laid, ...under].filter(e => e.group === group).map(e => e.order)) };
-  }).sort((a, b) => a.group - b.group || a.order - b.order || a.laid.id.localeCompare(b.laid.id));
-  const forest = build(roots, 0); l.cache = cache; return forest;
-}
-function shownAt(l: List, line: number): Shown | undefined {
-  let lo = 0, hi = l.shown.length;
-  while (lo < hi) { const m = (lo + hi) >>> 1; if (l.shown[m].line < line) lo = m + 1; else hi = m; }
-  return l.shown[lo]?.line === line ? l.shown[lo] : undefined;
-}
-function redraw(l: List) {
-  const layout = L.get('agent-sessions-row-layout');
-  if (layout === undefined) return signal('user-error', 'scm/agent-sessions.scm is not loaded, so the session list cannot be laid out');
-  const columns = columnsOf(L.get('agent-sessions-columns')), groups = groupsOf(L.get('agent-sessions-groups'));
-  const shape = JSON.stringify([columns, groups.map(g => [g.name.name, g.shown])]);
-  if (layout !== l.layout || shape !== l.shape) { l.cache = new Map(); l.layout = layout; l.shape = shape; }
-  const forest = l.forest = forestOf(l, columns, groups, layout) as (Entry & { group: number })[];
-  // A line is an agent, or what Scheme says about those not shown.
-  const visible: (Entry | { note: Styled; group: SchemeValue })[] = [];
-  const say = (name: string, args: SchemeValue[]) => {
-    const said = L.call(name, args);
-    if (said === false) return null;
-    const { text, face } = styled(said, name); return { text: label(text), face };
-  };
-  const add = (group: SchemeValue, note: Styled | null) => { if (note) visible.push({ note, group }); };
-  const live = (e: Entry): boolean => e.row.record[9] !== true || e.below.some(live);
-  const show = (e: Entry) => {
-    visible.push(e);
-    const kept = l.expanded ? e.below : e.below.filter(live);
-    kept.forEach(show);
-    if (kept.length < e.below.length) add(intern('exited'), say('agent-sessions-helpers-line', [e.below.length - kept.length, e.laid.depth + 1]));
-  };
-  for (let i = 0; i < forest.length;) {
-    const group = forest[i].group; let j = i;
-    while (j < forest.length && forest[j].group === group) j++;
-    const some = l.expanded ? j - i : Math.min(j - i, groups[group].shown);
-    add(groups[group].name, say('agent-sessions-group-line', [groups[group].name, some, j - i, l.expanded]));
-    forest.slice(i, i + some).forEach(show); i = j;
-  }
-  const names = columns.map(c => ({ text: c.label, face: 'dired-dim' })), widths = names.map(c => Ed.display.strWidth(c.text)), own = widths.slice();
-  for (const v of visible) if ('laid' in v) v.laid.widths.forEach((w, k) => { if (w > widths[k]) widths[k] = w; });
-  const pad = (cells: Styled[], ws: number[]): Styled[] => cells.flatMap((c, k) => (k < cells.length - 1 ? [c, { text: ' '.repeat(widths[k] - ws[k] + 2), face: '' }] : [c]));
-  const lines = [[say('agent-sessions-heading', [l.status]) ?? { text: '', face: '' }], pad(names, own)];
-  const shown: Shown[] = [], groupLines: SchemeValue[] = [];
-  for (const v of visible) {
-    if ('laid' in v) { shown.push({ row: v.row, line: lines.length + 1 }); lines.push(pad(v.laid.cells, v.laid.widths)); }
-    else { groupLines.push(new L.Pair(lines.length + 1, v.group)); lines.push([v.note]); }
-  }
-  // Scheme places point from the line its session is now on, or #f, and the line it was on; its column stays. Every
-  // target is found before the text changes; if Scheme fails, the session's line, else the old line, with the error shown.
-  const b = l.buffer, last = lines.length, windows = Ed.allWindows().filter(w => w.buffer === b);
-  let failed: unknown;
-  const target = (p: number) => {
-    const n = Ed.lineNoB(b, p), key = shownAt(l, n)?.row.key, found = shown.find(s => s.row.key === key)?.line;
-    let line: unknown = found ?? n;
-    if (!failed) try {
-      line = L.call('agent-sessions-point-line', [found ?? false, n]);
-      if (!Number.isInteger(line)) signal('wrong-type-argument', 'agent-sessions-point-line must return a line number', line as SchemeValue);
-    } catch (e) { failed = e; line = found ?? n; }
-    return { line: Math.max(1, Math.min(line as number, last)), column: p - Ed.lineStartB(b, n) };
-  };
-  const place = ({ line, column }: ReturnType<typeof target>) => { const start = Ed.lineStartB(b, line); return Math.min(start + column, Ed.eol(b.rope, start)); };
-  const point = target(b.pt), points = windows.map(w => target(w.pt));
-  if (failed) Ed.reportError(failed);
-  draw(b, lines);
-  l.shown = shown; l.groupLines = groupLines;
-  b.pt = place(point); windows.forEach((w, i) => { w.pt = place(points[i]); });
-}
+L.D('agent-work', 'AGENT', 'What AGENT is doing, for work-state, work-since, work-output and work-log, or #f when the session list does not have it. AGENT is an agent, a record of the list, its key, or a row. It goes on as the agent does, and is at rest once the agent is no longer listed.', ([x]: SchemeValue[]) => {
+  let key = typeof x === 'string' ? x : Array.isArray(x) ? x[0] as string : rows.has(x as object) ? (x as unknown as Handle).key : undefined;
+  if (key === undefined) { const agent = Ed.agentOf!(x); if (!agent.agent) key = list?.rows.find(r => r.agent === agent.id)?.key; }
+  return key !== undefined && list?.works.has(key) ? new AgentWork(key) as unknown as SchemeValue : false;
+});
+L.D('work-state', 'WORK', 'think, run (a call is under way), ask (waits for you), wait (for other work, or in a queue), fail, done or idle.', ([x]: SchemeValue[]) => intern(work(x).state));
+L.D('work-since', 'WORK', 'The beat since when the state of WORK is what it is.', ([x]: SchemeValue[]) => { const w = work(x); return beatOf(w, w.since); });
+L.D('work-log', 'WORK', 'The last events of WORK, at most 32, as (BEAT . KIND), the newest first. KIND is prompt, tool_start, tool_end, tool_fail, permission, question, turn_end, subagent_start or subagent_end.', ([x]: SchemeValue[]) => {
+  const w = work(x); return L.listOf(w.events.toReversed().map(e => new L.Pair(beatOf(w, e.at), intern(e.kind))));
+});
+L.D('work-output', 'WORK BEAT', 'How much came of WORK about BEAT, from 0, nothing, to 1. An event counts from when it came and fades over two seconds.', ([x, b]: SchemeValue[]) => {
+  const w = work(x), beat = L.S.num(b, 'work-output'); let sum = 0;
+  for (const e of w.events) { const age = beat - beatOf(w, e.at); if (age >= 0 && age < FADE) sum += 0.7 * (1 - age / FADE); }
+  return Math.min(1, sum);
+});
+
+function redraw(l: List) { L.call('agent-sessions-draw!', [l.buffer]); }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
-  l.status = label(value.status); l.rows = rowsOf(value); redraw(l);
+  const { rows, status } = l, works = Array.isArray(value.rows) ? value.rows.filter(object) : [];
+  l.status = label(value.status); l.rows = rowsOf(value, rows);
+  l.works = new Map(works.map((r): [string, Work] => { const key = typeof r.sid === 'string' ? 's:' + r.sid : 'o:' + r.observedId; return [key, workOf(r, l.works.get(key))]; }));
+  // Events alone are for the signs, which are painted without the list being drawn.
+  if (l.status !== status || l.rows.length !== rows.length || l.rows.some((r, i) => r.record !== rows[i].record)) redraw(l);
+  Ed.motion?.refresh();
 }
 function retire(data: EdBuffer) { queueMicrotask(() => Ed.retireOwnedBuffer(data, () => list?.data !== data)); }
 async function openList(display: boolean): Promise<EdBuffer> {
@@ -259,9 +174,9 @@ async function openList(display: boolean): Promise<EdBuffer> {
   const data = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
   if (!list || !E.buffers.includes(list.buffer)) {
     const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
-    b.id = LIST_ID; Ed.switchMajorMode(b, 'agent-sessions-mode'); b.readOnly = true; b.evilState = 'motion';
-    Ed.makeLocal(b, 'truncate-lines'); b.locals!.set('truncate-lines', true);
-    list = { buffer: b, data: null, status: '', rows: [], forest: [], shown: [], groupLines: [], expanded: false, cache: new Map(), layout: false, shape: '' };
+    b.id = LIST_ID; Ed.agentSurface.show(b, 'agent-sessions-mode'); b.evilState = 'motion';
+    Ed.makeLocal(b, 'display-line-numbers'); b.locals!.set('display-line-numbers', false);
+    list = { buffer: b, data: null, status: '', rows: [], works: new Map() };
   }
   if (list.data !== data) {
     if (list.data) retire(list.data);
@@ -270,7 +185,7 @@ async function openList(display: boolean): Promise<EdBuffer> {
   if (display) {
     if (!frameLive(frame)) return signal('user-error', 'The frame that asked for the session list has closed') as never;
     if (frame !== here()) return signal('user-error', 'The frame that asked for the session list is no longer selected') as never;
-    Ed.setWindowBuffer(list.buffer); E.current = list.buffer; Ed.scheduleRender();
+    Ed.setWindowBuffer(list.buffer); E.current = list.buffer; redraw(list); Ed.scheduleRender();
   }
   return list.buffer;
 }
@@ -285,27 +200,18 @@ function rowHandle(frame: object, l: List, row: Row): SchemeValue {
   const h: Handle = { frame, buffer: l.buffer, key: row.key, epoch: row.epoch, __print: () => '#<agent-session-row>' };
   rows.add(h); return h as unknown as SchemeValue;
 }
-L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINES EXPANDED?), or #f. LIST is bound to this frame and BUFFER, ROWS counts the rows shown and GROUP-LINES are (LINE . GROUP) for each group heading, LINE one-based.', ([x]: SchemeValue[]) => {
+L.D('agent-list', '[BUFFER]', 'The session list that BUFFER shows, bound to this frame, or #f.', ([x]: SchemeValue[]) => {
   const b = Ed.toBuffer(L.absent(x) ? false : x);
   if (!list || list.buffer !== b) return false;
   const h: Handle = { frame: here(), buffer: b, __print: () => '#<agent-session-list>' };
-  lists.add(h); return [h as unknown as SchemeValue, list.shown.length, L.listOf(list.groupLines), list.expanded];
+  lists.add(h); return h as unknown as SchemeValue;
 });
-L.D('agent-rows', 'LIST FROM COUNT', 'Up to 64 rows shown in LIST from index FROM, in order, as #(ROW LINE ID OBSERVED? WAITING? EXITED?). ROW is bound to the frame and list of LIST and the incarnation shown; ID is a label only.', ([x, from, n]: SchemeValue[]) => {
-  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), start = count(from), records: SchemeValue[] = [];
-  for (const { row, line } of l.shown.slice(start, start + Math.min(count(n), PAGE))) {
-    records.push([rowHandle(owner.frame, l, row), line, row.record[0], row.record[1], row.record[8], row.record[9]]);
-  }
-  return records;
-});
-L.D('agent-list-expand!', 'LIST EXPANDED?', 'Show every row of each group of LIST, or only as many as agent-sessions-groups gives. Returns #t.', ([x, on]: SchemeValue[]) => {
-  const l = listOf(handle(lists, x, 'an agent session list'));
-  l.expanded = L.truthy(on); redraw(l); return true;
-});
-L.D('agent-list-all', 'LIST', 'Every agent of LIST, shown or not, each before the agents it started, as #(ROW DEPTH RECORD), RECORD the vector agent-sessions-row-layout takes.', ([x]: SchemeValue[]) => {
-  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), all: SchemeValue[] = [];
-  const walk = (entries: Entry[]) => { for (const { row, laid, below } of entries) { all.push([rowHandle(owner.frame, l, row), laid.depth, row.record.slice()]); walk(below); } };
-  walk(l.forest); return all;
+L.D('agent-list-records', 'LIST', 'Every agent of LIST as a vector of its record, whose fields scm/agent-sessions.scm names; one whose data did not change is the same vector as before. The strings are at most 256 units, without controls.', ([x]: SchemeValue[]) =>
+  listOf(handle(lists, x, 'an agent session list')).rows.map(row => row.record));
+L.D('agent-list-status', 'LIST', 'How the owner of LIST stands with the agent hub, in words.', ([x]: SchemeValue[]) => listOf(handle(lists, x, 'an agent session list')).status);
+L.D('agent-list-row', 'LIST KEY', 'The ROW of the agent KEY of LIST, bound to the frame of LIST and the incarnation shown.', ([x, key]: SchemeValue[]) => {
+  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), row = l.rows.find(r => r.key === key);
+  return row ? rowHandle(owner.frame, l, row) : signal('user-error', 'That session is no longer listed');
 });
 /* What a row of this frame's list stands for: the incarnation the list still has. */
 function rowOf(x: SchemeValue): Row {
@@ -315,7 +221,7 @@ function rowOf(x: SchemeValue): Row {
   if (row.epoch !== h.epoch) return signal('user-error', 'The session on that row was replaced; refresh the list and choose it again') as never;
   return row;
 }
-const shownHere = () => row()?.row.key;
+const shownHere = () => row()?.key;
 Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open the transcript of ROW, a session the hub runs, at the incarnation it shows, unless another buffer or place is selected before it arrives. Returns #f.', async ([x]) => {
   const row = rowOf(x), from = E.current, at = shownHere();
   if (!row.sid) return signal('user-error', 'The hub does not run this session; agent-tree-open shows its history');
@@ -333,7 +239,11 @@ Ed.blockingEditorPrimitive('agent-row-open', 'ROW', 'Open the transcript of ROW,
 /* The reported session a row stands for, or #f for a session the hub runs. */
 function reported(x: SchemeValue): { id: string; name: string } | false {
   const row = rowOf(x);
-  return row.observedId ? { id: row.observedId, name: row.record[11] as string } : false;
+  return row.observedId ? { id: row.observedId, name: row.record[17] as string } : false;
+}
+/* What the owner knows beyond the list of the agent a row stands for. */
+function more(x: SchemeValue): Promise<unknown> {
+  const row = rowOf(x); return call('agent-peek', [row.sid === undefined ? { id: row.observedId } : { sid: row.sid, epoch: row.epoch }]);
 }
 /* A draft's target from a row of this frame's list. */
 function target(x: SchemeValue): { sid: string; epoch: number } {
@@ -361,11 +271,12 @@ H.bufferKilled = b => {
   else if (list?.data === b) list.data = null;
 };
 
-function row(): Shown | undefined {
-  return list && E.current === list.buffer ? shownAt(list, Ed.lineNoB(list.buffer, list.buffer.pt)) : undefined;
+function row(b = E.current, at = b.pt): Row | undefined {
+  const key = list && b === list.buffer ? Ed.agentSurface.key(b, at) : undefined;
+  return key === undefined ? undefined : list!.rows.find(r => r.key === key);
 }
 function selected(): string {
-  const r = row()?.row, s = E.current.meta?.locals?.agentSession as { sid: string; observed?: boolean } | undefined;
+  const r = row(), s = E.current.meta?.locals?.agentSession as { sid: string; observed?: boolean } | undefined;
   if (r?.observedId) return signal('user-error', HUB_ONLY) as never;
   if (s?.observed) return signal('user-error', 'This is a terminal session, which the hub cannot prompt') as never;
   const sid = r?.sid || s?.sid;
@@ -377,7 +288,7 @@ function inFrame() {
   const frame = here();
   return () => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); };
 }
-Ed.agentSessions = { rpc, call: ask, show, open, selected, isList, state, onChange, target, still, inFrame, reported, isRow: x => rows.has(x as object) };
+Ed.agentSessions = { rpc, call: ask, show, open, selected, isList, state, onChange, target, still, inFrame, reported, more, isRow: x => rows.has(x as object) };
 CMD('agent-session-open', async () => {
   requireConnection();
   return [await Ed.readMini('Session: ', '', null)];
@@ -409,8 +320,8 @@ const offers = new WeakMap<object, { frame: object; kind: string; list: Offer[];
 function under(x: SchemeValue, key: EdFreshKey | undefined): boolean {
   if (!key) return false;
   if (rows.has(x as object)) {
-    const h = x as unknown as Handle, s = list && list.buffer === key.buffer && key.buffer.ver === key.ver ? shownAt(list, Ed.lineNoB(key.buffer, key.pt)) : undefined;
-    return h.buffer === key.buffer && !!s && s.row.key === h.key && s.row.epoch === h.epoch;
+    const h = x as unknown as Handle, r = key.buffer.ver === key.ver ? row(key.buffer, key.pt) : undefined;
+    return h.buffer === key.buffer && !!r && r.key === h.key && r.epoch === h.epoch;
   }
   const v = x as unknown as { buffer: EdBuffer; sid: string; epoch: number }, m = (key.locals as Wire | undefined)?.agentSession as Wire | undefined;
   return v.buffer === key.buffer && m?.sid === v.sid && m?.epoch === v.epoch;
@@ -473,8 +384,7 @@ Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the sess
 {
   const map = new Ed.Keymap(); L.set('agent-sessions-mode-map', map); Ed.modeParents.set('agent-sessions-mode', 'special-mode');
   E.aux.set('agent-sessions-mode:motion', map); E.aux.set('agent-sessions-mode:normal', map);
-  Ed.defineKey(map, Ed.kbd('q'), intern('quit-window'));
-  if (steer) for (const [key, cmd] of [['a', 'agent-session-start'], ['!', 'agent-session-answer']]) Ed.defineKey(map, Ed.kbd(key), intern(cmd));
+  if (steer) Ed.defineKey(map, Ed.kbd('a'), intern('agent-session-start'));
 }
 const prevMeta = H.bufferMeta;
 H.bufferMeta = (b, locals, ver) => {

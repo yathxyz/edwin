@@ -7,7 +7,8 @@ import { promptFrame, schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: classic-script frame runtime
 const fake = await new FakeAgentHub().start(); fake.promptDelivery = true;
-after(() => fake.stop());
+const frames: Core[] = [];
+after(() => { for (const E of frames) for (const timer of E.timers.values()) clearTimeout(timer); return fake.stop(); }); // a timer that repeats would keep the process
 const controls = (n = 2, long = '') => ({ seq: 1, e: 'session',
   modes: { availableModes: Array.from({ length: n }, (_, i) => ({ id: `m${i}`, name: `Mode ${i}${long}` })) },
   configOptions: Array.from({ length: n }, (_, i) => ({ id: `o${i}`, name: `Option ${i}`, currentValue: 'v0',
@@ -16,7 +17,7 @@ let serial = 0;
 
 async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
   const sid = `s${mode[0]}${++serial}`, session = fake.add(sid, journal); session.acp.title = sid;
-  const f = await promptFrame(mode, fake), { Ed, E, L } = f, run = schemeRunner(Ed, L);
+  const f = await promptFrame(mode, fake), { Ed, E, L } = f, run = schemeRunner(Ed, L); frames.push(E);
   const transcript = await Ed.agentSessions.open(sid); await f.settle();
   const frame = () => E.frame ?? E.implicit;
   const keys = async (s: string, keyboard = false) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k, true, undefined, keyboard); await f.settle(); };
@@ -34,7 +35,7 @@ async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
   // The session list, point on SID's row.
   const onRow = async (s = sid) => {
     Ed.feedKey('<cmd:agent-sessions>', true); await until(() => Ed.agentSessions.isList(E.current), 'the session list');
-    const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.startsWith(s + ' '));
+    const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.includes(` ${s} `));
     assert.ok(line >= 0, `${s} is listed`); list.pt = Ed.lineStartB(list, line + 1); return list;
   };
   return { ...f, sid, session, run, transcript, frame, keys, until, show, asking, sent, mini, onRow, echo: () => String(E.echo ?? '') };
@@ -60,13 +61,13 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.ok(!s.asking());
     await s.onRow(); await s.keys('c', true);
     await s.until(() => s.sent('cancel').length === 2, 'the cancel from the row');
-    await s.keys('D', true); await s.until(s.asking, 'the remove question');
+    s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question');
     assert.match(s.frame().prompt, new RegExp(`Remove ${s.sid} \\(createdAt ${s.session.createdAt}\\)`));
     await s.keys('n', true); assert.equal(s.sent('remove').length, 0); assert.match(s.echo(), /Not removed/);
-    await s.keys('D', true); await s.until(s.asking, 'the remove question');
+    s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question');
     // An injected y cannot answer: the question ends unanswered.
     s.Ed.feedKey('y'); await s.settle(); assert.equal(s.sent('remove').length, 0);
-    if (!s.asking()) { await s.keys('D', true); await s.until(s.asking, 'the remove question'); }
+    if (!s.asking()) { s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question'); }
     await s.keys('y', true); await s.until(() => s.sent('remove').length === 1, 'the remove');
     assert.equal(E.mini, null);
     await s.stop();

@@ -12,12 +12,20 @@ export const LIST = 'name:*Agent Sessions*', ROWS = 'name: *Agent Session Rows*'
 export const refused = async (f: () => unknown, re: RegExp) => assert.rejects(async () => { await f(); }, re);
 let probes = 0;
 
-export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void) {
+/** t.after, but the test, which the runner holds until the file ends, lets go of FN and the whole editor it knows. */
+export function after(t: TestContext, fn: () => unknown) {
+  let once: (() => unknown) | undefined = fn;
+  t.after(async () => { const run = once!; once = undefined; await run(); });
+}
+export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void, cols = 200, sea = false) {
   const fake = await new FakeAgentHub().start(); fill(fake);
   const ctx = freshFrame(mode), { Ed, L, EdSchemeDev: dev } = ctx as Runtime, E = Ed.E;
   Ed.boot({ host: (ctx as Runtime).EdHost });
-  Ed.makeFrame(null, { backend: { size: () => ({ cols: 200, rows: 40 }), draw() {} } });
+  let model: Runtime;
+  const size = { cols, rows: 40 };
+  Ed.makeFrame(null, { backend: { size: () => size, draw(m: Runtime) { model = m; } } });
   Ed.installAgentSessions(true);
+  if (!sea) L.evalText('(set! agent-sea? #f)');   // the lines of these tests begin with the rows
   const FrameError = vm.runInContext('Error', ctx), buffers = new Map<string, Runtime>(), kills = new Set<(id: string) => void>();
   const updateLocals = (id: string, locals: Record<string, unknown>) => {
     const b = buffers.get(id); if (!b) return;
@@ -40,7 +48,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
       updateLocals(id, view.locals);
     },
   });
-  owner.token = () => fake.token;
+  owner.token = () => fake.token; owner.hubStatus = 'up'; owner.status = 'connected';
   owner.request = async (method, route, body, _beforeDispatch, dispatched) => {
     dispatched?.();
     const r = await fetch(`${fake.url}/v1/${route}`, { method, headers: { authorization: `Bearer ${fake.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -63,7 +71,12 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
   };
   const killed = Ed.hooks.bufferKilled;
   Ed.hooks.bufferKilled = (b: Runtime) => { if (buffers.get(String(b.id)) === b) { buffers.delete(String(b.id)); for (const fn of kills) fn(String(b.id)); } killed?.(b); };
-  t.after(async () => { owner.stop(); await fake.stop(); });
+  after(t, async () => {
+    const b = list(); if (b) L.call('kill-buffer', [b]);
+    owner.stop(); await fake.stop();
+    // A timer that beats on would keep the process.
+    for (const timer of E.timers.values()) clearTimeout(timer);
+  });
   const settle = async () => { for (let i = 0; i < 3; i++) { do { await Ed.whenIdle(); await owner.listJob; await new Promise(r => setTimeout(r, 0)); } while (waiting); } };
   const list = () => E.buffers.find((b: Runtime) => Ed.agentSessions.isList(b));
   const lines = () => list().text.split('\n') as string[];
@@ -77,5 +90,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
     return Ed.callInteractively(L.intern(name));
   };
   const open = async () => { Ed.feedKey('<cmd:agent-sessions>', true); await settle(); assert.equal(E.current, list()); };
-  return { fake, owner, Ed, L, E, dev, buffers, calls, settle, list, lines, at, point, opens, open, run };
+  // The rows on the screen, with what moves in them.
+  const screen = () => { Ed.render(); return (model.lines as { text: string }[][]).map(l => l.map(s => s.text).join('').trimEnd()); };
+  return { screen, size, date: vm.runInContext('Date', ctx) as DateConstructor, fake, owner, Ed, L, E, dev, buffers, calls, settle, list, lines, at, point, opens, open, run };
 }

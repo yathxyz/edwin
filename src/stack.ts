@@ -64,6 +64,17 @@ const flushAll = () => {
 };
 host.onSuspend(flushAll);
 
+/* What a command wants to find again at the next start: small values, each under a key of its own. */
+L.D('kept-value', 'KEY [DEFAULT]', 'The value kept under the string KEY over restarts, or DEFAULT.', ([key, dflt]: SchemeValue[]) => {
+  const v = Meta.get('kept:' + str(key), null) as { symbol?: string; value?: string | number | boolean } | null;
+  return v === null ? (L.absent(dflt) ? false : dflt) : v.symbol !== undefined ? intern(v.symbol) : v.value as SchemeValue;
+});
+L.D('kept-value!', 'KEY VALUE', 'Keep VALUE, a string, a number, a boolean or a symbol, under the string KEY over restarts.', ([key, value]: SchemeValue[]) => {
+  if (!(value instanceof Sym) && !['string', 'number', 'boolean'].includes(typeof value)) return L.signal('wrong-type-argument', 'Only a string, a number, a boolean or a symbol can be kept', value);
+  Meta.set('kept:' + str(key), value instanceof Sym ? { symbol: value.name } : { value });
+  return value;
+});
+
 L.defvar('savehist-mode', true, 'Non-#f keeps the minibuffer histories (M-x, files, buffers, ex, search) across reloads.');
 L.defvar('savehist-additional-variables', listOf([intern('kill-ring'), intern('search-ring')]), 'What savehist keeps besides the minibuffer histories: kill-ring (the last 40 kills) and search-ring.');
 L.defvar('prescient-persist-mode', true, 'Non-#f keeps the prescient frequency table (M-x, buffers, files) across reloads.');

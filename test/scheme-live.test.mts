@@ -120,6 +120,15 @@ test('ordinary live evaluation honors procedure and lexical breakpoints', () => 
   again.end(9);
 });
 
+test('a name defined at a stop keeps its value when the let* goes on to bind', () => {
+  const S = setup('direct');
+  S.evalString('(define saved #f)');
+  const live = session(S, "(let* ((x (begin (break) 1))) (+ x (eval 'inspection saved)))"), stop = live.stop();
+  S.evalIn(S.read('(begin (define inspection 99) (set! saved (the-environment)))'), stop.environment);
+  stop.step('continue');
+  live.end(100);
+});
+
 test('unrelated live code does not arm an installed source breakpoint', () => {
   const S = setup();
   S.evalString('(define (armed) (break) 9)');

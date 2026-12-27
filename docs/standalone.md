@@ -163,7 +163,7 @@ Standalone `edwin` and `edwin -g` connect directly to Workbench with the same
 unless `allowCleartext: true` explicitly permits HTTP inside an encrypted
 private network. The client does not follow redirects with the credential.
 
-`M-x agent-sessions` lists sessions; `RET` opens a transcript that follows the
+`M-x agent-sessions` lists the agents, those that need you first; `RET` opens a transcript that follows the
 hub's updates. With steering enabled, `agent-session-answer` handles pending
 requests, `agent-session-cancel` stops a turn, and `agent-session-remove` ends
 and forgets a session after confirmation. Use `agent-prompt-compose` or
