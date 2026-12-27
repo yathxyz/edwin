@@ -149,6 +149,7 @@ lib.mapAttrs (name: check:
     "picker-selection.test.mts"
     "scheme-moves.test.mts"
     "scheme-waiting.test.mts"
+    "kept-value.test.mts"
     "preview-local.test.mts"
     "start-screen.test.mts"
   ];
