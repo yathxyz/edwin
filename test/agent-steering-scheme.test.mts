@@ -7,7 +7,8 @@ import { promptFrame, schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: classic-script frame runtime
 const fake = await new FakeAgentHub().start(); fake.promptDelivery = true;
-after(() => fake.stop());
+const frames: Core[] = [];
+after(() => { for (const E of frames) for (const timer of E.timers.values()) clearTimeout(timer); return fake.stop(); }); // a timer that repeats would keep the process
 const controls = (n = 2, long = '') => ({ seq: 1, e: 'session',
   modes: { availableModes: Array.from({ length: n }, (_, i) => ({ id: `m${i}`, name: `Mode ${i}${long}` })) },
   configOptions: Array.from({ length: n }, (_, i) => ({ id: `o${i}`, name: `Option ${i}`, currentValue: 'v0',
@@ -16,7 +17,7 @@ let serial = 0;
 
 async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
   const sid = `s${mode[0]}${++serial}`, session = fake.add(sid, journal); session.acp.title = sid;
-  const f = await promptFrame(mode, fake), { Ed, E, L } = f, run = schemeRunner(Ed, L);
+  const f = await promptFrame(mode, fake), { Ed, E, L } = f, run = schemeRunner(Ed, L); frames.push(E);
   const transcript = await Ed.agentSessions.open(sid); await f.settle();
   const frame = () => E.frame ?? E.implicit;
   const keys = async (s: string, keyboard = false) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k, true, undefined, keyboard); await f.settle(); };

@@ -148,7 +148,7 @@ test('AS-C1/C2: daemon-owned list is live in a served frame; waiting first, both
   const host = createHost({ scmDir: path.join(import.meta.dirname, '../scm'), configDir: dir.dirs.config });
   const Ed = loadEdwin(host);
   await Ed.bootServed({ host, transport: transport(dir.cfg.socket), device: 'agent-sessions-test' });
-  t.after(async () => { Ed.sync.shutdown(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  t.after(async () => { for (const timer of Ed.E.timers.values()) clearTimeout(timer); Ed.sync.shutdown(); c.close(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const opened = await c.call('agent-sessions'); assert.equal(opened.value, ROWS);
   const listId = await Ed.agentSessions.rpc('agent-sessions'); assert.equal(listId, 'name:*Agent Sessions*', 'the page route keeps its buffer id');
   const b = await Ed.agentSessions.show(listId);
