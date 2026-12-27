@@ -11,6 +11,12 @@
   Workbench 0.2.47.
 - What a harness tells the model before your first prompt stands in the list only where everything is shown.
 
+**Ex commands**
+
+- `:r` at the end of a buffer without a last line break keeps an empty line that it read last, `:0,1r` puts the text below line 1, and
+  the new lines get the line ending of the line they stand at.
+- `:!echo \&` prints the `&`. It was taken for a command to run in the background.
+
 ## 0.37.0
 
 **The list of agents**

@@ -1893,7 +1893,7 @@ function display(text: string, why: string) {
   else if (!line.includes('\n')) Ed.message(why ? `${line}  [${why}]` : line);
   else { show(b); Ed.message(why); }
 }
-const shellCommandAsync = (command: string) => /(?<!&)&\s*$/.test(command);
+const shellCommandAsync = (command: string) => /(?<!&)(?<=(?:^|[^\\])(?:\\\\)*)&\s*$/.test(command);
 
 /* M-!: COMMAND, its output shown, or with INSERT put at point in the current buffer. */
 async function shellCommand(command: string, insert: boolean, origin?: AuxOrigin) {

@@ -217,6 +217,7 @@ test(':r !COMMAND puts the standard output below the line, or above the first; o
   await keys('u'); assert.equal(b.text, 'one\ntwo\nthree\n', 'one undo'); await keys('C-r'); assert.equal(b.text, 'one\na\n  b\ntwo\nthree\n');
   for (const [text, cmd, want, at] of [['1\n2\n3\n', '2r !echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '1,2r!echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '$r !printf x', '1\n2\n3\nx\n', 4],
     ['1\n2', '0r !printf "x\\ny"', 'x\ny\n1\n2', 2], ['1\n2', '0r!echo x', 'x\n1\n2', 1], ['1\n2', '$r !echo x', '1\n2\nx', 3], ['', 'r !echo x', '\nx', 2],
+    ['1\n2', '0,1r !echo x', '1\nx\n2', 2], ['1\n2', '$r !printf "x\\n\\n"', '1\n2\nx\n\n', 4], ['1\n2', 'r !echo \\&', '1\n&\n2', 2],
     ['1\n', 'r !true', '1\n', 1], ['1\n', 'r !printf "x\\r\\ny\\r\\n"', '1\nx\r\ny\r\n', 3]] as const) {
     b = fresh(text); await ex(cmd); assert.equal(b.text, want, `${cmd}: ${E.echo}`); assert.equal(line(b), at, cmd);
   }

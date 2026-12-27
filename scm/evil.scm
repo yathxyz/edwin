@@ -1638,10 +1638,11 @@ With !COMMAND for FILE, insert the output of that shell line and go to its last 
   (interactive "<f><L><!>")
   (unless file (user-error "E32: No file name"))
   (let* ((command (evil--shell-line file)) (buffer (current-buffer)) (origin (copy-marker (point))) (size 0)
-         (separator (%line-terminator)) (start #f))
+         (separator #f) (start #f))
     (unwind-protect
      (begin
        (when end (goto-char (max beg (min (- end 1) (point-max)))))
+       (set! separator (%line-terminator))
        (if above? (beginning-of-line) (end-of-line))
        (set! start (point))
        (set! size (if command (call-with-editor-io insert-shell-output command) (call-with-editor-io insert-file-contents file))))
@@ -1658,8 +1659,8 @@ With !COMMAND for FILE, insert the output of that shell line and go to its last 
                  (when (= text-end stop) (goto-char stop) (insert separator))
                  (goto-char (if command text-end start)))
                 (else
-                 ;; The line break after point ends the last line read.
-                 (delete-region text-end stop)
+                 ;; The line break after point ends the last line read; at the end of the buffer there is none, and an empty line keeps its own.
+                 (unless (and (= stop (point-max)) (> text-end start) (eqv? (char-before text-end) #\newline)) (delete-region text-end stop))
                  (goto-char start)
                  (insert separator)
                  (when command (goto-char (+ text-end (string-length separator))))))
