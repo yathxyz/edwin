@@ -397,7 +397,8 @@ async function codexMeta(path: string): Promise<{ meta: Wire; identity: string }
 async function codexBase(s: Session, base: Base, at: number): Promise<SessionFile | null> {
   const dir = /^(.*\/sessions)\//.exec(s.files[0].path)![1], below = (d: string) => names(d).map(n => `${d}/${n}`);
   const path = below(dir).flatMap(below).flatMap(below).flatMap(below).find(f => f.endsWith(`-${base.thread_id}.jsonl`) || f.endsWith(`_${base.thread_id}.jsonl`)), it = path && await codexMeta(path);
-  if (!it) return null;
+  // One that goes on from itself has no beginning.
+  if (!it || s.files.some(f => f.path === path) || !(base.end_byte_offset > 0)) return null;
   s.next = it.meta.history_base ?? null;
   return { path, at: at - base.end_byte_offset, identity: it.identity };
 }

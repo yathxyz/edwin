@@ -716,11 +716,13 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   /** One entry of a history with all its words, the same fields whichever harness wrote it. WHOLE takes in the rest of a
       long text too, up to 4 Mi units. */
   async treeEntry(id: string, query: Json, whole: boolean): Promise<Json> {
-    const entry: Json = await this.treeRead(id, query).catch(e => { if (e?.status === 409) return { stale: true }; throw e; });
+    const read = (query: Json): Promise<Json> => this.treeRead(id, query).catch(e => { if (e?.status === 409) return { stale: true }; throw e; });
+    const entry = await read(query);
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Agent hub answered no entry');
     for (const [field, held] of [['text', entry], ['output', entry.output]] as const) {
       while (whole && Number.isSafeInteger(held?.next) && held.text.length < TREE_BODY) {
-        const more: Json = await this.treeRead(id, { ...query, field, offset: held.next });
+        const more = await read({ ...query, field, offset: held.next });
+        if (more.stale) return more;
         if (typeof more.text !== 'string' || more.next && !(more.next > held.next)) throw new Error('Agent hub answered no text for that entry');
         held.text += more.text; held.next = more.next;
       }
