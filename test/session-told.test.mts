@@ -14,7 +14,7 @@ async function open(t: TestContext, mode: 'direct' | 'gen', harness: string) {
     for (const [agent, of] of Object.entries(told.workers)) hub.report(`o_x/${agent}`, { title: 'helper', harness }).tell(of as Runtime);
   });
   const { Ed, E, L } = s;
-  after(t, () => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Entry|Combined|Sections|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
+  after(t, () => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Entry|Session|Sections|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
   const press = async (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); for (let i = 0; i < 4; i++) await s.settle(); };
   await s.open(); s.point(s.at('Page work')); await press('RET');
   L.evalText('(if session--timer (cancel-timer session--timer))');
@@ -29,10 +29,10 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: one session told by each harness has the same list, the same entries and the same keys`, async t => {
     const seen: string[][] = [];
     for (const harness of HARNESSES) {
-      const s = await open(t, mode, harness), out: string[] = [own(s.text('Combined'))];
+      const s = await open(t, mode, harness), out: string[] = [own(s.text('Session'))];
       const here = () => (s.E.current.text as string).split('\n')[s.Ed.lineNoB(s.E.current, s.E.current.pt) - 1].replace(/\d\d:\d\d/, '00:00').replace(/(greet\.sh) · \w.*$/, '$1').trim();
       for (const keys of [['[', 'e'], [']', 'd'], ['[', 'd'], ['[', 'q'], ['z', 'M'], ['z', 'R'], [']', 'q'], ['g', 'g'], ['/', ...'polite test', 'RET'], ['n'], ['ESC'], ['f', 'e'], ['ESC'], ['G']]) { await s.press(...keys); out.push(`${keys.join(' ')}: ${here()}`); }
-      await s.press('g', 'g', 'z', 'R'); out.push(own(s.text('Combined')));
+      await s.press('g', 'g', 'z', 'R'); out.push(own(s.text('Session')));
       for (const needle of ['I look at the', 'Search for', 'Edit ', '✗', 'Write the README', 'I wait now', 'Interrupted', 'Compacted']) {
         s.E.current.pt = (s.E.current.text as string).lastIndexOf('\n', (s.E.current.text as string).indexOf(needle)) + 1; s.L.evalText('(session--follow)'); await s.press();
         out.push(s.text('Entry'));

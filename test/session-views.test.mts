@@ -11,7 +11,7 @@ type Runtime = any; // any: Edwin's core (src) is outside this program's types
 async function open(t: TestContext, mode: 'direct' | 'gen', fill: (tree: FakeTree, hub: FakeAgentHub) => void, cols?: number) {
   const s = await setup(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); fill(tree, hub); tree.head = { ...tree.head, name: 'Page work', state: 'running', trail: [] }; }, cols);
   const { Ed, E, L } = s;
-  after(t, () => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message|Entry|Combined|Sections|Two panes|Search first|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
+  after(t, () => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message|Entry|Session|Sections|Two panes|Search first|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
   const settle = async () => { for (let i = 0; i < 4; i++) await s.settle(); };
   const press = async (...keys: string[]) => { for (const k of keys) Ed.feedKey(k, true, undefined, true); await settle(); };
   const trim = (text: string) => text.split('\n').map(l => l.trimEnd()).join('\n').trim();
@@ -48,9 +48,9 @@ function more(tree: FakeTree, hub: FakeAgentHub) {
 }
 
 for (const mode of ['direct', 'gen'] as const) {
-  test(`${mode}: a session opens in Combined: the prompts with what came of each, and the whole entry beside them`, async t => {
+  test(`${mode}: a session opens in Session: the prompts with what came of each, and the whole entry beside them`, async t => {
     const s = await open(t, mode, work);
-    assert.deepEqual(s.shown(), ['Combined', 'Entry']);
+    assert.deepEqual(s.shown(), ['Session', 'Entry']);
     assert.equal(s.here(), '▾ 09:00 Make the header smaller');
     assert.equal(s.text(), `▸ 09:00 What does the page do?
      4s It shows one page.
@@ -92,7 +92,7 @@ for (const mode of ['direct', 'gen'] as const) {
 
   test(`${mode}: the search keeps what matches, with the line that has it from its beginning, and ESC gives everything back`, async t => {
     const s = await open(t, mode, tree => { tree.you('A long line'); tree.tool('Bash', 'cat log', `The log says ${'word '.repeat(60)}needle and more`); work(tree); });
-    await s.go('What does'); await s.press('/', ...'too tall'); assert.match(s.buffer('Combined').text, /^\/ too tall · 1 of \d+ entries, under 1 prompt *\n[^]*✗ Run {3}Error: header is too tall/);
+    await s.go('What does'); await s.press('/', ...'too tall'); assert.match(s.buffer('Session').text, /^\/ too tall · 1 of \d+ entries, under 1 prompt *\n[^]*✗ Run {3}Error: header is too tall/);
     await s.press('RET'); assert.equal(s.here(), '✗ Run   Error: header is too tall'); assert.match(s.reader(), /header is too tall/);
     await s.press('ESC'); assert.doesNotMatch(s.text(), /too tall/); assert.equal(s.here(), '✗   Run   npm test');
     await s.press('g', 'r'); assert.equal(s.here(), '✗   Run   npm test', 'reading again keeps the place');
@@ -104,22 +104,22 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await open(t, mode, tree => { work(tree); tree.head = { ...tree.head, can: { message: true, fork: true, raw: true, live: true }, lacks: [{ what: 'thinking', why: 'Its thinking is not saved.' }] }; tree.forks = true; }, cols);
     assert.match(s.reader(), /Its thinking is not saved\.$/);
     s.L.evalText('(let ((w (find (lambda (w) (not (eq? w (selected-window)))) (window-list)))) (select-window w) (delete-window))'); await s.settle();
-    await s.go('npm test'); assert.deepEqual(s.shown(), ['Combined'], 'closed by hand it stays closed');
-    await s.press('RET'); assert.deepEqual(s.shown(), ['Combined', 'Entry']); assert.match(s.E.current.name, /^\*Entry/); assert.match(s.reader(), /\$ npm test/);
-    await s.press('q'); assert.match(s.E.current.name, /^\*Combined/);
-    for (const key of ['J', '?']) { await s.press(key); assert.equal(s.shown().length, 1); await s.press('q'); assert.deepEqual(s.shown(), ['Combined', 'Entry']); assert.equal(s.here(), '✗   Run   npm test'); }
-    await s.press('P'); assert.match(s.E.current.name, /^\*Message to/); await s.press('C-c', 'C-k'); assert.match(s.E.current.name, /^\*Combined/);
+    await s.go('npm test'); assert.deepEqual(s.shown(), ['Session'], 'closed by hand it stays closed');
+    await s.press('RET'); assert.deepEqual(s.shown(), ['Session', 'Entry']); assert.match(s.E.current.name, /^\*Entry/); assert.match(s.reader(), /\$ npm test/);
+    await s.press('q'); assert.match(s.E.current.name, /^\*Session/);
+    for (const key of ['J', '?']) { await s.press(key); assert.equal(s.shown().length, 1); await s.press('q'); assert.deepEqual(s.shown(), ['Session', 'Entry']); assert.equal(s.here(), '✗   Run   npm test'); }
+    await s.press('P'); assert.match(s.E.current.name, /^\*Message to/); await s.press('C-c', 'C-k'); assert.match(s.E.current.name, /^\*Session/);
     await s.go('What does'); await s.press('F'); assert.equal(s.text(), 'What does the page do?', 'the first prompt of a new session');
-    assert.match(s.buffer('Combined').text, /^╰──▸ a new session starts here[^\n]*\n▸ 09:00 What does/); assert.deepEqual(s.shown().slice(0, 2), ['Combined', 'Entry']);
+    assert.match(s.buffer('Session').text, /^╰──▸ a new session starts here[^\n]*\n▸ 09:00 What does/); assert.deepEqual(s.shown().slice(0, 2), ['Session', 'Entry']);
   });
 
   test(`${mode}: the other views show the same session at the same place, and an older Workbench gets the tree`, async t => {
     const s = await open(t, mode, work);
     await s.go('npm test');
-    await s.press('M-3'); assert.match(s.E.current.name, /^\*Two panes/); assert.equal(s.here(), '✗   Run   npm test');
-    await s.press('M-4'); assert.match(s.E.current.name, /^\*Search first/); assert.match(s.here(), /Run npm test {2}1s {2}failed$/); assert.deepEqual(s.shown().length, 1);
-    await s.press('M-1'); assert.match(s.E.current.name, /^\*Agent /); assert.match(s.text(), /✗ Bash: npm test/);
-    await s.press('M-7'); assert.match(s.E.current.name, /^\*Combined/);
+    await s.press('<cmd:session-show-3>'); assert.match(s.E.current.name, /^\*Two panes/); assert.equal(s.here(), '✗   Run   npm test');
+    await s.press('<cmd:session-show-4>'); assert.match(s.E.current.name, /^\*Search first/); assert.match(s.here(), /Run npm test {2}1s {2}failed$/); assert.deepEqual(s.shown().length, 1);
+    await s.press('<cmd:session-show-1>'); assert.match(s.E.current.name, /^\*Agent /); assert.match(s.text(), /✗ Bash: npm test/);
+    await s.press('<cmd:session-show-7>'); assert.match(s.E.current.name, /^\*Session/);
     const old = await open(t, mode, tree => { work(tree); tree.old = true; });
     assert.match(old.E.current.name, /^\*Agent Page work/); assert.deepEqual(old.shown().length, 1);
   });
