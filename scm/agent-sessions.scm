@@ -217,7 +217,7 @@
     ((failed) (cons (first '("✗" . session-bad) "Not started" 'session-bad) (append (below (as-why s)) (below "a brings the task back, x drops it"))))
     ((unknown) (cons (first '("✗" . session-bad) "Not known whether it started" 'session-bad)
                      (append (below (as-why s)) (below "RET asks the hub for the same start again, so that no second agent starts; x drops this line"))))
-    (else (cons (first "◦" (if (eq? (as-state s) 'started) "Started" "Starting") 'session-agent) (if (string=? (as-why s) "") '() (below (string-append "No answer yet, asked again: " (as-why s))))))))
+    (else (cons (first "◦" (if (eq? (as-state s) 'started) "Started" "Starting") 'session-agent) (if (string=? (as-why s) "") '() (below (as-why s)))))))
 ;; The start at point, or #f.
 (define (agent-start--at-point)
   (let ((key (agent-tree-key))) (find (lambda (s) (equal? (string-append "n:" (as-key s)) key)) (agent-list-starts (agent-list)))))

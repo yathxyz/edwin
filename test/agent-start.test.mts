@@ -1,9 +1,13 @@
 // A new agent from one line in the list of agents (scm/agent-sessions.scm, src/agent-sessions.ts, server/agent-session-owner.mts)
-// over the in-process owner, as native Edwin runs it, and the mock hub on loopback, in both evaluators. Synthetic
-// sessions only.
+// over the in-process owner, as native Edwin runs it, then over a real edwind whose connection breaks; with the mock hub on
+// loopback, in both evaluators. Synthetic sessions only.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeDir, startEdwind, stopEdwind, transport } from './edit-client.mts';
 import { FakeAgentHub } from './fake-agent-hub.mts';
+import { freshFrame } from './frame-runtime.mts';
 import { promptFrame, schemeRunner } from './agent-prompt-fixture.mts';
 
 type Core = any; // any: classic-script frame runtime
@@ -70,8 +74,8 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.line(), /First work/);
     await s.begin('Task A'); await s.until(() => s.starts().length === 2, 'the second start');
     assert.notEqual(s.starts()[0].key, s.starts()[1].key); assert.equal(s.begun().length, 2);
-    await s.begin('   '); await s.keys('a'); await s.type('No'); await s.keys('C-g'); await s.keys('a'); await s.type('No'); await s.keys('ESC'); await s.settle();
-    assert.equal(s.E.mini, null); assert.equal(s.starts().length, 2); assert.ok(!s.has('No'));
+    await s.begin('   '); await s.keys('a'); await s.type('Quit it'); await s.keys('C-g'); await s.keys('a'); await s.type('Quit it'); await s.keys('ESC'); await s.settle();
+    assert.equal(s.E.mini, null); assert.equal(s.starts().length, 2); assert.ok(!s.has('Quit it'));
   });
 
   test(`${mode}: keys change the agent, its mode and the folder; they are kept, and init.scm can set them`, async () => {
@@ -186,5 +190,41 @@ for (const mode of ['direct', 'gen'] as const) {
     s.run('(agent-start-send "claude" "test" "/work/alpha" #f "By a script" #f)').catch(() => {}); await s.until(asking, 'the question');
     await s.keys('n'); assert.equal(s.starts().length, 0);
     await assert.rejects(async () => { await s.Ed.agentSessions.rpc('agent-start', [{}]); }, /is sent only from/);
+  });
+
+  test(`${mode}: a connection to edwind that breaks before, while or after a task is sent loses none and starts none twice`, async t => {
+    const dir = makeDir(), hub = await new FakeAgentHub().start(); hub.add('one').acp.title = 'First work';
+    const tokenFile = path.join(dir.root, 'token'); fs.writeFileSync(tokenFile, hub.token);
+    dir.cfg.agentHub = { url: hub.url, tokenFile, steer: true }; fs.writeFileSync(dir.file, JSON.stringify(dir.cfg));
+    const child = await startEdwind(dir), { Ed, L } = freshFrame(mode) as Core, open = transport(dir.cfg.socket);
+    // The connection: DOWN none can be made, DEAF the frame hears nothing more on the one it has.
+    let down = false, deaf = false, socket: Core;
+    const sync = await Ed.bootServed({ device: 'start-' + mode, transport: () => {
+      if (down) throw new Error('down');
+      const ws: Core = socket = open(); let hear: Core;
+      Object.defineProperty(ws, 'onmessage', { get: () => (e: unknown) => { if (!deaf) hear?.(e); }, set: fn => { hear = fn; } });
+      return ws;
+    } });
+    t.after(async () => { for (const timer of Ed.E.timers.values()) clearTimeout(timer); sync.shutdown(); await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
+    const until = async (p: () => unknown, what: string) => { for (let i = 0; i < 2000; i++) { if (p()) return; await new Promise(r => setTimeout(r, 5)); } throw new Error(`expected ${what}; echo ${Ed.E.echo}; ${sync.state}:\n${Ed.E.current.text}`); };
+    L.evalText('(set! agent-sea? #f)');
+    Ed.feedKey('<cmd:agent-sessions>', true); await until(() => Ed.agentSessions.isList(Ed.E.current) && Ed.E.current.text.includes('First work'), 'the list');
+    const list = Ed.E.current, has = (x: string) => list.text.includes(x);
+    const begin = async (text: string) => { Ed.feedKey('a', true, undefined, true); await until(() => Ed.E.mini, 'the line'); for (const c of text) Ed.feedKey(c === ' ' ? 'SPC' : c, true, undefined, true); Ed.feedKey('RET', true, undefined, true); };
+    const begun = () => [...hub.begun.values()].map(b => JSON.parse(b.asked).text), back = () => until(() => sync.state === 'online', 'the connection');
+    // While the hub is at it: edwind goes on, and the frame sees it end.
+    hub.answers = ['held']; await begin('Task one'); await until(() => has('Starting · Task one') && hub.calls.some(c => c.body?.text === 'Task one'), 'the start');
+    socket.close(); await until(() => sync.state !== 'online', 'the break'); hub.release(); await back();
+    await until(() => has('Task one') && !has('Start'), 'the session'); assert.deepEqual(begun(), ['Task one']);
+    // Before it goes out: it is kept, and goes out when edwind is back.
+    down = true; socket.close(); await until(() => sync.state !== 'online', 'the break');
+    await begin('Task two'); await until(() => has('Edwin has lost edwind'), 'the line that says so'); assert.equal(begun().length, 1);
+    down = false; await back(); await until(() => has('Task two') && !has('Start'), 'the session'); assert.deepEqual(begun(), ['Task one', 'Task two']);
+    // Edwind has it, but the frame does not hear that and sends it again.
+    deaf = true; await begin('Task three'); await until(() => begun().length === 3, 'the start');
+    deaf = false; socket.close(); await until(() => sync.state !== 'online', 'the break'); await back();
+    await until(() => has('Task three') && !has('Start'), 'the session'); await new Promise(r => setTimeout(r, 100));
+    assert.deepEqual(begun(), ['Task one', 'Task two', 'Task three']);
+    assert.equal(hub.calls.filter(c => c.method === 'POST').length, 3);
   });
 }

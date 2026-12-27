@@ -717,7 +717,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
           return settle('failed', status === 400 && /(?:^|: )bad body$/.test(why) ? TOO_OLD : why);
         }
         if (Date.now() >= until) return settle('unknown', why);
-        s.why = why; this.redrawList();
+        s.why = `No answer yet, asked again: ${why}`; this.redrawList();
       }
       await new Promise<void>(resolve => { s.timer = setTimeout(resolve, Math.min(30000, step * 2 ** Math.min(attempt, 10))); unref(s.timer); });
       if (this.stopped) return;
