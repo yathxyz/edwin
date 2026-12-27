@@ -421,7 +421,7 @@
   (let ((agent (prompt-session-agent prompt-window--session)))
     (unless agent (user-error "Workbench is not set up here, or has not heard of this session"))
     (select-window (prompt-window--window))
-    (agent-tree-open agent (prompt-face-buffer prompt-window--face))
+    (agent-history-open agent (prompt-face-buffer prompt-window--face))
     (prompt-window-mode 1))
   #f)
 (define-command (prompt-window-marks) "Take the marks of faults in the prompt away, or show them again, from the pane too (M-S)." (interactive)

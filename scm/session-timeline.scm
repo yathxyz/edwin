@@ -1,5 +1,7 @@
-;;; Candidate 5, Time line: what happened when, how long it took and what ran beside it, as in the network panel of a
-;;; browser. On the left when, how long and what, as a tree; on the right a bar for each line, all on one ruler.
+;;; Time line: what happened when, how long it took and what ran beside it, as in the network panel of a browser. On the
+;;; left when, how long and what, as a tree; on the right a bar for each line, all on one ruler.
+(require 'session-panes)
+(require 'session-search)
 
 ;;;; Time: read from the nodes once for each buffer
 ;; What fills the time, as parts (KIND START END) in milliseconds. A kind is a number.
@@ -64,8 +66,8 @@
                  (let ((own (if (< (- start before) 1000) '() (list (list timeline--waiting before start)))))
                    (row! n zero (min before start) start own #f)
                    (loop (cdr nodes) (max before start) (append own parts)))))))))
-    (read (sn-children session--main) (sn-start session--main) (sn-start session--main))
-    (let ((rows (map (lambda (n) (hash-table-ref/default by-node (sn-key n) #f)) (sn-children session--main))))
+    (read (sn-children (session-root)) (sn-start (session-root)) (sn-start (session-root)))
+    (let ((rows (map (lambda (n) (hash-table-ref/default by-node (sn-key n) #f)) (sn-children (session-root)))))
       (timeline--make rows by-node (if (null? steps) 0 (list-ref (sort steps >) (quotient (length steps) 10))) now (timeline--ruler-length by-node rows)))))
 ;; The rows of the helpers and branches in prompt R.
 (define (timeline--beside by-node r)
@@ -157,9 +159,7 @@
           ((eqv? (length lines) most) (append before (list (cons (cons (cut (apply string-append (append (map (lambda (p) (if (pair? p) (car p) p)) end) (if more? '(" …") '()))) left) face) state))))
           (else (append lines (list (cons (cons (string-trim (caar state)) (cdar state)) (cdr state))))))))
 ;; Lines stay as they are for the same KEY, SPACE, fold and hour shown; to make them anew at each key would be slow.
-(define (timeline--kept s key space open? when make)
-  (let ((table (or (ss-local s 'lines) (let ((new (make-string-hash-table))) (ss-local! s 'lines new) new))) (id (format #f "~a ~a ~a ~a" key space open? when)))
-    (or (hash-table-ref/default table id #f) (let ((lines (make))) (hash-table-set! table id lines) lines))))
+(define (timeline--kept s key space open? when make) (ss-kept s 'lines key (list space open? when) (session--shape (ss-model s)) make))
 
 ;; What a helper or a branch is called, in one line.
 (define (timeline--title n room open?)
@@ -280,7 +280,7 @@
               (entry! (sn-key n) depth n open?
                       (lambda (when)
                         (append (lines when r gutter open? (timeline--call n (room gutter) open?) (timeline--strip t strip zero (tr-parts r) (if (sn-failed? n) (list n) '())))
-                                (if open? (let ((before (append (if (timeline--narrow? width) '() (list (timeline--fill '() timeline--times))) gutter '("    ")))) (map (lambda (l) (append before l)) (sections--details n (min 100 (- width (pieces-width before))) 0))) '()))))
+                                (if open? (let ((before (append (if (timeline--narrow? width) '() (list (timeline--fill '() timeline--times))) gutter '("    ")))) (map (lambda (l) (append before l)) (call-detail-lines n (min 100 (- width (pieces-width before))) 0))) '()))))
               (when open? (each! (sn-children n) (+ depth 1) (under gutter) t)))))
       ;; A helper or an abandoned branch, with a line beside all that is in it.
       (define (beside! n depth gutter t)
@@ -290,7 +290,7 @@
           (when open? (each! (sn-children n) (+ depth 1) (append gutter (list (cons "│ " (if (sn-is? n 'helper) 'session-helper 'session-fork)))) t))))
       (define (legend! key) (item! key 0 #f 'never (timeline--legend all width)))
       (legend! "legend")
-      (for-each (lambda (n) (if (session--prompt? n) (prompt! n 0 '()) (one! n 1 '("  ") all))) (sn-children session--main))
+      (for-each (lambda (n) (if (session--prompt? n) (prompt! n 0 '()) (one! n 1 '("  ") all))) (sn-children (session-root)))
       (legend! "legend again")
       (reverse out))))
 
@@ -321,3 +321,4 @@
   #f)
 (for-each (lambda (k) (evil-define-key 'normal 'session-timeline-mode (car k) (cadr k)) (set-command-cooperative! (cadr k)) (put (cadr k) 'evil-repeat 'abort))
           '(("] s" timeline-next-slow) ("[ s" timeline-previous-slow) ("%" timeline-other-end) ("o" timeline-only-agent)))
+(provide 'session-timeline)

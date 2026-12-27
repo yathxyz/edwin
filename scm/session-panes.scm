@@ -1,9 +1,8 @@
-;;; Candidate 3, Two panes: a narrow index with a line for every entry, and a reader that always shows the whole entry
-;;; point is on, laid out for its kind. Nothing is unfolded to be read; folds only shorten the index.
+;;; Two panes: a narrow index with a line for every entry, and a reader that always shows the whole entry point is on,
+;;; laid out for its kind. Nothing is unfolded to be read; folds only shorten the index.
 ;;; The rows of the index and the reader with its keys serve Combined too.
+(require 'session-view)
 
-(define (panes--input n) (guard (e (#t '())) (let ((json (parse-json (sn-input n)))) (if (and (pair? json) (pair? (car json))) json '()))))
-(define (panes--get input name) (let ((v (assoc name input))) (and v (string? (cdr v)) (cdr v))))
 (define (panes--helper n) (and (sn-is? n 'call) (find (lambda (c) (sn-is? c 'helper)) (sn-children n))))
 
 ;;;; The index
@@ -14,13 +13,14 @@
           ((error) 'session-bad)
           (else (let ((does (sn-does n)))
                   (cond ((sn-failed? n) 'session-bad) ((string=? does "edit") 'session-good) ((string=? does "run") 'session-tool) ((member does '("read" "search")) 'session-dim) (else 'session-bar-5)))))))
-(define panes--titles (make-weak-hash-table))     ; node -> its line in the index: Markdown and JSON are read once
+(define panes--titles (make-weak-hash-table))     ; node -> (TICK . its line in the index): Markdown is read once
 (define (panes--title n)
-  (or (hash-table-ref/default panes--titles n #f)
-      (let ((title (cond ((sn-is? n 'call) (or (panes--get (panes--input n) "description") (sn-text n)))
-                         ((string=? (sn-text n) "") (calls-sum (sn-calls n)))
-                         (else (first-line (sn-text n))))))
-        (hash-table-set! panes--titles n title) title)))
+  (let ((held (hash-table-ref/default panes--titles n #f)))
+    (if (and held (= (car held) (sn-tick n))) (cdr held)
+        (let ((title (cond ((sn-is? n 'call) (sn-text n))
+                           ((string=? (sn-text n) "") (calls-sum (sn-calls n)))
+                           (else (first-line (sn-text n))))))
+          (hash-table-set! panes--titles n (cons (sn-tick n) title)) title))))
 (define (panes--answer? n)          ; what the agent said last before the next prompt
   (and (sn-is? n 'step) (null? (sn-children n)) (sn-is? (sn-parent n) 'turn) (eq? n (last (sn-children (sn-parent n))))))
 ;; What is listed under N. A helper's only prompt is its task, which stands in the helper's own entry.
@@ -29,18 +29,15 @@
     (if (and (sn-is? n 'helper) (= 1 (length (filter (lambda (c) (sn-is? c 'turn)) kids))))
         (append-map (lambda (c) (if (sn-is? c 'turn) (sn-children c) (list c))) kids)
         kids)))
-;; What works now: a call or a helper that runs, and the prompt they are for. The sign is this very pair, so that a view can
-;; find it among the pieces and let it move.
-(define (panes--busy? n) (or (sn-running? n) (and (sn-is? n 'turn) (pair? (sn-children n)) (any sn-running? (sn-calls (last (sn-children n)))))))
 (define panes--busy-sign (cons "◩" 'session-agent))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
 (define (panes--lines n width depth fold #!optional title)
   (let* ((title (if (default-object? title) (panes--title n) title))
-         (failed (sn-errors n)) (closed? (eq? fold 'closed)) (bad? (or (sn-failed? n) (sn-is? n 'error) (and (sn-is? n 'helper) (equal? (agent-entry-state (sn-row n)) "failed"))))
+         (failed (sn-errors n)) (closed? (eq? fold 'closed)) (bad? (session--error? n))
          (sign (cond (fold (cons (if closed? "▸ " "▾ ") (if (or bad? (and closed? (> failed 0))) 'session-bad 'dired-dim))) (bad? '("✗ " . session-bad)) (else "  ")))
          (lead (list sign (make-string (* 2 (max 0 (- depth 1))) #\space)))
-         (tail (cond ((panes--busy? n) panes--busy) ((and closed? (> failed 0)) (list (cons (format #f " ~a failed" failed) 'session-bad))) (else '()))))
+         (tail (cond ((sn-busy? n) panes--busy) ((sn-stopped? n) (list (dim " stopped"))) ((and closed? (> failed 0)) (list (cons (format #f " ~a failed" failed) 'session-bad))) (else '()))))
     (define (row face) (list (one-line width lead title face tail)))
     (case (sn-kind n)
       ((turn)
@@ -53,16 +50,18 @@
                   (list (one-line width (append lead (list (cons "Abandoned branch  " 'session-fork))) (if closed? (string-append prompts ": " title) prompts) 'session-dim tail))))
       (else (let ((word (panes--word n)))
               (list (one-line width (append lead (list (cons (string-append (string-pad-right (car word) (max 5 (string-length (car word)))) " ") (cdr word)))) title 'session-dim tail)))))))
-(define (panes--open? n) (not (sn-is? n 'helper 'branch)))
+(define (panes--open? n) (and (not (sn-is? n 'helper 'branch)) (sn-read? n)))
+(define panes--reading (list (dim "reading …")))
 ;; The rows of N and what is in it. OPEN? tells what is open at first; LINES gives the lines of a node for its width, depth and fold.
 (define (panes--items s width n depth open? lines)
   (define (rows nodes depth) (append-map (lambda (c) (panes--items s width c depth open? lines)) nodes))
   (cond ((or (panes--helper n) (and (sn-is? n 'step) (string=? (sn-text n) "") (= 1 (length (sn-children n))))) (rows (sn-children n) depth))
         (else
-         (let* ((inner (panes--inner n)) (fold (and (pair? inner) (if (ss-open? s n (open? n)) 'open 'closed))))
+         (let* ((inner (panes--inner n)) (unread? (not (sn-read? n))) (fold (and (or unread? (pair? inner)) (if (ss-open? s n (open? n)) 'open 'closed))))
+           (when (and unread? (eq? fold 'open)) (sn-read-later n))
            (cons (session-item (sn-key n) depth n fold (lines n width depth fold))
-                 (if (eq? fold 'open) (rows inner (+ depth 1)) '()))))))
-(define (panes--layout s width) (append-map (lambda (n) (panes--items s width n 0 panes--open? panes--lines)) (sn-children session--main)))
+                 (if (eq? fold 'open) (append (rows inner (+ depth 1)) (if unread? (list (session-item (string-append "reading:" (sn-key n)) (+ depth 1) #f #f (list (cons (pad (+ depth 1)) panes--reading)))) '())) '()))))))
+(define (panes--layout s width) (append-map (lambda (n) (panes--items s width n 0 panes--open? panes--lines)) (sn-children (session-root))))
 
 ;;;; The reader: lines for a node
 ;; TEXT with the cells of its Markdown tables padded to the same width, where that fits in WIDTH.
@@ -101,60 +100,42 @@
                         ((string=? (caddr m) "") (list (list (dim (string-pad-left (cadr m) 4)))))
                         (else (flow width (list (dim (string-append (string-pad-left (cadr m) 4) "  "))) (caddr m) #f #t)))))
               (string-split-lines (string-trim-right text))))
-;; OLD and NEW, lists of lines, as (SIGN . LINE) with what both have in common once.
-(define (panes--changes old new)
-  (let* ((a (list->vector old)) (b (list->vector new)) (n (vector-length a)) (m (vector-length b)) (wide (+ m 1)) (common (make-vector (* (+ n 1) wide) 0)))
-    (define (at i j) (vector-ref common (+ (* i wide) j)))
-    (do ((i (- n 1) (- i 1))) ((< i 0))
-      (do ((j (- m 1) (- j 1))) ((< j 0))
-        (vector-set! common (+ (* i wide) j) (if (string=? (vector-ref a i) (vector-ref b j)) (+ 1 (at (+ i 1) (+ j 1))) (max (at (+ i 1) j) (at i (+ j 1)))))))
-    (let walk ((i 0) (j 0))
-      (cond ((and (< i n) (< j m) (string=? (vector-ref a i) (vector-ref b j))) (cons (cons " " (vector-ref a i)) (walk (+ i 1) (+ j 1))))
-            ((and (< i n) (or (= j m) (>= (at (+ i 1) j) (at i (+ j 1))))) (cons (cons "-" (vector-ref a i)) (walk (+ i 1) j)))
-            ((< j m) (cons (cons "+" (vector-ref b j)) (walk i (+ j 1))))
-            (else '())))))
-(define (panes--diff old new width)
-  (define (lines text) (if (string=? text "") '() (string-split-lines (if (string-suffix? "\n" text) (substring text 0 (- (string-length text) 1)) text))))
-  (append-map (lambda (c)
-                (let ((face (cond ((string=? (car c) "-") 'git-removed) ((string=? (car c) "+") 'git-added) (else #f))))
-                  (if (string=? (cdr c) "") (list (list (if face (cons (car c) face) "")))
-                      (flow width (list (if face (cons (string-append (car c) " ") face) "  ")) (cdr c) face #t))))
-              (panes--changes (lines old) (lines new))))
+;; What a call was given and what came back, all of it with #f for MOST.
 (define (panes--call n width most)
-  (let* ((input (panes--input n)) (failed? (sn-failed? n)) (word (panes--word n)) (output (sn-output n)) (command (panes--get input "command")) (path (panes--get input "file_path")))
-    (define (get name) (panes--get input name))
-    (define (answer lines) (if (null? (cdr (sn-rows n))) '() (cons '() (panes--some lines (and (not failed?) most)))))
-    (define (as-is) (answer (if failed? (panes--failure output width) (panes--as-is output width #f))))
+  (let* ((e (sn-entry n)) (failed? (sn-failed? n)) (output (sn-output n)) (changes (or (entry-get e 'changes) '())) (exit (sn-exit n))
+         (state (cond (failed? (if (and exit (not (= exit 0))) (format #f "failed, exit code ~a" exit) "failed")) ((sn-stopped? n) "stopped") ((sn-running? n) "still running") (else #f)))
+         (lines (cond ((and failed? (string=? (sn-does n) "edit")) #f) ((sn-is? n 'call) (agent-entry-lines (sn-row n))) (else #f))))
     (append
-     (panes--head word (or path (get "description") (get "url") "") (panes--about n (cond (failed? "failed") ((sn-running? n) "still running") ((get "content") => (lambda (text) (count-of (length (string-split-lines (string-trim-right text))) "line" "lines"))) (else #f))) width)
-     (cond (command (append (flow width '(("$ " . session-tool)) command 'session-tool #t) (as-is)))
-           ((get "old_string") => (lambda (old) (append (panes--diff old (or (get "new_string") "") width) (if failed? (as-is) '()))))
-           ((get "content") => (lambda (text) (append (panes--some (panes--as-is text width #f) most) (if failed? (as-is) '()))))
-           ((and path (not failed?)) (cdr (append (answer (panes--numbered output width)) '(()))))
-           (path (as-is))
-           ((get "prompt") => (lambda (text) (append (panes--prose text width #f) (answer (panes--prose output width (and failed? 'git-removed))))))
-           ((and (pair? input) (every (lambda (e) (string? (cdr e))) input))
-            (append (append-map (lambda (e) (flow width (list (cons (car e) 'session-dim) "  ") (cdr e) #f #t)) input) (as-is)))
-           (else (append (panes--as-is (sn-input n) width #f) (as-is)))))))
+     (panes--head (panes--word n) (or (entry-get e 'purpose) (if (and (= (length changes) 1) (eq? (vector-ref (car changes) 1) 'changed)) (vector-ref (car changes) 0) ""))
+                  (panes--about n state (and lines (format #f "+~a −~a" (car lines) (cdr lines)))) width)
+     (panes--some (call-given-lines n width 0 #f) most)
+     (cond ((string=? (string-trim output) "") '())
+           ((and (pair? changes) (not failed?)) '())            ; an edit that went well only says so
+           (else (cons '() (panes--some (cond (failed? (panes--failure output width)) ((string=? (sn-does n) "read") (panes--numbered output width))
+                                              ((string=? (sn-does n) "helper") (panes--prose output width #f)) (else (panes--as-is output width #f)))
+                                        (and (not failed?) most))))))))
 (define (panes--helper-entry n width)
-  (let* ((call (sn-parent n)) (input (panes--input call)) (state (or (agent-entry-state (sn-row n)) "")) (calls (append-map sn-calls (sn-children n))) (answered? (pair? (cdr (sn-rows call)))))
-    (append (panes--head (panes--word n) (sn-text n) (panes--about n (panes--get input "subagent_type") state) width)
-            (panes--prose (or (panes--get input "prompt") "") width #f)
-            (if answered? (panes--part "Conclusion" (sn-output call) width (and (string=? state "failed") 'git-removed)) '())
-            (if (null? (sn-children n)) '()
-                (append '(()) (flow width '(("What it did" . session-kind) "  ") (calls-sum calls) 'session-dim #t) '(())
+  (let* ((call (sn-parent n)) (e (sn-entry call)) (state (or (agent-entry-state (sn-row n)) "")) (conclusion (sn-output call)) (did (did-sum (sn-did n))))
+    (append (panes--head (panes--word n) (sn-text n) (panes--about n (entry-get e 'type) state) width)
+            (panes--prose (or (entry-get e 'task) (sn-fault call) "") width #f)
+            (if (string=? (string-trim conclusion) "") '() (panes--part "Conclusion" conclusion width (and (string=? state "failed") 'git-removed)))
+            (if (null? (sn-children n))
+                (list '() (list (dim (cond ((not (sn-read? n)) (if (string=? did "") "TAB in the list shows what it did." (string-append did ". TAB in the list shows it."))) (else "Nothing of what it did is saved.")))))
+                (append '(()) (flow width '(("What it did" . session-kind) "  ") (if (string=? did "") (calls-sum (append-map sn-calls (sn-children n))) did) 'session-dim #t) '(())
                         (append-map (lambda (c) (flow (min width 92) (list (dim "• ")) (panes--title c) (if (string=? (sn-text c) "") 'session-dim #f) #t))
                                     (filter (lambda (c) (not (sn-is? c 'turn))) (append-map (lambda (c) (cons c (if (sn-is? c 'turn) (sn-children c) '()))) (sn-children n)))))))))
 (define (panes--turn-entry n width)
-  (let* ((kids (sn-children n)) (end (and (pair? kids) (last kids))) (answer (and end (panes--answer? end) end)) (sum (turn-did n)) (failed (sn-errors n)))
+  (let* ((did (sn-did n)) (ended (and did (did-ended did))) (answer (sn-answer-text n)) (sum (turn-did n)) (failed (sn-errors n)))
     (append (list (list '("You" . session-you) "  " (panes--about n)) '())
-            (panes--prose (sn-text n) width #f)
-            (cons '() (flow (- width 12) '(("Agent" . session-kind) "  ") (string-join (filter (lambda (x) (not (string=? x ""))) (list (clock (and end (sn-start end))) sum)) " · ") 'session-dim #t
+            (panes--prose (sn-whole n) width #f)
+            (cons '() (flow (- width 12) '(("Agent" . session-kind) "  ") (string-join (filter (lambda (x) (not (string=? x ""))) (list (clock ended) sum)) " · ") 'session-dim #t
                             (if (> failed 0) (list (dim " · ") (cons (format #f "~a failed" failed) 'session-bad)) '())))
-            (if answer (cons '() (panes--prose (sn-text answer) width #f)) (list '() (list (dim (if (pair? kids) "No answer after its last call." "Nothing yet."))))))))
+            (cond (answer (cons '() (panes--prose answer width #f)))
+                  (else (list '() (list (dim (cond ((sn-busy? n) "It is still at work.") ((and did (> (did-calls did) 0)) "No answer after its last call.") (else "Nothing yet.")))))))
+            (append-map (lambda (l) (if (eq? (car l) 'tokens) '() (cons '() (flow (min width 92) '() (cdr l) 'session-dim #t)))) (session-lacks)))))
 (define (panes--step-entry n width most)
   (append (list (list '("Agent" . session-kind) "  " (panes--about n)))
-          (if (string=? (sn-text n) "") '() (cons '() (append (panes--prose (sn-text n) width #f) '(()))))
+          (if (string=? (sn-text n) "") '() (cons '() (append (panes--prose (sn-whole n) width #f) '(()))))
           (append-map (lambda (c) (append '(()) (if (panes--helper c) (panes--helper-entry (panes--helper c) width) (if (sn-is? c 'call) (panes--call c width most) (panes--entry c width most))) '(()))) (sn-children n))))
 ;; All of N, but in a step at most MOST lines of each call.
 (define (panes--entry n width most)
@@ -166,9 +147,9 @@
     ((branch) (append (list (list '("Abandoned branch" . session-fork) "  " (panes--about n)) '())
                       (panes--prose "You went back to before this prompt and wrote another one. This stayed behind:" width #f)
                       (append-map (lambda (c) (append '(()) (flow (min width 92) (list (dim (string-append (clock (sn-start c)) "  "))) (sn-text c) (and (sn-is? c 'turn) 'session-you) #f)
-                                                          (if (pair? (sn-calls c)) (flow (min width 92) '("       ") (calls-sum (sn-calls c)) 'session-dim #t) '()))) (sn-children n))))
+                                                          (let ((did (if (sn-is? c 'turn) (turn-did c) (calls-sum (sn-calls c))))) (if (string=? did "") '() (flow (min width 92) '("       ") did 'session-dim #t))))) (sn-children n))))
     (else (append (list (list (panes--word n) "  " (panes--about n)) '())
-                  (panes--prose (sn-text n) width (and (sn-is? n 'error) 'git-removed))))))
+                  (panes--prose (sn-whole n) width (and (sn-is? n 'error) 'git-removed))))))
 (define (panes--raw n width)
   (append-map (lambda (l)
                 (let ((m (regexp-match (regexp "^( *)(\"[^\"]*\"): (.*)$") l)))
@@ -188,12 +169,13 @@
   (if (null? words) lines (map (lambda (l) (append-map (lambda (p) (if (pair? p) (split (car p) (cdr p)) (split p #f))) l)) lines)))
 
 ;;;; The two windows
-;; The view that is shown, when it has a reader. A view may set, as locals of its state: reader-mode; reads, which gives
-;; the lines for the state, a node and a width instead of the entry; and seeks, which gives for the state and a node the
-;; text to begin at when no words are searched for, or #f.
-(define (panes--state) (find (lambda (s) (and (= (session-view-number (ss-view s)) (session-shown)) (ss-local s 'reader))) session--states))
+;; A view with a reader may set, as locals of its state: reader-mode; reads, which gives the lines for the state, a node and a
+;; width instead of the entry; and seeks, which gives for the state and a node the text to begin at when no words are
+;; searched for, or #f.
+(define (panes--state)                        ; that of the view the reader is in, or of one that is seen
+  (let ((s session--state)) (if (and s (ss-local s 'reader)) s (find (lambda (s) (and (session--live? s) (ss-local s 'reader) (pair? (ss-windows s)))) session--states))))
 (define (panes--window buffer) (find (lambda (w) (eq? (window-buffer w) buffer)) (window-list)))
-(define (panes--reader s) (panes--window (ss-local s 'reader)))
+(define (panes--reader s) (and (ss-local s 'reader) (panes--window (ss-local s 'reader))))
 ;; The stored JSON has to be waited for, which a search prompt or a hook cannot do: #f then, and panes-draw between commands.
 (define (panes--raw-or-later s n width)
   (guard (e ((eq? (error-kind e) 'cannot-block)
@@ -213,43 +195,57 @@
       (with-current-buffer (ss-local s 'reader)
         (let* ((columns (agent-tree-columns)) (width (max 30 (- columns 1))) (seeks (and n (null? words) (ss-local s 'seeks))) (raw (and n (ss-local s 'raw) (panes--raw-or-later s n width))))
           (ss-local! s 'reader-columns columns)
+          (set! session--now (ss-model s))
           (agent-tree-draw! (list (cons (string-append (if raw "raw " "") (if n (sn-key n) "none")) (panes--mark (or raw ((or (ss-local s 'reads) panes--reads) s n width)) words))))
+          ;; The reader stays where they are while more comes of the same entry.
+          (unless (let ((at (list n words (and raw #t) (ss-local s 'reads) (and n (pair? (sn--entry n)))))) (or (equal? at (ss-local s 'read)) (begin (ss-local! s 'read at) #f)))
           (let* ((text (string-downcase (buffer-string))) (hits (filter-map (lambda (w) (string-search-forward w text 0)) words))
                  (all (and (pair? words) (let find ((start 0) (lines (string-split text #\newline)))      ; the line with all of them, if there is one
                                            (cond ((null? lines) #f)
                                                  ((every (lambda (w) (string-search-forward w (car lines) 0)) words) (+ start (string-search-forward (car words) (car lines) 0)))
                                                  (else (find (+ start 1 (string-length (car lines))) (cdr lines))))))))
             (goto-char (cond (all (+ 1 all)) ((and seeks (seeks s n)) => (lambda (sought) (+ 1 (or (string-search-forward (string-downcase sought) text 0) 0)))) ((null? hits) 1) (else (+ 1 (apply min hits)))))
-            (set-window-point! window (point))))))))
-;; A window that is alone again has the frame to itself, and is measured so.
-(define (panes--whole!) (delete-other-windows) (session-window-share! (selected-window) 1))
+            (set-window-point! window (point)))))))))
+;; The reader has a window beside the list, or under it in a narrow one; only the list's own window is divided.
 (define (panes--split! s)
-  (ss-local! s 'reader (agent-surface "*Entry*" (ss-local s 'reader-mode 'session-panes-reader-mode)))
-  (with-current-buffer (ss-local s 'reader) (setq-local session--state s))
-  (panes--whole!)
-  (let* ((columns (agent-tree-columns)) (index (selected-window)) (stacked? (< columns 80)))
-    (if stacked? (split-window-below) (split-window-right))
-    (ss-local! s 'share (if stacked? 0.5 (min 0.67 (/ 54 (- columns 54)))))
-    (set-window-buffer (find (lambda (w) (not (eq? w index))) (window-list)) (ss-local s 'reader))
-    (panes--share! s)
-    (ss-at! s #f)))
-(define (panes--share! s) (session-window-share! (panes--window (ss-buffer s)) (ss-local s 'share)))
-;; Raw records, context and help take the index's window: they get the whole frame, and the reader comes back after them.
+  (unless (and (ss-local s 'reader) (memq (ss-local s 'reader) (buffer-list)))
+    (ss-local! s 'reader (agent-surface "*Entry*" (ss-local s 'reader-mode 'session-panes-reader-mode)))
+    (with-current-buffer (ss-local s 'reader) (setq-local session--state s)))
+  (unless (panes--reader s)
+    (let* ((here (selected-window)) (index (panes--window (ss-buffer s))))
+      (unless (eq? here index) (select-window index))
+      (let* ((columns (agent-tree-columns)) (stacked? (< columns 80)) (before (window-list)))
+        (if stacked? (split-window-below) (split-window-right))
+        (set-window-buffer (find (lambda (w) (not (memq w before))) (window-list)) (ss-local s 'reader))
+        (select-window index)
+        (unless stacked? (resize-window index (- (min 54 (quotient (* 2 columns) 5)) (agent-tree-columns)) 0)))
+      (unless (eq? here index) (select-window here))))
+  (ss-local! s 'away #f)
+  (ss-local! s 'read #f)
+  (ss-at! s #f))
+(define (panes--close! s)
+  (let ((w (panes--reader s)) (here (selected-window)))
+    (when (and w (pair? (cdr (window-list))))
+      (if (eq? w here) (delete-window) (begin (select-window w) (delete-window) (when (memq here (window-list)) (select-window here)))))))
+;; Raw records, context and help take the list's window: the reader goes with the list and comes back with it. A reader that was
+;; closed by hand stays closed until RET.
 (define (panes--arrange)
-  (let ((s (panes--state)))
-    (when s
-      (let ((index (panes--window (ss-buffer s))) (reader (panes--reader s)) (here (selected-window)))
-        (cond ((and index reader)
-               (panes--share! s)
-               (when (and (ss-local s 'forks) (= (length (window-list)) 2)) (ss-local! s 'forks #f) (select-window index))      ; the message is sent or dropped
-               (unless (eqv? (ss-local s 'reader-columns) (with-current-buffer (ss-local s 'reader) (agent-tree-columns))) (panes--draw! s (ss-node-at s))))
-              ((and index (null? (cdr (window-list)))) (panes--split! s) (ss-render! s))
-              ((and reader (not index) (not (eq? here reader))) (panes--whole!)))))))
+  (for-each
+   (lambda (s)
+     (when (and (session--live? s) (ss-local s 'reader))
+       (let ((index (panes--window (ss-buffer s))) (reader (panes--reader s)) (forks (ss-local s 'forks)))
+         (cond ((and index reader)
+                (when (and forks (<= (length (window-list)) forks)) (ss-local! s 'forks #f) (select-window index))      ; the message is sent or dropped
+                (unless (eqv? (ss-local s 'reader-columns) (with-current-buffer (ss-local s 'reader) (agent-tree-columns))) (set! session--now (ss-model s)) (panes--draw! s (ss-node-at s))))
+               ((and reader (not (eq? reader (selected-window)))) (ss-local! s 'away #t) (panes--close! s))
+               ((and index (not reader) (ss-local s 'away)) (panes--split! s) (ss-render! s))))))
+   session--states))
 (add-hook! 'window-configuration-change-hook panes--arrange)
 
+(define (panes--gone! s) (panes--close! s) (ss-local! s 'away #f))
 (define-session-view! 3 'panes "Two panes" "An index of every entry, and beside it the whole entry point is on: nothing has to be opened to be read."
   "RET into the entry, q back · C-M-v scroll it from the list, M-PageUp back · t raw JSON while you move" panes--layout
-  `((start . ,panes--split!) (stop . ,(lambda (s) (panes--whole!))) (moved . ,panes--draw!)))
+  `((start . ,panes--split!) (stop . ,panes--gone!) (moved . ,panes--draw!)))
 
 ;;;; Keys
 (define (panes--in-window window fn)
@@ -262,12 +258,12 @@
   (panes--in-window (panes--reader (session-here)) (lambda () (unless (panes--end-shown?) (evil-scroll-down)))))
 (define-command (panes-scroll-up) "Scroll the reader up half a screen (M-PageUp)." (interactive) (panes--in-window (panes--reader (session-here)) evil-scroll-up))
 (define-command (panes-read) "Go into the reader (RET)." (interactive)
-  (let ((w (panes--reader (session-here)))) (when w (select-window w))) #f)
+  (let ((s (session-here))) (unless (panes--reader s) (panes--split! s) (ss-render! s)) (select-window (panes--reader s))) #f)
 (define-command (panes-fork) "Mark where a new session would start, and write its first prompt under the reader (F)." (interactive)
-  (let ((s (session-here)))
+  (let ((s (session-here)) (windows (length (window-list))))
     (panes-read)
     (guard (e (#t (panes-back) (raise e))) (session-fork))
-    (ss-local! s 'forks #t)) #f)
+    (ss-local! s 'forks windows)) #f)
 (define-command (panes-toggle) "Open or close what is at point (TAB, za)." (interactive)
   (unless (si-fold (session--item)) (user-error "Nothing to fold here; RET goes into it"))
   (session-toggle))
@@ -299,7 +295,9 @@
 (panes--keys! 'session-panes-reader-mode '((panes-back "q" "ESC") (panes-whole "RET") (panes-raw "t") (panes-next "C-j") (panes-previous "C-k")))
 ;; The shared keys that act on the entry or go to another one work while reading too.
 (for-each (lambda (entry)
-            (when (memq (car entry) '(session-search session-search-next session-search-previous session-word-next session-word-previous session-find session-back session-record session-copy-record session-context session-fork session-message session-help
+            (when (memq (car entry) '(session-search session-search-next session-search-previous session-word-next session-word-previous session-find session-back session-record session-copy-record session-context session-fork session-message session-copy session-help
                                       session-next-prompt session-previous-prompt session-next-error session-previous-error session-next-edit session-previous-edit))
               (for-each (lambda (key) (evil-define-key 'normal 'session-panes-reader-mode key (car entry))) (cddr entry))))
           session--keys)
+(for-each (lambda (k) (evil-define-key 'normal 'session-panes-reader-mode (string-append "M-" (number->string k)) (symbol-append 'session-show- (string->symbol (number->string k))))) '(1 2 3 4 5 6 7))
+(provide 'session-panes)

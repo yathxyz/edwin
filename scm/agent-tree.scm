@@ -738,7 +738,7 @@
        ((pair? sent)
         (let ((problems (if (null? (cdr sent)) "" (string-append "; not as before: " (string-join (cdr sent) ", ")))) (from (current-buffer)))
           (guard (e (#t (message "The new session started and is in the list of agents, but its history did not open: ~a~a" (condition/report-string e) problems)))
-            (agent-tree-open (car sent) from)
+            (agent-history-open (car sent) from)
             (message "The new session started. It asks before it acts; answer it from the list of agents~a" problems))))
        (else
         (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
@@ -781,6 +781,8 @@
           (agent-tree--go-last t)
           (agent-tree--mail-later t))))
   #f)
+;; The history of AGENT in the view that sessions open with; q goes back to FROM.
+(define (agent-history-open agent #!optional from) (require 'session-view) (session-visit-agent agent from))
 ;; The turn that is open begins with what the owner asked: hold it from there on, unless it is very long.
 (define (agent-tree--load-newest t)
   (let ((newest (agent-tree--newest t)))

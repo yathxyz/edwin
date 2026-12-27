@@ -78,7 +78,7 @@
   (%agent-sessions-open #t)
   #f)
 (define (agent-sessions--open row observed?)
-  (if observed? (agent-tree-open row) (agent-row-open row)))
+  (if observed? (agent-history-open row) (agent-row-open row)))
 (define-command (agent-session-open-row)
   "Open the agent on this list row (RET): the transcript of a session the hub runs, or the history of any other agent."
   (interactive)

@@ -1,172 +1,26 @@
-;;; An agent's session for the candidate views (2 to 7): one model of nodes, and what every view shares: folds, search
-;;; that opens and closes them, fuzzy finding, raw records, context, forks and motion. A view is only a layout: a
-;;; procedure that gives the items to show, in order. The present tree (scm/agent-tree.scm) is candidate 1.
+;;; The views of an agent's session (scm/session-model.scm) and what they share: folds, search that opens and closes them,
+;;; fuzzy finding, raw records, context, forks, motion, and going on while the agent works. A view is only a layout: a
+;;; procedure that gives the items to show, in order. The tree (scm/agent-tree.scm) is view 1.
+(require 'session-model)
 
-;;;; Nodes
-;; KIND: session, turn, step (one round of the agent: what it said and its calls), call, helper, note, error, branch (what
-;; abandoned at a fork). ROW is the agent-entry it stands for, ROWS all of them; TEXT what a person reads first.
-(define-record-type <sn>
-  (sn--make kind key agent row rows text children parent start end errors index last words)
-  sn?
-  (kind sn-kind) (key sn-key)
-  (agent sn-agent)                       ; handle of the agent whose history it is in
-  (row sn-row) (rows sn-rows)            ; a call's rows are the call and its results
-  (text sn-text)
-  (children sn-children sn-children!)
-  (parent sn-parent sn-parent!)
-  (start sn-start sn-start!) (end sn-end sn-end!)      ; milliseconds, or #f
-  (errors sn-errors sn-errors!)          ; failed calls in it
-  (index sn-index sn-index!)             ; place in reading order
-  (last sn-last sn-last!)                ; and that of the last node in it
-  (words sn--words sn--words!))          ; everything it says, in small letters, made when first searched
-(define-syntax sn-is?                  ; asked so often that it is no procedure
-  (syntax-rules (quote)
-    ((_ n (quote kind) ...) (let ((x n)) (and x (memq (sn-kind x) '(kind ...)) #t)))
-    ((_ n kind) (let ((x n)) (and x (eq? (sn-kind x) kind))))))
-(define (sn-full row) (vector-ref row 20))
-(define (sn-row-tokens row) (vector-ref row 21))
-(define (sn-id n) (and (sn-row n) (agent-entry-id (sn-row n))))
-(define (sn-tokens n) (apply + (map sn-row-tokens (sn-rows n)))) ; of the node alone, without its children
-(define (sn-all-tokens n) (apply + (sn-tokens n) (map sn-all-tokens (sn-children n))))
-(define (sn-tool n)                                                 ; "Bash", "Edit"; "search_files" for a tool of a server
-  (let ((name (agent-entry-label (sn-row n))))
-    (cond ((and (sn-is? n 'note) (agent-entry-is? (sn-row n) 'turn)) "Notice")
-          ((string-prefix? "mcp__" name) (substring name (string-search-backward "__" name (string-length name)) (string-length name)))
-          (else name))))
-;; How the line of a call begins: $ where the command follows, or the tool's name where words say what it is for.
-(define (sn-tool-sign n)
-  (let ((tool (sn-tool n)) (text (sn-text n)))
-    (if (and (string=? tool "Bash") (not (regexp-match (regexp (string-append "\"description\": ?\"" (regexp-quote (substring text 0 (min 16 (string-length text)))))) (sn-input n)))) "$" tool)))
-(define (sn-does n) (or (agent-entry-does (sn-row n)) "other"))      ; read, search, edit, run, web, message, helper, other
-(define (sn-failed? n) (and (sn-is? n 'call) (equal? (agent-entry-state (sn-row n)) "failed")))
-(define (sn-running? n) (case (sn-kind n) ((call) (not (agent-entry-state (sn-row n)))) ((helper) (equal? (agent-entry-state (sn-row n)) "running")) (else #f)))
-(define (sn-input n) (sn-full (sn-row n)))                          ; every word of a call's input
-(define (sn-output n) (string-join (map sn-full (cdr (sn-rows n))) "\n"))  ; and of what came back
-(define (sn-took n) (and (sn-start n) (sn-end n) (- (sn-end n) (sn-start n))))
-(define (sn-calls n)                                                 ; the calls in N, not those of helpers
-  (append-map (lambda (c) (case (sn-kind c) ((call) (list c)) ((step turn) (sn-calls c)) (else '()))) (sn-children n)))
-(define (sn-helpers n) (append-map (lambda (c) (case (sn-kind c) ((helper) (list c)) ((step turn call) (sn-helpers c)) (else '()))) (sn-children n)))
-(define (sn-path n) (let up ((n n) (out '())) (if n (up (sn-parent n) (cons n out)) out)))  ; from the session down to N
-(define (sn-up n . kinds) (let up ((n n)) (cond ((not n) #f) ((memq (sn-kind n) kinds) n) (else (up (sn-parent n))))))
-(define (sn-within? n outer) (and n outer (<= (sn-index outer) (sn-index n) (sn-last outer))))
-;; Whether a new session that starts at FORK has N: before a prompt, or after anything else.
-(define (sn-kept? n fork)
-  (let ((helper (sn-up (sn-parent fork) 'helper)) (left (sn-up n 'branch)))
-    (and (or (not helper) (sn-within? n helper)) (or (not left) (sn-within? fork left))
-         (if (sn-is? fork 'turn) (< (sn-index n) (sn-index fork)) (or (<= (sn-index n) (sn-index fork)) (sn-within? n fork))))))
-(define (sn-walk fn n) (fn n) (for-each (lambda (c) (sn-walk fn c)) (sn-children n)))
-(define (sn-says n)            ; all of it as text, a call's JSON with its line breaks and quotes as they are meant
-  (if (sn-is? n 'call) (string-append (sn-tool n) " " (sn-text n) "\n" (string-replace (string-replace (sn-input n) "\\n" "\n") "\\\"" "\"") "\n" (sn-output n))
-      (string-append (if (sn-is? n 'helper) (string-append (sn-tool n) " ") "") (sn-text n) (if (and (pair? (sn-rows n)) (not (eq? (sn-text n) (sn-full (car (sn-rows n)))))) (string-append "\n" (string-join (map sn-full (sn-rows n)) "\n")) ""))))
-(define (sn-search-text n) (or (sn--words n) (let ((w (string-downcase (sn-says n)))) (sn--words! n w) w)))
-
-;;;; The model
-(define session--main #f)     ; the root node
-(define session--nodes #f)    ; key -> node
-(define session--order #f)    ; every node, in reading order
-(define session--by-row #f)   ; "AGENT/ROW-ID" -> node
-(define (session-node key) (hash-table-ref/default session--nodes key #f))
-(define (session--row-key agent id) (string-append (session-agent-id agent) "/" (number->string id)))
-(define (session-of-row agent id) (hash-table-ref/default session--by-row (session--row-key agent id) #f))
-(define (session--node kind agent row rows text children)
-  (let ((n (sn--make kind (string-append (symbol->string kind) ":" (session-agent-id agent) "/" (if row (agent-entry-key row) "0")) agent row rows text children #f #f #f 0 0 0 #f)))
-    (for-each (lambda (c) (sn-parent! c n)) children)
-    (for-each (lambda (r) (when (< (agent-entry-id r) agent-tree--helpers) (hash-table-set! session--by-row (session--row-key agent (agent-entry-id r)) n))) rows)
-    n))
-;; All that the row R says: its own text ends after 700 bytes. An empty prompt had only a picture or a file.
-(define (session--text r)
-  (let* ((text (agent-entry-text r)) (full (sn-full r)) (k (min 100 (max 0 (- (string-length text) 4)))))
-    (cond ((and (string? full) (> (string-length full) (string-length text)) (> k 0) (string-prefix? (substring text 0 k) full)) full)
-          ((and (agent-entry-is? r 'turn) (string=? (string-trim text) "")) "(no words)")
-          (else text))))
-;; What stands among the prompts and was not typed by a person; and a command such as /compact as it was typed.
-(define session--told-by-program (regexp "^\\s*(\\[Request interrupted|<(system-reminder|local-command|task-notification|bash-std|user-prompt-submit|new-diagnostics))"))
-(define session--tags (regexp "</?[a-z][a-z-]*>"))
-(define session--slash (regexp "<command-name>\\s*(/?[^<]*?)\\s*</command-name>"))
-(define session--slash-with (regexp "<command-args>\\s*([^<]*?)\\s*</command-args>"))
-(define (session--prompt-text r)
-  (let* ((text (session--text r)) (name (regexp-match session--slash text)) (with (and name (regexp-match session--slash-with text))))
-    (cond (name (string-append (cadr name) (if (and with (not (string=? (cadr with) ""))) (string-append " " (cadr with)) "")))
-          ((regexp-match session--told-by-program text) (string-trim (regexp-replace session--tags text "")))
-          (else text))))
-;; The history of AGENT as nodes: turns with their steps; an abandoned branch stands before the turn that went on.
-(define (session--read agent)
-  (let* ((rows (vector->list (session-rows agent)))
-         (main (filter (lambda (r) (< (agent-entry-id r) agent-tree--helpers)) rows))
-         (under (make-equal-hash-table)) (parts '()) (step '()))
-    (define (below id kind) (filter (lambda (r) (agent-entry-is? r kind)) (reverse (hash-table-ref/default under id '()))))
-    (define (of-call? r) (and (agent-entry-is? r 'result) (agent-entry-parent r)))
-    (define (call r)
-      (let ((id (agent-entry-id r)))
-        (session--node 'call agent r (cons r (below id 'result)) (agent-entry-text r) (map helper (below id 'agent)))))
-    (define (helper r)
-      (session--node 'helper agent r (list r) (agent-entry-text r) (if (agent-entry-agent r) (session--read (agent-entry-agent r)) '())))
-    (define (close-step!)
-      (when (pair? step)
-        (let* ((rs (reverse step)) (said (and (agent-entry-is? (car rs) 'message) (car rs))) (rest (if said (cdr rs) rs)))
-          (set! parts (cons (session--node 'step agent (car rs) (if said (list said) '()) (if said (session--text said) "")
-                                           (map (lambda (r) (if (agent-entry-is? r 'tool) (call r) (session--node 'error agent r (list r) (session--text r) '()))) rest))
-                            parts))
-          (set! step '()))))
-    ;; Parts, oldest first, as turns that hold what follows them.
-    (define (turns parts)
-      (let loop ((ps parts) (out '()))
-        (cond ((null? ps) (reverse out))
-              ((sn-is? (car ps) 'turn)
-               (let collect ((rest (cdr ps)) (in '()))
-                 (if (and (pair? rest) (not (sn-is? (car rest) 'turn))) (collect (cdr rest) (cons (car rest) in))
-                     (begin (sn-children! (car ps) (reverse in)) (for-each (lambda (c) (sn-parent! c (car ps))) in)
-                            (loop rest (cons (car ps) out))))))
-              (else (loop (cdr ps) (cons (car ps) out))))))
-    (for-each (lambda (r) (when (agent-entry-parent r) (hash-table-set! under (agent-entry-parent r) (cons r (hash-table-ref/default under (agent-entry-parent r) '()))))) rows)
-    (for-each
-     (lambda (r)
-       (cond
-        ((of-call? r) #f)
-        ((agent-entry-is? r 'turn)
-         (close-step!)
-         (let ((after (agent-entry-branch r)))
-           (when (and after (< (+ after 1) (agent-entry-id r)))
-             (let* ((left? (lambda (p) (> (sn-id p) after))) (left (filter left? parts)))
-               (when (pair? left)
-                 (let ((inside (turns (reverse left))))
-                   (set! parts (cons (session--node 'branch agent (sn-row (car inside)) '() (sn-text (car inside)) inside) (remove left? parts))))))))
-         (set! parts (cons (session--node (if (regexp-match session--told-by-program (agent-entry-text r)) 'note 'turn) agent r (list r) (session--prompt-text r) '()) parts)))
-        ((and (agent-entry-step r) (agent-entry-is? r 'message 'tool 'error))
-         (when (and (pair? step) (not (eqv? (agent-entry-step r) (agent-entry-step (car step))))) (close-step!))
-         (set! step (cons r step)))
-        (else (close-step!) (set! parts (cons (session--node 'note agent r (list r) (session--text r) '()) parts)))))
-     main)
-    (close-step!)
-    (turns (reverse parts))))
-(define (session-load!)
-  (set! session--nodes (make-string-hash-table)) (set! session--by-row (make-string-hash-table))
-  (let* ((agent (session-agent)) (root (session--node 'session agent #f '() (agent-name agent) '())) (count 0) (order '()))
-    (sn-children! root (session--read agent))
-    (for-each (lambda (c) (sn-parent! c root)) (sn-children root))
-    (let settle ((n root))
-      (sn-index! n count) (set! count (+ count 1)) (set! order (cons n order))
-      (hash-table-set! session--nodes (sn-key n) n)
-      (for-each settle (sn-children n))
-      (sn-last! n (- count 1))
-      (let* ((r (sn-row n)) (at (and r (agent-entry-at r))) (kids (sn-children n))
-             (starts (filter-map sn-start kids)) (ends (filter-map sn-end kids)))
-        (sn-start! n (or at (and (pair? starts) (apply min starts))))
-        (sn-end! n (let ((own (and at (+ at (or (and (sn-is? n 'call 'helper) (agent-entry-took r)) 0))))) (if (pair? ends) (apply max (or own 0) ends) own)))
-        (sn-errors! n (apply + (if (sn-failed? n) 1 0) (map sn-errors (if (sn-is? n 'helper) '() (remove (lambda (c) (sn-is? c 'branch)) kids)))))))
-    (set! session--order (list->vector (reverse order)))
-    (set! session--main root) root))
-
-;;; What every view says about a prompt: the same numbers everywhere
-;; From its start until its last part was over; what a call before that left running in the background does not count.
-(define (sn-lasted n)
-  (let ((parts (remove (lambda (c) (sn-is? c 'branch)) (sn-children n))))
-    (cond ((not (sn-start n)) #f) ((null? parts) (sn-took n))
-          ((any sn-running? (cons (last parts) (sn-calls (last parts)))) (- (* 1000 (current-time)) (sn-start n)))
-          ((sn-end (last parts)) => (lambda (end) (- end (sn-start n)))) (else #f))))
-;; "Read 6 files, ran 1 command", from the call nodes; for a prompt with how long it took.
-(define (calls-did calls) (let ((sum (calls-sum calls))) (substring sum 0 (or (string-search-forward "  " sum 0) (string-length sum)))))
-(define (turn-did n) (let ((lasted (sn-lasted n))) (string-append (calls-did (sn-calls n)) (if lasted (string-append "  " (span lasted)) ""))))
+;;;; What calls did, in words
+;; "Read 6 files, ran 1 command", from the call nodes.
+(define (calls-did calls)
+  (agent-tree--capital
+   (string-join (filter-map (lambda (does)
+                              (let ((cs (filter (lambda (c) (string=? (sn-does c) does)) calls)))
+                                (and (pair? cs) (agent-tree--deed does (length cs) (and (every (lambda (c) (pair? (sn-files c))) cs) (length (delete-duplicates (append-map sn-files cs))))))))
+                            (append (map car session--deeds) '("other")))
+                ", ")))
+(define (calls-sum calls)                     ; and how long from the first to the last of them
+  (let ((starts (filter-map sn-start calls)) (ends (filter-map sn-end calls)))
+    (string-append (calls-did calls) (if (and (pair? starts) (pair? ends)) (string-append "  " (span (- (apply max ends) (apply min starts)))) ""))))
+;; Everything N says that is here, in small letters, made when first searched.
+(define session--words-held (make-weak-hash-table))
+(define (sn-search-text n)
+  (let ((held (hash-table-ref/default session--words-held n #f)))
+    (if (and held (= (car held) (sn-tick n))) (cdr held)
+        (let ((words (string-downcase (sn-says n)))) (hash-table-set! session--words-held n (cons (sn-tick n) words)) words))))
 
 ;;;; Views
 ;; LAYOUT is called with the state S and the width in columns, and gives items; START and STOP are called as the view
@@ -186,14 +40,26 @@
 
 ;; The state of one view: FOLDS what the reader opened or closed; FORCED the nodes a search has open for now; LEVEL 1
 ;; prompts, 2 steps, 3 calls, or #f for the view's own; HITS the nodes found; LOCALS what a view keeps for itself.
-(define-record-type <ss> (ss--make view buffer items folds forced level query hits fork at locals) ss?
-  (view ss-view) (buffer ss-buffer) (items ss-items ss-items!) (folds ss-folds) (forced ss-forced ss-forced!) (level ss-level ss-level!)
+(define-record-type <ss> (ss--make model view buffer items folds forced level query hits fork at locals) ss?
+  (model ss-model) (view ss-view) (buffer ss-buffer) (items ss-items ss-items!) (folds ss-folds) (forced ss-forced ss-forced!) (level ss-level ss-level!)
   (query ss-query ss-query!) (hits ss-hits ss-hits!) (fork ss-fork ss-fork!) (at ss-at ss-at!) (locals ss-locals))
 (defvar-local session--state #f "The view of the session this buffer shows.")
 (define session--states '())
-(define (session-here) (or session--state (user-error "No session here")))
+(define (session-here) (let ((s (or session--state (user-error "No session here")))) (set! session--now (ss-model s)) s))
 (define (ss-local s name #!optional value) (hash-table-ref/default (ss-locals s) name (if (default-object? value) #f value)))
 (define (ss-local! s name value) (hash-table-set! (ss-locals s) name value))
+;; What MAKE gives for KEY of the table NAME, made again when ID or TICK is another one; for a node its own tick.
+(define (ss-kept s name key id tick make)
+  (let* ((table (or (ss-local s name) (let ((new (make-string-hash-table))) (ss-local! s name new) new))) (held (hash-table-ref/default table key #f)))
+    (if (and held (equal? (car held) id) (eqv? (cadr held) tick)) (cddr held)
+        (let ((made (make))) (hash-table-set! table key (cons* id tick made)) made))))
+;; Forget what was worked out from the session as it was before something came to it.
+(define (ss-fresh! s)
+  (let ((shape (session--shape (ss-model s))))
+    (unless (eqv? shape (ss-local s 'shape))
+      (ss-local! s 'shape shape)
+      (for-each (lambda (name) (hash-table-delete! (ss-locals s) name)) '(entries countable timeline asked near plain among))
+      (when (and (not (string=? (ss-query s) "")) (eq? (session-view-ask (ss-view s)) session--ask!)) (ss-hits! s (session-matches (ss-query s)))))))
 
 ;;; Items: what a layout gives. KEY is unique in the buffer (often the node's); DEPTH orders motion; NODE what the keys act
 ;;; on, or #f for a line that is no node; FOLD open, closed or #f; LINES a list of lines, each a list of strings and
@@ -242,6 +108,18 @@
            (let ((said (map (lambda (p) (if (and face (string? p)) (cons p face) p)) l)))
              (append (if (and (null? l) (> k 0)) '() (append (if (= k 0) lead under) said)) (if (= k end) tail '()))))
          lines (iota (+ end 1)))))
+;; The first MOST lines of TEXT, its first paragraph.
+(define (brief width lead text face most)
+  (let ((lines (flow (- width 2) lead (first-line text) face #f)))
+    (if (<= (length lines) most) lines
+        (append (take lines (- most 1)) (list (append (list-ref lines (- most 1)) (list (if face (cons " …" face) " …"))))))))
+;; What a failed call came back with, a command from the line that says what is wrong.
+(define call--error-line (regexp "([Ee]rror|ERROR)( \\w+)?: \\S"))
+(define (call-complaint n)
+  (let ((lines (remove (lambda (l) (string=? (string-trim l) "")) (string-split-lines (sn-output n)))))
+    (cond ((null? lines) '("It gave no reason"))
+          ((not (string=? (sn-does n) "run")) lines)
+          (else (let from ((ls lines)) (cond ((null? ls) (list (last lines))) ((regexp-match call--error-line (car ls)) ls) (else (from (cdr ls)))))))))
 (define (clock ms) (if ms (let ((at (decode-wall-time (/ ms 1000) 'local))) (define (two n) (string-pad-left (number->string n) 2 #\0)) (string-append (two (vector-ref at 3)) ":" (two (vector-ref at 4)))) ""))
 (define (day ms)                       ; "Tuesday 22 December 2026"
   (let* ((seconds (/ ms 1000)) (at (decode-wall-time seconds 'local)) (days (inexact->exact (floor (/ (+ seconds (* 60 (vector-ref at 6))) 86400)))))
@@ -256,16 +134,43 @@
 (define (excerpt width depth text face most)
   (let* ((lines (if (string=? (string-trim text) "") '() (flow width (list (pad depth)) (string-trim-right text) face #t))) (n (length lines)))
     (if (<= n most) lines (append (take lines most) (list (list (pad depth) (dim (string-append (count-of (- n most) "more line" "more lines") " (RET: all)"))))))))
-;; The input of a call as a person reads it: a command, a path and what changed. Lines of pieces.
-(define (call-input-lines n width depth most)
-  (let* ((full (sn-input n)) (json (guard (e (#t #f)) (parse-json full))))
-    (define (get k) (let ((v (and (pair? json) (pair? (car json)) (assoc k json)))) (and v (string? (cdr v)) (cdr v))))
-    (define (diff sign text face) (map (lambda (l) (list (pad depth) (cons (cut (string-append sign " " l) (- width (* 2 depth))) face))) (string-split-lines text)))
-    (cond ((get "command") => (lambda (c) (excerpt width depth (string-append "$ " c) #f most)))
-          ((get "old_string") (let ((all (append (diff "-" (get "old_string") 'git-removed) (diff "+" (or (get "new_string") "") 'git-added)))) (if (> (length all) most) (append (take all most) (list (list (pad depth) (dim "… (RET: all)")))) all)))
-          ((get "content") => (lambda (c) (excerpt width depth c 'git-added most)))
-          ((get "prompt") => (lambda (c) (excerpt width depth c #f most)))
-          (else (excerpt width depth full #f most)))))
+;; What the call N was given, as a person reads it, as lines of pieces: its command, what it changed, what it looked for. MOST is how
+;; many of them, or #f for all. Until its entry is here, what its row says of it.
+(define (call-given-lines n width depth most)
+  (let* ((e (sn-entry n)) (get (lambda (field) (entry-get e field))) (lead (list (pad depth))))
+    (define (labelled label text) (flow width (append lead (list (cons label 'session-dim) "  ")) text #f #t))
+    (define (all . parts) (let ((lines (append-map (lambda (x) x) parts))) (if (and most (> (length lines) most)) (append (take lines most) (list (list (pad depth) (dim (string-append (count-of (- (length lines) most) "more line" "more lines") " (RET: all)"))))) lines)))
+    (define (given field label) (let ((v (get field))) (if v (labelled label v) '())))
+    (cond ((sn-fault n) => (lambda (why) (list (list (pad depth) (cons (cut why (- width (* 2 depth))) 'session-bad)))))
+          ((not e) (all (flow width lead (sn-text n) #f #t)))
+          (else
+           (apply all
+                  (append (list (if (get 'directory) (labelled "in" (get 'directory)) '())
+                                (if (get 'command) (flow width (append lead (list (cons "$ " 'session-tool))) (get 'command) 'session-tool #t) '())
+                                (if (get 'query) (labelled "for" (get 'query)) '())
+                                (cond ((not (get 'path)) '()) ((get 'query) (labelled "in" (get 'path)))
+                                      (else (flow width (append lead (list (cons (get 'path) 'session-path))) (if (get 'from) (format #f "  from line ~a~a" (get 'from) (if (get 'to) (format #f " to ~a" (get 'to)) "")) "") 'session-dim #t)))
+                                (given 'url "address") (given 'recipient "to")
+                                (if (get 'text) (flow (min width 100) lead (get 'text) #f #f) '())
+                                (if (get 'task) (flow (min width 100) lead (get 'task) #f #f) '()))
+                          (list (append-map (lambda (a) (labelled (car a) (cdr a))) (or (get 'args) '())))
+                          (map (lambda (c) (change-lines c width depth (pair? (cdr (get 'changes))))) (or (get 'changes) '()))))))))
+;; A change #(PATH HOW WAS DIFF): with HEAD? its file, then its lines, of which those with + or - are what is new and what is gone.
+(define (change-lines c width depth head?)
+  (define path (vector-ref c 0))
+  (append (if (or head? (not (eq? (vector-ref c 1) 'changed)))
+              (list (list (pad depth) (cons (cut path (max 12 (- width (* 2 depth) 24))) 'session-path)
+                          (dim (case (vector-ref c 1) ((new) "  new") ((deleted) "  deleted") ((moved) (string-append "  moved from " (or (vector-ref c 2) "elsewhere"))) (else ""))))) '())
+          (map (lambda (l)
+                 (let ((face (cond ((string-prefix? "+" l) 'git-added) ((string-prefix? "-" l) 'git-removed) (else #f))))
+                   (list (pad depth) (if face (cons (cut l (- width (* 2 depth))) face) (cut l (- width (* 2 depth)))))))
+               (let ((d (vector-ref c 3))) (if (string=? d "") '() (string-split-lines (string-trim-right d)))))))
+;; A call opened in a list: what it was given and the beginning of what came back, of a failed one from what went wrong on.
+(define (call-detail-lines n width depth)
+  (append (call-given-lines n width depth 40)
+          (cond ((sn-failed? n) (let ((lines (call-complaint n))) (append (excerpt width depth (string-trim (car lines)) 'session-bad 4) (excerpt width depth (string-join (cdr lines) "\n") 'session-out 12))))
+                ((session--edit? n) '())
+                (else (excerpt width depth (sn-output n) 'session-out 12)))))
 (define (string-split-lines text) (string-split text #\newline))
 
 ;;;; Showing it
@@ -287,6 +192,8 @@
 (define (ss-shown s n) (ss-shown-in (ss-items s) n))
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
+  (set! session--now (ss-model s))
+  (ss-fresh! s)
   (with-current-buffer (ss-buffer s)
     (let* ((to (and (not (default-object? to)) to))
            (items (let draw ((columns (agent-tree-columns)) (again? #t))
@@ -310,7 +217,7 @@
 ;; ITEMS with the day above the first prompt of each, when they are of several. A view that has them itself leaves them out.
 (define (session--with-days s items)
   (let ((before #f) (of (lambda (i) (and (= (si-depth i) 0) (sn-is? (si-node i) 'turn) (sn-start (si-node i)) (day (sn-start (si-node i)))))))
-    (if (or (session-view-days? (ss-view s)) (ss-local s 'by-size) (not (sn-start session--main)) (string=? (day (sn-start session--main)) (day (sn-end session--main)))) items
+    (if (or (session-view-days? (ss-view s)) (ss-local s 'by-size) (not (sn-start (session-root))) (string=? (day (sn-start (session-root))) (day (sn-end (session-root))))) items
         (append-map (lambda (i)
                       (let ((now (of i)))
                         (if (or (not now) (equal? now before)) (list i)
@@ -376,7 +283,12 @@
   (let* ((word (car (sort (list-copy words) (lambda (a b) (> (string-length a) (string-length b))))))
          (lines (string-split-lines (sn-says n))) (all (lambda (l) (let ((l (string-downcase l))) (every (lambda (w) (string-search-forward w l 0)) words))))
          (line (or (find all lines) (find (lambda (l) (string-search-forward word (string-downcase l) 0)) lines) "")) (at (or (string-search-forward word (string-downcase line) 0) 0)))
-    (string-trim (if (> at 40) (string-append "…" (substring line (- at 30) (string-length line))) line))))
+    (around-word (string-trim line) (max 0 (- at (- (string-length line) (string-length (string-trim-left line))))) 60)))
+;; TEXT from its beginning, but when what stands at AT is not among its first ROOM characters, without what is between the two.
+(define (around-word text at room)
+  (if (< at (- room 12)) text
+      (let ((start (max 14 (quotient room 3))) (from (- at 12)))
+        (if (<= from (+ start 3)) text (string-append (substring text 0 start) " … " (substring text from (string-length text)))))))
 (define (session--words query) (search-first--values (search-first--terms query) 'word 'file))
 ;; Mark the words searched for where they are seen.
 (define (session--paint s)
@@ -402,7 +314,7 @@
 ;;;; Search: words in any order in everything a node says, outputs too, and the filters of Search first (search.scm)
 (define (session-matches query)
   (let ((asked? (search-first--asked (search-first--terms query) sn-search-text)))
-    (if asked? (filter (lambda (n) (and (not (sn-is? n 'session 'branch)) (asked? n))) (vector->list session--order)) '())))
+    (if asked? (filter (lambda (n) (and (not (sn-is? n 'session 'branch)) (asked? n))) (vector->list (session-order))) '())))
 (define (session--ask! s query)
   (let ((n (ss-node-at s)))
     (ss-query! s query) (ss-hits! s (session-matches query)) (ss-local! s 'hit #f) (ss-forced! s '())
@@ -470,13 +382,13 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   #f)
 
 ;;;; Back to where the reader was before a jump, in whatever view
-(define session--places '())   ; the last first
-(define (session--left! n) (when (and n (not (and (pair? session--places) (eq? n (car session--places))))) (set! session--places (cons n session--places))))
+(define (session--left! n)
+  (let ((places (session--places session--now))) (when (and n (not (and (pair? places) (eq? n (car places))))) (session--places! session--now (cons n (if (> (length places) 200) (take places 200) places))))))
 (define (session--leave!) (session--left! (ss-node-at (session-here))))
 (define-command (session-back) "Back to where you were before the last jump or search (C-o)." (interactive)
-  (let* ((s (session-here)) (here (ss-node-at s)) (places (if (and (pair? session--places) (eq? here (car session--places))) (cdr session--places) session--places)))
+  (let* ((s (session-here)) (here (ss-node-at s)) (places (filter (lambda (n) (eq? (session-node (sn-key n)) n)) (session--places (ss-model s)))) (places (if (and (pair? places) (eq? here (car places))) (cdr places) places)))
     (when (null? places) (user-error "No earlier place"))
-    (set! session--places (cdr places))
+    (session--places! (ss-model s) (cdr places))
     (ss-reveal! s (car places) #t))
   #f)
 
@@ -489,7 +401,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   "Find any entry by a few of its letters (s). The view follows the choice; C-g puts everything back."
   (interactive)
   (let* ((s (session-here)) (saved (session--saved s)) (done? #f)
-         (rows (filter-map (lambda (n) (and (not (sn-is? n 'session 'branch)) (not (string=? (sn-text n) "")) (vector (sn-key n) (session-label n) n))) (vector->list session--order))))
+         (rows (filter-map (lambda (n) (and (not (sn-is? n 'session 'branch)) (not (string=? (sn-text n) "")) (vector (sn-key n) (session-label n) n))) (vector->list (session-order)))))
     (unwind-protect
      (let ((n (%read-live-candidates "Find: " "session-find" (vector (vector "" (list->vector rows))) (lambda (publish status) (lambda () #f))
                                      `((on-select . ,(lambda (n) (when (and n (not done?)) (ss-reveal! s n))))
@@ -505,17 +417,33 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (append (sn-rows n) (if (sn-is? n 'step) (append-map sn-rows (filter (lambda (c) (sn-is? c 'call 'error)) (sn-children n))) '())))
 (define (session--last-row n)                 ; a branch and the session stand for all in them, a helper for the call that started it
   (let ((rows (session--rows-of n))) (cond ((sn-is? n 'helper) (session--last-row (sn-parent n))) ((pair? rows) (last rows)) ((pair? (sn-children n)) (session--last-row (last (sn-children n)))) (else (user-error "No entry here")))))
+(define (session--can! n what)               ; or why not
+  (let* ((head (source-head (sn-source n))) (can (and head (assq what (vector-ref head 6))))) (when (and can (string? (cdr can))) (user-error "~a" (cdr can)))))
 (define (session--revision agent) (vector-ref (agent-read agent '((limit . 1))) 0))
 (define (session-raw n) ; the stored records behind N, one JSON value to a line
+  (session--can! n 'raw)
   (let ((agent (sn-agent n))) (define revision (session--revision agent))
     (apply string-append (delete-duplicates (map (lambda (r) (agent-read-records agent revision (agent-entry-id r)))
                                                  (filter (lambda (r) (not (agent-entry-is? r 'result))) (let ((rows (session--rows-of n))) (if (null? rows) (list (session--last-row n)) rows))))))))
 (define-command (session-record) "Show the stored JSON of the entry at point (J)." (interactive)
   (agent-tree--show "*Agent Record*" (json-lines-pretty (session-raw (session--node-here))) agent-record-mode) #f)
+;; Every word of N: what was said, and of a call what it was given and what came back.
+(define (sn-full n)
+  (case (sn-kind n)
+    ((turn note error thought) (if (agent-entry-more? (sn-row n)) (or (entry-get (sn-entry-now n) 'text) (sn-text n)) (sn-text n)))
+    ((step) (string-join (append (if (null? (sn-rows n)) '() (list (if (agent-entry-more? (sn-row n)) (or (entry-get (sn-entry-now n) 'text) (sn-text n)) (sn-text n)))) (map sn-full (sn-children n))) "\n\n"))
+    ((call helper)
+     (let* ((e (sn-entry-now n)) (out (entry-get e 'output)))
+       (string-join
+        (append (filter-map (lambda (field) (let ((v (entry-get e field))) (and v (if (memq field '(command text task)) v (format #f "~a: ~a" field v))))) '(purpose directory path command query url recipient text task))
+                (map (lambda (a) (string-append (car a) ": " (cdr a))) (or (entry-get e 'args) '()))
+                (map (lambda (c) (string-append (vector-ref c 0) "\n" (vector-ref c 3))) (or (entry-get e 'changes) '()))
+                (if out (list (vector-ref out 0)) '()))
+        "\n\n")))
+    (else (string-join (map sn-full (sn-children n)) "\n\n"))))
 (define-command (session-whole) "Every word of the entry at point in a buffer of its own (RET on a call)." (interactive)
-  (let ((n (session--node-here))) (agent-tree--show "*Agent Entry*" (string-join (map sn-full (session--rows-of n)) "\n\n") special-mode)) #f)
-(define-command (session-copy) "Copy every word of the entry at point (y)." (interactive)
-  (agent-tree--copied (string-join (map sn-full (session--rows-of (session--node-here))) "\n\n")))
+  (agent-tree--show "*Agent Entry*" (sn-full (session--node-here)) special-mode) #f)
+(define-command (session-copy) "Copy every word of the entry at point (y)." (interactive) (agent-tree--copied (sn-full (session--node-here))))
 (define-command (session-copy-record) "Copy the stored JSON of the entry at point (Y)." (interactive) (agent-tree--copied (session-raw (session--node-here))))
 (define-command (session-context)
   "Show what the model had in front of it at the entry at point (C); F there writes the first prompt of a fork."
@@ -528,7 +456,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-fork)
   "Show where a new session would start after the entry at point, and write its first prompt (F). ESC takes the mark away."
   (interactive)
-  (let* ((s (session-here)) (n (session--node-here)) (row (session--last-row n)) (agent (sn-agent n)))
+  (let* ((s (session-here)) (n (session--node-here)) (row (begin (session--can! n 'fork) (session--last-row n))) (agent (sn-agent n)))
     (ss-fork! s n) (ss-render! s)
     (let ((mark (session--start "fork")))      ; the message takes the lower half
       (when mark (ss-see! s (with-current-buffer (ss-buffer s) (point)) mark (max 4 (- (quotient (window-row-count) 2) 3)))))
@@ -539,10 +467,10 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define (session--fork-after n)
   (let* ((title (lambda (n) (if (sn-is? n 'call) (string-append (sn-tool n) " " (sn-text n)) (sn-text n))))
          (last-of (lambda (n) (if (and (sn-is? n 'step) (string=? (sn-text n) "") (pair? (sn-children n))) (last (sn-children n)) n)))
-         (n (if (sn-is? n 'turn) (find (lambda (x) (and (< (sn-index x) (sn-index n)) (sn-is? x 'turn 'step 'call 'note) (sn-kept? x n) (eq? (sn-agent x) (sn-agent n)))) (reverse (vector->list session--order))) n)))
+         (n (if (sn-is? n 'turn) (find (lambda (x) (and (< (sn-index x) (sn-index n)) (sn-is? x 'turn 'step 'call 'note) (sn-kept? x n) (eq? (sn-agent x) (sn-agent n)))) (reverse (vector->list (session-order)))) n)))
     (if n (first-line (title (last-of n))) "the start")))
 (define-command (session-message) "Write a message to the agent (P)." (interactive)
-  (let ((n (ss-node-at (session-here)))) (agent-tree-send (if (and n (sn-is? n 'helper)) (agent-entry-agent (sn-row n)) (session-agent)))) #f)
+  (let ((n (ss-node-at (session-here)))) (unless (and n (sn-is? n 'helper)) (session--can! (session-root) 'message)) (agent-tree-send (if (and n (sn-is? n 'helper)) (agent-entry-agent (sn-row n)) (session-agent)))) #f)
 
 ;;;; Folds and motion
 (define (session--item) (or (ss-item-at (session-here)) (user-error "Nothing here")))
@@ -607,29 +535,160 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-more) "One level more everywhere (>)." (interactive) (let ((s (session-here))) (session-level! s (min 3 (+ 1 (or (ss-level s) 1))))) #f)
 (define-command (session-less) "One level less everywhere (<)." (interactive) (let ((s (session-here))) (session-level! s (max 1 (- (or (ss-level s) 3) 1)))) #f)
 ;; The next node in reading order that OK? accepts, folded or not.
-(define (session--jump ok? by none)
-  (let* ((s (session-here)) (n (ss-node-at s)) (at (if n (sn-index n) 0)) (all (vector->list session--order))
-         (next (if (> by 0) (find (lambda (x) (and (> (sn-index x) at) (ok? x))) all) (find (lambda (x) (and (< (sn-index x) at) (ok? x))) (reverse all)))))
-    (unless next (user-error none))
-    (session--left! n)
-    (ss-reveal! s next #t)))
+;; COUNT says how many of those a prompt's own numbers have: one that was not read yet and has some is read on the way.
+(define (session--jump ok? by none #!optional count)
+  (let* ((s (session-here)) (n (ss-node-at s)) (from (session--left! n)))
+    (define (unread? x) (and (not (default-object? count)) (sn-is? x 'turn) (sn-did x) (> (count (sn-did x)) 0) (not (sn-read? x))))
+    (let again ()
+      (let* ((at (if n (sn-index n) 0)) (all (vector->list (session-order))) (inside (sn-path n))
+             (next (if (> by 0) (find (lambda (x) (or (and (> (sn-index x) at) (ok? x)) (and (or (> (sn-index x) at) (memq x inside)) (unread? x)))) all)
+                       (find (lambda (x) (and (< (sn-index x) at) (or (ok? x) (unread? x)))) (reverse all)))))
+        (cond ((not next) (user-error none))
+              ((ok? next) (ss-reveal! s next #t))
+              (else (sn-read! next) (again)))))))
 (define (session--error? n) (or (sn-failed? n) (sn-is? n 'error)))
 (define (session--edit? n) (and (sn-is? n 'call) (agent-entry-edit? (sn-row n))))
 (define (session--prompt? n) (and (sn-is? n 'turn) (eq? (sn-kind (sn-parent n)) 'session)))
 (define-command (session-next-prompt) "Your next prompt (]q)." (interactive) (session--jump session--prompt? 1 "No later prompt"))
 (define-command (session-previous-prompt) "Your previous prompt ([q)." (interactive) (session--jump session--prompt? -1 "No earlier prompt"))
-(define-command (session-next-error) "The next failure (]e)." (interactive) (session--jump session--error? 1 "No later failure"))
-(define-command (session-previous-error) "The previous failure ([e)." (interactive) (session--jump session--error? -1 "No earlier failure"))
-(define-command (session-next-edit) "The next edit (]d)." (interactive) (session--jump session--edit? 1 "No later edit"))
-(define-command (session-previous-edit) "The previous edit ([d)." (interactive) (session--jump session--edit? -1 "No earlier edit"))
+(define-command (session-next-error) "The next failure (]e)." (interactive) (session--jump session--error? 1 "No later failure" did-failed))
+(define-command (session-previous-error) "The previous failure ([e)." (interactive) (session--jump session--error? -1 "No earlier failure" did-failed))
+(define-command (session-next-edit) "The next edit (]d)." (interactive) (session--jump session--edit? 1 "No later edit" did-edits))
+(define-command (session-previous-edit) "The previous edit ([d)." (interactive) (session--jump session--edit? -1 "No earlier edit" did-edits))
 (define (session--line n) (goto-char (point-min)) (forward-line (- n 1)))
 (define-command (session-first #!optional n) "The first line, or line N (gg)." (interactive "P") (session--leave!) (session--line (if (number? n) n 1)) #f)
 (define-command (session-last #!optional n) "The end, or line N (G)." (interactive "P") (session--leave!)
   (if (number? n) (session--line n) (session--go (last (filter si-stop? (ss-items (session-here)))))) #f)
-(define-command (session-redraw) "Draw it again (gr)." (interactive) (ss-render! (session-here)) (message "Drawn again") #f)
-(define-command (session-quit) "What q does in Edwin (q)." (interactive) (message "In Edwin q goes back to the list of agents; here the numbers show the other views") #f)
+(define-command (session-reread) "Read this session again (gr)." (interactive)
+  (let* ((s (session-here)) (n (ss-node-at s)) (key (and n (sn-key n))) (source (session--main-source)))
+    (session--fresh! source)
+    (source-read-prompts source (source-read-now source) (lambda () (session--took-in! source)))
+    (ss-render! s (and key (session-node key)))
+    (session--read-more source))
+  #f)
 (define-command (session-no-insert) "Say how to write to the agent (i)." (interactive) (user-error "This is a record; P writes to the agent"))
 
+;;;; Opening a session, its views at the same place, and back again
+(define session-first-view 7)                 ; Combined; M-1 … M-7 show the others
+(define (session-shown) (if session--now (session--view-shown session--now) 0))
+(define session--files '((2 . session-sections) (3 . session-panes) (4 . session-search) (5 . session-timeline) (6 . session-context) (7 . session-combined)))      ; loaded when first shown
+(define (session--view-numbered k)
+  (or (find (lambda (v) (= (session-view-number v) k)) session--views)
+      (let ((file (assv k session--files))) (and file (begin (require (cdr file)) (find (lambda (v) (= (session-view-number v) k)) session--views))))))
+(define (session--live? s) (and (memq (ss-buffer s) (buffer-list)) #t))
+(define (session--states-of m) (filter (lambda (s) (and (eq? (ss-model s) m) (session--live? s))) session--states))
+(define (session--state-of v)                 ; the state of the view V for the session this is about
+  (or (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now))
+      (let* ((mode (symbol-append 'session- (session-view-name v) '-mode)) (b (agent-surface (string-append "*" (session-view-title v) ": " (cut (agent-tree--one-line (agent-name (session-agent))) 60) "*") mode))
+             (s (ss--make session--now v b '() (make-string-hash-table) '() #f "" '() #f #f (make-equal-hash-table))))
+        (with-current-buffer b (setq-local session--state s))
+        (set! session--states (cons s session--states)) s)))
+(define (session--state-shown) (let ((v (session--view-numbered (session-shown)))) (and v (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now)))))
+;; The node the view that is shown now stands on.
+(define (session--place-now)
+  (if (= (session-shown) 1)
+      (let* ((t (find (lambda (t) (and (pair? (agent-tree--windows t)) (session--source-for (agent-tree--agent t)))) (agent-tree--trees))) (i (and t (agent-tree--item-at t)))
+             (n (and i (not (equal? (agent-item-key i) (session--tree-at session--now))) (memq (agent-item-kind i) '(turn row step run crew)) (pair? (agent-item-rows i)) (car (agent-item-rows i)))))
+        (and n (session-of-id (session--source-for (agent-tree--agent t)) (agent-tree--record-of t n))))
+      (let ((s (session--state-shown))) (and s (ss-node-at s)))))
+(define (session--source-for agent) (find (lambda (x) (agent-same? (source-agent x) agent)) (session--sources session--now)))
+;; The node of the row ID, or the prompt it is in while that is not read.
+(define (session-of-id source id)
+  (or (session-of-row source id) (let ((start (fold-left (lambda (at start) (if (<= start id) start at)) #f (source-starts source)))) (and start (session-of-row source start)))))
+(define (session-show k)
+  (let* ((m session--now) (place (or (session--place-now) (session--place m))) (old (session--state-shown)) (v (and (> k 1) (or (session--view-numbered k) (user-error "There is no view ~a" k)))))
+    (when old
+      (unless (eq? (session-view-ask (ss-view old)) 'none) (session--asked! m (ss-query old)))
+      (when (session-view-stop (ss-view old)) ((session-view-stop (ss-view old)) old)))
+    (session--place! m place)
+    (session--view-shown! m k)
+    (if (not v) (session--show-tree place)
+        (let ((s (session--state-of v)))
+          (switch-to-buffer (ss-buffer s))
+          (when (session-view-start v) ((session-view-start v) s))
+          (ss-render! s)
+          (unless (or (eq? (session-view-ask v) 'none) (string=? (ss-query s) (session--asked m))) ((session-view-ask v) s (session--asked m)))
+          (cond ((and place (not (sn-is? place 'session))) (ss-reveal! s place #t))
+                ((filter si-stop? (ss-items s)) => (lambda (all) (when (pair? all) (session--go (last all))))))      ; the newest
+          (ss-see! s (point) (point) #f #t)
+          (session--follow))))
+  #f)
+(define (session--show-tree place)
+  (let* ((m session--now) (agent (if place (sn-agent place) (session-agent))) (id (and place (sn-id place))))
+    (agent-tree-open (session-agent) (session-from m))
+    (unless (agent-same? agent (session-agent)) (agent-tree-open agent (current-buffer)))
+    (when id (agent-tree--reveal (agent-tree--here) #t (if (sn-is? place 'helper) (agent-entry-parent (sn-row place)) id)) (recenter-point 'center))
+    (let ((i (agent-tree--item-at (agent-tree--here)))) (session--tree-at! m (and place i (agent-item-key i))))))
+(define (session-visit-agent agent #!optional from)
+  "Show the session of AGENT at its newest prompt; q goes back to FROM."
+  (let ((m (guard (e (#t #f)) (session-for agent session--came!))))      ; an older Workbench refuses what is asked, and the tree tells any other fault
+    (cond ((and m (session-told?))
+           (when (and from (not (default-object? from))) (session-from! m from))
+           (session--beat-on!)
+           (session-show (if (> (session-shown) 1) (session-shown) session-first-view)))
+          (else (when m (session-forget! m)) (agent-tree-open agent from))))
+  #f)
+;; From the buffer the reader is in to the view K of the same session.
+(define (session--switch k)
+  (if session--state (session-here)
+      (let* ((t (agent-tree--here)) (agent (agent-tree--agent t)))
+        (or (find (lambda (m) (set! session--now m) (session--source-for agent)) sessions)
+            (begin (guard (e (#t (user-error "The other views need a newer Workbench"))) (session-for agent session--came!))
+                   (unless (session-told?) (session-forget! session--now) (user-error "The other views need a newer Workbench"))
+                   (session-from! session--now (agent-tree--from t)) (session--beat-on!)))
+        (session--view-shown! session--now 1)))
+  (session-show k))
+(define-command (session-quit) "Back to where this session was opened from (q)." (interactive)
+  (let* ((s (session-here)) (from (session-from (ss-model s))) (stop (session-view-stop (ss-view s))))
+    (session--place! (ss-model s) (ss-node-at s))
+    (when stop (stop s))
+    (if (and from (memq from (buffer-list))) (switch-to-buffer from) (agent-sessions)))
+  #f)
+;; Tell the view when point went to another node, what is known of it is more, or the words to mark are others.
+(define (session--follow)
+  (let ((s session--state))
+    (when (and s (session-view-moved (ss-view s)))
+      (set! session--now (ss-model s))
+      (let* ((n (ss-node-at s)) (now (list n (ss-query s) (and n (sn-tick n)))))
+        (unless (and (ss-at s) (every equal? (ss-at s) now))
+          (ss-at! s now)
+          ((session-view-moved (ss-view s)) s n))))))
+(add-hook! 'post-command-hook session--follow)
+;; The width changed: lay out again.
+(add-hook! 'window-configuration-change-hook
+           (lambda ()
+             (for-each (lambda (s) (when (and (session--live? s) (pair? (ss-windows s)) (pair? (ss-items s)))
+                                     (let ((w (with-current-buffer (ss-buffer s) (agent-tree-columns)))) (unless (eqv? w (ss-local s 'columns)) (ss-local! s 'columns w) (ss-render! s)))))
+                       session--states)))
+
+;;;; Going on while the agent works
+;; Something came to the session M: what is seen of it is drawn again, and who stood at the end goes on standing there.
+(define (session--came! m new?)
+  (for-each (lambda (s) (when (pair? (ss-windows s)) (session--redraw! s new?))) (session--states-of m)))
+(define (session--redraw! s new?)
+  (let* ((stops (filter si-stop? (ss-items s))) (at-end? (and new? (pair? stops) (eq? (ss-item-at s) (last stops)))))
+    (ss-render! s)
+    (when at-end?
+      (with-current-buffer (ss-buffer s)
+        (session--go (last (filter si-stop? (ss-items s))))
+        (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
+        (ss-see! s (point) (point))
+        (session--follow)))))
+(define session--timer #f)
+(define session--beats 0)
+(define (session--beat-on!) (unless session--timer (set! session--timer (run-with-timer 2.5 2.5 session--beat))))
+(define (session--beat)
+  (set! session--beats (+ session--beats 1))
+  (set! session--states (filter session--live? session--states))
+  (set! sessions (filter (lambda (m) (or (pair? (session--states-of m)) (and (= (session--view-shown m) 1) (begin (set! session--now m) (find (lambda (t) (session--source-for (agent-tree--agent t))) (agent-tree--trees)))))) sessions))
+  (if (null? sessions) (begin (cancel-timer session--timer) (set! session--timer #f))
+      (for-each (lambda (m)
+                  (when (any (lambda (s) (pair? (ss-windows s))) (session--states-of m))
+                    (session-poll! m)
+                    (when (and (= 0 (modulo session--beats 4)) (let ((kids (sn-children (session-root)))) (and (pair? kids) (sn-busy? (last kids))))) (session--came! m #f))))      ; how long it has run
+                sessions)))
+
+;;;; Keys
 (define session--keys
   '((session-toggle "open or close" "TAB" "z a") (session-open "open" "z o") (session-close "close" "z c") (session-visit "open it; every word of a call" "RET") (session-in "open it, then go into it" "l" "g l") (session-out "close it, then go up" "h")
     (session-cycle "prompts, steps, calls, as at first" "S-TAB") (session-more "one level more everywhere" ">") (session-less "one level less everywhere" "<")
@@ -642,11 +701,11 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
     (session-next "next entry" "C-j" "] ]") (session-previous "previous entry" "C-k" "[ [") (session-forward "next of the same level" "g j") (session-backward "previous of the same level" "g k") (session-up "up" "g h")
     (session-next-prompt "your next prompt" "] q") (session-previous-prompt "your previous prompt" "[ q") (session-next-error "next failure" "] e") (session-previous-error "previous failure" "[ e")
     (session-next-edit "next edit" "] d") (session-previous-edit "previous edit" "[ d") (session-first "the start" "g g") (session-last "the end" "G")
-    (session-redraw "draw it again" "g r") (session-help "these keys" "?")))
+    (session-reread "read it again" "g r") (session-quit "back to where this was opened from" "q") (session-help "these keys" "?")))
 (define session--query-help "In a search: words in any order, in all that was said, run and answered; -word for not. is:failed, is:edit, is:run, is:read,\nis:said, is:you, is:helper, is:running keep one kind; file:NAME what touched a file; in:helper what helpers did.")
 (define-command (session-help) "Show the keys (?)." (interactive)
   (agent-tree--show "*Agent Keys*"
-                    (string-append (session-view-title (ss-view (session-here))) "\n" (session-view-idea (ss-view (session-here))) "\n\n" (session-view-keys (ss-view (session-here))) "\n\n"
+                    (string-append (session-view-title (ss-view (session-here))) "\n" (session-view-idea (ss-view (session-here))) "\n\n" (session-view-keys (ss-view (session-here))) "\nM-1 tree · M-2 sections · M-3 two panes · M-4 search first · M-5 time line · M-6 context · M-7 combined\n\n"
                                    (apply string-append (map (lambda (e) (string-append (string-pad-right (string-join (map (lambda (k) (string-replace k " " "")) (cddr e)) "  ") 14) (cadr e) "\n")) session--keys))
                                    "\n" session--query-help "\n")
                     special-mode) #f)
@@ -656,93 +715,17 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
             (set-command-cooperative! (car entry)) (put (car entry) 'evil-repeat 'abort))
           session--keys)
 (for-each (lambda (key) (evil-define-key 'normal 'session-view-mode key 'session-no-insert)) '("i" "I" "a" "A" "o" "O" "R"))
-(evil-define-key 'normal 'session-view-mode "q" 'session-quit)
 (evil-define-key 'visual 'session-view-mode "y" 'evil-yank "h" 'evil-backward-char "l" 'evil-forward-char)
-
-;;;; Switching, at the same place
-(define session--shown 0)      ; number of the view shown, 0 before any
-(define session--place #f)     ; the node point was on
-(define session--asked "")     ; the query, the same in every view
-(define session--tree-at #f)   ; the tree's item it came to: while it is still there, the place is kept as it was
-(define (session-shown) session--shown)
-(define (session--view-numbered k) (find (lambda (v) (= (session-view-number v) k)) session--views))
-(define (session--state-of v)
-  (or (find (lambda (s) (and (eq? (ss-view s) v) (memq (ss-buffer s) (buffer-list)))) session--states)
-      (let* ((mode (symbol-append 'session- (session-view-name v) '-mode)) (b (agent-surface (string-append "*" (session-view-title v) "*") mode))
-             (s (ss--make v b '() (make-string-hash-table) '() #f "" '() #f #f (make-equal-hash-table))))
-        (with-current-buffer b (setq-local session--state s))
-        (set! session--states (cons s session--states)) s)))
-;; The node the view that is shown now stands on.
-(define (session--place-now)
-  (cond ((= session--shown 1)
-         (let* ((t (find (lambda (t) (pair? (agent-tree--windows t))) (agent-tree--trees))) (i (and t (agent-tree--item-at t)))
-                (n (and i (not (equal? (agent-item-key i) session--tree-at)) (memq (agent-item-kind i) '(turn row step run crew)) (pair? (agent-item-rows i)) (car (agent-item-rows i)))))
-           (and n (session-of-row (agent-tree--agent t) (agent-tree--record-of t n)))))
-        ((> session--shown 1) (let ((s (find (lambda (s) (= session--shown (session-view-number (ss-view s)))) session--states))) (and s (memq (ss-buffer s) (buffer-list)) (ss-node-at s))))
-        (else #f)))
-(define (session-show k)
-  (unless session--main (session-load!))
-  (let ((place (or (session--place-now) session--place)) (old (session--view-numbered session--shown)))
-    (when (and old (session-view-stop old)) ((session-view-stop old) (session--state-of old)))
-    (when (and old (not (eq? (session-view-ask old) 'none))) (set! session--asked (ss-query (session--state-of old))))
-    (delete-other-windows)
-    (set! session--place place)
-    (set! session--shown k)
-    (if (= k 1) (session--show-tree place)
-        (let* ((v (or (session--view-numbered k) (user-error "This candidate is not ready yet"))) (s (session--state-of v)))
-          (switch-to-buffer (ss-buffer s))
-          (when (session-view-start v) ((session-view-start v) s))
-          (ss-render! s)
-          (unless (or (eq? (session-view-ask v) 'none) (string=? (ss-query s) session--asked)) ((session-view-ask v) s session--asked))
-          (if (and place (not (sn-is? place 'session))) (ss-reveal! s place #t) (session--go (or (find si-stop? (ss-items s)) (car (ss-items s)))))
-          (ss-see! s (point) (point) #f #t)
-          (session--follow))))
-  #f)
-(define (session--show-tree place)
-  (let ((main (session-agent)))
-    (agent-tree-open main)
-    (let* ((agent (if place (sn-agent place) main)) (row (and place (not (sn-is? place 'session)) (sn-row place))) (row (if (and row (sn-is? place 'helper)) #f row)))
-      (unless (agent-same? agent main) (agent-tree-open agent (current-buffer)))
-      (let ((id (cond (row (agent-entry-id row)) ((sn-is? place 'helper) (agent-entry-parent (sn-row place))) (else #f))))
-        (when id (agent-tree--reveal (agent-tree--here) #t id) (recenter-point 'center)))
-      (let ((i (agent-tree--item-at (agent-tree--here)))) (set! session--tree-at (and place i (agent-item-key i)))))))
-;; Tell the view when point went to another node, or the words to mark are others.
-(define (session--follow)
-  (let ((s session--state))
-    (when (and s (session-view-moved (ss-view s)))
-      (let ((n (ss-node-at s)) (at (ss-at s)))
-        (unless (and at (eq? (car at) n) (string=? (cdr at) (ss-query s)))
-          (ss-at! s (cons n (ss-query s)))
-          ((session-view-moved (ss-view s)) s n))))))
-(add-hook! 'post-command-hook session--follow)
-;; The width changed: lay out again.
-(add-hook! 'window-configuration-change-hook
-           (lambda ()
-             (for-each (lambda (s) (when (and (pair? (ss-windows s)) (pair? (ss-items s)))
-                                     (let ((w (with-current-buffer (ss-buffer s) (agent-tree-columns)))) (unless (eqv? w (ss-local s 'columns)) (ss-local! s 'columns w) (ss-render! s)))))
-                       session--states)))
-(define-command (session-show-1) "The present tree (1)." (interactive) (session-show 1))
-(define-command (session-show-2) "Candidate 2." (interactive) (session-show 2))
-(define-command (session-show-3) "Candidate 3." (interactive) (session-show 3))
-(define-command (session-show-4) "Candidate 4." (interactive) (session-show 4))
-(define-command (session-show-5) "Candidate 5." (interactive) (session-show 5))
-(define-command (session-show-6) "Candidate 6." (interactive) (session-show 6))
-(define-command (session-show-7) "Candidate 7." (interactive) (session-show 7))
+(define-command (session-show-1) "The tree (M-1)." (interactive) (session--switch 1))
+(define-command (session-show-2) "Sections: what came of each prompt, by kind (M-2)." (interactive) (session--switch 2))
+(define-command (session-show-3) "Two panes: every entry, and beside it the whole of it (M-3)." (interactive) (session--switch 3))
+(define-command (session-show-4) "Search first: only what matches (M-4)." (interactive) (session--switch 4))
+(define-command (session-show-5) "Time line: what ran when (M-5)." (interactive) (session--switch 5))
+(define-command (session-show-6) "Context: what your next prompt is sent with (M-6)." (interactive) (session--switch 6))
+(define-command (session-show-7) "Combined: prompts, what came of them, and the entry beside them (M-7)." (interactive) (session--switch 7))
 (for-each (lambda (k)
-            (let ((c (symbol-append 'session-show- (string->symbol (number->string k)))))
-              (set-command-cooperative! c) (put c 'evil-repeat 'abort) (global-set-key (string-append "M-" (number->string k)) c)))
+            (let ((c (symbol-append 'session-show- (string->symbol (number->string k)))) (key (string-append "M-" (number->string k))))
+              (set-command-cooperative! c) (put c 'evil-repeat 'abort)
+              (for-each (lambda (mode) (evil-define-key 'normal mode key c)) '(session-view-mode agent-tree-mode))))
           '(1 2 3 4 5 6 7))
-;; The frame got another size: the view is laid out again, two windows perhaps the other way round.
-(define-command (session-fit) "Lay the view out for the size of the frame." (interactive)
-  (let ((s (find (lambda (s) (and (= session--shown (session-view-number (ss-view s))) (pair? (ss-windows s)))) session--states)))
-    (when s (session-show session--shown)))
-  #f)
-(set-command-cooperative! 'session-fit) (put 'session-fit 'evil-repeat 'abort)
-;; The present tree has its search on /; s is the same there, so one hand works everywhere.
-(evil-define-key 'normal 'agent-tree-mode "s" 'agent-tree-find)
-;; There is no list of agents here to go back to, only from a helper's tree to the one it was opened from.
-(define-command (session-tree-quit) "Back to the tree this one was opened from (q)." (interactive)
-  (if (agent-same? (agent-tree--agent (agent-tree--here)) (session-agent)) (session-quit) (agent-tree-back)))
-(evil-define-key 'normal 'agent-tree-mode "q" 'session-tree-quit)
-(set-command-cooperative! 'session-tree-quit)
-(provide 'session)
+(provide 'session-view)

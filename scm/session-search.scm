@@ -1,6 +1,6 @@
-;;; Candidate 4, Search first: the query is the view. Only what matches stands there, with the lines that match, under
-;;; the prompt it belongs to; all between is one quiet line that opens in place. Without a query: the prompts and the
-;;; last answer to each.
+;;; Search first: the query is the view. Only what matches stands there, with the lines that match, under the prompt it
+;;; belongs to; all between is one quiet line that opens in place. Without a query: the prompts and the last answer to each.
+(require 'session-view)
 
 ;;;; What counts as an entry
 (define (search-first--prompt? n) (and (sn-is? n 'turn) (not (sn-up n 'helper))))
@@ -16,7 +16,7 @@
     (else #t)))
 (define (search-first--entries s)
   (or (ss-local s 'entries)
-      (let ((all (filter search-first--entry? (vector->list session--order)))) (ss-local! s 'entries all) all)))
+      (let ((all (filter search-first--entry? (vector->list (session-order))))) (ss-local! s 'entries all) all)))
 (define (search-first--counts? n) (not (or (sn-is? n 'branch) (search-first--prompt? n) (and (sn-is? n 'step) (string=? (sn-text n) "")))))
 (define (search-first--depth n)          ; prompts, forks and helpers hold what is in them; steps do not
   (let up ((n (sn-parent n)) (depth 0))
@@ -24,38 +24,34 @@
           ((or (search-first--prompt? n) (sn-is? n 'branch 'helper)) (up (sn-parent n) (+ depth 1)))
           (else (up (sn-parent n) depth)))))
 ;; A helper that failed counts itself, not the call that started it.
-(define (search-first--failed? n) (or (and (session--error? n) (null? (sn-children n))) (and (sn-is? n 'helper) (sn-failed? (sn-parent n)))))
+(define (search-first--failed? n) (or (and (session--error? n) (null? (sn-children n))) (and (sn-is? n 'helper) (or (sn-failed? n) (sn-failed? (sn-parent n))))))
 
 ;;;; The words of an entry, as lines (TEXT LOWER . FACE)
 (define (search-first--line text face) (let ((text (string-trim-right (string-replace text "\t" "  ")))) (cons* text (string-downcase text) face)))
 (define (search-first--lines text face #!optional sign)
   (filter-map (lambda (l) (and (not (string=? (string-trim l) "")) (search-first--line (if (default-object? sign) l (string-append sign l)) face))) (string-split-lines text)))
-(define (search-first--input n)
-  (let* ((json (guard (e (#t #f)) (parse-json (sn-input n)))) (named? (and (pair? json) (every (lambda (p) (and (pair? p) (string? (car p)))) json))))
-    (define (get k) (let ((v (and named? (assoc k json)))) (and v (string? (cdr v)) (cdr v))))
-    (define (value v) (cond ((not (string? v)) '()) ((string-search-forward (sn-text n) v 0) '()) (else (search-first--lines v #f))))
-    (cond ((get "old_string") => (lambda (old) (append (search-first--lines old 'git-removed "- ") (search-first--lines (or (get "new_string") "") 'git-added "+ "))))
-          ((and (get "file_path") (get "content")) => (lambda (text) (search-first--lines text 'git-added)))
-          ((and named? (not (any (lambda (p) (pair? (cdr p))) json))) (append-map (lambda (p) (value (cdr p))) json))
-          (else (search-first--lines (sn-input n) #f)))))
+;; What the call N was given, as far as it is here; the entries are not asked for, there can be thousands.
+(define (search-first--given n)
+  (let* ((e (sn--entry n)) (get (lambda (field) (entry-get e field))) (says (lambda (v) (if (or (not v) (string-search-forward (sn-text n) v 0)) '() (search-first--lines v #f)))))
+    (append (if (pair? e) '() (append-map says (sn-files n)))
+            (append-map (lambda (field) (says (get field))) '(purpose command path query url text task))
+            (append-map (lambda (a) (says (cdr a))) (or (get 'args) '()))
+            (append-map (lambda (c) (append (says (vector-ref c 0)) (append-map (lambda (l) (search-first--lines l (cond ((string-prefix? "+" l) 'git-added) ((string-prefix? "-" l) 'git-removed) (else #f)))) (string-split-lines (vector-ref c 3))))) (or (get 'changes) '())))))
 ;; What a call was given and gave back, without what its own line says or what came back of a change that went well.
 (define (search-first--told s n)
-  (let ((held (or (ss-local s 'told) (let ((h (make-string-hash-table))) (ss-local! s 'told h) h))))
-    (define (output c)
-      (cond ((and (session--edit? c) (not (sn-failed? c))) "")
-            ((and (sn-is? n 'helper) (pair? (sn-children n)) (pair? (sn-children (last (sn-children n))))
-                  (string=? (sn-text (last (sn-children (last (sn-children n))))) (sn-output c))) "")
-            (else (sn-output c))))
-    (or (hash-table-ref/default held (sn-key n) #f)
-        (let* ((c (if (sn-is? n 'helper) (sn-parent n) n))
-               (lines (if (sn-is? c 'call) (append (search-first--input c) (search-first--lines (output c) 'session-out)) '())))
-          (hash-table-set! held (sn-key n) lines) lines))))
+  (define (output c)
+    (cond ((and (session--edit? c) (not (sn-failed? c))) "")
+          ((and (sn-is? n 'helper) (pair? (sn-children n)) (pair? (sn-children (last (sn-children n))))
+                (string=? (sn-text (last (sn-children (last (sn-children n))))) (sn-says-back c))) "")
+          (else (sn-says-back c))))
+  (let ((c (if (sn-is? n 'helper) (sn-parent n) n)))
+    (ss-kept s 'told (sn-key n) #f (+ (sn-tick c) (sn-tick n))
+             (lambda () (if (sn-is? c 'call) (append (search-first--given c) (search-first--lines (output c) 'session-out)) '())))))
 (define (search-first--says s n)
-  (let ((held (or (ss-local s 'says) (let ((h (make-string-hash-table))) (ss-local! s 'says h) h))))
-    (or (hash-table-ref/default held (sn-key n) #f)
-        (let ((text (string-append (string-downcase (string-append (if (sn-is? n 'call 'helper 'note) (string-append (sn-tool n) " ") "") (search-first--text n))) "\n"
-                                   (string-join (map cadr (search-first--told s n)) "\n"))))
-          (hash-table-set! held (sn-key n) text) text))))
+  (ss-kept s 'says (sn-key n) #f (+ (sn-tick n) (sn-tick (or (sn-parent n) n)))
+           (lambda () (string-append (string-downcase (string-append (if (sn-is? n 'call 'helper 'note) (string-append (sn-tool n) " ") "") (search-first--text n))) "\n"
+                                     (if (sn-is? n 'turn) (string-downcase (or (sn-answer n) "")) "")
+                                     (string-join (map cadr (search-first--told s n)) "\n")))))
 
 ;;;; The query: words, WORD:VALUE filters, and - for what must not be
 (define search-first--kinds
@@ -89,7 +85,7 @@
     (define (holds? t n)
       (let ((yes? (case (car t)
                     ((word) (string-search-forward (cddr t) (says n) 0))
-                    ((file) (and (sn-is? n 'call) (string-search-forward (cddr t) (string-downcase (sn-text n)) 0)))
+                    ((file) (and (sn-is? n 'call) (any (lambda (file) (string-search-forward (cddr t) (string-downcase file) 0)) (cons (sn-text n) (sn-files n)))))
                     ((in) ((search-first--in (cddr t)) n))
                     (else ((cddr t) n)))))
         (if (cadr t) (not yes?) yes?)))
@@ -105,6 +101,7 @@
 (define (search-first--words s) (search-first--values (search-first--terms (ss-query s)) 'word))
 ;; The engine may have changed the query too (ESC, going back).
 (define (search-first--sync! s)
+  (when (search-first--asks? s) (ss-local! s 'to-come (session-read-all!)))
   (unless (equal? (ss-local s 'asked) (ss-query s))
     (ss-local! s 'asked (ss-query s))
     (ss-local! s 'found (if (search-first--asks? s) (search-first--match s (ss-query s)) '())))
@@ -129,7 +126,7 @@
 (define (search-first--about near entries shown?)
   (let* ((all (vector-ref near 0)) (first (vector-ref near 1)) (end (vector-ref near 2)) (count (vector-length all)))
     (if (= (- end first) count) entries
-        (let ((from (if (= first 0) 0 (sn-index (vector-ref all first)))) (to (if (= end count) (vector-length session--order) (sn-index (vector-ref all (- end 1))))))
+        (let ((from (if (= first 0) 0 (sn-index (vector-ref all first)))) (to (if (= end count) (vector-length (session-order)) (sn-index (vector-ref all (- end 1))))))
           (filter (lambda (n) (or (<= from (sn-index n) to) (shown? n))) entries)))))
 (define (search-first--more key count says) (if (= count 0) '() (list (session-item key 0 #f #f (list '() (list (dim (string-append "… " (count-of count "more hit" "more hits") says))))))))
 (define (search-first--before near) (search-first--more "more:before" (vector-ref near 1) " before these; N goes to them"))
@@ -152,10 +149,9 @@
     (if (null? spots) (reverse out)
         (let ((from (max 0 (- (car spots) around))) (to (min (- count 1) (+ (car spots) around))))
           (loop (cdr spots) (if (and (pair? out) (<= from (+ 1 (cdar out)))) (cons (cons (caar out) (max to (cdar out))) (cdr out)) (cons (cons from to) out)))))))
-;; TEXT cut to WIDTH so that the first of WORDS is seen.
+;; TEXT cut to WIDTH so that the first of WORDS is seen, and how it begins too.
 (define (search-first--window text lower words width)
-  (let ((at (or (any (lambda (w) (string-search-forward w lower 0)) words) 0)))
-    (cut (if (and (> (string-length text) width) (> at (quotient width 2))) (string-append "…" (substring text (- at (quotient width 3)) (string-length text))) text) width)))
+  (cut (around-word text (or (any (lambda (w) (string-search-forward w lower 0)) words) 0) width) width))
 (define (search-first--most s) (+ 2 (* 2 (search-first--around s))))
 (define (search-first--few l most) (if (> (length l) most) (take l most) l))
 (define (search-first--left indent n) (if (> n 0) (list (list indent (dim (format #f "… ~a more" n)))) '()))
@@ -324,11 +320,12 @@
     (cond ((null? cs) (reverse (if (null? line) out (cons line out))))
           ((and (pair? line) (> (+ (pieces-width line) (pieces-width (car cs))) width)) (loop cs '() (cons line out)))
           (else (loop (cdr cs) (append line (car cs)) out)))))
+(define (search-first--to-come s) (string-append "still reading " (count-of (ss-local s 'to-come) "prompt" "prompts")))
 (define (search-first--count s)
-  (let* ((hits (ss-hits s)) (all (length (search-first--countable s))) (entries (- all (length (filter search-first--prompt? (vector->list session--order))))))
+  (let* ((hits (ss-hits s)) (all (length (search-first--countable s))) (entries (- all (length (filter search-first--prompt? (vector->list (session-order)))))))
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
-          ((null? hits) "nothing matches")
-          (else (format #f "~a of ~a entries~a, under ~a" (length hits) all (if (search-first--many? s) ", a line each" "")
+          ((null? hits) (if (> (ss-local s 'to-come 0) 0) (string-append "nothing so far, " (search-first--to-come s)) "nothing matches"))
+          (else (format #f "~a~a of ~a entries~a, under ~a" (if (> (ss-local s 'to-come 0) 0) (string-append (search-first--to-come s) " · ") "") (length hits) all (if (search-first--many? s) ", a line each" "")
                         (count-of (length (sn-distinct (filter-map (lambda (n) (if (search-first--prompt? n) n (sn-up n 'turn))) hits))) "prompt" "prompts"))))))
 (define (search-first--facet s f)
   (let* ((tokens (search-first--tokens (ss-query s))) (on? (member (caddr f) tokens))
@@ -393,7 +390,7 @@
   (let ((hits (ss-hits s)))
     (cond ((pair? hits) (ss-reveal! s (or (find (lambda (n) (>= (sn-index n) from)) hits) (last hits))))
           ((search-first--asks? s) (ss-forced! s '()) (ss-local! s 'target #f) (ss-render! s))
-          (else (for-each (lambda (e) (ss-fold! s (car e) (cdr e))) (ss-local s 'before '())) (ss-reveal! s (vector-ref session--order from) #t)))))
+          (else (for-each (lambda (e) (ss-fold! s (car e) (cdr e))) (ss-local s 'before '())) (ss-reveal! s (vector-ref (session-order) from) #t)))))
 ;; Where to look from; the last place while nothing matches.
 (define (search-first--from s) (let ((n (ss-node-at s))) (if n (sn-index n) (ss-local s 'from 0))))
 (define-command (search-first-query)
@@ -422,8 +419,8 @@ not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper.
 (define-command (search-first-file)
   "Only what touched the file of the entry at point, or no longer (f f)."
   (interactive)
-  (let ((m (regexp-match (regexp "[\\w@./-]*\\w\\.[a-z]\\w*") (sn-text (session--node-here)))))
-    (search-first--toggle! (string-append "file:" (if m (car m) (user-error "No file is named here"))) "file:")))
+  (let* ((n (session--node-here)) (m (regexp-match (regexp "[\\w@./-]*\\w\\.[a-z]\\w*") (sn-text n))))
+    (search-first--toggle! (string-append "file:" (cond ((pair? (sn-files n)) (car (sn-files n))) (m (car m)) (else (user-error "No file is named here")))) "file:")))
 (define-command (search-first-word)
   "Only what has the word at point, or no longer (f w)."
   (interactive)
@@ -443,3 +440,4 @@ not; is:failed, is:edit, is:run, is:said, is:you, is:read; file:NAME; in:helper.
                               ("f u" . search-first-you) ("f h" . search-first-helpers) ("f f" . search-first-file) ("f w" . search-first-word))))
 (search-first-keys! 'session-search-mode)
 (search-first--keys! 'session-search-mode '(("+" . search-first-wider) ("-" . search-first-narrower)))
+(provide 'session-search)

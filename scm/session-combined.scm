@@ -1,28 +1,32 @@
-;;; Candidate 7, Combined: the best of the others in two panes. On the left your prompts, each with what came of it; / narrows
-;;; them to what matches; on the right the whole entry point is on, or, with a, what ran when.
+;;; Combined: the best of the other views in two panes. On the left your prompts, each with what came of it; / narrows them
+;;; to what matches; on the right the whole entry point is on, or, with a, what ran when. It is the view a session opens with.
+(require 'session-panes)
+(require 'session-search)
 
 ;;;; The list: a closed prompt says what came of it, an open one has a line for each entry
 (define (combined--facts n)          ; 2 failed, 5 files changed, 11 commands, 2 helpers
-  (let* ((calls (sn-calls n)) (of (lambda (kind) (sections--calls kind calls))))
+  (let ((did (sn-did n)))
     (define (count k one many face) (if (= k 0) '() (list (list (cons (count-of k one many) face)))))
     (define (commas facts) (if (or (null? facts) (null? (cdr facts))) facts (cons (append (car facts) (list (dim ", "))) (commas (cdr facts)))))
-    (commas (append (count (+ (sn-errors n) (length (sections--errors (sections--of 'step (sn-children n))))) "failed" "failed" 'session-bad)
-            (count (length (sections--things (of 'changed))) "file changed" "files changed" 'dired-dim)
-            (count (+ (length (of 'ran)) (length (of 'committed))) "command" "commands" 'dired-dim)
-            (count (length (sn-helpers n)) "helper" "helpers" 'dired-dim)))))
+    (if (not did) '()
+        (commas (append (count (did-failed did) "failed" "failed" 'session-bad)
+                        (count (did-files did) "file changed" "files changed" 'dired-dim)
+                        (count (did-runs did) "command" "commands" 'dired-dim)
+                        (count (did-helpers did) "helper" "helpers" 'dired-dim))))))
 (define (combined--closed n width depth)
-  (let* ((indent (max 0 (* 2 (- depth 1)))) (lead (list (make-string indent #\space) (dim "▸ ") (dim (string-append (clock (sn-start n)) " ")))) (took (sections--took n))
-         (under (list (dim (string-append (string-pad-left took (+ indent 7)) " ")))) (blank (list (make-string (+ indent 8) #\space))) (answer (sections--answer n)))
-    (append (let ((title (flow width lead (panes--title n) 'session-you #f))) (if (> (length title) 2) (sections--brief width lead (sn-text n) 'session-you 2) title))
-            (list (if answer (one-line width under (first-line (sn-text answer)) #f '()) (append under (if (panes--busy? n) (cdr panes--busy) (list (dim "No answer"))))))
+  (let* ((indent (max 0 (* 2 (- depth 1)))) (lead (list (make-string indent #\space) (dim "▸ ") (dim (string-append (clock (sn-start n)) " ")))) (lasted (sn-lasted n))
+         (under (list (dim (string-append (string-pad-left (if lasted (span lasted) "") (+ indent 7)) " ")))) (blank (list (make-string (+ indent 8) #\space))) (answer (sn-answer n)))
+    (append (let ((title (flow width lead (panes--title n) 'session-you #f))) (if (> (length title) 2) (brief width lead (sn-text n) 'session-you 2) title))
+            (list (if answer (one-line width under (first-line answer) #f '()) (append under (if (sn-busy? n) (cdr panes--busy) (list (dim "No answer"))))))
             (map (lambda (line) (append blank line)) (search-first--wrap (- width indent 8) (combined--facts n))))))
 (define (combined--lines s)
   (lambda (n width depth fold)
-    (timeline--kept s (sn-key n) (cons width depth) fold ""
-                    (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
+    (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (quotient (current-time) 10) (sn-tick n))
+             (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
 (define (combined--all s width)
-  (let ((now (last (sn-children session--main))) (lines (combined--lines s)))
-    (append-map (lambda (n) (panes--items s width n 0 (lambda (n) (or (eq? n now) (and (panes--open? n) (not (sn-is? n 'turn))))) lines)) (sn-children session--main))))
+  (let* ((all (sn-children (session-root))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
+    (if (null? all) (list (session-item "empty" 0 #f #f (list (list (dim "Nothing was said here yet")))))
+        (append-map (lambda (n) (panes--items s width n 0 (lambda (n) (or (eq? n now) (and (panes--open? n) (not (sn-is? n 'turn))))) lines)) all))))
 
 ;;;; The list narrowed: what matches, under its prompt, fork and helper
 (define (combined--holds? n) (or (search-first--prompt? n) (sn-is? n 'branch 'helper)))
@@ -65,7 +69,7 @@
 ;; While the list is narrowed to failures the reader begins at what went wrong, which may stand below hundreds of lines.
 (define (combined--seeks s n)
   (and (ss-local s 'narrowed) (sn-failed? n)
-       (let* ((line (string-trim (car (sections--complaint n)))) (error (regexp-match sections--error-line line)))
+       (let* ((line (string-trim (car (call-complaint n)))) (error (regexp-match call--error-line line)))
          (car (string-split (if error (cadr error) line) #\space)))))
 
 ;; The levels of the whole list and of the narrowed one are apart.
@@ -80,12 +84,13 @@
 (define (combined--prompt n)
   (let ((prompts (filter search-first--prompt? (sn-path n)))) (cond ((pair? prompts) (last prompts)) ((sn-is? n 'branch) (car (sn-children n))) (else #f))))
 (define (combined--lanes s n width)
+  (require 'session-timeline)
   (let* ((all (timeline--of s)) (prompt (and n (combined--prompt n))) (r (and prompt (hash-table-ref/default (timeline-by-node all) (sn-key prompt) #f))))
     (if (not r) (panes--reads s n width)
         (let* ((ends (map (lambda (x) (- (tr-end x) (tr-start (if (tr-is? x 'branch) x r)))) (cons r (timeline--beside (timeline-by-node all) r))))
                (strip (if (> width 88) (- width 48) (timeline--strip-width width)))      ; the names have a column of their own where there is room
                (t (timeline--make (timeline-rows all) (timeline-by-node all) (timeline-slow all) (timeline-now all) (apply max 1000 ends))))
-          (append (timeline--kept s (sn-key prompt) width "agents" "" (lambda () (append (timeline--legend t width strip) '(()) (timeline--prompt-closed t width strip r))))
+          (append (timeline--kept s (string-append "agents:" (sn-key prompt)) width "" "" (lambda () (append (timeline--legend t width strip) '(()) (timeline--prompt-closed t width strip r))))
                   (if (eq? n prompt) '() (list (combined--here t n (tr-start r) width strip))))))))
 ;; Where the entry at point stands on that scale, which began at FROM.
 (define (combined--here t n from width strip)
@@ -101,18 +106,12 @@
     (ss-local! s 'seen (ss-query s))
     (when (search-first--asks? s) (ss-see! s 1 (with-current-buffer (ss-buffer s) (point)) #f #t))))
 
-;; The signs of what runs turn; M stops them.
-(define (combined--drawn s)
-  (let ((turns (motion-breath (work--make "" 'run '((0 . run)) 0 '() 1 #f #f))))
-    (motion-paint! (filter (lambda (i) (and (si-node i) (panes--busy? (si-node i)))) (ss-items s)) (lambda (p) (and (eq? p panes--busy-sign) turns)))))
-
 (define-derived-mode session-combined-reader-mode session-panes-reader-mode "Entry")
 (define-session-view! 7 'combined "Combined" "Your prompts and what came of each, the whole entry beside them, and / to keep only what matches."
-  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON · M motion off and on" combined--layout
+  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON" combined--layout
   `((start . ,(lambda (s) (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks) (panes--split! s)))
-    (stop . ,(lambda (s) (panes--whole!)))
+    (stop . ,panes--gone!)
     (moved . ,combined--moved)
-    (drawn . ,combined--drawn)
     (ask . ,(lambda (s query) (search-first--ask! s query (search-first--from s))))))
 
 ;;;; Keys
@@ -123,3 +122,4 @@
 (panes--keys! 'session-combined-mode (append (remove (lambda (e) (eq? (car e) 'panes-read)) panes--index-keys) '((combined-visit "RET") (combined-agents "a"))))
 (panes--keys! 'session-combined-reader-mode '((combined-agents "a")))
 (for-each search-first-keys! '(session-combined-mode session-combined-reader-mode))
+(provide 'session-combined)

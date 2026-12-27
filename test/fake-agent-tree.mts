@@ -1,13 +1,15 @@
 // Workbench's tree and message answers (crates/wb-web/src/tree and steer.rs) for made-up transcripts.
 type Json = Record<string, any>; // any: test wire fixtures
-const PAGE = 64, PAGE_MAX = 256, BODY = 16 << 10, SUMMARY = 192, TEXT = 700, WORKERS = 1_000_000_000;
+const PAGE = 64, PAGE_MAX = 1024, BODY = 16 << 10, SUMMARY = 192, TEXT = 700, WORKERS = 1_000_000_000;
 interface Row { id: number; key: string; parent: number | null; kind: string; label: string; full: string; says: string; error: boolean; edit: boolean; open: number; errors: number; children: number;
-  at: number; step?: number; does?: string; branch?: number; took?: number; state?: string; doing?: Json; agent?: string; observed?: string; tick?: number }
+  at: number; step?: number; does?: string; branch?: number; took?: number; state?: string; doing?: Json; agent?: string; observed?: string; tick?: number;
+  /** The words of its entry (Workbench's tree/entry.rs), and what else a row of today says. */
+  entry?: Json; files?: string[]; lines?: [number, number]; note?: string; tokens?: [number, number]; size?: number }
 type Answer = [status: number, body: unknown];
 const bad: Answer = [400, { error: 'invalid tree query' }], stale: Answer = [409, { error: 'transcript changed; request the page again' }];
 /** The harness's own record of a row, one line. */
 const record = (r: Row) => JSON.stringify({ type: r.kind === 'result' || r.kind === 'turn' ? 'user' : 'assistant', uuid: r.key, message: { content: [{ type: r.kind, name: r.label, text: r.full }] } }) + '\n';
-const FIELDS = ['agent', 'around', 'node', 'children', 'after', 'jump', 'from', 'direction', 'since', 'body', 'raw', 'revision', 'offset', 'limit', 'find', 'kind', 'context'];
+const FIELDS = ['agent', 'around', 'node', 'children', 'after', 'jump', 'from', 'direction', 'since', 'body', 'raw', 'revision', 'offset', 'limit', 'find', 'kind', 'context', 'entry', 'field'];
 const DOES: Record<string, string> = { Read: 'read', Grep: 'search', Glob: 'search', Edit: 'edit', Write: 'edit', WebFetch: 'web', SendMessage: 'message', Agent: 'helper', Task: 'helper' };
 const does = (tool: string, says: string) => (tool !== 'Bash' ? DOES[tool] ?? 'other' : /^(?:sed -n|cat|head) /.test(says) ? 'read' : /^(?:grep|rg|ls) /.test(says) ? 'search' : 'run');
 
@@ -32,6 +34,8 @@ export class FakeTree {
   /** What follows is the agent's next response; so is what it says after a prompt. */
   round() { this.step = null; return this; }
   /** The transcript is written anew: other rows, counted from the first again. */
+  /** A Workbench from before the common form says less of a row. */
+  old = false;
   replace() { this.generation += "'"; this.rows = []; this.workers = []; this.turn = this.step = null; return this; }
   push(kind: string, label: string, says: string, more: Partial<Row> = {}): number {
     const id = this.rows.length + 1, heading = kind === 'turn' || label === 'Task from the parent agent';
@@ -65,21 +69,46 @@ export class FakeTree {
     this.workers.push({ ...this.node(call), step: undefined, does: undefined, id, parent: call, kind: 'agent', label: 'Explore', full: agent, says: agent, agent, key: `r${call}.0/${agent}`, children: 0, errors: 0, open: 0, edit: false, error: false, state: 'running', tick: ++this.tick, ...more });
     this.node(call).children++; return id;
   }
+  note(note: string, label: string, says: string, more: Partial<Row> = {}) { return this.push('note', label, says, { note, ...more }); }
+  /** What came of a prompt: Workbench's count over all below it. */
+  private did(top: Row): Json {
+    const in_ = this.rows.filter(r => r.parent === top.id || r.parent !== null && this.node(r.parent).parent === top.id), calls = in_.filter(r => r.kind === 'tool'), of = (d: string) => calls.filter(c => c.does === d).length;
+    const last = in_.filter(r => r.kind !== 'note').at(-1), ended = this.rows.some(r => r.parent === null && r.id > top.id) || last?.kind === 'message' ? (in_.at(-1) ?? top).at : undefined;
+    return { calls: calls.length, runs: of('run'), reads: of('read'), edits: of('edit'), searches: of('search'), webs: of('web'), messages: of('message'), helpers: of('helper'), others: of('other'),
+      files: new Set(calls.filter(c => c.does === 'edit').flatMap(c => c.files ?? [])).size, failed: calls.filter(c => c.state === 'failed').length + in_.filter(r => r.kind === 'error').length,
+      ...(ended === undefined ? {} : { ended }), ...(last?.kind === 'message' ? { answer: { id: last.id, text: last.says.slice(0, 300) } } : {}) };
+  }
+  private entryOf(r: Row): Json {
+    const row = r.kind === 'result' ? this.node(r.parent!) : r;
+    if (row.kind !== 'tool') return { text: row.full };
+    const back = this.rows.filter(x => x.kind === 'result' && x.parent === row.id), field: Record<string, string> = { run: 'command', read: 'path', search: 'query', web: 'url', helper: 'task', message: 'text' };
+    return { does: row.does, tool: row.label, ...(row.entry ?? (field[row.does!] ? { [field[row.does!]]: row.says } : { args: [['input', row.says]] })), ...(back.length ? { output: { text: back.map(b => b.full).join('\n') } } : {}),
+      ...(this.workers.some(w => w.parent === row.id) ? { workers: this.workers.filter(w => w.parent === row.id).map(w => this.wire(w)) } : {}) };
+  }
   node(id: number): Row { return id >= WORKERS ? this.workers[id - WORKERS] : this.rows[id - 1]; }
   private wire(r: Row): Json {
-    const cut = (most: number) => (r.says.length > most ? r.says.slice(0, most - 1) + '…' : r.says), summary = cut(SUMMARY).replace(/\s+/g, ' '), text = cut(TEXT), { full, says, tick: _, ...row } = r;
+    const cut = (most: number) => (r.says.length > most ? r.says.slice(0, most - 1) + '…' : r.says), summary = cut(SUMMARY).replace(/\s+/g, ' '), text = cut(TEXT), { full, says, tick: _, entry: _entry, ...rest } = r;
+    const row: Json = this.old ? rest : { ...rest, size: full.length, ...(r.kind === 'turn' || r.note === 'task' ? { did: this.did(r) } : {}) };
     return { ...row, summary, body: !this.notice && (summary !== says || says !== full), question: r.kind === 'turn',
       ...(text !== summary && (r.kind === 'turn' || r.kind === 'message' || r.parent === null) ? { text } : {}) };
   }
   private top(r: Row): Row { while (r.parent !== null) r = this.node(r.parent); return r; }
   answer(query: URLSearchParams): Answer {
     const number = (k: string) => (query.has(k) ? Number(query.get(k)) : undefined), limit = number('limit') ?? PAGE;
-    if ([...query.keys()].some(k => !FIELDS.includes(k)) || ['around', 'node', 'children', 'jump', 'since', 'body', 'raw', 'find', 'context'].filter(k => query.has(k)).length > 1) return bad;
+    if ([...query.keys()].some(k => !FIELDS.includes(k)) || ['around', 'node', 'children', 'jump', 'since', 'body', 'raw', 'find', 'context', 'entry'].filter(k => query.has(k)).length > 1) return bad;
     if (query.has('after') && !query.has('children') && !query.has('context') || (query.has('from') || query.has('direction')) && !query.has('jump') || query.has('kind') && !query.has('find') ||
-      (query.has('body') || query.has('raw') || query.has('context')) && !query.has('revision') || query.has('offset') && !query.has('body') && !query.has('raw') || !(limit >= 1 && limit <= PAGE_MAX)) return bad;
+      (query.has('body') || query.has('raw') || query.has('context') || query.has('entry')) && !query.has('revision') || query.has('offset') && !query.has('body') && !query.has('raw') && !query.has('field') || this.old && query.has('entry') || !(limit >= 1 && limit <= PAGE_MAX)) return bad;
     const total = this.rows.length, revision = `${this.generation}:${total}.${this.tick}`;
     const cursor = (r: string | null) => { const m = /^(.*):(\d+)\.(\d+)$/.exec(r ?? ''); return m?.[1] === this.generation && +m[2] <= total && +m[3] <= this.tick ? [+m[2], +m[3]] : undefined; };
     if (query.has('revision') && !cursor(query.get('revision'))) return stale;
+    if (query.has('entry')) {
+      const r = this.node(number('entry')!);
+      if (!r) return bad;
+      const e = this.entryOf(r), field = query.get('field'), cut = 64 << 10;
+      if (field) { const all: string = field === 'text' ? e.text : e.output.text, from = number('offset') ?? 0; return [200, { text: all.slice(from, from + cut), next: from + cut < all.length ? from + cut : null }]; }
+      for (const held of [e, e.output]) if (typeof held?.text === 'string' && held.text.length > cut) { held.text = held.text.slice(0, cut); held.next = cut; }
+      return [200, e];
+    }
     if (query.has('context')) {
       const at = this.node(number('context')!), own = at?.kind === 'turn', reason = typeof this.forks === 'string' ? this.forks : undefined;
       if (!this.forks || !at) return bad;
