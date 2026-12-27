@@ -8,8 +8,8 @@ import type { FakeTree } from './fake-agent-tree.mts';
 
 type Runtime = any; // any: Edwin's core (src) is outside this program's types
 
-async function open(t: TestContext, mode: 'direct' | 'gen', fill: (tree: FakeTree, hub: FakeAgentHub) => void) {
-  const s = await setup(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); fill(tree, hub); tree.head = { ...tree.head, name: 'Page work', state: 'running', trail: [] }; });
+async function open(t: TestContext, mode: 'direct' | 'gen', fill: (tree: FakeTree, hub: FakeAgentHub) => void, cols?: number) {
+  const s = await setup(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); fill(tree, hub); tree.head = { ...tree.head, name: 'Page work', state: 'running', trail: [] }; }, cols);
   const { Ed, E, L } = s;
   t.after(() => { L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...E.buffers]) if (/^\*(?:Agent|Message|Entry|Combined|Sections|Two panes|Search first|Time line|Context)/.test(b.name)) Ed.retireOwnedBuffer(b, () => true); });
   const settle = async () => { for (let i = 0; i < 4; i++) await s.settle(); };
@@ -38,25 +38,18 @@ function work(tree: FakeTree) {
 }
 
 for (const mode of ['direct', 'gen'] as const) {
-  test(`${mode}: probe two`, async t => {
-    const s = await open(t, mode, (tree, hub) => {
-      work(tree); tree.note('compaction', 'Compacted', 'What was said so far, in short', { tokens: [150000, 12000] } as any);
-      tree.you('Look at the other pages'); tree.push('thought', 'Thinking', 'Which pages are there?'); tree.says('A helper looks.');
-      const call = tree.tool('Agent', 'Look at every page'); tree.helper(call, 'a_1', { says: 'Look at every page' });
-      const sub = hub.report('o_x/a_1', { title: 'helper' }); sub.you('Look at every page'); sub.tool('Bash', 'ls', 'a\nb'); sub.says('There are two.');
-      const cut = tree.tool('Bash', 'sleep 100'); tree.node(cut).state = 'stopped'; tree.note('interruption', 'Interrupted', '');
-      tree.you('Go on'); tree.says('I go on.'); tree.tool('Bash', 'npm run build');
-    });
-    const show = (what: string) => console.log('=== ' + what + ' · ' + s.E.echo + ' · ' + s.shown() + ' · here: ' + s.here() + '\n' + s.text() + '\n---- ' + '\n' + s.reader());
+  test(`${mode}: probe windows`, async t => {
+    for (const cols of [200, 70]) {
+    const s = await open(t, mode, tree => { work(tree); tree.head = { ...tree.head, can: { message: true, fork: true, raw: true, live: true }, lacks: [{ what: 'thinking', why: 'Its thinking is not saved.' }] }; tree.forks = true; }, cols);
+    const show = (what: string) => console.log('=== ' + cols + ' ' + what + ' · ' + s.E.echo + ' · ' + s.shown() + ' · cur ' + s.E.current.name + ' · here: ' + s.here() + '\n' + s.text() + '\n---- ' + '\n' + s.reader());
     show('open');
-    await s.go('Look at the other'); await s.press('TAB'); show('older open');
-    await s.go('Which pages'); show('thought');
-    await s.go('Look at every page'); show('helper'); await s.press('TAB'); show('helper open');
-    await s.go('sleep 100'); show('stopped');
-    await s.go('Make the header'); await s.press('TAB'); await s.go('Compacted'); show('compacted');
-    const tree = s.fake.trees.get('o_x')!;
-    await s.press('G'); show('G');
-    tree.result(tree.rows.length, 'built'); tree.says('It is built.'); s.fake.changed?.('o_x'); await s.beat(); await s.beat(); show('after more');
-    tree.you('Thank you'); tree.says('You are welcome.'); await s.beat(); await s.beat(); show('after a prompt');
+    s.L.evalText("(let ((w (find (lambda (w) (not (eq? w (selected-window)))) (window-list)))) (select-window w) (delete-window))"); await s.settle(); show('reader closed');
+    await s.go('npm test'); show('moved, still closed'); await s.press('RET'); show('RET brings it'); await s.press('q'); show('q in reader');
+    await s.press('J'); show('raw'); await s.press('q'); show('raw left');
+    await s.press('?'); show('help'); await s.press('q'); show('help left');
+    await s.press('/', ...'too tall', 'RET'); show('search kept'); await s.press('ESC'); show('search over');
+    await s.press('P'); show('P'); await s.press('C-c', 'C-k'); show('P dropped');
+    await s.go('What does'); await s.press('F'); show('F');
+    }
   });
 }
