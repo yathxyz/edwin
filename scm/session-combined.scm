@@ -1,5 +1,6 @@
 ;;; Combined: the best of the other views in two panes. On the left your prompts, each with what came of it; / narrows them
-;;; to what matches; on the right the whole entry point is on, or, with a, what ran when. It is the view a session opens with.
+;;; to what matches; on the right the whole entry point is on, or the time line (t) or the context (c), which go with the list.
+;;; It is the view a session opens with. How it was left is kept for the next session and the next start.
 (require 'session-panes)
 (require 'session-search)
 
@@ -17,11 +18,11 @@
   (let* ((indent (max 0 (* 2 (- depth 1)))) (lead (list (make-string indent #\space) (dim "▸ ") (dim (string-append (clock (sn-start n)) " ")))) (lasted (sn-lasted n))
          (under (list (dim (string-append (string-pad-left (if lasted (span lasted) "") (+ indent 7)) " ")))) (blank (list (make-string (+ indent 8) #\space))) (answer (sn-answer n)))
     (append (let ((title (flow width lead (panes--title n) 'session-you #f))) (if (> (length title) 2) (brief width lead (sn-text n) 'session-you 2) title))
-            (list (if answer (one-line width under (first-line answer) #f '()) (append under (if (sn-busy? n) (cdr panes--busy) (list (dim "No answer"))))))
+            (list (if answer (one-line width under (first-line answer) #f '()) (append under (if (sn-busy? n) (cdr panes--busy) (list (dim (sn-unanswered n)))))))
             (map (lambda (line) (append blank line)) (search-first--wrap (- width indent 8) (combined--facts n))))))
 (define (combined--lines s)
   (lambda (n width depth fold)
-    (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (quotient (inexact->exact (floor (current-time))) 10) (sn-tick n))
+    (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (floor (/ (current-time) 10)) (sn-tick n))
              (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
 (define (combined--all s width)
   (let* ((all (sn-children (session-root))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
@@ -80,36 +81,54 @@
       (ss-local! s 'narrowed asks?))
     (if asks? (combined--narrowed s width) (combined--all s width))))
 
-;;;; What ran when, for the prompt at point: a line for each agent, on one scale
-(define (combined--prompt n)
-  (let ((prompts (filter search-first--prompt? (sn-path n)))) (cond ((pair? prompts) (last prompts)) ((sn-is? n 'branch) (car (sn-children n))) (else #f))))
-(define (combined--lanes s n width)
-  (require 'session-timeline)
-  (let* ((all (timeline--of s)) (prompt (and n (combined--prompt n))) (r (and prompt (hash-table-ref/default (timeline-by-node all) (sn-key prompt) #f))))
-    (if (not r) (panes--reads s n width)
-        (let* ((ends (map (lambda (x) (- (tr-end x) (tr-start (if (tr-is? x 'branch) x r)))) (cons r (timeline--beside (timeline-by-node all) r))))
-               (strip (if (> width 88) (- width 48) (timeline--strip-width width)))      ; the names have a column of their own where there is room
-               (t (timeline--make (timeline-rows all) (timeline-by-node all) (timeline-slow all) (timeline-now all) (apply max 1000 ends))))
-          (append (timeline--kept s (string-append "agents:" (sn-key prompt)) width "" "" (lambda () (append (timeline--legend t width strip) '(()) (timeline--prompt-closed t width strip r))))
-                  (if (eq? n prompt) '() (list (combined--here t n (tr-start r) width strip))))))))
-;; Where the entry at point stands on that scale, which began at FROM.
-(define (combined--here t n from width strip)
-  (let* ((at (+ (- width strip) (max 0 (min (- strip 1) (inexact->exact (floor (/ (- (sn-start n) from) (timeline--scale t strip))))))))
-         (says (string-append (clock (sn-start n)) " " (cut (panes--title n) 40))) (room (- width at 2)))
-    (if (<= (string-length says) room) (list (make-string at #\space) '("▲ " . session-you) says)
-        (let ((says (cut says (max 1 (- at 1))))) (list (make-string (- at 1 (string-length says)) #\space) says '(" ▲" . session-you))))))
-
 ;; A new query is seen itself, with how to get everything back, where there is room for it above the hit.
 (define (combined--moved s n)
-  (panes--draw! s n)
+  (panes--moved! s n)
   (unless (equal? (ss-query s) (ss-local s 'seen))
     (ss-local! s 'seen (ss-query s))
     (when (search-first--asks? s) (ss-see! s 1 (with-current-buffer (ss-buffer s) (point)) #f #t))))
 
+;;;; One pane or two, and what is beside the list
+(define combined--views '((entry . #f) (time . 5) (context . 6)))
+(define (combined--start! s)
+  (let ((panes (if (memv session-panes '(1 2)) session-panes (kept-value "session-panes" 2))) (beside (if (assq session-beside combined--views) session-beside (kept-value "session-beside" 'entry))))
+    (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks)
+    (ss-local! s 'one? (eqv? panes 1))
+    (ss-local! s 'beside (let ((v (assq beside combined--views))) (and v (cdr v))))
+    (panes--split! s)))
+;; The state of this view for the session shown: that of the list also when point is beside it.
+(define (combined--here)
+  (let ((s (session-here)))
+    (cond ((eqv? (session-view-number (ss-view s)) 7) s)
+          ((and (eqv? (session-shown) 7) (ss-local s 'host)) => (lambda (host) host))
+          (else (session-show 7) (session-here)))))
+(define (combined--panes!)
+  (let ((s (combined--here)))
+    (cond ((and (not (ss-local s 'one?)) (ss-local s 'narrow)) (user-error "The window is too narrow for two panes"))
+          ((ss-local s 'one?)
+           (let ((r (and (ss-local s 'in-place) (panes--right s))))
+             (when r (combined--keep-beside! s (session-view-number (ss-view r))))
+             (unless (panes--window (ss-buffer s)) (panes--back! s))
+             (ss-local! s 'one? #f) (kept-value! "session-panes" 2) (panes--split! s)
+             (when (ss-local s 'narrow) (message "Two panes, where there is room for them"))))
+          (else (panes--back! s) (ss-local! s 'one? #t) (kept-value! "session-panes" 1) (panes--close! s) (ss-local! s 'right #f)))))
+(define (combined--keep-beside! s k)
+  (ss-local! s 'beside k) (kept-value! "session-beside" (car (find (lambda (v) (eqv? (cdr v) k)) combined--views))))
+;; Show the view K beside the list, or with one pane in its place; the entry again when it is there already, at the place point
+;; went to in it.
+(define (combined--beside! k)
+  (let* ((s (combined--here)) (r (panes--right s)) (there? (and r (eqv? (session-view-number (ss-view r)) k))) (in-it? (and there? (eq? (current-buffer) (ss-buffer r)))) (n (and in-it? (ss-node-at r))) (two? (panes--window (ss-buffer s))))
+    (cond ((and two? (not (panes--beside s)) (not (ss-local s 'one?)) (not (ss-local s 'narrow))) (combined--keep-beside! s k) (panes--split! s))      ; it was closed by hand
+          (two? (if (panes--beside s) (begin (combined--keep-beside! s (if there? #f k)) (panes--right! s (if there? #f (panes--view s k))))
+                    (begin (ss-local! s 'right (panes--view s k)) (panes--in-place! s))))
+          (there? (panes--back! s))
+          (else (panes--right! s (panes--view s k))))
+    (when n (set! session--now (ss-model s)) (ss-reveal! s n #t))))
+
 (define-derived-mode session-combined-reader-mode session-panes-reader-mode "Entry")
-(define-session-view! 7 'combined "Combined" "Your prompts and what came of each, the whole entry beside them, and / to keep only what matches."
-  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · a agents side by side · t raw JSON" combined--layout
-  `((start . ,(lambda (s) (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks) (panes--split! s)))
+(define-session-view! 7 'combined "Session" "Your prompts and what came of each, the whole entry beside them, and / to keep only what matches."
+  "RET open or read, q back · C-M-v scroll the entry, M-PageUp back · / narrow, ESC all · fe fd fr fa fu fh only failed, edits, run, said, you, helpers · p one or two panes · t time line · c context · r raw JSON" combined--layout
+  `((start . ,combined--start!)
     (stop . ,panes--gone!)
     (moved . ,combined--moved)
     (ask . ,(lambda (s query) (search-first--ask! s query (search-first--from s))))))
@@ -117,9 +136,6 @@
 ;;;; Keys
 (define-command (combined-visit) "Open the prompt at point when it is closed, or else go and read (RET)." (interactive)
   (if (eq? (si-fold (session--item)) 'closed) (session-toggle) (panes-read)))
-(define-command (combined-agents) "Show beside the list what each agent did when, for the prompt at point, or the entry again (a)." (interactive)
-  (let ((s (session-here))) (ss-local! s 'reads (if (ss-local s 'reads) #f combined--lanes)) (panes--draw! s (ss-node-at s))) #f)
-(panes--keys! 'session-combined-mode (append (remove (lambda (e) (eq? (car e) 'panes-read)) panes--index-keys) '((combined-visit "RET") (combined-agents "a"))))
-(panes--keys! 'session-combined-reader-mode '((combined-agents "a")))
+(panes--keys! 'session-combined-mode (append (remove (lambda (e) (eq? (car e) 'panes-read)) panes--index-keys) '((combined-visit "RET"))))
 (for-each search-first-keys! '(session-combined-mode session-combined-reader-mode))
 (provide 'session-combined)

@@ -1264,6 +1264,25 @@ function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   }
   return null;
 }
+/* The steps of a let*: slot, initializer and, where one begins, the scope that starts with this name. A lambda in an
+   initializer is compiled for calls that can wait only when it is first called so, and the scope has all its names by
+   then: a name that was used before it is bound here must not get its second meaning in the same scope. */
+function letStar<N>(form: SchemeValue, scope: Scope | null, compile: (init: SchemeValue, at: Scope) => N) {
+  const bindings = arr(form).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
+  const first = new Scope(scope, []), steps: [number, N, Scope | null][] = [];
+  let inner = first;
+  bindings.forEach(([id, init], i) => {
+    const node = compile(init, inner), nested = inner.frameMayEscape && bindings.slice(0, i + 1).some(b => mentions(b[1], id));
+    if (nested) inner = new Scope(inner, []);
+    steps.push([inner.add(id), node, nested ? inner : null]);
+  });
+  return { first, inner, steps };
+}
+function mentions(x: SchemeValue, id: SchemeValue): boolean {
+  for (; x instanceof Pair; x = x.cdr) if (mentions(x.car, id)) return true;
+  return x === id || Array.isArray(x) && x.some(y => mentions(y, id));
+}
+const under = (scope: Scope, outer: SchFrame | null) => { const frame: SchFrame = new Array(scope.size); frame[0] = outer; return frame; };
 const baseName = <T extends SchemeValue>(id: T): Exclude<T, Alias> | Sym => id instanceof Alias ? baseName(id.sym) : id as Exclude<T, Alias>;
 function strip(x: SchemeValue): SchemeValue {
   if (x instanceof Alias) return strip(x.sym);
@@ -1952,11 +1971,9 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
     }
     case 'let*': {
       need(1);
-      const bindings = arr(a[0]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
-      const inner = new Scope(scope, []);
-      const steps = bindings.map(([id, init]): [number, SchNode] => { const ic = comp(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
+      const { first, inner, steps } = letStar(a[0], scope, (init, at) => comp(init, at, false));
       const run = body((x.cdr as Pair).cdr, inner, tail);
-      return env => { const frame = new Array(inner.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); };
+      return env => { let frame = under(first, env); for (const [slot, ic, nested] of steps) { const v = ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; } return run(frame); };
     }
     case 'letrec': case 'letrec*': {
       need(1);
@@ -2889,14 +2906,12 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     }
     case 'let*': {
       need(1);
-      const bindings = bindingsOf(a[0]);
-      const inner = new Scope(scope, []);
-      const steps = bindings.map(([id, init]): [number, SchGNode] => { const ic = compG(init, inner, false); const slot = inner.add(id); return [slot, ic]; });
+      const { first, inner, steps } = letStar(a[0], scope, (init, at) => compG(init, at, false));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
-      if (run.d && steps.every(s => s[1].d)) return D1(env => { const frame = new Array(inner.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); });
+      if (run.d && steps.every(s => s[1].d)) return D1(env => { let frame = under(first, env); for (const [slot, ic, nested] of steps) { const v = ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; } return run(frame); });
       return function* (env) {
-        const frame = new Array(inner.size); frame[0] = env;
-        for (const [slot, ic] of steps) frame[slot] = ic.d ? ic(frame) : yield* ic(frame);
+        let frame = under(first, env);
+        for (const [slot, ic, nested] of steps) { const v = ic.d ? ic(frame) : yield* ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; }
         return run.d ? run(frame) : yield* run(frame);
       };
     }

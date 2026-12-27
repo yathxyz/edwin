@@ -1,5 +1,5 @@
-;;; The prompt window: beside the prompt being written for Claude Code or omp (Ctrl+G there), what the agent answered
-;;; last, or every prompt before this one and what came of each. The prompt keeps the cursor, and the pane is read and
+;;; The prompt window: beside the prompt being written for a coding agent (Ctrl+G there), what the agent answered last,
+;;; or every prompt before this one and what came of each. The prompt keeps the cursor, and the pane is read and
 ;;; quoted from there; it shows a session's own file and can change nothing. The host finds and reads the session
 ;;; (native/js/prompt-session.ts) and draws the blocks a face is made of (src/agent-tree.ts).
 
@@ -17,7 +17,10 @@
   (buffer prompt-face-buffer) (blocks prompt-face-blocks prompt-face-blocks!) (bar prompt-face-bar prompt-face-bar!))
 (define prompt-window--answer #f)
 (define prompt-window--overview #f)
-(define prompt-window--face #f)                 ; the one of the two that is shown, or was before the pane was hidden
+(define prompt-window--choice #f)
+(define prompt-window--face #f)                 ; the one of these that is shown, or was before the pane was hidden
+(define prompt-window--choices '())             ; #(SESSION AT TITLE) of those that could have asked, until one is taken
+(define prompt-window--name "")                 ; the title of the session, where it was found among others
 (define prompt-window--at #f)                   ; the key of the answer shown, #f for the last
 (define prompt-window--sources '())             ; of the answer shown: (KEY . MARKDOWN) for each paragraph
 (define prompt-window--query "")                ; what the overview is narrowed to
@@ -145,7 +148,28 @@
       (if (or (null? keys) (> (string-length (car keys)) room)) (agent-surface-title! (if (prompt-window--in-pane?) title (string-append " " title)) hint)
           (loop (cdr keys) (string-append hint (if (string=? hint "") "" " · ") (car keys)) (- room (string-length (car keys)) 3))))))
 
+;;;; The choice, where more than one session could have asked
+(define (prompt-window--draw-choice!)
+  (let ((width (prompt-window--columns)))
+    (prompt-window--draw!
+     prompt-window--choice
+     (append (map (lambda (c k)
+                    (list (number->string k)
+                          (list (cons (prompt-window--cut (or (vector-ref c 2) "No title") width) 'markdown-bold))
+                          (list (prompt-window--dim (if (vector-ref c 1) (string-append (prompt-window--day (vector-ref c 1)) ", " (prompt-window--clock (vector-ref c 1))) "")))
+                          '()))
+                  prompt-window--choices (iota (length prompt-window--choices)))
+             '(("none" ("None of these")))))
+    (prompt-window--title! prompt-window--choice "Which session is this?" (if (prompt-window--in-pane?) '("RET take" "q back") '("C-↑↓ move" "M-i take" "M-r hide")))))
+;; Take the session that has the bar, or none.
+(define (prompt-window--choose!)
+  (let ((k (string->number (prompt-face-bar prompt-window--choice))) (choices prompt-window--choices))
+    (set! prompt-window--choices '())
+    (if k (prompt-window--take! (list-ref choices k)) (prompt-window--hide!))))
+
 ;;;; The answer
+(define (prompt-window--named title)            ; with the name of the session, where that has to be seen
+  (if (string=? prompt-window--name "") title (string-append title " · " (prompt-window--cut prompt-window--name 30))))
 (define (prompt-window--answers) (vector->list (prompt-session-answers prompt-window--session)))
 (define (prompt-window--answer-shown answers)
   (and (pair? answers) (or (find (lambda (a) (equal? (vector-ref a 0) prompt-window--at)) answers) (last answers))))
@@ -155,7 +179,7 @@
         (begin
           (set! prompt-window--sources '())
           (prompt-window--draw! prompt-window--answer (list (list "none" (list (prompt-window--dim "No answer yet.")))))
-          (prompt-window--title! prompt-window--answer (prompt-session-harness prompt-window--session) '()))
+          (prompt-window--title! prompt-window--answer (prompt-window--named (prompt-session-harness prompt-window--session)) '()))
         (let* ((paragraphs (prompt-window--paragraphs (vector-ref a 2)))
                (keys (map (lambda (k) (format #f "~a/~a" (vector-ref a 0) k)) (iota (length paragraphs))))
                (after (- (length answers) 1 (list-index (lambda (x) (eq? x a)) answers)))
@@ -167,7 +191,7 @@
           (prompt-window--draw! prompt-window--answer (map (lambda (key p) (cons key (prompt-window--paragraph p width))) keys paragraphs))
           (when new? (with-current-buffer (prompt-face-buffer prompt-window--answer) (agent-surface-show! (prompt-face-bar prompt-window--answer))))
           (prompt-window--title! prompt-window--answer
-                                 (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1)))
+                                 (prompt-window--named (string-append (cond ((vector-ref a 4) "Still working") ((= after 0) "Last answer") (else (format #f "~a before the last" after))) " " (prompt-window--clock (vector-ref a 1))))
                                  (append (if (prompt-window--in-pane?) '("q back") (if (null? (buffer-local-value 'writing--marks prompt-window--prompt)) '() '("M-s put right")))
                                          (if (null? (prompt-window--open-questions)) '() '("M-? answer a question"))
                                          (if (= after 0) '("C-↑↓ read" "M-q quote" "M-i prompts" "M-p older" "M-r hide" "M-n newer") '("M-n newer" "M-i prompts" "M-q quote" "M-p older" "C-↑↓ read" "M-r hide"))))))))
@@ -254,7 +278,9 @@
 
 ;;;; Reading the session
 (define (prompt-window--redraw!)
-  (if (prompt-window--on? prompt-window--overview) (prompt-window--draw-overview!) (prompt-window--draw-answer!)))
+  (cond ((pair? prompt-window--choices) (prompt-window--draw-choice!))
+        ((prompt-window--on? prompt-window--overview) (prompt-window--draw-overview!))
+        (else (prompt-window--draw-answer!))))
 ;; Read WHAT, earlier or later, then call THEN with whether more came.
 (define (prompt-window--read what then)
   (prompt-session-read-later prompt-window--session what
@@ -289,7 +315,9 @@
       (unless beside?
         (move-window-to-edge pane 'top)
         (let ((row (find (lambda (r) (eq? (vector-ref r 0) pane)) (window-geometry))))
-          (resize-window pane 0 (- (quotient (* 3 (cdr size)) 5) (- (vector-ref row 4) (vector-ref row 2)))))))))
+          (resize-window pane 0 (- (quotient (* 3 (cdr size)) 5) (- (vector-ref row 4) (vector-ref row 2))))))))
+  (add-hook! 'post-command-hook prompt-window--follow)
+  (add-hook! 'window-configuration-change-hook prompt-window--follow))
 (define (prompt-window--show!)
   (let ((w (prompt-window--window)))
     (unless (and w (eq? (window-buffer w) (prompt-face-buffer prompt-window--face))) (prompt-window--face! prompt-window--face))))
@@ -319,8 +347,10 @@
         (let ((key (agent-tree-key))) (when key (prompt-window--mark! prompt-window--face key)))))))
 
 ;;;; Commands, the same from the prompt and in the pane
+(define (prompt-window--known!)
+  (unless prompt-window--session (user-error (if (null? prompt-window--choices) "No agent asked for this text" "Take the session this is first (M-i)"))))
 (define (prompt-window--here)
-  (unless prompt-window--session (user-error "No agent asked for this text"))
+  (when (null? prompt-window--choices) (prompt-window--known!))
   (prompt-window--show!)
   prompt-window--face)
 (define (prompt-window--read-on by)
@@ -343,6 +373,7 @@
 
 ;; The answer BY before or after, or in the overview the prompt.
 (define (prompt-window--turn-by by)
+  (prompt-window--known!)
   (if (prompt-window--on? prompt-window--overview)
       (let* ((face (prompt-window--here)) (keys (map car (prompt-face-blocks face))) (at (or (list-index (lambda (k) (equal? k (prompt-face-bar face))) keys) 0))
              (turn? (lambda (k) (string->number k))) (key (find turn? (if (> by 0) (list-tail keys (+ at 1)) (reverse (take keys at))))))
@@ -367,9 +398,12 @@
 (define-command (prompt-window-newer) "Show the answer after this one, also one that came since; in the overview go to the next prompt (M-n)." (interactive) (prompt-window--turn-by 1))
 
 (define-command (prompt-window-overview)
-  "Show every prompt and what came of it, or again the answer, of the prompt the bar is on (M-i)."
+  "Show every prompt and what came of it, or again the answer, of the prompt the bar is on (M-i). Where sessions stand to choose from, take the one the bar is on."
   (interactive)
-  (unless prompt-window--session (user-error "No agent asked for this text"))
+  (cond ((null? prompt-window--choices) (prompt-window--turn-over!)) ((prompt-window--window) (prompt-window--choose!)) (else (prompt-window--here)))
+  #f)
+(define (prompt-window--turn-over!)
+  (prompt-window--known!)
   (if (prompt-window--on? prompt-window--overview)
       (let* ((bar (prompt-face-bar prompt-window--overview)) (turn (and bar (string->number (car (string-split bar #\/)))))
              (a (find (lambda (a) (equal? (vector-ref a 3) turn)) (reverse (prompt-window--answers)))))
@@ -378,8 +412,7 @@
         (when (and turn (not a)) (message "That prompt has no answer; this is the one shown before")))
       (let ((a (prompt-window--answer-shown (prompt-window--answers))))
         (prompt-window--face! prompt-window--overview)
-        (let ((key (and a (number->string (vector-ref a 3))))) (when (and key (assoc key (prompt-face-blocks prompt-window--overview))) (prompt-window--go! prompt-window--overview key)))))
-  #f)
+        (let ((key (and a (number->string (vector-ref a 3))))) (when (and key (assoc key (prompt-face-blocks prompt-window--overview))) (prompt-window--go! prompt-window--overview key))))))
 (define (prompt-window--narrow! query)
   (set! prompt-window--query query)
   (prompt-window--draw-overview!)
@@ -387,36 +420,38 @@
 (define-command (prompt-window-find)
   "Show only the prompts with some words in them or in what came of them (M-/); nothing shows all again, C-g leaves it as it was."
   (interactive)
-  (unless prompt-window--session (user-error "No agent asked for this text"))
-  (unless (prompt-window--on? prompt-window--overview) (prompt-window-overview))
+  (prompt-window--known!)
+  (unless (prompt-window--on? prompt-window--overview) (prompt-window--turn-over!))
   (let ((before prompt-window--query) (done? #f))
     (unwind-protect
      (begin (read-minibuffer-string "Prompts with: " "" prompt-window--narrow!) (set! done? #t))
      (unless done? (prompt-window--narrow! before))))
   #f)
 (define-command (prompt-window-toggle)
-  "Open the entry of the overview at point, or close it (RET, TAB)."
+  "Open the entry of the overview at point, or close it; or take the session at point (RET, TAB)."
   (interactive)
-  (let ((key (agent-tree-key)))
-    (unless (and (prompt-window--on? prompt-window--overview) key (string->number (car (string-split key #\/)))) (user-error "Nothing opens here"))
-    (let ((open? (not (prompt-window--open? key))) (ids (map string->number (string-split key #\/))))
-      (when (and open? (pair? (cdr ids)) (not (hash-table-contains? prompt-window--calls key))
-                 (eq? 'call (vector-ref (find (lambda (s) (= (vector-ref s 0) (cadr ids))) (vector->list (prompt-session-steps prompt-window--session (car ids)))) 1)))
-        (hash-table-set! prompt-window--calls key (prompt-session-call prompt-window--session (car ids) (cadr ids))))
-      (hash-table-set! prompt-window--opened key open?)
-      (prompt-window--draw-overview!)
-      ;; What came out of it is brought into view, as much as goes with the entry itself.
-      (when open?
-        (let ((under (filter (lambda (b) (string-prefix? (string-append key "/") (car b))) (prompt-face-blocks prompt-window--overview))))
-          (when (pair? under) (agent-surface-show! (car (last under))))
-          (agent-surface-show! key)))))
+  (if (pair? prompt-window--choices) (prompt-window--choose!) (prompt-window--toggle! (agent-tree-key)))
   #f)
+(define (prompt-window--toggle! key)
+  (unless (and (prompt-window--on? prompt-window--overview) key (string->number (car (string-split key #\/)))) (user-error "Nothing opens here"))
+  (let ((open? (not (prompt-window--open? key))) (ids (map string->number (string-split key #\/))))
+    (when (and open? (pair? (cdr ids)) (not (hash-table-contains? prompt-window--calls key))
+               (eq? 'call (vector-ref (find (lambda (s) (= (vector-ref s 0) (cadr ids))) (vector->list (prompt-session-steps prompt-window--session (car ids)))) 1)))
+      (hash-table-set! prompt-window--calls key (prompt-session-call prompt-window--session (car ids) (cadr ids))))
+    (hash-table-set! prompt-window--opened key open?)
+    (prompt-window--draw-overview!)
+    ;; What came out of it is brought into view, as much as goes with the entry itself.
+    (when open?
+      (let ((under (filter (lambda (b) (string-prefix? (string-append key "/") (car b))) (prompt-face-blocks prompt-window--overview))))
+        (when (pair? under) (agent-surface-show! (car (last under))))
+        (agent-surface-show! key)))))
 (define-command (prompt-window-hide) "Hide the pane beside the prompt, or show it again (M-r)." (interactive)
   (if (prompt-window--window) (begin (prompt-window--hide!) (message "M-r shows it again")) (prompt-window--here))
   #f)
 (define-command (prompt-window-tree)
   "Show in the pane the whole of this session as Workbench knows it, its helpers too, to write to them or to fork it (T)."
   (interactive)
+  (prompt-window--known!)
   (prompt-window--here)
   (let ((agent (prompt-session-agent prompt-window--session)))
     (unless agent (user-error "Workbench is not set up here, or has not heard of this session"))
@@ -433,6 +468,7 @@
   (let* ((range (if (evil-visual-state?) (evil-visual-range) (list (region-beginning) (region-end)))) (text (buffer-substring (car range) (cadr range))))
     (string-join (map (lambda (l) (regexp-replace (regexp "^(?:▌ |  )") l "")) (prompt-window--lines text)) "\n")))
 (define (prompt-window--source)
+  (prompt-window--known!)
   (let* ((face (prompt-window--here)) (bar (prompt-face-bar face)))
     (cond ((and (prompt-window--in-pane?) (region-active?)) (prompt-window--region))
           ((prompt-window--on? prompt-window--answer) (let ((p (assoc bar prompt-window--sources))) (and p (cdr p))))
@@ -491,8 +527,9 @@
 (define-command (prompt-window-question)
   "Go to the next question in the answer that the prompt does not quote yet, and quote it there (M-?). Point goes below it."
   (interactive)
+  (prompt-window--known!)
   (prompt-window--here)
-  (unless (prompt-window--on? prompt-window--answer) (prompt-window-overview))
+  (unless (prompt-window--on? prompt-window--answer) (prompt-window--turn-over!))
   (let* ((open (prompt-window--open-questions)) (rest (or (member (prompt-face-bar prompt-window--answer) (map car prompt-window--sources)) '()))
          (q (or (find (lambda (q) (member (car q) rest)) open) (and (pair? open) (car open)))))
     (unless q (user-error "No question is left in this answer"))
@@ -539,25 +576,43 @@
 (define (prompt-window--buffer name)
   (let ((b (agent-surface name 'prompt-pane-mode))) (with-current-buffer b (setq-local display-line-numbers #f) (prompt-window-mode 1)) b))
 (define (prompt-window-open)
-  (if prompt-window--session (prompt-window--here)
+  (if (or prompt-window--session (pair? prompt-window--choices)) (prompt-window--here)
       (let ((session (prompt-session)))
         (when prompt-window-writing? (writing-mode 1))
         (when session
-          (set! prompt-window--session session)
           (set! prompt-window--prompt (current-buffer))
-          (set! prompt-window--answer (prompt-face--make (prompt-window--buffer "*Answer*") '() #f))
-          (set! prompt-window--overview (prompt-face--make (prompt-window--buffer "*Prompts*") '() #f))
-          (set! prompt-window--face prompt-window--answer)
-          (rename-buffer (generate-new-buffer-name "Prompt"))        ; not the long name of a temporary file
-          (setq-local corfu-auto #f)                                 ; this is no code; TAB still completes a word
-          (setq-local writing-known? prompt-window--said?)
-          (add-hook! 'writing-changed-hook prompt-window--marks-changed)
-          (prompt-window-mode 1)
-          (prompt-window--place!)
-          (add-hook! 'post-command-hook prompt-window--follow)
-          (add-hook! 'window-configuration-change-hook prompt-window--follow)
-          (prompt-window--read 'earlier (lambda (more) (prompt-window--first more))))))
+          (if (eq? session #t)
+              (prompt-session-choices-later prompt-window--found)
+              (begin (prompt-window--begin!) (prompt-window--take! (vector session #f "")))))))
   #f)
+;; One of CHOICES asked, the only one if SURE?; without any the prompt stands alone.
+(define (prompt-window--found choices sure?)
+  (unless (= (vector-length choices) 0)
+    (let ((here (selected-window)))
+      (prompt-window--to-prompt!)
+      (prompt-window--begin!)
+      (if sure? (prompt-window--take! (vector-ref choices 0))
+          (begin
+            (set! prompt-window--choices (vector->list choices))
+            (set! prompt-window--choice (prompt-face--make (prompt-window--buffer "*Sessions*") '() "0"))
+            (prompt-window--face! prompt-window--choice)))
+      (select-window here))))
+(define (prompt-window--begin!)
+  (unless prompt-window-enabled
+    (rename-buffer (generate-new-buffer-name "Prompt"))        ; not the long name of a temporary file
+    (setq-local corfu-auto #f)                                 ; this is no code; TAB still completes a word
+    (prompt-window-mode 1)))
+;; Show beside the prompt what CHOICE, #(SESSION AT TITLE), has last.
+(define (prompt-window--take! choice)
+  (set! prompt-window--session (vector-ref choice 0))
+  (set! prompt-window--name (or (vector-ref choice 2) "No title"))
+  (set! prompt-window--answer (prompt-face--make (prompt-window--buffer "*Answer*") '() #f))
+  (set! prompt-window--overview (prompt-face--make (prompt-window--buffer "*Prompts*") '() #f))
+  (set! prompt-window--face prompt-window--answer)
+  (with-current-buffer prompt-window--prompt (setq-local writing-known? prompt-window--said?))
+  (add-hook! 'writing-changed-hook prompt-window--marks-changed)
+  (let ((w (prompt-window--window))) (if w (set-window-buffer w (prompt-face-buffer prompt-window--answer)) (prompt-window--place!)))
+  (prompt-window--read 'earlier (lambda (more) (prompt-window--first more))))
 ;; The end of a session may hold no answer; then what came before it is read too.
 (define (prompt-window--first more)
   (if (and more (null? (prompt-window--answers)) (not (prompt-session-whole? prompt-window--session)))

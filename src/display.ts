@@ -180,7 +180,7 @@ const FACES: Record<string, DispFaceSpec> = {
   /* An agent's session in views of its own (agent-tree.ts CSS) */
   'session-kind': { fg: 'dc', w: 600 }, 'session-tag': { bg: TAG_BG }, 'session-you': { fg: 'kw', w: 700 }, 'session-tool': { fg: 'fn' }, 'session-path': { fg: 'st' },
   'session-dim': { fg: 'dim' }, 'session-out': { fg: 'dim' }, 'session-bad': { fg: 'rb1', w: 600 }, 'session-good': { fg: 'rb2' }, 'session-helper': { fg: 'co', w: 600 },
-  'session-fork': { fg: 'co', w: 700 }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
+  'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
 Ed.host.page.addStyle('dired-css', `

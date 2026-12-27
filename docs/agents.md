@@ -24,7 +24,9 @@ started them; TAB on their line shows all of them or only those at work.
 A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it made.
 A step that is finished folds to one line that says what it did and how long that took, such as
 `Read 6 files, searched 2 times, ran 1 command  14s`; what the agent said there takes up to four lines. A failed call
-stays visible under a closed step. The newest step stays open, and so does one with a helper, an open question or a call
+stays visible under a closed step with what went wrong, on up to six lines; where Workbench sent only the start of it, the
+line says which key shows the rest. Opened, only the lines of its output that say what went wrong are red. What was said is
+broken at 100 columns, titles, calls and output at the edge of the window. The newest step stays open, and so does one with a helper, an open question or a call
 that still runs. A call and its result are one node. A branch left at a fork is one node where it left.
 
 `?` lists the keys in Edwin.
@@ -35,7 +37,8 @@ that still runs. A call and its result are one node. A branch left at a fork is 
 | RET | open what the node is: a helper's own history, a fold, every word of an entry |
 | `l` / `h` | open the node, then go into it / close it, then go up |
 | `>` / `<` | open one more level / close one |
-| S-TAB, `zM` / `zR` | only the turns / folded as at first |
+| S-TAB | only the prompts; again: their steps too, everything down to the calls, folded as at first |
+| `zM` / `zR` | only the prompts / folded as at first |
 | `C-j` `]]` / `C-k` `[[` | next / previous node |
 | `gj` `C-M-n` / `gk` `C-M-p` | next / previous node of the same parent |
 | `gh` `C-M-u` / `gl` `C-M-d` | up to the parent / down to the first child |
@@ -51,12 +54,13 @@ that still runs. A call and its result are one node. A branch left at a fork is 
 | `b` | back to where this history was opened from |
 
 New entries do not move point, the window or a selection; the mode line says how many there are. A search opens only
-what its hit is in, and going on to the next hit closes that again.
+what its hit is in; going on to the next hit, or leaving the search with ESC or `C-g`, closes that again.
 
 `C` lists what the model had in front of it at the entry at point, to the end of that step: how many entries and tokens,
 the last compaction, what was attached, and the entries themselves, 256 at a time (`+` for more). On a prompt of your own
 it is what came before the prompt. `F` there, or straight from the tree, writes the first prompt of a new session that
-keeps just that, in a window titled `Fork after: ...`; your own prompt is the draft. Files are not put back, and the new
+keeps just that, in a window titled `Fork after: ...` with what was said or done last before it; your own prompt is the
+draft. While that window is open, a line in the tree shows where the new session starts. Files are not put back, and the new
 session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
 it asks is answered from its row in the list. When no session can start from an entry, both say why. After a lost answer
 send the same words again: until Edwin, or the daemon it is attached to, ends, that does not start a second session.
@@ -89,7 +93,7 @@ why.
 
 ## The prompt window
 
-Claude Code and omp open the prompt you are writing in your editor with Ctrl+G. With `edwin -f prompt-window`, or
+Claude Code, Codex and omp open the prompt you are writing in your editor with Ctrl+G. With `edwin -f prompt-window`, or
 `edwinclient -f prompt-window` for a frame of edwind, as that editor (`$VISUAL` or `$EDITOR`), the agent's last answer stands
 beside the prompt, or above it in a terminal of less than 120 columns. You can type at once; the answer comes when it is read.
 
@@ -128,4 +132,17 @@ pane's mode line, put `(define prompt-window-keys? #f)` in `init.scm`.
 The conversation is read from the session's own file on this machine, its end first, so a long one opens as fast as a short
 one. Nothing is written to it, and no Workbench is needed but for `T`. Which session it is, Edwin sees from the program that
 started it; where that is no such agent, or outside Linux, the prompt opens alone. A part of a conversation that you left by going back
-is not shown. The files are `native/js/prompt-session.ts` (finds and reads the session) and `scm/prompt-window.scm`.
+is not shown.
+
+Codex keeps its sessions in a server in the background unless told not to, and then nothing says which session a window of it
+shows. Edwin looks at the sessions which that server has open now, in the folder you started Codex in. If there is one, it is
+shown, with its first prompt in the mode line so that you see which it is. If there are several, or one may be missing (a session
+without a prompt yet, or Codex started with `--cd`, `--worktree` or `--remote`), the pane lists them, the newest first: `C-↓` `C-↑`
+and `M-i` take one, or `None of these`. You can go on typing meanwhile. If there is none, the prompt opens alone. A session stays
+open for about a minute after you left it, and one you resumed from another folder counts as being there: if the title is not
+the one you expect, `M-r` puts it away. `codex --no-daemon` leaves no doubt.
+
+With `--no-daemon`, for a minute after `/new` or `/resume` and beside a side conversation, Codex has more than one session open;
+Edwin then says that it cannot tell which one asked, and shows none.
+
+The files are `native/js/prompt-session.ts` (finds and reads the session) and `scm/prompt-window.scm`.

@@ -103,6 +103,14 @@
                            (let ((row (vector-copy (sn-row n))))
                              (for-each (lambda (k v) (vector-set! row k v)) '(0 2 4 5 16) (list (car answer) 'message (cdr answer) #t key))
                              (let ((words (session--node 'words source row '() (cdr answer) '()))) (sn-parent! words n) words)))))))))
+;; Why the prompt N has no answer, or that the agent is at it, in a few words.
+(define (sn-unanswered n)
+  (let ((did (sn-did n)))
+    (cond ((sn-busy? n) "It is still at work")
+          ((any (lambda (c) (eq? (sn-note c) 'interruption)) (sn-children n)) "Interrupted")
+          ((find (lambda (c) (eq? (sn-note c) 'command)) (sn-children n)) => sn-text)      ; what a command of the harness said
+          ((and did (= (did-calls did) 0)) "No answer")
+          (else "No answer after its last call"))))
 (define (session-lacks) (let ((head (source-head (session--main-source)))) (if head (vector-ref head 8) '())))      ; ((WHAT . WHY) ...) of what the session cannot show
 ;; Whether N is at work now: the last prompt of an agent that runs, until it has ended.
 (define (sn-busy? n)
@@ -153,7 +161,10 @@
 (define (session--source-of helper) (session--source (sn-key helper)))
 (define (session-of-row source id) (hash-table-ref/default (source-by-row source) id #f))
 (define (session--next-tick!) (let ((k (+ 1 (session--tick session--now)))) (session--tick! session--now k) k))
-(define (session--touch! n) (let ((k (session--next-tick!))) (let up ((n n)) (when n (sn-tick! n k) (up (sn-parent n))))))
+(define (session--touch! n)                    ; and a helper with the call that started it: they share an entry
+  (let ((k (session--next-tick!)))
+    (for-each (lambda (c) (when (sn-is? c 'helper) (sn-tick! c k))) (sn-children n))
+    (let up ((n n)) (when n (sn-tick! n k) (up (sn-parent n))))))
 
 ;;;; Ranges of ids
 (define (ranges-add ranges first end)
@@ -177,7 +188,17 @@
     (for-each (lambda (c) (sn-parent! c n)) (sn-children n))
     (for-each (lambda (r) (when (< (agent-entry-id r) agent-tree--helpers) (hash-table-set! (source-by-row source) (agent-entry-id r) n))) rows)
     n))
-(define (session--said r) (let ((text (agent-entry-text r))) (if (and (agent-entry-is? r 'turn) (string=? (string-trim text) "")) "(no words)" text)))
+(define (session--said r)
+  (let ((text (agent-entry-text r)))
+    (cond ((and (agent-entry-is? r 'turn) (string=? (string-trim text) "")) "(no words)")
+          ((and (agent-entry-is? r 'note) (string=? text (agent-entry-label r))) "")      ; it says no more than its name
+          (else text))))
+;; What a call says of itself; of a file read or changed first which, for only some harnesses give a purpose too.
+(define (session--call-said r)
+  (let ((text (agent-entry-text r)) (files (agent-entry-files r)))
+    (if (and (member (agent-entry-does r) '("read" "edit")) (pair? files) (not (member text files)))
+        (let ((named (string-append (car files) (if (null? (cdr files)) "" (format #f " and ~a more" (length (cdr files))))))) (if (string-search-forward (car files) text 0) text (string-append named " · " text)))
+        text)))
 (define (session--starts? r) (or (agent-entry-is? r 'turn) (eq? (agent-entry-note r) 'task)))
 ;; ROWS, those of one prompt in order, as nodes: steps with their calls, notes and errors.
 (define (session--parts source rows)
@@ -185,8 +206,9 @@
     (define (below id kind) (filter (lambda (r) (agent-entry-is? r kind)) (reverse (hash-table-ref/default under id '()))))
     (define (call r)
       (let ((id (agent-entry-id r)))
-        (session--node 'call source r (cons r (below id 'result)) (agent-entry-text r)
-                       (map (lambda (h) (session--node 'helper source h (list h) (agent-entry-text h) '())) (below id 'agent)))))
+        (let ((helpers (below id 'agent)) (said (session--call-said r)))
+          (session--node 'call source r (cons r (below id 'result)) said      ; the call says shortly what its only helper is for
+                         (map (lambda (h) (session--node 'helper source h (list h) (if (and (null? (cdr helpers)) (not (string=? said ""))) said (agent-entry-text h)) '())) helpers)))))
     (define (close-step!)
       (when (pair? step)
         (let* ((rs (reverse step)) (said (find (lambda (r) (agent-entry-is? r 'message)) rs)))
@@ -444,10 +466,13 @@
 ;; All that N says, or its beginning until the rest is here.
 (define (sn-whole n) (if (and (sn-row n) (agent-entry-more? (sn-row n))) (or (entry-get (sn-entry n) 'text) (sn-text n)) (sn-text n)))
 ;; What came back of a call, or its beginning.
-(define (sn-output n)
-  (let ((out (entry-get (sn-entry n) 'output))) (if out (vector-ref out 0) (string-join (map agent-entry-text (cdr (sn-rows n))) "\n"))))
-(define (sn-says-back n)                      ; the same without asking for it
-  (let ((out (entry-get (sn--entry n) 'output))) (if out (vector-ref out 0) (string-join (map agent-entry-text (cdr (sn-rows n))) "\n"))))
+(define (sn-output n) (session--came-back n (sn-entry n)))
+(define (session--came-back n e)
+  (let ((out (entry-get e 'output)))
+    (cond (out (vector-ref out 0))
+          ((and (pair? e) (string=? (sn-does n) "helper")) "")      ; only that it started
+          (else (string-join (map agent-entry-text (cdr (sn-rows n))) "\n")))))
+(define (sn-says-back n) (session--came-back n (sn--entry n)))      ; the same without asking for it
 (define (sn-exit n) (let ((out (entry-get (sn-entry n) 'output))) (and out (vector-ref out 1))))
 ;; The words of N that are here already, for a search: nothing is asked for.
 (define (sn-says n)

@@ -1364,7 +1364,9 @@ CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was
   const prev = w.prev.find(x => E.buffers.includes(x) && x !== w.buffer) || Ed.otherBuffer();
   const left = w.buffer;
   Ed.setWindowBuffer(prev);
-  w.prev = w.prev.filter(x => x !== left); // quitting that one too does not bring this back
+  // Quitting that one too does not bring this back, not even where the window has shown nothing before it.
+  w.prev = w.prev.filter(x => x !== left);
+  if (left !== prev) Ed.buryBuffer(left);
   return false;
 });
 for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode', 'special-mode', 'text-mode'])

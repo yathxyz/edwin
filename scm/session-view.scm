@@ -284,7 +284,10 @@
 (define (around-word text at room)
   (if (< at (- room 12)) text
       (let ((start (max 14 (quotient room 3))) (from (- at 12)))
-        (if (<= from (+ start 3)) text (string-append (substring text 0 start) " … " (substring text from (string-length text)))))))
+        ;; Between words, where one ends near enough.
+        (define (space i end by) (cond ((= i end) #f) ((char=? (string-ref text i) #\space) i) (else (space (+ i by) end by))))
+        (let ((start (or (space start (- start 10) -1) start)) (from (cond ((space from at 1) => (lambda (i) (+ i 1))) (else from))))
+          (if (<= from (+ start 3)) text (string-append (substring text 0 start) " … " (substring text from (string-length text))))))))
 (define (session--words query) (search-first--values (search-first--terms query) 'word 'file))
 ;; Mark the words searched for where they are seen.
 (define (session--paint s)
@@ -306,11 +309,6 @@
     (ss-forced! s path) (ss-local! s 'target n)
     (ss-render! s n)
     (when (and (not (default-object? keep?)) keep?) (session--settle! s))))
-
-;; The same for a view that goes along with another one: when N has a line there, point goes to it and nothing is drawn.
-(define (ss-point! s n)
-  (let ((i (ss-line-in (ss-items s) n)))
-    (if i (with-current-buffer (ss-buffer s) (session--to-item! s i #f)) (ss-reveal! s n))))
 
 ;;;; Search: words in any order in everything a node says, outputs too, and the filters of Search first (search.scm)
 (define (session-matches query)
@@ -562,16 +560,25 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-last #!optional n) "The end, or line N (G)." (interactive "P") (session--leave!)
   (if (number? n) (session--line n) (session--go (last (filter si-stop? (ss-items (session-here)))))) #f)
 (define-command (session-reread) "Read this session again (gr)." (interactive)
-  (let* ((s (session-here)) (n (ss-node-at s)) (key (and n (sn-key n))) (source (session--main-source)))
+  (let* ((s (session-here)) (way (let ((n (ss-node-at s))) (if n (map sn-key (sn-path n)) '()))) (source (session--main-source)))
     (session--fresh! source)
     (source-read-prompts source (source-read-now source) (lambda () (session--took-in! source)))
-    (ss-render! s (and key (session-node key)))
+    ;; Down to where they were, reading on the way.
+    (ss-render! s (fold-left (lambda (at key)
+                               (when (and at (not (sn-read? at))) (sn-read! at))
+                               (or (session-node key) at))
+                             #f way))
     (session--read-more source))
   #f)
 (define-command (session-no-insert) "Say how to write to the agent (i)." (interactive) (user-error "This is a record; P writes to the agent"))
 
 ;;;; Opening a session, its views at the same place, and back again
-(define session-first-view 7)                 ; Combined; M-1 … M-7 show the others
+(define session-first-view 7)                 ; the list with the entry beside it; session-show-1 … 6 show the others
+(defvar session-panes 'last "How many panes a session opens with, 1 or 2; any other value: as you left it (p).")
+(defvar session-beside 'last "What a session opens with beside its list, entry, time or context; any other value: as you left it (t, c).")
+(define-command (session-panes-toggle) "One pane or two, now and for the next sessions (p)." (interactive) (require 'session-combined) (combined--panes!) #f)
+(define-command (session-time-line) "Show beside the list what ran when, or the entry again (t)." (interactive) (require 'session-combined) (combined--beside! 5) #f)
+(define-command (session-what-it-knows) "Show beside the list what your next prompt is sent with, or the entry again (c)." (interactive) (require 'session-combined) (combined--beside! 6) #f)
 (define (session-shown) (if session--now (session--view-shown session--now) 0))
 (define session--files '((2 . session-sections) (3 . session-panes) (4 . session-search) (5 . session-timeline) (6 . session-context) (7 . session-combined)))      ; loaded when first shown
 (define (session--view-numbered k)
@@ -641,10 +648,11 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
         (session--view-shown! session--now 1)))
   (session-show k))
 (define-command (session-quit) "Back to where this session was opened from (q)." (interactive)
-  (let* ((s (session-here)) (from (session-from (ss-model s))) (stop (session-view-stop (ss-view s))))
-    (session--place! (ss-model s) (ss-node-at s))
-    (when stop (stop s))
-    (if (and from (memq from (buffer-list))) (switch-to-buffer from) (agent-sessions)))
+  (let* ((s (session-here)) (from (session-from (ss-model s))) (stop (session-view-stop (ss-view s))) (host (and (eqv? (session-shown) 7) (ss-local s 'host))))
+    (cond (host (panes--back! host))          ; it stands beside the list
+          (else (session--place! (ss-model s) (ss-node-at s))
+                (when stop (stop s))
+                (if (and from (memq from (buffer-list))) (switch-to-buffer from) (agent-sessions)))))
   #f)
 ;; Tell the view when point went to another node, what is known of it is more, or the words to mark are others.
 (define (session--follow)
@@ -666,7 +674,9 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 ;;;; Going on while the agent works
 ;; Something came to the session M: what is seen of it is drawn again, and who stood at the end goes on standing there.
 (define (session--came! m new?)
-  (for-each (lambda (s) (when (pair? (ss-windows s)) (session--redraw! s new?))) (session--states-of m)))
+  (for-each (lambda (s) (when (ss-seen? s) (session--redraw! s new?))) (session--states-of m)))
+;; Whether S is in a window, or what is read of it.
+(define (ss-seen? s) (or (pair? (ss-windows s)) (let ((reader (ss-local s 'reader))) (and reader (any (lambda (w) (eq? (window-buffer w) reader)) (window-list))))))
 (define (session--redraw! s new?)
   (let* ((stops (filter si-stop? (ss-items s))) (at-end? (and new? (pair? stops) (eq? (ss-item-at s) (last stops)))))
     (ss-render! s)
@@ -685,7 +695,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (set! sessions (filter (lambda (m) (or (pair? (session--states-of m)) (and (= (session--view-shown m) 1) (begin (set! session--now m) (find (lambda (t) (session--source-for (agent-tree--agent t))) (agent-tree--trees)))))) sessions))
   (if (null? sessions) (begin (cancel-timer session--timer) (set! session--timer #f))
       (for-each (lambda (m)
-                  (when (any (lambda (s) (pair? (ss-windows s))) (session--states-of m))
+                  (when (any ss-seen? (session--states-of m))
                     (session-poll! m)
                     (when (and (= 0 (modulo session--beats 4)) (let ((kids (sn-children (session-root)))) (and (pair? kids) (sn-busy? (last kids))))) (session--came! m #f))))      ; how long it has run
                 sessions)))
@@ -703,11 +713,12 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
     (session-next "next entry" "C-j" "] ]") (session-previous "previous entry" "C-k" "[ [") (session-forward "next of the same level" "g j") (session-backward "previous of the same level" "g k") (session-up "up" "g h")
     (session-next-prompt "your next prompt" "] q") (session-previous-prompt "your previous prompt" "[ q") (session-next-error "next failure" "] e") (session-previous-error "previous failure" "[ e")
     (session-next-edit "next edit" "] d") (session-previous-edit "previous edit" "[ d") (session-first "the start" "g g") (session-last "the end" "G")
+    (session-panes-toggle "one pane or two" "p") (session-time-line "the time line beside the list, or the entry again" "t") (session-what-it-knows "the context beside the list, or the entry again" "c")
     (session-reread "read it again" "g r") (session-quit "back to where this was opened from" "q") (session-help "these keys" "?")))
 (define session--query-help "In a search: words in any order, in all that was said, run and answered; -word for not. is:failed, is:edit, is:run, is:read,\nis:said, is:you, is:helper, is:running keep one kind; file:NAME what touched a file; in:helper what helpers did.")
 (define-command (session-help) "Show the keys (?)." (interactive)
   (agent-tree--show "*Agent Keys*"
-                    (string-append (session-view-title (ss-view (session-here))) "\n" (session-view-idea (ss-view (session-here))) "\n\n" (session-view-keys (ss-view (session-here))) "\nM-1 tree · M-2 sections · M-3 two panes · M-4 search first · M-5 time line · M-6 context · M-7 combined\n\n"
+                    (string-append (session-view-title (ss-view (session-here))) "\n" (session-view-idea (ss-view (session-here))) "\n\n" (session-view-keys (ss-view (session-here))) "\n\n"
                                    (apply string-append (map (lambda (e) (string-append (string-pad-right (string-join (map (lambda (k) (string-replace k " " "")) (cddr e)) "  ") 14) (cadr e) "\n")) session--keys))
                                    "\n" session--query-help "\n")
                     special-mode) #f)
@@ -718,16 +729,12 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
           session--keys)
 (for-each (lambda (key) (evil-define-key 'normal 'session-view-mode key 'session-no-insert)) '("i" "I" "a" "A" "o" "O" "R"))
 (evil-define-key 'visual 'session-view-mode "y" 'evil-yank "h" 'evil-backward-char "l" 'evil-forward-char)
-(define-command (session-show-1) "The tree (M-1)." (interactive) (session--switch 1))
-(define-command (session-show-2) "Sections: what came of each prompt, by kind (M-2)." (interactive) (session--switch 2))
-(define-command (session-show-3) "Two panes: every entry, and beside it the whole of it (M-3)." (interactive) (session--switch 3))
-(define-command (session-show-4) "Search first: only what matches (M-4)." (interactive) (session--switch 4))
-(define-command (session-show-5) "Time line: what ran when (M-5)." (interactive) (session--switch 5))
-(define-command (session-show-6) "Context: what your next prompt is sent with (M-6)." (interactive) (session--switch 6))
-(define-command (session-show-7) "Combined: prompts, what came of them, and the entry beside them (M-7)." (interactive) (session--switch 7))
-(for-each (lambda (k)
-            (let ((c (symbol-append 'session-show- (string->symbol (number->string k)))) (key (string-append "M-" (number->string k))))
-              (set-command-cooperative! c) (put c 'evil-repeat 'abort)
-              (for-each (lambda (mode) (evil-define-key 'normal mode key c)) '(session-view-mode agent-tree-mode))))
-          '(1 2 3 4 5 6 7))
+(define-command (session-show-1) "The tree." (interactive) (session--switch 1))
+(define-command (session-show-2) "Sections: what came of each prompt, by kind." (interactive) (session--switch 2))
+(define-command (session-show-3) "Two panes: every entry, and beside it the whole of it." (interactive) (session--switch 3))
+(define-command (session-show-4) "Search first: only what matches." (interactive) (session--switch 4))
+(define-command (session-show-5) "Time line: what ran when." (interactive) (session--switch 5))
+(define-command (session-show-6) "Context: what your next prompt is sent with." (interactive) (session--switch 6))
+(define-command (session-show-7) "The list of prompts, what came of them, and the entry beside them." (interactive) (session--switch 7))
+(for-each (lambda (k) (let ((c (symbol-append 'session-show- (string->symbol (number->string k))))) (set-command-cooperative! c) (put c 'evil-repeat 'abort))) '(1 2 3 4 5 6 7))
 (provide 'session-view)

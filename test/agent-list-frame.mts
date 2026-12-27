@@ -12,11 +12,16 @@ export const LIST = 'name:*Agent Sessions*', ROWS = 'name: *Agent Session Rows*'
 export const refused = async (f: () => unknown, re: RegExp) => assert.rejects(async () => { await f(); }, re);
 let probes = 0;
 
-export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void) {
+/** t.after, but the test, which the runner holds until the file ends, lets go of FN and the whole editor it knows. */
+export function after(t: TestContext, fn: () => unknown) {
+  let once: (() => unknown) | undefined = fn;
+  t.after(async () => { const run = once!; once = undefined; await run(); });
+}
+export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void, cols = 200) {
   const fake = await new FakeAgentHub().start(); fill(fake);
   const ctx = freshFrame(mode), { Ed, L, EdSchemeDev: dev } = ctx as Runtime, E = Ed.E;
   Ed.boot({ host: (ctx as Runtime).EdHost });
-  Ed.makeFrame(null, { backend: { size: () => ({ cols: 200, rows: 40 }), draw() {} } });
+  Ed.makeFrame(null, { backend: { size: () => ({ cols, rows: 40 }), draw() {} } });
   Ed.installAgentSessions(true);
   const FrameError = vm.runInContext('Error', ctx), buffers = new Map<string, Runtime>(), kills = new Set<(id: string) => void>();
   const updateLocals = (id: string, locals: Record<string, unknown>) => {
@@ -63,7 +68,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
   };
   const killed = Ed.hooks.bufferKilled;
   Ed.hooks.bufferKilled = (b: Runtime) => { if (buffers.get(String(b.id)) === b) { buffers.delete(String(b.id)); for (const fn of kills) fn(String(b.id)); } killed?.(b); };
-  t.after(async () => { owner.stop(); await fake.stop(); });
+  after(t, async () => { owner.stop(); await fake.stop(); });
   const settle = async () => { for (let i = 0; i < 3; i++) { do { await Ed.whenIdle(); await owner.listJob; await new Promise(r => setTimeout(r, 0)); } while (waiting); } };
   const list = () => E.buffers.find((b: Runtime) => Ed.agentSessions.isList(b));
   const lines = () => list().text.split('\n') as string[];
