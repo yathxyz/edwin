@@ -1247,6 +1247,13 @@ test('the : line takes a bracket or a quote as typed: no other half is put after
     await keys(': f ( DEL'); assert.equal(E.minibuf!.text, 'f'); await keys('C-g');
   } finally { ev('(set! electric-pair-enabled #f)'); }
 });
+const paired = (name: string, rows: [string, string, string][]) => test(name, async () => {
+  ev('(set! electric-pair-enabled #t)');
+  try { for (const row of rows) assert.equal((await run(row))[0], row[2], row[1]); } finally { ev('(set! electric-pair-enabled #f)'); }
+});
+paired('a search takes a bracket or a quote as typed', [
+  ['‸a (b()⏎', '/ ( RET', 'a ‸(b()⏎'], ['b( b‸()⏎', '? ( RET', 'b‸( b()⏎'], ['‸a (b()⏎', 'd / ( RET', '‸(b()⏎'], ['‸a "b""⏎', '/ " RET', 'a ‸"b""⏎'],
+]);
 test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
   await run(['‸ab⏎cd⏎', 'x', '']);
   E.registers = { a: { text: 'xiz\x1b@a', type: 'char' } };
