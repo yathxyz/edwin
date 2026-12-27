@@ -83,17 +83,29 @@ function query(a: Agent, q: SchemeValue): Wire {
 function mailbox(a: Agent): string {
   return a.agent === undefined ? a.id : signal('user-error', `${a.name} cannot be reached: Workbench knows it only from its files, not as a running agent`) as never;
 }
+/* END is the entry it says it ends with. */
+function contextOf(page: Wire, a: Agent, end = page.last as Wire | undefined): SchemeValue {
+  const { tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
+  const says = end && line(end.summary), name = end && line(end.label);
+  return [text(page.revision), end ? end.kind === 'tool' && says ? `${name}: ${says}` : says || name! : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
+    tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
+    new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
+    c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
+    d ? [typeof d.text === 'string' ? d.text : '', d.cut === true, number(d.files) || 0] : false,
+    fork!.possible === true || line(fork!.reason) || 'Workbench gives no reason'];
+}
 async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
   if (q !== intern('messages')) {
     const { whole, ...asked } = query(a, q);
     if (asked.entry !== undefined) return entryOf(await api().call('agent-tree-entry', [a.id, asked, whole === true]) as Wire, a);
+    if (asked.context !== undefined) return contextOf(await api().call('agent-context', [a.id, asked]) as Wire, a);
     return pageOf(await api().call('agent-tree', [a.id, asked]) as Wire, a);
   }
   const r = await api().call('agent-messages', [mailbox(a)]) as Wire;
   return [r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
 }
 const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL HARNESS CAN DID LACKS) RESET? NOTICE), TRAIL a list of (NAME . AGENT), CAN of (WHAT . #t or why not), LACKS of (WHAT . WHY)';
-Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
+Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
   const a = agentOf(x); return later(() => read(a, q), fn);
@@ -125,17 +137,10 @@ Ed.blockingEditorPrimitive('agent-read-records', 'AGENT REVISION ID', 'The store
 Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is what was said or done last in it, in words, or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
   async ([x, revision, id, after, limit]: SchemeValue[]) => {
     const a = agentOf(x), rows = async (after: number | false, limit: SchemeValue) => await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: after || undefined, limit: number(limit) }]) as Wire;
-    const page = await rows(number(after), limit), { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
+    const page = await rows(number(after), limit), last = page.last as Wire | undefined;
     // The last entry is often the output of a tool: what the agent did is the call.
     const deed = (xs: unknown) => objects(xs).findLast(n => /^(?:turn|message|tool)$/.test(String(n.kind)));
-    const end = last && (deed([last]) ?? deed((await rows(Math.max(0, (number(last.id) || 0) - 64), 64)).nodes) ?? last);
-    const says = end && line(end.summary), name = end && line(end.label);
-    return [text(page.revision), end ? end.kind === 'tool' && says ? `${name}: ${says}` : says || name! : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
-      tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
-      new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
-      c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
-      d ? [typeof d.text === 'string' ? d.text : '', d.cut === true, number(d.files) || 0] : false,
-      fork!.possible === true || line(fork!.reason) || 'Workbench gives no reason'];
+    return contextOf(page, a, last && (deed([last]) ?? deed((await rows(Math.max(0, (number(last.id) || 0) - 64), 64)).nodes) ?? last));
   });
 L.D('agent-name', 'AGENT', 'What AGENT is called.', ([x]: SchemeValue[]) => agentOf(x).name);
 L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: SchemeValue[]) => { const p = agentOf(a), q = agentOf(b); return p.id === q.id && p.agent === q.agent; });

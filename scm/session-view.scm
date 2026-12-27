@@ -128,8 +128,6 @@
 (define span agent-tree--span)
 (define count-of agent-tree--count)
 (define (tokens n) (if (< n 1000) (number->string n) (string-append (number->string (quotient (+ n 500) 1000)) "k")))
-;; "Read 6 files, searched 2 times, ran 1 command  14s", from the call nodes.
-(define (calls-sum calls) (if (null? calls) "" (agent-tree--sum (map sn-row calls))))
 ;; At most MOST lines of TEXT, taken as it is, then how many more there are.
 (define (excerpt width depth text face most)
   (let* ((lines (if (string=? (string-trim text) "") '() (flow width (list (pad depth)) (string-trim-right text) face #t))) (n (length lines)))
@@ -167,7 +165,8 @@
                (let ((d (vector-ref c 3))) (if (string=? d "") '() (string-split-lines (string-trim-right d)))))))
 ;; A call opened in a list: what it was given and the beginning of what came back, of a failed one from what went wrong on.
 (define (call-detail-lines n width depth)
-  (append (call-given-lines n width depth 40)
+  (append (let ((given (call-given-lines n width depth 40)))      ; without what its own line says
+            (if (and (pair? given) (member (string-trim (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) (car given)))) (list (sn-text n) (string-append "$ " (sn-text n))))) (cdr given) given))
           (cond ((sn-failed? n) (let ((lines (call-complaint n))) (append (excerpt width depth (string-trim (car lines)) 'session-bad 4) (excerpt width depth (string-join (cdr lines) "\n") 'session-out 12))))
                 ((session--edit? n) '())
                 (else (excerpt width depth (sn-output n) 'session-out 12)))))
@@ -186,9 +185,8 @@
 (define (ss-item-in items n) (find (lambda (i) (eq? (si-node i) n)) items))
 (define (ss-item-of s n) (ss-item-in (ss-items s) n))
 ;; The item among ITEMS that shows N: its own, or the first in it of a step or call that has none, or that of the innermost node around it.
-(define (ss-shown-in items n)
-  (define (down n) (or (ss-item-in items n) (and (sn-is? n 'step 'call) (any down (sn-children n)))))
-  (let up ((n n)) (and n (or (down n) (up (sn-parent n))))))
+(define (ss-line-in items n) (or (ss-item-in items n) (and (sn-is? n 'step 'call) (any (lambda (c) (ss-line-in items c)) (sn-children n)))))
+(define (ss-shown-in items n) (let up ((n n)) (and n (or (ss-line-in items n) (up (sn-parent n))))))
 (define (ss-shown s n) (ss-shown-in (ss-items s) n))
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
@@ -197,23 +195,36 @@
   (with-current-buffer (ss-buffer s)
     (let* ((to (and (not (default-object? to)) to))
            (items (let draw ((columns (agent-tree-columns)) (again? #t))
-                    (let* ((width (max 30 (- columns (if (< columns 60) 1 2)))) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
+                    (let* ((width (let ((held (ss-local s 'width)) (most (max 30 (- columns (if (< columns 60) 1 2)))))      ; one that nearly fills the window stays, or all lines would be made anew
+                                    (if (and held (< held columns) (>= held (- most 3))) held most)))
+                           (kept (ss-local! s 'width width)) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
                       (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
                       (let ((now (agent-tree-columns))) (if (and again? (<= now width)) (draw now #f) items))))))     ; more digits in the line numbers
       (ss-items! s items)
-      (when to
-        (let ((i (ss-shown s to)))
-          (when i
-            (goto-char (session--start (si-key i)))
-            (when (ss-hit? s to) (session--to-words! s i))
-            (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
-            (ss-see! s (session--start (si-key i)) (point)))))
+      (let ((i (and to (ss-shown s to)))) (when i (session--to-item! s i (ss-hit? s to))))
       (session--paint s)
       ((session-view-drawn (ss-view s)) s)
-      (agent-tree-status! (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
-                              (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
+      (session--line! s))
     (session--follow))
   #f)
+;; The mode line: TITLE, cut to half the room where it takes more, then of KEYS as many as there is room for, the last one always.
+(define (session--title! title keys)
+  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (cut title (max 10 (quotient (+ room 13) 2)))))
+    (let loop ((keys (reverse (cdr (reverse keys)))) (hint "") (room (- room (string-length title))))
+      (if (or (null? keys) (> (+ 3 (string-length (car keys))) room)) (agent-surface-title! title (string-append hint last-key))
+          (loop (cdr keys) (string-append hint (car keys) " · ") (- room 3 (string-length (car keys))))))))
+;; That of S. A view may set the local line-keys, which gives the keys worth naming now.
+(define (session--line! s)
+  (let ((status (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
+                    (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
+    (with-current-buffer (ss-buffer s)
+      (session--title! (string-join (filter (lambda (x) (not (string=? x ""))) (list (if (ss-local s 'host) "" (agent-tree--one-line (agent-name (session-main-agent (ss-model s))))) (if (ss-local s 'list?) "" (session-view-title (ss-view s))) status)) " · ")
+                       (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) => (lambda (host) (append '("q back") (let ((keys (ss-local host 'beside-keys))) (if keys (keys host) '())) '("TAB open" "? keys")))) (else '("RET open" "/ search" "q back" "? keys")))))))
+(define (session--to-item! s i hit?)     ; point to the item I, seen in every window of S
+  (goto-char (session--start (si-key i)))
+  (when hit? (session--to-words! s i))
+  (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
+  (ss-see! s (session--start (si-key i)) (point)))
 ;; ITEMS with the day above the first prompt of each, when they are of several. A view that has them itself leaves them out.
 (define (session--with-days s items)
   (let ((before #f) (of (lambda (i) (and (= (si-depth i) 0) (sn-is? (si-node i) 'turn) (sn-start (si-node i)) (day (sn-start (si-node i)))))))
@@ -239,7 +250,7 @@
 ;; Scroll so that the line of AT, with up to three more under it, is seen in the windows of S, and what is from FROM on if
 ;; there is room. ROWS: how many a window will have. AGAIN? places it anew, with no empty rows under the end.
 (define (ss-see! s from at #!optional rows again?)
-  (let ((here (selected-window)) (line line-number-at-pos))
+  (let ((here (selected-window)) (buffer (current-buffer)) (line line-number-at-pos))
     (for-each
      (lambda (w)
        (unless (eq? w here) (select-window w))
@@ -250,7 +261,7 @@
            (when new
              (window-text-start (capture-buffer-edit-target) (save-excursion (goto-char (point-min)) (forward-line (- (max 1 (min from new (- end rows -1))) 1)) (point)))))))
      (ss-windows s))
-    (unless (eq? here (selected-window)) (select-window here))))
+    (unless (eq? here (selected-window)) (select-window here) (set-buffer buffer))))
 ;; What every view gets: under the hit the search is on, the words it was found by when its own lines do not have them;
 ;; and the place a fork would start, with all that the new session would not have dimmed.
 (define (session--marks s width items)
@@ -313,6 +324,11 @@
     (ss-forced! s path) (ss-local! s 'target n)
     (ss-render! s n)
     (when (and (not (default-object? keep?)) keep?) (session--settle! s))))
+
+;; The same for a view that goes along with another one: when N has a line there, point goes to it and nothing is drawn.
+(define (ss-point! s n)
+  (let ((i (ss-line-in (ss-items s) n)))
+    (if i (with-current-buffer (ss-buffer s) (session--to-item! s i #f)) (ss-reveal! s n))))
 
 ;;;; Search: words in any order in everything a node says, outputs too, and the filters of Search first (search.scm)
 (define (session-matches query)
@@ -458,8 +474,9 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   #f)
 (define-command (session-fork)
   "Show where a new session would start after the entry at point, and write its first prompt (F). ESC takes the mark away."
-  (interactive)
-  (let* ((s (session-here)) (n (session--node-here)) (row (begin (session--can! n 'fork) (session--last-row n))) (agent (sn-agent n)))
+  (interactive) (session--fork! (session-here) (session--node-here)))
+(define (session--fork! s n)
+  (let* ((row (begin (session--can! n 'fork) (session--last-row n))) (agent (sn-agent n)))
     (ss-fork! s n) (ss-render! s)
     (let ((mark (session--start "fork")))      ; the message takes the lower half
       (when mark (ss-see! s (with-current-buffer (ss-buffer s) (point)) mark (max 4 (- (quotient (window-row-count) 2) 3)))))
@@ -593,7 +610,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   (or (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now))
       (let* ((mode (symbol-append 'session- (session-view-name v) '-mode)) (b (agent-surface (string-append "*" (session-view-title v) ": " (cut (agent-tree--one-line (agent-name (session-agent))) 60) "*") mode))
              (s (ss--make session--now v b '() (make-string-hash-table) '() #f "" '() #f #f (make-equal-hash-table))))
-        (with-current-buffer b (setq-local session--state s))
+        (with-current-buffer b (setq-local session--state s) (setq-local display-line-numbers #f))
         (set! session--states (cons s session--states)) s)))
 (define (session--state-shown) (let ((v (session--view-numbered (session-shown)))) (and v (find (lambda (s) (eq? (ss-view s) v)) (session--states-of session--now)))))
 ;; The node the view that is shown now stands on.

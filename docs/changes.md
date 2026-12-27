@@ -1,5 +1,43 @@
 # Edwin release highlights
 
+## 0.37.0
+
+**A session of an agent**
+
+- RET on an agent opens its session in a new view: your prompts, each with what came of it, and beside them the whole entry point is on.
+  `p` changes between one pane and two, `t` shows the time line there and `c` the context, `/` keeps only what matches. The mode line
+  names the keys, `?` lists them all. How you leave it is how the next session opens; `session-panes` and `session-beside` in `init.scm`
+  fix it. The tree is `M-x session-show-1`.
+- Claude Code, omp and Codex look the same there: a call is named by what it did and to which file, whatever the tool is called, and a
+  thought is read with what it led to.
+- In a long session only the prompts are read at first. The rest comes when you open it, search for it or want to see it.
+
+**The tree of an agent**
+
+- What went wrong is shown whole, broken into lines, or the line says which key shows the rest. Only the lines that say what went wrong
+  are red. Titles, calls and output use the width of the window; what was said keeps to 100 columns.
+- S-TAB goes from only the prompts to their steps, down to the calls, and back to how it was at first.
+- Leaving a search with ESC or `C-g` closes what the search had opened.
+- While you write the first prompt of a fork, a line shows where the new session starts, and the window is named after that place.
+- `+` in Agent Context brings the counts up to date. `q` puts the buffer it leaves last.
+- An omp turn you interrupted is shown as stopped.
+
+**The prompt window**
+
+- It shows the last answer and your earlier prompts for Codex, too, also when Codex keeps the session in its background server. The one
+  session open in this folder is taken and named; where several could have asked, you choose (`M-i`).
+
+**Editing**
+
+- A search prompt takes a bracket or a quote as typed. It added the other half.
+- `o` and `O` with a count open each line below what was typed before, and `I`, `A` and `c` on a block type the same on every line, also
+  when Edwin adds the other half of a bracket.
+
+**Scheme**
+
+- A command that waits, for a prompt or an answer, could take the wrong value for a name that `let*` binds twice.
+- `kept-value` and `kept-value!` keep a small value for the next start.
+
 ## 0.36.0
 
 **Vim keys and Ex commands**
