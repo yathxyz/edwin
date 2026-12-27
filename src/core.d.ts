@@ -259,6 +259,8 @@ interface SchemeWeakTable extends Map<SchemeValue, SchemeValue> {}
 /* A compile-time scope: names to frame slots, macros, the parent scope. */
 interface SchemeScope {
   parent: SchemeScope | null;
+  /* the names bound before in the same frame, by the same let* */
+  before: SchemeScope | null;
   /* keys are identifiers (symbols and aliases) */
   names: Map<SchemeValue, number>;
   macros: Map<SchemeValue, SchemeMacro> | null;
