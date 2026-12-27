@@ -29,7 +29,7 @@
     (if (and (sn-is? n 'helper) (= 1 (length (filter (lambda (c) (sn-is? c 'turn)) kids))))
         (append-map (lambda (c) (if (sn-is? c 'turn) (sn-children c) (list c))) kids)
         kids)))
-(define panes--busy-sign (cons "◩" 'session-agent))
+(define panes--busy-sign (cons "◩" 'session-good))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
 (define (panes--lines n width depth fold #!optional title)
