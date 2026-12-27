@@ -440,6 +440,7 @@ function find(): Session | null {
     p = p.parent > 1 ? attempt(() => processOf(p!.parent)) : null;
     for (const h of [CLAUDE, OH_MY_PI, CODEX]) {
       const s = p && h.find(p, home);
+      if (s === false) Ed.message(`${h.name} keeps this session in its background server; start it with --no-daemon to see its answers here`);
       if (s !== null) return s || null;
     }
   }

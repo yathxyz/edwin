@@ -288,7 +288,10 @@
 (define (around-word text at room)
   (if (< at (- room 12)) text
       (let ((start (max 14 (quotient room 3))) (from (- at 12)))
-        (if (<= from (+ start 3)) text (string-append (substring text 0 start) " … " (substring text from (string-length text)))))))
+        ;; Between words, where one ends near enough.
+        (define (space i end by) (cond ((= i end) #f) ((char=? (string-ref text i) #\space) i) (else (space (+ i by) end by))))
+        (let ((start (or (space start (- start 10) -1) start)) (from (cond ((space from at 1) => (lambda (i) (+ i 1))) (else from))))
+          (if (<= from (+ start 3)) text (string-append (substring text 0 start) " … " (substring text from (string-length text))))))))
 (define (session--words query) (search-first--values (search-first--terms query) 'word 'file))
 ;; Mark the words searched for where they are seen.
 (define (session--paint s)
@@ -560,10 +563,14 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define-command (session-last #!optional n) "The end, or line N (G)." (interactive "P") (session--leave!)
   (if (number? n) (session--line n) (session--go (last (filter si-stop? (ss-items (session-here)))))) #f)
 (define-command (session-reread) "Read this session again (gr)." (interactive)
-  (let* ((s (session-here)) (n (ss-node-at s)) (key (and n (sn-key n))) (source (session--main-source)))
+  (let* ((s (session-here)) (way (let ((n (ss-node-at s))) (if n (map sn-key (sn-path n)) '()))) (source (session--main-source)))
     (session--fresh! source)
     (source-read-prompts source (source-read-now source) (lambda () (session--took-in! source)))
-    (ss-render! s (and key (session-node key)))
+    ;; Down to where they were, reading on the way.
+    (ss-render! s (fold-left (lambda (at key)
+                               (when (and at (not (sn-read? at))) (sn-read! at))
+                               (or (session-node key) at))
+                             #f way))
     (session--read-more source))
   #f)
 (define-command (session-no-insert) "Say how to write to the agent (i)." (interactive) (user-error "This is a record; P writes to the agent"))

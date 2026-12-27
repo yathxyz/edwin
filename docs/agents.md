@@ -131,7 +131,7 @@ started it; where that is no such agent, or outside Linux, the prompt opens alon
 is not shown.
 
 Codex keeps its sessions in a server in the background unless told not to, and then nothing says which session a window of it
-shows: the prompt opens alone. Start it with `codex --no-daemon` to have the answer beside the prompt there too. For a minute
+shows: the prompt opens alone, and the echo area says why. Start it with `codex --no-daemon` to have the answer beside the prompt there too. For a minute
 after `/new` or `/resume`, and beside a side conversation, Codex has more than one session open; Edwin then says that it cannot
 tell which one asked, and shows none.
 
