@@ -431,7 +431,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
      (map (lambda (l) (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l))
           (agent-prose (string-join (filter (lambda (s) (not (string=? s ""))) (list (agent-sessions--folder r) (ag-harness r) (ag-model r) (ag-host r) (ag-number r))) " · ") width #t))
      (list words)
-     (cond (asks? (let ((tool (if (string=? (more-of 1) "") "" (string-append (more-of 1) (if (string=? (more-of 2) "") "" ": ") (more-of 2)))))
+     (cond (asks? (let ((tool (if (or (string=? (more-of 1) "") (not (or (ag-permission? r) (string=? (more-of 0) "")))) "" (string-append (more-of 1) (if (string=? (more-of 2) "") "" ": ") (more-of 2)))))
                     (append (says (agent-sessions--some (more-of 0) (if (string=? tool "") (cdr said) "")))
                             (says tool #t)
                             (list (list (agent-sessions--quiet (if (ag-observed? r) "It is answered where the agent runs." "It is answered in the session: RET, then !")))))))
@@ -568,7 +568,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
 (define-command (agent-sessions-help)
   "Show the keys of the list in a window of its own (?)."
   (interactive)
-  (let ((before (window-list)))
+  (let ((before (window-list)) (rows (window-row-count)))
     (split-window-below)
     (select-window (find (lambda (w) (not (memq w before))) (window-list)))
     (agent-tree--show "*Agent List Keys*"
@@ -577,7 +577,9 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                        (apply string-append (map (lambda (k) (string-append (string-pad-right (string-join (map (lambda (key) (string-replace key " " "")) (cddr k)) "  ") 16) (cadr k) "\n")) (agent-sessions--keys-here)))
                        "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:birch the host.\n\n"
                        "● needs you   ✗ failed or stalled   ✓ finished   ✻ works   ◦ waits   ■ stopped   · idle or ended\n")
-                      agent-list-keys-mode))
+                      agent-list-keys-mode)
+    (setq-local display-line-numbers #f)
+    (resize-window (selected-window) 0 (- (min (- rows 6) (line-number-at-pos (point-max))) (window-row-count))))
   #f)
 (define-derived-mode agent-list-keys-mode special-mode "Keys")
 (define-command (agent-list-keys-quit) "Close the window of keys (q)." (interactive)
