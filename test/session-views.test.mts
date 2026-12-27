@@ -40,6 +40,15 @@ function work(tree: FakeTree) {
 for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: a session opens in Combined: the prompts with what came of each, and the whole entry beside them`, async t => {
     const s = await open(t, mode, tree => work(tree));
-    console.log(s.E.echo, s.shown(), '\n' + s.text(), '\n----\n' + s.reader());
+    const show = (what: string) => console.log('=== ' + what + ' · ' + s.E.echo + ' · ' + s.shown() + ' · here: ' + s.here() + '\n' + s.text() + '\n---- ' + '\n' + s.reader());
+    show('open');
+    await s.go('npm test'); show('at npm test');
+    await s.go('page.css'); show('at edit');
+    await s.go('What does'); await s.press('TAB'); show('older open');
+    await s.press(']', 'e'); show(']e');
+    await s.press('/', ...'header'); show('/header'); await s.press('RET'); await s.press('ESC'); show('ESC');
+    const tree = s.fake.trees?.get('o_x') ?? (s as any).tree;
+    for (const k of ['3', '4', '5', '1', '7']) { await s.press('M-' + k); show('M-' + k); }
+    await s.press('RET'); show('RET'); await s.press('q'); await s.press('q'); show('q');
   });
 }
