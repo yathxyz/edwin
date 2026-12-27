@@ -209,7 +209,7 @@
       ;; The first agent once there is one; from one that is gone from here to what it was under, else to its group.
       (when (member kept '(#f "none")) (let ((first (find (lambda (b) (vector? (vector-ref b 1))) blocks))) (when first (agent-sessions--go! (vector-ref first 0)))))
       (unless (or (not kept) (equal? kept (agent-tree-key)) (agent-tree-span kept)) (agent-sessions--go-near! kept records))
-      (agent-surface-title! (string-append "Agents by " (symbol->string (agent-sessions--by))) "SPC peek · RET open · / filter · ? keys")
+      (agent-surface-keys! (string-append "Agents by " (symbol->string (agent-sessions--by))) '("SPC peek" "RET open" "/ filter" "? keys"))
       (agent-sessions--beat-on!)))
   #f)
 (define (agent-sessions--usual-host records)
@@ -419,7 +419,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
       (agent-tree-draw!
        (if (vector? r) (list (cons (ag-key r) (agent-sessions-peek-lines r (and agent-sessions--peek-more (cdr agent-sessions--peek-more)) width)))
            (list (list "none" (list (agent-sessions--quiet "No agent on this line"))))))
-      (agent-surface-title! "Peek" (if (vector? r) "SPC close · P write to it · RET open" "SPC close")))))
+      (agent-surface-keys! "Peek" (if (vector? r) '("P write to it" "RET open" "SPC close") '("SPC close"))))))
 ;; The peek of R: MORE is what agent-row-more-later gave, a string saying why it gave nothing, or #f until it is there.
 (define (agent-sessions-peek-lines r more width)
   (define (more-of k) (if (vector? more) (vector-ref more k) ""))
