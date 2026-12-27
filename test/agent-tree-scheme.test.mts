@@ -405,7 +405,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('C-c', 'C-c');
     assert.equal(s.fake.forks.length, 1, 'one session'); assert.equal(forks().length, 2); assert.deepEqual(forks()[0].body, forks()[1].body, 'the same fork is asked for again');
     assert.deepEqual([forks()[0].path, forks()[0].body!.text], ['/v1/observed/o_x/fork', 'Prompt 2!']); assert.equal(tree.rows.find(r => r.key === forks()[0].body!.node)!.full, 'Prompt 2');
-    assert.equal(s.E.current.name, '*Agent Went another way*', s.E.echo); assert.match(s.text(), /Prompt 2!\n[^]*On it/); assert.match(s.E.echo, /asks before it acts.*list of agents$/);
+    assert.equal(s.E.current.name, '*Agent Went another way*', s.E.echo); assert.match(s.text(), /Prompt 2!\n[^]*On it/); assert.match(s.E.echo, /asks before it acts; C-c a ! answers it$/);
     await s.press('b');
     s.Ed.setWindowBuffer(s.Ed.getBuffer('*Agent Page work*')); tree.forks = 'it is on a branch that the session has left'; await s.press('F');
     assert.match(s.E.echo, /No fork from here: it is on a branch/);

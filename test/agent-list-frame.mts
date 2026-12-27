@@ -48,7 +48,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
       updateLocals(id, view.locals);
     },
   });
-  owner.token = () => fake.token;
+  owner.token = () => fake.token; owner.hubStatus = 'up'; owner.status = 'connected';
   owner.request = async (method, route, body, _beforeDispatch, dispatched) => {
     dispatched?.();
     const r = await fetch(`${fake.url}/v1/${route}`, { method, headers: { authorization: `Bearer ${fake.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -71,7 +71,12 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
   };
   const killed = Ed.hooks.bufferKilled;
   Ed.hooks.bufferKilled = (b: Runtime) => { if (buffers.get(String(b.id)) === b) { buffers.delete(String(b.id)); for (const fn of kills) fn(String(b.id)); } killed?.(b); };
-  after(t, async () => { owner.stop(); await fake.stop(); });
+  after(t, async () => {
+    const b = list(); if (b) L.call('kill-buffer', [b]);
+    owner.stop(); await fake.stop();
+    // One that beats on, or watches a message for ten minutes, would keep the process.
+    for (const timer of E.timers.values()) clearTimeout(timer);
+  });
   const settle = async () => { for (let i = 0; i < 3; i++) { do { await Ed.whenIdle(); await owner.listJob; await new Promise(r => setTimeout(r, 0)); } while (waiting); } };
   const list = () => E.buffers.find((b: Runtime) => Ed.agentSessions.isList(b));
   const lines = () => list().text.split('\n') as string[];

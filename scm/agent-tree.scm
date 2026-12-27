@@ -181,6 +181,13 @@
 
 ;;;; Words
 (define agent-tree--months '#("" "Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
+;; What a state is called and its face.
+(define agent-tree--states
+  '(("running" "running" . git-added) ("waiting_permission" "waiting for permission" . dired-mark) ("waiting_input" "waiting for an answer" . dired-mark)
+    ("background" "waiting on a process" . git-added) ("background_agents" "waiting on its helpers" . git-added)
+    ("done" "finished" . dired-dim) ("exited" "ended" . dired-dim) ("ended" "ended" . dired-dim) ("error" "failed" . ba-over)))
+(define (agent-state-words state)
+  (let ((known (assoc state agent-tree--states))) (or (and known (cdr known)) (cons (or state "") 'dired-dim))))
 (define (agent-tree--clock ms)
   (if (not ms) ""
       (let ((at (decode-wall-time (/ ms 1000) 'local)) (now (decode-wall-time (current-time) 'local)))
@@ -637,6 +644,13 @@
 ;; The id of N in the transcript; a helper stands by its call.
 (define (agent-tree--record-of t n) (if (agent-entry-is? n 'agent) (agent-entry-parent n) (agent-entry-id n)))
 
+;; The mode line: TITLE, cut to half the room where it takes more, then of KEYS as many as there is room for, the last one always.
+(define (agent-surface-keys! title keys)
+  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (agent-clip title (max 10 (quotient (+ room 13) 2)))))
+    (let loop ((keys (reverse (cdr (reverse keys)))) (hint "") (room (- room (string-length title))))
+      (if (or (null? keys) (> (+ 3 (string-length (car keys))) room)) (agent-surface-title! title (string-append hint last-key))
+          (loop (cdr keys) (string-append hint (car keys) " · ") (- room 3 (string-length (car keys))))))))
+
 ;;;; Keeping up
 (define agent-tree--timer #f)
 (define agent-tree--ticks 0)
@@ -775,7 +789,7 @@
         (let ((problems (if (null? (cdr sent)) "" (string-append "; not as before: " (string-join (cdr sent) ", ")))) (from (current-buffer)))
           (guard (e (#t (message "The new session started and is in the list of agents, but its history did not open: ~a~a" (condition/report-string e) problems)))
             (agent-history-open (car sent) from)
-            (message "The new session started. It asks before it acts; answer it from the list of agents~a" problems))))
+            (message "The new session started. It asks before it acts; C-c a ! answers it~a" problems))))
        (else
         (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
                (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))

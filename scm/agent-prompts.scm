@@ -36,30 +36,21 @@
 (define (agent-prompt--draft draft)
   (if draft draft (vector-ref (agent-prompt--record) 0)))
 
-;; Destinations this frame can name: open transcripts, then rows of the session list.
-(define (agent-prompt--rows)
-  (let* ((b (get-buffer "*Agent Sessions*")) (view (and b (agent-list b))))
-    (if view
-        (let loop ((from 0) (acc '()))
-          (let ((page (agent-rows (vector-ref view 0) from 64)))
-            (if (null? page) acc (loop (+ from (length page)) (append acc page)))))
-        '())))
+;; Destinations this frame can name: open transcripts, then the hub's own sessions in the list, each as (ID . HANDLE).
 (define (agent-prompt--destinations)
   (let* ((views (filter-map (lambda (b) (let ((v (agent-view b))) (and v (cons (vector-ref v 1) (vector-ref v 0)))))
                             (buffer-list)))
-         (rows (filter-map (lambda (r) (and (not (vector-ref r 3)) (not (assoc (vector-ref r 2) views))
-                                            (cons (vector-ref r 2) (vector-ref r 0))))
-                           (agent-prompt--rows))))
-    (append views rows)))
+         (b (get-buffer "*Agent Sessions*")) (lst (and b (agent-list b))))
+    (append views
+            (if lst
+                (filter-map (lambda (r) (and (not (ag-observed? r)) (not (assoc (ag-id r) views)) (cons (ag-id r) (agent-list-row lst (ag-key r)))))
+                            (vector->list (agent-list-records lst)))
+                '()))))
 ;; The session the current transcript or session list row shows, else a chosen one.
 (define (agent-prompt--target)
-  (let ((view (agent-view)) (lst (agent-list)))
+  (let ((view (agent-view)))
     (cond (view (vector-ref view 0))
-          (lst (let ((line (line-number-at-pos)))
-                 (let loop ((rows (agent-prompt--rows)))
-                   (cond ((null? rows) (user-error "No agent session on this line"))
-                         ((= (vector-ref (car rows) 1) line) (vector-ref (car rows) 0))
-                         (else (loop (cdr rows)))))))
+          ((agent-list) (car (agent-sessions--here)))
           (else (let ((choices (agent-prompt--destinations)))
                   (when (null? choices) (user-error "Open an agent session or the session list first"))
                   (cdr (agent-prompt--pick "Agent session: " choices car)))))))

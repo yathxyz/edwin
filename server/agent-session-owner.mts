@@ -55,7 +55,7 @@ const cursorOf = (n: unknown): number => {
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Error('Invalid agent journal cursor');
   return n;
 };
-const line = (x: unknown) => String(x ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+const line = (x: unknown) => String(x ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ');
 const modelOf = (options: unknown): string => {
   if (!Array.isArray(options)) return '';
   const option = options.find(o => o && (o.category === 'model' || o.id === 'model'));
@@ -68,16 +68,11 @@ const modelName = (value: unknown): string => {
 // The session list's data: frames lay it out (scm/agent-sessions.scm). Labels are one line of at most 256 units.
 const LIST = ' *Agent Session Rows*', LIST_ID = 'name:' + LIST;
 const label = (x: unknown) => line(x).slice(0, 256);
-/* What the signs of a row read (scm/agent-signs.scm): the last events of the agent as [AT, KIND], the oldest first, and
-   the state the hub says it is in. No words of the agent. */
+/* What the signs of a row read (scm/agent-signs.scm): the last events of the agent as [AT, KIND], the oldest first. No
+   words of the agent. */
 const EVENTS = new Set(['prompt', 'tool_start', 'tool_end', 'tool_fail', 'permission', 'question', 'turn_end', 'subagent_start', 'subagent_end']);
 const instant = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
-const workOf = (o: Json | undefined): Json => {
-  if (!o) return {};
-  const { tail, status } = o;
-  return { events: (Array.isArray(tail) ? tail.slice(-32) : []).filter((e: Json | null) => instant(e?.at) && EVENTS.has(e!.kind)).map((e: Json) => [e.at, e.kind]),
-    ...(typeof status?.state === 'string' ? { status: label(status.state), since: instant(status.since) ? status.since : 0 } : {}) };
-};
+const eventsOf = (o: Json | undefined) => (Array.isArray(o?.tail) ? o.tail.slice(-32) : []).filter((e: Json | null) => instant(e?.at) && EVENTS.has(e!.kind)).map((e: Json) => [e.at, e.kind]);
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
 const NUMBER = /^\d{1,15}$/, REVISION = /^[\x21-\x7e]{1,128}$/;
 const TREE_FIELDS: Record<string, RegExp> = {
@@ -132,6 +127,39 @@ const treePath = /^observed\/[A-Za-z0-9_-]{1,64}\/tree(?:\?[a-z]+=[A-Za-z0-9_.!~
 const epochRoute = /^sessions\/([A-Za-z0-9_-]+)\/epochs\/(\d+)(?:\/cancel|\?forget=true|\/prompt_receipts\/([A-Za-z0-9_-]{1,64}))$/;
 export const isAgentLoopback = (hostname: string) => hostname === 'localhost' || hostname === '[::1]' || hostname === '::1' || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 type AgentHubUrl = { protocol: string; hostname: string; origin: string; pathname: string; search?: string; hash?: string; username?: string; password?: string };
+
+/* Where an agent stands: the hub's word on a session that it runs and that ended, waits or failed, then Workbench's
+   (status), then what an older one reports. SINCE is when that began. */
+function standing(s: Json | undefined, o: Json | undefined): Json {
+  if (s) {
+    const since = s.updatedAt;
+    if (s.alive === false) return { state: 'ended', since };
+    if (s.acp?.pending?.length || /^waiting_/.test(s.state)) return { state: 'needs_you', since: s.acp?.pending?.[0]?.ts ?? since };
+    if (o?.pending) return { state: 'needs_you', since: o.pending.at ?? since };
+    if (s.state === 'error') return { state: 'failed', since, reason: s.acp?.last?.error?.message };
+    if (!o?.status) return { state: s.state === 'running' ? 'working' : s.state === 'done' || s.acp?.last ? 'turn_ended' : s.kind === 'acp' ? 'idle' : 'working', since };
+  }
+  if (o?.status) return { ...o.status, state: o.pending ? 'needs_you' : o.status.state };
+  if (o?.endedAt != null || o?.endReason || o?.state === 'exited') return { state: 'ended', since: o.endedAt ?? o.lastAt };
+  if (o?.pending || /^waiting_/.test(o?.state)) return { state: 'needs_you', since: o!.pending?.at ?? o!.lastAt };
+  const state = o?.state === 'background' ? 'waiting' : o?.state === 'done' ? 'turn_ended' : o?.state === 'error' ? 'failed' : o?.state === 'idle' ? 'idle' : 'working';
+  return { state, since: o?.lastAt, reason: state === 'waiting' ? (o!.background?.agentsOnly === true ? 'its helpers' : 'a process') : undefined };
+}
+const tool = (t: Json | undefined) => [t?.name ?? t?.tool, typeof t?.input === 'string' ? t.input : ''].filter(Boolean).join(': ');
+/* What the list shows of a session S of the hub, of what was reported about it (O), or of both, standing at AT. */
+function rowOf(at: Json, s: Json | undefined, o: Json | undefined): Json {
+  const ended = s ? s.alive === false : at.state === 'ended' || o?.endedAt != null, asks = s?.acp?.pending?.[0], wants = (asks ?? o?.pending)?.kind === 'permission', turnOver = at.state === 'done' || at.state === 'turn_ended' || at.state === 'unsaid' || at.state === 'idle';
+  return {
+    state: label(at.state), why: label(at.reason), place: Number.isInteger(at.place) ? at.place : 0, since: at.since || o?.lastAt || s?.updatedAt || 0, ended,
+    ask: label(asks?.title || wants && tool(o?.pending) || o?.pending?.message || tool(o?.pending)), permission: wants && !!(asks?.title || tool(o?.pending)),
+    doing: label(o?.doing || tool(o?.tool) || (s?.acp?.activity === 'none' ? '' : s?.acp?.activity)), said: label(o?.lastMessage),
+    // Its last turn is over and nobody has looked (the hub), or it says that it is done, or its record is not read yet.
+    unread: !!o?.lost || turnOver && (s?.state === 'done' || at.state === 'done' && !ended && !o?.parent),
+    number: label(o?.number ?? s?.number), name: label(s?.acp?.title || o?.title || o?.agentType || s?.sid || o?.harness), type: label(o?.agentType), task: label(o?.task),
+    project: label(o?.project || (s ? s.cwd : '')), folder: label(o?.repoRoot || o?.projectRoot || o?.cwd || s?.cwd), harness: label(o?.harness || s?.acp?.agent || s?.kind), host: label(s?.host ?? o?.host),
+    events: ended ? [] : eventsOf(o), end: label(o?.endReason), updated: Math.max(s?.updatedAt || 0, o?.lastAt || 0),
+  };
+}
 
 export function validateAgentHub(value: unknown, parse: (raw: string) => AgentHubUrl | null, isAbsolute: (path: string) => boolean): AgentHubConfig {
   const c = value as Partial<AgentHubConfig>;
@@ -534,25 +562,28 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
       const p = observed.get(o.parent);
       return p && joined(p) ? 's:' + p.wbSession : 'o:' + o.parent;
     };
-    const waitsOnAgents = (o: Json | undefined) => o?.state === 'background' && o.background?.agentsOnly === true;
     for (const o of observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
     for (const s of sessions.values()) {
       const o = linked.get(JSON.stringify([s.host, s.sid]));
       const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid), offline = !known.sessions.has(s.sid);
-      rows.push({ sid: s.sid, epoch: s.createdAt, state: offline ? 'offline' : label(s.state || (s.alive ? 'running' : 'ended')), harness: label(o?.harness || s.acp?.agent || s.kind),
+      rows.push({ ...rowOf(offline ? { state: 'offline', since: s.updatedAt } : standing(s, o), s, o), sid: s.sid, observed: o?.id, epoch: s.createdAt, parent: parent(o),
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
-          modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')), host: label(s.host), project: label(o?.project || s.cwd),
-        activity: offline ? '' : label([s.acp?.pending?.[0]?.title, s.acp?.activity === 'none' ? '' : s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — ')),
-        name: label(s.acp?.title || o?.title || s.sid), type: '', task: label(o?.task), parent: parent(o),
-        waiting: !offline && !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0,
-        ...(o ? { observed: o.id } : {}), ...(offline || s.alive === false ? {} : workOf(o)) });
+          modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')) });
     }
-    const over = (o: Json) => o.endedAt != null || !!o.endReason || o.state === 'exited';
-    for (const o of observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
-      project: label(o.project), activity: label(o.pending?.message || o.tool?.name || o.lastMessage),
-      name: label(o.title || o.agentType || o.harness), type: label(o.agentType), task: label(o.task), parent: parent(o), waiting: !!o.pending,
-      exited: over(o), updated: o.lastAt || 0, ...(over(o) ? {} : workOf(o)) });
+    for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), model: label(modelName(o.model)) });
     return rows;
+  }
+  /** What the list has no room for of the session SID of the hub, or else of the reported one ID. Only reads. */
+  async peek({ sid, id }: Json): Promise<Json> {
+    const known = this.known(), s = sid === undefined ? undefined : known.sessions.get(sid);
+    const o = s ? [...known.observed.values()].find(o => o.wbSession === s.sid && o.host === s.host) : known.observed.get(id);
+    if (!s && !o) throw new Error('That session is no longer listed');
+    const long = (x: unknown) => typeof x === 'string' ? x.slice(0, 4096) : x == null ? '' : JSON.stringify(x, null, 1).slice(0, 4096);
+    const about = { ask: long(o?.pending?.message || s?.acp?.pending?.[0]?.title), tool: label(o?.pending?.tool), input: long(o?.pending?.input),
+      doing: long(o?.doing || tool(o?.tool)), said: long(o?.lastMessage), error: long(s?.acp?.last?.error?.message), messages: [] };
+    if (s) return this.clean({ ...about, steerable: s.kind === 'acp' && s.alive !== false, reason: s.kind !== 'acp' ? 'it runs in a terminal of the hub' : s.alive === false ? 'it has ended' : '' });
+    return this.clean({ ...about, ...await this.request('GET', `observed/${sidOf(id)}/messages`).then(({ steerable, reason, messages }) => ({ steerable, reason, messages }),
+      e => ({ steerable: false, reason: `Workbench did not say whether messages reach it: ${e.message}` })) });
   }
   publish(name: string, mode: string, text: string, locals: Json, valid: () => boolean, patch?: TranscriptPatch): Promise<Published> {
     const id = 'name:' + name, previous = this.publications.get(id);
@@ -896,6 +927,7 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   cmd('agent-tree-text', a => hub.treeText(a[0], a[1]));
   cmd('agent-tree-entry', a => hub.treeEntry(a[0], a[1], a[2] === true));
   cmd('agent-context', a => hub.context(a[0], a[1]));
+  cmd('agent-peek', a => hub.peek(a[0]));
   cmd('agent-messages', a => hub.request('GET', `observed/${sidOf(a[0])}/messages`));
   cmd('agent-session-info', () => hub.request('GET', 'info'));
   cmd('agent-session-list', async () => (await hub.request('GET', 'sessions')).sessions.filter((s: Json) => s.kind === 'acp'));

@@ -1892,7 +1892,11 @@ interface EdApi {
   workbenchAgent?(id: string, name: string): SchemeValue;
   /** The reported session an AGENT or a list row names, and the helper in it that AGENT is. */
   agentOf?(x: SchemeValue): { id: string; agent?: string };
-  agentSurface: { show(b: EdBuffer, mode: string): SchemeValue };
+  agentSurface: {
+    show(b: EdBuffer, mode: string): SchemeValue;
+    /* the key of the block of B at the offset POS */
+    key(b: EdBuffer, pos: number): string | undefined;
+  };
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
     /* a draft's destination from a transcript VIEW handle, and the prompt to recall at its point */
@@ -1917,6 +1921,8 @@ interface EdApi {
     isRow(handle: SchemeValue): boolean;
     /* the session a list ROW stands for that is only reported to the hub */
     reported(row: SchemeValue): { id: string; name: string } | false;
+    /* what the owner knows of a list ROW's agent beyond the list */
+    more(row: SchemeValue): Promise<unknown>;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };

@@ -39,8 +39,8 @@ fn standalone_agent_hub_lists_follows_steers_and_redacts() {
     let _hub = fixture(&dir, "clean");
     let mut t = Pty::spawn(&dir, &["-nw"], &[]);
     t.ready().resize(118, 38);
-    t.keys_until("\x1bxagent-sessions\r", b"Agent Sessions");
-    t.wait_for(0, b"alpha");
+    t.keys_until("\x1bxagent-sessions\r", b"Agents by folder");
+    t.wait_for(0, b"to allow Review fixture");
     open(&mut t, "alpha", b"Initial transcript");
     t.keys_until("\x1bxagent-session-answer\r", b"Permission (1 Allow once");
     t.keys_until("1", b"Agent request answered");

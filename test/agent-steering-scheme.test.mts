@@ -34,7 +34,7 @@ async function setup(mode: 'direct' | 'gen', journal: Core[] = [controls()]) {
   // The session list, point on SID's row.
   const onRow = async (s = sid) => {
     Ed.feedKey('<cmd:agent-sessions>', true); await until(() => Ed.agentSessions.isList(E.current), 'the session list');
-    const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.startsWith(s + ' '));
+    const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.includes(` ${s} `));
     assert.ok(line >= 0, `${s} is listed`); list.pt = Ed.lineStartB(list, line + 1); return list;
   };
   return { ...f, sid, session, run, transcript, frame, keys, until, show, asking, sent, mini, onRow, echo: () => String(E.echo ?? '') };
@@ -60,13 +60,13 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.ok(!s.asking());
     await s.onRow(); await s.keys('c', true);
     await s.until(() => s.sent('cancel').length === 2, 'the cancel from the row');
-    await s.keys('D', true); await s.until(s.asking, 'the remove question');
+    s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question');
     assert.match(s.frame().prompt, new RegExp(`Remove ${s.sid} \\(createdAt ${s.session.createdAt}\\)`));
     await s.keys('n', true); assert.equal(s.sent('remove').length, 0); assert.match(s.echo(), /Not removed/);
-    await s.keys('D', true); await s.until(s.asking, 'the remove question');
+    s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question');
     // An injected y cannot answer: the question ends unanswered.
     s.Ed.feedKey('y'); await s.settle(); assert.equal(s.sent('remove').length, 0);
-    if (!s.asking()) { await s.keys('D', true); await s.until(s.asking, 'the remove question'); }
+    if (!s.asking()) { s.run('(agent-session-remove)').catch(() => {}); await s.until(s.asking, 'the remove question'); }
     await s.keys('y', true); await s.until(() => s.sent('remove').length === 1, 'the remove');
     assert.equal(E.mini, null);
     await s.stop();

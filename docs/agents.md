@@ -7,32 +7,66 @@ helpers at any depth. It reads their history as a tree and writes to them. The w
 
 ## The list
 
-`M-x agent-sessions` (`C-c a l`) lists the agents: who, state, project, what it is doing, host, harness and model.
-Lines do not wrap; a narrow window shows the first columns.
-Those waiting for an answer come first, ended ones last and mostly folded. Helpers stand under the agent that
-started them; TAB on their line shows all of them or only those at work.
+`M-x agent-sessions` (`C-c a l`) lists the agents. The line at the top counts those that need you, those finished for you to
+read and those that work. Each agent is one line: a sign, its number in Workbench, its title, how it stands and what matters now
+(the question it asks, what it runs, or the first words of what it made), and for how long. From 110 columns on the harness
+is there too, and the host where it is not the usual one.
+
+    3 need you · 1 finished, for you to read · 3 working
+
+    ~/garden
+    ● 11a Lay the beds out     Needs you · Which side gets the tomatoes?      3m
+    ✓ 13c Count the seeds      Finished, for you to read · There are 41 …    12m
+    ✻ 14d Water plan +2        Working · Reads the rain records               4m
+
+The agents stand in groups by folder, or by state (`s`; it is kept for the next start). In a group come first those that
+need you, then what is finished for you to read, then what works, then the latest. Of what is over only a few are shown and one line
+counts the others. Helpers are folded under the agent that started them, which shows how many there are; one that needs you is
+always shown.
+
+"Finished, for you to read" is said of an agent that ended its turn with nothing left to do and whose work you have not
+opened in Workbench. Opening it here, or looking at it, does not count as reading.
 
 | Key | |
 |---|---|
-| RET | open the agent: a session the hub runs as its transcript, any other as described below |
-| P | write a message to the agent on the line |
-| / | find an agent by name, task, type, project, host, harness or state and go to its line |
-| S | show or hide the sea |
-| M | stop or start all motion |
+| RET, `l` | open the agent: a session the hub runs as its transcript, any other as described below |
+| SPC | look at the agent at point in a small window that goes with point; again: close it |
+| `P` | write a message to it, also from that window |
+| TAB | open or close its helpers; on a heading fold the group; on "… 4 more" show them |
+| `s` / `e` | group by folder or state / show all that is over, or only the latest |
+| `]]` `[[`, `M-<down>` `M-<up>` | next, previous group |
+| `/` | show only the agents with every word typed, in title, folder, state or what matters now; ESC shows all again |
+| `c` / `a` / `r` | cancel its turn / start an agent / ask the hub again |
+| `S` / `M` | show or hide the sea / stop or start all motion |
+| `q`, `h` | go back |
+| `?` | all keys |
 
-The sea is the three rows above the list. Each agent that no other one started is a boat on it. The boat shows what the
-agent is at: `●` it thinks, `◩` a command of its runs, `◆` it waits for you, `◌` it waits for other work, `✗` its last
-turn failed, `✓` it is done, `·` it rests. Under a boat that works the water goes slowly up and down, also during a long
+In a filter `s:needs` looks only at the state, `a:codex` at the harness or kind, `n:seeds` at the name and `o:birch` at the host.
+
+The small window shows the whole title, folder, harness and host, then the whole question and how long it waits, what the
+agent does now, or its last answer; then what became of your last message, or why no message can reach it. Permission requests are not
+answered from the list: `C-c a !` answers those of sessions the hub runs, and any other is answered where the agent runs.
+`M-x agent-session-remove` ends and forgets a session the hub runs.
+
+`M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
+
+### What moves
+
+The three rows above the list are the sea. Each agent that no other one started and that is not over is a boat on it. The boat
+shows what the agent is at: `✻` it thinks, `◩` a command of its runs, `●` it needs you, `◦` it waits, `✗` it stalled or
+failed, `✓` its turn is over, `·` it rests. Under a boat that works the water goes slowly up and down, also during a long
 thought. It is rough where something just happened: a prompt, a call that began or ended, a question. All of this comes from
-what Workbench reports; nothing is made up. When nobody works, the water is flat. In a window of fewer than twelve rows
-there is no sea.
+what Workbench reports; nothing is made up. When nobody works, the water is flat. In a window with fewer than twelve rows there
+is no sea.
+
+In the list only the sign of an agent that works moves. Helpers hang on a branch under the agent that started them, and when
+something happens to one a light runs up its branch. From 140 columns on the line of an agent that works also has its last
+half minute: each cell is two seconds, higher where more happened, `✗` where a call failed.
 
 Edwin keeps for the next start whether you had the sea shown. To decide it in `init.scm`, write `(set! agent-sea? #f)` or
 `(set! agent-sea? #t)`. `(set! motion-moves? #f)` there stops everything that moves in Edwin, the signs of running jobs
 too; `M-x motion-toggle` does it for now. Nothing moves either while your system asks for reduced motion, or while
 the window or the page can not be seen.
-
-`M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
 
 ## A session
 
@@ -106,7 +140,7 @@ it is what came before the prompt. `F` there, or straight from the tree, writes 
 keeps just that, in a window titled `Fork after: ...` with what was said or done last before it; your own prompt is the
 draft. While that window is open, a line in the tree shows where the new session starts. Files are not put back, and the new
 session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
-it asks is answered from its row in the list. When no session can start from an entry, both say why. After a lost answer
+it asks `C-c a !` answers. When no session can start from an entry, both say why. After a lost answer
 send the same words again: until Edwin, or the daemon it is attached to, ends, that does not start a second session.
 
 ## Messages
