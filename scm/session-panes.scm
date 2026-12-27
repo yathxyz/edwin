@@ -205,6 +205,7 @@
         (let* ((columns (agent-tree-columns)) (width (max 30 (- columns 1))) (seeks (and n (null? words) (ss-local s 'seeks))) (raw (and n (ss-local s 'raw) (panes--raw-or-later s n width))))
           (ss-local! s 'reader-columns columns)
           (set! session--now (ss-model s))
+          (session--title! (if raw "Stored records" "Entry") (list "q back" "C-j next" "C-k previous" (if raw "r readable" "r raw") "? keys"))
           (agent-tree-draw! (list (cons (string-append (if raw "raw " "") (if n (sn-key n) "none")) (panes--mark (or raw ((or (ss-local s 'reads) panes--reads) s n width)) words))))
           ;; The reader stays where they are while more comes of the same entry.
           (unless (let ((at (list n words (and raw #t) (ss-local s 'reads) (and n (pair? (sn--entry n)))))) (or (equal? at (ss-local s 'read)) (begin (ss-local! s 'read at) #f)))
@@ -237,6 +238,7 @@
     (panes--fill! s)))
 (define (panes--fill! s)                      ; draw what stands beside the list, for the entry point is on
   (ss-local! s 'read #f)
+  (session--line! s)
   (when (panes--beside s)
     (let ((r (panes--right s)))
       (when r (ss-render! r) (set! session--now (ss-model s)))

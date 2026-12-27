@@ -90,9 +90,14 @@
 
 ;;;; One pane or two, and what is beside the list
 (define combined--views '((entry . #f) (time . 5) (context . 6)))
+(define (combined--keys s)                    ; for the mode line
+  (let ((shown (let ((r (panes--right s))) (and r (session-view-number (ss-view r))))))
+    (append (if (ss-local s 'narrowed) '("ESC all" "n next") '()) '("RET read" "/ narrow") (list (if (eqv? shown 5) "t entry" "t time line") (if (eqv? shown 6) "c entry" "c context"))
+            (cond ((ss-local s 'one?) '("p two panes")) ((ss-local s 'narrow) '()) (else '("p one pane"))) '("? keys"))))
 (define (combined--start! s)
   (let ((panes (if (memv session-panes '(1 2)) session-panes (kept-value "session-panes" 2))) (beside (if (assq session-beside combined--views) session-beside (kept-value "session-beside" 'entry))))
     (ss-local! s 'reader-mode 'session-combined-reader-mode) (ss-local! s 'seeks combined--seeks)
+    (ss-local! s 'list? #t) (ss-local! s 'line-keys combined--keys)
     (ss-local! s 'one? (eqv? panes 1))
     (ss-local! s 'beside (let ((v (assq beside combined--views))) (and v (cdr v))))
     (panes--split! s)))
@@ -111,7 +116,7 @@
              (unless (panes--window (ss-buffer s)) (panes--back! s))
              (ss-local! s 'one? #f) (kept-value! "session-panes" 2) (panes--split! s)
              (when (ss-local s 'narrow) (message "Two panes, where there is room for them"))))
-          (else (panes--back! s) (ss-local! s 'one? #t) (kept-value! "session-panes" 1) (panes--close! s) (ss-local! s 'right #f)))))
+          (else (panes--back! s) (ss-local! s 'one? #t) (kept-value! "session-panes" 1) (panes--close! s) (ss-local! s 'right #f) (session--line! s)))))
 (define (combined--keep-beside! s k)
   (ss-local! s 'beside k) (kept-value! "session-beside" (car (find (lambda (v) (eqv? (cdr v) k)) combined--views))))
 ;; Show the view K beside the list, or with one pane in its place; the entry again when it is there already, at the place point
