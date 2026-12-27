@@ -21,9 +21,11 @@ interface SessionFile { path: string; at: number; identity: string }
 interface Session { harness: Harness; id: string; cwd: string; files: SessionFile[]; next: Base | null; whole: boolean; paginated: boolean; begin: (() => Promise<void>) | null; rows: Row[]; from: number; end: number; wants: Map<string, number[]>; busy: Promise<unknown> | null; turns: Turn[] | null; __print(): string }
 interface Turn { key: number; at: number; text: string | false; rows: Row[]; aside: boolean; hidden: Set<string> }
 interface Base { thread_id: string; end_byte_offset: number }
+/* The sessions that could have asked, the newest first; SURE if there is one and it is the one. */
+interface Choices { found: { s: Session; at: number; title: string }[]; sure: boolean }
 /* A program that asks for prompts: AGENT is Workbench's word for it. FIND gives its session if the process P is that
-   program, null if it is not, and false if it is but its session cannot be told. */
-interface Harness { name: string; agent: string; find(p: Process, home: string): Session | null | false; step(record: Wire, id: string): { input?: string | Wire; output?: string } }
+   program, null if it is not, false if it is but its session cannot be told, and a function where it is one of several. */
+interface Harness { name: string; agent: string; find(p: Process, home: string): Session | null | false | (() => Promise<Choices>); step(record: Wire, id: string): { input?: string | Wire; output?: string } }
 
 /* ---------- a part of the file, on a worker ---------- */
 /* What a record of Codex tells of a call: what it was given (INPUT), what it gave (OUTPUT), or both. SAYS is what it is
@@ -374,7 +376,7 @@ function ompSession(p: Process, home: string): Session | null {
 }
 /* Codex holds the file of each session it runs open, .../sessions/YYYY/MM/DD/rollout-TIME-ID.jsonl, with _ID after it once
    the owner went back, and a lock by the name of each from the moment it begins. Where Codex runs its sessions in a server
-   apart from its windows, a window holds none and nothing tells which it shows. */
+   apart from its windows, a window holds none, and the server those of all windows. */
 const ROLLOUT = /\/sessions\/\d+\/\d+\/\d+\/rollout-[\dT-]+?-([\da-f]{8}-[\da-f-]{27})(?:_[\da-f-]+)?\.jsonl$/, LOCK = /\/thread-writer-locks\/([\da-f-]{36})\.lock$/;
 function codexOpen(p: Process): Map<string, string> {
   const out = new Map<string, string>(), all = open(p);
@@ -399,10 +401,49 @@ async function codexBase(s: Session, base: Base, at: number): Promise<SessionFil
   s.next = it.meta.history_base ?? null;
   return { path, at: at - base.end_byte_offset, identity: it.identity };
 }
-function codexSession(p: Process): Session | null | false {
-  if (p.name !== 'codex' && p.name !== '.codex-wrapped') return null;
+const isCodex = (p: Process) => p.name === 'codex' || p.name === '.codex-wrapped';
+const isHelper = (meta: Wire) => !!(meta.source?.subagent || meta.source?.internal);
+const codexIs = (id: string, path: string, meta: Wire) => ({ id, cwd: meta.cwd ?? '', files: path ? [{ path, at: 0, identity: '' }] : [], next: meta.history_base ?? null, paginated: meta.history_mode === 'paginated', whole: !path });
+/* The server in the background, from the note it keeps of itself; one left by a process that had this number before is not about this one. */
+function codexServer(home: string): Process | null {
+  const dir = `${globalThis.EdNativeHost.env('CODEX_HOME') || home + '/.codex'}/app-server-daemon`;
+  for (const name of ['daemon.pid', 'app-server.pid']) {
+    const it = attempt(() => JSON.parse(H.files!.readRegular(`${dir}/${name}`, 65536) ?? 'null')), p = Number.isInteger(it?.pid) ? attempt(() => processOf(it.pid)) : null;
+    if (p && isCodex(p) && String(it.processIdentity?.startTicks) === p.started) return p;
+  }
+  return null;
+}
+/* What the owner asked for first, from the head of the file. */
+async function codexTitle(s: Session): Promise<string> {
+  for (let n = 1 << 16; ; n *= 4) {
+    const part = await read(s.files[0], n, 0), first = part && (await parsing(s, part.bytes, 0)).rows.find(r => r.k === 'you' && !r.aside);
+    if (first?.k === 'you') return first.text.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 400);
+    if (!part || n >= PART || part.end >= part.size) return '';
+  }
+}
+/* The sessions the server holds open in the folder of its window P. Which of them P shows it does not say: there is no doubt
+   only where one has this folder, the folder of every other is known, and P was not told to work in another place. */
+function codexServed(p: Process, home: string): false | (() => Promise<Choices>) {
+  const server = codexServer(home), here = attempt(() => H.files!.truename(`/proc/${p.pid}/cwd`)), live = server && here ? codexOpen(server) : null;
+  if (!live?.size) return false;
+  return async () => {
+    const args = attempt(() => H.files!.readRegular(`/proc/${p.pid}/cmdline`, PART)), found: Choices['found'] = [];
+    let sure = !!args && !args.split('\0').some(a => /^(?:-C|--(?:cd|remote|worktree)(?:=|$))/.test(a));
+    for (const [id, path] of live) {
+      const meta = path ? (await codexMeta(path).catch(() => null))?.meta : null;
+      // One just begun has no file yet, so its folder is not known.
+      if (typeof meta?.cwd !== 'string') { sure = false; continue; }
+      if (isHelper(meta) || (attempt(() => H.files!.truename(meta.cwd)) ?? meta.cwd) !== here) continue;
+      const s = Object.assign(session(CODEX, '', '', ''), codexIs(id, path, meta));
+      found.push({ s, at: Date.parse(meta.timestamp) || 0, title: await codexTitle(s).catch(() => '') });
+    }
+    return { found: found.sort((a, b) => b.at - a.at), sure: sure && found.length === 1 };
+  };
+}
+function codexSession(p: Process, home: string): ReturnType<Harness['find']> {
+  if (!isCodex(p)) return null;
   const held = codexOpen(p);
-  if (!held.size) return false;
+  if (!held.size) return codexServed(p, home);
   const s = session(CODEX, held.size === 1 ? [...held.keys()][0] : '', '', '');
   s.whole = false;
   s.begin = async () => {
@@ -410,11 +451,10 @@ function codexSession(p: Process): Session | null | false {
     const own: { id: string; path: string; meta: Wire }[] = [];
     for (const [id, path] of codexOpen(p)) {
       const meta = path ? (await codexMeta(path))?.meta ?? {} : {};
-      if (!meta.source?.subagent && !meta.source?.internal) own.push({ id, path, meta });
+      if (!isHelper(meta)) own.push({ id, path, meta });
     }
     if (own.length !== 1) signal('user-error', 'Codex has more than one session open, and which of them asked cannot be told');
-    const [{ id, path, meta }] = own;
-    Object.assign(s, { id, cwd: meta.cwd ?? '', files: path ? [{ path, at: 0, identity: '' }] : [], next: meta.history_base ?? null, paginated: meta.history_mode === 'paginated', whole: !path });
+    Object.assign(s, codexIs(own[0].id, own[0].path, own[0].meta));
   };
   return s;
 }
@@ -433,25 +473,38 @@ function session(harness: Harness, id: string, cwd: string, path: string): Sessi
   const s: Session = { harness, id, cwd, files: path ? [{ path, at: 0, identity: '' }] : [], next: null, whole: !path, paginated: false, begin: null, rows: [], from: -1, end: -1, wants: new Map(), busy: null, turns: null, __print: () => '#<prompt-session>' };
   sessions.add(s); return s;
 }
-function find(): Session | null {
-  if (!H.files?.readRegularLines) return null;
+const alone = () => Ed.message('Codex keeps this session in its background server; start it with --no-daemon to see its answers here');
+let choices: (() => Promise<Choices>) | null = null;
+function find(): Session | boolean {
+  choices = null;
+  if (!H.files?.readRegularLines) return false;
   const home = H.dirs!.home;
   for (let p = attempt(() => processOf('self')), i = 0; p && i < 16; i++) {
     p = p.parent > 1 ? attempt(() => processOf(p!.parent)) : null;
     for (const h of [CLAUDE, OH_MY_PI, CODEX]) {
       const s = p && h.find(p, home);
-      if (s === false) Ed.message(`${h.name} keeps this session in its background server; start it with --no-daemon to see its answers here`);
-      if (s !== null) return s || null;
+      if (typeof s === 'function') { choices = s; return true; }
+      if (s === false) alone();
+      if (s !== null) return s;
     }
   }
-  return null;
+  return false;
 }
 
 /* ---------- for Scheme ---------- */
 const sessionOf = (x: SchemeValue): Session => sessions.has(x as object) ? x as unknown as Session : signal('wrong-type-argument', 'Expected a prompt session', x) as never;
 const turnOf = (s: Session, key: SchemeValue): Turn => turnsOf(s).find(t => t.key === key) ?? signal('user-error', 'No such prompt in this session') as never;
 const time = (n: number): SchemeValue => n || false;
-L.D('prompt-session', '', 'The session of Claude Code, omp or Codex this program was started from to edit a prompt, or #f.', () => find() as unknown as SchemeValue ?? false);
+L.D('prompt-session', '', 'The session of Claude Code, omp or Codex this program was started from to edit a prompt; #f without one, #t where prompt-session-choices-later has to say.', () => find() as unknown as SchemeValue);
+L.D('prompt-session-choices-later', 'FN', 'Look without waiting for the sessions that could have asked for the prompt, when prompt-session gave #t. FN gets a vector of #(SESSION AT TITLE), the newest first, AT or TITLE #f when not known, and whether the one there is asked for certain.', ([fn]: SchemeValue[]) => {
+  const give = L.toFn(fn), look = choices;
+  void (async () => {
+    const { found, sure } = await look!();
+    if (!found.length) alone();
+    Ed.deferCommand(() => { Ed.runTimer(() => { L.apply(give, [found.map(c => [c.s as unknown as SchemeValue, time(c.at), c.title || false]), sure]); }); });
+  })();
+  return false;
+});
 L.D('prompt-session-harness', 'SESSION', 'Whose session it is: Claude Code, omp or Codex.', ([x]: SchemeValue[]) => sessionOf(x).harness.name);
 L.D('prompt-session-agent', 'SESSION', 'SESSION as an agent of Workbench, for agent-tree-open, or #f where no Workbench is set up or SESSION has not begun.', ([x]: SchemeValue[]) => {
   const s = sessionOf(x), host = H.files!.readRegular('/proc/sys/kernel/hostname', 256)?.trim();
