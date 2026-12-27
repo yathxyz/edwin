@@ -160,6 +160,15 @@ for (const mode of ['direct', 'gen'] as const) {
     }
   });
 
+  test(`${mode}: the locals of a stop have no variable that is a macro there`, () => {
+    const S = setup(mode), live = session(S, `(let ((x 1) (y 2))
+      (define-syntax x (syntax-rules () ((_) 3))) (define a (x)) (break) (define x 4) (break) (list a x))`);
+    assert.deepEqual([...live.stop().locals], [['y', 2], ['a', 3]]);
+    assert.deepEqual([...live.stop().locals], [['x', 4], ['y', 2], ['a', 3]]);
+    const end = live.next();
+    assert.equal(end.done && S.write(end.value), '(3 4)');
+  });
+
   test(`${mode}: a live replay gives the names of a body the same slots without its transformers`, () => {
     const S = setup(mode);
     for (const define of ['define-syntax', 'define-macro']) {
