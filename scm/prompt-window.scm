@@ -1,5 +1,5 @@
-;;; The prompt window: beside the prompt being written for Claude Code or omp (Ctrl+G there), what the agent answered
-;;; last, or every prompt before this one and what came of each. The prompt keeps the cursor, and the pane is read and
+;;; The prompt window: beside the prompt being written for a coding agent (Ctrl+G there), what the agent answered last,
+;;; or every prompt before this one and what came of each. The prompt keeps the cursor, and the pane is read and
 ;;; quoted from there; it shows a session's own file and can change nothing. The host finds and reads the session
 ;;; (native/js/prompt-session.ts) and draws the blocks a face is made of (src/agent-tree.ts).
 
