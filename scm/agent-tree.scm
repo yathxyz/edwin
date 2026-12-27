@@ -181,6 +181,13 @@
 
 ;;;; Words
 (define agent-tree--months '#("" "Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
+;; What a state is called and its face.
+(define agent-tree--states
+  '(("running" "running" . git-added) ("waiting_permission" "waiting for permission" . dired-mark) ("waiting_input" "waiting for an answer" . dired-mark)
+    ("background" "waiting on a process" . git-added) ("background_agents" "waiting on its helpers" . git-added)
+    ("done" "finished" . dired-dim) ("exited" "ended" . dired-dim) ("ended" "ended" . dired-dim) ("error" "failed" . ba-over)))
+(define (agent-state-words state)
+  (let ((known (assoc state agent-tree--states))) (or (and known (cdr known)) (cons (or state "") 'dired-dim))))
 (define (agent-tree--clock ms)
   (if (not ms) ""
       (let ((at (decode-wall-time (/ ms 1000) 'local)) (now (decode-wall-time (current-time) 'local)))
@@ -775,7 +782,7 @@
         (let ((problems (if (null? (cdr sent)) "" (string-append "; not as before: " (string-join (cdr sent) ", ")))) (from (current-buffer)))
           (guard (e (#t (message "The new session started and is in the list of agents, but its history did not open: ~a~a" (condition/report-string e) problems)))
             (agent-history-open (car sent) from)
-            (message "The new session started. It asks before it acts; answer it from the list of agents~a" problems))))
+            (message "The new session started. It asks before it acts; C-c a ! answers it~a" problems))))
        (else
         (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
                (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))
