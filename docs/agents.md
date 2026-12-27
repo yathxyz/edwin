@@ -24,7 +24,9 @@ started them; TAB on their line shows all of them or only those at work.
 A turn is a prompt and all that followed. A step is one round of the agent's loop: what it said, and the calls it made.
 A step that is finished folds to one line that says what it did and how long that took, such as
 `Read 6 files, searched 2 times, ran 1 command  14s`; what the agent said there takes up to four lines. A failed call
-stays visible under a closed step. The newest step stays open, and so does one with a helper, an open question or a call
+stays visible under a closed step with what went wrong, on up to six lines; where Workbench sent only the start of it, the
+line says which key shows the rest. Opened, only the lines of its output that say what went wrong are red. What was said is
+broken at 100 columns, titles, calls and output at the edge of the window. The newest step stays open, and so does one with a helper, an open question or a call
 that still runs. A call and its result are one node. A branch left at a fork is one node where it left.
 
 `?` lists the keys in Edwin.
@@ -35,7 +37,8 @@ that still runs. A call and its result are one node. A branch left at a fork is 
 | RET | open what the node is: a helper's own history, a fold, every word of an entry |
 | `l` / `h` | open the node, then go into it / close it, then go up |
 | `>` / `<` | open one more level / close one |
-| S-TAB, `zM` / `zR` | only the turns / folded as at first |
+| S-TAB | only the prompts; again: their steps too, everything down to the calls, folded as at first |
+| `zM` / `zR` | only the prompts / folded as at first |
 | `C-j` `]]` / `C-k` `[[` | next / previous node |
 | `gj` `C-M-n` / `gk` `C-M-p` | next / previous node of the same parent |
 | `gh` `C-M-u` / `gl` `C-M-d` | up to the parent / down to the first child |
@@ -51,12 +54,13 @@ that still runs. A call and its result are one node. A branch left at a fork is 
 | `b` | back to where this history was opened from |
 
 New entries do not move point, the window or a selection; the mode line says how many there are. A search opens only
-what its hit is in, and going on to the next hit closes that again.
+what its hit is in; going on to the next hit, or leaving the search with ESC or `C-g`, closes that again.
 
 `C` lists what the model had in front of it at the entry at point, to the end of that step: how many entries and tokens,
 the last compaction, what was attached, and the entries themselves, 256 at a time (`+` for more). On a prompt of your own
 it is what came before the prompt. `F` there, or straight from the tree, writes the first prompt of a new session that
-keeps just that, in a window titled `Fork after: ...`; your own prompt is the draft. Files are not put back, and the new
+keeps just that, in a window titled `Fork after: ...` with what was said or done last before it; your own prompt is the
+draft. While that window is open, a line in the tree shows where the new session starts. Files are not put back, and the new
 session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
 it asks is answered from its row in the list. When no session can start from an entry, both say why. After a lost answer
 send the same words again: until Edwin, or the daemon it is attached to, ends, that does not start a second session.

@@ -85,11 +85,15 @@ const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]
 };
 Ed.blockingEditorPrimitive('agent-read-text', 'AGENT REVISION ID', 'Every word of the entry ID of the page of AGENT that REVISION names.', words('body'));
 Ed.blockingEditorPrimitive('agent-read-records', 'AGENT REVISION ID', 'The stored records behind the entry ID of the page of AGENT that REVISION names: JSON, one record to a line, as the harness wrote them.', words('raw'));
-Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is the last entry of it in words or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
+Ed.blockingEditorPrimitive('agent-read-context', 'AGENT REVISION ID AFTER LIMIT', 'What the model had in front of it at the entry ID of the page of AGENT that REVISION names, LIMIT entries of it from AFTER on, or from the first with #f: #(REVISION LAST TOTAL NODES NEXT TOKENS ATTACHED COMPACTED DRAFT FORK). LAST is what was said or done last in it, in words, or #f, NEXT the AFTER of the next page or #f, TOKENS (IN . OUT) or #f, ATTACHED (TOTAL (KIND . PATH) ...), COMPACTED #(AT ENTRIES TRIGGER BEFORE AFTER) or #f, DRAFT #(TEXT CUT? FILES) when the entry is your own prompt, FORK #t or why no session can start there.',
   async ([x, revision, id, after, limit]: SchemeValue[]) => {
-    const a = agentOf(x), page = await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: number(after) || undefined, limit: number(limit) }]) as Wire;
-    const { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
-    return [text(page.revision), last ? line(last.summary) || line(last.label) : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
+    const a = agentOf(x), rows = async (after: number | false, limit: SchemeValue) => await api().call('agent-context', [a.id, { agent: a.agent, context: number(id), revision: L.S.str(revision, 'agent-read-context'), after: after || undefined, limit: number(limit) }]) as Wire;
+    const page = await rows(number(after), limit), { last, tokens, attached, compacted: c, draft: d, fork } = page as Record<string, Wire | undefined>;
+    // The last entry is often the output of a tool: what the agent did is the call.
+    const deed = (xs: unknown) => objects(xs).findLast(n => /^(?:turn|message|tool)$/.test(String(n.kind)));
+    const end = last && (deed([last]) ?? deed((await rows(Math.max(0, (number(last.id) || 0) - 64), 64)).nodes) ?? last);
+    const says = end && line(end.summary), name = end && line(end.label);
+    return [text(page.revision), end ? end.kind === 'tool' && says ? `${name}: ${says}` : says || name! : false, number(page.total) || 0, objects(page.nodes).map(n => node(n, a.id)), number(page.next),
       tokens ? new L.Pair(number(tokens.input) || 0, number(tokens.output) || 0) : false,
       new L.Pair(number(attached?.total) || 0, L.listOf(objects(attached?.items).map(i => new L.Pair(line(i.kind), line(i.path))))),
       c ? [number(c.at), number(c.entries) || 0, some(c.trigger), number(c.tokensBefore), number(c.tokensAfter)] : false,
@@ -157,6 +161,10 @@ if (steer) {
     if (!l.fork) return [l.to as unknown as SchemeValue, receipt(reply)];
     const session = object(reply.session) ? reply.session : {};
     return new L.Pair(agent(String(reply.observed), undefined, line(session.title) || said.trim().split('\n')[0]), L.listOf(objects(reply.configErrors).map(e => `${line(e.id)}: ${line(e.error)}`)));
+  });
+  L.D('agent-forking', 'AGENT', 'The keys of the entries of AGENT after which a new session would start whose first prompt is being written in a window.', ([x]: SchemeValue[]) => {
+    const { id, agent } = agentOf(x), shown = new Set(Ed.allWindows().map(w => w.buffer));
+    return L.listOf([...letters].filter(([b, { to }]) => shown.has(b) && to.id === id && to.agent === agent).flatMap(([, { fork }]) => fork ? [fork.node] : []));
   });
   L.D('agent-compose-drop', '', 'Drop the message written in the current buffer and close its window.', () => {
     const l = letter(), b = E.current;
