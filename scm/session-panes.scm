@@ -172,7 +172,7 @@
       (if (null? at) (list (if face (cons text face) text))
           (let* ((first (fold-left (lambda (a b) (if (< (car b) (car a)) b a)) (car at) (cdr at))) (end (+ (car first) (cdr first))))
             (append (if (= (car first) 0) '() (let ((before (substring text 0 (car first)))) (list (if face (cons before face) before))))
-                    (list (cons (substring text (car first) end) 'session-mark))
+                    (list (cons (substring text (car first) end) 'lz))
                     (if (= end (string-length text)) '() (split (substring text end (string-length text)) face)))))))
   (if (null? words) lines (map (lambda (l) (append-map (lambda (p) (if (pair? p) (split (car p) (cdr p)) (split p #f))) l)) lines)))
 

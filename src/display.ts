@@ -180,9 +180,27 @@ const FACES: Record<string, DispFaceSpec> = {
   /* An agent's session in views of its own (agent-tree.ts CSS) */
   'session-kind': { fg: 'dc', w: 600 }, 'session-tag': { bg: TAG_BG }, 'session-you': { fg: 'kw', w: 700 }, 'session-tool': { fg: 'fn' }, 'session-path': { fg: 'st' },
   'session-dim': { fg: 'dim' }, 'session-out': { fg: 'dim' }, 'session-bad': { fg: 'rb1', w: 600 }, 'session-good': { fg: 'rb2' }, 'session-helper': { fg: 'co', w: 600 },
-  'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
+  'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
+Ed.host.page.addStyle('session-css', `
+.text .session-kind { color: var(--dc); font-weight: 600; }
+.text .session-tag { background: ${TAG_BG}; }
+.text .session-you { color: var(--kw); font-weight: 700; }
+.text .session-tool { color: var(--fn); }
+.text .session-path { color: var(--st); }
+.text .session-dim, .text .session-out { color: var(--dim); }
+.text .session-bad { color: var(--rb1); font-weight: 600; }
+.text .session-good { color: var(--rb2); }
+.text .session-helper { color: var(--co); font-weight: 600; }
+.text .session-agent { color: var(--fg); }
+.text .session-fork { color: var(--co); font-weight: 700; }
+.text .session-bar-1 { color: var(--kw); }
+.text .session-bar-2 { color: var(--rb2); }
+.text .session-bar-3 { color: var(--fn); }
+.text .session-bar-4 { color: var(--dc); }
+.text .session-bar-5 { color: var(--st); }
+`);
 Ed.host.page.addStyle('dired-css', `
 .text .dired-header { font-weight: 700; color: var(--fg); }
 .text .dired-dim { color: var(--dim); }

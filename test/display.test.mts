@@ -1290,7 +1290,7 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   const fromCss: Record<string, Spec> = {};
   const add = (k: string, sp: Spec) => { fromCss[k] = Object.assign(fromCss[k] || {}, sp); };
   for (const [sel, sp] of rules(style)) if (SEL[sel]) add(SEL[sel], sp);
-  for (const id of ['markdown-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css']) {
+  for (const id of ['markdown-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css', 'session-css']) {
     assert.ok(sheets[id], id + ' was registered');
     for (const [sel, sp] of rules(sheets[id])) { const m = /^(?:\.text|:where\(\.text\)) \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
   }
