@@ -371,6 +371,14 @@ for (const mode of ['direct', 'gen'] as const) {
     s.Ed.setWindowBuffer(lens); s.E.current = lens; tree.generation = 'g2'; await s.press('C'); assert.match(s.E.echo, /history was replaced/); assert.ok(s.E.current === lens);
   });
 
+  test(`${mode}: q leaves what the model had, and the next q the history, also in a window that showed nothing before`, async t => {
+    const s = await open(t, mode, hub => { const tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); tree.forks = true; return tree; });
+    s.E.sel.prev = [];
+    s.go('Turn 2 step 1'); await s.press('C'); assert.equal(s.E.current.name, '*Agent Context*');
+    await s.press('q'); assert.equal(s.E.current.name, '*Agent Page work*');
+    await s.press('q'); assert.equal(s.E.current.name, '*Agent Sessions*');
+  });
+
   test(`${mode}: a message is written in a window of its own, sent by a real key there and shown until the record has it`, async t => {
     let tree!: FakeTree;
     const s = await open(t, mode, hub => { tree = hub.report('o_x', { title: 'Page work' }); long(tree, 2, 2); return tree; });
