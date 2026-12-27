@@ -47,9 +47,10 @@ async function rpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   return ask(cmd, args);
 }
 /* What pages and the other agent commands may ask of the owner. A message or a fork goes out only from the window it is
-   written in, so only that has CALL itself (agent-tree.ts). */
+   written in, so only that has CALL itself (agent-tree.ts); a task for a new agent, only from its line or that window. */
 async function ask(cmd: string, args: unknown[] = []): Promise<unknown> {
   if (cmd === 'agent-message' || cmd === 'agent-fork') return signal('user-error', `${cmd} is sent only from the window the message is written in`);
+  if (cmd === 'agent-start') return signal('user-error', 'agent-start is sent only from the line or window the task is written in');
   return call(cmd, args);
 }
 /* The daemon's commands, or the in-process owner's. */
@@ -88,12 +89,13 @@ const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*',
 const PAGE = 64, UPDATED = 15;
 type Wire = Record<string, unknown>;
 interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string; agent?: string }
-interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; works: Map<string, Work> }
+interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; works: Map<string, Work>; starts: SchemeValue[][]; offers: SchemeValue[][] }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
 let list: List | null = null;
 const HUB_ONLY = 'The hub does not run this session; P sends it a message';
 const lists = new WeakSet<object>(), rows = new WeakSet<object>();
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
+const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
 const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
@@ -157,14 +159,53 @@ L.D('work-output', 'WORK BEAT', 'How much came of WORK about BEAT, from 0, nothi
   return Math.min(1, sum);
 });
 
+/* ---------- agents that are being started ----------
+   The owner carries a start out and says beside the rows how each stands. The key that makes it one start, however often it
+   is sent, is made here, and until the owner has the task it is kept here: a connection to edwind that breaks loses none,
+   and when it is back the same start goes out again. */
+interface Unsent { wire: Wire; why: string; failed: boolean; taken: boolean }
+const unsent = new Map<string, Unsent>();
+/* #(KEY STATE WHY ROW TEXT): ROW is the key of the row of its session once the hub has it, or #f. */
+function startsOf(value: Wire): SchemeValue[][] {
+  const known = objects(value.starts).map(s => [label(s.key), intern(label(s.state)), Ed.display.cut(String(s.why ?? ''), 1024), typeof s.sid === 'string' && 's:' + s.sid, label(s.text)]);
+  for (const [key, u] of unsent) if (u.taken || known.some(s => s[0] === key)) unsent.delete(key);
+  return [...known, ...[...unsent].map(([key, u]) => [key, intern(u.failed ? 'failed' : 'starting'), u.why, false, label(u.wire.text)])];
+}
+/* The starts as they are now that one kept here changed. */
+function restart() {
+  if (!list) return;
+  const value = list.data?.meta?.locals?.agentRows;
+  list.starts = startsOf(object(value) ? value : {}); redraw(list);
+}
+async function deliver(key: string, u: Unsent) {
+  const cmd = 'agent-start', args = [u.wire];
+  const error = H.localAgentSessions ? await call(cmd, args).then(() => undefined, e => ({ condition: 'user-error', report: Ed.errorText(e) })) : (await Ed.sync.call({ cmd, args })).error;
+  if (!error) { u.taken = true; return; }
+  if (error.condition === 'offline' || error.condition === 'disconnected') u.why = 'Edwin has lost edwind; the task goes out when it is back';
+  else { u.failed = true; u.why = error.report || error.condition; }
+  if (unsent.get(key) === u) restart();
+}
+function begin(wire: Wire): string {
+  const key = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+  if (typeof wire.instead === 'string') unsent.delete(wire.instead);
+  const u = { wire: { ...wire, key }, why: '', failed: false, taken: false };
+  unsent.set(key, u); void deliver(key, u); restart(); return key;
+}
+Ed.sync?.on('state', state => { if (state === 'online') for (const [key, u] of unsent) if (!u.failed && !u.taken) { u.why = ''; void deliver(key, u); } });
+L.D('agent-list-starts', 'LIST', 'The agents asked for from LIST, or elsewhere, that are being started or did not start, each #(KEY STATE WHY ROW TEXT): STATE starting, started, listed (its session has a row), failed or unknown, ROW the key of that row or #f, TEXT the task on one line.', ([x]: SchemeValue[]) =>
+  L.listOf(listOf(handle(lists, x, 'an agent session list')).starts));
+L.D('agent-list-offers', 'LIST', 'The agents that the hub of LIST can start, each #(AGENT HOST), its own host first.', ([x]: SchemeValue[]) =>
+  L.listOf(listOf(handle(lists, x, 'an agent session list')).offers));
+
 function redraw(l: List) { L.call('agent-sessions-draw!', [l.buffer]); }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
-  const { rows, status } = l, works = Array.isArray(value.rows) ? value.rows.filter(object) : [];
-  l.status = label(value.status); l.rows = rowsOf(value, rows);
+  const { rows, status, starts } = l, works = objects(value.rows);
+  l.status = label(value.status); l.rows = rowsOf(value, rows); l.starts = startsOf(value);
+  l.offers = objects(value.offers).map(o => [label(o.agent), label(o.host)]);
   l.works = new Map(works.map((r): [string, Work] => { const key = typeof r.sid === 'string' ? 's:' + r.sid : 'o:' + r.observedId; return [key, workOf(r, l.works.get(key))]; }));
   // Events alone are for the signs, which are painted without the list being drawn.
-  if (l.status !== status || l.rows.length !== rows.length || l.rows.some((r, i) => r.record !== rows[i].record)) redraw(l);
+  if (l.status !== status || l.rows.length !== rows.length || l.rows.some((r, i) => r.record !== rows[i].record) || JSON.stringify(l.starts) !== JSON.stringify(starts)) redraw(l);
   Ed.motion?.refresh();
 }
 function retire(data: EdBuffer) { queueMicrotask(() => Ed.retireOwnedBuffer(data, () => list?.data !== data)); }
@@ -176,7 +217,7 @@ async function openList(display: boolean): Promise<EdBuffer> {
     const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
     b.id = LIST_ID; Ed.agentSurface.show(b, 'agent-sessions-mode'); b.evilState = 'motion';
     Ed.makeLocal(b, 'display-line-numbers'); b.locals!.set('display-line-numbers', false);
-    list = { buffer: b, data: null, status: '', rows: [], works: new Map() };
+    list = { buffer: b, data: null, status: '', rows: [], works: new Map(), starts: [], offers: [] };
   }
   if (list.data !== data) {
     if (list.data) retire(list.data);
@@ -307,6 +348,48 @@ CMD('agent-session-start', '', '', 'Start an agent on a configured host, in a di
   const cwd = await Ed.readMini('Agent directory (on ' + host + '): ', '', null);
   await show(await rpc('agent-session-start', [{ agent, host, cwd }]) as string); return false;
 });
+/* ---------- the line for a new agent, for scm/agent-sessions.scm ----------
+   The task goes out at once when a device RET ended the line that this command read, else after a fresh y. */
+let typed: { text: string; thread: unknown } | undefined, left: SchemeValue | undefined;
+const startLine = () => (E.mini?.opts.kind === 'agent-start' ? E.mini : signal('user-error', 'No task is being typed') as never);
+Ed.blockingEditorPrimitive('agent-start-read', 'PROMPT INITIAL CHANGED', 'Read a task for a new agent in the minibuffer, with the keys of minibuffer-agent-start-map, and return it, or #(WHAT TEXT) when a key left the line with agent-start-leave. CHANGED gets the text at the start and at every change.', async ([prompt, initial, changed]) => {
+  const tell = L.toFn(changed), thread = L.S.threadState;
+  let now = '', fresh = false;
+  typed = left = undefined;
+  try {
+    const text = await Ed.readMini(L.S.str(prompt), L.S.str(initial), null, { kind: 'agent-start', onChange: t => { now = t; L.apply(tell, [t]); }, onFreshSubmit: () => { fresh = true; } });
+    if (fresh) typed = { text, thread };
+    return text;
+  } catch (e) {
+    if (left === undefined) throw e;
+    return [left, now];
+  }
+});
+L.D('agent-start-leave', 'WHAT', 'End the line that agent-start-read reads: it returns the symbol WHAT with the text.', ([what]: SchemeValue[]) => { startLine(); left = L.S.sym(what); Ed.abortMini(); return false; });
+L.D('agent-start-prompt!', 'PROMPT', 'Let PROMPT stand before the line that agent-start-read reads.', ([prompt]: SchemeValue[]) => { startLine().prompt = L.S.str(prompt); Ed.scheduleRender(); return false; });
+Ed.blockingEditorPrimitive('agent-start-read-folder', 'FOLDERS', 'Read the folder of a new agent, one of FOLDERS or any other, or return #f on C-g.', async ([folders]) => {
+  const known = L.arr(folders).map(f => L.S.str(f));
+  try { return await Ed.readMini('Folder of the new agent: ', '', () => known, { keepOrder: true, history: [] }); }
+  catch (e) { if (L.isQuit(e)) return false; throw e; }
+});
+Ed.blockingEditorPrimitive('agent-start-send', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Start AGENT on HOST in FOLDER with TEXT as its first prompt, in the mode whose id is MODE or, with #f, as its own settings say. INSTEAD is the key of a start that failed and that this one replaces, or #f. Returns the key of the start, whose way agent-list-starts tells, or #f when declined.', async ([agent, host, cwd, mode, text, instead]) => {
+  const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), key = typed, frame = inFrame();
+  typed = undefined;
+  if ((key?.text !== task || key.thread !== L.S.threadState) && !await Ed.yesOrNo(`Start ${label(name)} in ${label(folder)} with this task?`, frame, true)) return false;
+  return begin({ agent: name, host: on, cwd: folder, mode: L.truthy(mode) ? L.S.str(mode) : undefined, text: task, instead: L.truthy(instead) ? L.S.str(instead) : undefined });
+});
+Ed.blockingEditorPrimitive('agent-start-text', 'KEY', 'What was asked for with the start KEY: #(AGENT HOST FOLDER MODE TEXT).', async ([x]) => {
+  const key = L.S.str(x), w = (unsent.get(key)?.wire ?? await call('agent-start-text', [key])) as Wire;
+  return [w.agent, w.host, w.cwd, w.mode ?? false, w.text] as SchemeValue[];
+});
+Ed.blockingEditorPrimitive('agent-start-again', 'KEY', 'Ask the hub again for the start KEY, of which it is not known what became. No second agent starts.', async ([key]) => { await call('agent-start-again', [L.S.str(key)]); return false; });
+Ed.blockingEditorPrimitive('agent-start-drop', 'KEY', 'Forget the start KEY and its task. That ends nothing at the hub.', async ([x]) => {
+  const key = L.S.str(x), u = unsent.get(key);
+  if (!u) await call('agent-start-forget', [key]);
+  else if (u.failed) { unsent.delete(key); restart(); }
+  else return signal('user-error', 'The hub is still asked to start it');
+  return false;
+});
 /* ---------- steering for scm/agent-sessions.scm ----------
    Scheme names a session only by a transcript VIEW or session list ROW handle of this frame, and a mode or value only
    by its index in the offers last shown for that handle. Cancel, mode and config go out at once only when the device
@@ -384,7 +467,6 @@ Ed.blockingEditorPrimitive('agent-act', 'HANDLE ACTION [I [J]]', 'Steer the sess
 {
   const map = new Ed.Keymap(); L.set('agent-sessions-mode-map', map); Ed.modeParents.set('agent-sessions-mode', 'special-mode');
   E.aux.set('agent-sessions-mode:motion', map); E.aux.set('agent-sessions-mode:normal', map);
-  if (steer) Ed.defineKey(map, Ed.kbd('a'), intern('agent-session-start'));
 }
 const prevMeta = H.bufferMeta;
 H.bufferMeta = (b, locals, ver) => {
@@ -400,6 +482,6 @@ H.bufferMeta = (b, locals, ver) => {
   }
 };
 Ed.MODE_NAMES['agent-sessions-mode'] = 'Agent Sessions';
-Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer); Ed.installAgentTree(steer, call);
+Ed.installAgentTranscript(steer); Ed.installAgentPrompts(steer); Ed.installAgentTree(steer, call, begin);
 try { L.evalText("(require 'agent-sessions)"); } catch (e) { Ed.message(`Error in agent-sessions.scm: ${Ed.errorText(e)}`); }
 };

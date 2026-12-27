@@ -1886,8 +1886,9 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
-  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
-  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
+  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse; BEGIN starts an agent and
+     returns the key of that start */
+  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>, begin: (start: Record<string, unknown>) => string): void;
   installAgentSurface(): void;
   /* SHOW empties B's surface and puts B in MODE */
   /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */
