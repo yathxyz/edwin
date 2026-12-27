@@ -207,7 +207,7 @@ for (const mode of ['direct', 'gen'] as const) {
     s.point(6); s.Ed.feedKey('TAB'); await s.settle(); assert.match(rows()[3], /^  Old helper +ended/);
     for (const k of ['/', ...'glyph', 'RET']) s.Ed.feedKey(k, true, undefined, true);
     await s.settle(); await s.settle();
-    assert.equal(s.E.current.name, '*Agent Count glyphs*'); s.Ed.retireOwnedBuffer(s.E.current, () => true);
+    assert.equal(s.E.current.name, '*Combined: Count glyphs*'); s.L.evalText('(cancel-timer session--timer)');
   });
 
   test(`${mode}: killing the list ends its subscription; the next open starts a new one`, async t => {

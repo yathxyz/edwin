@@ -21,6 +21,7 @@ async function open(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgen
   const steps = () => lines().filter(l => /^ +[▸▾✗●◆◇?]/.test(l)).map(l => l.trim());
   const go = (needle: string) => { const i = lines().findIndex(l => l.includes(needle)); assert.ok(i >= 0, `${needle} in\n${text()}`); E.current.pt = Ed.lineStartB(E.current, i + 1); };
   const tick = async () => { L.evalText('(agent-tree--tick)'); for (let i = 0; i < 5; i++) await s.settle(); };
+  L.evalText('(define (agent-history-open agent #!optional from) (agent-tree-open agent from))'); // the tree, not the view that comes first
   await s.open(); s.point(s.at(name)); await press('RET');
   assert.match(E.current.name, /^\*Agent /, E.echo);
   L.evalText('(cancel-timer agent-tree--timer)'); // On a slow machine it would come between the ticks of a test.
