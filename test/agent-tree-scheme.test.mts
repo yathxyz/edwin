@@ -904,3 +904,14 @@ for (const mode of ['direct', 'gen'] as const) {
     }
   });
 }
+
+test('a history that is replaced while a long entry of it is read is stale, whichever part finds out', async t => {
+  let tree!: FakeTree;
+  const s = await setup(t, 'direct', hub => { tree = hub.report('o_x', { title: 'Page work' }); tree.you('Go'); tree.says('word '.repeat(40000)); });
+  const { revision, nodes } = await s.owner.tree('o_x', {}), query = { entry: nodes.at(-1).id, revision };
+  assert.equal((await s.owner.treeEntry('o_x', query, true)).text.length, 200000);
+  const request = s.owner.request; let asked = 0;
+  s.owner.request = async (...a: Parameters<typeof request>) => { const r = await request(...a); if (++asked === 1) tree.generation = 'g2'; return r; };
+  assert.deepEqual(await s.owner.treeEntry('o_x', query, true), { stale: true });
+  assert.equal(asked, 1);
+});

@@ -20,7 +20,7 @@
 ;;;; What a line says
 ;; The sign of where R stands, one cell wide, as (TEXT . FACE), or as (TEXT . FIELD) one that moves (scm/agent-signs.scm).
 (define (agent-sessions-sign r)
-  (cond ((agent-sessions--state? r "needs_you") '("●" . dired-marked))
+  (cond ((agent-sessions--state? r "needs_you") '("●" . session-warn))
         ((agent-sessions--state? r "stalled" "failed") '("✗" . session-bad))
         ((ag-unread? r) '("✓" . session-good))
         ((agent-sessions--state? r "working") (cons "✻" (motion-state (agent-work r))))
@@ -34,7 +34,7 @@
 (define (agent-sessions-words r)
   (define (is words face . texts) (cons (cons words face) (apply agent-sessions--some texts)))
   (let ((said (regexp-replace (regexp "\\*\\*|`") (ag-said r) "")) (state (ag-state r)) (end (let ((e (assoc (ag-end r) agent-sessions--ends))) (if e (cdr e) ""))))
-    (cond ((string=? state "needs_you") (is "Needs you" 'dired-marked (if (and (ag-permission? r) (not (string=? (ag-ask r) ""))) (string-append "to allow " (ag-ask r)) (ag-ask r)) (ag-why r)))
+    (cond ((string=? state "needs_you") (is "Needs you" 'session-warn (if (and (ag-permission? r) (not (string=? (ag-ask r) ""))) (string-append "to allow " (ag-ask r)) (ag-ask r)) (ag-why r)))
           ((string=? state "failed") (is "Failed" 'session-bad (ag-why r)))
           ((string=? state "stalled") (is "Stalled" 'session-bad (ag-why r)))
           ((ag-unread? r) (is "Finished, for you to read" 'session-good said (ag-why r)))
@@ -92,7 +92,7 @@
 ;; say, how Edwin stands with the hub, and the filter.
 (define (agent-sessions-heading needs unread working status filter)
   (let ((rest (append (if (> unread 0) (list (format #f "~a finished, for you to read" unread)) '()) (if (> working 0) (list (format #f "~a working" working)) '()))))
-    (list (append (if (> needs 0) (list (cons (agent-tree--count needs "needs you" "need you") 'dired-marked)) (list "Nobody needs you"))
+    (list (append (if (> needs 0) (list (cons (agent-tree--count needs "needs you" "need you") 'session-warn)) (list "Nobody needs you"))
                   (list (agent-sessions--quiet (string-append (if (null? rest) "" " · ") (string-join rest " · "))))
                   (if (string-prefix? "connected (hub up" status) '() (list (agent-sessions--quiet (string-append " · " status))))
                   (if (string=? filter "") '() (list (agent-sessions--quiet " · only ") filter (agent-sessions--quiet " (ESC: all)")))))))
@@ -191,7 +191,7 @@
            (text! (string-append "b:" (car g)) 0 0)
            (text! key 0 0 (cons (car g) 'dired-header)
                   (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (length (cdr g)) "agent" "agents")) ""))
-                  (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'dired-marked) ""))
+                  (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'session-warn) ""))
            (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3) #f))))
        groups))
     (reverse out)))
@@ -451,7 +451,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
      (map (lambda (l) (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l))
           (agent-prose (string-join (filter (lambda (s) (not (string=? s ""))) (list (agent-sessions--folder r) (ag-harness r) (ag-model r) (ag-host r) (ag-number r))) " · ") width #t))
      (list words)
-     (cond (asks? (let ((tool (if (string=? (more-of 1) "") "" (string-append (more-of 1) (if (string=? (more-of 2) "") "" ": ") (more-of 2)))))
+     (cond (asks? (let ((tool (if (or (string=? (more-of 1) "") (not (or (ag-permission? r) (string=? (more-of 0) "")))) "" (string-append (more-of 1) (if (string=? (more-of 2) "") "" ": ") (more-of 2)))))
                     (append (says (agent-sessions--some (more-of 0) (if (string=? tool "") (cdr said) "")))
                             (says tool #t)
                             (list (list (agent-sessions--quiet (if (ag-observed? r) "It is answered where the agent runs." "It is answered in the session: RET, then !")))))))
@@ -589,7 +589,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
 (define-command (agent-sessions-help)
   "Show the keys of the list in a window of its own (?)."
   (interactive)
-  (let ((before (window-list)))
+  (let ((before (window-list)) (rows (window-row-count)))
     (split-window-below)
     (select-window (find (lambda (w) (not (memq w before))) (window-list)))
     (agent-tree--show "*Agent List Keys*"
@@ -598,7 +598,9 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                        (apply string-append (map (lambda (k) (string-append (string-pad-right (string-join (map (lambda (key) (string-replace key " " "")) (cddr k)) "  ") 16) (cadr k) "\n")) (agent-sessions--keys-here)))
                        "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:birch the host.\n\n"
                        "● needs you   ✗ failed or stalled   ✓ finished   ✻ works, ◩ runs a command   ◦ waits   ■ stopped   · idle or ended\n")
-                      agent-list-keys-mode))
+                      agent-list-keys-mode)
+    (setq-local display-line-numbers #f)
+    (resize-window (selected-window) 0 (- (min (- rows 6) (line-number-at-pos (point-max))) (window-row-count))))
   #f)
 (define-derived-mode agent-list-keys-mode special-mode "Keys")
 (define-command (agent-list-keys-quit) "Close the window of keys (q)." (interactive)
