@@ -22,14 +22,14 @@
 ;; prompt or branch it is in. A step starts when what was before it ended. WAITED is how long the agent had waited for a
 ;; prompt, or #f. LIVE? when something in it runs, and so grows with the clock.
 (define-record-type <timeline-row> (timeline--row node zero start end parts waited live?) timeline-row?
-  (node tr-node) (zero tr-zero) (start tr-start) (end tr-end) (parts tr-parts) (waited tr-waited) (live? tr-live?))
+                    (node tr-node) (zero tr-zero) (start tr-start) (end tr-end) (parts tr-parts) (waited tr-waited) (live? tr-live?))
 (define (tr-is? r . kinds) (and (memq (sn-kind (tr-node r)) kinds) #t))
 (define (tr-took r) (- (tr-end r) (tr-start r)))
 (define (timeline--agent n) (sn-up n 'helper 'branch))      ; the helper or branch N is in, #f for the main agent
 
 ;; The rows of what the session itself holds, all rows by key, from how long on a step is slow, until when, and the length of the ruler.
 (define-record-type <timeline> (timeline--make rows by-node slow now longest) timeline?
-  (rows timeline-rows) (by-node timeline-by-node) (slow timeline-slow) (now timeline-now) (longest timeline-longest))
+                    (rows timeline-rows) (by-node timeline-by-node) (slow timeline-slow) (now timeline-now) (longest timeline-longest))
 (define (timeline--of s)      ; read anew when something came, and every few seconds while something runs
   (let ((t (ss-local s 'timeline)))
     (if (and t (or (< (- (* 1000 (current-time)) (timeline-now t)) 5000) (not (any tr-live? (timeline-rows t))))) t

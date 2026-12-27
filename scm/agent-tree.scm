@@ -417,7 +417,7 @@
              (calls (filter (lambda (n) (agent-entry-is? n 'tool)) made))
              (key (if said (agent-entry-key said) (string-append "step:" (agent-entry-key (car rows)))))
              (fold (if (opened? key 'step (append (agent-tree--kept t key rows) (append-map (lambda (n) (agent-tree--crew t n)) calls))
-                              (or last? (any (lambda (n) (and (agent-entry-is? n 'tool) (or (not (agent-entry-state n)) (> (agent-entry-open n) 0) (pair? (agent-tree--crew t n))))) made)))
+                                (or last? (any (lambda (n) (and (agent-entry-is? n 'tool) (or (not (agent-entry-state n)) (> (agent-entry-open n) 0) (pair? (agent-tree--crew t n))))) made)))
                        'open 'closed))
              (sum (agent-tree--sum calls)) (failed (length (filter (lambda (n) (> (agent-entry-errors n) 0)) calls)))
              (tail (append (list (dim (string-append "  " sum))) (if (> failed 0) (list (cons (string-append "  " (number->string failed) " failed") 'ba-over)) '()))))
