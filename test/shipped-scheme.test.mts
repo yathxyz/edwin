@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
@@ -100,6 +100,17 @@ for (const mode of ['direct', 'gen']) {
     const { Ed } = editor(mode, host);
     Ed.bootFrame();
     assert.match(Ed.bootErrors.join('\n'), /^Error in gptel\.scm: .*$/, 'an attached frame boots gptel.scm too');
+  });
+
+  test(`${mode}: a page finds the views of a session among its shipped files`, async t => {
+    const host = createHost({ workers: false }), sources = Object.fromEntries(manifest.scm.map(file => [basename(file), read(file)]));
+    host.readFile = name => sources[basename(name)] ?? null; // As host-browser.ts reads.
+    const { Ed, L } = editor(mode, host);
+    void Ed.bootServed({ sources, transport() { throw new Error('offline'); } });
+    t.after(() => Ed.sync.shutdown());
+    Ed.finishStartup();
+    for (const file of readdirSync(new URL('../scm/', import.meta.url)).filter(file => /^session-.*\.scm$/.test(file)))
+      assert.equal(L.evalText(`(require '${basename(file, '.scm')})`).name, basename(file, '.scm'));
   });
 
   test(`${mode}: the console can kill and yank using only its shipped files, before connecting`, async t => {
