@@ -90,7 +90,9 @@
   (* 2.25 (+ (work-output w beat) (work-output w (- beat 6)) (work-output w (- beat 12)) (work-output w (- beat 18)))))
 ;; How high the water stands in each cell, in eighths of a row: 9 when it is flat.
 (define (sea--look! beat on?)
-  (unless (and sea--seen (= (car sea--seen) beat) (eq? (cdr sea--seen) on?))
+  ;; At the same beat an agent may have begun to work, or something may have happened.
+  (define now (list beat on? (map (lambda (w) (let ((log (work-log w))) (cons (work-state w) (and (pair? log) (car log))))) (vector->list sea--boats))))
+  (unless (equal? sea--seen now)
     (let* ((boats (if on? (vector->list sea--boats) '())) (forces (map (lambda (w) (sea--force w beat)) boats)) (busy (map work-busy? boats))
            (rough? (any positive? forces)) (any-busy? (any (lambda (b) b) busy)) (heights (make-vector sea--size 9)))
       (when any-busy?
@@ -102,7 +104,7 @@
              (do ((x first (+ x 1)) (slow (- (* .3 first) (* .07 beat) k) (+ slow .3)) (quick (- (* .55 first) (* .34 beat) (* 2 k)) (+ quick .55))) ((= x end))
                (vector-set! heights x (+ (vector-ref heights x) (* (vector-ref sea--swells (- x from)) (+ (* swell (sin slow)) (if (> force 0) (* force (sin quick)) 0)))))))))
        (iota (length boats)) forces busy)
-      (set! sea--seen (cons beat on?)) (set! sea--heights heights) (set! sea--next (cond (rough? 2) (any-busy? 4) (else #f))))))
+      (set! sea--seen now) (set! sea--heights heights) (set! sea--next (cond (rough? 2) (any-busy? 4) (else #f))))))
 (define (sea--row row)                         ; 0 is the top one
   ;; What a cell of this row shows for each height of the water.
   (define waters
@@ -130,7 +132,6 @@
 ;; The lines of the sea with a boat for each of the agents KEYS, for agent-tree-draw!. While they are the same agents, these
 ;; are the same lines, and nothing is written.
 (define (agent-sea-lines keys)
-  (set! sea--seen #f)                          ; an agent may have begun to work since, at the same beat
   (let* ((size (sea--room)) (keys (if (= size 0) '() (sea--gather keys size))))
     (unless (and (= size sea--size) (equal? keys sea--keys))
       (unless (= size sea--size) (set! sea--rows (map sea--row '(0 1 2))))

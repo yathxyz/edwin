@@ -135,6 +135,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const height = (r: ReturnType<typeof rows>) => Math.max(...Array.from({ length: 80 }, (_, x) => r.reduce((n, row) => n + Math.max(0, ' ▁▂▃▄▅▆▇█'.indexOf(row.text[x])), 0)));
     const calmest = Math.max(...[0, 1, 2, 3, 4].map(n => height(rows(n))));
     ev(s, '(define drawn 0) (define the-draw agent-tree-draw!) (define (agent-tree-draw! x) (set! drawn (+ drawn 1)) (the-draw x))');
+    rows(1);   // looked at in the beat in which it comes
     s.fake.report('o_a', { title: 'a', ...working([-60, 'prompt'], [0, 'tool_start'], [0, 'tool_end']) }); await told(s);
     const rough = [1, 1.2, 1.4, 1.6].map(rows);
     assert.ok(Math.max(...rough.map(height)) > calmest + 2, 'rough where something came'); assert.equal(rough[0][0].next, 2); assert.equal(rows(5)[0].next, 4);
