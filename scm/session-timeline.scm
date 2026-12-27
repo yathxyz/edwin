@@ -149,8 +149,8 @@
 (define (timeline--base file) (cond ((string-search-backward "/" file (string-length file)) => (lambda (i) (substring file i (string-length file)))) (else file)))
 ;; What stands before the words of a note, or for them when they say no more.
 (define (timeline--note n)
-  (let ((word (sn-tool n)) (t (agent-entry-tokens (sn-row n))))
-    (cond (t (format #f "~a from ~a to ~a tokens: " word (tokens (car t)) (tokens (cdr t)))) ((string=? (sn-text n) "") word) (else (string-append word ": ")))))
+  (let ((t (agent-entry-tokens (sn-row n))))
+    (string-append (sn-tool n) (if t (format #f " from ~a to ~a tokens" (tokens (car t)) (tokens (cdr t))) "") (if (string=? (sn-text n) "") "" ": "))))
 (define (timeline--helpers n) (let ((k (length (sn-helpers n)))) (if (= k 0) '() (list (count-of k "helper" "helpers")))))
 ;; "Read world.ts, boat.ts · $ git log · 2 helpers", without what failed.
 (define (timeline--did n)
@@ -291,9 +291,9 @@
       (define (task! n depth gutter t)
         (words! n "Task: " (string-append "words:" (sn-key n)) depth gutter 'session-out #f t)
         (each! (sn-children n) depth gutter t))
-      ;; A step in which the agent only made one call is that call.
+      ;; A step in which the agent only made one call is that call. A thought has a line where everything is asked for.
       (define (step! n depth gutter t)
-        (let* ((r (timeline--row-of all n)) (kids (sn-children n)) (text (sn-text n)))
+        (let* ((r (timeline--row-of all n)) (kids (panes--listed s (sn-children n))) (text (sn-text n)))
           (if (and (string=? text "") (pair? kids) (null? (cdr kids))) (case (sn-kind (car kids)) ((call) (call! (car kids) depth gutter t (tr-start r))) ((thought) (words! (car kids) "" (car kids) depth gutter 'dired-dim r t)) (else (each! kids depth gutter t)))
               (let ((open? (if (pair? (sn-helpers n)) (ss-open? s (sn-key n) #t) (open?-of n #f kids text gutter))))
                 (entry! (sn-key n) depth n r open? (lambda (when) (lines when r gutter open? (timeline--step n (room gutter) (eq? open? #t)) (timeline--own-strip t strip r))))
