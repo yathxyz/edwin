@@ -16,6 +16,20 @@ started them; TAB on their line shows all of them or only those at work.
 | RET | open the agent: a session the hub runs as its transcript, any other as its tree |
 | P | write a message to the agent on the line |
 | / | find an agent by name, task, type, project, host, harness or state and go to its line |
+| S | show or hide the sea |
+| M | stop or start all motion |
+
+The sea is the three rows above the list. Each agent that no other one started is a boat on it. The boat shows what the
+agent is at: `●` it thinks, `◩` a command of its runs, `◆` it waits for you, `◌` it waits for other work, `✗` its last
+turn failed, `✓` it is done, `·` it rests. Under a boat that works the water goes slowly up and down, also during a long
+thought. It is rough where something just happened: a prompt, a call that began or ended, a question. All of this comes from
+what Workbench reports; nothing is made up. When nobody works, the water is flat. In a window of fewer than twelve rows
+there is no sea.
+
+Edwin keeps for the next start whether you had the sea shown. To decide it in `init.scm`, write `(set! agent-sea? #f)` or
+`(set! agent-sea? #t)`. `(set! motion-moves? #f)` there stops everything that moves in Edwin, the signs of running jobs
+too; `M-x motion-toggle` does it for now. Nothing moves either while your system asks for reduced motion, or while
+the window or the page can not be seen.
 
 `M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
 

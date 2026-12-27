@@ -8,8 +8,8 @@ interface EdApi {
     picture(f: EdFrame, field: SchemeValue): EdMotionPicture | null;
     /** Paint the signs in the drawn lines of W, a window of the page frame F. */
     paint(f: EdFrame, w: EdWindow): void;
-    /** Ask every field on the screen again. */
-    refresh(): void;
+    /** Something happened: ask the fields that stand still again now, those that move when they are due; ALL of them now. */
+    refresh(all?: boolean): void;
     /** Changes when a sign in F has another picture. */
     revision(f: EdFrame): number;
     readonly timerPending: boolean;

@@ -27,6 +27,7 @@ function agentOf(x: SchemeValue): Agent {
   const row = api().reported(x);
   return row ? agent(row.id, undefined, row.name) as unknown as Agent : signal('user-error', 'The hub runs this session; its transcript is its history') as never;
 }
+Ed.agentOf = agentOf;
 const two = (x: unknown): SchemeValue => (Array.isArray(x) && x.length === 2 ? new L.Pair(number(x[0]), number(x[1])) : false);
 const doing = (d: unknown): SchemeValue => (object(d) ? [line(d.label), line(d.summary), number(d.at), d.done === true] : false);
 /* What came of a prompt: #(CALLS RUNS READS EDITS SEARCHES WEBS MESSAGES HELPERS OTHERS FILES FAILED ENDED ANSWER), ANSWER (ID . TEXT) or #f. */

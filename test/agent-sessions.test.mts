@@ -189,6 +189,7 @@ async function checkListRendering(hub: FakeAgentHub, c: EditClient, Ed: ReturnTy
   for (const session of fixture.sessions) Object.assign(hub.add(session.sid), session);
   for (const observed of fixture.observed) hub.observed.set(observed.id, observed);
   for (const stream of hub.streams) stream.destroy();
+  (globalThis as any).L.evalText('(set! agent-sea? #f)');   // any: the loaded Scheme core; line 1 is the columns
   const id = await Ed.agentSessions.rpc('agent-sessions') as string, b = await Ed.agentSessions.show(id);
   const exitedLine = () => frameList(Ed)!.lines[frameList(Ed)!.groupLines[0] - 1] ?? '';
   await until(() => frameList(Ed)?.rows.length === 9 && /5 of 8/.test(exitedLine()));

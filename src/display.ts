@@ -821,22 +821,24 @@ function textWidth(width: number, st: EdWindowState) {
   return st.centered ? Math.min(available, Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100))) : available;
 }
 
-function textColumns(w: EdWindow) {
+function textColumns(w: EdWindow) { return Ed.windowState(w).nowrap ? 0 : textRoom(w).cols; }
+/* The columns and rows window W has for text, zero before it is laid out. */
+function textRoom(w: EdWindow): { cols: number; rows: number } {
   const st = Ed.windowState(w);
-  if (st.nowrap) return 0;
   if (w.view) {
     const m = Ed.metrics(w), gutter = st.numbers ? Math.max(2, String(Ed.lineCountB(st.b)).length) + 2 : 0;
     const n = Math.floor(m.cw / m.ch) - gutter;
-    return Math.max(1, st.centered ? Math.min(n, Number(host.page.getVar('center-cols')) || 100) : n) | 0;
+    return { cols: Math.max(1, st.centered ? Math.min(n, Number(host.page.getVar('center-cols')) || 100) : n) | 0, rows: Ed.windowRows(w) };
   }
   const f = E.frame, size = f?.backend?.size();
-  if (!f || !size) return 0; // A detached editor has no wrapping surface.
+  if (!f || !size) return { cols: 0, rows: 0 }; // A detached editor has no wrapping surface.
   const drawn = f._layout as DispLayout | undefined;
   const root = Ed.displayRoot(f);
-  let width = size.cols;
-  if (drawn?.cols === width && drawn.root === root) width = drawn.rects.find(r => r.win === w)?.w ?? width;
-  else if (root) layout(root, 0, 0, width, size.rows, (win, _x, _y, cols) => { if (win === w) width = cols; });
-  return Math.max(1, textWidth(width, st));
+  let width = size.cols, height = size.rows - 1;
+  const rect = drawn?.cols === width && drawn.root === root ? drawn.rects.find(r => r.win === w) : undefined;
+  if (rect) ({ w: width, h: height } = rect);
+  else if (root) layout(root, 0, 0, width, height, (win, _x, _y, cols, rows) => { if (win === w) { width = cols; height = rows; } });
+  return { cols: Math.max(1, textWidth(width, st)), rows: Math.max(0, height - 1) };
 }
 
 /* CSS actually lays out a page, including its font fallback. Measure a
@@ -1780,5 +1782,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, cut, clip, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, cut, clip, glyphsOf, wrap, textColumns, textRoom, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

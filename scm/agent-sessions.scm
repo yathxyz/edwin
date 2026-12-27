@@ -45,6 +45,7 @@
     (string-append (if (or (string=? task "") (string=? task name)) "" (string-append task ": "))
                    name
                    (if (or (string=? kind "") (string=? kind name)) "" (string-append " (" kind ")")))))
+(require 'agent-signs)       ; the lines between the heading and the rows, and signs for a row
 (define (agent-sessions-heading status) (cons (string-append "Agents — " status) 'ba-title))
 ;; The line above a group's rows, or #f for none; and the one beneath an agent whose ended helpers are not shown.
 (define (agent-sessions-group-line group shown total expanded?)
@@ -210,5 +211,5 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                            agent-sessions-toggle-exited-row))
 (for-each (lambda (binding) (define-key agent-sessions-mode-map (car binding) (cdr binding)))
           '(("RET" . agent-session-open-row) ("/" . agent-find) ("TAB" . agent-sessions-toggle-exited-row)
-            ("e" . agent-sessions-toggle-exited) ("r" . agent-sessions-refresh) ("g r" . agent-sessions-refresh)))
+            ("e" . agent-sessions-toggle-exited) ("S" . agent-sea-toggle) ("M" . motion-toggle) ("r" . agent-sessions-refresh) ("g r" . agent-sessions-refresh)))
 (provide 'agent-sessions)

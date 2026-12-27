@@ -86,8 +86,9 @@ const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*',
 // The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
 // it bounds what any rows buffer can hand the layout.
 type Wire = Record<string, unknown>;
-interface Row { key: string; sid?: string; observedId?: string; epoch?: number; parent?: string; record: SchemeValue[]; data: string }
-interface Styled { text: string; face: string }
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; parent?: string; record: SchemeValue[]; data: string; agent?: string; work: Work }
+/* A piece of a line: its text and face, or the field that paints it (motion.ts). */
+interface Styled { text: string; face: string; field?: SchemeValue }
 interface Laid { data: string; depth: number; group: number; order: number; id: string; cells: Styled[]; widths: number[] }
 interface Entry { row: Row; laid: Laid; below: Entry[] }
 interface Shown { row: Row; line: number }
@@ -106,34 +107,90 @@ const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFr
 const count = (x: unknown) => (Number.isInteger(x) && (x as number) >= 0 ? x as number : signal('wrong-type-argument', 'Expected a non-negative integer', x as SchemeValue) as never);
 // One line at most CAP columns wide, cut with an ellipsis.
 const cell = (value: string, cap: number) => Ed.display.clip(label(value).replace(/\s+/g, ' ').trim(), cap);
-function rowsOf(value: Wire): Row[] {
+function rowsOf(value: Wire, before: Row[]): Row[] {
+  const known = new Map(before.map(r => [r.key, r.work]));
   return (Array.isArray(value.rows) ? value.rows.slice(0, MAX_ROWS) : []).filter(r => object(r) && (typeof r.sid === 'string' || typeof r.observedId === 'string')).map((r: Wire) => {
     const sid = typeof r.sid === 'string' ? r.sid : undefined, observedId = sid === undefined ? r.observedId as string : undefined;
     const record = [label(sid ?? observedId), sid === undefined, label(r.state), label(r.harness), label(r.model), label(r.host),
       label(r.project), label(r.activity), r.waiting === true, r.exited === true, Number.isSafeInteger(r.updated) ? r.updated as number : 0,
       label(r.name), label(r.type), label(r.task)];
-    return { parent: typeof r.parent === 'string' ? r.parent : undefined, key: sid === undefined ? 'o:' + observedId : 's:' + sid, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
+    const key = sid === undefined ? 'o:' + observedId : 's:' + sid;
+    return { agent: observedId ?? (typeof r.observed === 'string' ? r.observed : undefined), work: workOf(r, known.get(key)),
+      parent: typeof r.parent === 'string' ? r.parent : undefined, key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, record, data: JSON.stringify(record) };
   });
 }
-/* Text from Scheme, plain or as (TEXT . FACE), FACE a symbol naming a face. */
+/* ---------- what the agents are doing, for the signs of scm/agent-signs.scm ----------
+   A row brings the agent's last events and its state from the hub. They are no part of the row's record, so its cells
+   are not laid out again for them; whoever shows them asks for the work and reads it anew each time. Times are beats
+   (motion-beat). A hub's clock may be ahead, and its word takes a while: a newest event from the future, or of the last
+   three seconds, is taken to have come when it was first seen here, so that it is not half over when it is shown. */
+interface Work { state: string; since: number; events: { at: number; kind: string }[]; newest: number; ahead: number }
+const BEAT = 1000 / 12, FADE = 24;
+const beatOf = (w: Work, at: number) => Math.floor((at - w.ahead) / BEAT);
+/* By the hub's word for its state; without one, by the state the list shows. */
+const STANDS: Record<string, string> = { needs_you: 'ask', stalled: 'fail', queued: 'wait', waiting: 'wait', turn_ended: 'done', unsaid: 'done', done: 'done',
+  waiting_permission: 'ask', waiting_input: 'ask', background: 'wait', background_agents: 'wait', error: 'fail' };
+function workOf(r: Wire, before: Work | undefined): Work {
+  const time = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+  const events = (Array.isArray(r.events) ? r.events.slice(-32) : []).filter(e => Array.isArray(e) && time(e[0]) && typeof e[1] === 'string')
+    .map(e => ({ at: e[0] as number, kind: label(e[1]) })).sort((a, b) => a.at - b.at);
+  const newest = events.at(-1)?.at ?? 0, early = newest - Date.now(), ahead = before && before.newest === newest ? before.ahead : early > -3000 ? early : 0;
+  const said = typeof r.status === 'string', word = said ? r.status as string : r.waiting === true ? 'needs_you' : r.state === 'running' ? 'working' : String(r.state);
+  let state = Object.hasOwn(STANDS, word) ? STANDS[word] : 'idle', since = time(r.since) ? r.since : newest;
+  if (word === 'working') {
+    const call = events.findLast(e => e.kind.startsWith('tool_'));
+    if (call?.kind === 'tool_start') { state = 'run'; since = call.at; } else { state = 'think'; since = newest || since; }
+  }
+  return { state, since, events, newest, ahead };
+}
+const NO_WORK: Work = { state: 'idle', since: 0, events: [], newest: 0, ahead: 0 };
+class AgentWork { readonly key: string; constructor(key: string) { this.key = key; } __print() { return '#<agent-work>'; } }
+function work(x: SchemeValue): Work {
+  const w = x as unknown;
+  if (!(w instanceof AgentWork)) return L.signal('wrong-type-argument', 'Expected the work of an agent', x) as never;
+  return list?.rows.find(r => r.key === w.key)?.work ?? NO_WORK;
+}
+L.D('agent-work', 'AGENT', 'What AGENT is doing, for work-state, work-since, work-output and work-log, or #f when the session list does not have it. AGENT is an agent, a row of the list, or the vector agent-sessions-row-layout takes. It goes on as the agent does, and is at rest once the agent is no longer listed.', ([x]: SchemeValue[]) => {
+  const key = Array.isArray(x) ? (x[1] ? 'o:' : 's:') + x[0] : rows.has(x as object) ? (x as unknown as Handle).key : undefined;
+  const agent = key === undefined ? Ed.agentOf!(x) : undefined;
+  const row = list?.rows.find(r => agent ? r.agent === agent.id && !agent.agent : r.key === key);
+  return row ? new AgentWork(row.key) as unknown as SchemeValue : false;
+});
+L.D('work-state', 'WORK', 'think, run (a call is under way), ask (waits for you), wait (for other work, or in a queue), fail, done or idle.', ([x]: SchemeValue[]) => intern(work(x).state));
+L.D('work-since', 'WORK', 'The beat since when the state of WORK is what it is.', ([x]: SchemeValue[]) => { const w = work(x); return beatOf(w, w.since); });
+L.D('work-log', 'WORK', 'The last events of WORK, at most 32, as (BEAT . KIND), the newest first. KIND is prompt, tool_start, tool_end, tool_fail, permission, question, turn_end, subagent_start or subagent_end.', ([x]: SchemeValue[]) => {
+  const w = work(x); return L.listOf(w.events.toReversed().map(e => new L.Pair(beatOf(w, e.at), intern(e.kind))));
+});
+L.D('work-output', 'WORK BEAT', 'How much came of WORK about BEAT, from 0, nothing, to 1. An event counts from when it came and fades over two seconds.', ([x, b]: SchemeValue[]) => {
+  const w = work(x), beat = L.S.num(b, 'work-output'); let sum = 0;
+  for (const e of w.events) { const age = beat - beatOf(w, e.at); if (age >= 0 && age < FADE) sum += 0.7 * (1 - age / FADE); }
+  return Math.min(1, sum);
+});
+
+/* Text from Scheme, plain, as (TEXT . FACE), FACE a symbol naming a face, or as (TEXT . FIELD), FIELD a procedure that
+   paints it (motion-put!), such as the signs of scm/agent-signs.scm give: ("·" . FIELD) is a cell of a row that moves.
+   TEXT is what is there without motion's paint, and as wide as the sign. A row keeps its field until its data changes,
+   and the field is asked again whenever the hub says something new. */
 function styled(x: SchemeValue, who: string): Styled {
   if (!(x instanceof L.Pair)) return { text: L.S.str(x, who), face: '' };
-  const face = x.cdr instanceof L.Sym ? x.cdr.name : '';
+  const face = x.cdr instanceof L.Sym ? x.cdr.name : '', field = face ? null : L.fnOrNull(x.cdr);
+  if (field) return { text: L.S.str(x.car, who), face: '', field };
   return Ed.validTextFace(face) ? { text: L.S.str(x.car, who), face } : signal('wrong-type-argument', `${who} must give (TEXT . FACE), FACE an existing face`, x) as never;
 }
 /* Write LINES, each a list of styled pieces, into the frame's own buffer B; an edit by line keeps points and markers. */
 function draw(b: EdBuffer, lines: Styled[][]) {
-  const faces: { s: number; e: number; value: string }[] = [];
+  const faces: { s: number; e: number; value: string }[] = [], motion: EdTextSpan[] = [];
   let pos = 0, text = '';
   for (const line of lines) {
     for (const p of line) {
       if (p.face && p.text) faces.push({ s: pos, e: pos + p.text.length, value: p.face });
+      if (p.field !== undefined && p.text) motion.push({ s: pos, e: pos + p.text.length, value: p.field });
       text += p.text; pos += p.text.length;
     }
     text += '\n'; pos++;
   }
   if (b.text !== text) Ed.applyLineDiff(b, text, 'server');
-  if (faces.length) (b.textProperties ??= new Map()).set('face', faces); else b.textProperties?.delete('face');
+  for (const [name, spans] of [['face', faces], ['motion', motion]] as const) if (spans.length) (b.textProperties ??= new Map()).set(name, spans); else b.textProperties?.delete(name);
   b.textFaceTick = (b.textFaceTick ?? 0) + 1;
   b.modified = false; Ed.clearUndo(b); Ed.scheduleRender();
 }
@@ -159,8 +216,8 @@ function lay(row: Row, depth: number, layout: SchemeValue, columns: ReturnType<t
   if (typeof order !== 'number' || !Number.isFinite(order)) return signal('wrong-type-argument', 'A row layout ORDER must be a finite real number', order) as never;
   if (given.length !== columns.length) return signal('user-error', `A row layout must give ${columns.length} cells, one per column`, v[2]) as never;
   const cells = given.map((c, k) => {
-    const { text, face } = styled(c, 'agent-sessions-row-layout'), indent = k ? '' : '  '.repeat(Math.min(depth, 8));
-    return { text: indent + cell(text, columns[k].cap - indent.length), face };
+    const { text, face, field } = styled(c, 'agent-sessions-row-layout'), indent = k ? '' : '  '.repeat(Math.min(depth, 8)), room = columns[k].cap - indent.length;
+    return { text: indent + (field === undefined ? cell(text, room) : Ed.display.clip(label(text), room)), face, field };
   });
   return { data: row.data, depth, group, order, id: row.record[0] as string, cells, widths: cells.map(c => Ed.display.strWidth(c.text)) };
 }
@@ -202,7 +259,7 @@ function redraw(l: List) {
   const say = (name: string, args: SchemeValue[]) => {
     const said = L.call(name, args);
     if (said === false) return null;
-    const { text, face } = styled(said, name); return { text: label(text), face };
+    const { text, face, field } = styled(said, name); return { text: label(text), face, field };
   };
   const add = (group: SchemeValue, note: Styled | null) => { if (note) visible.push({ note, group }); };
   const live = (e: Entry): boolean => e.row.record[9] !== true || e.below.some(live);
@@ -222,7 +279,9 @@ function redraw(l: List) {
   const names = columns.map(c => ({ text: c.label, face: 'dired-dim' })), widths = names.map(c => Ed.display.strWidth(c.text)), own = widths.slice();
   for (const v of visible) if ('laid' in v) v.laid.widths.forEach((w, k) => { if (w > widths[k]) widths[k] = w; });
   const pad = (cells: Styled[], ws: number[]): Styled[] => cells.flatMap((c, k) => (k < cells.length - 1 ? [c, { text: ' '.repeat(widths[k] - ws[k] + 2), face: '' }] : [c]));
-  const lines = [[say('agent-sessions-heading', [l.status]) ?? { text: '', face: '' }], pad(names, own)];
+  // What Scheme puts between the heading and the rows: the sea of scm/agent-signs.scm.
+  const above = L.arr(L.call('agent-sessions-above', [])).map(x => { const { text, face, field } = styled(x, 'agent-sessions-above'); return [{ text: label(text), face, field }]; });
+  const lines = [[say('agent-sessions-heading', [l.status]) ?? { text: '', face: '' }], ...above, pad(names, own)];
   const shown: Shown[] = [], groupLines: SchemeValue[] = [];
   for (const v of visible) {
     if ('laid' in v) { shown.push({ row: v.row, line: lines.length + 1 }); lines.push(pad(v.laid.cells, v.laid.widths)); }
@@ -250,7 +309,7 @@ function redraw(l: List) {
 }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
-  l.status = label(value.status); l.rows = rowsOf(value); redraw(l);
+  l.status = label(value.status); l.rows = rowsOf(value, l.rows); redraw(l); Ed.motion?.refresh();
 }
 function retire(data: EdBuffer) { queueMicrotask(() => Ed.retireOwnedBuffer(data, () => list?.data !== data)); }
 async function openList(display: boolean): Promise<EdBuffer> {
@@ -290,6 +349,11 @@ L.D('agent-list', '[BUFFER]', 'The session list BUFFER as #(LIST ROWS GROUP-LINE
   if (!list || list.buffer !== b) return false;
   const h: Handle = { frame: here(), buffer: b, __print: () => '#<agent-session-list>' };
   lists.add(h); return [h as unknown as SchemeValue, list.shown.length, L.listOf(list.groupLines), list.expanded];
+});
+L.D('agent-list-room', '', 'Where the session list is shown, as #(BUFFER COLUMNS ROWS) of the window, or #f when no window shows it.', () => {
+  const w = list && Ed.allWindows().find(w => w.buffer === list!.buffer);
+  if (!w) return false;
+  const { cols, rows } = Ed.display.textRoom(w); return [w.buffer, cols, rows];
 });
 L.D('agent-rows', 'LIST FROM COUNT', 'Up to 64 rows shown in LIST from index FROM, in order, as #(ROW LINE ID OBSERVED? WAITING? EXITED?). ROW is bound to the frame and list of LIST and the incarnation shown; ID is a label only.', ([x, from, n]: SchemeValue[]) => {
   const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), start = count(from), records: SchemeValue[] = [];

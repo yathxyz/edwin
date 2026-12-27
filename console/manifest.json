@@ -147,6 +147,7 @@
   "scm/brain-notes.scm",
   "scm/brain-agenda.scm",
   "scm/agent-transcript.scm",
+  "scm/agent-signs.scm",
   "scm/agent-sessions.scm",
   "scm/agent-prompts.scm",
   "scm/agent-tree.scm",

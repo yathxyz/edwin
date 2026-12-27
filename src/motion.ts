@@ -1,7 +1,7 @@
 /* Motion: the text property `motion` gives a stretch of a buffer's text to a field, a procedure that says what is
    painted there. (FIELD BEAT ON?) answers (NEXT . PIECES). PIECES are strings and (TEXT . FACE), together as many
    characters as the stretch has; NEXT is the number of beats until the field wants to be asked again, or #f for not
-   before something happens. With ON? #f it gives its picture at rest and NEXT is not used. The text stays what it is, so
+   before something happens (motion-refresh!). With ON? #f it gives its picture at rest and NEXT is not used. The text stays what it is, so
    undo, search, copies, files and shared buffers know nothing of it. One clock of twelve beats a second serves every
    frame; it sleeps until a field on the screen is due, and a frame is painted only when a picture changed. */
 (function () {
@@ -30,11 +30,12 @@ function read(answer: SchemeValue, asked: number, on: boolean): Picture {
   }
   return { text, face, on, round, asked, due: on && next !== false ? asked + (next as number) : Infinity };
 }
-/* A picture that did not change stays the same object. */
+/* A picture that did not change stays the same object. One that moves is not asked for before it is due, whatever
+   happened; one that stands still, or is not on the screen, is out of date with each refresh. */
 function ask(field: object, on: boolean, beat: number): Picture | null {
   if (failed.has(field)) return null;
   const old = pictures.get(field);
-  if (asking || old && old.on === on && old.round === round && old.asked <= beat && beat < old.due) return old ?? null;
+  if (asking || old && old.on === on && old.asked <= beat && beat < old.due && (old.due < Infinity || old.round === round)) return old ?? null;
   asking = true;
   try {
     L.resetOps();
@@ -61,6 +62,7 @@ function arm() {
   clearTimeout(timer);
   const due = Math.min(...E.frames.map(f => views.get(f)?.due ?? Infinity));
   timer = due < Infinity ? setTimeout(tick, Math.max(1, Math.ceil(due * BEAT - Date.now()))) : undefined;
+  (timer as { unref?(): void } | undefined)?.unref?.();   // where a process may end, this does not hold it
 }
 function tick() {
   timer = undefined;
@@ -81,9 +83,9 @@ function tick() {
   if (changed) Ed.scheduleJobRender();
   arm();
 }
-function refresh() {
+function refresh(all = false) {
   round++;
-  for (const f of E.frames) { const v = views.get(f); if (v?.seen.size) v.due = 0; }
+  for (const f of E.frames) { const v = views.get(f); if (v?.seen.size && (all || v.due === Infinity)) v.due = 0; }
   arm();
 }
 
@@ -152,7 +154,7 @@ Ed.motion = {
 L.D('motion-put!', 'START END FIELD', 'Let FIELD paint the text from START to END of the current buffer: a procedure of the beat, twelve a second, and whether motion is on, that gives (NEXT . PIECES). PIECES are strings and (TEXT . FACE), as many characters as the text has; NEXT is the beats until FIELD is asked again, or #f for not before motion-refresh!. The text itself does not change.', ([s, e, field]: SchemeValue[]) => {
   L.call('put-text-property', [s, e, L.intern('motion'), field]); return false;
 });
-L.D('motion-refresh!', '', 'Something happened that motion fields show: ask every one on the screen again.', () => { refresh(); return false; });
+L.D('motion-refresh!', '', 'Something happened that motion fields show: ask those that stand still again. One that moves is asked when its NEXT beats are over.', () => { refresh(); return false; });
 L.D('motion-beat', '', 'The beat it is now: twelve a second, counted from 1970 as the times of events are.', () => now());
 L.CMD('motion-toggle', '', '', 'Stop or start all motion.', () => {
   const on = L.get('motion-moves?') === false;

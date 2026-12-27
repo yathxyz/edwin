@@ -68,6 +68,16 @@ const modelName = (value: unknown): string => {
 // The session list's data: frames lay it out (scm/agent-sessions.scm). Labels are one line of at most 256 units.
 const LIST = ' *Agent Session Rows*', LIST_ID = 'name:' + LIST;
 const label = (x: unknown) => line(x).slice(0, 256);
+/* What the signs of a row read (scm/agent-signs.scm): the last events of the agent as [AT, KIND], the oldest first, and
+   the state the hub says it is in. No words of the agent. */
+const EVENTS = new Set(['prompt', 'tool_start', 'tool_end', 'tool_fail', 'permission', 'question', 'turn_end', 'subagent_start', 'subagent_end']);
+const instant = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const workOf = (o: Json | undefined): Json => {
+  if (!o) return {};
+  const { tail, status } = o;
+  return { events: (Array.isArray(tail) ? tail.slice(-32) : []).filter((e: Json | null) => instant(e?.at) && EVENTS.has(e!.kind)).map((e: Json) => [e.at, e.kind]),
+    ...(typeof status?.state === 'string' ? { status: label(status.state), since: instant(status.since) ? status.since : 0 } : {}) };
+};
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
 const NUMBER = /^\d{1,15}$/, REVISION = /^[\x21-\x7e]{1,128}$/;
 const TREE_FIELDS: Record<string, RegExp> = {
@@ -514,7 +524,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     this.factReads.set(sid, work); return work;
   }
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
-     the agent that started this one: s:SID or o:ID. */
+     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. */
   rows(): Json[] {
     const known = this.known(), observed = known.observed, sessions = new Map([...this.lost, ...known.sessions]);
     const rows: Json[] = [], linked = new Map<string, Json>();
@@ -534,12 +544,14 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
           modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')), host: label(s.host), project: label(o?.project || s.cwd),
         activity: offline ? '' : label([s.acp?.pending?.[0]?.title, s.acp?.activity === 'none' ? '' : s.acp?.activity, o?.tool?.name].filter(Boolean).join(' — ')),
         name: label(s.acp?.title || o?.title || s.sid), type: '', task: label(o?.task), parent: parent(o),
-        waiting: !offline && !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0 });
+        waiting: !offline && !!(s.acp?.pending?.length || o?.pending), exited: s.alive === false, updated: s.updatedAt || 0,
+        ...(o ? { observed: o.id } : {}), ...(offline || s.alive === false ? {} : workOf(o)) });
     }
+    const over = (o: Json) => o.endedAt != null || !!o.endReason || o.state === 'exited';
     for (const o of observed.values()) if (!joined(o)) rows.push({ observedId: o.id, state: waitsOnAgents(o) ? 'background_agents' : label(o.state), harness: label(o.harness), model: label(modelName(o.model)), host: label(o.host),
       project: label(o.project), activity: label(o.pending?.message || o.tool?.name || o.lastMessage),
       name: label(o.title || o.agentType || o.harness), type: label(o.agentType), task: label(o.task), parent: parent(o), waiting: !!o.pending,
-      exited: o.endedAt != null || !!o.endReason || o.state === 'exited', updated: o.lastAt || 0 });
+      exited: over(o), updated: o.lastAt || 0, ...(over(o) ? {} : workOf(o)) });
     return rows;
   }
   publish(name: string, mode: string, text: string, locals: Json, valid: () => boolean, patch?: TranscriptPatch): Promise<Published> {

@@ -157,7 +157,7 @@ function setEnabled(value: SchemeValue) { enabled = L.truthy(value); settings();
 L.magic('motion-moves?', () => enabled, setEnabled, 'Whether anything moves in Edwin: jobs and motion fields. A reduced-motion preference of the system always takes precedence.');
 L.D('set-animations!', 'enabled', 'Enable or disable motion in every display, as motion-moves? does.', ([value]: SchemeValue[]) => setEnabled(value));
 /* Whether something may move has changed. */
-function settings() { refresh(false, true); Ed.motion?.refresh(); }
+function settings() { refresh(false, true); Ed.motion?.refresh(true); }
 Ed.jobActivity = {
   forWindow: activity,
   refresh,

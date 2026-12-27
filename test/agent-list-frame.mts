@@ -17,12 +17,15 @@ export function after(t: TestContext, fn: () => unknown) {
   let once: (() => unknown) | undefined = fn;
   t.after(async () => { const run = once!; once = undefined; await run(); });
 }
-export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void, cols = 200) {
+export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: FakeAgentHub) => void, cols = 200, sea = false) {
   const fake = await new FakeAgentHub().start(); fill(fake);
   const ctx = freshFrame(mode), { Ed, L, EdSchemeDev: dev } = ctx as Runtime, E = Ed.E;
   Ed.boot({ host: (ctx as Runtime).EdHost });
-  Ed.makeFrame(null, { backend: { size: () => ({ cols, rows: 40 }), draw() {} } });
+  let model: Runtime;
+  const size = { cols, rows: 40 };
+  Ed.makeFrame(null, { backend: { size: () => size, draw(m: Runtime) { model = m; } } });
   Ed.installAgentSessions(true);
+  if (!sea) L.evalText('(set! agent-sea? #f)');   // the lines of these tests begin with the rows
   const FrameError = vm.runInContext('Error', ctx), buffers = new Map<string, Runtime>(), kills = new Set<(id: string) => void>();
   const updateLocals = (id: string, locals: Record<string, unknown>) => {
     const b = buffers.get(id); if (!b) return;
@@ -82,5 +85,7 @@ export async function setup(t: TestContext, mode: 'direct' | 'gen', fill: (hub: 
     return Ed.callInteractively(L.intern(name));
   };
   const open = async () => { Ed.feedKey('<cmd:agent-sessions>', true); await settle(); assert.equal(E.current, list()); };
-  return { fake, owner, Ed, L, E, dev, buffers, calls, settle, list, lines, at, point, opens, open, run };
+  // The rows on the screen, with what moves in them.
+  const screen = () => { Ed.render(); return (model.lines as { text: string }[][]).map(l => l.map(s => s.text).join('').trimEnd()); };
+  return { screen, size, date: vm.runInContext('Date', ctx) as DateConstructor, fake, owner, Ed, L, E, dev, buffers, calls, settle, list, lines, at, point, opens, open, run };
 }

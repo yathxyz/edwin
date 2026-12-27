@@ -1890,6 +1890,8 @@ interface EdApi {
   /* SHOW empties B's surface and puts B in MODE */
   /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */
   workbenchAgent?(id: string, name: string): SchemeValue;
+  /** The reported session an AGENT or a list row names, and the helper in it that AGENT is. */
+  agentOf?(x: SchemeValue): { id: string; agent?: string };
   agentSurface: { show(b: EdBuffer, mode: string): SchemeValue };
   agentTranscript: {
     install(b: EdBuffer, meta: Record<string, unknown>, ver: number): void;
@@ -3173,6 +3175,7 @@ interface EdDisplayApi {
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
   wrapBreak(first: number, overflow: number, lastSpace: number): number;
   textColumns(w: EdWindow): number;
+  textRoom(w: EdWindow): { cols: number; rows: number };
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   windowRects(): EdWindowRect[];
   fits(tree: EdPaneTree, cols: number, rows: number): boolean;
