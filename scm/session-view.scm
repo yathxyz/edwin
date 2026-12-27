@@ -196,7 +196,7 @@
     (let* ((to (and (not (default-object? to)) to))
            (items (let draw ((columns (agent-tree-columns)) (again? #t))
                     (let* ((width (let ((held (ss-local s 'width)) (most (max 30 (- columns (if (< columns 60) 1 2)))))      ; one that nearly fills the window stays, or all lines would be made anew
-                                    (if (and held (< held columns) (>= held (- most 3))) held (max 30 (- most (if held 0 2))))))
+                                    (if (and held (< held columns) (>= held (- most 3))) held most)))
                            (kept (ss-local! s 'width width)) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
                       (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
                       (let ((now (agent-tree-columns))) (if (and again? (<= now width)) (draw now #f) items))))))     ; more digits in the line numbers
