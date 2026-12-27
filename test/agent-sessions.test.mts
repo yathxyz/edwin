@@ -623,7 +623,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   const state = async () => (await c.open(id)).meta!.locals.agentState;
   const shows = async (rows: string) => { for (let i = 0; i < 300 && await seen() !== rows; i++) await sleep(10); assert.equal(await seen(), rows); };
   const before = await seen(), { epoch } = await state(), told = before.split(',').find(r => r.startsWith('told'))!;
-  assert.equal(before, ['ends idle', 'stays running', told].sort().join());
+  assert.equal(before, ['ends idle', 'stays working', told].sort().join());
   hub.emit('hub', { status: 'down' });
   await shows(['ends offline', 'stays offline', told].sort().join());
   assert.equal((await rowsOf(c)).status, 'hub down');
@@ -633,7 +633,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   hub.emit('hub', { status: 'up' });
   await shows(['stays offline', told].sort().join());
   hub.emit('session', stays);
-  await shows(['stays running', told].sort().join());
+  await shows(['stays working', told].sort().join());
   assert.equal((await state()).state, 'running');
   // The hub says ready only at the start of a stream; the agent can be steered again all the same.
   await untilRows(c, 'connected'); assert.equal((await state()).steerable, true);
@@ -641,7 +641,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   const handle = hub.handle.bind(hub), first = Promise.withResolvers<void>(), old = JSON.stringify({ sessions: [stays] });
   let asked = 0;
   hub.add('later'); hub.emit('session', hub.sessions.get('later')!);
-  await shows(['later idle', 'stays running', told].sort().join());
+  await shows(['later idle', 'stays working', told].sort().join());
   hub.handle = async (req, res) => {
     if (req.url !== '/v1/sessions' || asked++) return handle(req, res);
     await first.promise; res.writeHead(200, { 'content-type': 'application/json' }); res.end(old);
@@ -655,7 +655,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   first.resolve(); await sleep(200);
   assert.equal((await rowsOf(c)).status, 'hub up'); await shows(['later offline', 'stays offline', told].sort().join());
   hub.sessions.delete('later'); hub.emit('session', stays); second.resolve();
-  await untilRows(c, 'connected'); await shows(['stays running', told].sort().join());
+  await untilRows(c, 'connected'); await shows(['stays working', told].sort().join());
   hub.handle = handle;
   // Nor does a new stream forget them while the hub behind it is down.
   hub.handle = async (req, res) => {
@@ -668,7 +668,7 @@ test('a hub that restarts leaves the sessions known in the list, marked as offli
   await shows('stays offline');
   hub.handle = handle;
   for (const res of hub.streams) res.destroy();
-  await shows(['stays running', told].sort().join());
+  await shows(['stays working', told].sort().join());
 });
 
 test('a hub that restarts does not announce again what an agent waited for before', async t => {
@@ -1199,7 +1199,7 @@ test('review 7: concurrent attached-list replacements keep bounded rows and thei
   await untilRows(c, 'FINAL-');
   const { rows } = await rowsOf(c);
   for (const r of rows) {
-    assert.ok(r.activity.length <= 256, 'each label the daemon publishes is bounded');
+    assert.ok(r.name.length <= 256, 'each label the daemon publishes is bounded');
     assert.equal(r.epoch, hub.sessions.get(r.sid)!.createdAt);
   }
   assert.deepEqual(rows.map(r => r.sid).sort(), ['row_a', 'row_b', 'row_c']);

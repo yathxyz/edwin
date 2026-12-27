@@ -575,7 +575,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                       (string-append
                        "Agents: those that need you first, then what is finished for you to read, what works, and what is over.\n\n"
                        (apply string-append (map (lambda (k) (string-append (string-pad-right (string-join (map (lambda (key) (string-replace key " " "")) (cddr k)) "  ") 16) (cadr k) "\n")) (agent-sessions--keys-here)))
-                       "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:nova the host.\n\n"
+                       "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:birch the host.\n\n"
                        "● needs you   ✗ failed or stalled   ✓ finished   ✻ works   ◦ waits   ■ stopped   · idle or ended\n")
                       agent-list-keys-mode))
   #f)
