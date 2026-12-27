@@ -65,8 +65,6 @@
           (part (if last? "╰" "├") (if last? "╰" "┣") 2 all) (part "─" "━" 1 (list (car all))))))
 
 ;;;; The sea: three rows above the list. Every agent that no other started is a boat, and the water is rough where events come.
-(defvar agent-sea? 'kept "Whether the sea is shown above the list of agents: #t, #f, or kept for as S left it.")
-(define (agent-sea--on?) (if (eq? agent-sea? 'kept) (kept-value "agent-sea" #t) agent-sea?))
 (define sea--widest 120)
 (define sea--size 0)                                    ; the columns, 0 for no sea
 (define sea--keys '()) (define sea--boats '#())         ; the agents and their works, from left to right
@@ -127,13 +125,4 @@
         (set! sea--swells (list->vector (map (lambda (d) (exp (- (expt (/ (- d sea--wide) spread) 2)))) (iota (+ 1 (* 2 sea--wide)))))))
       (motion-refresh!))
     (if (= size 0) '() (map (lambda (row) (list (cons (make-string size #\space) row))) sea--rows))))
-(define-command (agent-sea-toggle)
-  "Show or hide the sea above the list of agents (S)."
-  (interactive)
-  (let ((on (not (agent-sea--on?))))
-    (kept-value! "agent-sea" on)
-    (unless (eq? agent-sea? 'kept) (set! agent-sea? on))
-    (agent-sessions--redraw!)
-    (when (and on (= sea--size 0)) (message "The window is too small for the sea")))
-  #f)
 (provide 'agent-signs)

@@ -2,7 +2,6 @@
 ;;; their live updates and calls agent-sessions-draw! at every change; here are the groups and their order, the line of
 ;;; an agent, what is folded, and the commands and keys. The list is a surface of blocks (src/agent-tree.ts): an agent is
 ;;; the block of its key, so point stays on it, and only lines that differ are written.
-(require 'agent-signs)
 
 ;; An agent is a vector: numbers are 0 and strings "" where nothing is known. STATE is Workbench's word (needs_you,
 ;; stalled, failed, working, waiting, queued, done, turn_ended, unsaid, idle, ended, offline) and SINCE when it began, WHY
@@ -209,6 +208,7 @@
 (define agent-sessions--shape '())
 (define (agent-sessions-draw! buffer)
   "Draw the agents of the list BUFFER again, as they are now."
+  (require 'agent-signs)
   (with-current-buffer buffer
     (let* ((lst (agent-list buffer)) (records (vector->list (agent-list-records lst))) (now (real-time)) (width (- (agent-tree-columns) 1)) (kept (agent-tree-key))
            (trees (agent-sessions--forest records)) (numbers (min 6 (fold-left (lambda (n r) (max n (string-length (ag-number r)))) 0 records)))
@@ -574,6 +574,20 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
        (cond ((ag-observed? r) (agent-tree-send (agent-sessions--row r)))
              ((commandp 'agent-session-quick-prompt) (agent-session-quick-prompt))
              (else (user-error agent-tree--read-only))))))
+  #f)
+
+;;;; The sea (scm/agent-signs.scm, which is read when the list is first drawn)
+(defvar agent-sea? 'kept "Whether the sea is shown above the list of agents: #t, #f, or kept for as S left it.")
+(define (agent-sea--on?) (if (eq? agent-sea? 'kept) (kept-value "agent-sea" #t) agent-sea?))
+(define-command (agent-sea-toggle)
+  "Show or hide the sea above the list of agents (S)."
+  (interactive)
+  (require 'agent-signs)
+  (let ((on (not (agent-sea--on?))))
+    (kept-value! "agent-sea" on)
+    (unless (eq? agent-sea? 'kept) (set! agent-sea? on))
+    (agent-sessions--redraw!)
+    (when (and on (= sea--size 0)) (message "The window is too small for the sea")))
   #f)
 
 ;;;; Keys
