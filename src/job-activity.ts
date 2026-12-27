@@ -28,7 +28,8 @@ const kinds: Record<EdJobKind, true> = { work: true, network: true, ai: true, ta
 let defaultStyle = 'ascii', enabled = true, nativeReduced = false;
 const query = '(prefers-reduced-motion: reduce)';
 const media = typeof matchMedia === 'function' ? matchMedia(query) : null;
-const motion = (f: EdFrame) => enabled && (f.root ? !media?.matches : !f.backend?.gui || (!nativeReduced && L.get('gui-motion') !== false));
+const motion = (f: EdFrame) => enabled && (f.root ? !media?.matches && !f.root.ownerDocument?.hidden
+  : !f.backend?.gui || (!nativeReduced && !f.backend.hidden && L.get('gui-motion') !== false));
 
 type Entry = { job: EdJob<unknown>; meter: string };
 let running: EdJob<unknown>[] = [];
@@ -152,18 +153,23 @@ L.D('define-spinner-frames!', 'name frames', 'Define a spinner frame set NAME. F
   refresh(false, true);
   return L.intern(n);
 });
-L.D('set-animations!', 'enabled', 'Enable or disable job animation in every display. Reduced-motion preferences always take precedence.', ([value]: SchemeValue[]) => {
-  enabled = L.truthy(value); refresh(false, true); return enabled;
-});
+function setEnabled(value: SchemeValue) { enabled = L.truthy(value); settings(); return enabled; }
+L.magic('motion-moves?', () => enabled, setEnabled, 'Whether anything moves in Edwin: jobs and motion fields. A reduced-motion preference of the system always takes precedence.');
+L.D('set-animations!', 'enabled', 'Enable or disable motion in every display, as motion-moves? does.', ([value]: SchemeValue[]) => setEnabled(value));
+/* Whether something may move has changed. */
+function settings() { refresh(false, true); Ed.motion?.refresh(); }
 Ed.jobActivity = {
   forWindow: activity,
   refresh,
-  setNativeReduced(value) { if (nativeReduced !== value) { nativeReduced = value; refresh(false, true); } },
+  moves: motion,
+  settings,
+  setNativeReduced(value) { if (nativeReduced !== value) { nativeReduced = value; settings(); } },
   get visible() { return visible.length !== 0; },
   get revision() { return revision; },
   get timerPending() { return timer !== undefined; },
 };
-Ed.host.page.onMedia(query, () => refresh(false, true));
+Ed.host.page.onMedia(query, settings);
+if (typeof document === 'object') document.addEventListener?.('visibilitychange', settings);
 Ed.onFrameEvent(({ type }) => { if (type === 'focus' || type === 'blur') refresh(); });
 Ed.jobs.subscribe(() => { running = Ed.jobs.list().filter(job => job.state === 'running'); refresh(); });
 })();

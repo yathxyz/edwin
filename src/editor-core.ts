@@ -2874,6 +2874,7 @@ function setTextProperty(b: EdBuffer, s: number, e: number, name: string, value:
   spans.splice(at, end - at, ...replacement);
   if (validatingMapped === b) failedTextWrite(b); // The staged display property offsets no longer describe the published table.
   if (!spans.length) { b.textProperties!.delete(name); if (!b.textProperties!.size) b.textProperties = undefined; }
+  if (name === 'motion') { b.textFaceTick = (b.textFaceTick ?? 0) + 1; scheduleRender(); }
   if (name === 'face') {
     b.textFaceTick = (b.textFaceTick ?? 0) + 1;
     if (checkedTransaction) checkedTransaction.effects.push(() => hooks.textFacesChanged?.(b));
@@ -9304,6 +9305,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   w.lastLine = shown > 0 ? lineNoB(b, lines[shown - 1].o) : 0; w.rows = windowRows(w);
   }
   view._lines = lines;
+  Ed.motion?.paint(f, w);
   if (w.onVisibleRows) w.onVisibleRows(pageTextRows(w, view, m));
   /* The modeline fields are set only when they change: a DOM write dirties the layout even when
      the text is the same. */
@@ -9457,7 +9459,11 @@ function renderJobFrames() {
   for (const f of E.frames) {
     if (!f.wroot || !f.sel) continue;
     if (f.backend) renderFrame(f);
-    else if (f.root) withFrame(f, () => { for (const w of leaves(displayRoot(f))) if (w.ml) renderJobActivity(w); });
+    else if (f.root) withFrame(f, () => {
+      Ed.motion?.begin(f);
+      for (const w of leaves(displayRoot(f))) if (w.ml) { renderJobActivity(w); Ed.motion?.paint(f, w); }
+      Ed.motion?.end();
+    });
   }
 }
 function frameKey(f: EdFrame) {
@@ -9478,7 +9484,7 @@ function frameKey(f: EdFrame) {
     else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
     if (cursors) for (const c of cursors) k += `:c${c.pt},${c.mark},${c.markActive},${c.visual}`;
   }
-  k += '|j' + (Ed.jobActivity?.revision ?? 0);
+  k += '|j' + (Ed.jobActivity?.revision ?? 0) + '|m' + (Ed.motion?.revision(f) ?? 0);
   return k;
 }
 function renderFrame(f: EdFrame) {
@@ -9487,10 +9493,11 @@ function renderFrame(f: EdFrame) {
   /* A model frame (no page) is laid out and drawn by display.ts, which sets hooks.renderModel. */
   const drawings = globalThis.EdDrawing;
   drawings?.begin(f);
+  Ed.motion?.begin(f);
   try {
     if (f.backend) { if (hooks.renderModel) withFrame(f, () => hooks.renderModel!(f)); }
     else withFrame(f, () => renderOne(f));
-  } finally { drawings?.end(f); }
+  } finally { drawings?.end(f); Ed.motion?.end(); }
 }
 function renderOne(f: EdFrame) {
   if (Ed.tabs.dom(f)) sizeChanged();

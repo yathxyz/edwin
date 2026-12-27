@@ -19,6 +19,7 @@
   "src/pool.js",
   "src/jobs.js",
   "src/job-activity.js",
+  "src/motion.js",
   "src/complete.js",
   "src/extras.js",
   "src/project-grep.js",

@@ -1224,8 +1224,8 @@ test('every text colour can be read on every background it is drawn on, in both 
     ...['', 'rg', 'lz', 'im', 'pm', 'px', 'snipe', 'cursor-secondary', 'cl rg', 'cl lz', 'cl im', 'cl pm', 'diff-word rg'].map(a => [a, 4.5] as [string, number]),
     ...['cl', 'diff-add', 'diff-remove', 'diff-change', 'diff-gap'].map(a => [a, 3] as [string, number]),
   ];
-  /* Not text of the buffer, or drawn for less than half a second. */
-  const PARTS = /^(default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
+  /* Not text of the buffer, or drawn for less than half a second; the moving signs fade into the background. */
+  const PARTS = /^(motion-|default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
   const text = Object.keys(D.FACES).filter(k => !PARTS.test(k)).map(k => k.replace('.', ' '));
   const PAIRS: [string, number][] = [
     ...['', ' inactive'].flatMap(i => ['modeline', ...['state', 'name', 'pos', 'mode', 'extra', 'sync', 'cmd', 'job', 'job-label'].map(p => 'modeline ml-' + p)].map(k => [k + i, 4.5] as [string, number])),
@@ -1302,8 +1302,10 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   /* The default and area faces, the popup's background, and the sync, job and inline ghost
      faces (in frame styles outside the sheets parsed above); the page draws a snipe match as a box over the text. */
   const CELL_ONLY = new Set(['default', 'echo', 'corfu', 'rule', 'ml-sync', 'ml-job', 'ml-job-label', 'job-mark', 'inline-ghost', 'snipe']);
+  for (const [k, { fg, mix }] of Object.entries(D.FACES as Record<string, { fg: string; mix: number }>)) if (k.startsWith('motion-'))
+    assert.ok(sheets['motion-css'].includes(`.${k} { color: color-mix(in srgb, var(--ed-${fg}, var(--${fg})) ${Math.round(mix * 100)}%, var(--ed-bg, var(--bg))); }`), k);
   for (const [k, spec] of Object.entries(D.FACES)) {
-    if (CELL_ONLY.has(k)) continue;
+    if (CELL_ONLY.has(k) || k.startsWith('motion-')) continue;
     assert.ok(fromCss[k], `FACES.${k} has a rule in the stylesheets`);
     const css = norm(fromCss[k]), mine = norm(spec as Record<string, unknown>);
     assert.deepEqual(mine, css, `FACES.${k}`);

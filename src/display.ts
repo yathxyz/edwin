@@ -35,7 +35,7 @@
 type DispTheme = 'light' | 'dark';
 type DispRGBA = [number, number, number, number];
 /* A face spec in palette tokens (the comment above FACES). */
-type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
+type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; glyph?: string; p?: number; mix?: number };
 type DispGlyph = EdGlyph & { end?: number; widget?: EdWidgetView; track?: number };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
@@ -110,7 +110,7 @@ const PALETTE: Record<DispTheme, Record<string, string>> = {
    w the font weight; i italic, u underline (a token: in that colour), s strike-through, box an outline in the fg colour; hide: the character
    takes no cell; glyph: shown instead of the character. p orders the layers: 0 the area (echo, modeline,
    current line), 1 the text's own class, 2 the combinations (pa.d3, cand.sel), 3 the highlights, 4 avy, 5 the
-   colours of other writers. A key "a.b" applies when a cell has both classes. */
+   colours of other writers; mix how much of fg is taken, the rest being the background. A key "a.b" applies when a cell has both classes. */
 const TAG_BG = 'rgb(127 127 127 / 0.12)';
 const FACES: Record<string, DispFaceSpec> = {
   default: { fg: 'fg', bg: 'bg', p: 0 }, cl: { bg: 'hl', p: 0 }, pulse: { bg: 'pulse', p: 0.5 },
@@ -183,6 +183,14 @@ const FACES: Record<string, DispFaceSpec> = {
   'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
+/* The faces of moving signs (motion.ts): motion-HUE-1, nearly the background, to motion-HUE-5, the colour itself. */
+const MOTION: string[] = [];
+for (const [hue, fg] of Object.entries({ ink: 'fg', think: 'co', run: 'kw', ask: 'rb3', fail: 'rb1', done: 'rb2', sea: 'st' })) [16, 34, 55, 78, 100].forEach((share, i) => {
+  const name = `motion-${hue}-${i + 1}`;
+  FACES[name] = { fg, mix: share / 100 };
+  MOTION.push(`.text .ln .${name} { color: color-mix(in srgb, var(--ed-${fg}, var(--${fg})) ${share}%, var(--ed-bg, var(--bg))); }`);
+});
+Ed.host.page.addStyle('motion-css', MOTION.join('\n'));
 Ed.host.page.addStyle('dired-css', `
 .text .dired-header { font-weight: 700; color: var(--fg); }
 .text .dired-dim { color: var(--dim); }
@@ -284,7 +292,8 @@ function resolveFace(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, Di
       const alpha = (e.a ?? 1) * back.rgba[3];
       bg = alpha === 1 ? back.hex : over(back.rgba, alpha, colorValue(bg)!.rgba);
     }
-    if (front === 'transparent') fgT = true; else if (front) { fg = front.hex; fgT = false; }
+    if (front === 'transparent') fgT = true; else if (front) { fg = front.hex; fgT = false; out.plain = undefined; }
+    if (e.mix && front && front !== 'transparent') { fg = over(front.rgba, e.mix, colorValue(bg)!.rgba); out.plain = e.mix < 0.5 ? '#7f7f7f' : front.hex; }
     if (e.w) out.weight = e.w;
     if (e.i) out.italic = true;
     if (e.u) { out.underline = true; out.underlineColor = typeof e.u === 'string' ? colorValue(pal[e.u])!.hex : undefined; }
@@ -977,6 +986,27 @@ function paintTextRow(g: Grid, r: DispRect, x: DispLaid, rw: DispGlyph[], y: num
   return cursorX;
 }
 
+/* The moving signs of window R (motion.ts), in the cells of their text. */
+function drawMotion(g: Grid, r: DispRect, f: EdFrame) {
+  const spans = r.b.textProperties?.get('motion');
+  if (!spans || !Ed.motion) return;
+  let i = 0;
+  for (const { y, pos } of r.map) for (let k = 0; k < pos.length; k++) {
+    const p = pos[k];
+    if (p < 0) continue;
+    while (i < spans.length && spans[i].e <= p) i++;
+    if (i === spans.length) return;
+    if (spans[i].s > p) continue;
+    const sign = Ed.motion.picture(f, spans[i].value), ch = sign?.text[p - spans[i].s], face = sign?.face[p - spans[i].s];
+    let w = 1; while (pos[k + w] === p) w++;
+    if (ch && charWidth(ch.codePointAt(0)!) === w) {
+      g.ch[y][r.x + k] = ch;
+      if (face) g.fc[y].fill(`${g.fc[y][r.x + k]} ${face}`, r.x + k, r.x + k + w);
+    }
+    k += w - 1;
+  }
+}
+
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
@@ -1342,6 +1372,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
     }
     const st = r.win === sel ? selectedState : Ed.windowState(r.win), jobs = Ed.jobActivity?.forWindow(f, r.win);
     const c = drawWindow(g, r, st, gui, f, images, drawings, jobs);
+    drawMotion(g, r, f);
     if (!c) continue;
     if (st.selected && !E.mini) {   // the frame's own cursor, hollow while the frame does not have the keyboard
       const state = st.look.state || null;

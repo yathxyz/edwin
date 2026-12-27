@@ -204,7 +204,7 @@ lib.mapAttrs (name: check:
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     node --test ${edwin}/edwin/test/standalone.test.mts ${edwin}/edwin/test/row-offsets.test.mts \
       ${edwin}/edwin/test/prescient-browser.test.mts ${edwin}/edwin/test/save-place-browser.test.mts ${edwin}/edwin/test/wheel-browser.test.mts ${edwin}/edwin/test/browser-image.test.mts \
-      ${edwin}/edwin/test/job-activity-browser.test.mts
+      ${edwin}/edwin/test/job-activity-browser.test.mts ${edwin}/edwin/test/motion-browser.test.mts
     touch $out
   '';
 
@@ -463,6 +463,7 @@ lib.mapAttrs (name: check:
   # face in both kinds of model frame and cleared again.
   edwin-display = suite "display" [
     "display.test.mts"
+    "motion.test.mts"
     "inline-images.test.mts"
     "window-layouts.test.mts"
     "frame-layout.test.mts"

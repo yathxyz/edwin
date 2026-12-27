@@ -8,6 +8,7 @@
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
 /// <reference path="./job-activity.d.ts" />
+/// <reference path="./motion.d.ts" />
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
@@ -3062,6 +3063,8 @@ interface EdDisplayBackend {
   theme?: 'light' | 'dark' | null;
   tty?: boolean;
   gui?: boolean;
+  /* The window can not be seen. */
+  hidden?: boolean;
   fontScale?: { readonly current: number; readonly baseline: number; set(px: number, frame: EdFrame): void };
   clipboard?: EdDisplayClipboard;
   loadImage?(path: string): Promise<EdInlineImageLoadResult>;
@@ -3078,6 +3081,8 @@ interface EdFace {
   underlineColor?: string;
   strike?: boolean;
   box?: boolean;
+  /* fg for a terminal with sixteen colours, where a mix of two is lost. */
+  plain?: string;
   /* GUI-only alternate backgrounds for selection and modeline transitions. */
   selectionBase?: string;
   focusOther?: string;

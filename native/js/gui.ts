@@ -15,6 +15,7 @@ type GuiWindowEvent = ({ type: 'key' } & Parameters<EdGuiApi['keydown']>[0]) | {
   | { type: 'image'; request: number; result: EdInlineImageLoadResult }
   | { type: 'zoom'; steps: number }
   | { type: 'reduced-motion'; reduced: boolean }
+  | { type: 'hidden'; hidden: boolean }
   | (Extract<EdDisplayEvent, { type: 'mouse' | 'resize' }> & { grid: number })
   | Exclude<EdDisplayEvent, { type: 'key' | 'mouse' | 'resize' }>;
 
@@ -178,6 +179,7 @@ function handle(json: string, frame: EdFrame, on: Parameters<EdGuiApi['handle']>
       return;
     }
     case 'reduced-motion': Ed.jobActivity?.setNativeReduced(ev.reduced); return;
+    case 'hidden': frame.backend!.hidden = ev.hidden; Ed.jobActivity?.settings(); return;
     case 'resize':
       if (ev.grid !== N.guiSize()?.grid) return;
       // Native mouse coordinates use the new metrics before the next scheduled frame.
