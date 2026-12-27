@@ -453,8 +453,9 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
   #f)
 (define-command (session-fork)
   "Show where a new session would start after the entry at point, and write its first prompt (F). ESC takes the mark away."
-  (interactive)
-  (let* ((s (session-here)) (n (session--node-here)) (row (begin (session--can! n 'fork) (session--last-row n))) (agent (sn-agent n)))
+  (interactive) (session--fork! (session-here) (session--node-here)))
+(define (session--fork! s n)
+  (let* ((row (begin (session--can! n 'fork) (session--last-row n))) (agent (sn-agent n)))
     (ss-fork! s n) (ss-render! s)
     (let ((mark (session--start "fork")))      ; the message takes the lower half
       (when mark (ss-see! s (with-current-buffer (ss-buffer s) (point)) mark (max 4 (- (quotient (window-row-count) 2) 3)))))
