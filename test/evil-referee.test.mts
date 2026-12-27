@@ -186,6 +186,94 @@ const CAUSES: Record<string, Row[]> = {
     ['‸foo⏎bar⏎foo⏎', 'r z · : g / f o o / n o r m SPC 0 RET · 2 G · .', 'zoo⏎‸zar⏎foo⏎'],
     ['‸foo⏎bar⏎foo⏎', 'r z · : g / b a r / d RET · g g · .', '‸zoo⏎foo⏎'],
   ],
+  'an emoji is a word of its own beside punctuation': [
+    ['‸⌚! x⏎', 'w', '⌚‸! x⏎'],
+    ["‸😀' x⏎", 'w', "😀‸' x⏎"],
+    ["‸😀' x⏎", 'd w', "‸' x⏎"],
+    ["‸😀🎉' x⏎", 'w', "😀🎉‸' x⏎"],
+    ["‸❤️' x⏎", 'w', "❤️‸' x⏎"],
+    ["‸👍🏽' x⏎", 'w', "👍🏽‸' x⏎"],
+    ["‸🇩🇪' x⏎", 'w', "🇩🇪‸' x⏎"],
+    ['.😀‸ x⏎', 'b', '.‸😀 x⏎'],
+    ["‸👨‍👩‍👧' x⏎", 'w', "👨‍👩‍👧‸' x⏎"], // Neovim; Evil stops inside the family
+  ],
+  ':g … :norm takes m, R, and o and O with a count': [
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC m a RET', 'foo⏎bar⏎‸foo⏎', { marks: { a: 8 } }],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC R z RET', 'zoo⏎bar⏎‸zoo⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 O z RET', 'z⏎z⏎foo⏎bar⏎z⏎‸z⏎foo⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC 2 o z RET', 'foo⏎z⏎z⏎bar⏎foo⏎z⏎‸z⏎'],
+  ],
+  ':g … :norm keeps a blank at the end of its keys': [
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC A SPC RET', 'foo ⏎bar⏎foo‸ ⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / d SPC RET', '‸bar⏎'],
+  ],
+  ':g … :norm: a selection reaches the line end': [
+    ['‸foo abcdef⏎foo a⏎x⏎', ': g / f $ / n o r m SPC C-v C-v j $ d RET', '‸⏎⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC C-v C-v $ j d RET', '‸⏎⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC v $ d RET', '‸foo abcdef⏎x⏎'],
+    ['‸foo a⏎foo abcdef⏎x⏎', ': g / a $ / n o r m SPC v $ h d RET', '‸⏎foo abcdef⏎x⏎'],
+    ['‸foo a⏎foo b⏎', ': g / o / n o r m SPC v l l d RET', ' a⏎‸ b⏎'],
+  ],
+  ':g … :norm: a key that fails ends the keys of its line only (Neovim)': [
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC f x x RET', 'foo⏎bar⏎f‸o⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET', 'oo⏎bar⏎‸o⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET · u', '‸foo⏎bar⏎fox⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC d f x RET', 'foo⏎bar⏎‸⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC 2 d f x RET · x', 'foo⏎bar⏎‸ox⏎'],
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC v f x d RET', 'foo⏎bar⏎‸⏎'], // Neovim leaves the selection open on the next line
+    ['‸foo⏎bar⏎fox⏎', ': g / o / n o r m SPC x f x x RET · 2 G · .', 'oo⏎‸ar⏎o⏎'],
+    ['‸foo⏎bar⏎foo⏎', ': g / o / n o r m SPC x " q p x RET', 'oo⏎bar⏎‸oo⏎'], // an empty register stops Neovim's whole :g
+    ['‸foo⏎bar⏎fox⏎', 'q a f x x q · : g / o / n o r m SPC @ a A y RET', 'oo⏎bar⏎fo‸y⏎'],
+  ],
+  ':g … :norm: a command that its keys leave unfinished is dropped, what came before it stays (Neovim)': [
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x 3 d RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x f RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x " RET · x', 'bc⏎‸d⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x g RET', 'bc⏎‸bd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x r RET · u', '‸abc⏎abd⏎'],
+    ['‸abc⏎abd⏎', ': g / a / n o r m SPC x d i RET · .', 'bc⏎‸d⏎'],
+    ['‸a()⏎', ': g / a / n o r m SPC ~ % X y i " RET', 'A‸)⏎'],
+  ],
+  'a key that fails in an insertion fails in its copies too, and they go on (Neovim); . stops there, in Normal state': [
+    ['‸⏎', '2 i C-r a w ESC', 'w‸w⏎'],
+    ['‸⏎', '2 i w C-r a x ESC', 'wxw‸x⏎'],
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-r a y RET', 'ZZ‸Z⏎'],
+    ['‸ab⏎', 'i C-r z x ESC · .', '‸xab⏎'],
+    ['‸a b⏎', 'i C-o f z x ESC · .', '‸xa b⏎'],
+    ['‸ab⏎', 'x · i C-o . Z ESC', '‸Z⏎'],
+  ],
+  ':norm: of a command that its keys leave unfinished nothing is repeated': [
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-v RET', 'ZZ‸Z⏎'], // Neovim quotes the ESC that ends the insertion
+    ['‸⏎', ': n o r m SPC 2 A Z C-v C-v RET · .', 'ZZZ‸Z⏎'],
+    ['‸⏎', ': n o r m SPC 3 i Z C-v C-r RET', 'ZZ‸Z⏎'],
+  ],
+  ':g … :norm: I and A on a Visual block (Neovim)': [
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j I X RET', 'abc⏎‸Xabd⏎Xxyz⏎'],
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j $ A X RET', 'abc⏎abd‸X⏎xyzX⏎'],
+    ['‸abc⏎abd⏎xyz⏎', ': g / d / n o r m SPC C-v C-v j I X RET · u', '‸abc⏎abd⏎xyz⏎'],
+    ['‸abc⏎abd⏎xyz⏎qd⏎z⏎', ': g / d / n o r m SPC C-v C-v j I X RET', 'abc⏎Xabd⏎Xxyz⏎‸Xqd⏎Xz⏎'],
+  ],
+  'on a bracket that is never closed a bracket object is nothing, not the next pair': [
+    ['‸(a (b) c', 'd a )', '‸(a (b) c'],
+    ['‸(a⏎(b) c', 'd i )', '‸(a⏎(b) c'],
+    ['‸((())', 'd a )', '‸((())'],
+    ['‸{ {a}', 'd i B', '‸{ {a}'],
+    ['‸(a (b) c', 'v a )', '‸(a (b) c', { state: 'visual-char', mark: 0 }],
+    ['(‸a (b) c', 'd i )', '(a (‸) c'],
+  ],
+  ':g … :norm and :norm go on with a line that an earlier one changed but left there (Neovim)': [
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC g ~ j RET', 'FOO⏎‸foo⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': 1 , 2 n o r m SPC g ~ j RET', 'FOO⏎‸foo⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC V j ~ A y RET', 'FOOy⏎foo‸y⏎BAR⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC j c c n e w RET', 'foo⏎new⏎ne‸w⏎'],
+    ['‸foo⏎foo⏎foo⏎', ': g / f o o / n o r m SPC j d d RET', 'foo⏎‸foo⏎'],
+    ['‸foo⏎foo⏎bar⏎', ': g / f o o / n o r m SPC J x RET', 'foo‸foo⏎bar⏎'],
+    ['‸ab⏎cd⏎ef⏎', ': g / [ a c ] / n o r m SPC ~ > j RET', '  Ab⏎    ‸cd⏎  ef⏎'], // each starts in the first column
+  ],
+  '; repeats the f or t of an operator also among the keys of :norm': [
+    ['‸axbxcx⏎', ': n o r m SPC d f x ; x RET', 'b‸cx⏎'],
+    ['‸axbxcx⏎', ': g / a / n o r m SPC d f x ; x RET', 'b‸cx⏎'],
+  ],
   '. repeats the insertion :g typed with :norm (Neovim; Evil forgets it)': [
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC c w q RET · 2 G · .', 'q⏎‸q⏎q⏎'],
     ['‸foo⏎bar⏎foo⏎', ': g / f o o / n o r m SPC A x RET · g g · .', 'foox‸x⏎bar⏎foox⏎'],
@@ -1098,6 +1186,75 @@ test('Replace types over the same letter when a change hook puts text before it'
   await keys('R X ESC'); assert.equal(E.current.text, '!Xbc');
 });
 
+test(':g … :norm says once on how many lines its keys failed, and a refused command cancels all of it', async () => {
+  for (const [typed, text, said] of [
+    ['x f x x', 'oo⏎bar⏎‸o⏎oo⏎', 'Keys failed on 2 lines: Search failed: x'], ['f a x', 'foo⏎bar⏎fox⏎‸foo⏎', 'Keys failed on 3 lines: Search failed: a'],
+    ['d i C-v ESC x', 'foo⏎bar⏎fox⏎‸foo⏎', ''],
+    ['x d i X x', 'oo⏎bar⏎ox⏎oo⏎', 'Keys failed on 3 lines: diX is undefined'], ['x r C-v C-a', 'oo⏎bar⏎ox⏎oo⏎', 'Keys failed on 3 lines: Non-character input event: C-a'],
+    ['x u', '‸foo⏎bar⏎fox⏎foo⏎', 'evil-undo is not available in a checked buffer replay']]) {
+    await run(['‸foo⏎bar⏎fox⏎foo⏎', `: g / o / n o r m SPC ${typed} RET`, '']);
+    assert.equal(E.current.text, text.replace('‸', '').replaceAll('⏎', '\n')); assert.equal(E.echo, said);
+  }
+});
+test('a refused edit, a broken command or C-g in the keys of :g … :norm cancels all of it', async () => {
+  ev('(define-command (test-broken) (interactive) (car 1)) (put \'test-broken \'checked-edit-replay #t) (define-key evil-normal-state-map "Q" \'test-broken)');
+  try {
+    for (const [typed, said] of [['R Z', /read-only/], ['x Q', /./], ['x d C-v C-g', /^Quit$/], ['x f C-v C-g', /^Quit$/], ['x " C-v C-g', /^Quit$/], ['x C-v C-g', /^keyboard-quit is not available/]] as const) {
+      await run(['‸ab⏎cd⏎ef⏎', 'x', '']); const b = E.current; b.text = 'ab\ncd\nef\n'; b.pt = 0; Ed.clearUndo(b);
+      if (typed === 'R Z') ev("(put-text-property 4 5 'read-only #t)");
+      await keys(`: g / . / n o r m SPC ${typed} RET`);
+      assert.equal(b.text, 'ab\ncd\nef\n', typed); assert.match(E.echo, said, typed); assert.equal(stateOf(b), 'normal');
+    }
+  } finally { ev('(define-key evil-normal-state-map "Q" #f)'); }
+});
+test('an insertion that a failed key of a macro or of its copies ends, ends in its own buffer', async () => {
+  await run(['‸ab⏎', 'q a i C-r z X ESC q', '']); assert.equal(E.current.text, 'Xab\n');
+  const b = E.current; b.text = 'ab\n'; b.pt = 0; await keys('@ a x'); assert.equal(b.text, 'b\n'); assert.equal(stateOf(b), 'normal');
+  const other = Ed.getBufferCreate('referee-other'); other.text = 'bbb\n';
+  ev(`(define test-calls 0) (define-command (test-leave) (interactive) (set! test-calls (+ test-calls 1)) (when (= test-calls 2) (switch-to-buffer "referee-other") (car 1)))
+    (define-key evil-insert-state-map "C-c z" 'test-leave)`);
+  Ed.setWindowBuffer(other); await keys('i'); Ed.setWindowBuffer(b);
+  b.text = '\n'; b.pt = 0; await keys('3 i a'); await keys('C-c z'); await keys('b ESC');
+  assert.equal(b.text, 'aba\n'); assert.equal(stateOf(b), 'normal'); assert.equal(E.current, other); assert.equal(stateOf(other), 'insert'); assert.equal(other.text, 'bbb\n');
+  Ed.setWindowBuffer(b); await keys('x u'); assert.equal(b.text, 'aba\n', 'the insertion is a step of its own'); await keys('u'); assert.equal(b.text, '\n'); Ed.setWindowBuffer(other);
+  ev(`(define-command (test-leave) (interactive) (set! test-calls (+ test-calls 1)) (when (= test-calls 4) (switch-to-buffer "referee-other") (user-error "stop")))`);
+  Ed.setWindowBuffer(b); b.text = '\n'; b.pt = 0; await keys('2 i a'); await keys('C-c z'); await keys('b ESC');
+  assert.equal(b.text, 'aba\n'); assert.equal(stateOf(b), 'normal'); assert.equal(stateOf(other), 'insert'); assert.equal(other.text, 'bbb\n');
+  await keys('ESC'); Ed.setWindowBuffer(b); Ed.markSaved(other); L.call('kill-buffer', [other]);
+  // A key without a command ends the macro too.
+  b.text = 'ab\n'; b.pt = 0; E.registers = { a: { text: 'i\x18q', type: 'char' } }; await keys('@ a x'); assert.equal(b.text, 'b\n'); assert.equal(stateOf(b), 'normal');
+});
+test('a change of case that makes a line longer leaves the other lines to :g, and a count of lines does not hide a failure', async () => {
+  for (const [text, typed, want] of [['ß\r\nab\r\ncd\r\n', '/ ^ [ ß a ]', 'SS\r\nAB\r\nCD\r\n'], ['ß\nab\ncd\n', '/ ^ [ ß a ]', 'SS\nAB\nCD\n']]) {
+    await run(['‸x⏎', 'x', '']); const b = E.current; b.text = text; b.pt = 0;
+    await keys(`: g ${typed} / n o r m SPC g U j RET`); assert.equal(b.text, want, E.echo);
+  }
+  // Letters of more than one unit, a mark within the lines, and one undo step.
+  for (const [text, typed, want] of [['ae\u0301\u0308\r\nb', 'l m a 0 V j r 😀', '😀😀\r\n😀'], ['a\ne\u0301\u0308', 'V j r 😀', '😀\n😀'], ['ß\r\n\r\nab', 'V G g U', 'SS\r\n\r\nAB'], ['a😀b\u0301\u0308\n', ': ( e v i l - s e t - m a r k e r SPC # \\ a SPC 3 ) RET V r 😀', '😀😀😀\n']]) {
+    await run(['‸x⏎', 'x', '']); const b = E.current; b.text = text; b.pt = 0; Ed.clearUndo(b);
+    await keys(typed); assert.equal(b.text, want, E.echo); await keys('u'); assert.equal(b.text, text);
+  }
+  await run(['‸x⏎', 'x', '']); E.current.text = 'a\r\nb'; ev('(apply-buffer-edits! (list->vector (text--replacement-edits 1 5 "xy\nz")))'.replace('\n', '\\n')); assert.equal(E.current.text, 'xy\nz');
+  await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d f z RET', '']); assert.equal(E.current.text, 'b\nb\nb\n'); assert.match(E.echo, /^Keys failed on 3 lines/);
+  await run(['‸a⏎b⏎a⏎b⏎a⏎b⏎', ': g / ^ a / n o r m SPC d d RET', '']); assert.equal(E.echo, '3 fewer lines');
+});
+test('the : line takes a bracket or a quote as typed: no other half is put after it', async () => {
+  ev('(set! electric-pair-enabled #t)');
+  try {
+    for (const [typed, text] of [['n o r m SPC f ( d', 'foo(a, b) x. y\nend\n'], ['s / a / "', 'foo(", b) x. y\nend\n'], ['s / ( / [ /', 'foo[a, b) x. y\nend\n']]) {
+      await run(['‸foo(a, b) x. y⏎end⏎', `: ${typed} RET`, '']); assert.equal(E.current.text, text, typed);
+    }
+    await keys(': f ( DEL'); assert.equal(E.minibuf!.text, 'f'); await keys('C-g');
+  } finally { ev('(set! electric-pair-enabled #f)'); }
+});
+test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
+  await run(['‸ab⏎cd⏎', 'x', '']);
+  E.registers = { a: { text: 'xiz\x1b@a', type: 'char' } };
+  const quit = setTimeout(() => Ed.feedKey('C-g'), 30);
+  await keys(': g / . / n o r m SPC @ a RET');
+  clearTimeout(quit);
+  assert.equal(E.current.text, 'b\ncd\n'); assert.doesNotMatch(E.echo, /Keys failed/);
+});
 test('a macro of 600 commands is one of the steps kept, and u and C-r go to its ends from its middle', async () => {
   await run([`‸${'x'.repeat(700)}⏎`, '~ · q a x q', '']);
   const b = E.current, first = history.current(b);

@@ -195,6 +195,8 @@ const PAIRS: Record<string, string> = { '(': ')', '[': ']', '{': '}', '"': '"' }
 /* A buffer of Lisp code that keeps its brackets balanced: a buffer of a Lisp dialect, not a minibuffer, with
    electric-pair-mode on (SPC t e turns it all off). */
 const lispBrackets = (b: EdBuffer) => Ed.isLisp(b) && !b.minibuf && !b.readOnly && truthy(L.get('electric-pair-enabled'));
+/* Whether a bracket typed into B gets its other half: not on the : line, where the text is keys, a pattern or a shell line. */
+const electricPairs = (b: EdBuffer) => !b.readOnly && !(b.minibuf && E.mini?.opts.kind === 'ex') && truthy(L.get('electric-pair-enabled'));
 const dia = (b: EdBuffer) => Ed.lispDialect(b) || 'scheme';
 const unbalanced = () => signal('user-error', 'That would unbalance the brackets');
 /* Replace FROM..TO with TEXT and put point at PT, or refuse when that leaves the brackets unbalanced. SPAN is
@@ -290,7 +292,7 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
       if (e !== null) { Ed.insertText(b, '\\' + e); return false; }
       if (done) return sic([count - done]);
     }
-    if (truthy(L.get('electric-pair-enabled')) && st !== 'replace' && ch && (ch in PAIRS || ch === ')' || ch === ']' || ch === '}') && !b.readOnly) {
+    if (st !== 'replace' && ch && (ch in PAIRS || ch === ')' || ch === ']' || ch === '}') && electricPairs(b)) {
       const next = b.rope.at(b.pt), prev = b.rope.at(b.pt - 1);
       if (count === 1) {
         if ((ch === ')' || ch === ']' || ch === '}') && next === ch) { b.pt++; return false; }
@@ -401,7 +403,7 @@ Elsewhere, DEL between an empty pair of brackets or quotes deletes both.`, ([n, 
     return true;
   }
   const prev = b.rope.at(b.pt - 1), next = b.rope.at(b.pt);
-  if (!forward && count === 1 && truthy(L.get('electric-pair-enabled')) && prev! in PAIRS && PAIRS[prev!] === next && !b.readOnly) { Ed.deleteText(b, b.pt - 1, b.pt + 1); return true; }
+  if (!forward && count === 1 && prev! in PAIRS && PAIRS[prev!] === next && electricPairs(b)) { Ed.deleteText(b, b.pt - 1, b.pt + 1); return true; }
   return false;
 });
 /* RET in a Lisp buffer: the text to put after the new line's indentation. Inside a ; comment with more of it after

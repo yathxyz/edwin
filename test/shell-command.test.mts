@@ -204,16 +204,73 @@ test(':w !COMMAND gives the text, or the lines of its range, to the command and 
   assert.equal(b.text, '3\n1\n2\n'); assert.equal(E.current, b);
   await keys(':'); await type('2,3w !sort -r\n'); await settled();
   assert.equal(output().text, '2\n1\n');
-  /* % alone or in quotes is the file's name, as one word for the shell. */
-  await keys(':'); await type('w !tee %\n'); await settled();
-  assert.match(E.echo, /^E499/);
-  b.file = path.join(root, "a file's name");
-  try { await keys(':'); await type('w !printf "%s|" % "%" \'%\' %%\n'); await settled(); }
-  finally { b.file = null; }
-  assert.equal(E.echo, `${path.join(root, "a file's name")}|`.repeat(3) + '%%|');
   assert.deepEqual(fs.readdirSync(root), before);
 });
 
+test(':r !COMMAND puts the standard output below the line, or above the first; one undo; any exit code', async () => {
+  const ex = async (line: string) => { await keys(':'); await type(line + '\n'); await settled(); };
+  const line = (b: Edwin) => b.text.slice(0, b.pt).split('\n').length;
+  let b = fresh('one\ntwo\nthree\n');
+  await ex('r !printf "a\\n  b\\n"');
+  assert.equal(b.text, 'one\na\n  b\ntwo\nthree\n', E.echo); assert.equal(line(b), 3, 'on the last new line'); assert.equal(b.text[b.pt], 'b');
+  assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\nprintf "a\\n  b\\n"']); assert.equal(lastCall().opts.cwd, root);
+  await keys('u'); assert.equal(b.text, 'one\ntwo\nthree\n', 'one undo'); await keys('C-r'); assert.equal(b.text, 'one\na\n  b\ntwo\nthree\n');
+  for (const [text, cmd, want, at] of [['1\n2\n3\n', '2r !echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '1,2r!echo x', '1\n2\nx\n3\n', 3], ['1\n2\n3\n', '$r !printf x', '1\n2\n3\nx\n', 4],
+    ['1\n2', '0r !printf "x\\ny"', 'x\ny\n1\n2', 2], ['1\n2', '0r!echo x', 'x\n1\n2', 1], ['1\n2', '$r !echo x', '1\n2\nx', 3], ['', 'r !echo x', '\nx', 2],
+    ['1\n', 'r !true', '1\n', 1], ['1\n', 'r !printf "x\\r\\ny\\r\\n"', '1\nx\r\ny\r\n', 3]] as const) {
+    b = fresh(text); await ex(cmd); assert.equal(b.text, want, `${cmd}: ${E.echo}`); assert.equal(line(b), at, cmd);
+  }
+  // The error stays out of the text; the exit code is said, and what came is there, as in Evil.
+  b = fresh('1\n'); await ex('r !echo out; echo bad >&2; exit 3');
+  assert.equal(b.text, '1\nout\n'); assert.equal(E.echo, 'bad  [Shell command exited abnormally with code 3]');
+  await ex('r !exit 4'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /with code 4$/);
+  // Not when it was killed, or the output is not whole.
+  await ex('r !echo part; kill $$'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /left as it was/);
+  await ex('r !printf "\\377"'); assert.equal(b.text, '1\nout\n'); assert.match(E.echo, /left as it was/);
+  const n = proc.calls.length;
+  b.readOnly = true; try { await ex('r !echo x'); } finally { b.readOnly = false; }
+  assert.equal(proc.calls.length, n); assert.equal(b.text, '1\nout\n');
+  await keys(':'); await type('r !tail -f /dev/null'); Ed.feedKey('RET');
+  await until(() => proc.running().length === 1, 'the child'); Ed.feedKey('C-g'); await settled();
+  assert.equal(E.echo, 'Quit'); assert.equal(b.text, '1\nout\n');
+  // Nothing read: point stays where it was.
+  b = fresh('1\n2\n3\n');
+  for (const cmd of ['3r !true', '3r !kill $$', '3r nowhere', '0r !true']) { await ex(cmd); assert.equal(b.pt, 0, cmd); }
+  // Another writer meanwhile: the output is not put in, and no other line changes.
+  for (const [at, want] of [[0, 'x\n1\n2\n3\n'], [6, '1\n2\n3\nx\n']] as const) {
+    b = fresh('1\n2\n3\n'); await keys(':'); await type('r !sleep 0.3; echo out'); Ed.feedKey('RET');
+    await until(() => proc.running().length === 1, 'the child'); Ed.replaceText(b, at, at, 'x\n'); await settled();
+    assert.equal(b.text, want); assert.match(E.echo, /changed while the command ran/);
+  }
+});
+
+test('no file name goes into a shell line: % and # are characters there, and one that may be the file is refused', async () => {
+  const other = Ed.getBufferCreate('other.txt'), b = fresh('text\n'); Ed.setWindowBuffer(other); Ed.setWindowBuffer(b);
+  const ex = async (line: string) => { await keys(':'); await type(line + '\n'); await settled(); };
+  const last = () => proc.calls.at(-1)!.argv.at(-1)!.replace('exec </dev/null\n', ''), before = fs.readdirSync(root);
+  try {
+    for (const name of ['plain.c', "a';touch pwned;'", '!touch pwned', ' !touch pwned', '2', '-opwned']) {
+      b.file = other.file = path.join(root, name);
+      for (const line of ['%', 'wc %', 'wc "%"', "wc '%'", 'cp % %.bak', 'cat %:r.o', 'cat "/tmp/%:t"', 'sh -c "sort %:t"', '--file=%', 'cat <%', './%', 'a/%', '@%', '{%,x}', 'cp x %old', '%_', '%~', '%-1', '#', 'cat #', 'cat #.bak', 'cat #:t', 'cat #;ls', 'x$(cat % )'])
+        for (const command of ['!', 'r !', 'w !', '%!', 'make ']) {
+          const n = proc.calls.length; await ex(command + line);
+          assert.match(E.echo, /^([%#]) is not the file in a shell line: type its name, or \\\1 for the character$/, command + line); assert.equal(proc.calls.length, n); assert.equal(b.text, 'text\n');
+        }
+      for (const line of ['date +%F', 'date +%H:%M', 'echo 100% \\% "\\%" \\#', 'printf "%s: %d%%\\n" x 1', "awk '{ print $1 % 2 }'", 'git log --format=%an', 'echo ${x%.c} ${x%%.*} ${x##*/} ${#x}', 'curl -w %{http_code}', "tr -d '#'", 'echo a#b # a note', '%d'])
+        { await ex('!true || ' + line); assert.equal(last(), 'true || ' + line); }
+    }
+    // A command of the user's own that hands its argument to :w does not run a name either.
+    L.evalText('(begin (define-command (my-w file bang) "Write." (interactive "<f><!>") (evil-write file bang)) (evil-ex-define-cmd "MyW" \'my-w))');
+    b.file = path.join(root, '!touch pwned'); const n = proc.calls.length;
+    for (const line of ['MyW %:t.txt', 'w %:t.txt', 'MyW !cat %', 'r %:t']) await ex(line);
+    assert.equal(proc.calls.length, n);
+    // Completion makes no command of a name, and offers none in a shell line.
+    for (const [name, text, want] of [['!touch pwned', 'w ./!t', 'w ./!touch pwned'], [' !touch pwned', 'w ./', 'w ./ !touch pwned'], [' !touch pwned', 'r ./', 'r ./ !touch pwned'], ['plain', 'w !cat pla', 'w !cat pla'], ['plain', 'r!cat pla', 'r!cat pla'], ['plain', 'w pla', 'w plain']]) {
+      b.file = name; other.file = null; await keys(':'); await type(text); await keys('TAB'); assert.equal(E.minibuf!.text, want); await keys('C-g');
+    }
+    assert.deepEqual(fs.readdirSync(root), before);
+  } finally { b.file = null; Ed.closeServerBuffer(other); }
+});
 test('M-! shows one line in the echo area and more in *Shell Command Output*; C-u M-! inserts it at point', async () => {
   const b = fresh('one\n');
   await keys('M-!'); await type('echo hi\n'); await settled();
@@ -336,10 +393,12 @@ test('R16.15: no shell command starts while the image replays', async () => {
     await assert.rejects(r as Promise<unknown>, (e: unknown) => isProcErr(e) && /while the image replays/.test(Ed.errorText(e)), form);
   }
   /* An ex line run by a replayed form (evil-ex-execute reports its error rather than raising it). */
-  E.echo = '';
-  await Ed.proc.replay(() => L.evalText('(evil-ex-execute "%!sort")'));
-  assert.match(E.echo, /No process here/, 'the ex command completed with its refusal');
-  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
+  for (const line of ['%!sort', 'r !echo r']) {
+    E.echo = '';
+    await Ed.proc.replay(() => L.evalText(`(evil-ex-execute "${line}")`));
+    assert.match(E.echo, /No process here/, 'the ex command completed with its refusal');
+    await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
+  }
   assert.equal(proc.calls.length, n, 'nothing spawned');
   assert.equal(b.text, 'b\na\n');
 });
@@ -354,8 +413,7 @@ test('no shell command in a web frame or where the host gives no processes; the 
       assert.match(E.echo, /No process here/, k); assert.equal(E.current, b, `${k}: no minibuffer`);
       await keys('ESC');
     }
-    await keys(':'); await type('%!sort\n');
-    assert.match(E.echo, /No process here/);
+    for (const line of ['%!sort', 'r !echo r']) { await keys(':'); await type(line + '\n'); assert.match(E.echo, /No process here/, line); E.echo = ''; }
   };
   Ed.host.kind = 'browser';
   try { await check(); } finally { Ed.host.kind = 'node'; }

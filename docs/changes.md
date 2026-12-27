@@ -1,5 +1,32 @@
 # Edwin release highlights
 
+## 0.36.0
+
+**Vim keys and Ex commands**
+
+- `:r !cmd` puts the output of a command below the line, also when the command ends with an error, which the message says.
+  `:3r` and `:0r` choose the line, for a file too; the number was ignored.
+- `%` is no longer the file in `:w !cmd`: type its name. A shell, or a program that it starts, could take the name for more than a name.
+  In `:!`, `:make`, `:r !` and `:w !` a `%` or `#` that looks like the file is refused, with a message; `\%` and `\#` are the characters.
+  `date +%F` and `100%` stay as typed.
+- A file name that begins with `!` is a file for `:w %…`, `:wq` and `:x`, never a command. Completion offers it as `./!name`.
+- An Ex command of Edwin that takes no lines says so when it is given some, as in `:3e file` or `:'<,'>q`. It ignored them.
+- `:g/…/norm` goes on with the next line when a key fails, as `:%norm` does, and says at the end on how many lines keys failed. One such
+  line cancelled everything. Keys that end within a command, as in `:g/a/norm x3d`, cancelled everything too, without a word; now only that
+  command is dropped. `C-g`, a refused edit or a broken command still cancels all of it.
+- `:g/…/norm` takes `m`, `R`, `gi`, `o` and `O` with a count, and `I` and `A` on a Visual block. It keeps a blank at the end of the keys, and
+  `v$d` and a block with `$` reach the end of the line.
+- `:g/…/norm` and `:%norm` no longer skip a line whose text an earlier line's keys changed, as `gUj` does. `:g` starts each line in its
+  first column.
+- The `:` line takes a bracket or a quote as typed. It added the other half, so `:norm f(d` ran `f(d)` and deleted a sentence.
+- `;` and `,` among the keys of `:norm` repeat the `f` or `t` of an operator before them, as in `dfx;`.
+- `da)`, `ci{` and their like on a bracket that is never closed do nothing. They took the next pair after it, also from a later line.
+- An insertion with a count is repeated whole also when a key in it found nothing, as `C-r` with an empty register does. `.` over such an
+  insertion no longer stays in Insert state.
+- `w`, `b` and `e` stop between an emoji and punctuation.
+- A macro that fails while it inserts text ends in Normal state, as in Evil; the keys typed after it became text. A key without a command
+  ends a macro, too.
+
 ## 0.35.0
 
 **Files over SSH and on edwind**

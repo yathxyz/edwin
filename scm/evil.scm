@@ -90,6 +90,11 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
         (set! evil-ex-commands (append evil-ex-commands (list (cons name command)))))
     command))
 
+(define (evil--define-own-ex-cmd name command)
+  "Make the ex command NAME run Edwin's COMMAND, which refuses a range that it would ignore."
+  (put command 'evil-ex-own #t)
+  (evil-ex-define-cmd name command))
+
 (define (evil--bind map . bindings)
   "Bind each KEY DEF pair of BINDINGS in MAP."
   (let loop ((b bindings))
@@ -1453,22 +1458,13 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
 
 ;;;; Buffers, files and help
 
-(define (evil--write-to-command beg end command)
-  "Give the text from BEG to END to the shell line COMMAND, where the word %, also in quotes, is this buffer's file, and show its output."
-  (shell-command-on-region
-   beg end
-   (regexp-replace (regexp "(^|\\s)(?:%|\"%\"|'%')(?=\\s|$)") command
-                   (lambda (word before)
-                     (let ((name (or (buffer-file-name) (user-error "E499: No file name for %"))))
-                       (string-append before "'" (regexp-replace (regexp "'") name (lambda (quote) "'\\''")) "'"))))))
-
 (evil-define-command (evil-write file force #!optional beg end)
   "Save the buffer, or write a copy, or the lines of the range, to FILE (:w).
 With !COMMAND for FILE, give the text (or the lines of the range) to that shell line instead (:w !COMMAND)."
   #:no-repeat
   (interactive "<f><!><%?>")
-  (cond ((and file (string-prefix? "!" file))
-         (evil--write-to-command (or beg (point-min)) (or end (point-max)) (substring file 1 (string-length file))))
+  (cond ((evil--shell-line file)
+         => (lambda (command) (shell-command-on-region (or beg (point-min)) (or end (point-max)) command)))
         ((and file (string-prefix? ">>" file))
          (user-error ":w >> does not append here: use :w !cat >>FILE, or :w ./~a for a file of that name" file))
         ((and beg end (not (and (= beg 1) (= end (+ (buffer-size (current-buffer) #t) 1)))))
@@ -1636,22 +1632,40 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (write-file file))
 (set-procedure-property! evil-save-as 'evil-ex-complete 'file)
 
-(evil-define-command (evil-read file)
-  "Insert the saved file FILE below this line (:r)."
-  (interactive "<f>")
+(evil-define-command (evil-read file #!optional beg end above?)
+  "Insert the saved file FILE below this line, or the last of the range, or with ABOVE? above it (:r).
+With !COMMAND for FILE, insert the output of that shell line and go to its last line (:r !COMMAND)."
+  (interactive "<f><L><!>")
   (unless file (user-error "E32: No file name"))
-  (end-of-line)
-  (let* ((separator (%line-terminator)) (size (call-with-editor-io insert-file-contents file)))
+  (let* ((command (evil--shell-line file)) (buffer (current-buffer)) (origin (copy-marker (point))) (size 0)
+         (separator (%line-terminator)) (start #f))
+    (unwind-protect
+     (begin
+       (when end (goto-char (max beg (min (- end 1) (point-max)))))
+       (if above? (beginning-of-line) (end-of-line))
+       (set! start (point))
+       (set! size (if command (call-with-editor-io insert-shell-output command) (call-with-editor-io insert-file-contents file))))
+     (begin
+       (when (and (= size 0) (marker-position origin)) (with-current-buffer buffer (goto-char origin)))
+       (set-marker origin #f)))
     (when (> size 0)
-      ;; The line break after point ends the last line read.
-      (let* ((end (+ (point) size)) (last (- end 1)))
-        (when (eqv? (char-after last) #\newline)
-          (delete-region (if (and (> last (point)) (eqv? (char-before last) #\return) (not (eqv? (char-after end) #\newline)))
-                             (- last 1)
-                             last)
-                         end)))
-      (insert separator)
-      (evil--first-non-blank))))
+      (with-current-buffer buffer
+        (let* ((stop (+ start size)) (last (- stop 1))
+               (text-end (cond ((not (eqv? (char-after last) #\newline)) stop)
+                               ((and (> last start) (eqv? (char-before last) #\return) (not (eqv? (char-after stop) #\newline))) (- last 1))
+                               (else last))))
+          (cond (above?
+                 (when (= text-end stop) (goto-char stop) (insert separator))
+                 (goto-char (if command text-end start)))
+                (else
+                 ;; The line break after point ends the last line read.
+                 (delete-region text-end stop)
+                 (goto-char start)
+                 (insert separator)
+                 (when command (goto-char (+ text-end (string-length separator))))))
+          (evil--first-non-blank))))))
+(put 'evil-read 'evil-ex-line-0 #t)
+(put 'evil-read 'evil-ex-shell-bang #t)
 (set-procedure-property! evil-read 'evil-ex-complete 'file)
 (set-command-cooperative! 'evil-read)
 
@@ -1807,7 +1821,7 @@ TABS     gt/gT switch tabs; {count}gt selects a tab by number.
 EX       :w [file]  :w !cmd  :q[!]  :wq [file]  :x  :e file  :e!  :sav file
          # is the last file and % this one: :e #  :vs #  :b #  :e %:h/new
          (:p full name  :h directory  :t name  :r no extension  :e extension)
-         :r file  :pwd  :make [arguments]
+         :r file  :r !cmd  :0r file  :pwd  :make [arguments]
          :b name  :bn  :bp  :bd  :ls  :enew  :wa
          :s/re/new/g  :%s//new/g  :&  :g/re/d  :v/re/d  :g/re/normal A;
          :d :y :> :< :j :m 0 :t $ :pu :normal :noh
@@ -1878,14 +1892,11 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (for-each
  (lambda (command) (set-procedure-property! command 'evil-ex-address 'tab))
  (list evil-ex-tab-close evil-ex-tab-next evil-ex-tab-move))
-(for-each
- (lambda (command) (set-procedure-property! command 'evil-ex-address 'none))
- (list evil-ex-tab-new evil-ex-tab-previous evil-ex-tab-rename evil-write-all evil-save-and-quit-all))
 
 ;;;; Ex commands
 
 (for-each
- (lambda (c) (evil-ex-define-cmd (car c) (cdr c)))
+ (lambda (c) (evil--define-own-ex-cmd (car c) (cdr c)))
  '(("w[rite]" . evil-write) ("q[uit]" . evil-quit) ("wq" . evil-save-and-quit)
    ("x[it]" . evil-save-modified-and-close) ("exi[t]" . evil-save-modified-and-close)
    ("wa[ll]" . evil-write-all) ("qa[ll]" . evil-quit-all) ("wqa[ll]" . evil-save-and-quit-all) ("xa[ll]" . evil-save-and-quit-all)

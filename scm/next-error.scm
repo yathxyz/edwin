@@ -206,7 +206,7 @@ For an ordinary visit a missing file still advances the index so the next step c
 (for-each set-command-cooperative!
           '(next-error previous-error first-error evil-next-error evil-previous-error evil-goto-error))
 
-(for-each (lambda (c) (evil-ex-define-cmd (car c) (cdr c)))
+(for-each (lambda (c) (evil--define-own-ex-cmd (car c) (cdr c)))
           '(("cn[ext]" . evil-next-error) ("cp[revious]" . evil-previous-error) ("cN[ext]" . evil-previous-error)
             ("cc" . evil-goto-error)))
 

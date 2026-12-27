@@ -202,25 +202,34 @@
     (unwind-protect
      (begin
        ;; Target the original first character, not a copy inserted at its gap.
-       ;; The newline before it tells whether the line was joined to another.
+       ;; The newline before it tells whether the line was joined to another. A
+       ;; line that keeps its two newlines is there, whatever became of its text.
        (for-each (lambda (row)
-                   (let ((beg (vector-ref row 0)))
-                     (set! markers (cons (cons (copy-marker beg #t) (copy-marker (max (point-min) (- beg 1)))) markers))))
+                   (let* ((beg (vector-ref row 0)) (end (vector-ref row 3))
+                          (next (and (pair? markers) (cadar markers)))) ; the last line comes first
+                     (set! markers (cons (list (copy-marker beg #t) (copy-marker (max (point-min) (- beg 1)) #t)
+                                               (if (and next (= (marker-position next) end)) next (copy-marker end #t)))
+                                         markers))))
                  targets)
        (let replay ((left markers) (slice (+ (performance-now) 4)))
          (unless (null? left)
-           (let ((mark (caar left)) (newline (cdar left)))
-             (unless (or (marker-deleted? mark)
-                         (and (marker-deleted? newline)
-                              (not (save-excursion (goto-char mark) (bolp)))))
-               (goto-char (marker-position mark))
+           (let* ((mark (caar left)) (newline (cadar left)) (joined? (marker-deleted? newline))
+                  (at (cond ((not (marker-deleted? mark))
+                             ;; An earlier line's keys may have put text before that character.
+                             (save-excursion (goto-char mark)
+                                             (and (or (not joined?) (bolp)) (line-beginning-position))))
+                            ((or joined? (marker-deleted? (caddar left))) #f)
+                            (else (+ (marker-position newline) 1)))))
+             (set-marker mark #f) (set-marker newline #f)
+             (when at
+               (goto-char at)
                (evil-ex-execute command)))
            (cond ((null? (cdr left)) #f)
                  ((>= (performance-now) slice)
                   (yield-editor-input)
                   (replay (cdr left) (+ (performance-now) 4)))
                  (else (replay (cdr left) slice))))))
-     (for-each (lambda (pair) (set-marker (car pair) #f) (set-marker (cdr pair) #f)) markers))))
+     (for-each (lambda (line) (for-each (lambda (m) (set-marker m #f)) line)) markers))))
 
 (define (ex--physical-end-line)
   (line-number-at-pos (+ (buffer-size #f #t) 1) #t))
@@ -230,14 +239,13 @@
          (before (and (not outer) (ex--physical-end-line))))
     (ex--output output
                 (lambda () (call-with-buffer-edit-plan!
-                            (lambda () (if plain-delete? (ex--delete-global targets)
-                                           (ex--run-global targets command))))))
-    (unless outer
-      (let ((printed (vector-ref output 0)))
-        (if (pair? printed) (ex--publish-lines printed)
-            (let ((removed (- before (ex--physical-end-line))))
-              (when (> removed 2)
-                (after-buffer-edit! (lambda () (message "~a fewer lines" removed))))))))))
+                            (lambda ()
+                              (if plain-delete? (ex--delete-global targets) (ex--run-global targets command))
+                              ;; Said here, so that on how many lines keys failed is said after it.
+                              (unless (or outer (pair? (vector-ref output 0)))
+                                (let ((removed (- before (ex--physical-end-line))))
+                                  (when (> removed 2) (message "~a fewer lines" removed))))))))
+    (unless (or outer (null? (vector-ref output 0))) (ex--publish-lines (vector-ref output 0)))))
 
 (define (ex--read-global targets command addressed? motion?)
   (let ((last (vector-ref (car targets) 0)))
@@ -277,7 +285,7 @@
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
          (regexp (vector-ref parsed 0))
          (text (if (and regexp (not (string-null? regexp))) regexp (vector-ref (evil-search-state) 0)))
-         (suffix (string-trim (vector-ref parsed 1)))
+         (suffix (string-trim-left (vector-ref parsed 1))) ; a blank at the end may be a key of :normal
          (command (if (string-null? suffix) "p" suffix))
          (low (max beg (point-min))) (high (min end (point-max)))
          (address (ex--parse-range command #f))
@@ -337,7 +345,8 @@
                 'evil-ex-move 'evil-ex-copy 'evil-ex-left 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
                 'evil-delete-char 'evil-delete-backward-char 'self-insert-command 'evil-normal-state
                 'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-insert-0-line 'evil-append-line
-                'evil-open-below 'evil-open-above 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
+                'evil-open-below 'evil-open-above 'evil-newline-and-indent 'evil-insert-resume 'evil-enter-replace-state
+                'evil-set-mark 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
                 'forward-char 'backward-char 'forward-line 'beginning-of-line 'end-of-line
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
                 'evil-next-visual-line 'evil-previous-visual-line 'evil-first-non-blank
@@ -361,7 +370,7 @@
                 'evil-join 'evil-join-whitespace 'evil-substitute 'evil-change-whole-line 'evil-yank-line
                 'evil-increment 'evil-decrement
                 'evil-visual-char 'evil-visual-line 'evil-visual-block 'evil-exit-visual-state
-                'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
+                'evil-visual-insert 'evil-visual-append 'evil-visual-exchange-corners 'evil-visual-rotate 'evil-visual-paste 'evil-visual-paste-keep
                 'evil-replace-region 'evil-join-lines 'evil-join-lines-whitespace 'evil-delete-whole-lines
                 'evil-yank-whole-lines 'evil-change-whole-lines 'evil-visual-change-line
                 ;; These two type keys: each command they type is looked up here again.

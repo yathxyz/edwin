@@ -213,6 +213,13 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
+/* Whether CMD, one of Edwin's own, does nothing with the lines before its name: it neither asks for them by an interactive
+   code nor, written in JavaScript, says so with evil-ex-address lines. */
+function takesNoLines(cmd: SchemeValue) {
+  const spec = L.toFn(cmd).interactive;
+  return cmd instanceof Sym && truthy(L.call('get', [cmd, intern('evil-ex-own')])) && L.prop(cmd, 'evil-ex-address') !== intern('lines') &&
+    !/<(?:[LRr%]|%\?)>/.test(typeof spec === 'function' ? pr((spec as SchemeProcedure).src) : String(spec));
+}
 // :!COMMAND takes its entire tail as the shell line; :kx is :k x.
 const commandName = /^(!|k(?=[a-zA-Z]\s*$)|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string, discard?: EdKeyboardDiscard) {
@@ -251,6 +258,8 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
   let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
+  // :r!COMMAND is :r !COMMAND.
+  if (bang && L.prop(e?.cmd, 'evil-ex-shell-bang')) { bang = false; arg = '!' + arg; }
   let lines = range || null;
   if (lines) {
     const address = e && L.prop(e.cmd, 'evil-ex-address');
@@ -260,7 +269,7 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
       if (!/^\d+$/.test(number) || arg) signal('user-error', 'Expected a single tab number');
       arg = number;
       lines = null;
-    } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
+    } else if (e && takesNoLines(e.cmd)) signal('user-error', 'E481: No range allowed');
     else {
       // Above the first line, where the command can put text there.
       if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
@@ -336,12 +345,13 @@ function exCompleter(text: string) {
   if (!e) return [];
   const kind = L.prop(e.cmd, 'evil-ex-complete');
   let items: string[] = [];
-  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&'));
+  if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!)).map(x => x.replace(/[%#]/g, '\\$&').replace(/^[!\s]/, './$&'));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
   else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
-  items = [...new Set(items)].sort();
   const a = arg || '';
+  if (kind === intern('file') && (a[0] === '!' || bang && L.prop(e.cmd, 'evil-ex-shell-bang'))) return []; // a shell line
+  items = [...new Set(items)].sort();
   const words = a.split(' '), lastw = words.pop()!, head = words.length ? words.join(' ') + ' ' : '';
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);
 }
@@ -536,17 +546,28 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
   const savedEx = E.ex, command = E.thisCommand; E.ex = null;
   try {
     if (!lines) { await EC.typeNormally(keys); finish(); return false; }
-    const t = b.rope, marks: EdTempMarker[] = [];
+    const t = b.rope, marks: EdTempMarker[] = [], breaks: (EdTempMarker & { type: 'after' })[] = [];
     let ls = lineStartOf(t, lines[0]);
-    for (let l = lines[0]; l <= lines[1]; l++) { const m = { pos: ls }; b.temps.add(m); marks.push(m); const le = eol(t, ls); if (le >= t.length) break; ls = le + 1; }
+    /* The start of each line, and the line break before each and after the last. */
+    breaks.push({ pos: Math.max(0, ls - 1), type: 'after' });
+    for (let l = lines[0]; l <= lines[1]; l++) { const le = eol(t, ls); marks.push({ pos: ls }); breaks.push({ pos: le, type: 'after' }); if (le >= t.length) break; ls = le + 1; }
+    for (const m of [...marks, ...breaks]) b.temps.add(m);
     try {
-      for (const m of marks) { b.temps.delete(m); if (m.dead) continue; b.pt = m.pos; await EC.typeNormally(keys); finish(); }
-    } finally { for (const m of marks) b.temps.delete(m); }
+      for (const [i, m] of marks.entries()) {
+        b.temps.delete(m);
+        // A line that keeps its two breaks is there, whatever became of its text.
+        if (m.dead && (breaks[i].dead || breaks[i + 1].dead)) continue;
+        b.pt = m.dead ? breaks[i].pos + 1 : m.pos;
+        b.temps.delete(breaks[i]);
+        await EC.typeNormally(keys); finish();
+      }
+    } finally { for (const m of [...marks, ...breaks]) b.temps.delete(m); }
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; E.thisCommand = command; }
   return false;
 });
 for (const n of ['evil-ex', 'evil-ex-normal'])
   put(n, 'evil-repeat', intern('abort'));
+put('evil-ex-normal', 'evil-ex-address', intern('lines'));
 
 /* ---------- files and buffers for the ex commands ---------- */
 D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. Return its length.', ([f]: SchemeValue[]) => {

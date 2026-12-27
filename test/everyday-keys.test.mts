@@ -104,6 +104,24 @@ test(':wq and :x write no part of a file over the whole, take a file name, and s
   const d = open('part.txt'); await keys('j x : x RET'); assert.equal(read('part.txt'), '\n\nc\n', E.echo); assert.equal(E.buffers.includes(d), false);
 });
 
+test('a range is refused by every command that would ignore it, and :r takes it', async () => {
+  const other = open('other.txt', 'other\n'), b = open('lines.txt', 'a\nb\nc\n'), windows = Ed.windowList().length;
+  for (const line of ['3e other.txt', '2q', '%b other.txt', '.sp', '2,3noh', '$pwd', '1bn', '1,2make', '2tabnew x', '3diffsplit x', '1set nu', '2cc', '1reg'])
+    { await type(`:${line}\n`); assert.match(E.echo, /^E481: No range allowed/, line); assert.equal(E.current, b); assert.equal(Ed.windowList().length, windows); }
+  for (const [line, want] of [['2r other.txt', 'a\nb\nother\nc\n'], ['0r other.txt', 'other\na\nb\nc\n'], ['1,3r other.txt', 'a\nb\nc\nother\n'], ['2d', 'a\nc\n'], ['1,2join', 'a b\nc\n'], ['1t$', 'a\nb\nc\na\n'],
+    ['2,3normal Ax', 'a\nbx\ncx\n'], ['1,2>', '  a\n  b\nc\n'], ['1,2s/$/;', 'a;\nb;\nc\n'], ['1,2g/a/d', 'b\nc\n'], ['3m0', 'c\na\nb\n'], ['1,3sort!', 'c\nb\na\n']] as const) {
+    await type(`:${line}\n`); assert.equal(b.text, want, `${line}: ${E.echo}`); await keys('u'); assert.equal(b.text, 'a\nb\nc\n', line);
+  }
+  for (const line of [',u', '2u', '2mark q', '2ka', '1,2y', '2p', '1,2w ! true', '2&&']) { await type(`:${line}\n`); assert.doesNotMatch(E.echo, /^E481/, line); }
+  // A command of the user's own is not refused: it may find the lines by itself, as from the region in Visual state.
+  for (const spec of ['"r"', '(list (region-beginning) (region-end))', '', '"p"', '"<c>"', '"<a>"', '(list (point) (mark))']) {
+    L.evalText(`(begin (define-command (my-up . args) "Up." (interactive ${spec}) (upcase-region (region-beginning) (region-end))) (evil-ex-define-cmd "MyUp" 'my-up))`);
+    b.pt = 0; const before = b.text; await keys('v j'); await type(':MyUp\n'); assert.equal(b.text, before[0].toUpperCase() + before.slice(1), `${spec}: ${E.echo}`); await keys('u');
+  }
+  L.evalText('(evil-ex-define-cmd "MyUp" my-up)'); b.pt = 0; const before = b.text; await keys('v j'); await type(':MyUp\n'); assert.equal(b.text, before[0].toUpperCase() + before.slice(1), E.echo); await keys('u');
+  Ed.markSaved(other);
+});
+
 test('gf visits the file named at point: beside this one, then in the working directory; C-o comes back', async () => {
   mkdirSync(files.resolve('src'));
   writeFileSync(files.resolve('src/part.h'), 'beside\n'); writeFileSync(files.resolve('top.txt'), 'top\n');

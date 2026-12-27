@@ -957,6 +957,7 @@ test("another writer's edit leaves Normal state's cursor on a character; Insert'
   assert.equal(await remote('one\ntwo\n', 6, '', [4, 'two\n', '']), 0, 'the last line went');
   assert.equal(await remote('one\ntwo\n', 2, 'a', [0, '', 'x']), 4, 'behind the line in Insert');
   assert.equal(await remote('one\ntwo\n', 1, 'v $', [0, '', 'x']), 4, 'on the newline in Visual');
+  await ed.keys('ESC');
 });
 
 test('Scheme: define a command, bind it, run it from a key', async () => {

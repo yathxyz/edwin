@@ -1674,8 +1674,8 @@ interface EdHooks {
   /* Host-only command bound to the displayed debugger target at input ingress. */
   bindDebuggerCommand?: (def: SchemeValue, b: EdBuffer, event?: EdQueuedKey) => (() => SchemeValue | Promise<SchemeValue>) | undefined;
   bindDebuggerClose?: (b: EdBuffer, origin: object | undefined) => EdDebuggerClose | undefined;
-  recordKey?: ((it: EdQueuedKey) => void) | null;
-  undefinedKey?: ((seq: string) => void) | null;
+  recordKey?: ((it: EdQueuedKey, ofMacro?: boolean) => void) | null;
+  undefinedKey?: ((seq: string, cancelled?: boolean) => void) | null;
   /* Bound checked language writes to the initiating display before any command hooks run. */
   beginWorkspaceCommand?: () => (() => void) | undefined;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
@@ -1702,8 +1702,10 @@ interface EdHooks {
   stateMaps?: ((b: EdBuffer) => EdKeymap[]) | null;
   canSelfInsert?: ((b: EdBuffer) => boolean) | null;
   clampPoint?: ((b: EdBuffer) => void) | null;
-  /* before and after (DONE) a command typed into a private draft, which runs no other hooks */
-  replayCommand?: (def: SchemeValue, draft: EdBuffer, done: boolean) => void;
+  /* around a command typed into a private draft, which runs no other hooks */
+  replayCommand?: (def: SchemeValue, draft: EdBuffer, when: 'before' | 'after' | 'failed') => void;
+  /* a key found nothing, was refused or broke, or was cancelled: true if the replayed keys after it are typed all the same */
+  keepReplay?: (why: 'nothing' | 'error' | 'quit') => boolean;
   /* the keys of a macro were cancelled, all of them; true if an insertion goes on */
   replayEnded?: () => boolean;
   /* inside an insert session: undo groups it as one step */
@@ -2097,6 +2099,8 @@ interface EdApi {
   withKeyOrigin<T>(read: () => Promise<T>): Promise<T>;
   wakeInput(): void;
   flushReplay(): void;
+  /* Make the undo step of an insertion in B that ended without a command there. */
+  finishInsertionUndo(b: EdBuffer): void;
   /* AS from startKeyRead, when the read began earlier; HIDE takes its prompt down if another reader displaces it. */
   nextKey(opts?: { as?: EdKeyReaderClass; hide?: () => void; raw?: boolean; sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* Begin a key read, before showing its prompt: refused if it may not read now; a guest it displaces goes first. */
