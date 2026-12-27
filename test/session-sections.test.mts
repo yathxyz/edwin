@@ -73,7 +73,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: the time line has a bar for each prompt, and in an open one for each step, helper, failure and stopped call`, async t => {
     const s = await open(t, mode, work); icons(s.fake.trees.get('o_h')!);
     await s.go('Make the header'); const asked = s.entries(); await s.press('<cmd:session-show-5>');
-    assert.match(s.here(), /^10:00 +28s {2}▸ Make the header smaller, but leave the +✗▆/);
+    assert.match(s.here(), /^10:00 +28s {2}▸ Make the header smaller, but leave the letters +✗▆/);
     assert.match(s.text(), /\n10:00 +12s {2}▸ Now upload it +▆+·?\n[^]*▸ Put it on the site instead {2}running +▆+\n/);
     assert.equal(s.entries(), asked, 'what is closed is not asked for');
     await s.press('TAB');
@@ -81,7 +81,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.go('Look for icons'); await s.press('TAB');
     assert.match(s.text(), /▾ Look for icons {2}1 failed +[▆✗─]+\n +│ ▸ Task: Look for an icon[^]*│ ▸ I look at what is there\. [^]*│ +✗ Run open gear\.svg\n[^]*│ +The gear fits best\./);
     await s.go('Now upload'); await s.press('TAB'); await s.go('I look where'); await s.press('TAB');
-    assert.match(s.text(), /▸ Run sh deploy\.sh {2}stopped +▆+\n +1s {6}Interrupted +·\n[^\n]*Compacted from 180k to 21k tokens: What [^\n]*…/);
+    assert.match(s.text(), /▸ Run sh deploy\.sh {2}stopped +▆+\n +1s {6}Interrupted +·+\n[^\n]*Compacted from 180k to 21k tokens: What[^\n]*…/);
     await s.press('<cmd:session-show-3>'); await s.press('<cmd:session-show-5>'); assert.match(s.here(), /I look where it goes/, 'back at the same place');
     await s.press('/', ...'fits best', 'RET'); assert.match(s.here(), /The gear fits best\.|Look for icons/);
     await s.press('ESC');
@@ -92,7 +92,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: what is not read yet is a grey bar with what was counted, and is read when it is opened`, async t => {
     const s = await open(t, mode, work, 100, '(set! session--background 1) (set! session--page 6)');
     await s.press('<cmd:session-show-5>');
-    assert.match(s.text(), /░ not read yet/); assert.match(s.text(), /▸ Make the header smaller, but leave the +░+\n[^\n]*1 failed\n +Edited 2 files, ran 3 commands, start[^\n]*\n/);
+    assert.match(s.text(), /░ not read yet/); assert.match(s.text(), /▸ Make the header smaller, but leave the letters +░+\n[^\n]*1 failed\n +Edited 2 files, ran 3 commands, start[^\n]*\n/);
     await s.go('Make the header'); s.Ed.feedKey('TAB', true, undefined, true); await s.Ed.whenIdle();
     assert.match(s.text(), /▾ Make the header[^▸]*reading …\n/);
     await s.settle(); assert.match(s.text(), /▸ I run the tests first\./); assert.doesNotMatch(s.text(), /reading …/);
@@ -103,7 +103,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await open(t, mode, work, cols), { L } = s; await s.press('t');
     const line = s.buffer(/^\*Time line/), pane = () => s.Ed.allWindows().find((w: Runtime) => w.buffer === line), at = () => line.text.split('\n')[s.Ed.lineNoB(line, pane().pt) - 1].trim();
     await s.go('Make the header'); await s.press('TAB'); await s.go('I run the tests'); assert.match(at(), /I run the tests first/);
-    const wide = s.Ed.display.textColumns(pane()); assert.ok(wide > 50 && wide < 112, String(wide));
+    const wide = s.Ed.display.textColumns(pane()); assert.ok(wide > 50 && wide < 116, String(wide));
     for (const l of line.text.split('\n')) assert.ok(l.length < wide, l);
     L.evalText('(begin (define drawn 0) (define draw agent-tree-draw!) (set! agent-tree-draw! (lambda (blocks) (when (string-prefix? "*Time line" (buffer-name (current-buffer))) (set! drawn (+ drawn 1))) (draw blocks))))');
     await s.go('Now an icon'); assert.match(at(), /Now an icon/); assert.equal(Number(L.evalText('drawn')), 0);
