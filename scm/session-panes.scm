@@ -36,7 +36,7 @@
       (let ((others (remove (lambda (c) (sn-is? c 'thought)) nodes))) (if (null? others) nodes others))))
 (define (panes--thought n)                    ; what was thought right before N
   (let ((before (and (sn-is? (sn-parent n) 'step) (memq n (reverse (sn-children (sn-parent n))))))) (and before (pair? (cdr before)) (sn-is? (cadr before) 'thought) (cadr before))))
-(define panes--busy-sign (cons "◩" 'session-agent))
+(define panes--busy-sign (cons "◩" 'session-good))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
 (define (panes--lines n width depth fold #!optional title)

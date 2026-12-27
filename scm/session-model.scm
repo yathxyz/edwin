@@ -132,7 +132,7 @@
   (ranges source-ranges source-ranges!)       ; (FIRST . LAST) of the ids held, ascending and apart
   (parts source-parts source-parts!)          ; id of a prompt, 0 before the first -> the nodes in it
   (revision source-revision source-revision!) (total source-total source-total!) (head source-head source-head!) (notice source-notice source-notice!)
-  (busy? source-busy? source-busy!))          ; a page is on its way
+  (busy? source-busy? source-busy!))          ; a page is on its way: #t, or waited when a view asked for another one meanwhile; failed while the views are told that none came
 
 ;;;; A session
 (define-record-type <session>
@@ -326,10 +326,11 @@
           (lambda (page)
             (source-absorb! source page #f)
             (let ((ids (map agent-entry-id (vector->list (vector-ref page 3))))) (if (= (length ids) session--page) (more (last ids)) (done)))))))
-;; The query for as many rows as a page has from the first of the prompt START that is not here yet.
+;; The query for a page with the first row of the prompt START that is not here yet: from there on, or, when what comes soon after
+;; is here, up to that, so that reading backwards takes in a whole page each time.
 (define (source-query source start)
-  (let ((from (ranges-gap (source-ranges source) (car (source-span source start)))))
-    `((around . ,(max 1 (min (source-total source) (+ from (quotient session--page 2))))) (limit . ,session--page))))
+  (let* ((ranges (source-ranges source)) (from (ranges-gap ranges (car (source-span source start)))) (held (find (lambda (r) (> (car r) from)) ranges)) (half (quotient session--page 2)))
+    `((around . ,(max 1 (min (source-total source) (if (and held (<= (- (car held) from) session--page)) (- (car held) half) (+ from half))))) (limit . ,session--page))))
 (define (source-read-now source)
   (lambda (query use) (let ((page (agent-read (source-agent source) query))) (if (eq? page 'stale) (user-error "This history was replaced; read it again (gr)") (use page)))))
 ;; Without waiting: one page at a time for each history. FN is called when it was taken in.
@@ -338,12 +339,14 @@
     (source-busy! source #t)
     (agent-read-later (source-agent source) query
       (lambda (page)
-        (source-busy! source #f)
-        (set! session--now session)
-        (if (vector? page) (fn page) (source-failed source page))))))
+        (let ((waited? (eq? (source-busy? source) 'waited)))
+          (source-busy! source #f)
+          (set! session--now session)
+          (cond ((not (vector? page)) (source-failed source page))
+                (else (fn page) (when (and waited? (not (source-busy? source))) (session--tell! #f)))))))))
 (define (source-failed source why)
   (if (eq? why 'stale) (begin (session--fresh! source) (session--read-prompts-later source))
-      (begin (source-notice! source why) (session--tell! #f))))
+      (begin (source-notice! source why) (source-busy! source 'failed) (session--tell! #f) (source-busy! source #f))))      ; drawn again, a view does not ask for it at once again
 (define (session--tell! new?) (when (session--told session--now) ((session--told session--now) session--now new?)))
 (define (session--read-prompts-later source)
   (source-read-prompts source (lambda (query use) (source-ask! source query use))
@@ -373,7 +376,7 @@
 (define (sn-read-later n)
   (unless (sn-read? n)
     (let* ((helper? (sn-is? n 'helper)) (source (if helper? (session--helper-source! n) (sn-source n))))
-      (unless (source-busy? source)
+      (if (source-busy? source) (when (eq? (source-busy? source) #t) (source-busy! source 'waited))
         (if (and helper? (not (source-revision source))) (session--read-prompts-later source)
             (let ((start (if helper? (let ((missing (source-missing source))) (and (pair? missing) (car missing))) (sn-id n))))
               (when start (session--read-part source start (lambda () (sn-read-later n))))))))))
@@ -381,8 +384,9 @@
   (let ((before (source-ranges source)))
     (source-ask! source (source-query source start)
       (lambda (page)
-        (source-absorb! source page #t) (session--took-in! source) (session--tell! #f)
-        (unless (equal? before (source-ranges source)) (next))))))
+        (source-absorb! source page #t) (session--took-in! source)
+        (if (equal? before (source-ranges source)) (source-failed source (or (source-notice source) "Workbench does not give the rest of it"))
+            (begin (session--tell! #f) (next)))))))
 ;; In the background the newest prompts, for as many rows as every view is quick with; the older ones when they are opened.
 (define session--background 4000)
 ;; All of it, for a search. Gives how many prompts are still to come.
