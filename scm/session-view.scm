@@ -167,7 +167,8 @@
                (let ((d (vector-ref c 3))) (if (string=? d "") '() (string-split-lines (string-trim-right d)))))))
 ;; A call opened in a list: what it was given and the beginning of what came back, of a failed one from what went wrong on.
 (define (call-detail-lines n width depth)
-  (append (call-given-lines n width depth 40)
+  (append (let ((given (call-given-lines n width depth 40)))      ; without what its own line says
+            (if (and (pair? given) (member (string-trim (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) (car given)))) (list (sn-text n) (string-append "$ " (sn-text n))))) (cdr given) given))
           (cond ((sn-failed? n) (let ((lines (call-complaint n))) (append (excerpt width depth (string-trim (car lines)) 'session-bad 4) (excerpt width depth (string-join (cdr lines) "\n") 'session-out 12))))
                 ((session--edit? n) '())
                 (else (excerpt width depth (sn-output n) 'session-out 12)))))
