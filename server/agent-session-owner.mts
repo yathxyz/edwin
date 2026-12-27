@@ -55,7 +55,7 @@ const cursorOf = (n: unknown): number => {
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Error('Invalid agent journal cursor');
   return n;
 };
-const line = (x: unknown) => String(x ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+const line = (x: unknown) => String(x ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ');
 const modelOf = (options: unknown): string => {
   if (!Array.isArray(options)) return '';
   const option = options.find(o => o && (o.category === 'model' || o.id === 'model'));

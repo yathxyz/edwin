@@ -12,7 +12,7 @@ const agents = new WeakSet<object>(), api = () => Ed.agentSessions;
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
 const { cut } = Ed.display;
-const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
+const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ') : '');
 const line = (x: unknown) => text(x, 512).replace(/\s+/g, ' ').trim();
 const number = (x: unknown): number | false => (typeof x === 'number' && Number.isFinite(x) ? x : false);
 const some = (x: unknown): string | false => line(x) || false;

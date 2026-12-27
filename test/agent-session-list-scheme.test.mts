@@ -173,9 +173,27 @@ for (const mode of ['direct', 'gen'] as const) {
     s.point(s.at('Redraw')); await refused(() => s.run('(agent-sessions-message)'), /Messages cannot reach Redraw the pier: its terminal has no mailbox/);
     s.point(s.at('Lay the beds')); await press(s, 'SPC', 'P'); assert.match(s.E.current.name, /^\*Message to Lay the beds out/);
     s.L.evalText('(insert "The south wall")'); await press(s, 'ESC', 'Z', 'Z'); if (s.E.mini) await press(s, 'y');
-    await s.settle(); assert.equal(s.E.current, s.list()); s.L.evalText('(agent-sessions--beat)'); await s.settle();
-    assert.match(peek(s), /You: The south wall\n +sent/);
+    await s.settle(); assert.equal(s.E.current, s.list()); assert.match(here(s), /Lay the beds/); assert.deepEqual(windows(s), ['*Agent Sessions*', '*Agent Peek*']);
+    s.L.evalText('(agent-sessions--beat)'); await s.settle();
+    assert.match(peek(s), /^Lay the beds out[^]*You: The south wall\n +sent/);
     assert.deepEqual(s.fake.calls.filter(c => c.method === 'POST').map(c => c.path), ['/v1/observed/o_ask/message']);
+  });
+
+  test(`${mode}: what agents say reaches the screen cut and without control characters`, async t => {
+    const evil = '\u001b[31mred\u001b]0;title\u0007 \u009b2J\u0000\rover\u007f \u202etxt.exe\u202c', long = 'x'.repeat(20000), bad = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/;
+    const s = await start(t, hub => {
+      hub.report('o_a', { ...garden, title: 'Asks ' + evil, ...stands('needs_you', 9), pending: { kind: 'question', message: evil + long, at: ago(9) } });
+      hub.report('o_b', { ...garden, title: 'Runs ' + evil, ...stands('needs_you', 8), pending: { kind: 'permission', tool: 'Bash' + evil, input: { command: evil + long }, at: ago(8) } });
+      hub.report('o_c', { ...garden, title: 'Said ' + evil, harness: 'cla' + evil, ...stands('done', 7), lastMessage: evil + '\n' + long });
+      hub.report('o_d', { ...garden, title: 'Does ' + evil, ...stands('working', 6, evil), doing: evil + long });
+    });
+    await press(s, 'SPC');
+    for (const name of ['Asks', 'Runs', 'Said', 'Does']) {
+      s.point(s.at(name)); await press(s, '0');
+      assert.match(peek(s), /xxxx/, name);
+      for (const text of [s.list().text, peek(s)]) { assert.ok(!bad.test(text), name); assert.ok(text.split('\n').every((l: string) => s.Ed.display.strWidth(l) < 120), name); }
+      assert.ok(peek(s).length < 6000, name);
+    }
   });
 
   test(`${mode}: ? shows the keys in a window of its own; the list neither removes a session nor answers a request`, async t => {

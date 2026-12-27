@@ -158,10 +158,8 @@ L.D('agent-list-records', 'LIST', 'Every agent of LIST as a vector of its record
   listOf(handle(lists, x, 'an agent session list')).rows.map(row => row.record));
 L.D('agent-list-status', 'LIST', 'How the owner of LIST stands with the agent hub, in words.', ([x]: SchemeValue[]) => listOf(handle(lists, x, 'an agent session list')).status);
 L.D('agent-list-row', 'LIST KEY', 'The ROW of the agent KEY of LIST, bound to the frame of LIST and the incarnation shown.', ([x, key]: SchemeValue[]) => {
-  const owner = handle(lists, x, 'an agent session list'), row = listOf(owner).rows.find(r => r.key === key);
-  if (!row) return signal('user-error', 'That session is no longer listed');
-  const h: Handle = { frame: owner.frame, buffer: owner.buffer, key: row.key, epoch: row.epoch, __print: () => '#<agent-session-row>' };
-  rows.add(h); return h as unknown as SchemeValue;
+  const owner = handle(lists, x, 'an agent session list'), l = listOf(owner), row = l.rows.find(r => r.key === key);
+  return row ? rowHandle(owner.frame, l, row) : signal('user-error', 'That session is no longer listed');
 });
 /* What a row of this frame's list stands for: the incarnation the list still has. */
 function rowOf(x: SchemeValue): Row {
