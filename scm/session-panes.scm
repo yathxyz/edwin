@@ -172,7 +172,7 @@
       (if (null? at) (list (if face (cons text face) text))
           (let* ((first (fold-left (lambda (a b) (if (< (car b) (car a)) b a)) (car at) (cdr at))) (end (+ (car first) (cdr first))))
             (append (if (= (car first) 0) '() (let ((before (substring text 0 (car first)))) (list (if face (cons before face) before))))
-                    (list (cons (substring text (car first) end) 'session-mark))
+                    (list (cons (substring text (car first) end) 'lz))
                     (if (= end (string-length text)) '() (split (substring text end (string-length text)) face)))))))
   (if (null? words) lines (map (lambda (l) (append-map (lambda (p) (if (pair? p) (split (car p) (cdr p)) (split p #f))) l)) lines)))
 
@@ -205,6 +205,7 @@
         (let* ((columns (agent-tree-columns)) (width (max 30 (- columns 1))) (seeks (and n (null? words) (ss-local s 'seeks))) (raw (and n (ss-local s 'raw) (panes--raw-or-later s n width))))
           (ss-local! s 'reader-columns columns)
           (set! session--now (ss-model s))
+          (session--title! (if raw "Stored records" "Entry") (append '("q back") (let ((keys (ss-local s 'beside-keys))) (if keys (keys s) '())) (list (if raw "r readable" "r raw") "C-j next" "? keys")))
           (agent-tree-draw! (list (cons (string-append (if raw "raw " "") (if n (sn-key n) "none")) (panes--mark (or raw ((or (ss-local s 'reads) panes--reads) s n width)) words))))
           ;; The reader stays where they are while more comes of the same entry.
           (unless (let ((at (list n words (and raw #t) (ss-local s 'reads) (and n (pair? (sn--entry n)))))) (or (equal? at (ss-local s 'read)) (begin (ss-local! s 'read at) #f)))
@@ -226,7 +227,7 @@
 (define (panes--reader! s)
   (unless (and (ss-local s 'reader) (memq (ss-local s 'reader) (buffer-list)))
     (ss-local! s 'reader (agent-surface "*Entry*" (ss-local s 'reader-mode 'session-panes-reader-mode)))
-    (with-current-buffer (ss-local s 'reader) (setq-local session--state s)))
+    (with-current-buffer (ss-local s 'reader) (setq-local session--state s) (setq-local display-line-numbers #f)))
   (ss-local s 'reader))
 (define (panes--view s k) (set! session--now (ss-model s)) (let ((r (session--state-of (session--view-numbered k)))) (ss-local! r 'host s) r))
 ;; Let R, the state of a view, stand beside the list, or the reader for #f; the window stays that one.
@@ -237,6 +238,7 @@
     (panes--fill! s)))
 (define (panes--fill! s)                      ; draw what stands beside the list, for the entry point is on
   (ss-local! s 'read #f)
+  (session--line! s)
   (when (panes--beside s)
     (let ((r (panes--right s)))
       (when r (ss-render! r) (set! session--now (ss-model s)))

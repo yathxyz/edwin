@@ -486,6 +486,10 @@ test('Codex: a session that goes on from a part of another is read on into that 
   c.says('Third.'); files.set(rollout(ROOT), jsonl(c.rows)); await s.press('M-n'); assert.deepEqual(s.bar(), ['Third.']);
   s.ev('(select-window prompt-window--pane)'); await s.press('M-i RET'); assert.ok(s.pane().some(l => /dig/.test(l)), s.pane().join('\n'));
   files.delete(rollout(OLDER)); const lone = await prompt('direct', files, { links: c.links }); await lone.press('M-i'); assert.deepEqual(lone.prompts(), ['Three']);
+  // Two that go on from each other have no beginning, and reading them ends.
+  const loop = new AsCodex({ id: OLDER, history_base: { thread_id: ROOT, end_byte_offset: Buffer.byteLength(files.get(rollout(ROOT))!) } }); loop.you('Zero');
+  files.set(rollout(OLDER), jsonl(loop.rows)); const round = await prompt('direct', files, { links: c.links }); await round.press('M-i'); assert.equal(round.prompts().at(-1), 'Three');
+  assert.equal(round.ev('(prompt-session-whole? prompt-window--session)'), true);
 });
 
 test('Codex: its own session, not a helper’s, and none where more than one could have asked or nothing tells', async () => {
@@ -554,6 +558,10 @@ for (const mode of ['direct', 'gen'] as const) {
     const p = await prompt(mode, files, { links }); p.ev('(select-window prompt-window--pane)'); await p.press('RET'); assert.deepEqual(p.bar(), ['Done: Plant beans']);
     const none = await prompt(mode, files, { links }); await none.press('i C-<down> C-<down> C-<down> M-i a');
     assert.equal(none.ev('(length (window-list))'), 1); assert.equal(none.ev('prompt-window--session'), false); assert.equal(none.E.current.text, 'a');
+    // Asked twice at once, it answers once.
+    const twice = await prompt(mode, files, { links }); await twice.press('i C-<down> C-<down> C-<down> M-i ESC');
+    twice.ev("(begin (prompt-window-open) (prompt-window-open))"); await twice.settle();
+    assert.equal(twice.ev('(length (window-list))'), 2); assert.equal(twice.bar()[0], 'Plant beans');
     // Asked again, it lets the person choose again.
     none.ev("(call-interactively 'prompt-window)"); await none.settle(); assert.equal(none.bar()[0], 'Plant beans'); assert.equal(none.E.current.name, 'Prompt');
   });

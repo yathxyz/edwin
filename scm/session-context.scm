@@ -124,7 +124,7 @@
   (hash-table-set! (ss-local (cx-s c) 'context-rows) key all)
   (let* ((width (- (cx-width c) 1)) (lead (append (context--lead c all) (list (context--pad c depth) (fold-sign fold)))) (sent? (any (lambda (n) (context--in? (cx-sent c) n)) all))
          (tail (if sent? tail (map (lambda (p) (dim (if (pair? p) (car p) p))) tail))) (face (if sent? face 'dired-dim)))
-    (session-item key depth node fold (if whole? (context--under width (flow width lead text face (not sent?)) lead tail) (list (one-line width lead text face tail))))))
+    (session-item key depth node fold (if whole? (context--under width (flow width lead text face (or (not sent?) (and node (sn-is? node 'call)))) lead tail) (list (one-line width lead text face tail))))))
 (define (context--sign open?) (if open? 'open 'closed))
 (define (context--spread pieces) (append-map (lambda (p) (list "  " p)) pieces))
 (define (context--failed nodes) (let ((k (apply + (map sn-errors (remove (lambda (n) (sn-is? n 'branch)) nodes))))) (if (> k 0) (list (cons (format #f "✗ ~a failed" k) 'session-bad)) '())))
@@ -134,7 +134,7 @@
 (define (context--title c depth text) (cut (context--words text) (- (* 2 (- (cx-width c) (context--lead-width c) (* 2 depth) 5)) 18)))
 ;; What N is in one line; of a note its word once.
 (define (context--says n)
-  (let ((word (sn-tool n)) (text (context--words (sn-text n))))
+  (let ((word (sn-tool n)) (text (if (sn-is? n 'call) (agent-tree--one-line (sn-text n)) (context--words (sn-text n)))))      ; a command is no Markdown
     (string-append (if (or (sn-failed? n) (sn-is? n 'error)) "✗ " "") (cond ((sn-is? n 'call) (string-append word " " text)) ((and (context--compaction? n) (agent-entry-more? (sn-row n))) (string-append word ": its summary stands for all before it")) ((string=? word text) word) (else (string-append word ": " text))))))
 (define (context--state n) (cond ((sn-running? n) (list (cons "running" 'session-good))) ((sn-stopped? n) (list (dim "stopped"))) (else '())))
 (define (context--biggest nodes) (fold-left (lambda (most n) (if (> (sn-size n) (sn-size most)) n most)) (car nodes) (cdr nodes)))
@@ -144,7 +144,7 @@
   (if (ss-level (cx-s c)) '() (append-map (lambda (n) (context--call c n depth "big: ")) (filter (lambda (n) (context--big? c n)) entries))))
 (define (context--call c n depth #!optional label)
   (let* ((big? (not (default-object? label))) (open? (ss-open? (cx-s c) n #f)) (width (- (cx-width c) 1)) (under (quotient (+ (if (context--narrow? c) 4 (context--lead-width c)) (* 2 depth) 3) 2))
-         (row (context--row c (sn-key n) depth n (context--sign open?) (list n) (string-append (if big? label "") (context--says n)) #f (cond ((sn-failed? n) 'session-bad) (big? 'dired-dim) (else #f)) (context--spread (context--state n)))))
+         (row (context--row c (sn-key n) depth n (context--sign open?) (list n) (string-append (if big? label "") (context--says n)) open? (cond ((sn-failed? n) 'session-bad) (big? 'dired-dim) (else #f)) (context--spread (context--state n)))))
     (if (not open?) (list row)
         (cons (session-item (sn-key n) depth n 'open (append (si-lines row) (call-detail-lines n width under)))
               (context--each c (sn-children n) (+ depth 1))))))

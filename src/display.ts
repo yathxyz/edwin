@@ -180,14 +180,33 @@ const FACES: Record<string, DispFaceSpec> = {
   /* An agent's session in views of its own (agent-tree.ts CSS) */
   'session-kind': { fg: 'dc', w: 600 }, 'session-tag': { bg: TAG_BG }, 'session-you': { fg: 'kw', w: 700 }, 'session-tool': { fg: 'fn' }, 'session-path': { fg: 'st' },
   'session-dim': { fg: 'dim' }, 'session-out': { fg: 'dim' }, 'session-bad': { fg: 'rb1', w: 600 }, 'session-good': { fg: 'rb2' }, 'session-helper': { fg: 'co', w: 600 },
-  'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
+  'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
-/* The faces of moving signs (motion.ts): motion-HUE-1, nearly the background, to motion-HUE-5, the colour itself. */
+Ed.host.page.addStyle('session-css', `
+.text .session-kind { color: var(--dc); font-weight: 600; }
+.text .session-tag { background: ${TAG_BG}; }
+.text .session-you { color: var(--kw); font-weight: 700; }
+.text .session-tool { color: var(--fn); }
+.text .session-path { color: var(--st); }
+.text .session-dim, .text .session-out { color: var(--dim); }
+.text .session-bad { color: var(--rb1); font-weight: 600; }
+.text .session-good { color: var(--rb2); }
+.text .session-helper { color: var(--co); font-weight: 600; }
+.text .session-agent { color: var(--fg); }
+.text .session-fork { color: var(--co); font-weight: 700; }
+.text .session-bar-1 { color: var(--kw); }
+.text .session-bar-2 { color: var(--rb2); }
+.text .session-bar-3 { color: var(--fn); }
+.text .session-bar-4 { color: var(--dc); }
+.text .session-bar-5 { color: var(--st); }
+`);
+/* The faces of moving signs (motion.ts), of rising strength: motion-HUE-1 and -2 fade into the background, -3 to -5 can be
+   read as text (test/display.test.mts). */
 const MOTION: string[] = [];
-for (const [hue, fg] of Object.entries({ ink: 'fg', think: 'co', run: 'kw', ask: 'rb3', fail: 'rb1', done: 'rb2', sea: 'st' })) [16, 34, 55, 78, 100].forEach((share, i) => {
+for (const [hue, fg] of Object.entries({ ink: 'fg', think: 'co', run: 'kw', ask: 'rb3', fail: 'rb1', done: 'rb2', sea: 'st' })) [16, 45, 88, 94, 100].forEach((share, i) => {
   const name = `motion-${hue}-${i + 1}`;
-  FACES[name] = { fg, mix: share / 100 };
+  FACES[name] = { fg: ['ed-' + fg, fg], mix: share / 100 };
   MOTION.push(`.text .ln .${name} { color: color-mix(in srgb, var(--ed-${fg}, var(--${fg})) ${share}%, var(--ed-bg, var(--bg))); }`);
 });
 Ed.host.page.addStyle('motion-css', MOTION.join('\n'));

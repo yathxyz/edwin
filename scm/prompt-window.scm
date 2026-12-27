@@ -575,6 +575,7 @@
 
 (define (prompt-window--buffer name)
   (let ((b (agent-surface name 'prompt-pane-mode))) (with-current-buffer b (setq-local display-line-numbers #f) (prompt-window-mode 1)) b))
+(define prompt-window--asked #f)                ; what stands for the last time that the sessions were asked for
 (define (prompt-window-open)
   (if (or prompt-window--session (pair? prompt-window--choices)) (prompt-window--here)
       (let ((session (prompt-session)))
@@ -582,7 +583,10 @@
         (when session
           (set! prompt-window--prompt (current-buffer))
           (if (eq? session #t)
-              (prompt-session-choices-later prompt-window--found)
+              ;; Asked again before the answer is there, only the last time counts.
+              (let ((this (list 'asked)))
+                (set! prompt-window--asked this)
+                (prompt-session-choices-later (lambda (choices sure?) (when (eq? this prompt-window--asked) (prompt-window--found choices sure?)))))
               (begin (prompt-window--begin!) (prompt-window--take! (vector session #f "")))))))
   #f)
 ;; One of CHOICES asked, the only one if SURE?; without any the prompt stands alone.

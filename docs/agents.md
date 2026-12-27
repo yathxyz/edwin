@@ -2,7 +2,8 @@
 
 With `agentHub` configured, Edwin shows every coding agent Workbench knows, whatever harness runs it, and their
 helpers at any depth. It reads their history as a tree and writes to them. The work is in
-`scm/agent-sessions.scm` (the list) and `scm/agent-tree.scm` (the tree); `src/agent-tree.ts` reads, draws and sends.
+`scm/agent-sessions.scm` (the list), `scm/session-view.scm` and the other `session-` files (a session) and `scm/agent-tree.scm`
+(the tree); `src/agent-tree.ts` reads, draws and sends.
 
 ## The list
 
@@ -13,7 +14,7 @@ started them; TAB on their line shows all of them or only those at work.
 
 | Key | |
 |---|---|
-| RET | open the agent: a session the hub runs as its transcript, any other as its tree |
+| RET | open the agent: a session the hub runs as its transcript, any other as described below |
 | P | write a message to the agent on the line |
 | / | find an agent by name, task, type, project, host, harness or state and go to its line |
 | S | show or hide the sea |
@@ -32,6 +33,35 @@ too; `M-x motion-toggle` does it for now. Nothing moves either while your system
 the window or the page can not be seen.
 
 `M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
+
+## A session
+
+A session opens as the list of your prompts, each with what came of it: how long it took, the answer, what failed, how many files
+changed and commands ran. Beside the list stands the whole entry that point is on. It is the same for every harness: a call is named
+by what it did and to what, and what a harness does not keep is said once, at your prompt.
+
+| Key | |
+|---|---|
+| RET | open a closed prompt; on any other line go and read what stands beside it, `q` goes back |
+| `C-M-v`, M-PageDown / M-PageUp | scroll what stands beside the list, from the list |
+| `t` / `c` | the time line / the context beside the list instead of the entry; again: the entry, at the place gone to |
+| `p` | one pane or two. With one, and in a window under 80 columns, what is read takes the place of the list until `q` |
+| `/` | keep only what has the words, in all that was said, run and answered; `ESC` shows everything again |
+| `fe` `fd` `fr` `fa` `fu` `fh` | keep only failures, edits, commands, what the agent said, your prompts, helpers |
+| `r` | the stored JSON instead of the readable entry, until pressed again |
+| `s`, `C-o` | find an entry by a few letters; back to before the last jump |
+
+The keys of the tree below for folding, moving, copying, writing and forking do the same here; `?` lists all of them.
+
+The time line shows when each prompt and step ran, how long it took and what ran at the same time. The context shows what your next prompt
+is sent together with and what takes the room. Both go with the list, and the list with them.
+
+Whether there are two panes and what stands beside the list is kept for the next session and the next start. To have it always the same,
+set it in `init.scm`: `(define session-panes 1)`, `(define session-beside 'time)` (`'entry`, `'time` or `'context`).
+
+Other forms of the same session have no keys: `M-x session-show-1` (the tree), `session-show-2` (what came of each prompt, by kind),
+`session-show-3` (an index of every entry) and `session-show-4` (only what matches). A Workbench that does not give the entries of a
+session yet gets the tree.
 
 ## The tree
 

@@ -463,25 +463,6 @@ const said = Ed.hooks.modeStatus;
 Ed.hooks.modeStatus = (b, frame) => [said?.(b, frame), shown.get(b)?.status].filter(Boolean).join(' · ');
 const line = Ed.hooks.modeLine;
 Ed.hooks.modeLine = b => shown.get(b)?.own ?? line?.(b);
-Ed.host.page.addStyle('session-css', `
-.text .session-kind { color: var(--dc); font-weight: 600; }
-.text .session-tag { background: rgb(127 127 127 / 0.16); }
-.text .session-you { color: var(--kw); font-weight: 700; }
-.text .session-tool { color: var(--fn); }
-.text .session-path { color: var(--st); }
-.text .session-dim, .text .session-out { color: var(--dim); }
-.text .session-bad { color: var(--rb1); font-weight: 600; }
-.text .session-good { color: var(--rb2); }
-.text .session-helper { color: var(--co); font-weight: 600; }
-.text .session-agent { color: var(--fg); }
-.text .session-fork { color: var(--co); font-weight: 700; }
-.text .session-bar-1 { color: var(--kw); }
-.text .session-bar-2 { color: var(--rb2); }
-.text .session-bar-3 { color: var(--fn); }
-.text .session-bar-4 { color: var(--dc); }
-.text .session-bar-5 { color: var(--st); }
-.text .session-mark { background: var(--region); }
-`);
 Ed.agentSurface = { show(b, mode) {
   Ed.switchMajorMode(b, mode); b.readOnly = true; b.evilState = 'normal';
   shown.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
