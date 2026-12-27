@@ -172,6 +172,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here');
   });
 
+  test(`${mode}: a word far in a long message is shown under it, a helper's row is not taken for one of the session, and a prompt that could not be read is asked for again`, async t => {
+    const s = await open(t, mode, (tree, hub) => {
+      tree.you('Start'); const call = tree.tool('Agent', 'Look around'); tree.helper(call, 'a_1', { says: 'Look around' });
+      const sub = hub.report('o_x/a_1', { title: 'helper' }); sub.you('Look around'); for (let i = 0; i < 9; i++) sub.tool('Bash', `inner ${i}`, 'ok');
+      tree.says(`${'long words '.repeat(200)}\nthen a pinecone fell\n${'and more '.repeat(200)}`); tree.you('And now?'); tree.says('Nothing.');
+      for (let i = 0; i < 90; i++) { tree.you(`Prompt ${i}`); for (let j = 0; j < 60; j++) tree.tool('Bash', `call ${i} ${j}`, i === 30 && j === 3 ? `${'x\n'.repeat(9000)}a thistle` : 'ok'); }
+    }), request = s.owner.request;
+    s.L.evalText("(for-each (lambda (n) (when (sn-is? n 'helper) (sn-read-later n))) (vector->list (session-order)))"); await s.settle();
+    await s.press('/', ...'pinecone', 'RET'); assert.match(s.text(), /^\/ pinecone · 1 of/); assert.match(s.text(), /then a pinecone fell/); assert.doesNotMatch(s.text(), /inner/);
+    let failed = 0; s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=') && !failed++) throw new Error('gone for a moment'); return request(...a); };
+    await s.press('ESC', '/', ...'thistle', 'RET'); for (let i = 0; i < 4; i++) { s.L.evalText('(session--tell! #f)'); await s.settle(); }
+    assert.ok(failed > 1, `${failed} asked`); assert.match(s.text(), /^\/ thistle · 1 of/); assert.match(s.text(), /a thistle/);
+  });
+
   test(`${mode}: of a long session only the prompts are read at first, and what is in one when it is opened`, async t => {
     const s = await open(t, mode, tree => { for (let p = 0; p < 90; p++) { tree.you(`Prompt ${p}`); for (let i = 0; i < 20; i++) { tree.says(`Step ${i}`); tree.tool('Bash', `run ${p} ${i}`, 'ok'); } tree.says(`Answer ${p}`); } });
     const read = () => Number(s.L.evalText('(vector-length (session-order))'));

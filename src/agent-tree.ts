@@ -167,7 +167,7 @@ const NEW: Agent = { id: '', name: 'a new agent', __print: () => '#<agent>' };
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
 /* The addresses a message is on its way to: C-g ends the wait for the answer, not the message. */
 const sending = new Set<string>();
-const address = ({ to, fork, start }: Pick<Letter, 'to' | 'fork' | 'start'>) => JSON.stringify([to.id, to.agent, fork?.node, start?.instead]);
+const address = ({ to, fork, start }: Pick<Letter, 'to' | 'fork' | 'start'>) => JSON.stringify([to.id, to.agent, fork?.node, start]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
   const w = Ed.windowList().find(w => w.buffer === b), here = w === E.sel;
@@ -187,7 +187,7 @@ if (steer) {
   });
   L.D('agent-start-compose', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Write the task of a new agent in a window below, from TEXT on, after what was written there and not sent, unless that has TEXT already; the others are as for agent-start-send. It is sent as a message is.', ([agent, host, cwd, mode, text, instead]: SchemeValue[]) => {
     const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), optional = (x: SchemeValue) => (L.truthy(x) ? L.S.str(x) : undefined);
-    const b = write({ to: NEW, from: null, start: { agent: name, host: on, cwd: folder, mode: optional(mode), instead: optional(instead) } }, 'Task for a new agent', task);
+    const b = write({ to: NEW, from: null, start: { agent: name, host: on, cwd: folder, mode: optional(mode), instead: optional(instead) } }, `Task for ${cut(line(name), 20)} in ${cut(line(folder), 60)}`, task);
     if (!b.text.includes(task)) { b.text = b.text.trim() ? `${b.text}\n\n${task}` : task; b.pt = b.rope.length; }
     return false;
   });
@@ -219,7 +219,7 @@ if (steer) {
     free();
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
-    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.start ? `Start ${line(l.start.agent)} in ${line(l.start.cwd)} with this task?` : l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.start ? `Start ${line(l.start.agent)} on ${line(l.start.host)} in ${line(l.start.cwd)}, ${l.start.mode === undefined ? 'with its own settings' : `mode ${line(l.start.mode)}`}, with this task?` : l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
     // Its task is safe with the start: its line in the list says what comes of it.
     if (l.start) { letters.delete(b); leave(b, l); return begin({ ...l.start, text: said.trim() }); }
     sending.add(to);

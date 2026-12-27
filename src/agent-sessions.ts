@@ -375,7 +375,7 @@ Ed.blockingEditorPrimitive('agent-start-read-folder', 'FOLDERS', 'Read the folde
 Ed.blockingEditorPrimitive('agent-start-send', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Start AGENT on HOST in FOLDER with TEXT as its first prompt, in the mode whose id is MODE or, with #f, as its own settings say. INSTEAD is the key of a start that failed and that this one replaces, or #f. Returns the key of the start, whose way agent-list-starts tells, or #f when declined.', async ([agent, host, cwd, mode, text, instead]) => {
   const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), key = typed, frame = inFrame();
   typed = undefined;
-  if ((key?.text !== task || key.thread !== L.S.threadState) && !await Ed.yesOrNo(`Start ${label(name)} in ${label(folder)} with this task?`, frame, true)) return false;
+  if ((key?.text !== task || key.thread !== L.S.threadState) && !await Ed.yesOrNo(`Start ${label(name)} on ${label(on)} in ${label(folder)}, ${L.truthy(mode) ? `mode ${label(L.S.str(mode))}` : 'with its own settings'}, with this task?`, frame, true)) return false;
   return begin({ agent: name, host: on, cwd: folder, mode: L.truthy(mode) ? L.S.str(mode) : undefined, text: task, instead: L.truthy(instead) ? L.S.str(instead) : undefined });
 });
 Ed.blockingEditorPrimitive('agent-start-text', 'KEY', 'What was asked for with the start KEY: #(AGENT HOST FOLDER MODE TEXT).', async ([x]) => {

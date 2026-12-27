@@ -140,6 +140,9 @@ for (const mode of ['direct', 'gen'] as const) {
     const rough = [1, 1.2, 1.4, 1.6].map(rows);
     assert.ok(Math.max(...rough.map(height)) > calmest + 2, 'rough where something came'); assert.equal(rough[0][0].next, 2); assert.equal(rows(5)[0].next, 4);
     assert.equal(ev(s, 'drawn'), 0, 'the list is not drawn for it');
+    // Wider within the same beat, it has water for every column.
+    s.L.evalText('(define the-room sea--room) (define (sea--room) (+ 20 (the-room)))'); ev(s, '(agent-sea-lines sea--keys)');
+    assert.equal(rows(5)[2].text.length, 100); s.L.evalText('(define sea--room the-room)'); ev(s, '(agent-sea-lines sea--keys)'); assert.equal(rows(5)[2].text.length, 80);
     // Point stays on its agent when the sea goes and comes, and the sea comes into view.
     s.point(s.at('b1')); const b = s.list(), column = b.pt - s.Ed.lineStartB(b, s.at('b1'));
     assert.equal(ev(s, '(ag-id (agent-sessions--at-point))'), 'o_b1');

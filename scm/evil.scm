@@ -1660,7 +1660,7 @@ With !COMMAND for FILE, insert the output of that shell line and go to its last 
                  (goto-char (if command text-end start)))
                 (else
                  ;; The line break after point ends the last line read; at the end of the buffer there is none, and an empty line keeps its own.
-                 (unless (and (= stop (point-max)) (> text-end start) (eqv? (char-before text-end) #\newline)) (delete-region text-end stop))
+                 (unless (and (= stop (point-max)) (or (= text-end start) (eqv? (char-before text-end) #\newline))) (delete-region text-end stop))
                  (goto-char start)
                  (insert separator)
                  (when command (goto-char (+ text-end (string-length separator))))))

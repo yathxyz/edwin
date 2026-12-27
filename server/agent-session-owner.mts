@@ -705,7 +705,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     const { call, step, all } = this.startTimes, until = Date.now() + all, { agent, host, cwd, mode, text, key } = s;
     const settle = (state: Start['state'], why: string) => {
       s.state = state; s.why = why; this.redrawList();
-      if (state === 'failed' || state === 'unknown') this.host.notify('error', this.cleanDiagnostic(`${state === 'failed' ? 'The new agent did not start' : 'Whether the new agent started is not known'}: ${why}`));
+      if (state === 'failed' || state === 'unknown') this.host.notify('error', `${state === 'failed' ? 'The new agent did not start' : 'Whether the new agent started is not known'}: ${why}`);
     };
     s.state = 'starting'; s.why = ''; this.redrawList();
     for (let attempt = 0; ; attempt++) {
@@ -715,7 +715,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         s.sid = sidOf(reply?.sid); s.text = label(text); return settle('started', '');
       } catch (e) {
         if (this.stopped) return;
-        const why = String(e?.message || e), status = e?.status;
+        const why = line(this.cleanDiagnostic(String(e?.message || e))).slice(0, 1024), status = e?.status;
         // One that was sent before may have acted, whatever keeps this one from being heard.
         const unsure = status === undefined ? s.open : status === 503 || status === 504 || status === 409 && e.code === 'busy' || open && (status === 401 || status === 403);
         if (!unsure) {

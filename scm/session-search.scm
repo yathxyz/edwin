@@ -271,10 +271,13 @@
                                     (search-first--excerpt s n width (pad (+ depth 2)) words))))))
           (else
            (let* ((lines (lambda (fold most) (search-first--said s (append (lead fold) (search-first--name n)) (sn-text n) wide (if open? '() words) most)))
-                  (most (if open? 10000 4)) (closed (lines 'closed most)))
+                  (most (if open? 10000 4)) (closed (lines 'closed most)) (item (lambda (fold lines) (item fold (append lines (search-first--beyond s n width depth words))))))
              (cond (open? (item 'open (lines 'open most)))
                    ((= (length closed) (length (lines #f 10000))) (item #f (lines #f most)))
                    (else (item 'closed closed))))))))
+;; Of a prompt or a message that is longer than what is here of it, the line with the words, when they are only there.
+(define (search-first--beyond s n width depth words)
+  (if (or (null? words) (search-first--has-any? words (string-downcase (sn-text n)))) '() (search-first--excerpt s n width (pad (+ depth 2)) words)))
 ;; A prompt, a fork or a helper with what is in it.
 (define (search-first--heading s width n depth open? below)
   (let* ((fold (if open? 'open 'closed)) (lead (append (search-first--lead width depth fold n) (search-first--name n))) (wide (min width 100)) (text (search-first--text n)) (face (and (search-first--prompt? n) 'session-you))
@@ -286,7 +289,7 @@
                           (cond ((not open?) (list (one-line width lead title face tail)))
                                 ((sn-is? n 'branch) (list lead))
                                 ((sn-is? n 'helper) (append (search-first--flow wide lead title face #f tail) (if (ss-hit? s n) (search-first--excerpt s n width (pad (+ depth 2)) (search-first--words s)) '())))
-                                ((or (ss-hit? s n) (not (search-first--asks? s))) (flow wide lead text face #f))
+                                ((or (ss-hit? s n) (not (search-first--asks? s))) (append (flow wide lead text face #f) (search-first--beyond s n width depth (search-first--words s))))
                                 (else (let ((title (search-first--title text))) (search-first--flow wide lead title face #f (if (< (+ 8 (string-length title)) (string-length text)) (list (dim " …")) '())))))))))
 
 ;;; What does not match: one line for all of it, in place
@@ -341,7 +344,7 @@
 (define (search-first--count s)
   (let* ((hits (ss-hits s)) (all (length (search-first--countable s))) (entries (- all (length (filter search-first--prompt? (vector->list (session-order)))))))
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
-          ((null? hits) (if (ss-local s 'to-come) (string-append "nothing so far, " (ss-local s 'to-come)) "nothing matches"))
+          ((null? hits) (if (ss-local s 'to-come) (string-append "nothing so far, " (ss-local s 'to-come)) (if (ss-local s 'far) "nothing matches" "nothing matches in what is here; of long texts that is the beginning")))
           (else (format #f "~a~a of ~a entries~a, under ~a" (if (ss-local s 'to-come) (string-append (ss-local s 'to-come) " · ") "") (length hits) all (if (search-first--many? s) ", a line each" "")
                         (count-of (length (sn-distinct (filter-map (lambda (n) (if (search-first--prompt? n) n (sn-up n 'turn))) hits))) "prompt" "prompts"))))))
 (define (search-first--facet s f)

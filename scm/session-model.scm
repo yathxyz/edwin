@@ -431,10 +431,10 @@
     (far-until! far (vector-ref page 5))
     (if (and next (vector-ref page 3)) (session--find-on! far `((after . ,next) (revision . ,(vector-ref page 0)))) (far-state! far 'done))
     (session--read-more source)))
-;; The line of N that FAR has, or #f.
+;; The line of N that FAR has, or #f. Only the session's own history was searched, and a helper's has the same ids.
 (define (far-line far n)
   (let ((line (lambda (id) (hash-table-ref/default (far-lines far) id #f))))
-    (and (sn-row n) (or (any (lambda (r) (line (agent-entry-id r))) (sn-rows n)) (and (sn-is? n 'helper) (line (sn-entry-id n)))))))
+    (and (sn-row n) (string=? (source-name (sn-source n)) "") (or (any (lambda (r) (line (agent-entry-id r))) (sn-rows n)) (and (sn-is? n 'helper) (line (sn-entry-id n)))))))
 (define (session--far-missing source)         ; prompts with something found that are not here yet
   (let ((far (and (string=? (source-name source) "") (session--far (source-session source)))))
     (if (and far (pair? (far-starts far))) (filter (lambda (s) (memv s (far-starts far))) (source-missing source)) '())))
@@ -442,7 +442,7 @@
 (define (session-to-come far)
   (define (reading count) (and (> count 0) (string-append "still reading " (count-of count "prompt" "prompts"))))
   (cond ((or (not far) (eq? (far-state far) 'unable)) (reading (session-read-all!)))
-        ((eq? (far-state far) 'done) (reading (length (session--far-missing (session--main-source)))))
+        ((eq? (far-state far) 'done) (let ((source (session--main-source))) (session--read-more source) (reading (length (session--far-missing source)))))
         ((far-until far) => (lambda (at) (string-append "searched up to " (clock at))))
         (else "searching")))
 (define (session--held source) (apply + (map (lambda (r) (+ 1 (- (cdr r) (car r)))) (source-ranges source))))

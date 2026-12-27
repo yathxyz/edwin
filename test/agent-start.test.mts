@@ -200,17 +200,21 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: M-e takes the task to a window for several lines, which starts it; several lines that failed come back there`, async () => {
-    const s = await setup(mode); s.fake.answers = [{ status: 502, body: { error: 'no room' } }];
-    s.point('Second work'); await s.keys('a'); await s.type('Line one'); await s.keys('M-e'); await s.until(() => /Task for a new agent/.test(s.E.current.name), 'the window');
+    const s = await setup(mode); s.fake.answers = [{ status: 502, body: { error: 'no \u001b[31mroom\u202e' } }];
+    s.point('Second work'); await s.keys('a'); await s.type('Line one'); await s.keys('M-e'); await s.until(() => /Task for claude in \/work\/beta/.test(s.E.current.name), 'the window');
     assert.equal(s.E.mini, null); assert.equal(s.starts().length, 0); assert.equal(s.E.current.text, 'Line one');
     await s.keys('RET'); for (const c of 'two') s.Ed.feedKey(c, true, undefined, true); await s.keys('C-c C-c');
-    await s.until(() => s.has('Not started · Line one two'), 'the failure'); assert.equal(s.E.current, s.list);
+    await s.until(() => s.has('Not started · Line one two'), 'the failure'); assert.equal(s.E.current, s.list); assert.doesNotMatch(s.list.text + s.E.echo, /[\u001b\u202e]/);
     assert.deepEqual([s.starts()[0].text, s.starts()[0].cwd], ['Line one\ntwo', '/work/beta']);
-    await s.keys('a'); await s.until(() => /Task for a new agent/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
+    await s.keys('a'); await s.until(() => /Task for claude in \/work\/beta/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
     // Left without sending and asked for again, it is there once.
     s.Ed.feedKey('<cmd:other-window>', true); await s.until(() => s.E.current === s.list, 'the list'); await s.keys('a');
-    await s.until(() => /Task for a new agent/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
+    await s.until(() => /Task for claude in \/work\/beta/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'Line one\ntwo');
     await s.keys('C-c C-c'); await s.until(() => s.has('Started'), 'the answer'); assert.ok(!s.has('Not started')); assert.equal(s.begun().length, 1);
+    // What was written for another folder and not sent stays with that one.
+    s.point('First work'); await s.keys('a'); await s.type('For alpha'); await s.keys('M-e'); await s.until(() => /Task for claude in \/work\/alpha/.test(s.E.current.name), 'the window');
+    s.Ed.feedKey('<cmd:other-window>', true); await s.until(() => s.E.current === s.list, 'the list'); s.point('Second work'); await s.keys('a'); await s.type('For beta'); await s.keys('M-e');
+    await s.until(() => /Task for claude in \/work\/beta/.test(s.E.current.name), 'the window'); assert.equal(s.E.current.text, 'For beta');
   });
 
   test(`${mode}: only a device RET sends at once; else a fresh y is asked for, and pages send nothing`, async () => {
