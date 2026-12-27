@@ -179,7 +179,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'git-section': { fg: 'fn', w: 700 }, 'git-dim': { fg: 'dim' }, 'git-branch': { fg: 'st', w: 600 }, 'git-remote': { fg: 'rb2', w: 600 },
   /* An agent's session in views of its own (agent-tree.ts CSS) */
   'session-kind': { fg: 'dc', w: 600 }, 'session-tag': { bg: TAG_BG }, 'session-you': { fg: 'kw', w: 700 }, 'session-tool': { fg: 'fn' }, 'session-path': { fg: 'st' },
-  'session-dim': { fg: 'dim' }, 'session-out': { fg: 'dim' }, 'session-bad': { fg: 'rb1', w: 600 }, 'session-good': { fg: 'rb2' }, 'session-helper': { fg: 'co', w: 600 },
+  'session-dim': { fg: 'dim' }, 'session-out': { fg: 'dim' }, 'session-bad': { fg: 'rb1', w: 600 }, 'session-good': { fg: 'rb2' }, 'session-warn': { fg: 'rb3', w: 600 }, 'session-helper': { fg: 'co', w: 600 },
   'session-fork': { fg: 'co', w: 700 }, 'session-agent': { fg: 'fg' }, 'session-bar-1': { fg: 'kw' }, 'session-bar-2': { fg: 'rb2' }, 'session-bar-3': { fg: 'fn' }, 'session-bar-4': { fg: 'dc' }, 'session-bar-5': { fg: 'st' }, 'session-mark': { bg: 'region' },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };

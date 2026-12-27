@@ -19,7 +19,7 @@
 ;;;; What a line says
 ;; The sign of where R stands, one cell wide, as (TEXT . FACE).
 (define (agent-sessions-sign r)
-  (cond ((agent-sessions--state? r "needs_you") '("●" . dired-marked))
+  (cond ((agent-sessions--state? r "needs_you") '("●" . session-warn))
         ((agent-sessions--state? r "stalled" "failed") '("✗" . session-bad))
         ((ag-unread? r) '("✓" . session-good))
         ((agent-sessions--state? r "working") "✻")
@@ -33,7 +33,7 @@
 (define (agent-sessions-words r)
   (define (is words face . texts) (cons (cons words face) (apply agent-sessions--some texts)))
   (let ((said (regexp-replace (regexp "\\*\\*|`") (ag-said r) "")) (state (ag-state r)) (end (let ((e (assoc (ag-end r) agent-sessions--ends))) (if e (cdr e) ""))))
-    (cond ((string=? state "needs_you") (is "Needs you" 'dired-marked (if (and (ag-permission? r) (not (string=? (ag-ask r) ""))) (string-append "to allow " (ag-ask r)) (ag-ask r)) (ag-why r)))
+    (cond ((string=? state "needs_you") (is "Needs you" 'session-warn (if (and (ag-permission? r) (not (string=? (ag-ask r) ""))) (string-append "to allow " (ag-ask r)) (ag-ask r)) (ag-why r)))
           ((string=? state "failed") (is "Failed" 'session-bad (ag-why r)))
           ((string=? state "stalled") (is "Stalled" 'session-bad (ag-why r)))
           ((ag-unread? r) (is "Finished, for you to read" 'session-good said (ag-why r)))
@@ -87,7 +87,7 @@
 ;; say, how Edwin stands with the hub, and the filter.
 (define (agent-sessions-heading needs unread working status filter)
   (let ((rest (append (if (> unread 0) (list (format #f "~a finished, for you to read" unread)) '()) (if (> working 0) (list (format #f "~a working" working)) '()))))
-    (list (append (if (> needs 0) (list (cons (agent-tree--count needs "needs you" "need you") 'dired-marked)) (list "Nobody needs you"))
+    (list (append (if (> needs 0) (list (cons (agent-tree--count needs "needs you" "need you") 'session-warn)) (list "Nobody needs you"))
                   (list (agent-sessions--quiet (string-append (if (null? rest) "" " · ") (string-join rest " · "))))
                   (if (string-prefix? "connected (hub up" status) '() (list (agent-sessions--quiet (string-append " · " status))))
                   (if (string=? filter "") '() (list (agent-sessions--quiet " · only ") filter (agent-sessions--quiet " (ESC: all)")))))))
@@ -179,7 +179,7 @@
            (text! (string-append "b:" (car g)) 0 0)
            (text! key 0 0 (cons (car g) 'dired-header)
                   (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (length (cdr g)) "agent" "agents")) ""))
-                  (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'dired-marked) ""))
+                  (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'session-warn) ""))
            (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3)))))
        groups))
     (reverse out)))

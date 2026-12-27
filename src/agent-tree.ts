@@ -481,6 +481,7 @@ Ed.host.page.addStyle('session-css', `
 .text .session-dim, .text .session-out { color: var(--dim); }
 .text .session-bad { color: var(--rb1); font-weight: 600; }
 .text .session-good { color: var(--rb2); }
+.text .session-warn { color: var(--rb3); font-weight: 600; }
 .text .session-helper { color: var(--co); font-weight: 600; }
 .text .session-agent { color: var(--fg); }
 .text .session-fork { color: var(--co); font-weight: 700; }
