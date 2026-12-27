@@ -11,7 +11,9 @@
 (agent-sessions--fields
  (ag-key 0) (ag-parent 1) (ag-id 2) (ag-observed? 3) (ag-state 4) (ag-why 5) (ag-place 6) (ag-ask 7) (ag-permission? 8) (ag-doing 9) (ag-said 10)
  (ag-ended? 11) (ag-unread? 12) (ag-end 13) (ag-since 14) (ag-updated 15) (ag-number 16) (ag-name 17) (ag-type 18) (ag-task 19)
- (ag-project 20) (ag-folder 21) (ag-harness 22) (ag-model 23) (ag-host 24))
+ (ag-project 20) (ag-folder 21) (ag-harness 22) (ag-model 23) (ag-host 24) (ag-epoch 25))
+;; Whether A and B are records of one session, not of two that had its id one after the other.
+(define (agent-sessions--same? a b) (and (vector? a) (vector? b) (equal? (ag-key a) (ag-key b)) (equal? (ag-epoch a) (ag-epoch b))))
 (define (agent-sessions--state? r . states) (and (member (ag-state r) states) #t))
 (define (agent-sessions--quiet text) (cons text 'session-dim))
 (define (agent-sessions--some . texts) (or (find (lambda (s) (not (string=? s ""))) texts) ""))
@@ -140,12 +142,12 @@
 (define (agent-sessions--folder r)
   (agent-sessions--some (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") (ag-folder r) "~") (ag-project r) "No folder"))
 (define agent-sessions--states '((0 . "Needs you") (1 . "Finished, for you to read") (2 . "Working") (3 . "Completed")))
+(define (agent-sessions--group-name t) (if (eq? (agent-sessions--by) 'state) (cdr (assv (at-rank t) agent-sessions--states)) (agent-sessions--folder (at-record t))))
 ;; The TREES, in order, in groups: a list of (NAME TREE ...).
 (define (agent-sessions--groups trees)
-  (let ((name (if (eq? (agent-sessions--by) 'state) (lambda (t) (cdr (assv (at-rank t) agent-sessions--states))) (lambda (t) (agent-sessions--folder (at-record t)))))
-        (table (make-string-hash-table)) (names '()))
+  (let ((table (make-string-hash-table)) (names '()))
     (for-each (lambda (t)
-                (let ((n (name t)))
+                (let ((n (agent-sessions--group-name t)))
                   (unless (hash-table-contains? table n) (set! names (cons n names)))
                   (hash-table-set! table n (cons t (hash-table-ref/default table n '())))))
               trees)
@@ -163,17 +165,24 @@
     (define (found? t) (or (match? (at-record t)) (any found? (at-kids t))))
     ;; Whether T is shown whatever is folded: it needs the owner, or point is on it, or that is so of one below it.
     (define (must? t) (or (agent-sessions--state? (at-record t) "needs_you") (equal? (at-key t) kept) (any must? (at-kids t))))
+    (define (at-point? t) (or (equal? (at-key t) kept) (any at-point? (at-kids t))))
     ;; Show TREES of the group or agent KEY; of those that are over only MOST and one line for the others. RAILS is #f for
     ;; a group, and for an agent as in a BRANCH.
     (define (some! key trees indent most rails)
-      (let* ((over (filter (lambda (t) (and (= (at-rank t) 3) (not (must? t)))) trees)) (whole? (or filter? agent-sessions--all? (hash-table-ref/default agent-sessions--whole key #f)))
-             (rest (if (> (length over) (+ most 1)) (list-tail over most) '())))
-        (let each ((shown (if whole? trees (remove (lambda (t) (memq t rest)) trees))))
+      (define (over? t) (and (= (at-rank t) 3) (not (must? t))))
+      (let* ((whole? (or filter? agent-sessions--all? (hash-table-ref/default agent-sessions--whole key #f)))
+             (rest (- (length (filter over? trees)) most)) (seen 0) (first #f))
+        (let each ((shown (filter (lambda (t)
+                                    (when (and (> rest 1) (over? t))
+                                      (set! seen (+ seen 1))
+                                      (when (= seen (+ most 1)) (set! first t)))
+                                    (or whole? (not first) (not (over? t))))
+                                  trees)))
           (when (pair? shown)
             (tree! (car shown) indent (and rails (cons (map at-key (cdr shown)) rails)))
             (each (cdr shown))))
-        (when (and (pair? rest) (not filter?) (not agent-sessions--all?))
-          (text! (string-append "m:" key) (+ indent 2) (at-key (car rest)) (agent-sessions--quiet (if whole? "… fewer" (format #f "… ~a more" (length rest))))))))
+        (when (and first (not filter?) (not agent-sessions--all?))
+          (text! (string-append "m:" key) (+ indent 2) (at-key first) (agent-sessions--quiet (if whole? "… fewer" (format #f "… ~a more" rest)))))))
     (define (tree! t indent branch)
       (let* ((key (at-key t)) (open? (and (not filter?) (hash-table-ref/default agent-sessions--open key #f)))
              (kids (cond (filter? (filter found? (at-kids t))) (open? (at-kids t)) (else (filter must? (at-kids t))))))
@@ -186,12 +195,13 @@
       (when (null? groups) (text! "b:" 0 0) (text! "none" 0 0 (agent-sessions--quiet (if filter? "No agent matches" "No agents"))))
       (for-each
        (lambda (g)
-         (let* ((key (string-append "g:" (car g))) (folded? (and (not filter?) (hash-table-ref/default agent-sessions--folded key #f))) (need (length (filter (lambda (t) (= (at-rank t) 0)) (cdr g)))))
+         (let* ((key (string-append "g:" (car g))) (folded? (and (not filter?) (hash-table-ref/default agent-sessions--folded key #f))) (need (length (agent-sessions--asking (cdr g)))))
            (text! (string-append "b:" (car g)) 0 0)
            (text! key 0 0 (cons (car g) 'dired-header)
-                  (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (length (cdr g)) "agent" "agents")) ""))
+                  (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (fold-left (lambda (n t) (+ n 1 (at-size t))) 0 (cdr g)) "agent" "agents")) ""))
                   (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'session-warn) ""))
-           (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3) #f))))
+           ;; An agent that comes into a folded group with point on it stays in sight.
+           (some! key (if folded? (filter at-point? (cdr g)) (cdr g)) 0 (if (eq? (agent-sessions--by) 'state) 10 3) #f)))
        groups))
     (reverse out)))
 
@@ -228,7 +238,8 @@
       (set! agent-sessions--made made) (set! agent-sessions--shown blocks)
       ;; The first agent once there is one; from one that is gone from here to what it was under, else to its group.
       (when (member kept '(#f "none")) (let ((first (find (lambda (b) (vector? (vector-ref b 1))) blocks))) (when first (agent-sessions--go! (vector-ref first 0)))))
-      (unless (or (not kept) (equal? kept (agent-tree-key)) (agent-tree-span kept)) (agent-sessions--go-near! kept records))
+      (unless (or (not kept) (equal? kept (agent-tree-key)) (agent-tree-span kept)) (agent-sessions--go-near! kept records trees))
+      (agent-sessions--peek-renew! records)
       (agent-surface-keys! (string-append "Agents by " (symbol->string (agent-sessions--by))) '("SPC peek" "RET open" "/ filter" "? keys"))
       (agent-sessions--beat-on!)))
   #f)
@@ -244,13 +255,13 @@
 (define (agent-sessions--asking trees)
   (append-map (lambda (t) (if (= (at-rank t) 0) (append (if (= (agent-sessions--rank-of (at-record t)) 0) (list t) '()) (agent-sessions--asking (at-kids t))) '())) trees))
 (define (agent-sessions--go! key) (let ((span (agent-tree-span key))) (when span (goto-char (car span))) (and span #t)))
-(define (agent-sessions--go-near! key records)
-  (let up ((r (find (lambda (r) (string=? (ag-key r) key)) records)) (hops 0))
-    (let ((p (and r (ag-parent r) (find (lambda (x) (string=? (ag-key x) (ag-parent r))) records))))
-      (cond ((or (not r) (> hops 32)) #f)
-            ((and p (agent-sessions--go! (ag-key p))) #t)
-            (p (up p (+ hops 1)))
-            (else (agent-sessions--go! (string-append "g:" (agent-sessions--folder r))))))))
+(define (agent-sessions--go-near! key records trees)
+  (let up ((key key))
+    (let ((t (find (lambda (t) (string=? (at-key t) key)) trees)) (r (find (lambda (r) (string=? (ag-key r) key)) records)))
+      (cond (t (agent-sessions--go! (string-append "g:" (agent-sessions--group-name t))))
+            ((not r) #f)
+            ((agent-sessions--go! (ag-parent r)) #t)
+            (else (up (ag-parent r)))))))
 
 ;;;; Commands
 (define-command (agent-sessions)
@@ -263,21 +274,29 @@
 ;; The record at point, or #f on a line that is no agent.
 (define (agent-sessions--at-point)
   (let ((key (agent-tree-key))) (find (lambda (r) (equal? (ag-key r) key)) (vector->list (agent-list-records (or (agent-list) (user-error "No agent session list here")))))))
-(define (agent-sessions--row r) (agent-list-row (agent-list) (ag-key r)))
+;; The ROW of R in the list LST, or in the current one: only while R is still the session that it was.
+(define (agent-sessions--row r #!optional lst)
+  (let ((lst (if (or (default-object? lst) (not lst)) (agent-list) lst)))
+    (unless (any (lambda (x) (agent-sessions--same? x r)) (vector->list (agent-list-records lst)))
+      (user-error "~a was replaced or is no longer listed; choose it again" (agent-sessions-name r)))
+    (agent-list-row lst (ag-key r))))
 ;; Run ACT in the list: from the peek under it, in its window.
 (define (agent-sessions--in-list act)
   (unless (agent-list)
     (let ((w (agent-sessions--list-window))) (if w (select-window w) (user-error "The list of agents is not shown"))))
   (act))
+;; Run ACT there on the agent that is meant: the one the peek shows when it was asked there, else the one at point or #f.
+(define (agent-sessions--on-agent act)
+  (let ((shown (and (eq? (current-buffer) (get-buffer "*Agent Peek*")) agent-sessions--peek-at)))
+    (when (symbol? shown) (user-error (agent-sessions--no-agent shown)))
+    (agent-sessions--in-list (lambda () (act (or shown (agent-sessions--at-point)))))))
 (define (agent-sessions--open-agent row observed?)
   (if observed? (agent-history-open row) (agent-row-open row)))
 (define-command (agent-session-open-row)
   "Open the agent at point: the transcript of a session the hub runs, or the history of any other. A heading folds, and a line that counts what is not shown shows it (RET, l)."
   (interactive)
-  (agent-sessions--in-list
-   (lambda ()
-     (let ((r (agent-sessions--at-point)))
-       (if r (agent-sessions--open-agent (agent-sessions--row r) (ag-observed? r)) (agent-sessions-toggle)))))
+  (agent-sessions--on-agent
+   (lambda (r) (if r (agent-sessions--open-agent (agent-sessions--row r) (ag-observed? r)) (agent-sessions-toggle))))
   #f)
 (define-command (agent-sessions-toggle)
   "Open or close the helpers of the agent at point; fold the group whose heading this is; show what a line counts (TAB)."
@@ -386,9 +405,10 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
   #f)
 
 ;;;; The peek: more of the agent at point, in a small window under the list
-(define agent-sessions--peek-at #f)                          ; the record shown
-(define agent-sessions--peek-more #f)                        ; (KEY . what came of agent-row-more-later)
-(define agent-sessions--peek-forget #f)                      ; forgets what was asked last
+(define agent-sessions--peek-at #f)                          ; the record shown, 'none, or 'gone when it left the list
+(define agent-sessions--peek-more #f)                        ; what came of agent-row-more-later for it
+(define agent-sessions--peek-asked #f)                       ; whether an answer is awaited, 'again when it is late for what is shown
+(define (agent-sessions--no-agent shown) (if (eq? shown 'gone) "That agent is no longer listed" "No agent on this line"))
 (define (agent-sessions--peek-window) (find (lambda (w) (string=? (buffer-name (window-buffer w)) "*Agent Peek*")) (window-list)))
 (define (agent-sessions--list-window) (find (lambda (w) (agent-list (window-buffer w))) (window-list)))
 (define-derived-mode agent-peek-mode special-mode "Peek")
@@ -416,29 +436,37 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
     (cond ((not w) #f)
           ((not lst) (agent-sessions--peek-close!))
           (else (with-current-buffer (window-buffer lst)
-                  (let ((r (agent-sessions--at-point)))
-                    (unless (and r (eq? r agent-sessions--peek-at)) (agent-sessions--peek! r))))))))
+                  (agent-sessions--peek! (or (agent-sessions--at-point) 'none)))))))
 (define (agent-sessions--peek! r)
-  (let ((same? (and r (vector? agent-sessions--peek-at) (equal? (ag-key r) (ag-key agent-sessions--peek-at)))))
-    (unless (and (not r) (eq? agent-sessions--peek-at 'none))
-      (unless same? (set! agent-sessions--peek-more #f))
-      (set! agent-sessions--peek-at (or r 'none))
-      (agent-sessions--peek-draw!)
-      (when r (agent-sessions--peek-ask! r)))))
-(define (agent-sessions--peek-ask! r)
-  (when agent-sessions--peek-forget (agent-sessions--peek-forget))
-  (set! agent-sessions--peek-forget
-        (agent-row-more-later (agent-sessions--row r)
-                              (lambda (more)
-                                (when (and (agent-sessions--peek-window) (vector? agent-sessions--peek-at) (equal? (ag-key agent-sessions--peek-at) (ag-key r)))
-                                  (unless (equal? more (and agent-sessions--peek-more (cdr agent-sessions--peek-more)))
-                                    (set! agent-sessions--peek-more (cons (ag-key r) more)) (agent-sessions--peek-draw!)))))))
+  (unless (eq? r agent-sessions--peek-at)
+    (unless (agent-sessions--same? r agent-sessions--peek-at) (set! agent-sessions--peek-more #f))
+    (set! agent-sessions--peek-at r)
+    (agent-sessions--peek-draw!)
+    (agent-sessions--peek-ask!)))
+;; With every drawing of the list: the peek shows its agent as it is now, or that it is gone. It goes to another only
+;; with point, so that no key pressed in it meets one that was not seen.
+(define (agent-sessions--peek-renew! records)
+  (when (and (vector? agent-sessions--peek-at) (agent-sessions--peek-window))
+    (agent-sessions--peek! (or (find (lambda (r) (agent-sessions--same? r agent-sessions--peek-at)) records) 'gone))))
+;; Ask for the rest of the agent shown. One question is under way at a time; what is shown when it ends is asked next.
+(define (agent-sessions--peek-ask!)
+  (let ((r agent-sessions--peek-at) (b (agent-sessions--buffer)))
+    (cond (agent-sessions--peek-asked (set! agent-sessions--peek-asked 'again))
+          ((and b (vector? r) (agent-sessions--peek-window))
+           (agent-row-more-later (with-current-buffer b (agent-sessions--row r))
+                                 (lambda (more)
+                                   (let ((again? (eq? agent-sessions--peek-asked 'again)))
+                                     (set! agent-sessions--peek-asked #f)
+                                     (when (and (agent-sessions--same? r agent-sessions--peek-at) (agent-sessions--peek-window) (not (equal? more agent-sessions--peek-more)))
+                                       (set! agent-sessions--peek-more more) (agent-sessions--peek-draw!))
+                                     (when again? (agent-sessions--peek-ask!)))))
+           (set! agent-sessions--peek-asked #t)))))
 (define (agent-sessions--peek-draw!)
   (with-current-buffer (get-buffer "*Agent Peek*")
     (let ((width (- (agent-tree-columns) 1)) (r agent-sessions--peek-at))
       (agent-tree-draw!
-       (if (vector? r) (list (cons (ag-key r) (agent-sessions-peek-lines r (and agent-sessions--peek-more (cdr agent-sessions--peek-more)) width)))
-           (list (list "none" (list (agent-sessions--quiet "No agent on this line"))))))
+       (if (vector? r) (list (cons (ag-key r) (agent-sessions-peek-lines r agent-sessions--peek-more width)))
+           (list (list "none" (list (agent-sessions--quiet (agent-sessions--no-agent r)))))))
       (agent-surface-keys! "Peek" (if (vector? r) '("P write to it" "RET open" "SPC close") '("SPC close"))))))
 ;; The peek of R: MORE is what agent-row-more-later gave, a string saying why it gave nothing, or #f until it is there.
 (define (agent-sessions-peek-lines r more width)
@@ -463,7 +491,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
            (else
             (append
              (append-map (lambda (m) (agent-prose (string-append "You: " (agent-clip (agent-tree--one-line (vector-ref m 1)) (max 10 (- width 6))) "\n" "  " (car (agent-receipt-words m))) width #t))
-                         (let ((all (sort (vector-ref more 8) (lambda (a b) (> (vector-ref a 2) (vector-ref b 2)))))) (if (null? all) '() (list (car all)))))
+                         (let ((all (sort (vector-ref more 8) (lambda (a b) (> (or (vector-ref a 2) 0) (or (vector-ref b 2) 0)))))) (if (null? all) '() (list (car all)))))
              (let ((why (cond ((not (bound? 'agent-act)) agent-tree--read-only) ((vector-ref more 6) #f) (else (or (vector-ref more 7) "Workbench gives no reason")))))
                (if why (map (lambda (l) (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l)) (agent-prose (string-append "You cannot write to it: " why) width #t)) '()))))))))
 
@@ -475,8 +503,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
     (cond ((not b) (cancel-timer agent-sessions--timer) (set! agent-sessions--timer #f))
           ((get-buffer-window b)
            (agent-sessions-draw! b)
-           (when (and (agent-sessions--peek-window) (vector? agent-sessions--peek-at))
-             (with-current-buffer b (when (agent-sessions--at-point) (agent-sessions--peek-ask! (agent-sessions--at-point)))))))))
+           (unless agent-sessions--peek-asked (agent-sessions--peek-ask!))))))
 (define (agent-sessions--fit-windows)
   (let ((b (agent-sessions--buffer)))
     (when (and b (get-buffer-window b) (pair? agent-sessions--shape)
@@ -507,7 +534,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
                      (sort (vector->list (agent-list-records lst)) agent-find--before?))))
     (when (null? lines) (user-error "The hub lists no agents"))
     (let ((r (hash-table-ref/default found (picker-read "Find agent: " lines #t '((order . ranked))) #f)))
-      (when r (agent-sessions--open-agent (agent-list-row lst (ag-key r)) (ag-observed? r)))))
+      (when r (agent-sessions--open-agent (agent-sessions--row r lst) (ag-observed? r)))))
   #f)
 ;;;; Steering
 ;; The session the current transcript or session list row shows. The host takes only its VIEW or ROW handle,
@@ -552,11 +579,11 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
            (j (agent-sessions--choose (string-append (vector-ref o 0) ": ") (vector-ref o 2) (vector-ref o 1))))
       (message (if (agent-act h 'config i j) "Option change sent" "Option not changed")))
     #f)
-  (define-command (agent-session-quick-prompt #!optional text)
-    "Send a one-line prompt, or TEXT, to the session shown here through a durable draft (P): at once when a device RET
+  (define-command (agent-session-quick-prompt #!optional text to)
+    "Send a one-line prompt, or TEXT, to the session shown here, or TO (HANDLE . LABEL), through a durable draft (P): at once when a device RET
 ends the line, else after a fresh y. A failed or ambiguous delivery leaves the draft for agent-prompt-open."
     (interactive)
-    (let ((here (agent-sessions--here)))
+    (let ((here (if (or (default-object? to) (not to)) (agent-sessions--here) to)))
       (message (if (agent-quick-prompt (car here) text)
                    (string-append "Prompt sent to " (cdr here))
                    "Prompt not sent; agent-prompt-open reopens its draft")))
@@ -566,14 +593,14 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
             '(("c" . agent-session-cancel) ("m" . agent-session-mode) ("o" . agent-session-config)
               ("P" . agent-session-quick-prompt))))
 (define-command (agent-sessions-message)
-  "Write to the agent at point (P)."
+  "Write to the agent at point, or to the one the peek shows (P)."
   (interactive)
-  (agent-sessions--in-list
-   (lambda ()
-     (let ((r (or (agent-sessions--at-point) (user-error "No agent on this line"))))
-       (cond ((ag-observed? r) (agent-tree-send (agent-sessions--row r)))
-             ((commandp 'agent-session-quick-prompt) (agent-session-quick-prompt))
-             (else (user-error agent-tree--read-only))))))
+  (agent-sessions--on-agent
+   (lambda (r)
+     (cond ((not r) (user-error (agent-sessions--no-agent 'none)))
+           ((ag-observed? r) (agent-tree-send (agent-sessions--row r)))
+           ((commandp 'agent-session-quick-prompt) (agent-session-quick-prompt #f (cons (agent-sessions--row r) (ag-id r))))
+           (else (user-error agent-tree--read-only)))))
   #f)
 
 ;;;; The sea (scm/agent-signs.scm, which is read when the list is first drawn)

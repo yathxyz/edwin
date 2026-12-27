@@ -105,7 +105,7 @@ function rowsOf(value: Wire, before: Row[]): Row[] {
     const key = sid === undefined ? 'o:' + observedId : 's:' + sid, old = known.get(key);
     const record = [key, typeof r.parent === 'string' ? r.parent : false, label(sid ?? observedId), sid === undefined, label(r.state), label(r.why), whole(r.place), label(r.ask), r.permission === true,
       label(r.doing), label(r.said), r.ended === true, r.unread === true, label(r.end), whole(r.since), whole(r.updated), label(r.number), label(r.name), label(r.type), label(r.task),
-      label(r.project), label(r.folder), label(r.harness), label(r.model), label(r.host)];
+      label(r.project), label(r.folder), label(r.harness), label(r.model), label(r.host), typeof r.epoch === 'number' && r.epoch];
     // When it was last heard of changes with every event and is on no line, so it alone makes no other record.
     const data = JSON.stringify(record.toSpliced(UPDATED, 1)), same = old?.data === data;
     if (same) old.record[UPDATED] = record[UPDATED];
@@ -243,7 +243,7 @@ function reported(x: SchemeValue): { id: string; name: string } | false {
 }
 /* What the owner knows beyond the list of the agent a row stands for. */
 function more(x: SchemeValue): Promise<unknown> {
-  const row = rowOf(x); return call('agent-peek', [row.sid === undefined ? { id: row.observedId } : { sid: row.sid }]);
+  const row = rowOf(x); return call('agent-peek', [row.sid === undefined ? { id: row.observedId } : { sid: row.sid, epoch: row.epoch }]);
 }
 /* A draft's target from a row of this frame's list. */
 function target(x: SchemeValue): { sid: string; epoch: number } {
