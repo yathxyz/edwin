@@ -20,7 +20,7 @@ interface Model {
   windows: { id: number; x: number; y: number; w: number; h: number; selected: boolean; buffer: string; start: number; lastLine: number }[];
 }
 /* A rule's declarations as the face tables spell them. */
-type Spec = { fg?: string[]; bg?: string[]; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; a?: number };
+type Spec = { fg?: string[]; mix?: number; bg?: string[]; w?: number; i?: number; u?: number | string; s?: number; box?: number; hide?: number; a?: number };
 
 /* Boot with a host that keeps the stylesheets the modes register, for the face checks. */
 const host = createHost({ workers: false });
@@ -1181,7 +1181,9 @@ function specOf(body: string) {
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':'); if (i < 0) continue;
     const k = decl.slice(0, i).trim(), v = decl.slice(i + 1).replace('!important', '').trim();
-    if (k === 'color' && v !== 'inherit') s.fg = chain(v);
+    const mixed = /^color-mix\(in srgb, (.*) (\d+)%, var\(--ed-bg, var\(--bg\)\)\)$/.exec(v);
+    if (k === 'color' && mixed) { s.fg = chain(mixed[1]); s.mix = Number(mixed[2]) / 100; }
+    else if (k === 'color' && v !== 'inherit') s.fg = chain(v);
     else if (k === 'background' && /^(var|#|rgb|transparent)/.test(v)) s.bg = chain(v);
     else if (k === 'font-weight') s.w = Number(v);
     else if (k === 'font-style' && v === 'italic') s.i = 1;
@@ -1200,7 +1202,7 @@ function rules(css: string) {
   for (const m of flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)) for (const sel of m[1].split(',')) out.push([sel.trim(), specOf(m[2])]);
   return out;
 }
-const norm = (sp: Record<string, unknown>) => { const o: Record<string, unknown> = {}; for (const k of ['fg', 'bg', 'w', 'i', 'u', 's', 'box', 'hide', 'a']) if (sp[k] !== undefined) o[k] = k === 'fg' || k === 'bg' ? ([] as unknown[]).concat(sp[k]) : sp[k]; return o; };
+const norm = (sp: Record<string, unknown>) => { const o: Record<string, unknown> = {}; for (const k of ['fg', 'mix', 'bg', 'w', 'i', 'u', 's', 'box', 'hide', 'a']) if (sp[k] !== undefined) o[k] = k === 'fg' || k === 'bg' ? ([] as unknown[]).concat(sp[k]) : sp[k]; return o; };
 
 test('PALETTE is index.html\'s palette, light and dark', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
@@ -1224,8 +1226,9 @@ test('every text colour can be read on every background it is drawn on, in both 
     ...['', 'rg', 'lz', 'im', 'pm', 'px', 'snipe', 'cursor-secondary', 'cl rg', 'cl lz', 'cl im', 'cl pm', 'diff-word rg'].map(a => [a, 4.5] as [string, number]),
     ...['cl', 'diff-add', 'diff-remove', 'diff-change', 'diff-gap'].map(a => [a, 3] as [string, number]),
   ];
-  /* Not text of the buffer, or drawn for less than half a second. */
-  const PARTS = /^(default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
+  /* Not text of the buffer, or drawn for less than half a second. motion-HUE-1 and -2 are the water and what a sign fades
+     into: a light going out, never the only thing that says something. */
+  const PARTS = /^(motion-\w+-[12]$|default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
   const text = Object.keys(D.FACES).filter(k => !PARTS.test(k)).map(k => k.replace('.', ' '));
   const PAIRS: [string, number][] = [
     ...['', ' inactive'].flatMap(i => ['modeline', ...['state', 'name', 'pos', 'mode', 'extra', 'sync', 'cmd', 'job', 'job-label'].map(p => 'modeline ml-' + p)].map(k => [k + i, 4.5] as [string, number])),
@@ -1290,9 +1293,9 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
   const fromCss: Record<string, Spec> = {};
   const add = (k: string, sp: Spec) => { fromCss[k] = Object.assign(fromCss[k] || {}, sp); };
   for (const [sel, sp] of rules(style)) if (SEL[sel]) add(SEL[sel], sp);
-  for (const id of ['markdown-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css', 'session-css']) {
+  for (const id of ['markdown-css', 'dired-css', 'brain-css', 'vc-css', 'vc-git-css', 'session-css', 'motion-css']) {
     assert.ok(sheets[id], id + ' was registered');
-    for (const [sel, sp] of rules(sheets[id])) { const m = /^(?:\.text|:where\(\.text\)) \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
+    for (const [sel, sp] of rules(sheets[id])) { const m = /^(?:\.text|\.text \.ln|:where\(\.text\)) \.([\w-]+)$/.exec(sel); if (m) add(m[1], sp); }
   }
   assert.ok(sheets['edwin-side-diff'], 'diff stylesheet was registered');
   for (const [sel, sp] of rules(sheets['edwin-side-diff'])) {

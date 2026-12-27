@@ -90,7 +90,7 @@ function encoder(opts: { color?: EdColorMode; defaultColors?: boolean } = {}): E
     if (fc.strike) s += ';9';
     /* with colons, so that a terminal without coloured underlines passes over it whole */
     if (fc.underlineColor && mode === 'truecolor') s += ';58:2::' + hexRgb(fc.underlineColor).join(':');
-    s += ';' + (defaultColors && fc.fg === base.fg ? '39' : colorSgr(fc.fg, false, mode));
+    s += ';' + (defaultColors && fc.fg === base.fg ? '39' : colorSgr(mode === '16' && fc.plain || fc.fg, false, mode));
     s += ';' + (defaultColors && fc.bg === base.bg ? '49' : colorSgr(fc.bg, true, mode));
     return CSI + s + 'm';
   }

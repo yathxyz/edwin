@@ -2,6 +2,7 @@
 ;;; their live updates and calls agent-sessions-draw! at every change; here are the groups and their order, the line of
 ;;; an agent, what is folded, and the commands and keys. The list is a surface of blocks (src/agent-tree.ts): an agent is
 ;;; the block of its key, so point stays on it, and only lines that differ are written.
+(require 'agent-signs)
 
 ;; An agent is a vector: numbers are 0 and strings "" where nothing is known. STATE is Workbench's word (needs_you,
 ;; stalled, failed, working, waiting, queued, done, turn_ended, unsaid, idle, ended, offline) and SINCE when it began, WHY
@@ -17,12 +18,12 @@
 (define (agent-sessions--some . texts) (or (find (lambda (s) (not (string=? s ""))) texts) ""))
 
 ;;;; What a line says
-;; The sign of where R stands, one cell wide, as (TEXT . FACE).
+;; The sign of where R stands, one cell wide, as (TEXT . FACE), or as (TEXT . FIELD) one that moves (scm/agent-signs.scm).
 (define (agent-sessions-sign r)
   (cond ((agent-sessions--state? r "needs_you") '("●" . session-warn))
         ((agent-sessions--state? r "stalled" "failed") '("✗" . session-bad))
         ((ag-unread? r) '("✓" . session-good))
-        ((agent-sessions--state? r "working") "✻")
+        ((agent-sessions--state? r "working") (cons "✻" (motion-state (agent-work r))))
         ((agent-sessions--state? r "waiting" "queued") "◦")
         ((agent-sessions--state? r "done" "turn_ended" "unsaid") (agent-sessions--quiet "✓"))
         ((agent-sessions--stopped? r) (agent-sessions--quiet "■"))
@@ -63,22 +64,26 @@
   (let ((cut (agent-clip text (max 1 columns)))) (string-append cut (make-string (max 0 (- columns (display-string-column cut))) #\space))))
 ;; The line of R, WIDTH columns wide: its sign, number, title and how many helpers are folded under it, its state and
 ;; what matters now, from 110 columns on its harness and, with HOSTS columns for it, its host where that is not USUAL,
-;; and since when. NUMBERS is how wide the numbers are.
-(define (agent-sessions-row r indent hidden age width numbers usual hosts)
-  (let* ((numbers (if (and (> indent 0) (string=? (ag-number r) "")) 0 numbers)) (wide? (>= width 107)) (said (agent-sessions-words r)) (more (if (> hidden 0) (format #f " +~a" hidden) ""))
+;; and since when; from 140 columns on what came of it in the last half minute, while it works. NUMBERS is how wide the
+;; numbers are, and BRANCH the pieces before the sign of a helper, INDENT columns of them.
+(define (agent-sessions-row r indent branch hidden age width numbers usual hosts)
+  (let* ((numbers (if (and (> indent 0) (string=? (ag-number r) "")) 0 numbers)) (wide? (>= width 107)) (trace (if (>= width 139) 18 0)) (said (agent-sessions-words r)) (more (if (> hidden 0) (format #f " +~a" hidden) ""))
          (left (min 60 (max 24 (quotient (* 2 width) 5)))) (left (if (and wide? (< width 140)) (- left 6) left))
          (lead (+ indent 2 (if (> numbers 0) (+ numbers 1) 0)))
          (title (agent-clip (agent-sessions-name r) (max 6 (- left lead (string-length more)))))
-         (rest (- width left 2 6 (if wide? (+ 10 (if (> hosts 0) (+ hosts 2) 0)) 0)))
+         (rest (- width left 2 6 trace (if wide? (+ 10 (if (> hosts 0) (+ hosts 2) 0)) 0)))
          (words (agent-clip (caar said) rest)) (room (- rest (display-string-column words) 3))
          (what (if (or (string=? (cdr said) "") (< room 4)) "" (agent-clip (agent-tree--one-line (cdr said)) room))) (what (if (string=? what "") "" (string-append " · " what)))
          (fill (lambda (used columns) (make-string (max 0 (- columns used)) #\space))))
-    (append (list (make-string indent #\space) (agent-sessions-sign r) " ")
+    (append branch (list (agent-sessions-sign r) " ")
             (if (> numbers 0) (list (agent-sessions--quiet (agent-sessions--fit (ag-number r) numbers)) " ") '())
             (list (if (= (agent-sessions--rank-of r) 3) (agent-sessions--quiet title) title) (agent-sessions--quiet more)
                   (fill (+ lead (display-string-column title) (string-length more)) (+ left 2))
                   (cons words (cdar said)) (if (agent-sessions--state? r "needs_you") what (agent-sessions--quiet what))
                   (fill (+ (display-string-column words) (display-string-column what)) rest))
+            (cond ((= trace 0) '())
+                  ((agent-sessions--state? r "working") (list "  " (cons (make-string 16 #\▁) (motion-trace (agent-work r)))))
+                  (else (list (make-string trace #\space))))
             (if wide? (list (agent-sessions--quiet (string-append "  " (agent-sessions--fit (ag-harness r) 8)))) '())
             (if (and wide? (> hosts 0)) (list (agent-sessions--quiet (string-append "  " (agent-sessions--fit (if (string=? (ag-host r) usual) "" (ag-host r)) hosts)))) '())
             (list (agent-sessions--quiet (string-pad-left age 6))))))
@@ -147,29 +152,36 @@
               trees)
     (map (lambda (n) (cons n (reverse (hash-table-ref/default table n '())))) (reverse names))))
 
-;; A block to draw is #(KEY WHAT INDENT HIDDEN): WHAT a record, or the lines of a block that is no agent; HIDDEN how
-;; many helpers are folded under it, or the key of the first one that a line "… 3 more" stands for.
+;; A block to draw is #(KEY WHAT INDENT HIDDEN BRANCH): WHAT a record, or the lines of a block that is no agent; HIDDEN how
+;; many helpers are folded under it, or the key of the first one that a line "… 3 more" stands for; BRANCH, of a helper,
+;; (LATER RAIL ...): the keys of those of the same agent below it, and for each agent above, the nearest first, whether
+;; its own branch goes on down.
 (define agent-sessions--shown '())
 (define (agent-sessions--blocks trees heading kept)
   (let ((out '()) (match? (agent-sessions--matcher agent-sessions--filter)) (filter? (not (string=? agent-sessions--filter ""))))
-    (define (emit! key what indent hidden) (set! out (cons (vector key what indent hidden) out)))
-    (define (text! key indent hidden . pieces) (emit! key (list (cons (make-string indent #\space) pieces)) indent hidden))
+    (define (emit! key what indent hidden branch) (set! out (cons (vector key what indent hidden branch) out)))
+    (define (text! key indent hidden . pieces) (emit! key (list (cons (make-string indent #\space) pieces)) indent hidden #f))
     (define (found? t) (or (match? (at-record t)) (any found? (at-kids t))))
     ;; Whether T is shown whatever is folded: it needs the owner, or point is on it, or that is so of one below it.
     (define (must? t) (or (agent-sessions--state? (at-record t) "needs_you") (equal? (at-key t) kept) (any must? (at-kids t))))
-    ;; Show TREES of the group or agent KEY; of those that are over only MOST and one line for the others.
-    (define (some! key trees indent most)
+    ;; Show TREES of the group or agent KEY; of those that are over only MOST and one line for the others. RAILS is #f for
+    ;; a group, and for an agent as in a BRANCH.
+    (define (some! key trees indent most rails)
       (let* ((over (filter (lambda (t) (and (= (at-rank t) 3) (not (must? t)))) trees)) (whole? (or filter? agent-sessions--all? (hash-table-ref/default agent-sessions--whole key #f)))
              (rest (if (> (length over) (+ most 1)) (list-tail over most) '())))
-        (for-each (lambda (t) (unless (and (not whole?) (memq t rest)) (tree! t indent))) trees)
+        (let each ((shown (if whole? trees (remove (lambda (t) (memq t rest)) trees))))
+          (when (pair? shown)
+            (tree! (car shown) indent (and rails (cons (map at-key (cdr shown)) rails)))
+            (each (cdr shown))))
         (when (and (pair? rest) (not filter?) (not agent-sessions--all?))
           (text! (string-append "m:" key) (+ indent 2) (at-key (car rest)) (agent-sessions--quiet (if whole? "… fewer" (format #f "… ~a more" (length rest))))))))
-    (define (tree! t indent)
+    (define (tree! t indent branch)
       (let* ((key (at-key t)) (open? (and (not filter?) (hash-table-ref/default agent-sessions--open key #f)))
              (kids (cond (filter? (filter found? (at-kids t))) (open? (at-kids t)) (else (filter must? (at-kids t))))))
-        (emit! key (at-record t) (min indent 12) (- (at-size t) (fold-left (lambda (n k) (+ n 1 (at-size k))) 0 kids)))
-        (some! key kids (+ indent 2) 5)))
-    (for-each (lambda (line k) (emit! (if (= k 0) "top" (format #f "top~a" k)) (list line) 0 0))
+        (emit! key (at-record t) (min indent 12) (- (at-size t) (fold-left (lambda (n k) (+ n 1 (at-size k))) 0 kids)) branch)
+        (some! key kids (+ indent 2) 5 (if branch (cons (pair? (car branch)) (cdr branch)) '()))))
+    ;; The sea is of the first block, so that a window which shows the top goes on to.
+    (for-each (lambda (line k) (if (= k 0) (emit! "top" (append (agent-sea-lines (map at-key (remove (lambda (t) (ag-ended? (at-record t))) trees))) (list line)) 0 0 #f) (emit! (format #f "top~a" k) (list line) 0 0 #f)))
               heading (iota (length heading)))
     (let ((groups (agent-sessions--groups (if filter? (filter found? trees) trees))))
       (when (null? groups) (text! "b:" 0 0) (text! "none" 0 0 (agent-sessions--quiet (if filter? "No agent matches" "No agents"))))
@@ -180,9 +192,17 @@
            (text! key 0 0 (cons (car g) 'dired-header)
                   (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (length (cdr g)) "agent" "agents")) ""))
                   (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'session-warn) ""))
-           (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3)))))
+           (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3) #f))))
        groups))
     (reverse out)))
+
+;; The branch before a helper, INDENT columns wide: what it is under, and what goes on beside it.
+(define (agent-sessions--branch r indent branch)
+  (if (not branch) (list (make-string indent #\space))
+      (let* ((later (car branch)) (rails (list-head (cdr branch) (min (length (cdr branch)) (- (quotient indent 2) 1)))))
+        (append (map (lambda (on?) (if on? (sign-ink "│ " 'ink 2) "  ")) (reverse rails))
+                (list (cons (if (null? later) "╰─" "├─")
+                            (motion-sap (agent-work r) (map (lambda (key n) (cons (+ n 1) (agent-work key))) later (iota (length later))) (null? later))))))))
 
 ;; What each line was made from the last time, by key: it is made again only when that changed.
 (define agent-sessions--made (make-string-hash-table))
@@ -199,11 +219,11 @@
       (unless (equal? shape agent-sessions--shape) (set! agent-sessions--shape shape) (set! before (make-string-hash-table)))
       (agent-tree-draw!
        (map (lambda (b)
-              (let ((key (vector-ref b 0)) (what (vector-ref b 1)) (indent (vector-ref b 2)) (hidden (vector-ref b 3)))
+              (let ((key (vector-ref b 0)) (what (vector-ref b 1)) (indent (vector-ref b 2)) (hidden (vector-ref b 3)) (branch (vector-ref b 4)))
                 (if (not (vector? what)) (cons key what)
-                    (let* ((age (agent-sessions--age (ag-since what) now)) (is (list what indent hidden age)) (was (hash-table-ref/default before key #f)))
+                    (let* ((age (agent-sessions--age (ag-since what) now)) (is (list what indent hidden age branch)) (was (hash-table-ref/default before key #f)))
                       (hash-table-set! made key is)
-                      (cons key (and (not (equal? was is)) (list (agent-sessions-row what indent hidden age width numbers usual hosts))))))))
+                      (cons key (and (not (equal? was is)) (list (agent-sessions-row what indent (agent-sessions--branch what indent branch) hidden age width numbers usual hosts))))))))
             blocks))
       (set! agent-sessions--made made) (set! agent-sessions--shown blocks)
       ;; The first agent once there is one; from one that is gone from here to what it was under, else to its group.
@@ -460,7 +480,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
 (define (agent-sessions--fit-windows)
   (let ((b (agent-sessions--buffer)))
     (when (and b (get-buffer-window b) (pair? agent-sessions--shape)
-               (not (= (with-current-buffer b (- (agent-tree-columns) 1)) (list-ref agent-sessions--shape 3))))
+               (with-current-buffer b (not (and (= (- (agent-tree-columns) 1) (list-ref agent-sessions--shape 3)) (= (sea--room) sea--size)))))
       (agent-sessions-draw! b)
       (when (and (agent-sessions--peek-window) agent-sessions--peek-at) (agent-sessions--peek-draw!)))))
 (add-hook! 'post-command-hook agent-sessions--peek-follow)
@@ -563,6 +583,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
     (agent-sessions-filter "show only what matches" "/") (agent-sessions-clear "show all again" "ESC")
     (agent-sessions-toggle "open or close its helpers, or a group" "TAB") (agent-sessions-toggle-exited "all that is over, or only the latest" "e")
     (agent-sessions-group-by "group by folder, or by state" "s") (agent-sessions-next-group "next group" "] ]" "M-<down>") (agent-sessions-previous-group "previous group" "[ [" "M-<up>")
+    (agent-sea-toggle "show or hide the sea" "S") (motion-toggle "stop or start all motion" "M")
     (agent-sessions-refresh "ask the hub again" "r" "g r") (agent-sessions-quit "go back" "q" "h") (agent-sessions-help "these keys" "?")))
 (define (agent-sessions--keys-here) (filter (lambda (k) (commandp (car k))) agent-sessions--keys))
 (define-command (agent-sessions-help)
@@ -576,7 +597,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                        "Agents: those that need you first, then what is finished for you to read, what works, and what is over.\n\n"
                        (apply string-append (map (lambda (k) (string-append (string-pad-right (string-join (map (lambda (key) (string-replace key " " "")) (cddr k)) "  ") 16) (cadr k) "\n")) (agent-sessions--keys-here)))
                        "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:birch the host.\n\n"
-                       "● needs you   ✗ failed or stalled   ✓ finished   ✻ works   ◦ waits   ■ stopped   · idle or ended\n")
+                       "● needs you   ✗ failed or stalled   ✓ finished   ✻ works, ◩ runs a command   ◦ waits   ■ stopped   · idle or ended\n")
                       agent-list-keys-mode)
     (setq-local display-line-numbers #f)
     (resize-window (selected-window) 0 (- (min (- rows 6) (line-number-at-pos (point-max))) (window-row-count))))

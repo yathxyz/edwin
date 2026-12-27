@@ -17,6 +17,7 @@ pub const JS: &[(&str, &str)] = &[
     ("pool", include_str!("../../src/pool.js")),
     ("jobs", include_str!("../../src/jobs.js")),
     ("job-activity", include_str!("../../src/job-activity.js")),
+    ("motion", include_str!("../../src/motion.js")),
     ("complete", include_str!("../../src/complete.js")),
     ("extras", include_str!("../../src/extras.js")),
     ("project-grep", include_str!("../../src/project-grep.js")),
@@ -175,6 +176,7 @@ pub(crate) fn load_ai(
 pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
     ("agent-transcript.scm", include_str!("../../scm/agent-transcript.scm")),
+    ("agent-signs.scm", include_str!("../../scm/agent-signs.scm")),
     ("agent-sessions.scm", include_str!("../../scm/agent-sessions.scm")),
     ("agent-prompts.scm", include_str!("../../scm/agent-prompts.scm")),
     ("agent-tree.scm", include_str!("../../scm/agent-tree.scm")),

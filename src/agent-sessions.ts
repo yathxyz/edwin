@@ -85,10 +85,10 @@ async function open(sid: string, epoch?: number): Promise<EdBuffer> { return sho
 const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*', MAX_ROWS = 2048;
 // The owner holds at most 1024 sessions and 1024 observed rows and refuses more, so MAX_ROWS never cuts its list;
 // it bounds what any rows buffer can hand the layout.
-const PAGE = 64;
+const PAGE = 64, UPDATED = 15;
 type Wire = Record<string, unknown>;
-interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string }
-interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[] }
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string; agent?: string }
+interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; works: Map<string, Work> }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
 let list: List | null = null;
 const HUB_ONLY = 'The hub does not run this session; P sends it a message';
@@ -106,14 +106,66 @@ function rowsOf(value: Wire, before: Row[]): Row[] {
     const record = [key, typeof r.parent === 'string' ? r.parent : false, label(sid ?? observedId), sid === undefined, label(r.state), label(r.why), whole(r.place), label(r.ask), r.permission === true,
       label(r.doing), label(r.said), r.ended === true, r.unread === true, label(r.end), whole(r.since), whole(r.updated), label(r.number), label(r.name), label(r.type), label(r.task),
       label(r.project), label(r.folder), label(r.harness), label(r.model), label(r.host)];
-    const data = JSON.stringify(record);
-    return { key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, data, record: old?.data === data ? old.record : record };
+    // When it was last heard of changes with every event and is on no line, so it alone makes no other record.
+    const data = JSON.stringify(record.toSpliced(UPDATED, 1)), same = old?.data === data;
+    if (same) old.record[UPDATED] = record[UPDATED];
+    return { key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, data, record: same ? old.record : record, agent: observedId ?? (typeof r.observed === 'string' ? r.observed : undefined) };
   });
 }
+/* ---------- what the agents are doing, for the signs of scm/agent-signs.scm ----------
+   A row brings the agent's last events. They are no part of its record, so its line is not made again for them; whoever
+   shows them asks for the work and reads it anew each time. Times are beats
+   (motion-beat). A hub's clock may be ahead, and its word takes a while: a newest event from the future, or of the last
+   three seconds, is taken to have come when it was first seen here, so that it is not half over when it is shown. */
+interface Work { state: string; since: number; events: { at: number; kind: string }[]; newest: number; ahead: number }
+const BEAT = 1000 / 12, FADE = 24;
+const beatOf = (w: Work, at: number) => Math.floor((at - w.ahead) / BEAT);
+const STANDS: Record<string, string> = { needs_you: 'ask', stalled: 'fail', failed: 'fail', queued: 'wait', waiting: 'wait', turn_ended: 'done', unsaid: 'done', done: 'done' };
+function workOf(r: Wire, before: Work | undefined): Work {
+  const time = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+  const events = (Array.isArray(r.events) ? r.events.slice(-32) : []).filter(e => Array.isArray(e) && time(e[0]) && typeof e[1] === 'string')
+    .map(e => ({ at: e[0] as number, kind: label(e[1]) })).sort((a, b) => a.at - b.at);
+  const newest = events.at(-1)?.at ?? 0, early = newest - Date.now(), ahead = before && before.newest === newest ? before.ahead : early > -3000 ? early : 0;
+  const word = String(r.state);
+  let state = Object.hasOwn(STANDS, word) ? STANDS[word] : 'idle', since = time(r.since) ? r.since : newest;
+  if (word === 'working') {
+    const call = events.findLast(e => e.kind.startsWith('tool_'));
+    if (call?.kind === 'tool_start') { state = 'run'; since = call.at; } else { state = 'think'; since = newest || since; }
+  }
+  return { state, since, events, newest, ahead };
+}
+const NO_WORK: Work = { state: 'idle', since: 0, events: [], newest: 0, ahead: 0 };
+class AgentWork { readonly key: string; constructor(key: string) { this.key = key; } __print() { return '#<agent-work>'; } }
+function work(x: SchemeValue): Work {
+  const w = x as unknown;
+  if (!(w instanceof AgentWork)) return L.signal('wrong-type-argument', 'Expected the work of an agent', x) as never;
+  return list?.works.get(w.key) ?? NO_WORK;
+}
+L.D('agent-work', 'AGENT', 'What AGENT is doing, for work-state, work-since, work-output and work-log, or #f when the session list does not have it. AGENT is an agent, a record of the list, its key, or a row. It goes on as the agent does, and is at rest once the agent is no longer listed.', ([x]: SchemeValue[]) => {
+  let key = typeof x === 'string' ? x : Array.isArray(x) ? x[0] as string : rows.has(x as object) ? (x as unknown as Handle).key : undefined;
+  if (key === undefined) { const agent = Ed.agentOf!(x); if (!agent.agent) key = list?.rows.find(r => r.agent === agent.id)?.key; }
+  return key !== undefined && list?.works.has(key) ? new AgentWork(key) as unknown as SchemeValue : false;
+});
+L.D('work-state', 'WORK', 'think, run (a call is under way), ask (waits for you), wait (for other work, or in a queue), fail, done or idle.', ([x]: SchemeValue[]) => intern(work(x).state));
+L.D('work-since', 'WORK', 'The beat since when the state of WORK is what it is.', ([x]: SchemeValue[]) => { const w = work(x); return beatOf(w, w.since); });
+L.D('work-log', 'WORK', 'The last events of WORK, at most 32, as (BEAT . KIND), the newest first. KIND is prompt, tool_start, tool_end, tool_fail, permission, question, turn_end, subagent_start or subagent_end.', ([x]: SchemeValue[]) => {
+  const w = work(x); return L.listOf(w.events.toReversed().map(e => new L.Pair(beatOf(w, e.at), intern(e.kind))));
+});
+L.D('work-output', 'WORK BEAT', 'How much came of WORK about BEAT, from 0, nothing, to 1. An event counts from when it came and fades over two seconds.', ([x, b]: SchemeValue[]) => {
+  const w = work(x), beat = L.S.num(b, 'work-output'); let sum = 0;
+  for (const e of w.events) { const age = beat - beatOf(w, e.at); if (age >= 0 && age < FADE) sum += 0.7 * (1 - age / FADE); }
+  return Math.min(1, sum);
+});
+
 function redraw(l: List) { L.call('agent-sessions-draw!', [l.buffer]); }
 function update(l: List, value: unknown) {
   if (!object(value)) return;
-  l.status = label(value.status); l.rows = rowsOf(value, l.rows); redraw(l);
+  const { rows, status } = l, works = Array.isArray(value.rows) ? value.rows.filter(object) : [];
+  l.status = label(value.status); l.rows = rowsOf(value, rows);
+  l.works = new Map(works.map((r): [string, Work] => { const key = typeof r.sid === 'string' ? 's:' + r.sid : 'o:' + r.observedId; return [key, workOf(r, l.works.get(key))]; }));
+  // Events alone are for the signs, which are painted without the list being drawn.
+  if (l.status !== status || l.rows.length !== rows.length || l.rows.some((r, i) => r.record !== rows[i].record)) redraw(l);
+  Ed.motion?.refresh();
 }
 function retire(data: EdBuffer) { queueMicrotask(() => Ed.retireOwnedBuffer(data, () => list?.data !== data)); }
 async function openList(display: boolean): Promise<EdBuffer> {
@@ -124,7 +176,7 @@ async function openList(display: boolean): Promise<EdBuffer> {
     const b = Ed.getBufferCreate(String(L.call('generate-new-buffer-name', ['*Agent Sessions*'])));
     b.id = LIST_ID; Ed.agentSurface.show(b, 'agent-sessions-mode'); b.evilState = 'motion';
     Ed.makeLocal(b, 'display-line-numbers'); b.locals!.set('display-line-numbers', false);
-    list = { buffer: b, data: null, status: '', rows: [] };
+    list = { buffer: b, data: null, status: '', rows: [], works: new Map() };
   }
   if (list.data !== data) {
     if (list.data) retire(list.data);

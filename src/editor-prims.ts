@@ -610,10 +610,11 @@ cmdEdit('delete-char', '*p', 'N', 'Delete the N characters after point (before p
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
 const propertyName = (x: SchemeValue): string => x instanceof Sym ? x.name : signal('wrong-type-argument', 'expected a property symbol', x) as never;
-D('put-text-property', 'START END PROPERTY VALUE &optional BUFFER', 'Set PROPERTY to VALUE on [START, END) in BUFFER (default current). A face is a built-in face name; other properties hold arbitrary Scheme values.', ([s, e, key, value, bb]) => {
+D('put-text-property', 'START END PROPERTY VALUE &optional BUFFER', 'Set PROPERTY to VALUE on [START, END) in BUFFER (default current). A face is a built-in face name and motion a field (see motion-put!); other properties hold arbitrary Scheme values.', ([s, e, key, value, bb]) => {
   const b = Ed.toBuffer(bb), [a, z] = region(b, s, e), name = propertyName(key);
   if (name === 'face' && (!(typeof value === 'string' || value instanceof Sym) || !Ed.validTextFace(String(value))))
     signal('wrong-type-argument', 'expected a built-in text face name', value);
+  if (name === 'motion') value = L.toFn(value);
   Ed.setTextProperty(b, a, z, name, value, false);
   return value;
 });

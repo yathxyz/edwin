@@ -37,6 +37,7 @@ opened in Workbench. Opening it here, or looking at it, does not count as readin
 | `]]` `[[`, `M-<down>` `M-<up>` | next, previous group |
 | `/` | show only the agents with every word typed, in title, folder, state or what matters now; ESC shows all again |
 | `c` / `a` / `r` | cancel its turn / start an agent / ask the hub again |
+| `S` / `M` | show or hide the sea / stop or start all motion |
 | `q`, `h` | go back |
 | `?` | all keys |
 
@@ -48,6 +49,24 @@ answered from the list: `C-c a !` answers those of sessions the hub runs, and an
 `M-x agent-session-remove` ends and forgets a session the hub runs.
 
 `M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
+
+### What moves
+
+The three rows above the list are the sea. Each agent that no other one started and that is not over is a boat on it. The boat
+shows what the agent is at: `✻` it thinks, `◩` a command of its runs, `●` it needs you, `◦` it waits, `✗` it stalled or
+failed, `✓` its turn is over, `·` it rests. Under a boat that works the water goes slowly up and down, also during a long
+thought. It is rough where something just happened: a prompt, a call that began or ended, a question. All of this comes from
+what Workbench reports; nothing is made up. When nobody works, the water is flat. In a window with fewer than twelve rows there
+is no sea.
+
+In the list only the sign of an agent that works moves. Helpers hang on a branch under the agent that started them, and when
+something happens to one a light runs up its branch. From 140 columns on the line of an agent that works also has its last
+half minute: each cell is two seconds, higher where more happened, `✗` where a call failed.
+
+Edwin keeps for the next start whether you had the sea shown. To decide it in `init.scm`, write `(set! agent-sea? #f)` or
+`(set! agent-sea? #t)`. `(set! motion-moves? #f)` there stops everything that moves in Edwin, the signs of running jobs
+too; `M-x motion-toggle` does it for now. Nothing moves either while your system asks for reduced motion, or while
+the window or the page can not be seen.
 
 ## A session
 

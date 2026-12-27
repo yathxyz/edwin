@@ -68,6 +68,11 @@ const modelName = (value: unknown): string => {
 // The session list's data: frames lay it out (scm/agent-sessions.scm). Labels are one line of at most 256 units.
 const LIST = ' *Agent Session Rows*', LIST_ID = 'name:' + LIST;
 const label = (x: unknown) => line(x).slice(0, 256);
+/* What the signs of a row read (scm/agent-signs.scm): the last events of the agent as [AT, KIND], the oldest first. No
+   words of the agent. */
+const EVENTS = new Set(['prompt', 'tool_start', 'tool_end', 'tool_fail', 'permission', 'question', 'turn_end', 'subagent_start', 'subagent_end']);
+const instant = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const eventsOf = (o: Json | undefined) => (Array.isArray(o?.tail) ? o.tail.slice(-32) : []).filter((e: Json | null) => instant(e?.at) && EVENTS.has(e!.kind)).map((e: Json) => [e.at, e.kind]);
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
 const NUMBER = /^\d{1,15}$/, REVISION = /^[\x21-\x7e]{1,128}$/;
 const TREE_FIELDS: Record<string, RegExp> = {
@@ -152,7 +157,7 @@ function rowOf(at: Json, s: Json | undefined, o: Json | undefined): Json {
     unread: !!o?.lost || turnOver && (s?.state === 'done' || at.state === 'done' && !ended && !o?.parent),
     number: label(o?.number ?? s?.number), name: label(s?.acp?.title || o?.title || o?.agentType || s?.sid || o?.harness), type: label(o?.agentType), task: label(o?.task),
     project: label(o?.project || (s ? s.cwd : '')), folder: label(o?.repoRoot || o?.projectRoot || o?.cwd || s?.cwd), harness: label(o?.harness || s?.acp?.agent || s?.kind), host: label(s?.host ?? o?.host),
-    end: label(o?.endReason), updated: Math.max(s?.updatedAt || 0, o?.lastAt || 0),
+    events: ended ? [] : eventsOf(o), end: label(o?.endReason), updated: Math.max(s?.updatedAt || 0, o?.lastAt || 0),
   };
 }
 
@@ -547,7 +552,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     this.factReads.set(sid, work); return work;
   }
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
-     the agent that started this one: s:SID or o:ID. */
+     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. */
   rows(): Json[] {
     const known = this.known(), observed = known.observed, sessions = new Map([...this.lost, ...known.sessions]);
     const rows: Json[] = [], linked = new Map<string, Json>();
@@ -561,7 +566,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     for (const s of sessions.values()) {
       const o = linked.get(JSON.stringify([s.host, s.sid]));
       const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid), offline = !known.sessions.has(s.sid);
-      rows.push({ ...rowOf(offline ? { state: 'offline', since: s.updatedAt } : standing(s, o), s, o), sid: s.sid, epoch: s.createdAt, parent: parent(o),
+      rows.push({ ...rowOf(offline ? { state: 'offline', since: s.updatedAt } : standing(s, o), s, o), sid: s.sid, observed: o?.id, epoch: s.createdAt, parent: parent(o),
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
           modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')) });
     }

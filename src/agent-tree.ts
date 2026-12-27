@@ -27,6 +27,7 @@ function agentOf(x: SchemeValue): Agent {
   const row = api().reported(x);
   return row ? agent(row.id, undefined, row.name) as unknown as Agent : signal('user-error', 'The hub runs this session; its transcript is its history') as never;
 }
+Ed.agentOf = agentOf;
 const two = (x: unknown): SchemeValue => (Array.isArray(x) && x.length === 2 ? new L.Pair(number(x[0]), number(x[1])) : false);
 const doing = (d: unknown): SchemeValue => (object(d) ? [line(d.label), line(d.summary), number(d.at), d.done === true] : false);
 /* What came of a prompt: #(CALLS RUNS READS EDITS SEARCHES WEBS MESSAGES HELPERS OTHERS FILES FAILED ENDED ANSWER), ANSWER (ID . TEXT) or #f. */
@@ -253,23 +254,25 @@ if (Ed.agentSurface) return;
 const { signal, intern } = L;
 /* The buffer is a run of blocks, one to each entry shown. A drawing names every block in order and gives the lines of
    those that changed; the others keep their text, and with it point, marks and folds of the eye. */
-interface Block { key: string; text: string; faces: { s: number; e: number; value: string }[] }
+interface Block { key: string; text: string; faces: { s: number; e: number; value: string }[]; motion: EdTextSpan[] }
 interface Surface { blocks: Block[]; starts: number[]; status: string; own?: [string, string] }
 const shown = new WeakMap<EdBuffer, Surface>();
 const surface = (): Surface => shown.get(E.current) ?? signal('user-error', 'No agent\'s history here') as never;
 function blockOf(key: string, lines: SchemeValue): Block {
-  const faces: Block['faces'] = [];
+  const faces: Block['faces'] = [], motion: EdTextSpan[] = [];
   let out = '';
   for (const l of L.arr(lines)) {
     for (const p of L.arr(l)) {
+      const field = p instanceof L.Pair && !(p.cdr instanceof L.Sym) ? L.fnOrNull(p.cdr) : null;
+      if (field) motion.push({ s: out.length, e: out.length + L.S.str((p as { car: SchemeValue }).car, 'agent-tree-draw!').length, value: field });
       const face = p instanceof L.Pair && p.cdr instanceof L.Sym ? p.cdr.name : '', s = L.S.str(p instanceof L.Pair ? p.car : p, 'agent-tree-draw!');
-      if (face && !Ed.validTextFace(face) || s.includes('\n')) return signal('wrong-type-argument', 'A line is a list of strings without line breaks and (TEXT . FACE)', p) as never;
+      if (face && !Ed.validTextFace(face) || s.includes('\n')) return signal('wrong-type-argument', 'A line is a list of strings without line breaks, (TEXT . FACE) and (TEXT . FIELD)', p) as never;
       if (face && s) faces.push({ s: out.length, e: out.length + s.length, value: face });
       out += s;
     }
     out += '\n';
   }
-  return { key, text: out, faces };
+  return { key, text: out, faces, motion };
 }
 function blockAt(s: Surface, pos: number): number {
   let lo = 0, hi = s.starts.length;
@@ -289,7 +292,7 @@ function positionOf(block: Block, start: number, row: number, column: number) {
   for (let i = 0; i < at; i++) pos += lines[i].length + 1;
   return pos + Math.min(column, lines[at].length);
 }
-L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a list of (KEY . LINES) with distinct KEYs. LINES is a list of lines, each a list of strings and (TEXT . FACE), or #f to keep what the block shows. Only blocks that differ are written; every point and window start stays on the line of its block. Returns how many blocks were written.', ([given]: SchemeValue[]) => {
+L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a list of (KEY . LINES) with distinct KEYs. LINES is a list of lines, each a list of strings, (TEXT . FACE) and (TEXT . FIELD), FIELD a procedure that paints TEXT as motion-put! says and is as wide, or #f to keep what the block shows. Only blocks that differ are written; every point and window start stays on the line of its block. Returns how many blocks were written.', ([given]: SchemeValue[]) => {
   const b = E.current, s = surface(), old = new Map(s.blocks.map((x, i) => [x.key, i])), ops: EdEditOp[] = [];
   const blocks = L.arr(given).map(x => {
     if (!(x instanceof L.Pair)) return signal('wrong-type-argument', 'A block is (KEY . LINES)', x) as never;
@@ -306,7 +309,7 @@ L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a 
     if (i !== undefined && i >= at) {
       drop(i); at++;
       const was = s.blocks[i];
-      if (was !== x && (was.text !== x.text || JSON.stringify(was.faces) !== JSON.stringify(x.faces))) {
+      if (was !== x && (was.text !== x.text || JSON.stringify(was.faces) !== JSON.stringify(x.faces) || was.motion.length !== x.motion.length || was.motion.some((m, k) => m.s !== x.motion[k].s || m.value !== x.motion[k].value))) {
         written++;
         let head = 0, tail = 0;
         const most = Math.min(was.text.length, x.text.length);
@@ -321,14 +324,15 @@ L.D('agent-tree-draw!', 'BLOCKS', 'Make the current agent buffer show BLOCKS, a 
   drop(s.blocks.length);
   if (ops.length) Ed.applyOps(b, ops, 'server');
   s.blocks = blocks; s.starts = [];
-  const index = new Map<string, number>(), faces: Block['faces'] = [];
+  const index = new Map<string, number>(), faces: Block['faces'] = [], motion: EdTextSpan[] = [];
   let start = 0;
   blocks.forEach((x, i) => {
     index.set(x.key, i); s.starts.push(start);
     for (const f of x.faces) faces.push({ s: start + f.s, e: start + f.e, value: f.value });
+    for (const m of x.motion) motion.push({ s: start + m.s, e: start + m.e, value: m.value });
     start += x.text.length;
   });
-  if (faces.length) (b.textProperties ??= new Map()).set('face', faces); else b.textProperties?.delete('face');
+  for (const [name, spans] of [['face', faces], ['motion', motion]] as const) if (spans.length) (b.textProperties ??= new Map()).set(name, spans); else b.textProperties?.delete(name);
   b.textFaceTick = (b.textFaceTick ?? 0) + 1;
   const back = (p: ReturnType<typeof placeOf>, now: number) => {
     const i = p ? index.get(p.key) : undefined;
@@ -350,6 +354,9 @@ L.D('agent-tree-span', 'KEY', 'Where the block KEY begins and the next one does,
 L.D('agent-tree-columns', '', 'How many columns the window that shows the current buffer has for text.', () => {
   const w = E.sel?.buffer === E.current ? E.sel : Ed.allWindows().find(w => w.buffer === E.current);
   return w && Ed.display.textColumns(w) || 80;
+});
+L.D('agent-tree-rows', '', 'How many rows the window that shows the current buffer has for text, 0 without one.', () => {
+  const w = windowOf(E.current); return w ? Ed.display.textRoom(w).rows : 0;
 });
 L.D('agent-clip', 'TEXT COLUMNS', 'The line TEXT at most COLUMNS wide, cut with an ellipsis.', ([text, columns]: SchemeValue[]) => Ed.display.clip(L.S.str(text, 'agent-clip'), L.S.num(columns, 'agent-clip')));
 /* TEXT as lines of (CHARACTER, FACE), its Markdown read by the editor's own lexer and its marks taken away. */

@@ -617,6 +617,8 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.push(json!({"type": "focus", "focused": f}));
             }
+            // Minimised or fully covered, where the system says so: nothing needs to move.
+            WindowEvent::Occluded(hidden) => self.push(json!({"type": "hidden", "hidden": hidden})),
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 if !self.mods.control_key() {

@@ -45,7 +45,7 @@ for (const mode of ['direct', 'gen'] as const) {
       '3 need you · 1 finished, for you to read · 3 working', '',
       '~/tides',
       '◦ 21a Tide tables +1  Waiting · for 2 helpers  claude  25m',
-      '  ● Fetch the gauges  Needs you · to allow WebFetch: https://gauges.exampl…  claude  20s',
+      '╰─● Fetch the gauges  Needs you · to allow WebFetch: https://gauges.exampl…  claude  20s',
       '✗ 23c Redraw the pier  Stalled · its last turn failed: overloaded  claude  1h',
       '◦ 22b Harbour model  Queued · number 2, the build lane  codex  birch  50m',
       '✓ 24d Name the buoys  Turn over · All nine are birds.  claude  2h',
@@ -78,8 +78,8 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: helpers are a count until TAB opens them, at any depth; one that needs you is always shown`, async t => {
     const s = await start(t);
     assert.ok(!s.at('Rain by')); s.point(s.at('Water plan')); await press(s, 'TAB');
-    assert.match(row(s, 'Rain by'), /^ {2}✻ +Rain by month \(Explore\) \+1 +Working · Sums up March/); assert.ok(!/\+\d/.test(row(s, 'Water plan')));
-    s.point(s.at('Rain by')); await press(s, 'TAB'); assert.match(row(s, 'Tap flow'), /^ {4}✻/);
+    assert.match(row(s, 'Rain by'), /^╰─✻ +Rain by month \(Explore\) \+1 +Working · Sums up March/); assert.ok(!/\+\d/.test(row(s, 'Water plan')));
+    s.point(s.at('Rain by')); await press(s, 'TAB'); assert.match(row(s, 'Tap flow'), /^ {2}╰─✻/);
     s.point(s.at('Tap flow')); await press(s, 'TAB');
     assert.match(here(s), /Rain by month \(Explore\) \+1/, 'TAB on one without helpers closes those beside it');
     s.point(s.at('Water plan')); await press(s, 'TAB'); assert.match(here(s), /Water plan \+2/);
@@ -128,7 +128,7 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: / shows only what has every word, ESC shows all again and point keeps its agent`, async t => {
-    const s = await start(t), names = () => s.lines().slice(1, -1).filter(l => /[0-9][smhd]$/.test(l)).map(l => /^ *\S +(?:\d\d\w )?(.*?) {2,}/.exec(l)![1].replace(/ \+\d+$/, ''));
+    const s = await start(t), names = () => s.lines().slice(1, -1).filter(l => /[0-9][smhd]$/.test(l)).map(l => /^[ │├╰─]*\S +(?:\d\d\w )?(.*?) {2,}/.exec(l)![1].replace(/ \+\d+$/, ''));
     const only = async (words: string) => { await press(s, '/', 'C-u', ...words, 'RET'); return names(); };
     assert.deepEqual(await only('month'), ['Water plan', 'Rain by month (Explore)'], 'a helper with the agent above it');
     assert.match(here(s), /Rain by month/, 'point goes to what was found'); assert.match(s.lines()[0], / · only month \(ESC: all\)$/);
