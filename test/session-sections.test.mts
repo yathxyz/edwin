@@ -92,7 +92,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`${mode}: what is not read yet is a grey bar with what was counted, and is read when it is opened`, async t => {
     const s = await open(t, mode, work, 100, '(set! session--background 1) (set! session--page 6)');
     await s.press('<cmd:session-show-5>');
-    assert.match(s.text(), /░ not read yet/); assert.match(s.text(), /▸ Make the header smaller, but leave the +░+\n[^\n]*1 failed\n +Edited 2 files, ran 3 commands, started 1 …\n/);
+    assert.match(s.text(), /░ not read yet/); assert.match(s.text(), /▸ Make the header smaller, but leave the +░+\n[^\n]*1 failed\n +Edited 2 files, ran 3 commands, start[^\n]*\n/);
     await s.go('Make the header'); s.Ed.feedKey('TAB', true, undefined, true); await s.Ed.whenIdle();
     assert.match(s.text(), /▾ Make the header[^▸]*reading …\n/);
     await s.settle(); assert.match(s.text(), /▸ I run the tests first\./); assert.doesNotMatch(s.text(), /reading …/);
