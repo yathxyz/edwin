@@ -98,7 +98,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await press(s, 'e'); assert.ok(s.at('Sheet 6') && !/… \d/.test(s.list().text)); await press(s, 'e'); assert.ok(s.at('4 more'));
     s.point(1); await press(s, ']', ']'); assert.equal(here(s), '~/tides'); await press(s, 'M-<down>'); assert.equal(here(s), '~/garden');
     await press(s, 'M-<up>'); assert.equal(here(s), '~/tides'); await refused(() => s.L.call('agent-sessions-previous-group', []), /No group above/);
-    await press(s, 'TAB'); assert.equal(here(s), '~/tides  … 10 agents · 2 need you'); assert.ok(!s.at('Redraw'));
+    await press(s, 'TAB'); assert.equal(here(s), '~/tides  … 12 agents · 2 need you', 'its helpers counted'); assert.ok(!s.at('Redraw'));
     await press(s, 'TAB'); assert.ok(s.at('Redraw'));
     // The page's route: no keys, the same buffer id, and the list is not shown by the call.
     const other = s.Ed.getBufferCreate('elsewhere'); s.Ed.setWindowBuffer(other); s.E.current = other;
@@ -166,6 +166,91 @@ for (const mode of ['direct', 'gen'] as const) {
     await look('Water plan'); const work = s.fake.observed.get('o_work')!; work.doing = 'Draws the pipes'; s.owner.event('observed', work); await s.settle(); await press(s, '0'); assert.match(peek(s), /Draws the pipes/);
     await press(s, 'SPC'); assert.deepEqual(windows(s), ['*Agent Sessions*']);
     await press(s, 'SPC', 'RET'); await s.settle(); assert.ok(!windows(s).includes('*Agent Peek*'), 'it goes with the list');
+  });
+
+  /** Holds the peek's questions to the owner: each waits until it is let go, with OTHER in place of the answer. */
+  const held = (s: Frame) => {
+    const host = s.Ed.hooks.localAgentSessions, call = host.call, asked: { of: string; answer: (other?: Json) => Promise<void> }[] = [];
+    host.call = (cmd: string, args: Json[]) => cmd !== 'agent-peek' ? call(cmd, args) : new Promise(resolve => {
+      const now = call(cmd, args);
+      asked.push({ of: args[0].sid ?? args[0].id, answer: async other => { resolve({ ...await now as Json, ...other }); await s.settle(); } });
+    });
+    return asked;
+  };
+  const beat = async (s: Frame) => { s.L.evalText('(agent-sessions--beat)'); await s.settle(); };
+  const replace = async (s: Frame, sid: string) => {
+    const old = s.fake.sessions.get(sid)!, next = { ...structuredClone(old), createdAt: old.createdAt + 1 }; s.fake.sessions.set(sid, next); s.owner.event('session', next); await s.settle();
+  };
+
+  test(`${mode}: P and RET in the peek mean the agent it shows, wherever point is; one that left the list or was replaced is no more to act on`, async t => {
+    const s = await start(t, hub => { fill(hub); run(hub.add('hub-one'), ago(5), { cwd: '/home/mira/garden' }); run(hub.add('hub-two'), ago(6), { cwd: '/home/mira/garden' }); });
+    const enter = () => { s.Ed.selectWindow(s.Ed.windowList().find((w: Json) => w.buffer.name === '*Agent Peek*')); };
+    const look = async (needle: string) => { s.Ed.selectWindow(s.Ed.windowList().find((w: Json) => w.buffer === s.list())); s.point(s.at(needle)); await press(s, '0'); if (!peek(s) || !windows(s).includes('*Agent Peek*')) await press(s, 'SPC'); enter(); };
+    // Point of the list goes elsewhere without a command.
+    const away = () => { const w = s.Ed.windowList().find((w: Json) => w.buffer === s.list()); s.point(s.at('hub-two')); w.pt = s.list().pt; };
+    await look('hub-one'); away(); await press(s, 'P'); assert.ok(s.E.mini); assert.equal(s.E.mini.prompt, 'Prompt hub-one: '); await press(s, 'C-g');
+    await look('Count the'); away(); await s.run('(agent-session-open-row)'); await s.settle(); assert.equal(s.E.current.name, '*Session: Count the seeds*');
+    await s.open(); await look('Lay the beds'); assert.match(peek(s), /^Lay the beds out/);
+    const ask = s.fake.observed.get('o_ask')!; s.owner.event('observed', { ...ask, title: 'Lay the paths out' }); await s.settle();
+    assert.match(peek(s), /^Lay the paths out/, 'as it is now, before any key');
+    s.owner.event('observed_gone', { id: 'o_ask' }); await s.settle(); assert.match(peek(s), /^That agent is no longer listed/);
+    const seen = s.calls.length;
+    for (const command of ['agent-sessions-message', 'agent-session-open-row']) await refused(() => s.L.call(command, []), /That agent is no longer listed/);
+    assert.equal(s.calls.length, seen); assert.equal(s.E.current.name, '*Agent Peek*');
+    await look('hub-one'); await replace(s, 'hub-one'); assert.match(peek(s), /^That agent is no longer listed/, 'another one has its id now');
+    await refused(() => s.L.call('agent-sessions-message', []), /no longer listed/);
+    assert.deepEqual(s.fake.calls.filter(c => c.method !== 'GET'), []);
+  });
+
+  test(`${mode}: the peek asks one question at a time, shows a late answer, and none that is of another agent or of one before it`, async t => {
+    const s = await start(t, hub => { fill(hub); run(hub.add('hub-one'), ago(5), { cwd: '/home/mira/garden', state: 'done' }); }), asked = held(s);
+    const go = async (needle: string) => { s.point(s.at(needle)); await press(s, '0'); };
+    s.point(s.at('Lay the beds')); await press(s, 'SPC'); await go('Water plan'); await go('Count the'); await beat(s); await beat(s);
+    assert.deepEqual(asked.map(a => a.of), ['o_ask'], 'one is under way');
+    await asked[0].answer({ said: 'Of the beds' }); assert.ok(!peek(s).includes('Of the beds')); assert.deepEqual(asked.map(a => a.of), ['o_ask', 'o_done'], 'then the last one looked at');
+    await beat(s); await asked[1].answer({ said: 'Late words' }); assert.match(peek(s), /Late words/); assert.equal(asked.length, 2);
+    await beat(s); assert.equal(asked.length, 3); await asked[2].answer();
+    await go('hub-one'); await asked[3].answer({ said: 'Words of the first' }); assert.match(peek(s), /Words of the first/);
+    await replace(s, 'hub-one'); await go('hub-one'); assert.match(peek(s), /^hub-one/); assert.ok(!peek(s).includes('Words of the first'), 'nothing kept');
+    await replace(s, 'hub-one'); await go('hub-one'); await asked[4].answer({ said: 'Words of the second' }); assert.match(peek(s), /^hub-one/); assert.ok(!peek(s).includes('Words of the second'), 'nor what comes late');
+    await asked[5].answer({ said: 'Words of the third' }); assert.match(peek(s), /Words of the third/);
+    await assert.rejects(s.owner.peek({ sid: 'hub-one', epoch: s.fake.sessions.get('hub-one')!.createdAt - 1 }), /replaced/);
+  });
+
+  test(`${mode}: receipts without a time do not stop the peek`, async t => {
+    const s = await start(t), request = s.owner.request.bind(s.owner), wire = (id: string, at: unknown) => ({ id, text: 'Word ' + id, at, agent: { state: 'queued', at: 'soon' } });
+    s.owner.request = async (method, route, ...rest) => route.endsWith('/messages') ? { steerable: true, messages: [wire('m1', undefined), null, wire('m2', 'today'), wire('m3', 5), wire('m4', null)] } : request(method, route, ...rest);
+    s.point(s.at('Count the')); await press(s, 'SPC'); assert.match(peek(s), /You: Word m3/);
+  });
+
+  test(`${mode}: C-c a f opens what was chosen, not what took its place meanwhile`, async t => {
+    const s = await start(t, hub => { run(hub.add('hub-one'), 2); }), before = s.opens().length;
+    for (const k of ['C-c', 'a', 'f']) s.Ed.feedKey(k, true, undefined, true);
+    while (!s.E.mini) await new Promise(r => setTimeout(r, 5));
+    await replace(s, 'hub-one'); await press(s, 'RET'); await s.settle(); assert.match(s.E.echo, /hub-one was replaced or is no longer listed; choose it again/);
+    assert.equal(s.opens().length, before);
+  });
+
+  test(`${mode}: a folded group counts all in it and who needs you, keeps the agent at point in sight, and one hidden leaves point on its heading`, async t => {
+    const s = await start(t, hub => {
+      fill(hub);
+      for (const id of ['o_east', 'o_west']) hub.report(id, { ...garden, title: id, parent: 'o_work', ...stands('needs_you', 30) });
+      hub.report('o_failed', { ...garden, title: 'Failed helper', parent: 'o_work', ...stands('stalled', 30) });
+    });
+    s.point(s.at('~/garden')); await press(s, 'TAB'); assert.equal(here(s), '~/garden  … 8 agents · 3 need you');
+    await press(s, 'TAB', 's'); s.point(s.lines().indexOf('Finished, for you to read') + 1); await press(s, 'TAB'); assert.match(here(s), /^Finished, for you to read  … 1 agent$/);
+    s.point(s.at('Harbour')); const queue = s.fake.observed.get('o_queue')!; s.owner.event('observed', Object.assign(queue, stands('done', 1))); await s.settle();
+    assert.match(here(s), /Harbour model/); assert.match(s.lines()[s.at('Harbour') - 2], /^Finished, for you to read  … 2 agents$/);
+    s.point(1); await press(s, 'r'); assert.ok(!s.at('Harbour'), 'folded when point has left it');
+    await press(s, '/', ...'sheet', 'RET'); s.point(s.at('Sheet 2')); s.owner.event('observed', { ...s.fake.observed.get('o_end2')!, title: 'Page' }); await s.settle();
+    assert.equal(here(s), 'Completed'); await press(s, 'ESC', 's');
+  });
+
+  test(`${mode}: a large group is gone through once`, async t => {
+    const s = await start(t, hub => { for (let i = 0; i < 300; i++) hub.report(`o_${i}`, { ...garden, title: `Old ${i}`, ...stands('ended', 100 + i), endedAt: ago(100 + i) }); });
+    s.L.evalText('(define gone 0) (define plain-memq memq) (define (memq x l) (when (pair? l) (set! gone (+ gone (length l)))) (plain-memq x l))');
+    s.point(1); s.L.call('agent-sessions-draw!', [s.list()]); assert.ok(s.at('… 297 more')); assert.ok(s.L.get('gone') < 3000, String(s.L.get('gone')));
+    s.point(s.at('… 297')); await press(s, 'TAB'); assert.match(here(s), /Old 3 /); assert.ok(s.at('… fewer')); assert.equal(s.lines().filter(l => l.includes('Old ')).length, 300);
   });
 
   test(`${mode}: P writes a message from the list, the peek says what became of it, and why one cannot be written`, async t => {
@@ -258,3 +343,40 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.open(); assert.ok(s.at('Work')); assert.equal(s.owner.listOpened, true);
   });
 }
+
+test('the owner: every reported agent has a row, one that ended does not work, and a peek is of the report its row is made from', async t => {
+  const s = await setup(t, 'direct', hub => {
+    hub.report('o_lost', { host: undefined, title: 'Without a host' }); hub.report('o_away', { host: undefined, wbSession: 'not-there', title: 'Of a session that is gone' });
+    for (const [id, state] of [['o_w', 'working'], ['o_n', 'needs_you'], ['o_d', 'done']]) hub.report(id, { title: id, endedAt: ago(9), pending: { kind: 'question', message: 'Still?' }, ...stands(state, 90) });
+    hub.report('o_text', { title: 'Status in words', state: 'idle', status: 'working' });
+    hub.add('hub-one'); for (const n of ['first', 'second']) hub.report('o_' + n, { wbSession: 'hub-one', title: n, lastMessage: 'Said by the ' + n, ...stands('working', 5) });
+  });
+  await s.open(); s.owner.event('observed', s.fake.observed.get('o_text')!); await s.settle();
+  const rows = new Map(s.owner.rows().map(r => [r.observedId ?? r.sid, r])), state = (id: string) => rows.get(id)?.state;
+  assert.deepEqual([...rows.keys()].sort(), ['hub-one', 'o_away', 'o_d', 'o_lost', 'o_n', 'o_text', 'o_w']);
+  assert.deepEqual(['o_w', 'o_n', 'o_d', 'o_text'].map(state), ['ended', 'ended', 'done', 'idle']); assert.match(s.lines()[0], /^Nobody needs you · 3 working$/);
+  assert.equal(rows.get('hub-one')!.said, 'Said by the second'); assert.equal((await s.owner.peek({ sid: 'hub-one', epoch: rows.get('hub-one')!.epoch })).said, 'Said by the second');
+});
+
+test('the owner: what a hub says in the wrong type counts as not said, and its answers are cut', async t => {
+  const s = await setup(t, 'direct', hub => { hub.add('hub-one'); hub.report('o_one', { title: 'Good' }); }), odd = { toString: null }, long = 'x'.repeat(1 << 20);
+  await s.open();
+  for (const pending of [{}, [null, 'x', { req: 1, kind: odd, title: odd, ts: odd }]]) s.owner.event('session', { ...s.fake.sessions.get('hub-one')!, state: odd, cwd: odd, updatedAt: odd, acp: { title: odd, pending } });
+  s.owner.event('session', { ...s.fake.sessions.get('hub-one')!, sid: 'hub-two', acp: 'none', createdAt: odd });
+  s.owner.event('observed', { id: 'o_one', title: odd, state: odd, parent: long, host: odd, status: { state: odd }, tool: { name: odd }, background: 7, lastAt: odd, pending: [], lastMessage: odd });
+  s.owner.event('observed', { id: 'o_two', title: 'Two', parent: 7, status: { state: 'working', since: odd, reason: odd }, pending: { kind: 'permission', tool: odd, at: odd } });
+  s.owner.event('hub', null as never); s.owner.event('hub', { status: 'up' }); await s.settle();
+  assert.ok(s.at('Two')); assert.ok(JSON.stringify(s.owner.rows()).length < 5000);
+  for (const r of s.owner.rows()) assert.ok(typeof r.since === 'number' && typeof r.updated === 'number' && (r.epoch === undefined || typeof r.epoch === 'number'), JSON.stringify(r));
+  const request = s.owner.request;
+  s.owner.request = async () => ({ steerable: 'yes', reason: long, messages: Array.from({ length: 500 }, (_, i) => ({ id: long, text: long, at: odd, more: long, agent: { state: long, at: odd, more: long }, parent: i })) });
+  const peek = await s.owner.peek({ id: 'o_two' }); assert.equal(peek.steerable, false); assert.equal(peek.messages.length, 64); assert.ok(JSON.stringify(peek).length < 400_000);
+  s.owner.request = async () => ({ messages: odd }); assert.deepEqual((await s.owner.peek({ id: 'o_two' })).messages, []);
+  s.owner.request = request;
+  // The real request, over a transport that answers so.
+  const plain = Object.getPrototypeOf(s.owner).request.bind(s.owner), answers = (value: unknown) => {
+    const parts = [JSON.stringify(value)]; s.owner.host.http.open = () => ({ response: Promise.resolve({ status: 200, headers: {}, next: async () => parts.shift() ?? null }), cancel() {} }) as never;
+  };
+  answers({ sessions: { a: 1 } }); await assert.rejects(plain('GET', 'sessions'), /without a list of sessions/);
+  answers({ sessions: [null, { sid: 'ok', acp: { pending: {} }, updatedAt: 'x' }] }); assert.deepEqual((await plain('GET', 'sessions')).sessions, [{ sid: 'ok', acp: { pending: [] } }]);
+});

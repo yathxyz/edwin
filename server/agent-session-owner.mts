@@ -55,7 +55,7 @@ const cursorOf = (n: unknown): number => {
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Error('Invalid agent journal cursor');
   return n;
 };
-const line = (x: unknown) => String(x ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ');
+const line = (x: unknown) => (typeof x === 'string' || typeof x === 'number' ? String(x) : '').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ');
 const modelOf = (options: unknown): string => {
   if (!Array.isArray(options)) return '';
   const option = options.find(o => o && (o.category === 'model' || o.id === 'model'));
@@ -68,6 +68,19 @@ const modelName = (value: unknown): string => {
 // The session list's data: frames lay it out (scm/agent-sessions.scm). Labels are one line of at most 256 units.
 const LIST = ' *Agent Session Rows*', LIST_ID = 'name:' + LIST;
 const label = (x: unknown) => line(x).slice(0, 256);
+/* A record as the hub gives it, in the stream and in its lists: a field that is not of the type Edwin reads counts as
+   not given. */
+const plain = (x: unknown): x is Json => !!x && typeof x === 'object' && !Array.isArray(x);
+const isText = (x: unknown) => typeof x === 'string', isNumber = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+const FIELDS: Record<string, (x: unknown) => boolean> = {
+  parent: validSid, wbSession: validSid, host: isText, state: isText, createdAt: isNumber, updatedAt: isNumber, lastAt: isNumber, endedAt: isNumber,
+  acp: plain, pending: plain, background: plain, status: x => plain(x) && isText(x.state),
+};
+function recordOf(given: Json): Json {
+  const r: Json = Object.fromEntries(Object.entries(given).filter(([k, v]) => !Object.hasOwn(FIELDS, k) || FIELDS[k](v)));
+  if (r.acp?.pending !== undefined) r.acp = { ...r.acp, pending: Array.isArray(r.acp.pending) ? r.acp.pending.filter(plain) : [] };
+  return r;
+}
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
 const NUMBER = /^\d{1,15}$/, REVISION = /^[\x21-\x7e]{1,128}$/;
 const TREE_FIELDS: Record<string, RegExp> = {
@@ -124,28 +137,30 @@ export const isAgentLoopback = (hostname: string) => hostname === 'localhost' ||
 type AgentHubUrl = { protocol: string; hostname: string; origin: string; pathname: string; search?: string; hash?: string; username?: string; password?: string };
 
 /* Where an agent stands: the hub's word on a session that it runs and that ended, waits or failed, then Workbench's
-   (status), then what an older one reports. SINCE is when that began. */
+   (status), then what an older one reports. SINCE is when that began. One that ended does nothing more and asks nothing. */
 function standing(s: Json | undefined, o: Json | undefined): Json {
+  const over = o?.endedAt != null || !!o?.endReason || o?.state === 'exited', pending = over ? undefined : o?.pending;
+  const status = over && /^(?:needs_you|queued|working|waiting)$/.test(o?.status?.state) ? undefined : o?.status;
   if (s) {
     const since = s.updatedAt;
     if (s.alive === false) return { state: 'ended', since };
     if (s.acp?.pending?.length || /^waiting_/.test(s.state)) return { state: 'needs_you', since: s.acp?.pending?.[0]?.ts ?? since };
-    if (o?.pending) return { state: 'needs_you', since: o.pending.at ?? since };
+    if (pending) return { state: 'needs_you', since: pending.at ?? since };
     if (s.state === 'error') return { state: 'failed', since, reason: s.acp?.last?.error?.message };
-    if (!o?.status) return { state: s.state === 'running' ? 'working' : s.state === 'done' || s.acp?.last ? 'turn_ended' : s.kind === 'acp' ? 'idle' : 'working', since };
+    if (!status) return { state: s.state === 'running' ? 'working' : s.state === 'done' || s.acp?.last ? 'turn_ended' : s.kind === 'acp' ? 'idle' : 'working', since };
   }
-  if (o?.status) return { ...o.status, state: o.pending ? 'needs_you' : o.status.state };
-  if (o?.endedAt != null || o?.endReason || o?.state === 'exited') return { state: 'ended', since: o.endedAt ?? o.lastAt };
-  if (o?.pending || /^waiting_/.test(o?.state)) return { state: 'needs_you', since: o!.pending?.at ?? o!.lastAt };
+  if (status) return { ...status, state: pending ? 'needs_you' : status.state };
+  if (over) return { state: 'ended', since: o!.endedAt ?? o!.lastAt };
+  if (pending || /^waiting_/.test(o?.state)) return { state: 'needs_you', since: pending?.at ?? o!.lastAt };
   const state = o?.state === 'background' ? 'waiting' : o?.state === 'done' ? 'turn_ended' : o?.state === 'error' ? 'failed' : o?.state === 'idle' ? 'idle' : 'working';
   return { state, since: o?.lastAt, reason: state === 'waiting' ? (o!.background?.agentsOnly === true ? 'its helpers' : 'a process') : undefined };
 }
-const tool = (t: Json | undefined) => [t?.name ?? t?.tool, typeof t?.input === 'string' ? t.input : ''].filter(Boolean).join(': ');
+const tool = (t: Json | undefined) => [line(t?.name ?? t?.tool), typeof t?.input === 'string' ? t.input : ''].filter(Boolean).join(': ');
 /* What the list shows of a session S of the hub, of what was reported about it (O), or of both, standing at AT. */
 function rowOf(at: Json, s: Json | undefined, o: Json | undefined): Json {
   const ended = s ? s.alive === false : at.state === 'ended' || o?.endedAt != null, asks = s?.acp?.pending?.[0], wants = (asks ?? o?.pending)?.kind === 'permission', turnOver = at.state === 'done' || at.state === 'turn_ended' || at.state === 'unsaid' || at.state === 'idle';
   return {
-    state: label(at.state), why: label(at.reason), place: Number.isInteger(at.place) ? at.place : 0, since: at.since || o?.lastAt || s?.updatedAt || 0, ended,
+    state: label(at.state), why: label(at.reason), place: Number.isInteger(at.place) ? at.place : 0, since: [at.since, o?.lastAt, s?.updatedAt].find(x => isNumber(x) && x > 0) ?? 0, ended,
     ask: label(asks?.title || wants && tool(o?.pending) || o?.pending?.message || tool(o?.pending)), permission: wants && !!(asks?.title || tool(o?.pending)),
     doing: label(o?.doing || tool(o?.tool) || (s?.acp?.activity === 'none' ? '' : s?.acp?.activity)), said: label(o?.lastMessage),
     // Its last turn is over and nobody has looked (the hub), or it says that it is done, or its record is not read yet.
@@ -309,8 +324,10 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         answer = this.cleanInbound(parsed);
       } catch { throw new Error(`Agent hub answered ${status} with invalid JSON`); }
       if (status >= 200 && status < 300) {
-        if (method === 'GET' && (route === 'sessions' || route === 'observed') && Array.isArray(answer?.sessions))
-          answer.sessions = answer.sessions.filter((s: Json) => validSid(route === 'sessions' ? s?.sid : s?.id));
+        if (method === 'GET' && (route === 'sessions' || route === 'observed')) {
+          if (!Array.isArray(answer?.sessions)) throw new Error('Agent hub answered without a list of sessions');
+          answer.sessions = answer.sessions.filter((s: Json) => validSid(route === 'sessions' ? s?.sid : s?.id)).map(recordOf);
+        }
         if ((route === 'sessions' || route === 'observed') && answer?.sessions?.length > REGISTRY_LIMIT) throw new Error(REGISTRY_FULL);
         return answer;
       }
@@ -446,13 +463,14 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   event(name: string, data: Json) {
     if ((name === 'session' || name === 'gone') && !validSid(data?.sid) ||
       (name === 'observed' || name === 'observed_gone') && !validSid(data?.id)) return;
+    if (name === 'session' || name === 'observed') data = recordOf(data);
     this.registryRevision++;
     // A live registry can satisfy a pending open before either fallback GET finishes.
     if (this.openingLists && this.streamActive && (name === 'session' || name === 'observed' || name === 'ready')) this.listOpened = true;
     if (name === 'hub') {
       const snapshot = this.status === 'snapshot';
       this.lost = new Map([...this.lost, ...this.known().sessions]); this.sessions.clear();
-      this.hubStatus = line(data.status); this.status = `hub ${this.hubStatus}`;
+      this.hubStatus = line(data?.status); this.status = `hub ${this.hubStatus}`;
       if (this.hubStatus === 'up' && !snapshot) void this.hubReturned();
     }
     if (name === 'session') { storeRecord(this.sessions, data.sid, data); this.lost.delete(data.sid); }
@@ -546,20 +564,25 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     }).finally(() => { if (this.factReads.get(sid) === work) this.factReads.delete(sid); });
     this.factReads.set(sid, work); return work;
   }
+  /* The sessions of the hub, those out of reach among them, and by their ids what was reported about each: one link for
+     the rows and the peek. */
+  private linked() {
+    const known = this.known(), sessions = new Map([...this.lost, ...known.sessions]), reports = new Map<string, Json>();
+    const joined = (o: Json) => { const s = sessions.get(o.wbSession); return !!s && s.host === o.host; };
+    for (const o of known.observed.values()) if (joined(o)) reports.set(o.wbSession, o);
+    return { known, sessions, reports, joined };
+  }
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
      the agent that started this one: s:SID or o:ID. */
   rows(): Json[] {
-    const known = this.known(), observed = known.observed, sessions = new Map([...this.lost, ...known.sessions]);
-    const rows: Json[] = [], linked = new Map<string, Json>();
-    const joined = (o: Json) => sessions.get(o.wbSession)?.host === o.host;
+    const { known, sessions, reports, joined } = this.linked(), observed = known.observed, rows: Json[] = [];
     const parent = (o: Json | undefined): string | undefined => {
       if (typeof o?.parent !== 'string') return undefined;
       const p = observed.get(o.parent);
       return p && joined(p) ? 's:' + p.wbSession : 'o:' + o.parent;
     };
-    for (const o of observed.values()) if (o.wbSession) linked.set(JSON.stringify([o.host, o.wbSession]), o);
     for (const s of sessions.values()) {
-      const o = linked.get(JSON.stringify([s.host, s.sid]));
+      const o = reports.get(s.sid);
       const facts = this.facts.get(s.sid), transcript = this.transcripts.get(s.sid), offline = !known.sessions.has(s.sid);
       rows.push({ ...rowOf(offline ? { state: 'offline', since: s.updatedAt } : standing(s, o), s, o), sid: s.sid, epoch: s.createdAt, parent: parent(o),
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
@@ -568,16 +591,21 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), model: label(modelName(o.model)) });
     return rows;
   }
-  /** What the list has no room for of the session SID of the hub, or else of the reported one ID. Only reads. */
-  async peek({ sid, id }: Json): Promise<Json> {
-    const known = this.known(), s = sid === undefined ? undefined : known.sessions.get(sid);
-    const o = s ? [...known.observed.values()].find(o => o.wbSession === s.sid && o.host === s.host) : known.observed.get(id);
+  /** What the list has no room for of the session SID of the hub, as made at EPOCH, or else of the reported one ID. Only reads. */
+  async peek({ sid, epoch, id }: Json): Promise<Json> {
+    const { known, sessions, reports } = this.linked(), s = sid === undefined ? undefined : sessions.get(sid), o = s ? reports.get(s.sid) : known.observed.get(id);
     if (!s && !o) throw new Error('That session is no longer listed');
+    if (s && s.createdAt !== epoch) throw replaced();
     const long = (x: unknown) => typeof x === 'string' ? x.slice(0, 4096) : x == null ? '' : JSON.stringify(x, null, 1).slice(0, 4096);
     const about = { ask: long(o?.pending?.message || s?.acp?.pending?.[0]?.title), tool: label(o?.pending?.tool), input: long(o?.pending?.input),
       doing: long(o?.doing || tool(o?.tool)), said: long(o?.lastMessage), error: long(s?.acp?.last?.error?.message), messages: [] };
-    if (s) return this.clean({ ...about, steerable: s.kind === 'acp' && s.alive !== false, reason: s.kind !== 'acp' ? 'it runs in a terminal of the hub' : s.alive === false ? 'it has ended' : '' });
-    return this.clean({ ...about, ...await this.request('GET', `observed/${sidOf(id)}/messages`).then(({ steerable, reason, messages }) => ({ steerable, reason, messages }),
+    if (s) {
+      const reason = s.kind !== 'acp' ? 'it runs in a terminal of the hub' : s.alive === false ? 'it has ended' : !known.sessions.has(s.sid) ? 'the hub is out of reach' : '';
+      return this.clean({ ...about, steerable: !reason, reason });
+    }
+    const number = (x: unknown) => isNumber(x) ? x : null, step = (x: unknown) => plain(x) ? { state: label(x.state), at: number(x.at) } : null;
+    return this.clean({ ...about, ...await this.request('GET', `observed/${sidOf(id)}/messages`).then(r => ({ steerable: r?.steerable === true, reason: label(r?.reason),
+      messages: (Array.isArray(r?.messages) ? r.messages : []).filter(plain).slice(-64).map((m: Json) => ({ id: label(m.id), text: long(m.text), at: number(m.at), takenAt: number(m.takenAt), agent: step(m.agent), parent: step(m.parent) })) }),
       e => ({ steerable: false, reason: `Workbench did not say whether messages reach it: ${e.message}` })) });
   }
   publish(name: string, mode: string, text: string, locals: Json, valid: () => boolean, patch?: TranscriptPatch): Promise<Published> {
