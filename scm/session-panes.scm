@@ -29,6 +29,13 @@
     (if (and (sn-is? n 'helper) (= 1 (length (filter (lambda (c) (sn-is? c 'turn)) kids))))
         (append-map (lambda (c) (if (sn-is? c 'turn) (sn-children c) (list c))) kids)
         kids)))
+;; NODES as they are listed: a thought stands before nearly every call, so it is read with what follows it, and has a line of
+;; its own only where everything is asked for or nothing follows.
+(define (panes--listed s nodes)
+  (if (eqv? (ss-level s) 3) nodes
+      (let ((others (remove (lambda (c) (sn-is? c 'thought)) nodes))) (if (null? others) nodes others))))
+(define (panes--thought n)                    ; what was thought right before N
+  (let ((before (and (sn-is? (sn-parent n) 'step) (memq n (reverse (sn-children (sn-parent n))))))) (and before (pair? (cdr before)) (sn-is? (cadr before) 'thought) (cadr before))))
 (define panes--busy-sign (cons "◩" 'session-agent))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
@@ -55,9 +62,9 @@
 ;; The rows of N and what is in it. OPEN? tells what is open at first; LINES gives the lines of a node for its width, depth and fold.
 (define (panes--items s width n depth open? lines)
   (define (rows nodes depth) (append-map (lambda (c) (panes--items s width c depth open? lines)) nodes))
-  (cond ((or (panes--helper n) (and (sn-is? n 'step) (string=? (sn-text n) "") (= 1 (length (sn-children n))))) (rows (sn-children n) depth))
+  (cond ((or (panes--helper n) (and (sn-is? n 'step) (string=? (sn-text n) "") (= 1 (length (panes--listed s (sn-children n)))))) (rows (panes--listed s (sn-children n)) depth))
         (else
-         (let* ((inner (panes--inner n)) (unread? (not (sn-read? n))) (fold (and (or unread? (pair? inner)) (if (ss-open? s n (open? n)) 'open 'closed))))
+         (let* ((inner (panes--listed s (panes--inner n))) (unread? (not (sn-read? n))) (fold (and (or unread? (pair? inner)) (if (ss-open? s n (open? n)) 'open 'closed))))
            (when (and unread? (eq? fold 'open)) (sn-read-later n))
            (cons (session-item (sn-key n) depth n fold (lines n width depth fold))
                  (if (eq? fold 'open) (append (rows inner (+ depth 1)) (if unread? (list (session-item (string-append "reading:" (sn-key n)) (+ depth 1) #f #f (list (cons (pad (+ depth 1)) panes--reading)))) '())) '()))))))
@@ -115,7 +122,7 @@
                                               ((string=? (sn-does n) "helper") (panes--prose output width #f)) (else (panes--as-is output width #f)))
                                         (and (not failed?) most))))))))
 (define (panes--helper-entry n width)
-  (let* ((call (sn-parent n)) (e (sn-entry call)) (state (or (agent-entry-state (sn-row n)) "")) (conclusion (sn-output call)) (did (did-sum (sn-did n))))
+  (let* ((call (sn-parent n)) (e (sn-entry call)) (state (or (agent-entry-state (sn-row n)) "")) (conclusion (let ((back (sn-output call))) (if (string=? (string-trim back) "") (or (sn-answer-text n) "") back))) (did (did-sum (sn-did n))))
     (append (panes--head (panes--word n) (sn-text n) (panes--about n (entry-get e 'type) state) width)
             (panes--prose (or (entry-get e 'task) (sn-fault call) "") width #f)
             (if (string=? (string-trim conclusion) "") '() (panes--part "Conclusion" conclusion width (and (string=? state "failed") 'git-removed)))
@@ -142,7 +149,8 @@
   (case (sn-kind n)
     ((turn) (panes--turn-entry n width))
     ((step) (panes--step-entry n width most))
-    ((call) (panes--call n width #f))
+    ((call) (let ((thought (panes--thought n)))
+              (append (panes--call n width #f) (if thought (append (list '() (list '("Thought before it" . session-kind)) '()) (panes--prose (sn-whole thought) width 'session-dim)) '()))))
     ((helper) (panes--helper-entry n width))
     ((branch) (append (list (list '("Abandoned branch" . session-fork) "  " (panes--about n)) '())
                       (panes--prose "You went back to before this prompt and wrote another one. This stayed behind:" width #f)
