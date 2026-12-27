@@ -64,7 +64,8 @@ function entryOf(e: Wire, a: Agent): SchemeValue {
   for (const k of ['purpose', 'command', 'query', 'text', 'task']) if (typeof e[k] === 'string') out.push([k, whole(e[k])]);
   for (const k of ['from', 'to']) if (number(e[k]) !== false) out.push([k, number(e[k])]);
   if (e.next) out.push(['more', true]);
-  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(Array.isArray).map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
+  // An argument that is off says nothing; the raw entry has it.
+  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(p => Array.isArray(p) && p[1] !== 'false').map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
   if (Array.isArray(e.changes)) out.push(['changes', L.listOf(objects(e.changes).map(c => [line(c.path), intern(line(c.how)), some(c.was), whole(c.diff)]))]);
   if (object(e.output)) out.push(['output', [whole(e.output.text), number(e.output.exit), number(e.output.seconds), !!e.output.next]]);
   if (Array.isArray(e.workers)) out.push(['workers', L.listOf(objects(e.workers).map(w => node(w, a.id)))]);
