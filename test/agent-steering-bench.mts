@@ -61,15 +61,15 @@ await time('quick RET', async () => { show(transcript); mark = forwarded('prompt
 // The session list, point on the row of a new session each time.
 let n = 0;
 const onRow = async () => {
-  const sid = `row-${++n}`; fake.add(sid);
+  const sid = `row-${++n}`; Object.assign(fake.add(sid), { state: 'running' }).acp.title = sid;
   Ed.feedKey('<cmd:agent-sessions>', true); await f.settle();
-  const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.startsWith(sid + ' '));
+  const list = E.current, line = list.text.split('\n').findIndex((l: string) => l.includes(` ${sid} `));
   assert.ok(line >= 0); list.pt = Ed.lineStartB(list, line + 1);
 };
 await time('list c', async () => { await onRow(); mark = forwarded('cancel'); }, 'c', () => forwarded('cancel') === mark + 1 && !E.running);
-await time('list D', async () => { await onRow(); }, 'D', () => !!E.mini || /y or n/.test(frame().prompt ?? ''));
+await time('list remove', async () => { await onRow(); }, '<cmd:agent-session-remove>', () => !!E.mini || /y or n/.test(frame().prompt ?? ''));
 await time('remove answer', async () => {
-  await onRow(); mark = forwarded('remove'); Ed.feedKey('D', true, undefined, true);
+  await onRow(); mark = forwarded('remove'); Ed.feedKey('<cmd:agent-session-remove>', true, undefined, true);
   await until(() => !!E.mini || /y or n/.test(frame().prompt ?? ''));
 }, () => (E.mini ? answer('yes')() : Ed.feedKey('y', true, undefined, true)), () => forwarded('remove') === mark + 1 && !E.running);
 await f.stop(); await fake.stop();

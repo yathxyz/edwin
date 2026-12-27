@@ -12,7 +12,7 @@ const agents = new WeakSet<object>(), api = () => Ed.agentSessions;
 const object = (x: unknown): x is Wire => !!x && typeof x === 'object' && !Array.isArray(x);
 const objects = (x: unknown) => (Array.isArray(x) ? x.filter(object) : []);
 const { cut } = Ed.display;
-const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ') : '');
+const text = (x: unknown, most = 4096) => (typeof x === 'string' ? cut(x, most).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ') : '');
 const line = (x: unknown) => text(x, 512).replace(/\s+/g, ' ').trim();
 const number = (x: unknown): number | false => (typeof x === 'number' && Number.isFinite(x) ? x : false);
 const some = (x: unknown): string | false => line(x) || false;
@@ -108,16 +108,26 @@ const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TR
 Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
-  const a = agentOf(x), give = L.toFn(fn);
+  const a = agentOf(x); return later(() => read(a, q), fn);
+});
+L.D('agent-row-more-later', 'ROW FN', 'Ask what the list has no room for of the agent of a list ROW, without waiting: FN gets, as with agent-read-later, #(ASK TOOL INPUT DOING SAID ERROR REACHABLE? REASON RECEIPTS), texts of at most 4096 units, or a string. This only reads.', ([x, fn]: SchemeValue[]) => {
+  const asked = api().more(x);
+  return later(async () => {
+    const r = await asked as Wire;
+    return [...[r.ask, r.tool, r.input, r.doing, r.said, r.error].map(t => text(t, 4096)), r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
+  }, fn);
+});
+function later(answers: () => Promise<SchemeValue>, fn: SchemeValue): SchemeValue {
+  const give = L.toFn(fn);
   let wanted = true;
   void (async () => {
     let answer: SchemeValue;
-    try { answer = await read(a, q); } catch (e) { answer = Ed.errorText(e) || 'The agent hub did not answer'; }
+    try { answer = await answers(); } catch (e) { answer = Ed.errorText(e) || 'The agent hub did not answer'; }
     const tell = () => { if (wanted) L.apply(give, [answer]); };
     if (E.mini) Ed.runCallback(tell); else Ed.deferCommand(() => { Ed.runTimer(tell); });
   })();
   return () => { wanted = false; return false; };
-});
+}
 const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]) => {
   const a = agentOf(x);
   return await api().call('agent-tree-text', [a.id, { agent: a.agent, [field]: number(id), revision: L.S.str(revision, 'agent-read-text') }]) as string;
@@ -465,5 +475,8 @@ Ed.hooks.modeLine = b => shown.get(b)?.own ?? line?.(b);
 Ed.agentSurface = { show(b, mode) {
   Ed.switchMajorMode(b, mode); b.readOnly = true; b.evilState = 'normal';
   shown.set(b, { blocks: [], starts: [], status: '' }); return b as unknown as SchemeValue;
+}, key(b, pos) {
+  const s = shown.get(b), i = s ? blockAt(s, pos) : -1;
+  return i < 0 ? undefined : s!.blocks[i].key;
 } };
 };

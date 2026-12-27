@@ -1,151 +1,502 @@
-;;; Agent list: columns, row layout, groups and their order, and the list commands and keys. The host keeps the
-;;; hub, the sessions and their live updates, and shows an agent beneath the one that started it. It calls
-;;; agent-sessions-row-layout only for a row whose data changed, or for every row once this procedure, the columns or
-;;; the groups are replaced, and aligns the cells it returns, each cut to its column's width with controls blanked.
-;;; Wherever a string is laid out here, (TEXT . FACE) gives it a face.
+;;; The list of agents: who wants what, at one glance. The host (src/agent-sessions.ts) keeps the hub, the agents and
+;;; their live updates and calls agent-sessions-draw! at every change; here are the groups and their order, the line of
+;;; an agent, what is folded, and the commands and keys. The list is a surface of blocks (src/agent-tree.ts): an agent is
+;;; the block of its key, so point stays on it, and only lines that differ are written.
 
-;; (LABEL . WIDTH) for each column, at most 16 and each at most 256 columns wide. Lines do not wrap: what matters less
-;; stands further right, where a narrow window ends.
-(define agent-sessions-columns
-  '(("AGENT" . 56) ("STATE" . 24) ("PROJECT" . 20) ("ACTIVITY" . 40) ("HOST" . 12) ("HARNESS" . 10) ("MODEL" . 18)))
-;; (GROUP . SHOWN) in display order: a number shows only that many rows of the group until the list is expanded.
-(define agent-sessions-groups '((waiting . #f) (active . #f) (exited . 5)))
+;; An agent is a vector: numbers are 0 and strings "" where nothing is known. STATE is Workbench's word (needs_you,
+;; stalled, failed, working, waiting, queued, done, turn_ended, unsaid, idle, ended, offline) and SINCE when it began, WHY
+;; its reason, PLACE its place in a queue. UNREAD? is a finished one whose work the owner has not read.
+(define-syntax agent-sessions--fields
+  (syntax-rules () ((_ (name k) ...) (begin (define (name r) (vector-ref r k)) ...))))
+(agent-sessions--fields
+ (ag-key 0) (ag-parent 1) (ag-id 2) (ag-observed? 3) (ag-state 4) (ag-why 5) (ag-place 6) (ag-ask 7) (ag-permission? 8) (ag-doing 9) (ag-said 10)
+ (ag-ended? 11) (ag-unread? 12) (ag-end 13) (ag-since 14) (ag-updated 15) (ag-number 16) (ag-name 17) (ag-type 18) (ag-task 19)
+ (ag-project 20) (ag-folder 21) (ag-harness 22) (ag-model 23) (ag-host 24))
+(define (agent-sessions--state? r . states) (and (member (ag-state r) states) #t))
+(define (agent-sessions--quiet text) (cons text 'session-dim))
+(define (agent-sessions--some . texts) (or (find (lambda (s) (not (string=? s ""))) texts) ""))
 
-;; What a state is called and its face.
-(define agent-sessions-states
-  '(("running" "running" . git-added)
-    ("waiting_permission" "waiting for permission" . dired-mark)
-    ("waiting_input" "waiting for an answer" . dired-mark)
-    ("background" "waiting on a process" . git-added)
-    ("background_agents" "waiting on its helpers" . git-added)
-    ("done" "finished" . dired-dim)
-    ("exited" "ended" . dired-dim)
-    ("ended" "ended" . dired-dim)
-    ("error" "failed" . ba-over)))
-(define (agent-state-words state)
-  (let ((known (assoc state agent-sessions-states))) (or (and known (cdr known)) (cons (or state "") 'dired-dim))))
-
-;; ROW is #(ID OBSERVED? STATE HARNESS MODEL HOST PROJECT ACTIVITY WAITING? EXITED? UPDATED NAME TYPE TASK), strings of
-;; at most 256 units; ID is a label only. Gives #(GROUP ORDER CELLS): rows sort by group, then ORDER, then ID.
-(define (agent-sessions-row-layout row)
-  (let ((waiting? (vector-ref row 8)) (over? (vector-ref row 9)) (state (vector-ref row 2)))
-    (define (quiet text) (cons text 'dired-dim))
-    (vector (cond (waiting? 'waiting) (over? 'exited) (else 'active))
-            (- (vector-ref row 10))
-            (list (if over? (quiet (agent-sessions-name row)) (agent-sessions-name row))
-                  (agent-state-words (cond ((and waiting? (not (string-prefix? "waiting" state))) "waiting_permission")
-                                           ((and over? (not (assoc state agent-sessions-states))) "ended")
-                                           (else state)))
-                  (vector-ref row 6)
-                  (if waiting? (cons (vector-ref row 7) 'dired-mark) (quiet (vector-ref row 7)))
-                  (quiet (vector-ref row 5)) (quiet (vector-ref row 3)) (quiet (vector-ref row 4))))))
-;; An agent's name, with the task it was given and, for a helper, what kind it is.
-(define (agent-sessions-name row)
-  (let ((name (vector-ref row 11)) (kind (vector-ref row 12)) (task (vector-ref row 13)))
+;;;; What a line says
+;; The sign of where R stands, one cell wide, as (TEXT . FACE).
+(define (agent-sessions-sign r)
+  (cond ((agent-sessions--state? r "needs_you") '("●" . dired-marked))
+        ((agent-sessions--state? r "stalled" "failed") '("✗" . session-bad))
+        ((ag-unread? r) '("✓" . session-good))
+        ((agent-sessions--state? r "working") "✻")
+        ((agent-sessions--state? r "waiting" "queued") "◦")
+        ((agent-sessions--state? r "done" "turn_ended" "unsaid") (agent-sessions--quiet "✓"))
+        ((agent-sessions--stopped? r) (agent-sessions--quiet "■"))
+        (else (agent-sessions--quiet "·"))))
+(define agent-sessions--ends '(("process_gone" . "its process is gone") ("silent" . "no sign of life") ("replaced" . "another took its place") ("parent_ended" . "with the agent that started it")))
+(define (agent-sessions--stopped? r) (and (ag-ended? r) (member (ag-end r) '("process_gone" "silent")) #t))
+;; The state of R in words and what matters now: ((WORDS . FACE) . TEXT).
+(define (agent-sessions-words r)
+  (define (is words face . texts) (cons (cons words face) (apply agent-sessions--some texts)))
+  (let ((said (regexp-replace (regexp "\\*\\*|`") (ag-said r) "")) (state (ag-state r)) (end (let ((e (assoc (ag-end r) agent-sessions--ends))) (if e (cdr e) ""))))
+    (cond ((string=? state "needs_you") (is "Needs you" 'dired-marked (if (and (ag-permission? r) (not (string=? (ag-ask r) ""))) (string-append "to allow " (ag-ask r)) (ag-ask r)) (ag-why r)))
+          ((string=? state "failed") (is "Failed" 'session-bad (ag-why r)))
+          ((string=? state "stalled") (is "Stalled" 'session-bad (ag-why r)))
+          ((ag-unread? r) (is "Finished, for you to read" 'session-good said (ag-why r)))
+          ((string=? state "working") (is "Working" 'session-agent (ag-doing r) (ag-why r)))
+          ((string=? state "waiting") (is "Waiting" 'session-agent (ag-why r) (ag-doing r)))
+          ((string=? state "queued") (is "Queued" 'session-agent (string-append (if (> (ag-place r) 0) (format #f "number ~a" (ag-place r)) "") (if (or (= (ag-place r) 0) (string=? (ag-why r) "")) "" ", ") (ag-why r))))
+          ((string=? state "done") (is "Finished" 'session-dim said (ag-why r)))
+          ((string=? state "turn_ended") (is "Turn over" 'session-dim said (ag-why r)))
+          ((string=? state "unsaid") (is "Turn over" 'session-dim "it did not say how things stand"))
+          ((string=? state "idle") (is "Idle" 'session-dim))
+          ((string=? state "offline") (is "Out of reach" 'session-dim))
+          ((agent-sessions--stopped? r) (is "Stopped" 'session-dim end))
+          ((ag-ended? r) (is "Ended" 'session-dim said end))
+          (else (is state 'session-dim (ag-why r))))))
+;; What an agent is called: the task it was given, its title and, for a helper, what kind it is.
+(define (agent-sessions-name r)
+  (let ((name (ag-name r)) (kind (ag-type r)) (task (ag-task r)))
     (string-append (if (or (string=? task "") (string=? task name)) "" (string-append task ": "))
                    name
                    (if (or (string=? kind "") (string=? kind name)) "" (string-append " (" kind ")")))))
-(define (agent-sessions-heading status) (cons (string-append "Agents — " status) 'ba-title))
-;; The line above a group's rows, or #f for none; and the one beneath an agent whose ended helpers are not shown.
-(define (agent-sessions-group-line group shown total expanded?)
-  (and (eq? group 'exited)
-       (cons (format #f "Ended — ~a of ~a shown [e / TAB: ~a]" shown total (if expanded? "show the latest 5" "show all"))
-             'dired-header)))
-(define (agent-sessions-helpers-line hidden depth)
-  (cons (format #f "~a~a ended helper~a [e / TAB: show]" (make-string (* 2 depth) #\space) hidden (if (= hidden 1) "" "s"))
-        'dired-dim))
+(define (agent-sessions--age ms now)
+  (let ((s (quotient (max 0 (- now ms)) 1000)))
+    (cond ((= ms 0) "") ((< s 60) (format #f "~as" s)) ((< s 3600) (format #f "~am" (quotient s 60)))
+          ((< s 86400) (format #f "~ah" (quotient s 3600))) (else (format #f "~ad" (quotient s 86400))))))
+;; TEXT cut or filled to COLUMNS.
+(define (agent-sessions--fit text columns)
+  (let ((cut (agent-clip text (max 1 columns)))) (string-append cut (make-string (max 0 (- columns (display-string-column cut))) #\space))))
+;; The line of R, WIDTH columns wide: its sign, number, title and how many helpers are folded under it, its state and
+;; what matters now, from 110 columns on its harness and, with HOSTS columns for it, its host where that is not USUAL,
+;; and since when. NUMBERS is how wide the numbers are.
+(define (agent-sessions-row r indent hidden age width numbers usual hosts)
+  (let* ((numbers (if (and (> indent 0) (string=? (ag-number r) "")) 0 numbers)) (wide? (>= width 107)) (said (agent-sessions-words r)) (more (if (> hidden 0) (format #f " +~a" hidden) ""))
+         (left (min 60 (max 24 (quotient (* 2 width) 5)))) (left (if (and wide? (< width 140)) (- left 6) left))
+         (lead (+ indent 2 (if (> numbers 0) (+ numbers 1) 0)))
+         (title (agent-clip (agent-sessions-name r) (max 6 (- left lead (string-length more)))))
+         (rest (- width left 2 6 (if wide? (+ 10 (if (> hosts 0) (+ hosts 2) 0)) 0)))
+         (words (agent-clip (caar said) rest)) (room (- rest (display-string-column words) 3))
+         (what (if (or (string=? (cdr said) "") (< room 4)) "" (agent-clip (agent-tree--one-line (cdr said)) room))) (what (if (string=? what "") "" (string-append " · " what)))
+         (fill (lambda (used columns) (make-string (max 0 (- columns used)) #\space))))
+    (append (list (make-string indent #\space) (agent-sessions-sign r) " ")
+            (if (> numbers 0) (list (agent-sessions--quiet (agent-sessions--fit (ag-number r) numbers)) " ") '())
+            (list (if (= (agent-sessions--rank-of r) 3) (agent-sessions--quiet title) title) (agent-sessions--quiet more)
+                  (fill (+ lead (display-string-column title) (string-length more)) (+ left 2))
+                  (cons words (cdar said)) (if (agent-sessions--state? r "needs_you") what (agent-sessions--quiet what))
+                  (fill (+ (display-string-column words) (display-string-column what)) rest))
+            (if wide? (list (agent-sessions--quiet (string-append "  " (agent-sessions--fit (ag-harness r) 8)))) '())
+            (if (and wide? (> hosts 0)) (list (agent-sessions--quiet (string-append "  " (agent-sessions--fit (if (string=? (ag-host r) usual) "" (ag-host r)) hosts)))) '())
+            (list (agent-sessions--quiet (string-pad-left age 6))))))
 
-;; The line point goes to when the list is redrawn: NEW-LINE is where its session's row is now, or #f when that row
-;; is no longer shown, and OLD-LINE the line point was on.
-(define (agent-sessions-point-line new-line old-line) (or new-line old-line))
+;; The lines at the top: how many need the owner, finished and wait to be read, and work; then, when there is something to
+;; say, how Edwin stands with the hub, and the filter.
+(define (agent-sessions-heading needs unread working status filter)
+  (let ((rest (append (if (> unread 0) (list (format #f "~a finished, for you to read" unread)) '()) (if (> working 0) (list (format #f "~a working" working)) '()))))
+    (list (append (if (> needs 0) (list (cons (agent-tree--count needs "needs you" "need you") 'dired-marked)) (list "Nobody needs you"))
+                  (list (agent-sessions--quiet (string-append (if (null? rest) "" " · ") (string-join rest " · "))))
+                  (if (string-prefix? "connected (hub up" status) '() (list (agent-sessions--quiet (string-append " · " status))))
+                  (if (string=? filter "") '() (list (agent-sessions--quiet " · only ") filter (agent-sessions--quiet " (ESC: all)")))))))
 
-;; (agent-list) is #(LIST ROWS GROUP-LINES EXPANDED?), GROUP-LINES (LINE . GROUP); a row record is #(ROW LINE ID OBSERVED? WAITING? EXITED?).
-(define (agent-sessions--row-at view line)
-  (let loop ((lo 0) (hi (vector-ref view 1)))
-    (and (< lo hi)
-         (let* ((mid (quotient (+ lo hi) 2))
-                (r (vector-ref (agent-rows (vector-ref view 0) mid 1) 0))
-                (at (vector-ref r 1)))
-           (cond ((= at line) r) ((< at line) (loop (+ mid 1) hi)) (else (loop lo mid)))))))
-(define (agent-sessions--list buffer)
-  (cond ((not buffer) (agent-list))
-        ((and (buffer? buffer) (memq buffer (buffer-list))) (agent-list buffer))
-        (else #f)))
+;;;; The agents, those they started beneath them
+;; 0 who needs the owner, 1 what waits to be read, 2 what works, 3 what is over. A helper that failed is its agent's care.
+(define (agent-sessions--rank-of r)
+  (cond ((agent-sessions--state? r "needs_you") 0)
+        ((agent-sessions--state? r "stalled" "failed") (if (ag-parent r) 3 0))
+        ((ag-unread? r) 1)
+        ((agent-sessions--state? r "working" "waiting" "queued") 2)
+        (else 3)))
+;; A tree is #(RECORD KIDS RANK SINCE SIZE): it stands where the most urgent in it stands, and SIZE counts all below.
+(define (at-record t) (vector-ref t 0)) (define (at-kids t) (vector-ref t 1)) (define (at-rank t) (vector-ref t 2))
+(define (at-since t) (vector-ref t 3)) (define (at-size t) (vector-ref t 4)) (define (at-key t) (ag-key (at-record t)))
+(define (agent-sessions--before? a b)
+  (or (< (at-rank a) (at-rank b))
+      (and (= (at-rank a) (at-rank b))
+           (or (> (at-since a) (at-since b)) (and (= (at-since a) (at-since b)) (string<? (at-key a) (at-key b)))))))
+(define (agent-sessions--forest records)
+  (let ((by-key (make-string-hash-table)) (below (make-string-hash-table)))
+    (define (parent r) (and (ag-parent r) (hash-table-ref/default by-key (ag-parent r) #f)))
+    ;; Parents that lead back to the agent itself are no order to show.
+    (define (rooted? r) (let up ((r (parent r)) (hops 0)) (cond ((not r) #t) ((> hops 32) #f) (else (up (parent r) (+ hops 1))))))
+    (define (tree r)
+      (let* ((kids (sort (map tree (hash-table-ref/default below (ag-key r) '())) agent-sessions--before?)) (own (agent-sessions--rank-of r))
+             (first (and (pair? kids) (< (at-rank (car kids)) own) (car kids))))
+        (vector r kids (if first (at-rank first) own) (if first (at-since first) (ag-since r)) (fold-left (lambda (n k) (+ n 1 (at-size k))) 0 kids))))
+    (for-each (lambda (r) (hash-table-set! by-key (ag-key r) r)) records)
+    (let ((roots (filter (lambda (r)
+                           (let ((p (parent r)))
+                             (cond ((and p (rooted? r)) (hash-table-set! below (ag-key p) (cons r (hash-table-ref/default below (ag-key p) '()))) #f)
+                                   (else #t))))
+                         records)))
+      (sort (map tree roots) agent-sessions--before?))))
 
+;;;; What is shown
+(define agent-sessions--open (make-string-hash-table))       ; the agents whose helpers are open
+(define agent-sessions--folded (make-string-hash-table))     ; the groups folded to their heading
+(define agent-sessions--whole (make-string-hash-table))      ; the groups and agents of which all that is over is shown
+(define agent-sessions--all? #f)                             ; or everywhere (e)
+(define agent-sessions--filter "")
+(define (agent-sessions--by) (string->symbol (kept-value "agent-sessions-by" "folder")))
+(define (agent-sessions--toggle! table key) (if (hash-table-ref/default table key #f) (hash-table-delete! table key) (hash-table-set! table key #t)))
+;; A folder as one reads it: ~ for a home.
+(define (agent-sessions--folder r)
+  (agent-sessions--some (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") (ag-folder r) "~") (ag-project r) "No folder"))
+(define agent-sessions--states '((0 . "Needs you") (1 . "Finished, for you to read") (2 . "Working") (3 . "Completed")))
+;; The TREES, in order, in groups: a list of (NAME TREE ...).
+(define (agent-sessions--groups trees)
+  (let ((name (if (eq? (agent-sessions--by) 'state) (lambda (t) (cdr (assv (at-rank t) agent-sessions--states))) (lambda (t) (agent-sessions--folder (at-record t)))))
+        (table (make-string-hash-table)) (names '()))
+    (for-each (lambda (t)
+                (let ((n (name t)))
+                  (unless (hash-table-contains? table n) (set! names (cons n names)))
+                  (hash-table-set! table n (cons t (hash-table-ref/default table n '())))))
+              trees)
+    (map (lambda (n) (cons n (reverse (hash-table-ref/default table n '())))) (reverse names))))
+
+;; A block to draw is #(KEY WHAT INDENT HIDDEN): WHAT a record, or the lines of a block that is no agent; HIDDEN how
+;; many helpers are folded under it, or the key of the first one that a line "… 3 more" stands for.
+(define agent-sessions--shown '())
+(define (agent-sessions--blocks trees heading kept)
+  (let ((out '()) (match? (agent-sessions--matcher agent-sessions--filter)) (filter? (not (string=? agent-sessions--filter ""))))
+    (define (emit! key what indent hidden) (set! out (cons (vector key what indent hidden) out)))
+    (define (text! key indent hidden . pieces) (emit! key (list (cons (make-string indent #\space) pieces)) indent hidden))
+    (define (found? t) (or (match? (at-record t)) (any found? (at-kids t))))
+    ;; Whether T is shown whatever is folded: it needs the owner, or point is on it, or that is so of one below it.
+    (define (must? t) (or (agent-sessions--state? (at-record t) "needs_you") (equal? (at-key t) kept) (any must? (at-kids t))))
+    ;; Show TREES of the group or agent KEY; of those that are over only MOST and one line for the others.
+    (define (some! key trees indent most)
+      (let* ((over (filter (lambda (t) (and (= (at-rank t) 3) (not (must? t)))) trees)) (whole? (or filter? agent-sessions--all? (hash-table-ref/default agent-sessions--whole key #f)))
+             (rest (if (> (length over) (+ most 1)) (list-tail over most) '())))
+        (for-each (lambda (t) (unless (and (not whole?) (memq t rest)) (tree! t indent))) trees)
+        (when (and (pair? rest) (not filter?) (not agent-sessions--all?))
+          (text! (string-append "m:" key) (+ indent 2) (at-key (car rest)) (agent-sessions--quiet (if whole? "… fewer" (format #f "… ~a more" (length rest))))))))
+    (define (tree! t indent)
+      (let* ((key (at-key t)) (open? (and (not filter?) (hash-table-ref/default agent-sessions--open key #f)))
+             (kids (cond (filter? (filter found? (at-kids t))) (open? (at-kids t)) (else (filter must? (at-kids t))))))
+        (emit! key (at-record t) (min indent 12) (- (at-size t) (fold-left (lambda (n k) (+ n 1 (at-size k))) 0 kids)))
+        (some! key kids (+ indent 2) 5)))
+    (for-each (lambda (line k) (emit! (if (= k 0) "top" (format #f "top~a" k)) (list line) 0 0))
+              heading (iota (length heading)))
+    (let ((groups (agent-sessions--groups (if filter? (filter found? trees) trees))))
+      (when (null? groups) (text! "b:" 0 0) (text! "none" 0 0 (agent-sessions--quiet (if filter? "No agent matches" "No agents"))))
+      (for-each
+       (lambda (g)
+         (let* ((key (string-append "g:" (car g))) (folded? (and (not filter?) (hash-table-ref/default agent-sessions--folded key #f))) (need (length (filter (lambda (t) (= (at-rank t) 0)) (cdr g)))))
+           (text! (string-append "b:" (car g)) 0 0)
+           (text! key 0 0 (cons (car g) 'dired-header)
+                  (agent-sessions--quiet (if folded? (format #f "  … ~a" (agent-tree--count (length (cdr g)) "agent" "agents")) ""))
+                  (if (and folded? (> need 0)) (cons (format #f " · ~a" (if (= need 1) "1 needs you" (format #f "~a need you" need))) 'dired-marked) ""))
+           (unless folded? (some! key (cdr g) 0 (if (eq? (agent-sessions--by) 'state) 10 3)))))
+       groups))
+    (reverse out)))
+
+;; What each line was made from the last time, by key: it is made again only when that changed.
+(define agent-sessions--made (make-string-hash-table))
+(define agent-sessions--shape '())
+(define (agent-sessions-draw! buffer)
+  "Draw the agents of the list BUFFER again, as they are now."
+  (with-current-buffer buffer
+    (let* ((lst (agent-list buffer)) (records (vector->list (agent-list-records lst))) (now (real-time)) (width (- (agent-tree-columns) 1)) (kept (agent-tree-key))
+           (trees (agent-sessions--forest records)) (numbers (min 6 (fold-left (lambda (n r) (max n (string-length (ag-number r)))) 0 records)))
+           (usual (agent-sessions--usual-host records)) (hosts (min 10 (fold-left (lambda (n r) (if (string=? (ag-host r) usual) n (max n (display-string-column (ag-host r))))) 0 records)))
+           (shape (list agent-sessions-row agent-sessions-sign agent-sessions-words width numbers usual hosts)) (before agent-sessions--made)
+           (counts (agent-sessions--counts trees records)) (heading (agent-sessions-heading (car counts) (cadr counts) (caddr counts) (agent-list-status lst) agent-sessions--filter))
+           (blocks (agent-sessions--blocks trees heading kept)) (made (make-string-hash-table)))
+      (unless (equal? shape agent-sessions--shape) (set! agent-sessions--shape shape) (set! before (make-string-hash-table)))
+      (agent-tree-draw!
+       (map (lambda (b)
+              (let ((key (vector-ref b 0)) (what (vector-ref b 1)) (indent (vector-ref b 2)) (hidden (vector-ref b 3)))
+                (if (not (vector? what)) (cons key what)
+                    (let* ((age (agent-sessions--age (ag-since what) now)) (is (list what indent hidden age)) (was (hash-table-ref/default before key #f)))
+                      (hash-table-set! made key is)
+                      (cons key (and (not (equal? was is)) (list (agent-sessions-row what indent hidden age width numbers usual hosts))))))))
+            blocks))
+      (set! agent-sessions--made made) (set! agent-sessions--shown blocks)
+      ;; The first agent once there is one; from one that is gone from here to what it was under, else to its group.
+      (when (member kept '(#f "none")) (let ((first (find (lambda (b) (vector? (vector-ref b 1))) blocks))) (when first (agent-sessions--go! (vector-ref first 0)))))
+      (unless (or (not kept) (equal? kept (agent-tree-key)) (agent-tree-span kept)) (agent-sessions--go-near! kept records))
+      (agent-surface-keys! (string-append "Agents by " (symbol->string (agent-sessions--by))) '("SPC peek" "RET open" "/ filter" "? keys"))
+      (agent-sessions--beat-on!)))
+  #f)
+(define (agent-sessions--usual-host records)
+  (let ((table (make-string-hash-table)))
+    (for-each (lambda (r) (hash-table-update! table (ag-host r) (lambda (n) (+ n 1)) (lambda () 0))) records)
+    (let ((all (sort (hash-table->alist table) (lambda (a b) (or (> (cdr a) (cdr b)) (and (= (cdr a) (cdr b)) (string<? (car a) (car b)))))))) (if (null? all) "" (caar all)))))
+;; How many need the owner, are finished for them to read, and work. Of helpers only those that need the owner count.
+(define (agent-sessions--counts trees records)
+  (let ((ranks (append (map (lambda (t) (agent-sessions--rank-of (at-record t))) trees)
+                       (append-map (lambda (t) (map (lambda (r) 0) (agent-sessions--asking (at-kids t)))) trees))))
+    (map (lambda (k) (length (filter (lambda (r) (= r k)) ranks))) '(0 1 2))))
+(define (agent-sessions--asking trees)
+  (append-map (lambda (t) (if (= (at-rank t) 0) (append (if (= (agent-sessions--rank-of (at-record t)) 0) (list t) '()) (agent-sessions--asking (at-kids t))) '())) trees))
+(define (agent-sessions--go! key) (let ((span (agent-tree-span key))) (when span (goto-char (car span))) (and span #t)))
+(define (agent-sessions--go-near! key records)
+  (let up ((r (find (lambda (r) (string=? (ag-key r) key)) records)) (hops 0))
+    (let ((p (and r (ag-parent r) (find (lambda (x) (string=? (ag-key x) (ag-parent r))) records))))
+      (cond ((or (not r) (> hops 32)) #f)
+            ((and p (agent-sessions--go! (ag-key p))) #t)
+            (p (up p (+ hops 1)))
+            (else (agent-sessions--go! (string-append "g:" (agent-sessions--folder r))))))))
+
+;;;; Commands
 (define-command (agent-sessions)
-  "List every agent with the helpers it started beneath it, those that wait for you first."
+  "List every agent, those that need you first (C-c a l)."
   (interactive)
   (%agent-sessions-open #t)
   #f)
-(define (agent-sessions--open row observed?)
+(define (agent-sessions--buffer) (find agent-list (buffer-list)))
+(define (agent-sessions--redraw!) (let ((b (agent-sessions--buffer))) (when b (agent-sessions-draw! b))) #f)
+;; The record at point, or #f on a line that is no agent.
+(define (agent-sessions--at-point)
+  (let ((key (agent-tree-key))) (find (lambda (r) (equal? (ag-key r) key)) (vector->list (agent-list-records (or (agent-list) (user-error "No agent session list here")))))))
+(define (agent-sessions--row r) (agent-list-row (agent-list) (ag-key r)))
+;; Run ACT in the list: from the peek under it, in its window.
+(define (agent-sessions--in-list act)
+  (unless (agent-list)
+    (let ((w (agent-sessions--list-window))) (if w (select-window w) (user-error "The list of agents is not shown"))))
+  (act))
+(define (agent-sessions--open-agent row observed?)
   (if observed? (agent-history-open row) (agent-row-open row)))
 (define-command (agent-session-open-row)
-  "Open the agent on this list row (RET): the transcript of a session the hub runs, or the history of any other agent."
+  "Open the agent at point: the transcript of a session the hub runs, or the history of any other. A heading folds, and a line that counts what is not shown shows it (RET, l)."
   (interactive)
-  (let* ((view (agent-list)) (r (and view (agent-sessions--row-at view (line-number-at-pos)))))
-    (unless r (user-error "No agent on this line"))
-    (agent-sessions--open (vector-ref r 0) (vector-ref r 3)))
+  (agent-sessions--in-list
+   (lambda ()
+     (let ((r (agent-sessions--at-point)))
+       (if r (agent-sessions--open-agent (agent-sessions--row r) (ag-observed? r)) (agent-sessions-toggle)))))
+  #f)
+(define-command (agent-sessions-toggle)
+  "Open or close the helpers of the agent at point; fold the group whose heading this is; show what a line counts (TAB)."
+  (interactive)
+  (let* ((key (agent-tree-key)) (b (or (find (lambda (b) (equal? (vector-ref b 0) key)) agent-sessions--shown) (user-error "No agent on this line"))) (r (vector-ref b 1)))
+    (cond ((vector? r)
+           (let ((kids? (find (lambda (x) (equal? (ag-parent x) key)) (vector->list (agent-list-records (agent-list))))))
+             (cond (kids? (agent-sessions--toggle! agent-sessions--open key))
+                   ((and (ag-parent r) (agent-sessions--go! (ag-parent r))) (hash-table-delete! agent-sessions--open (ag-parent r)))
+                   (else (user-error "This agent started no helpers")))))
+          ((string-prefix? "g:" key) (agent-sessions--toggle! agent-sessions--folded key))
+          ((string-prefix? "m:" key) (agent-sessions--toggle! agent-sessions--whole (substring key 2 (string-length key))))
+          (else (user-error "No agent on this line")))
+    (agent-sessions--redraw!)
+    (when (string-prefix? "m:" key) (agent-sessions--go! (vector-ref b 3))))
+  #f)
+(define-command (agent-sessions-toggle-exited #!optional buffer)
+  "Show all that is over in every group, or only the latest, in BUFFER or the current list (e)."
+  (interactive)
+  (unless (if (and buffer (not (default-object? buffer))) (and (buffer? buffer) (memq buffer (buffer-list)) (agent-list buffer)) (agent-list)) (user-error "No agent session list here"))
+  (set! agent-sessions--all? (not agent-sessions--all?))
+  (agent-sessions--redraw!))
+(define-command (agent-sessions-group-by)
+  "Group the agents by folder, or by state; it is kept for the next time (s)."
+  (interactive)
+  (kept-value! "agent-sessions-by" (if (eq? (agent-sessions--by) 'state) "folder" "state"))
+  (agent-sessions--redraw!))
+(define (agent-sessions--group step)
+  (let* ((at (point)) (heads (filter-map (lambda (b) (and (string-prefix? "g:" (vector-ref b 0)) (car (agent-tree-span (vector-ref b 0))))) agent-sessions--shown))
+         (to (if (> step 0) (find (lambda (p) (> p at)) heads) (find (lambda (p) (< p at)) (reverse heads)))))
+    (if to (goto-char to) (user-error (if (> step 0) "No group below" "No group above"))))
+  #f)
+(define-command (agent-sessions-next-group) "The next group (]], M-<down>)." (interactive) (agent-sessions--group 1))
+(define-command (agent-sessions-previous-group) "The heading of this group, or the previous one ([[, M-<up>)." (interactive) (agent-sessions--group -1))
+(define-command (agent-sessions-refresh)
+  "Refresh the session list, or the current transcript (r)."
+  (interactive)
+  (unless (and (not (agent-list)) (%agent-session-reopen))
+    (%agent-sessions-open #t))
+  #f)
+(define-command (agent-sessions-quit)
+  "Go back to where the list was opened (q, h)."
+  (interactive)
+  (agent-sessions--in-list (lambda () (agent-sessions--peek-close!) (quit-window)))
   #f)
 
-;; Those that wait for the owner come first, then what runs, then the latest.
-(define (agent-find--rank record)
-  (let ((state (vector-ref record 2)))
-    (cond ((vector-ref record 8) 0) ((string=? state "running") 1) ((string-prefix? "background" state) 2)
-          ((vector-ref record 9) 4) (else 3))))
+;;;; The filter
+;; What R can be found by, in small letters: of its FIELD, or of all it says.
+(define (agent-sessions--texts r field)
+  (define (state) (string-append (caar (agent-sessions-words r)) " " (cdr (assv (agent-sessions--rank-of r) agent-sessions--states))))
+  (string-downcase
+   (string-join (cond ((equal? field "s:") (list (state)))
+                      ((equal? field "a:") (list (ag-harness r) (ag-type r)))
+                      ((equal? field "n:") (list (agent-sessions-name r)))
+                      ((equal? field "o:") (list (ag-host r)))
+                      (else (list (agent-sessions-name r) (ag-number r) (agent-sessions--folder r) (ag-project r) (state) (cdr (agent-sessions-words r)))))
+                "\n")))
+;; Whether a record has every word of FILTER; s: a: n: o: before a word look only at the state, the harness or kind, the
+;; name, the host.
+(define (agent-sessions--matcher filter)
+  (let ((words (map (lambda (w) (let ((field (find (lambda (f) (string-prefix? f w)) '("s:" "a:" "n:" "o:")))) (cons field (if field (substring w 2 (string-length w)) w))))
+                    (remove (lambda (w) (string=? w "")) (string-split (string-downcase filter) #\space)))))
+    (lambda (r) (every (lambda (w) (string-contains (agent-sessions--texts r (car w)) (cdr w))) words))))
+(define (agent-sessions--filter! text)
+  (set! agent-sessions--filter (string-trim text))
+  (agent-sessions--redraw!))
+;; Put point on the agent KEY, and open what hides it.
+(define (agent-sessions--reveal! key)
+  (let ((records (vector->list (agent-list-records (agent-list)))))
+    (define (record key) (find (lambda (r) (equal? (ag-key r) key)) records))
+    (unless (agent-sessions--go! key)
+      (let up ((r (record key)) (hops 0))
+        (when (and r (<= hops 32))
+          (if (and (ag-parent r) (record (ag-parent r)))
+              (begin (hash-table-set! agent-sessions--open (ag-parent r) #t) (hash-table-set! agent-sessions--whole (ag-parent r) #t) (up (record (ag-parent r)) (+ hops 1)))
+              (for-each (lambda (name) (hash-table-delete! agent-sessions--folded (string-append "g:" name)) (hash-table-set! agent-sessions--whole (string-append "g:" name) #t))
+                        (cons (agent-sessions--folder r) (map cdr agent-sessions--states))))))
+      (agent-sessions--redraw!) (agent-sessions--go! key))))
+(define-command (agent-sessions-filter)
+  "Show only the agents that have every word typed, as you type: in the title, folder, state or what matters now; s:
+state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all again, C-g leaves things as they were (/)."
+  (interactive)
+  (let ((before agent-sessions--filter) (key (agent-tree-key)) (list-buffer (current-buffer)) (done? #f))
+    (unwind-protect
+     (begin
+       (read-minibuffer-string "Only: " before
+                               (lambda (text)
+                                 (agent-sessions--filter! text)
+                                 (with-current-buffer list-buffer
+                                   ;; On the agent where point was if it is one of them, else on the first.
+                                   (let ((found (filter-map (lambda (b) (let ((r (vector-ref b 1))) (and (vector? r) ((agent-sessions--matcher text) r) (ag-key r)))) agent-sessions--shown)))
+                                     (when (pair? found) (agent-sessions--go! (if (member key found) key (car found)))))))
+                               "agent-filter")
+       (set! done? #t))
+     (unless done?
+       (agent-sessions--filter! before)
+       (with-current-buffer list-buffer (when key (agent-sessions--reveal! key))))))
+  #f)
+(define-command (agent-sessions-clear)
+  "Take the filter away; point keeps its agent. Without one, close the peek (ESC)."
+  (interactive)
+  (if (string=? agent-sessions--filter "") (agent-sessions--peek-close!)
+      (let ((r (agent-sessions--at-point)))
+        (agent-sessions--filter! "")
+        (when r (agent-sessions--reveal! (ag-key r)))))
+  #f)
+
+;;;; The peek: more of the agent at point, in a small window under the list
+(define agent-sessions--peek-at #f)                          ; the record shown
+(define agent-sessions--peek-more #f)                        ; (KEY . what came of agent-row-more-later)
+(define agent-sessions--peek-forget #f)                      ; forgets what was asked last
+(define (agent-sessions--peek-window) (find (lambda (w) (string=? (buffer-name (window-buffer w)) "*Agent Peek*")) (window-list)))
+(define (agent-sessions--list-window) (find (lambda (w) (agent-list (window-buffer w))) (window-list)))
+(define-derived-mode agent-peek-mode special-mode "Peek")
+(define-command (agent-sessions-peek)
+  "Show more of the agent at point in a small window under the list, whichever point goes to, or close it (SPC). It only looks: nothing counts as read."
+  (interactive)
+  (if (agent-sessions--peek-window) (agent-sessions--peek-close!)
+      (let ((lst (selected-window)) (rows (window-row-count)) (old (get-buffer "*Agent Peek*")) (before (window-list)))
+        (split-window-below)
+        (let ((w (find (lambda (w) (not (memq w before))) (window-list))))
+          (set-window-buffer w (or old (let ((b (agent-surface "*Agent Peek*" 'agent-peek-mode))) (with-current-buffer b (setq-local display-line-numbers #f)) b)))
+          (resize-window w 0 (- (max 6 (min 14 (quotient (* 2 rows) 5))) (window-row-count w)))
+          (select-window lst))
+        (set! agent-sessions--peek-at #f)
+        (agent-sessions--peek-follow)))
+  #f)
+(define (agent-sessions--peek-close!)
+  (let ((w (agent-sessions--peek-window)) (here (selected-window)))
+    (when (and w (pair? (cdr (window-list))))
+      (select-window w) (delete-window)
+      (let ((back (if (eq? w here) (agent-sessions--list-window) here))) (when back (select-window back))))))
+;; After every command: the peek shows the agent at point, and goes when the list does.
+(define (agent-sessions--peek-follow)
+  (let ((w (agent-sessions--peek-window)) (lst (agent-sessions--list-window)))
+    (cond ((not w) #f)
+          ((not lst) (agent-sessions--peek-close!))
+          (else (with-current-buffer (window-buffer lst)
+                  (let ((r (agent-sessions--at-point)))
+                    (unless (and r (eq? r agent-sessions--peek-at)) (agent-sessions--peek! r))))))))
+(define (agent-sessions--peek! r)
+  (let ((same? (and r (vector? agent-sessions--peek-at) (equal? (ag-key r) (ag-key agent-sessions--peek-at)))))
+    (unless (and (not r) (eq? agent-sessions--peek-at 'none))
+      (unless same? (set! agent-sessions--peek-more #f))
+      (set! agent-sessions--peek-at (or r 'none))
+      (agent-sessions--peek-draw!)
+      (when r (agent-sessions--peek-ask! r)))))
+(define (agent-sessions--peek-ask! r)
+  (when agent-sessions--peek-forget (agent-sessions--peek-forget))
+  (set! agent-sessions--peek-forget
+        (agent-row-more-later (agent-sessions--row r)
+                              (lambda (more)
+                                (when (and (agent-sessions--peek-window) (vector? agent-sessions--peek-at) (equal? (ag-key agent-sessions--peek-at) (ag-key r)))
+                                  (unless (equal? more (and agent-sessions--peek-more (cdr agent-sessions--peek-more)))
+                                    (set! agent-sessions--peek-more (cons (ag-key r) more)) (agent-sessions--peek-draw!)))))))
+(define (agent-sessions--peek-draw!)
+  (with-current-buffer (get-buffer "*Agent Peek*")
+    (let ((width (- (agent-tree-columns) 1)) (r agent-sessions--peek-at))
+      (agent-tree-draw!
+       (if (vector? r) (list (cons (ag-key r) (agent-sessions-peek-lines r (and agent-sessions--peek-more (cdr agent-sessions--peek-more)) width)))
+           (list (list "none" (list (agent-sessions--quiet "No agent on this line"))))))
+      (agent-surface-keys! "Peek" (if (vector? r) '("P write to it" "RET open" "SPC close") '("SPC close"))))))
+;; The peek of R: MORE is what agent-row-more-later gave, a string saying why it gave nothing, or #f until it is there.
+(define (agent-sessions-peek-lines r more width)
+  (define (more-of k) (if (vector? more) (vector-ref more k) ""))
+  (define (says text . plain?) (if (string=? (string-trim text) "") '() (agent-prose (string-trim text) width (pair? plain?))))
+  (let* ((now (real-time)) (said (agent-sessions-words r)) (age (agent-sessions--age (ag-since r) now)) (asks? (agent-sessions--state? r "needs_you"))
+         (words (list (car said) (agent-sessions--quiet (cond ((string=? age "") "") (asks? (string-append " · waiting " age)) (else (string-append " · " age)))))))
+    (append
+     (map (lambda (l) (map (lambda (p) (cons (if (pair? p) (car p) p) 'dired-header)) l)) (agent-prose (agent-sessions-name r) width #t))
+     (map (lambda (l) (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l))
+          (agent-prose (string-join (filter (lambda (s) (not (string=? s ""))) (list (agent-sessions--folder r) (ag-harness r) (ag-model r) (ag-host r) (ag-number r))) " · ") width #t))
+     (list words)
+     (cond (asks? (let ((tool (if (string=? (more-of 1) "") "" (string-append (more-of 1) (if (string=? (more-of 2) "") "" ": ") (more-of 2)))))
+                    (append (says (agent-sessions--some (more-of 0) (if (string=? tool "") (cdr said) "")))
+                            (says tool #t)
+                            (list (list (agent-sessions--quiet (if (ag-observed? r) "It is answered where the agent runs." "It is answered in the session: RET, then !")))))))
+           ((agent-sessions--state? r "working" "waiting" "queued") (append (says (agent-sessions--some (more-of 3) (cdr said))) (if (string=? (more-of 4) "") '() (cons (list (agent-sessions--quiet "Last said")) (says (more-of 4))))))
+           ((agent-sessions--state? r "failed" "stalled") (append (says (agent-sessions--some (more-of 5) (cdr said))) (if (string=? (more-of 4) "") '() (cons (list (agent-sessions--quiet "Last said")) (says (more-of 4))))))
+           (else (says (agent-sessions--some (more-of 4) (ag-said r) (cdr said)))))
+     (cond ((string? more) (says more))
+           ((not more) '())
+           (else
+            (append
+             (append-map (lambda (m) (agent-prose (string-append "You: " (agent-clip (agent-tree--one-line (vector-ref m 1)) (max 10 (- width 6))) "\n" "  " (car (agent-receipt-words m))) width #t))
+                         (let ((all (sort (vector-ref more 8) (lambda (a b) (> (vector-ref a 2) (vector-ref b 2)))))) (if (null? all) '() (list (car all)))))
+             (let ((why (cond ((not (bound? 'agent-act)) agent-tree--read-only) ((vector-ref more 6) #f) (else (or (vector-ref more 7) "Workbench gives no reason")))))
+               (if why (map (lambda (l) (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l)) (agent-prose (string-append "You cannot write to it: " why) width #t)) '()))))))))
+
+;;;; Time goes on: the ages in the list and, while the peek is open, what it shows
+(define agent-sessions--timer #f)
+(define (agent-sessions--beat-on!) (unless agent-sessions--timer (set! agent-sessions--timer (run-with-timer 5 5 agent-sessions--beat))))
+(define (agent-sessions--beat)
+  (let ((b (agent-sessions--buffer)))
+    (cond ((not b) (cancel-timer agent-sessions--timer) (set! agent-sessions--timer #f))
+          ((get-buffer-window b)
+           (agent-sessions-draw! b)
+           (when (and (agent-sessions--peek-window) (vector? agent-sessions--peek-at))
+             (with-current-buffer b (when (agent-sessions--at-point) (agent-sessions--peek-ask! (agent-sessions--at-point)))))))))
+(define (agent-sessions--fit-windows)
+  (let ((b (agent-sessions--buffer)))
+    (when (and b (get-buffer-window b) (pair? agent-sessions--shape)
+               (not (= (with-current-buffer b (- (agent-tree-columns) 1)) (list-ref agent-sessions--shape 3))))
+      (agent-sessions-draw! b)
+      (when (and (agent-sessions--peek-window) agent-sessions--peek-at) (agent-sessions--peek-draw!)))))
+(add-hook! 'post-command-hook agent-sessions--peek-follow)
+(add-hook! 'window-configuration-change-hook agent-sessions--fit-windows)
+
+;;;; Finding any agent
 (define (agent-find--before? a b)
-  (let ((p (vector-ref a 2)) (q (vector-ref b 2)))
-    (or (< (agent-find--rank p) (agent-find--rank q))
-        (and (= (agent-find--rank p) (agent-find--rank q)) (> (vector-ref p 10) (vector-ref q 10))))))
+  (let ((p (agent-sessions--rank-of a)) (q (agent-sessions--rank-of b))) (or (< p q) (and (= p q) (> (ag-updated a) (ag-updated b))))))
 (define (agent-find--line record)
   (string-append (agent-sessions-name record) "  —  "
                  (string-join (filter (lambda (s) (not (string=? s "")))
-                                      (list (car (list-ref (vector-ref (agent-sessions-row-layout record) 2) 1))
-                                            (vector-ref record 6) (vector-ref record 5) (vector-ref record 3)))
+                                      (list (caar (agent-sessions-words record)) (ag-project record) (ag-host record) (ag-harness record)))
                               " · ")))
 (define-command (agent-find)
   "Find any agent, however deep, by words of its name, task, type, project, host or state, and open it (C-c a f)."
   (interactive)
   (let* ((found (make-string-hash-table))
-         (view (agent-list (%agent-sessions-open #f)))
-         (lines (map (lambda (row)
-                       (let* ((line (agent-find--line (vector-ref row 2)))
+         (lst (agent-list (%agent-sessions-open #f)))
+         (lines (map (lambda (r)
+                       (let* ((line (agent-find--line r))
                               (key (let again ((key line) (n 2))
                                      (if (hash-table-contains? found key) (again (format #f "~a (~a)" line n) (+ n 1)) key))))
-                         (hash-table-set! found key row) key))
-                     (sort (vector->list (agent-list-all (vector-ref view 0))) agent-find--before?))))
+                         (hash-table-set! found key r) key))
+                     (sort (vector->list (agent-list-records lst)) agent-find--before?))))
     (when (null? lines) (user-error "The hub lists no agents"))
-    (let ((row (hash-table-ref/default found (picker-read "Find agent: " lines #t '((order . ranked))) #f)))
-      (when row (agent-sessions--open (vector-ref row 0) (vector-ref (vector-ref row 2) 1)))))
+    (let ((r (hash-table-ref/default found (picker-read "Find agent: " lines #t '((order . ranked))) #f)))
+      (when r (agent-sessions--open-agent (agent-list-row lst (ag-key r)) (ag-observed? r)))))
   #f)
-(define-command (agent-sessions-refresh)
-  "Refresh the session list, or the current transcript."
-  (interactive)
-  (unless (and (not (agent-list)) (%agent-session-reopen))
-    (%agent-sessions-open #t))
-  #f)
-(define-command (agent-sessions-toggle-exited #!optional buffer)
-  "Show every ended agent, or only the latest five, in BUFFER or the current list (e)."
-  (interactive)
-  (let ((view (or (agent-sessions--list buffer) (user-error "No agent session list here"))))
-    (agent-list-expand! (vector-ref view 0) (not (vector-ref view 3))))
-  #f)
-(define-command (agent-sessions-toggle-exited-row)
-  "Show or hide ended agents, on a line that counts them (TAB)."
-  (interactive)
-  (let* ((view (agent-list)) (heading (and view (assv (line-number-at-pos) (vector-ref view 2)))))
-    (unless (and heading (eq? (cdr heading) 'exited))
-      (user-error "This line counts no ended agents"))
-    (agent-list-expand! (vector-ref view 0) (not (vector-ref view 3))))
-  #f)
-
-;; Steering the session the current transcript or session list row shows. The host takes only its VIEW or ROW handle,
+;;;; Steering
+;; The session the current transcript or session list row shows. The host takes only its VIEW or ROW handle,
 ;; and a mode or value only as an index into the offers it gave for that handle. A device key pressed on the view or
 ;; row sends at once; any other start asks a fresh y, and remove always asks. Gives (HANDLE . LABEL).
 (define (agent-sessions--here)
-  (let ((view (agent-view)) (lst (agent-list)))
+  (let ((view (agent-view)))
     (cond (view (cons (vector-ref view 0) (vector-ref view 1)))
-          ((and lst (agent-sessions--row-at lst (line-number-at-pos)))
-           => (lambda (r) (cons (vector-ref r 0) (vector-ref r 2))))
+          ((and (agent-list) (agent-sessions--at-point)) => (lambda (r) (cons (agent-sessions--row r) (ag-id r))))
           (else (user-error "No agent session here")))))
 ;; The index of the label chosen from LABELS.
 (define (agent-sessions--choose prompt labels #!optional initial)
@@ -162,7 +513,7 @@
     (message (if (agent-act (car (agent-sessions--here)) 'cancel) "Asked the agent to cancel its turn" "Not cancelled"))
     #f)
   (define-command (agent-session-remove)
-    "End and forget the session shown here, after a fresh y (D)."
+    "End and forget the session shown here, after a fresh y."
     (interactive)
     (message (if (agent-act (car (agent-sessions--here)) 'remove) "Session removed" "Not removed"))
     #f)
@@ -181,13 +532,6 @@
            (j (agent-sessions--choose (string-append (vector-ref o 0) ": ") (vector-ref o 2) (vector-ref o 1))))
       (message (if (agent-act h 'config i j) "Option change sent" "Option not changed")))
     #f)
-  (define-command (agent-sessions-message)
-    "Send the agent on this list row a message (P)."
-    (interactive)
-    (let* ((view (agent-list)) (r (and view (agent-sessions--row-at view (line-number-at-pos)))))
-      (unless r (user-error "No agent on this line"))
-      (if (vector-ref r 3) (agent-tree-send (vector-ref r 0)) (agent-session-quick-prompt)))
-    #f)
   (define-command (agent-session-quick-prompt #!optional text)
     "Send a one-line prompt, or TEXT, to the session shown here through a durable draft (P): at once when a device RET
 ends the line, else after a fresh y. A failed or ambiguous delivery leaves the draft for agent-prompt-open."
@@ -197,18 +541,49 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
                    (string-append "Prompt sent to " (cdr here))
                    "Prompt not sent; agent-prompt-open reopens its draft")))
     #f)
-  (for-each (lambda (c) (set-command-cooperative! c) (put c 'evil-repeat 'abort)) (cons 'agent-sessions-message agent-sessions--steering))
+  (for-each (lambda (c) (set-command-cooperative! c) (put c 'evil-repeat 'abort)) agent-sessions--steering)
   (for-each (lambda (binding) (define-key agent-transcript-mode-map (car binding) (cdr binding)))
             '(("c" . agent-session-cancel) ("m" . agent-session-mode) ("o" . agent-session-config)
-              ("P" . agent-session-quick-prompt)))
-  (for-each (lambda (binding) (define-key agent-sessions-mode-map (car binding) (cdr binding)))
-            '(("c" . agent-session-cancel) ("D" . agent-session-remove) ("P" . agent-sessions-message))))
+              ("P" . agent-session-quick-prompt))))
+(define-command (agent-sessions-message)
+  "Write to the agent at point (P)."
+  (interactive)
+  (agent-sessions--in-list
+   (lambda ()
+     (let ((r (or (agent-sessions--at-point) (user-error "No agent on this line"))))
+       (cond ((ag-observed? r) (agent-tree-send (agent-sessions--row r)))
+             ((commandp 'agent-session-quick-prompt) (agent-session-quick-prompt))
+             (else (user-error agent-tree--read-only))))))
+  #f)
 
-(for-each set-command-cooperative! '(agent-sessions agent-find agent-session-open-row agent-sessions-refresh))
-(for-each (lambda (c) (put c 'evil-repeat 'abort))
-          '(agent-sessions agent-find agent-session-open-row agent-sessions-refresh agent-sessions-toggle-exited
-                           agent-sessions-toggle-exited-row))
-(for-each (lambda (binding) (define-key agent-sessions-mode-map (car binding) (cdr binding)))
-          '(("RET" . agent-session-open-row) ("/" . agent-find) ("TAB" . agent-sessions-toggle-exited-row)
-            ("e" . agent-sessions-toggle-exited) ("r" . agent-sessions-refresh) ("g r" . agent-sessions-refresh)))
+;;;; Keys
+(define agent-sessions--keys
+  '((agent-session-open-row "open the agent; fold a group; show what a line counts" "RET" "l") (agent-sessions-peek "look at it in a small window below, or close that" "SPC")
+    (agent-sessions-message "write to it" "P") (agent-session-cancel "cancel its turn" "c") (agent-session-start "start an agent" "a")
+    (agent-sessions-filter "show only what matches" "/") (agent-sessions-clear "show all again" "ESC")
+    (agent-sessions-toggle "open or close its helpers, or a group" "TAB") (agent-sessions-toggle-exited "all that is over, or only the latest" "e")
+    (agent-sessions-group-by "group by folder, or by state" "s") (agent-sessions-next-group "next group" "] ]" "M-<down>") (agent-sessions-previous-group "previous group" "[ [" "M-<up>")
+    (agent-sessions-refresh "ask the hub again" "r" "g r") (agent-sessions-quit "go back" "q" "h") (agent-sessions-help "these keys" "?")))
+(define (agent-sessions--keys-here) (filter (lambda (k) (commandp (car k))) agent-sessions--keys))
+(define-command (agent-sessions-help)
+  "Show the keys of the list in a window of its own (?)."
+  (interactive)
+  (let ((before (window-list)))
+    (split-window-below)
+    (select-window (find (lambda (w) (not (memq w before))) (window-list)))
+    (agent-tree--show "*Agent List Keys*"
+                      (string-append
+                       "Agents: those that need you first, then what is finished for you to read, what works, and what is over.\n\n"
+                       (apply string-append (map (lambda (k) (string-append (string-pad-right (string-join (map (lambda (key) (string-replace key " " "")) (cddr k)) "  ") 16) (cadr k) "\n")) (agent-sessions--keys-here)))
+                       "\nA filter is words in any order, each in the title, folder, state or what matters now.\ns:needs a state, a:codex a harness or kind, n:fonts the name, o:birch the host.\n\n"
+                       "● needs you   ✗ failed or stalled   ✓ finished   ✻ works   ◦ waits   ■ stopped   · idle or ended\n")
+                      agent-list-keys-mode))
+  #f)
+(define-derived-mode agent-list-keys-mode special-mode "Keys")
+(define-command (agent-list-keys-quit) "Close the window of keys (q)." (interactive)
+  (if (pair? (cdr (window-list))) (let ((lst (agent-sessions--list-window))) (delete-window) (when lst (select-window lst))) (quit-window)) #f)
+(evil-define-key '(normal motion) 'agent-list-keys-mode "q" 'agent-list-keys-quit "?" 'agent-list-keys-quit)
+(evil-define-key '(normal motion) 'agent-peek-mode "SPC" 'agent-sessions-peek "P" 'agent-sessions-message "RET" 'agent-session-open-row "q" 'agent-sessions-peek)
+(for-each (lambda (k) (for-each (lambda (key) (define-key agent-sessions-mode-map key (car k))) (cddr k))) (agent-sessions--keys-here))
+(for-each (lambda (k) (set-command-cooperative! (car k)) (put (car k) 'evil-repeat 'abort)) (cons '(agent-find) (cons '(agent-sessions) (agent-sessions--keys-here))))
 (provide 'agent-sessions)

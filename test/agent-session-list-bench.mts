@@ -5,7 +5,8 @@ import type { AgentSessionOwner as Owner } from '../server/agent-session-owner.m
 
 // The session list of ROWS synthetic sessions (half hub-run, half reported past 1024), with an in-process owner
 // publishing into this frame as native Edwin's does, and a hub that answers from memory. Each sample is key or
-// event to idle, including a render: j between rows, one session's change, and r. No hub, token or agent.
+// event to idle, including a render: j between rows, one session's change, r, the beat that renews the ages, and a letter
+// typed into the filter. No hub, token or agent.
 // Usage: node test/agent-session-list-bench.mts direct|gen [ROWS]
 const mode = process.argv[2], count = Number(process.argv[3] || 200);
 assert.ok(mode === 'direct' || mode === 'gen');
@@ -47,15 +48,15 @@ Ed.hooks.localAgentSessions = {
   origin: () => null,
 };
 for (let i = 0; i < count; i++) {
-  if (i < 1024) sessions.set(`s${i}`, { sid: `s${i}`, kind: 'pty', createdAt: 1, alive: true, state: 'running', host: 'host-a', cwd: `/work/project-${i}`, updatedAt: i, acp: { title: `task ${i}` } });
+  if (i < 1024) sessions.set(`s${i}`, { sid: `s${i}`, kind: 'pty', createdAt: 1, alive: true, state: 'running', host: 'host-a', cwd: `/work/project-${i % 12}`, updatedAt: i, acp: { title: `task ${i}` } });
   else observed.set(`o${i}`, { id: `o${i}`, host: 'host-b', harness: 'codex', project: `/work/reported-${i}`, state: 'running', lastAt: i, title: `reported ${i}` });
 }
 const samples = (xs: number[]) => { xs.sort((x, y) => x - y); return `${xs[xs.length >> 1].toFixed(2)} / ${xs[Math.floor(xs.length * 0.95)].toFixed(2)}`; };
 const opened = performance.now();
 Ed.feedKey('<cmd:agent-sessions>', true); await Ed.whenIdle(); await hub.listJob; await Ed.whenIdle(); Ed.render();
 console.log(`${mode}\t${count}\tfirst open\t${(performance.now() - opened).toFixed(2)}`);
-const list = E.current, lines = () => list.text.split('\n').length - 1;
-assert.equal(lines(), count + 2, 'header, column labels and one line per session');
+const list = E.current, shown = () => list.text.split('\n').findIndex((l: string) => l.includes(' task 100 ')) + 1;
+assert.equal(list.text.split('\n').filter((l: string) => /^\S .*(?:task|reported) \d/.test(l)).length, count, 'one line per session');
 async function time(name: string, setup: () => void, act: () => Promise<void>, check: () => void) {
   const out: number[] = [];
   for (let i = -5; i < 40; i++) {
@@ -69,8 +70,8 @@ async function time(name: string, setup: () => void, act: () => Promise<void>, c
   }
   console.log(`${mode}\t${count}\t${name}\t${samples(out)}`);
 }
-const middle = Ed.lineStartB(list, 3 + (count >> 1));
-await time('j', () => { list.pt = middle; }, async () => { Ed.feedKey('j', true); }, () => assert.equal(Ed.lineNoB(list, list.pt), 4 + (count >> 1)));
+const line = shown(), middle = Ed.lineStartB(list, line);
+await time('j', () => { list.pt = middle; }, async () => { Ed.feedKey('j', true); }, () => assert.equal(Ed.lineNoB(list, list.pt), line + 1));
 let n = 0;
 const changed = sessions.get('s0')!;
 await time('one changes', () => {}, async () => {
@@ -80,5 +81,7 @@ await time('one changes', () => {}, async () => {
 await time('r', () => { list.pt = middle; changed.acp = { title: `refreshed ${++n}` }; }, async () => {
   Ed.feedKey('r', true); await Ed.whenIdle(); await hub.listJob;
 }, () => assert.ok(list.text.includes(`refreshed ${n}`)));
+await time('beat', () => {}, async () => { (globalThis as any).L.evalText('(agent-sessions--beat)'); }, () => {}); // any: the loaded Scheme core
+await time('filter', () => { (globalThis as any).L.evalText('(agent-sessions--filter! "")'); }, async () => { (globalThis as any).L.evalText('(agent-sessions--filter! "task 1")'); }, () => assert.ok(!list.text.includes('task 2 ')));
 hub.stop();
 process.exit(0);
