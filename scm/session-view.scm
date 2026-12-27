@@ -128,8 +128,6 @@
 (define span agent-tree--span)
 (define count-of agent-tree--count)
 (define (tokens n) (if (< n 1000) (number->string n) (string-append (number->string (quotient (+ n 500) 1000)) "k")))
-;; "Read 6 files, searched 2 times, ran 1 command  14s", from the call nodes.
-(define (calls-sum calls) (if (null? calls) "" (agent-tree--sum (map sn-row calls))))
 ;; At most MOST lines of TEXT, taken as it is, then how many more there are.
 (define (excerpt width depth text face most)
   (let* ((lines (if (string=? (string-trim text) "") '() (flow width (list (pad depth)) (string-trim-right text) face #t))) (n (length lines)))
