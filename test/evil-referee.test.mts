@@ -1254,6 +1254,9 @@ const paired = (name: string, rows: [string, string, string][]) => test(name, as
 paired('a search takes a bracket or a quote as typed', [
   ['‸a (b()⏎', '/ ( RET', 'a ‸(b()⏎'], ['b( b‸()⏎', '? ( RET', 'b‸( b()⏎'], ['‸a (b()⏎', 'd / ( RET', '‸(b()⏎'], ['‸a "b""⏎', '/ " RET', 'a ‸"b""⏎'],
 ]);
+paired('o and O with a count open each new line below the pair typed before, not in it', [
+  ['‸ab⏎', '2 o ( ESC', 'ab⏎()⏎‸()⏎'], ['‸', '3 O ( ESC', '()⏎()⏎‸()⏎'], ['‸ab⏎', 'o [ e ESC · 2 .', 'ab⏎[e]⏎[e]⏎[‸e]⏎'], ['‸ab⏎', '2 o ( RET x ESC', 'ab⏎(⏎x)⏎(⏎‸x)⏎'],
+]);
 test('C-g cancels a whole :g … :norm: it is not a key that fails', { timeout: 20_000 }, async () => {
   await run(['‸ab⏎cd⏎', 'x', '']);
   E.registers = { a: { text: 'xiz\x1b@a', type: 'char' } };
