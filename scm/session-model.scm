@@ -136,7 +136,7 @@
 
 ;;;; A session
 (define-record-type <session>
-  (session--make agent root order nodes sources tick shape most wanted asking places view place asked tree-at from told)
+  (session--make agent root order nodes sources tick shape most wanted asking places view place asked tree-at from told far far-busy?)
   session?
   (agent session-main-agent)
   (root session--root session--root!) (order session--order session--order!)      ; every node, in reading order
@@ -151,7 +151,8 @@
   (asked session--asked session--asked!)      ; the query, the same in every view
   (tree-at session--tree-at session--tree-at!) ; the item of the tree it came to
   (from session-from session-from!)           ; the buffer q goes back to
-  (told session--told session--told!))        ; called when something came: (FN NEW?)
+  (told session--told session--told!)         ; called when something came: (FN NEW?)
+  (far session--far session--far!) (far-busy? session--far-busy? session--far-busy!))      ; what Workbench finds in all of it, a <far>; whether it is asked now
 (define session--now #f)                      ; the session a command or an answer is about
 (define (session-root) (session--root session--now))
 (define (session-order) (session--order session--now))
@@ -317,6 +318,7 @@
 (define (session--took-in! source)            ; after pages were taken in: the nodes stand again
   (session--arrange! source) (session--settle-all!))
 (define (session--fresh! source)              ; its transcript was written anew
+  (session--far! (source-session source) #f)
   (source-rows! source (make-equal-hash-table)) (source-by-row! source (make-equal-hash-table)) (source-parts! source (make-equal-hash-table)) (source-crew! source '()) (source-starts! source '()) (source-ranges! source '()) (source-total! source 0))
 
 ;; The prompts of SOURCE, page after page: READ is called with a query and what to do with the page.
@@ -395,16 +397,67 @@
     (session--most! session--now 1000000000)
     (session--read-more source)
     (length (source-missing source))))
+
+;; What Workbench finds for WORDS, a string, and KIND, error, edit or #f, in every word of the history, also in what is not here.
+(define-record-type <far>
+  (far--make words kind lines starts state until)
+  far?
+  (words far-words) (kind far-kind)
+  (lines far-lines)                           ; id of a row -> the line with the words
+  (starts far-starts far-starts!)             ; the prompts these rows are in
+  (state far-state far-state!)                ; asking, done, or unable: then all is read
+  (until far-until far-until!))               ; how far it came, when that takes long
+(define (session-find! words kind)
+  (let ((far (session--far session--now)))
+    (if (and far (string=? words (far-words far)) (eq? kind (far-kind far))) far
+        (let ((far (far--make words kind (make-equal-hash-table) '() 'asking #f)))
+          (session--far! session--now far)
+          (unless (session--far-busy? session--now) (session--find-on! far '()))      ; one at a time: while a query is typed only the last one counts
+          far))))
+(define (session--find-on! far on)
+  (let ((session session--now) (source (session--main-source)))
+    (session--far-busy! session #t)
+    (agent-read-later (source-agent source) `((find . ,(far-words far)) (in . all) (limit . 1024) ,@(if (far-kind far) `((kind . ,(far-kind far))) '()) ,@on)
+                      (lambda (page)
+                        (set! session--now session) (session--far-busy! session #f)
+                        (cond ((not (eq? far (session--far session))) (when (session--far session) (session--find-on! (session--far session) '())))
+                              ((eq? page 'stale) (session--far! session #f))      ; replaced while it was searched: the view asks again
+                              ((not (vector? page)) (far-state! far 'unable))
+                              (else (session--found! source far page)))
+                        (session--tell! #f)))))
+(define (session--found! source far page)
+  (let ((rows (map (lambda (h) (hash-table-set! (far-lines far) (agent-entry-id (vector-ref h 0)) (vector-ref h 1)) (vector-ref h 0)) (vector->list (vector-ref page 2)))) (next (vector-ref page 4)))
+    (far-starts! far (delete-duplicates (append (map (lambda (r) (source-start-of source r)) rows) (far-starts far))))
+    (far-until! far (vector-ref page 5))
+    (if (and next (vector-ref page 3)) (session--find-on! far `((after . ,next) (revision . ,(vector-ref page 0)))) (far-state! far 'done))
+    (session--read-more source)))
+;; The line of N that FAR has, or #f.
+(define (far-line far n)
+  (let ((line (lambda (id) (hash-table-ref/default (far-lines far) id #f))))
+    (and (sn-row n) (or (any (lambda (r) (line (agent-entry-id r))) (sn-rows n)) (and (sn-is? n 'helper) (line (sn-entry-id n)))))))
+(define (session--far-missing source)         ; prompts with something found that are not here yet
+  (let ((far (and (string=? (source-name source) "") (session--far (source-session source)))))
+    (if (and far (pair? (far-starts far))) (filter (lambda (s) (memv s (far-starts far))) (source-missing source)) '())))
+;; What a search for FAR still waits for, in words, or #f; without one all of the session is read.
+(define (session-to-come far)
+  (define (reading count) (and (> count 0) (string-append "still reading " (count-of count "prompt" "prompts"))))
+  (cond ((or (not far) (eq? (far-state far) 'unable)) (reading (session-read-all!)))
+        ((eq? (far-state far) 'done) (reading (length (session--far-missing (session--main-source)))))
+        ((far-until far) => (lambda (at) (string-append "searched up to " (clock at))))
+        (else "searching")))
 (define (session--held source) (apply + (map (lambda (r) (+ 1 (- (cdr r) (car r)))) (source-ranges source))))
 (define (session--read-more source)
-  (let ((start (and (not (source-busy? source)) (< (session--held source) (if (string=? (source-name source) "") (session--most session--now) 1000)) (let ((missing (source-missing source))) (and (pair? missing) (last missing))))))
+  (let ((start (and (not (source-busy? source))
+                    (let* ((found (session--far-missing source))
+                           (missing (cond ((pair? found) found) ((< (session--held source) (if (string=? (source-name source) "") (session--most session--now) 1000)) (source-missing source)) (else '()))))
+                      (and (pair? missing) (last missing))))))
     (when start (session--read-part source start (lambda () (session--read-more source))))))
 
 ;;;; Opening a session, and going on with it
 (define sessions '())
 (define (session-for agent told)              ; the session of AGENT, read now as far as its prompts; it is the one that is meant from here on
   (or (find (lambda (m) (and (agent-same? (session-main-agent m) agent) (begin (set! session--now m) #t))) sessions)
-      (let* ((m (session--make agent #f '#() (make-string-hash-table) '() 1 0 session--background '() 0 '() 0 #f "" #f #f told)) (before session--now))
+      (let* ((m (session--make agent #f '#() (make-string-hash-table) '() 1 0 session--background '() 0 '() 0 #f "" #f #f told #f #f)) (before session--now))
         (set! session--now m)
         (let ((source (source--make "" agent m #f (make-equal-hash-table) (make-equal-hash-table) '() '() '() (make-equal-hash-table) #f 0 #f #f #f)) (done? #f))
           (session--sources! m (list source))

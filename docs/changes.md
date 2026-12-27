@@ -7,6 +7,8 @@
 - A light runs over the row the agent is at, slowly while it works and quickly when something just happened. In a long thought the open
   prompt ends with `At work`, so it is told from an agent that is gone. A helper stands on a branch, and its sign breathes while it
   works. `M` stops the motion, as in the list.
+- `/` finds every word of a session, also deep in a long output, and reads only the prompts with something in them. It needs
+  Workbench 0.2.47.
 - What a harness tells the model before your first prompt stands in the list only where everything is shown.
 
 ## 0.37.0

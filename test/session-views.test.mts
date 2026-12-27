@@ -157,6 +157,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(old.E.current.name, /^\*Agent Page work/); assert.deepEqual(old.shown().length, 1);
   });
 
+  test(`${mode}: a search looks in every word, and reads only the prompts with something in them`, async t => {
+    const day = (everyWord: boolean) => (tree: FakeTree) => {
+      tree.everyWord = everyWord;
+      for (let i = 1; i <= 90; i++) { tree.you(`Prompt ${i}`); for (let j = 1; j <= 60; j++) tree.tool('Bash', `call ${i} ${j}`, i === 7 && j === 9 ? `${'x\n'.repeat(9000)}a pinecone lay there\n${'y\n'.repeat(9000)}` : 'ok'); tree.says(`Done ${i}`); }
+    };
+    const s = await open(t, mode, day(true)), request = s.owner.request; let pages = 0, searches = 0;
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=')) pages++; if (a[1].includes('in=all')) searches++; return request(...a); };
+    await s.press('/', ...'pinecone', 'RET');
+    assert.match(s.text(), /^\/ pinecone · 1 of \d+ entries, under 1 prompt/); assert.match(s.text(), /call 7 9|a pinecone lay there/); assert.ok(pages <= 2, `${pages} pages`); assert.ok(searches <= 8, `${searches} searches`);
+    await s.press('ESC', '/', ...'nowhere', 'RET'); assert.match(s.buffer('Session').text, /nothing matches/); assert.ok(pages <= 2, 'and what is not there needs no reading');
+    const old = await open(t, mode, day(false)); await old.press('/', ...'Done 3', 'RET'); for (let i = 0; i < 9; i++) await old.settle();
+    assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here');
+  });
+
   test(`${mode}: of a long session only the prompts are read at first, and what is in one when it is opened`, async t => {
     const s = await open(t, mode, tree => { for (let p = 0; p < 90; p++) { tree.you(`Prompt ${p}`); for (let i = 0; i < 20; i++) { tree.says(`Step ${i}`); tree.tool('Bash', `run ${p} ${i}`, 'ok'); } tree.says(`Answer ${p}`); } });
     const read = () => Number(s.L.evalText('(vector-length (session-order))'));

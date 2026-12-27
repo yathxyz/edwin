@@ -94,6 +94,10 @@ While the agent works, a light runs slowly over the row it is at, and quickly wh
 the open prompt ends with `At work`. A helper stands on a branch: its sign breathes while it works, and each event sends a light up
 the branch. When nothing of this moves, Workbench has not heard that the agent works. `M` stops all motion.
 
+`/` looks in every word, also in output that is too long for the list, and reads only the prompts with something in them. While it is
+not done, the first line says how far it is. This needs Workbench 0.2.47; with an older one the whole session is read first, and what
+an output says after its beginning is not found.
+
 Whether there are two panes and what stands beside the list is kept for the next session and the next start. To have it always the same,
 set it in `init.scm`: `(define session-panes 1)`, `(define session-beside 'time)` (`'entry`, `'time` or `'context`).
 

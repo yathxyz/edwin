@@ -46,7 +46,7 @@ function pageOf(page: Wire, a: Agent): SchemeValue {
   if (page.stale === true) return intern('stale');
   const nodes = (xs: unknown) => objects(xs).map(n => node(n, a.id));
   if (Array.isArray(page.hits)) return [text(page.revision), number(page.total), objects(page.hits).filter(h => object(h.node)).map(h =>
-    [node(h.node as Wire, a.id), line(h.line), object(h.turn) ? some(h.turn.summary) : false]), page.more === true];
+    [node(h.node as Wire, a.id), line(h.line), object(h.turn) ? some(h.turn.summary) : false]), page.more === true, number(page.next), number(page.until)];
   const head = object(page.agent) ? page.agent : {};
   const trail = objects(head.trail).filter(s => typeof s.observed === 'string').map(s => new L.Pair(line(s.name), agent(s.observed as string, typeof s.agent === 'string' ? s.agent : undefined, line(s.name))));
   return [text(page.revision), number(page.total), number(page.target), nodes(page.nodes), nodes(page.ancestors),
@@ -107,7 +107,7 @@ async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
   return [r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
 }
 const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL HARNESS CAN DID LACKS) RESET? NOTICE), TRAIL a list of (NAME . AGENT), CAN of (WHAT . #t or why not), LACKS of (WHAT . WHY)';
-Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
+Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE? NEXT UNTIL), each hit #(NODE LINE TURN); with in all it looks in every word, NEXT goes into after for the rest, and UNTIL is the time it came to when that took too long. stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
   const a = agentOf(x); return later(() => read(a, q), fn);

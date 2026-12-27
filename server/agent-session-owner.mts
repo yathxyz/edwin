@@ -92,7 +92,7 @@ const TREE_FIELDS: Record<string, RegExp> = {
   agent: /^[A-Za-z0-9_-]{1,128}$/, around: NUMBER, node: /^[^\x00-\x1f\x7f]{1,600}$/, children: NUMBER, after: NUMBER, context: NUMBER,
   jump: /^(?:first|last|message|question|error|edit)$/, from: NUMBER, direction: /^(?:next|prev)$/,
   since: REVISION, body: NUMBER, raw: NUMBER, revision: REVISION, offset: NUMBER,
-  limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/,
+  limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/, in: /^all$/,
   entry: NUMBER, field: /^(?:text|output)$/,
 };
 const TREE_BODY = 4 * 1024 * 1024;

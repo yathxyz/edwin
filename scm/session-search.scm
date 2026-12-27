@@ -45,13 +45,20 @@
                 (string=? (sn-text (last (sn-children (last (sn-children n))))) (sn-says-back c))) "")
           (else (sn-says-back c))))
   (let ((c (if (sn-is? n 'helper) (sn-parent n) n)))
-    (ss-kept s 'told (sn-key n) #f (+ (sn-tick c) (sn-tick n))
-             (lambda () (if (sn-is? c 'call) (append (search-first--given c) (search-first--lines (output c) 'session-out)) '())))))
+    (let ((far (search-first--far-line s n)))
+      (ss-kept s 'told (sn-key n) far (+ (sn-tick c) (sn-tick n))
+               (lambda ()
+                 (let ((all (if (sn-is? c 'call) (append (search-first--given c) (search-first--lines (output c) 'session-out)) '())))
+                   ;; Workbench knows a line that is not here.
+                   (if (or (not far) (string=? far "") (any (lambda (l) (string-search-forward (string-downcase (string-trim far)) (cadr l) 0)) all)) all
+                       (append all (search-first--lines (string-append "… " far) 'session-out)))))))))
+(define (search-first--far-line s n) (let ((far (ss-local s 'far))) (and far (far-line far n))))
 (define (search-first--says s n)
-  (ss-kept s 'says (sn-key n) #f (+ (sn-tick n) (sn-tick (or (sn-parent n) n)))
+  (ss-kept s 'says (sn-key n) (search-first--far-line s n) (+ (sn-tick n) (sn-tick (or (sn-parent n) n)))
            (lambda () (string-append (string-downcase (string-append (if (sn-is? n 'call 'helper 'note) (string-append (sn-tool n) " ") "") (search-first--text n))) "\n"
                                      (if (sn-is? n 'turn) (string-downcase (or (sn-answer n) "")) "")
-                                     (string-join (map cadr (search-first--told s n)) "\n")))))
+                                     (string-join (map cadr (search-first--told s n)) "\n")
+                                     (if (search-first--far-line s n) (string-append "\n" (string-downcase (far-words (ss-local s 'far)))) "")))))
 
 ;;;; The query: words, WORD:VALUE filters, and - for what must not be
 (define search-first--kinds
@@ -101,12 +108,23 @@
 (define (search-first--words s) (search-first--values (search-first--terms (ss-query s)) 'word))
 ;; The engine may have changed the query too (ESC, going back).
 (define (search-first--sync! s)
-  (when (search-first--asks? s) (ss-local! s 'to-come (session-read-all!)))
-  (unless (equal? (ss-local s 'asked) (ss-query s))
-    (ss-local! s 'asked (ss-query s))
-    (ss-local! s 'found (if (search-first--asks? s) (search-first--match s (ss-query s)) '())))
+  (let ((far (and (search-first--asks? s) (search-first--far! s))))
+    (ss-local! s 'far far)
+    (ss-local! s 'to-come (and (search-first--asks? s) (session-to-come far)))
+    (let ((asked (cons (ss-query s) (if far (hash-table-count (far-lines far)) 0))))
+      (unless (equal? (ss-local s 'asked) asked)
+        (ss-local! s 'asked asked) (ss-local! s 'plain #f)
+        (ss-local! s 'found (if (search-first--asks? s) (search-first--match s (ss-query s)) '())))))
   (ss-hits! s (ss-local s 'found))
   (ss-local! s 'hit #f))                 ; the lines found are shown here, so the engine adds none
+;; What Workbench finds for the query, or #f when it cannot look for that: then all is read here.
+(define (search-first--far! s)
+  (let* ((terms (search-first--terms (ss-query s))) (words (filter (lambda (t) (eq? (car t) 'word)) terms)) (asked (string-join (map (lambda (t) (string-append (if (cadr t) "-" "") (cddr t))) words) " "))
+         (kinds (search-first--values terms 'kind 'state)) (one (and (pair? kinds) (null? (cdr kinds)) (car kinds))) (kind (cond ((eq? one search-first--failed?) 'error) ((eq? one session--edit?) 'edit) (else #f))))
+    ;; Workbench knows neither the words Edwin has for what a call does nor the + before a changed line, and takes - before a sign as it is.
+    (define (same? t) (if (cadr t) (regexp-match (regexp "^[\\p{L}\\p{N}_]") (cddr t)) (not (or (string-prefix? "+" (cddr t)) (any (lambda (d) (string=? (string-downcase (cdr d)) (cddr t))) (append session--deeds session--notes))))))
+    (and (or (any (lambda (t) (not (cadr t))) words) kind) (every same? words) (<= (length words) 8) (<= (string-length asked) 50)
+         (session-find! asked kind))))
 
 ;; The hits that are laid out: when there are very many, those about the one gone to, which stay while it is among them.
 ;; #(HITS FIRST END), of the vector HITS those from FIRST up to END.
@@ -320,12 +338,11 @@
     (cond ((null? cs) (reverse (if (null? line) out (cons line out))))
           ((and (pair? line) (> (+ (pieces-width line) (pieces-width (car cs))) width)) (loop cs '() (cons line out)))
           (else (loop (cdr cs) (append line (car cs)) out)))))
-(define (search-first--to-come s) (string-append "still reading " (count-of (ss-local s 'to-come) "prompt" "prompts")))
 (define (search-first--count s)
   (let* ((hits (ss-hits s)) (all (length (search-first--countable s))) (entries (- all (length (filter search-first--prompt? (vector->list (session-order)))))))
     (cond ((not (search-first--asks? s)) (format #f "your prompts, each with its last answer · ~a entries between" entries))
-          ((null? hits) (if (> (ss-local s 'to-come 0) 0) (string-append "nothing so far, " (search-first--to-come s)) "nothing matches"))
-          (else (format #f "~a~a of ~a entries~a, under ~a" (if (> (ss-local s 'to-come 0) 0) (string-append (search-first--to-come s) " · ") "") (length hits) all (if (search-first--many? s) ", a line each" "")
+          ((null? hits) (if (ss-local s 'to-come) (string-append "nothing so far, " (ss-local s 'to-come)) "nothing matches"))
+          (else (format #f "~a~a of ~a entries~a, under ~a" (if (ss-local s 'to-come) (string-append (ss-local s 'to-come) " · ") "") (length hits) all (if (search-first--many? s) ", a line each" "")
                         (count-of (length (sn-distinct (filter-map (lambda (n) (if (search-first--prompt? n) n (sn-up n 'turn))) hits))) "prompt" "prompts"))))))
 (define (search-first--facet s f)
   (let* ((tokens (search-first--tokens (ss-query s))) (on? (member (caddr f) tokens))
