@@ -145,6 +145,10 @@ test('(thread-run (lambda () (+ 1 2))) is a future whose value is 3', async () =
   assert.equal(ed.eval('(future-error f1)'), false);
 });
 
+test('a thread is given what a let* bound before and after a lambda in it', async () => {
+  assert.equal(await ed.eval('(let* ((a 1) (f (lambda () a)) (b 2)) (thread-run (lambda () (+ a b))))'), 3);
+});
+
 test('equal hash tables retain their key comparison in both directions across a worker', async () => {
   await ed.eval(`(define table-future
     (let ((h (make-equal-hash-table)))

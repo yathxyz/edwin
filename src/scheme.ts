@@ -30,8 +30,8 @@ type SchGNode = SchDNode | SchYNode;
 type SchId = Sym | Alias;
 type SchRepeats = Map<SchemeValue, SchId[]>;
 type SchRule = [pattern: SchemeValue, template: SchemeValue, repeats?: SchRepeats];
-interface SchRulesMacro { kind: 'rules'; marker?: SchId; literals: Set<SchemeValue>; rules: SchRule[]; scope: Scope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
-interface SchProcMacro { kind: 'proc'; proc: SchemeValue; lazy?: SchNode; src?: SchemeValue; loc?: SchemePlainLoc }
+interface SchRulesMacro { kind: 'rules'; marker?: SchId; literals: Set<SchemeValue>; rules: SchRule[]; scope: Scope | null; src?: SchemeValue; loc?: SchemePlainLoc }
+interface SchProcMacro { kind: 'proc'; proc: SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc }
 type SchMacro = SchRulesMacro | SchProcMacro;
 type SchLookup = { macro: SchMacro; at: Scope } | { macro?: undefined; depth: number; index: number; at: Scope };
 type SchJsHandler = (c: SchemeValue, continuable: boolean) => SchemeValue;
@@ -164,7 +164,11 @@ class LiveTailCall {
 /* A first-class environment: a compile-time scope and the runtime frame that matches it.
    The global environment has neither. */
 interface Environment { scope: Scope | null; frame: SchFrame | null }
-class Environment { constructor(scope: Scope | null, frame: SchFrame | null) { this.scope = scope; this.frame = frame; } }
+class Environment {
+  constructor(scope: Scope | null, frame: SchFrame | null) { this.scope = scope; this.frame = frame; }
+  /* The names to evaluate in, with those defined in this very environment. */
+  view() { return this.scope && frameView(this.scope, this.frame); }
+}
 const GLOBAL_ENV = new Environment(null, null);
 /* A textual port. Output ports send text to SINK (a function) or collect it in CHUNKS; input
    ports read TEXT from POS. */
@@ -1239,24 +1243,59 @@ interface Scope { parent: Scope | null; level: number; names: Map<SchemeValue, n
 class Scope {
   // A child frame, promise or first-class environment can keep this lexical frame after return.
   frameMayEscape = false;
-  // For a let* (see letStar): the names bound before in the same frame, and the scope that counts the slots of the frame.
+  // A syntax-rules macro finds its names here whenever it is used: it keeps this scope, but no frame.
+  hasRules = false;
+  // The names bound before in the same frame (see letStar and stepScope), and the scope that counts the slots of the frame.
   before: Scope | null = null;
   whole: Scope = this;
+  // The one frame whose names these are (see frameView).
+  frame: SchFrame | null = null;
   constructor(parent: Scope | null, names: Iterable<SchemeValue>) {
     this.parent = parent; if (parent) parent.frameMayEscape = true;
     this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null;
     let k = 1; for (const n of names) this.names.set(checkId(n), k++); this.size = k; if (scan) scan.scopes.add(this);
   }
-  add(name: SchemeValue) { checkId(name); const k = this.whole.size++; this.names.set(name, k); return k; }
-  /* The slot of NAME in this frame. */
-  slot(name: SchemeValue) { for (let v: Scope | null = this; v; v = v.before) { const k = v.names.get(name); if (k !== undefined) return k; } }
+  /* Bind NAME, also where it was a macro. A frame that exists already grows alone, not with every call. */
+  add(name: SchemeValue) {
+    checkId(name);
+    const { frame, whole } = this, k = frame ? Math.max(frame.length, whole.size) : whole.size++;
+    if (frame) frame.length = k + 1;
+    this.macros?.delete(name); this.names.set(name, k);
+    return k;
+  }
+  /* The slot of NAME in this frame, unless a macro of that name is newer. */
+  slot(name: SchemeValue) {
+    for (let v: Scope | null = this; v && !v.macros?.has(name); v = v.before) { const k = v.names.get(name); if (k !== undefined) return k; }
+  }
 }
+/* What an environment defines while the program runs is a name of that one frame, not of the procedure. So code evaluated in
+   an environment gets a copy of SCOPE for FRAME, the same one for all environments with these two. Made only when it is
+   used: a stop of the debugger need not look at every scope around it. */
+const frameViews = new WeakMap<SchFrame, Map<Scope, Scope>>();
+function frameView(scope: Scope, frame: SchFrame | null): Scope {
+  if (!frame || scope.frame === frame) return scope;
+  let views = frameViews.get(frame);
+  if (!views) frameViews.set(frame, views = new Map());
+  const before = scope.before && frameView(scope.before, frame), old = views.get(scope);
+  if (old) return old;
+  const outer = frame[0] as SchFrame | null, parent = scope.parent && frameView(scope.parent, outer);
+  // Nothing was bound since the last stop: this is still what that stop shows.
+  if (before && before.parent === parent && !scope.names.size && !scope.macros) { views.set(scope, before); return before; }
+  const at = new Scope(parent, []);
+  views.set(scope, at);
+  at.names = new Map(scope.names); at.before = before; at.whole = scope.whole; at.frame = frame;
+  // A macro of this frame sees what is defined in the frame.
+  if (scope.macros) at.macros = new Map(Array.from(scope.macros, ([id, m]) => [id, m.kind === 'rules' && m.scope
+    ? { ...m, scope: frameView(m.scope, m.scope.level === scope.level ? frame : outer) } : m]));
+  return at;
+}
+/* What ID is in SCOPE. AT is the whole scope of its frame, one of the parents of SCOPE, not the earlier part that has the name. */
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
   for (let s = scope; s; s = s.parent, depth++) {
     for (let v: Scope | null = s; v; v = v.before) {
-      if (v.macros && v.macros.has(id)) return { macro: v.macros.get(id)!, at: v };
-      const k = v.names.get(id); if (k !== undefined) return { depth, index: k, at: v };
+      if (v.macros && v.macros.has(id)) return { macro: v.macros.get(id)!, at: s };
+      const k = v.names.get(id); if (k !== undefined) return { depth, index: k, at: s };
     }
   }
   if (id instanceof Alias && !id.top && id.binding) {
@@ -1279,7 +1318,7 @@ function letStar<N>(form: SchemeValue, scope: Scope | null, compile: (init: Sche
   let inner = first;
   const steps = arr(form).map((b): [number, N] => {
     const [id, init] = b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false], node = compile(init, inner);
-    if (inner.frameMayEscape) { const before = inner; inner = new Scope(scope, []); inner.before = before; inner.whole = first; }
+    if (inner.frameMayEscape || inner.hasRules) { const before = inner; inner = new Scope(scope, []); inner.before = before; inner.whole = first; }
     return [inner.add(id), node];
   });
   return { first, inner, steps };
@@ -1467,7 +1506,7 @@ function parseRules(spec: SchemeValue, scope: Scope | null): SchRulesMacro {
   if (!(isId(parts[0]) && baseName(parts[0]) === S['syntax-rules'])) throw new SchemeError('syntax-error', 'define-syntax expects syntax-rules');
   const marker = isId(parts[1]) ? parts[1] : undefined, i = marker ? 2 : 1;
   const m: SchRulesMacro = { kind: 'rules', marker, literals: new Set(arr(parts[i])), rules: [], scope };
-  if (scope) scope.frameMayEscape = true;
+  if (scope) scope.hasRules = true;
   for (let j = i + 1; j < parts.length; j++) {
     const [pattern, template] = arr(parts[j]);
     m.rules.push(prepareRule(pattern, template, m));
@@ -1554,7 +1593,7 @@ function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
 function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro) {
   if (!isId(id)) throw new SchemeError('syntax-error', 'Expected a macro name');
   if (scope) {
-    (scope.macros ??= new Map()).set(id, m); scope.frameMayEscape = true;
+    (scope.macros ??= new Map()).set(id, m);
     if (livePass) (livePass.recipe.localMacros ??= new WeakMap()).set(x, m);
   } else {
     m.loc = sourceLocation(x) ?? undefined;
@@ -1565,8 +1604,14 @@ function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro
 function replayMacro(x: Pair, scope: Scope | null, id: SchemeValue): boolean {
   if (!livePass?.replay) return false;
   const m = scope && livePass.recipe.localMacros?.get(x);
-  if (m) { (scope!.macros ??= new Map()).set(id, m.kind === 'rules' ? { ...m, scope } : m); scope!.frameMayEscape = true; }
+  if (m) { (scope!.macros ??= new Map()).set(id, m.kind === 'rules' ? { ...m, scope } : m); scope!.hasRules = true; }
   return true;
+}
+
+/* The procedure of a macro from its expression, which runs while the body around it compiles, before that has a frame. What
+   the expression defines is in a frame of its own: a live replay does not compile it again, and must find the same slots. */
+function transformer(scope: Scope | null, run: (own: Scope | null, frame: SchFrame | null) => SchemeValue): SchProcMacro {
+  return { kind: 'proc', proc: run(scope && new Scope(scope, []), scope && [null]) };
 }
 
 const K = (v: SchemeValue): SchNode => () => v;
@@ -1755,16 +1800,10 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       // publishing the frame, so a matching nonzero size leaves only the arguments to refresh.
       if (e.proc === f && e.scratchSize === size) {
         frame = e.frame!; frame[1] = a; frame[2] = b; frame[3] = c;
-      } else if (size === n + 1) {
+      } else {
         frame = e.scratchSize ? e.frame! : (e.frame = new Array(4));
         frame[0] = env; frame[1] = a; frame[2] = b; frame[3] = c;
         e.scratchSize = size; e.proc = f;
-      } else {
-        // A definition in a previously inspected environment can have grown this scope.
-        e.frame = frame = new Array(size); e.scratchSize = 0; frame[0] = env; e.proc = f;
-        if (n > 0) frame[1] = a;
-        if (n > 1) frame[2] = b;
-        if (n > 2) frame[3] = c;
       }
       e.loc = site; sp = t + 1;
       const r = run(frame); sp = t; return r;
@@ -2060,8 +2099,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         const id = a[0], spec = a[1];
         let m: SchMacro;
         if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = definedRules(x, spec, scope);
-        else { const pc = comp(spec, scope, false); m = { kind: 'proc', proc: null, lazy: pc }; }
-        if (m.lazy) m.proc = m.lazy(null);
+        else m = transformer(scope, (own, frame) => comp(spec, own, false)(frame));
         installMacro(x, scope, id, m);
         return K(baseName(id));
       }
@@ -2074,9 +2112,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       need(2);
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
-      const lam = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, pairLocation(x)) : comp(a[1], scope, false);
-      const proc = lam(null);
-      const m: SchProcMacro = { kind: 'proc', proc };
+      const m = transformer(scope, (own, frame) => (target instanceof Pair
+        ? makeLambda(target.cdr, (x.cdr as Pair).cdr, own, baseName(nameId as SchId).name, pairLocation(x)) : comp(a[1], own, false))(frame));
       installMacro(x, scope, nameId, m);
       return K(baseName(nameId));
     }
@@ -2266,8 +2303,10 @@ function* debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bo
     includeAliases = true): Generator<[string, SchemeValue], boolean> {
   const seen = new Set<string>();
   let scopes = 64, slots = 256;
-  for (let s = scope, values = frame; s && values; values = s.before ? values : values[0] as SchFrame | null, s = s.before ?? s.parent) {
+  // OF is the whole scope of VALUES, S the part of it whose names come next: with those that an environment defined there.
+  for (let of = scope, s = scope, values = frame; s && values; s = s.before ?? (values = values[0] as SchFrame | null, of = of!.parent)) {
     if (bounded && !scopes--) return true;
+    s = frameViews.get(values)?.get(s as Scope) ?? s;
     const names = s.names, count = names.size;
     if (!count) continue;
     const entries = names[Symbol.iterator]();
@@ -2353,15 +2392,15 @@ function* pauseLive(stepper: Stepper, reason: SchemeStopReason, loc: SrcLoc | nu
   finally { stepT0 = performance.now(); }
   checkInterrupt();
 }
-/* Subsequent let* initializers extend the same compile-time scope after this source site. */
-const stepScopes = new WeakMap<Scope, Scope>();
+/* What SCOPE binds up to this source site. The names and macros that follow are new ones of SCOPE, which finds these before
+   them: a stop does not see what comes later, and what is defined at the stop is seen later. */
 function stepScope(scope: Scope | null): Scope | null {
   if (!scope) return null;
-  const parent = stepScope(scope.parent), old = stepScopes.get(scope);
-  if (old && old.size === scope.whole.size && old.parent === parent && old.macros === scope.macros) return old;
+  const parent = stepScope(scope.parent), before = scope.before;
+  if (before && before.parent === parent && !scope.names.size && !scope.macros) return before;
   const at = new Scope(parent, []);
-  at.names = new Map(scope.names); at.size = scope.whole.size; at.macros = scope.macros; at.before = scope.before; at.whole = scope.whole;
-  stepScopes.set(scope, at);
+  at.names = scope.names; at.macros = scope.macros; at.before = before; at.whole = scope.whole; at.frame = scope.frame;
+  scope.names = new Map(); scope.macros = null; scope.before = at;
   return at;
 }
 function stepNode(run: SchGNode, loc: SrcLoc, scope: Scope | null): SchYNode {
@@ -3060,8 +3099,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         if (replayMacro(x, scope, id)) return D1(K(baseName(id)));
         let m: SchMacro;
         if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = definedRules(x, spec, scope);
-        else { const pc = compG(spec, scope, false); m = { kind: 'proc', proc: null, lazy: env => syncNode(pc, env) }; }
-        if (m.lazy) m.proc = m.lazy(null);
+        else m = transformer(scope, (own, frame) => syncNode(compG(spec, own, false), frame));
         installMacro(x, scope, id, m);
         return D1(K(baseName(id)));
       }
@@ -3076,8 +3114,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
       if (replayMacro(x, scope, nameId)) return D1(K(baseName(nameId)));
-      const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, pairLocation(x), true)(null) : syncNode(compG(a[1], scope, false), null);
-      const m: SchProcMacro = { kind: 'proc', proc };
+      const m = transformer(scope, (own, frame) => target instanceof Pair
+        ? makeLambda(target.cdr, (x.cdr as Pair).cdr, own, baseName(nameId as SchId).name, pairLocation(x), true)(frame) : syncNode(compG(a[1], own, false), frame));
       installMacro(x, scope, nameId, m);
       return D1(K(baseName(nameId)));
     }
@@ -3280,13 +3318,13 @@ function evalIn(form: SchemeValue, env?: SchemeValue): SchemeValue {
   if (env === undefined || env === null || env === GLOBAL_ENV) return evalForm(form);
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'eval');
   const s = sp;
-  try { const c = compiled(() => body(new Pair(form, NIL), env.scope, false)); return c(env.frame); } catch (e) { return unwound(e, s); }
+  try { const c = compiled(() => body(new Pair(form, NIL), env.view(), false)); return c(env.frame); } catch (e) { return unwound(e, s); }
 }
 /* The same as generators, for a thread (generator mode). */
 function compileEvalG(form: SchemeValue, env?: Environment) {
   const stepper = activeStepper(), cooperative = !!TS.liveEvaluation || tracedNames.size > 0 || !GEN && TS.canSuspend;
   const instrument = !!stepper && stepper.mode !== 'continue';
-  const build = () => compiled(() => env ? bodyG(new Pair(form, NIL), env.scope, false) : compG(form, null, false));
+  const build = () => compiled(() => env ? bodyG(new Pair(form, NIL), env.view(), false) : compG(form, null, false));
   if (!cooperative) return build();
   const pass: LivePass = { recipe: {}, replay: false, cooperative, instrument };
   const run = withLivePass(pass, build);
@@ -4169,13 +4207,13 @@ D('nearest-repl/environment', '', 'The global environment.', () => GLOBAL_ENV);
 D('make-environment', '[parent]', 'A new empty environment inside PARENT (default the global one); eval\'s definitions in it stay in it.', ([p]) => {
   const parent = p === undefined || p === false ? GLOBAL_ENV : p;
   if (!(parent instanceof Environment)) throw typeErr('environment', parent, 'make-environment');
-  return new Environment(new Scope(parent.scope, []), [parent.frame]);
+  return new Environment(new Scope(parent.view(), []), [parent.frame]);
 });
 D('eval', 'expr [env]', 'Evaluate EXPR in ENV (default the global environment).', ([x, env]) => evalIn(x, env));
 /* The slot of SYM in ENV: [frame, index], or null when it is not bound locally. */
 function envSlot(env: SchemeValue, s: SchemeValue): [SchFrame, number] | null {
   if (!(env instanceof Environment)) throw typeErr('environment', env, 'environment');
-  const r = env.scope ? lookup(env.scope, s) : null;
+  const r = lookup(env.view(), s);
   if (!r || r.macro) return null;
   let e = env.frame; for (let d = 0; d < r.depth; d++) e = e![0] as SchFrame;
   return [e!, r.index];
@@ -4184,7 +4222,7 @@ D('environment-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) 
 D('symbol-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) => { sym(s, 'symbol-bound?'); const sl = e instanceof Environment ? envSlot(e, s) : null; return sl ? true : isBound((s as Sym).name); });
 D('environment-lookup', 'env symbol', 'The value of SYMBOL in ENV.', ([e, s]) => { sym(s, 'environment-lookup'); const sl = envSlot(e, s); if (sl) { const v = sl[0][sl[1]]; if (v === undefined) throw new SchemeError('unbound-variable', 'Unassigned variable: ' + (s as Sym).name, [s]); return v; } return gref((s as Sym).name); });
 D('environment-assign!', 'env symbol value', 'Set SYMBOL in ENV.', ([e, s, v]) => { sym(s, 'environment-assign!'); const sl = envSlot(e, s); if (sl) sl[0][sl[1]] = v; else gset((s as Sym).name, v); return UNSPEC; });
-D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); if (!e.scope) { gdef((s as Sym).name, v); return s; } let k = e.scope.slot(s); if (k === undefined) k = e.scope.add(s as Sym); e.frame![k] = v; return s; });
+D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); const scope = e.view(); if (!scope) { gdef((s as Sym).name, v); return s; } e.frame![scope.slot(s) ?? scope.add(s)] = v; return s; });
 
 /* Features and loading. Only a native desktop host installs hooks.modules. */
 const featureList: SchemeValue[] = [];

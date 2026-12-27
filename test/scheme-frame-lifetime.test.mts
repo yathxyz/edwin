@@ -127,3 +127,11 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual([a.frame[1], b.frame[1], c.frame[1]], [51, 19, 102]);
   });
 }
+
+test('a local syntax-rules macro costs a small procedure no frame of its own for each call', () => {
+  const S = loadScheme('direct');
+  S.evalString(`(define (plain x) (define-syntax twice (syntax-rules () ((_ e) (* 2 e)))) (twice x))
+    (define (kept x) (define-syntax later (syntax-rules () ((_ e) (lambda () e)))) (later x))`);
+  assert.equal(S.evalString('(+ (plain 3) ((kept 4)))'), 10);
+  assert.deepEqual(['plain', 'kept'].map(name => S.gref(name).scope.frameMayEscape), [false, true]);
+});
