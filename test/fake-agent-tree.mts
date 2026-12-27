@@ -88,7 +88,7 @@ export class FakeTree {
   node(id: number): Row { return id >= WORKERS ? this.workers[id - WORKERS] : this.rows[id - 1]; }
   private wire(r: Row): Json {
     const cut = (most: number) => (r.says.length > most ? r.says.slice(0, most - 1) + '…' : r.says), summary = cut(SUMMARY).replace(/\s+/g, ' '), text = cut(TEXT), { full, says, tick: _, entry: _entry, ...rest } = r;
-    const row: Json = this.old ? rest : { ...rest, size: full.length, ...(r.kind === 'turn' || r.note === 'task' ? { did: this.did(r) } : {}) };
+    const row: Json = this.old ? rest : { ...rest, size: full.length + (r.kind === 'tool' ? this.rows.reduce((sum, x) => sum + (x.kind === 'result' && x.parent === r.id ? x.full.length : 0), 0) : 0), ...(r.kind === 'turn' || r.note === 'task' ? { did: this.did(r) } : {}) };
     return { ...row, summary, body: !this.notice && (summary !== says || says !== full), question: r.kind === 'turn',
       ...(text !== summary && (r.kind === 'turn' || r.kind === 'message' || r.parent === null) ? { text } : {}) };
   }
