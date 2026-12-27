@@ -57,7 +57,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(s.text(), /^■ Read and searched 1\.6k \(\d+%\) {3}■ Commands, other tools \d+ \(\d+%\) {3}■ Said and thought \d+ \(\d+%\)/m);
     assert.deepEqual(s.rows().map(l => l.replace(/^[^▸]*/, '')).slice(0, 4), ['▸ What does the page do?', '▸ big: Read page.ts', '▸ Make the header smaller  ✗ 1 failed', '▸ big: ✗ Run npm test']);
     assert.match(s.rows()[0], /^ *1\.7k +\d\d% █\S* *▸/); assert.match(s.rows().at(-1)!, /^ *2\.3k {2}Your next prompt goes here ─+$/);
-    await s.go('npm test'); await s.press('TAB'); assert.match(s.text(), /\$ npm test\n +Error: header is too tall\n +more words/, 'a call opens to what it was given and what went wrong');
+    await s.go('npm test'); await s.press('TAB'); assert.match(s.text(), /Run npm test\n +Error: header is too tall\n +more words/, 'a call opens to what it was given and what went wrong');
     await s.press('S'); assert.match(s.text(), /The biggest first/); assert.match(s.rows()[0], /Read page\.ts$/); assert.match(s.here(), /✗ Run npm test$/, 'point stays');
     assert.match(s.text(), /^All in the order of time: S$/m);
     await s.press('S'); assert.match(s.text(), /By time/); assert.match(s.here(), /✗ Run npm test$/);
@@ -66,7 +66,7 @@ for (const mode of ['direct', 'gen'] as const) {
   });
 
   test(`${mode}: a compaction replaces what was before it, with its tokens where they are known`, async t => {
-    const s = await open(t, mode, tree => { work(tree); compact(tree, { tokens: [180400, 12300] }); tree.says('Now the footer.'); tree.tool('Bash', 'sleep 100'); tree.facts = { tokens: { input: 51234, output: 700 } }; }, 60);
+    const s = await open(t, mode, tree => { work(tree); compact(tree, { tokens: [180400, 12300] }); tree.says('Now the footer.'); tree.tool('Bash', 'sleep 100 && echo *one* and *two* and three and then the end'); tree.facts = { tokens: { input: 51234, output: 700 } }; }, 60);
     await s.press(CONTEXT);
     for (const l of s.text().split('\n')) assert.ok(s.Ed.display.strWidth(l) <= 60, l);
     assert.match(s.text().replace(/\n(?=\S)/g, ' '), /^\d+ characters are sent with your next prompt 51k tokens went in for the last answer here, the agent’s instructions and tools among them\./);
@@ -75,6 +75,7 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.go('Compacted, not'); await s.press('TAB'); assert.match(s.text(), /^ *1\.7k +▸ What does the page do\?$/m, 'its size, and no bar');
     await s.go('Compacted: its'); await s.press('TAB'); assert.match(s.text(), /▾ Compacted: The page got a smaller header\./);
     await s.go('Still on'); await s.press('TAB'); assert.match(s.text(), /▸ Now the footer\./);
+    await s.go('▸ Run sleep'); await s.press('TAB'); assert.match(s.text().replace(/\n +/g, ' '), /▾ Run sleep 100 && echo \*one\* and \*two\* and three and then the end/, 'a call that is open has all of its line');
     const other = await open(t, mode, tree => { work(tree); compact(tree); tree.you('Go on'); tree.says('Yes.'); });
     await other.press(CONTEXT); assert.match(other.text(), /▸ Compacted: its summary stands for all before it$/m); assert.doesNotMatch(other.text(), /tokens|Still on/);
   });
