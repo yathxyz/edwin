@@ -191,6 +191,13 @@
   (define (down n) (or (ss-item-in items n) (and (sn-is? n 'step 'call) (any down (sn-children n)))))
   (let up ((n n)) (and n (or (down n) (up (sn-parent n))))))
 (define (ss-shown s n) (ss-shown-in (ss-items s) n))
+;; Point, in every window of S, to the item I or to the words searched for in it.
+(define (session--to! s i words?)
+  (when i
+    (goto-char (session--start (si-key i)))
+    (when words? (session--to-words! s i))
+    (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
+    (ss-see! s (session--start (si-key i)) (point))))
 ;; Draw S again; TO is the node point goes to, else it stays where it is.
 (define (ss-render! s #!optional to)
   (set! session--now (ss-model s))
@@ -198,17 +205,13 @@
   (with-current-buffer (ss-buffer s)
     (let* ((to (and (not (default-object? to)) to))
            (items (let draw ((columns (agent-tree-columns)) (again? #t))
-                    (let* ((width (max 30 (- columns (if (< columns 60) 1 2)))) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
+                    (let* ((width (let ((held (ss-local s 'width)) (most (max 30 (- columns (if (< columns 60) 1 2)))))      ; one that nearly fills the window stays, or all lines would be made anew
+                                    (if (and held (< held columns) (>= held (- most 3))) held (max 30 (- most (if held 0 2))))))
+                           (kept (ss-local! s 'width width)) (items (session--from-first (session--with-days s (session--marks s width ((session-view-layout (ss-view s)) s width))))))
                       (agent-tree-draw! (map (lambda (i) (cons (si-key i) (si-lines i))) items))
                       (let ((now (agent-tree-columns))) (if (and again? (<= now width)) (draw now #f) items))))))     ; more digits in the line numbers
       (ss-items! s items)
-      (when to
-        (let ((i (ss-shown s to)))
-          (when i
-            (goto-char (session--start (si-key i)))
-            (when (ss-hit? s to) (session--to-words! s i))
-            (for-each (lambda (w) (set-window-point! w (point))) (ss-windows s))
-            (ss-see! s (session--start (si-key i)) (point)))))
+      (when to (session--to! s (ss-shown s to) (ss-hit? s to)))
       (session--paint s)
       ((session-view-drawn (ss-view s)) s)
       (agent-tree-status! (if (null? (ss-hits s)) (if (string=? (ss-query s) "") ((session-view-status (ss-view s)) s) (string-append "nothing has “" (ss-query s) "”"))
@@ -309,11 +312,20 @@
                           words))))))))
 
 ;;; Going to a node: what it is folded into opens, for now or, with KEEP?, for good.
+(define (ss--around n) (map sn-key (let ((p (sn-path n))) (take p (- (length p) 1)))))
 (define (ss-reveal! s n #!optional keep?)
-  (let ((path (map sn-key (let ((p (sn-path n))) (take p (- (length p) 1))))))
+  (let ((path (ss--around n)))
     (ss-forced! s path) (ss-local! s 'target n)
     (ss-render! s n)
     (when (and (not (default-object? keep?)) keep?) (session--settle! s))))
+;; The same for a view that goes along with another, S being as it was drawn last: where N has a line and nothing opens or closes,
+;; only point goes there.
+(define (ss-follow! s n)
+  (let ((i (ss-shown s n)))
+    (if (and i (sn-within? (si-node i) n) (equal? (ss--around n) (ss-forced s)) (eqv? (session--shape (ss-model s)) (ss-local s 'shape)))
+        (begin (set! session--now (ss-model s)) (ss-local! s 'target n) (with-current-buffer (ss-buffer s) (session--to! s i #f) (session--follow)))
+        (ss-reveal! s n)))
+  #f)
 
 ;;;; Search: words in any order in everything a node says, outputs too, and the filters of Search first (search.scm)
 (define (session-matches query)
