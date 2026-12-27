@@ -188,7 +188,7 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual(spans(), ['npm run water'], 'the call that runs, not the prompt above it');
     assert.notEqual(lit(0), lit(.5)); assert.match(lit(.5) + lit(1), /think-5/); assert.doesNotMatch(lit(.5), /run/);
     s.fake.report('o_a', { ...top, ...working([-20, 'tool_start'], [3, 'tool_end']) }); clock(s, 3); s.fake.trees.set('o_a', tree); await told(s);
-    assert.match(lit(3.5), /run-5/, 'an event is bright'); assert.equal(ev(s, `(car (f-now ${Math.ceil(beat(3) / 72) * 72 + 50} #t))`), 22, 'it rests between');
+    assert.match(lit(3.5), /run-5/, 'an event is bright'); assert.equal(ev(s, `(car (f-now ${Math.ceil(beat(3) / 72) * 72 + 50} #t))`), 3, 'it rests between, but looks for the next event');
     // Nothing runs now, but the agent is at work: a long thought.
     tree.result(tree.rows.length, 'wet'); await poll();
     assert.match(s.E.current.text, /\n {2}At work\n$/); assert.deepEqual(spans(), ['At work']);

@@ -72,7 +72,7 @@
   (lambda (beat on?)
     (if (not (and on? (work-busy? w))) (cons #f (shown 0 size))
         (let* ((log (work-log w)) (age (if (pair? log) (- beat (caar log)) 99)) (quick? (<= 0 age 17)) (at (if quick? age (modulo beat 72))) (way (if quick? 18 48)))
-          (if (>= at way) (cons (- 72 at) (shown 0 size))
+          (if (>= at way) (cons (min 3 (- 72 at)) (shown 0 size))      ; an event may come before the next round
               (let* ((head (- (floor (/ (* at (+ size 8)) way)) 4)) (from (max 0 (min size (- head 3)))) (end (max from (min size (+ head 4)))))
                 (cons 1 (append (shown 0 from)
                                 (map (lambda (k) (sign-ink (vector-ref cells k) (if quick? 'run 'think) (- (if quick? 6 5) (abs (- k head))))) (iota (- end from) from))
