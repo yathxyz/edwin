@@ -644,6 +644,13 @@
 ;; The id of N in the transcript; a helper stands by its call.
 (define (agent-tree--record-of t n) (if (agent-entry-is? n 'agent) (agent-entry-parent n) (agent-entry-id n)))
 
+;; The mode line: TITLE, cut to half the room where it takes more, then of KEYS as many as there is room for, the last one always.
+(define (agent-surface-keys! title keys)
+  (let* ((last-key (last keys)) (room (- (agent-tree-columns) (string-length last-key) 13)) (title (agent-clip title (max 10 (quotient (+ room 13) 2)))))
+    (let loop ((keys (reverse (cdr (reverse keys)))) (hint "") (room (- room (string-length title))))
+      (if (or (null? keys) (> (+ 3 (string-length (car keys))) room)) (agent-surface-title! title (string-append hint last-key))
+          (loop (cdr keys) (string-append hint (car keys) " · ") (- room 3 (string-length (car keys))))))))
+
 ;;;; Keeping up
 (define agent-tree--timer #f)
 (define agent-tree--ticks 0)
