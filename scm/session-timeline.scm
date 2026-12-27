@@ -150,7 +150,7 @@
 ;; What stands before the words of a note, or for them when they say no more.
 (define (timeline--note n)
   (let ((word (sn-tool n)) (t (agent-entry-tokens (sn-row n))))
-    (cond (t (format #f "~a from ~a to ~a tokens: " word (tokens (car t)) (tokens (cdr t)))) ((string=? word (sn-text n)) "") (else (string-append word ": ")))))
+    (cond (t (format #f "~a from ~a to ~a tokens: " word (tokens (car t)) (tokens (cdr t)))) ((string=? (sn-text n) "") word) (else (string-append word ": ")))))
 (define (timeline--helpers n) (let ((k (length (sn-helpers n)))) (if (= k 0) '() (list (count-of k "helper" "helpers")))))
 ;; "Read world.ts, boat.ts · $ git log · 2 helpers", without what failed.
 (define (timeline--did n)

@@ -161,7 +161,7 @@
 (define (sections--note s width depth n)
   (let* ((word (sn-tool n)) (tokens-of (agent-entry-tokens (sn-row n))) (text (sn-text n))
          (label (append (list (cons word 'session-kind)) (if tokens-of (list (dim (format #f "  ~a to ~a tokens" (tokens (car tokens-of)) (tokens (cdr tokens-of))))) '()) '("  "))))
-    (sections--said s width depth n label (if (string=? text word) "" text) #f #f)))
+    (sections--said s width depth n label text #f #f)))
 (define (sections--apart s width depth key says nodes face default)      ; what was said on the way, or thought
   (if (null? nodes) '()
       ;; A call that is searched for has its step open too, but it is not seen here: only a step that is gone to counts.
