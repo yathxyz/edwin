@@ -291,7 +291,7 @@
     (around-word (string-trim line) (max 0 (- at (- (string-length line) (string-length (string-trim-left line))))) 60)))
 ;; TEXT from its beginning, but when what stands at AT is not among its first ROOM characters, without what is between the two.
 (define (around-word text at room)
-  (if (< at (- room 12)) text
+  (if (or (< at (- room 12)) (<= (string-length text) room)) text
       (let ((start (max 14 (quotient room 3))) (from (- at 12)))
         ;; Between words, where one ends near enough.
         (define (space i end by) (cond ((= i end) #f) ((char=? (string-ref text i) #\space) i) (else (space (+ i by) end by))))

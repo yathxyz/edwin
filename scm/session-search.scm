@@ -51,7 +51,7 @@
                  (let ((all (if (sn-is? c 'call) (append (search-first--given c) (search-first--lines (output c) 'session-out)) '())))
                    ;; Workbench knows a line that is not here.
                    (if (or (not far) (string=? far "") (any (lambda (l) (string-search-forward (string-downcase (string-trim far)) (cadr l) 0)) all)) all
-                       (append all (search-first--lines (string-append "… " far) 'session-out)))))))))
+                       (append all (search-first--lines (if (string-prefix? "…" far) far (string-append "… " far)) 'session-out)))))))))
 (define (search-first--far-line s n) (let ((far (ss-local s 'far))) (and far (far-line far n))))
 (define (search-first--says s n)
   (ss-kept s 'says (sn-key n) (search-first--far-line s n) (+ (sn-tick n) (sn-tick (or (sn-parent n) n)))

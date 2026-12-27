@@ -166,6 +166,7 @@ for (const mode of ['direct', 'gen'] as const) {
     s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=')) pages++; if (a[1].includes('in=all')) searches++; return request(...a); };
     await s.press('/', ...'pinecone', 'RET');
     assert.match(s.text(), /^\/ pinecone · 1 of \d+ entries, under 1 prompt/); assert.match(s.text(), /call 7 9|a pinecone lay there/); assert.ok(pages <= 2, `${pages} pages`); assert.ok(searches <= 8, `${searches} searches`);
+    assert.equal(s.L.evalText('(around-word "…in the morning and shade at noon. quincunx" 35 44)'), '…in the morning and shade at noon. quincunx', 'what fits is not shortened');
     await s.press('ESC', '/', ...'nowhere', 'RET'); assert.match(s.buffer('Session').text, /nothing matches/); assert.ok(pages <= 2, 'and what is not there needs no reading');
     const old = await open(t, mode, day(false)); await old.press('/', ...'Done 3', 'RET'); for (let i = 0; i < 9; i++) await old.settle();
     assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here');
