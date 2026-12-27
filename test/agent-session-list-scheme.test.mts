@@ -376,7 +376,7 @@ test('the owner: what a hub says in the wrong type counts as not said, and its a
   s.owner.request = request;
   // The real request, over a transport that answers so.
   const plain = Object.getPrototypeOf(s.owner).request.bind(s.owner), answers = (value: unknown) => {
-    const parts = [JSON.stringify(value)]; s.owner.host.http.open = () => ({ response: Promise.resolve({ status: 200, headers: {}, next: async () => parts.shift() ?? null }), cancel() {} }) as never;
+    const parts = [JSON.stringify(value)]; s.owner['host'].http.open = () => ({ response: Promise.resolve({ status: 200, headers: {}, next: async () => parts.shift() ?? null }), cancel() {} }) as never;
   };
   answers({ sessions: { a: 1 } }); await assert.rejects(plain('GET', 'sessions'), /without a list of sessions/);
   answers({ sessions: [null, { sid: 'ok', acp: { pending: {} }, updatedAt: 'x' }] }); assert.deepEqual((await plain('GET', 'sessions')).sessions, [{ sid: 'ok', acp: { pending: [] } }]);
