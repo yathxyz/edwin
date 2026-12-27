@@ -52,7 +52,7 @@ for (const mode of ['direct', 'gen'] as const) {
 
 ▾ 00:00 Never mind. Is everything done?
   Yes, everything is done.`);
-    assert.match(claude.join('\n'), /✗ Run {3}Run the test/); assert.match(claude.join('\n'), /\n▸ Helper Write the README\n/);
+    assert.match(claude.join('\n'), /✗ Run {3}Run the test/); assert.match(claude.join('\n'), /\n▸ ├─ Helper Write the README\n/);
     // What was given to a search, and how a helper is briefed, is in each one's own words.
     const plain = (x: string) => x.replace(/^(Search[^]*?\n\n)[^]*$/, '$1').replace('Goal\nA README for the garden project.\n\n', '').replace(/^00:00 · (?:general-purpose|0s) · /m, '00:00 · ').replace(/^(Read|Edit) .*$/gm, '$1');
     assert.deepEqual(omp.map(plain), claude.map(plain));

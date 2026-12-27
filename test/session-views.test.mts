@@ -77,10 +77,10 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await open(t, mode, (tree, hub) => { work(tree); more(tree, hub); }), tree = s.fake.trees.get('o_x')!;
     assert.match(s.text(), /▸ 09:00 Look at the other pages\n {5}5s Interrupted\n {8}1 command, 1 helper\n\n▾ 09:00 Go on ◩ running\n▾ I go on\.\n {4}Run {3}npm run build ◩ running$/);
     await s.go('Look at the other'); await s.press('TAB');
-    assert.match(s.text(), /▾ 09:00 Look at the other pages\n {2}Thought Which pages are there\?\n▾ A helper looks\.\n▸ {3}Helper Look at every page ◩ running\n {4}Run {3}sleep 100 stopped\n {2}Interrupted\n/);
+    assert.match(s.text(), /▾ 09:00 Look at the other pages\n {2}Thought Which pages are there\?\n▾ A helper looks\.\n▸ {3}├─ Helper Look at every page ◩ running\n {4}Run {3}sleep 100 stopped\n {2}Interrupted\n/);
     assert.match(s.reader(), /\n\nInterrupted$/);
     await s.go('Look at every page'); assert.match(s.reader(), /^Helper {2}Look at every page\n09:00 · running\n\nLook at every page\n\nTAB in the list shows what it did\.$/);
-    await s.press('TAB'); assert.match(s.text(), /▾ {3}Helper Look at every page ◩ running\n {6}Run {3}ls\n {6}There are two\.\n/);
+    await s.press('TAB'); assert.match(s.text(), /▾ {3}├─ Helper Look at every page ◩ running\n {6}Run {3}ls\n {6}There are two\.\n/);
     await s.go('sleep 100'); assert.equal(s.reader(), 'Run\n09:00 · stopped\n\n$ sleep 100');
     await s.go('Make the header'); await s.press('TAB'); await s.go('Compacted'); assert.match(s.reader(), /What was said so far, in short$/);
     await s.press('G'); assert.equal(s.here(), 'Run   npm run build ◩ running');

@@ -87,7 +87,7 @@ const LIST_ID = 'name:*Agent Sessions*', DATA_ID = 'name: *Agent Session Rows*',
 // it bounds what any rows buffer can hand the layout.
 const PAGE = 64, UPDATED = 15;
 type Wire = Record<string, unknown>;
-interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string; agent?: string }
+interface Row { key: string; sid?: string; observedId?: string; epoch?: number; record: SchemeValue[]; data: string; agent?: string; helper?: string }
 interface List { buffer: EdBuffer; data: EdBuffer | null; status: string; rows: Row[]; works: Map<string, Work> }
 interface Handle { frame: object; buffer: EdBuffer; key?: string; epoch?: number; __print(): string }
 let list: List | null = null;
@@ -109,7 +109,7 @@ function rowsOf(value: Wire, before: Row[]): Row[] {
     // When it was last heard of changes with every event and is on no line, so it alone makes no other record.
     const data = JSON.stringify(record.toSpliced(UPDATED, 1)), same = old?.data === data;
     if (same) old.record[UPDATED] = record[UPDATED];
-    return { key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, data, record: same ? old.record : record, agent: observedId ?? (typeof r.observed === 'string' ? r.observed : undefined) };
+    return { key, sid, observedId, epoch: typeof r.epoch === 'number' ? r.epoch : undefined, data, record: same ? old.record : record, agent: observedId ?? (typeof r.observed === 'string' ? r.observed : undefined), helper: typeof r.helper === 'string' ? r.helper : undefined };
   });
 }
 /* ---------- what the agents are doing, for the signs of scm/agent-signs.scm ----------
@@ -143,7 +143,7 @@ function work(x: SchemeValue): Work {
 }
 L.D('agent-work', 'AGENT', 'What AGENT is doing, for work-state, work-since, work-output and work-log, or #f when the session list does not have it. AGENT is an agent, a record of the list, its key, or a row. It goes on as the agent does, and is at rest once the agent is no longer listed.', ([x]: SchemeValue[]) => {
   let key = typeof x === 'string' ? x : Array.isArray(x) ? x[0] as string : rows.has(x as object) ? (x as unknown as Handle).key : undefined;
-  if (key === undefined) { const agent = Ed.agentOf!(x); if (!agent.agent) key = list?.rows.find(r => r.agent === agent.id)?.key; }
+  if (key === undefined) { const { id, agent } = Ed.agentOf!(x), of = agent && `${id}/${agent}`; key = list?.rows.find(r => of ? r.helper === of : r.agent === id)?.key; }
   return key !== undefined && list?.works.has(key) ? new AgentWork(key) as unknown as SchemeValue : false;
 });
 L.D('work-state', 'WORK', 'think, run (a call is under way), ask (waits for you), wait (for other work, or in a queue), fail, done or idle.', ([x]: SchemeValue[]) => intern(work(x).state));

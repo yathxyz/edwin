@@ -728,6 +728,7 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
     (session-next-prompt "your next prompt" "] q") (session-previous-prompt "your previous prompt" "[ q") (session-next-error "next failure" "] e") (session-previous-error "previous failure" "[ e")
     (session-next-edit "next edit" "] d") (session-previous-edit "previous edit" "[ d") (session-first "the start" "g g") (session-last "the end" "G")
     (session-panes-toggle "one pane or two" "p") (session-time-line "the time line beside the list, or the entry again" "t") (session-what-it-knows "the context beside the list, or the entry again" "c")
+    (motion-toggle "stop or start all motion" "M")
     (session-reread "read it again" "g r") (session-quit "back to where this was opened from" "q") (session-help "these keys" "?")))
 (define session--query-help "In a search: words in any order, in all that was said, run and answered; -word for not. is:failed, is:edit, is:run, is:read,\nis:said, is:you, is:helper, is:running keep one kind; file:NAME what touched a file; in:helper what helpers did.")
 (define-command (session-help) "Show the keys (?)." (interactive)

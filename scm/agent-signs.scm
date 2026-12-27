@@ -9,6 +9,7 @@
 ;;;   (motion-state WORK)      1 cell: what the agent is at
 ;;;   (motion-trace WORK)     16 cells: the last half minute, two seconds a cell
 ;;;   (motion-sap WORK BELOW LAST?) 2 cells: the branch before a helper; light runs up it when an event comes
+;;;   (motion-glint WORK TEXT FACE) no cells of its own: TEXT, over which a light runs while the agent works
 
 (define (work-busy? w) (and (memq (work-state w) '(think run)) #t))
 (define signs--faces
@@ -63,6 +64,19 @@
       (let ((n (if on? (light beat distance works) 0))) (if (> n 0) (sign-ink bold 'run n) (sign-ink ch 'ink 2))))
     (list (and on? (any (lambda (e) (let ((log (work-log (cdr e)))) (and (pair? log) (< (- beat (caar log)) far)))) all) 1)
           (part (if last? "╰" "├") (if last? "╰" "┣") 2 all) (part "─" "━" 1 (list (car all))))))
+
+;; The light goes over TEXT slowly every six seconds, and quickly when an event came. It is on no cell for the rest.
+(define (motion-glint w text face)
+  (define cells (list->vector (map string (string->list text)))) (define size (vector-length cells))
+  (define (shown from end) (if (>= from end) '() (let ((part (apply string-append (map (lambda (k) (vector-ref cells k)) (iota (- end from) from))))) (list (if face (cons part face) part)))))
+  (lambda (beat on?)
+    (if (not (and on? (work-busy? w))) (cons #f (shown 0 size))
+        (let* ((log (work-log w)) (age (if (pair? log) (- beat (caar log)) 99)) (quick? (<= 0 age 17)) (at (if quick? age (modulo beat 72))) (way (if quick? 18 48)))
+          (if (>= at way) (cons (- 72 at) (shown 0 size))
+              (let* ((head (- (floor (/ (* at (+ size 8)) way)) 4)) (from (max 0 (min size (- head 3)))) (end (max from (min size (+ head 4)))))
+                (cons 1 (append (shown 0 from)
+                                (map (lambda (k) (sign-ink (vector-ref cells k) (if quick? 'run 'think) (- (if quick? 6 5) (abs (- k head))))) (iota (- end from) from))
+                                (shown end size)))))))))
 
 ;;;; The sea: three rows above the list. Every agent that no other started is a boat, and the water is rough where events come.
 (define sea--widest 120)

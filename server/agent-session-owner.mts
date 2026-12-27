@@ -578,9 +578,15 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     return { known, sessions, reports, joined };
   }
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
-     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. */
+     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. HELPER is
+     ID/AGENT for the helper AGENT, as the tree calls it, of the reported session ID. */
   rows(): Json[] {
     const { known, sessions, reports, joined } = this.linked(), observed = known.observed, rows: Json[] = [];
+    const ids = new Map([...observed.values()].map(o => [o.key, o.id]));
+    const helper = (o: Json): string | undefined => {
+      const top = `${o.host}/${o.harness}/${o.sessionId}`;
+      return typeof o.key === 'string' && o.key.startsWith(top + '/') && ids.has(top) ? `${ids.get(top)}/${o.key.slice(top.length + 1)}` : undefined;
+    };
     const parent = (o: Json | undefined): string | undefined => {
       if (typeof o?.parent !== 'string') return undefined;
       const p = observed.get(o.parent);
@@ -593,7 +599,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
           modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')) });
     }
-    for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), model: label(modelName(o.model)) });
+    for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), helper: helper(o), model: label(modelName(o.model)) });
     return rows;
   }
   /** What the list has no room for of the session SID of the hub, as made at EPOCH, or else of the reported one ID. Only reads. */

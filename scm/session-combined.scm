@@ -73,13 +73,40 @@
        (let* ((line (string-trim (car (call-complaint n)))) (error (regexp-match call--error-line line)))
          (car (string-split (if error (cadr error) line) #\space)))))
 
+;;;; What moves: a light over the row the agent is at, and one up the branch of a helper that works (scm/agent-signs.scm)
+(define (combined--busy? i) (and (si-node i) (sn-busy? (si-node i))))
+;; A long thought is no entry yet: then the end of the open prompt says that the agent is at work.
+(define (combined--with-work items)
+  (let ((now (let ((all (sn-children (session-root)))) (and (pair? all) (ss-item-in items (last all))))))
+    (if (and now (combined--busy? now) (eq? (si-fold now) 'open) (not (any (lambda (i) (and (not (eq? i now)) (combined--busy? i) (sn-within? (si-node i) (si-node now)))) items)))
+        (append items (list (session-item "at-work" 1 #f #f (list (list "  " (dim "At work"))))))
+        items)))
+(define (combined--signed s items)
+  (let* ((helpers (filter (lambda (i) (and (combined--busy? i) (sn-is? (si-node i) 'helper))) items))
+         (rows (filter (lambda (i) (or (string=? (si-key i) "at-work") (and (combined--busy? i) (not (memq i helpers))))) items)) (row (and (pair? rows) (last rows)))
+         (row (and row (not (and (si-node row) (any (lambda (h) (sn-within? (si-node h) (si-node row))) helpers))) row)))      ; a helper at work moves for it
+    ;; I with FIELD, a procedure of the work of AGENT and a piece, painting the piece PICK gives of its first line with words.
+    (define (moves i agent pick field)
+      (let* ((line (find pair? (si-lines i))) (piece (pick line)) (work (and piece (agent-work agent))))
+        (if (not work) i
+            (let ((sign (begin (require 'agent-signs) (cons (if (pair? piece) (car piece) piece) (ss-kept s 'signs (si-key i) piece 0 (lambda () (field work piece)))))))
+              (session-item (si-key i) (si-depth i) (si-node i) (si-fold i) (map (lambda (l) (if (eq? l line) (map (lambda (p) (if (eq? p piece) sign p)) l) l)) (si-lines i)))))))
+    (define (says line) (find (lambda (p) (not (memq p panes--busy))) (reverse line)))
+    (if (and (null? helpers) (not row)) items
+        (map (lambda (i)
+               (cond ((eq? i row) (moves i (if (si-node i) (sn-agent (si-node i)) (session-agent)) says
+                                         (lambda (w p) (if (pair? p) (motion-glint w (car p) (cdr p)) (motion-glint w p #f)))))
+                     ((memq i helpers) (moves i (agent-entry-agent (sn-row (si-node i))) (lambda (line) (and (memq panes--branch line) panes--branch)) (lambda (w p) (motion-sap w '() #f))))
+                     (else i)))
+             items))))
+
 ;; The levels of the whole list and of the narrowed one are apart.
 (define (combined--layout s width)
   (let ((asks? (search-first--asks? s)))
     (unless (eq? asks? (ss-local s 'narrowed))
       (let ((level (ss-level s))) (ss-level! s (ss-local s 'other-level)) (ss-local! s 'other-level (if asks? level #f)))
       (ss-local! s 'narrowed asks?))
-    (if asks? (combined--narrowed s width) (combined--all s width))))
+    (combined--signed s (if asks? (combined--narrowed s width) (combined--with-work (combined--all s width))))))
 
 ;; A new query is seen itself, with how to get everything back, where there is room for it above the hit.
 (define (combined--moved s n)
